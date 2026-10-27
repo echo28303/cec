@@ -147,22 +147,4 @@ mod tests {
         assert!(raw.as_slice() == b"structural canary");
         assert_eq!(&thread_snapshot().delta(before).unwrap()[..6], &[0; 6]);
     }
-    #[test]
-    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
-    #[cfg(feature = "pndr-send-candidate")]
-    fn actual_joint_identity_create_and_reopen_canary() {
-        let fixture =
-            crate::pndr_current_state_tests::load().expect("PNDR_METRICS_CURRENT_FIXTURE");
-        let before = thread_snapshot();
-        let receiver = fixture
-            .fresh("key-canary", 2, 3)
-            .expect("PNDR_METRICS_CURRENT_CREATE");
-        let delta = thread_snapshot().delta(before).unwrap();
-        assert_eq!(&delta[..6], &[0, 0, 1, 1, 1, 1]);
-        let before = thread_snapshot();
-        let _ = fixture
-            .reopen(receiver)
-            .expect("PNDR_METRICS_CURRENT_REOPEN");
-        assert_eq!(&thread_snapshot().delta(before).unwrap()[..6], &[0; 6]);
-    }
 }

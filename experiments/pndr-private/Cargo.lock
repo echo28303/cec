@@ -124,6 +124,7 @@ dependencies = [
 name = "cec-crypto"
 version = "0.1.0"
 dependencies = [
+ "cec-nam",
  "hex",
  "incrementalmerkletree",
  "nonempty",
@@ -134,6 +135,21 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "cec-nam"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "ff",
+ "halo2_gadgets",
+ "halo2_poseidon",
+ "halo2_proofs",
+ "pasta_curves",
+ "rand",
+ "sha2 0.10.9",
  "zeroize",
 ]
 
@@ -845,6 +861,7 @@ name = "pndr-private"
 version = "0.1.0"
 dependencies = [
  "cec-crypto",
+ "cec-nam",
  "cfg-if",
  "chacha20poly1305",
  "cipher",

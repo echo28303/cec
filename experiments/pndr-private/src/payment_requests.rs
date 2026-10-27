@@ -333,9 +333,6 @@ mod tests {
         let payer = ContactIssuer::generate().unwrap();
         let key = DeliveryKey::from_seed([19; 32]).unwrap();
         let recovery = DeliveryKey::from_seed([20; 32]).unwrap();
-        let spending =
-            Option::<cec_crypto::SpendingKey>::from(cec_crypto::SpendingKey::from_bytes([7; 32]))
-                .unwrap();
         let context = TrustedContext {
             network: [1; 32],
             config: [2; 32],
@@ -350,9 +347,11 @@ mod tests {
             parent: [0; 32],
             issued_at: 100,
             new_send_until: 500,
-            destination: cec_crypto::FullViewingKey::from(&spending)
-                .address_at(0u32, cec_crypto::Scope::External)
-                .to_raw_address_bytes(),
+            destination: {
+                let mut owner = [0; 32];
+                owner[0] = 11;
+                owner
+            },
             delivery_generation: 1,
             delivery_key: key.public_key().try_into().unwrap(),
             recovery_generation: 1,
@@ -392,6 +391,7 @@ mod tests {
             receiving_bundle_generation: 1,
             receiving_policy_commitment: bundle.policy_commitment,
             destination: bundle.destination,
+            asset: [9; 32],
             amount: 42,
             memo: b"fixed private request".to_vec(),
             request_id: PaymentRequestBody::unpredictable_id().unwrap(),

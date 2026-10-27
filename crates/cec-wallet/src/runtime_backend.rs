@@ -1,9 +1,6 @@
 //! Production native binding of the serialized actor to the rooted WalletV2.
 //! No mock evaluator, remote status assertion or caller-provided root grants
 //! monetary authority. Only native wallet checks and CompletedReplay do so.
-#[cfg(test)]
-#[path = "runtime_backend_fairness_tests.rs"]
-mod runtime_backend_fairness_tests;
 #[path = "swap_runtime_actor.rs"]
 mod swap_runtime_actor;
 use swap_runtime_actor::native_latest_time;
@@ -245,8 +242,6 @@ impl Scheduler {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum AssociationKind {
-    Send,
-    Prepare,
     Recover,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -255,8 +250,6 @@ struct Association {
     schema: String,
     local_id: [u8; 16],
     kind: AssociationKind,
-    address: Option<String>,
-    amount: Option<u64>,
     original: Option<Id>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,23 +293,7 @@ impl CommandRow {
                     &self.association.local_id,
                 )
             || self.payload_hash != association_hash(&self.association)?
-            || self
-                .association
-                .address
-                .as_ref()
-                .is_some_and(|a| a.is_empty() || a.len() > 512)
-            || (self.association.kind == AssociationKind::Recover)
-                != (self.association.original.is_some())
-            || match self.association.kind {
-                AssociationKind::Recover => {
-                    self.association.address.is_some() || self.association.amount.is_some()
-                }
-                AssociationKind::Send | AssociationKind::Prepare => {
-                    self.association.address.is_none()
-                        || self.association.amount.is_none()
-                        || self.association.amount == Some(0)
-                }
-            }
+            || self.association.original.is_none()
             || (matches!(
                 self.stage,
                 Stage::Outbox
@@ -576,8 +553,6 @@ struct Flight {
     clock: Arc<JobClock>,
 }
 pub(crate) struct NativeProofJob {
-    #[cfg(test)]
-    gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
     pool: Arc<rayon::ThreadPool>,
     intent: NativeProofIntent,
     crypto: Arc<NativeCrypto>,
@@ -606,8 +581,6 @@ pub(crate) enum NativeNetworkJob {
         )>,
     },
     Export {
-        #[cfg(test)]
-        gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
         clock: Arc<JobClock>,
         snapshot: FrozenExport,
         path: PathBuf,
@@ -616,7 +589,6 @@ pub(crate) enum NativeNetworkJob {
     },
     Outbox {
         clock: Arc<JobClock>,
-        delivery_scope: Option<ReleasedDeliveryScope>,
         submit: bool,
         ticket: JobTicket,
         tx: Id,
@@ -749,227 +721,14 @@ impl ObservationScope {
         }
     }
 }
-/// Exact owner-selected scope for retrying one already released ordinary
-/// outbox. Identifiers and digest are bindings, never monetary validity proof.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ReleasedDeliveryScope {
-    pub network_id: Id,
-    pub profile_id: Id,
-    pub wallet_id: Id,
-    pub local_command: [u8; 16],
-    pub transaction_id: Id,
-    pub outbox_sha256: Id,
-    pub required_verified_height: u64,
-}
-impl ReleasedDeliveryScope {
-    fn observation(self) -> ObservationScope {
-        ObservationScope {
-            local_command: Some(self.local_command),
-            tx: self.transaction_id,
-        }
-    }
-    fn intent(self) -> Id {
-        expand_command(
-            &self.network_id,
-            &self.profile_id,
-            &self.wallet_id,
-            &self.local_command,
-        )
-    }
-    fn permits_bytes(self, tx: Id, bytes: &[u8]) -> bool {
-        tx == self.transaction_id
-            && cec_crypto::transaction_id(bytes) == self.transaction_id
-            && bytes.len() == cec_crypto::PAYMENT_BYTES
-            && <Id>::from(Sha256::digest(bytes)) == self.outbox_sha256
-    }
-}
-/// One original proved Prepare, selected by its exact retained request and bytes.
-/// This permits only releasing that original command; it never permits proving,
-/// preparing, changing recipients, allocating addresses, or enabling recovery.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct SelectedOriginalReleaseScope {
-    pub delivery: ReleasedDeliveryScope,
-    pub prepare_request_sha256: Id,
-}
-/// Owner-local persisted DATA read before scheduler boot/backoff rebasing.
-#[derive(Serialize)]
-pub struct ReleasedDeliveryInspection {
-    pub schema: &'static str,
-    pub network_id_hex: String,
-    pub profile_id_hex: String,
-    pub wallet_id_hex: String,
-    pub command_id: String,
-    pub transaction_id_hex: String,
-    pub payload_sha256: String,
-    pub outbox_sha256: String,
-    pub stage: String,
-    pub released: bool,
-    pub command_generation: u64,
-    pub next_generation: u64,
-    pub failures: u8,
-    pub retry_after_ms: u64,
-    pub retry_epoch_hex: String,
-    pub paused: bool,
-    pub active_commands: u32,
-    pub process_flights: &'static str,
-    pub seed_only_guard: bool,
-    pub contradiction_guard: bool,
-    pub verified_height: u64,
-    pub private_scan_height: Option<u64>,
-    pub original_anchor_accepted: bool,
-    pub checkpoint_included: bool,
-    pub authenticated_candidate_spent_count: u16,
-    pub authenticated_candidate_sealed_count: u16,
-    pub retry_blocker: Option<&'static str>,
-}
-pub(crate) fn inspect_released_delivery_state(
-    store: &mut crate::wallet_store::WalletStore,
-    view: &mut VerifiedIncremental,
-    wallet: Id,
-    local: [u8; 16],
-) -> Result<ReleasedDeliveryInspection, ActorError> {
-    let metadata = store.metadata().map_err(wallet_error)?.clone();
-    let meta: Scheduler = decode(
-        &store
-            .runtime_record(META_KEY)
-            .map_err(wallet_error)?
-            .ok_or(ActorError::Backend)?,
-    )?;
-    meta.check(metadata.network, metadata.profile, wallet)?;
-    let intent = expand_command(&meta.network, &meta.profile, &wallet, &local);
-    let row: CommandRow = decode(
-        &store
-            .runtime_record(&key(COMMAND_PREFIX, &intent))
-            .map_err(wallet_error)?
-            .ok_or(ActorError::Backend)?,
-    )?;
-    row.check(&meta)?;
-    let tx = row.tx.ok_or(ActorError::Backend)?;
-    if row.association.original.is_some()
-        || row.association.kind != AssociationKind::Prepare
-        || !matches!(store.intent_state(&intent).map_err(wallet_error)?, Some(crate::wallet_store::IntentState::Proved { tx: actual }) if actual == tx)
-    {
-        return Err(ActorError::Backend);
-    }
-    let operation = store
-        .operation(&tx)
-        .map_err(wallet_error)?
-        .ok_or(ActorError::Backend)?;
-    let binding = metadata.binding.as_ref().ok_or(ActorError::Backend)?;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(cec_crypto::PAYMENT_BYTES));
-    store
-        .stream_blob(&operation.bytes, &mut *bytes)
-        .map_err(wallet_error)?;
-    let anchor = cec_crypto::unverified_anchor_hint(
-        &bytes,
-        &cec_crypto::PaymentContext {
-            network_id: metadata.network,
-            config_hash: binding.config,
-            profile_id: metadata.profile,
-            fee: binding.fee,
-        },
-    )
-    .map_err(|_| ActorError::Backend)?
-    .root();
-    let accepted = view
-        .accepted_root(&anchor)
-        .map_err(|_| ActorError::Backend)?;
-    let included = view
-        .applied(&tx)
-        .map_err(|_| ActorError::Backend)?
-        .is_some();
-    let mut spent = 0u16;
-    let mut sealed = 0u16;
-    for nf in &operation.candidate_scope {
-        if view.spend(nf).map_err(|_| ActorError::Backend)?.is_some() {
-            spent = spent.checked_add(1).ok_or(ActorError::Counter)?;
-        }
-        if view
-            .sealed_by(nf)
-            .map_err(|_| ActorError::Backend)?
-            .is_some()
-        {
-            sealed = sealed.checked_add(1).ok_or(ActorError::Counter)?;
-        }
-    }
-    let durable_retry = store.outbox_retry_data(&tx);
-    let retry_blocker = if !row.released {
-        Some("NOT_RELEASED")
-    } else if metadata.seed_only_guard || metadata.contradiction_guard {
-        Some("WALLET_GUARDED")
-    } else if included {
-        Some("CHECKPOINT_INCLUDED")
-    } else if matches!(
-        row.stage,
-        Stage::AuthenticatedFinal | Stage::CheckpointIncluded | Stage::Spendable
-    ) {
-        Some("OBSERVATION_ONLY_STAGE")
-    } else if spent > 0 || sealed > 0 {
-        Some("INPUT_CONFLICT")
-    } else if !accepted {
-        Some("ANCHOR_NOT_ACCEPTED")
-    } else if durable_retry.is_err() {
-        Some("DURABLE_RETRY_GUARDED")
-    } else if meta.paused {
-        Some("SCHEDULER_PAUSED")
-    } else {
-        None
-    };
-    Ok(ReleasedDeliveryInspection {
-        schema: "cec-wallet-released-delivery-inspection-v1",
-        network_id_hex: hex::encode(meta.network),
-        profile_id_hex: hex::encode(meta.profile),
-        wallet_id_hex: hex::encode(wallet),
-        command_id: hex::encode(local),
-        transaction_id_hex: hex::encode(tx),
-        payload_sha256: hex::encode(row.payload_hash),
-        outbox_sha256: hex::encode(Sha256::digest(&bytes)),
-        stage: serde_json::to_value(row.stage)
-            .map_err(|_| ActorError::Backend)?
-            .as_str()
-            .ok_or(ActorError::Backend)?
-            .to_string(),
-        released: row.released,
-        command_generation: row.generation,
-        next_generation: meta.next_generation,
-        failures: row.failures,
-        retry_after_ms: row.retry_after_ms,
-        retry_epoch_hex: hex::encode(row.retry_epoch),
-        paused: meta.paused,
-        active_commands: meta.active,
-        process_flights: "NOT_PERSISTED_STOPPED_WRITER_REQUIRED",
-        seed_only_guard: metadata.seed_only_guard,
-        contradiction_guard: metadata.contradiction_guard,
-        verified_height: view.height(),
-        private_scan_height: metadata.private_floor.as_ref().map(|floor| floor.height),
-        original_anchor_accepted: accepted,
-        checkpoint_included: included,
-        authenticated_candidate_spent_count: spent,
-        authenticated_candidate_sealed_count: sealed,
-        retry_blocker,
-    })
-}
 pub(crate) struct RuntimeBackend {
     swap_clock_uncertainty: Option<u64>,
-    selected_release_scope: Option<SelectedOriginalReleaseScope>,
     selected_recipient_transactions: Option<Vec<Id>>,
     observation_scope: Option<ObservationScope>,
-    delivery_scope: Option<ReleasedDeliveryScope>,
-    delivery_refusals: u64,
-    delivery_stop_reason: Option<&'static str>,
-    delivery_transport: Arc<Mutex<VecDeque<DeliveryTransportObservation>>>,
-    delivery_retryable_results: u64,
-    delivery_last_submission_class: Option<&'static str>,
     observation_refusals: u64,
     financial_commands_started: u64,
     address_allocation_invocations: u64,
     financial_submissions: Arc<AtomicU64>,
-    #[cfg(test)]
-    turn_gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
-    #[cfg(test)]
-    proof_gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
-    #[cfg(test)]
-    export_gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
     wallet: WalletV2,
     view: VerifiedIncremental,
     crypto: Arc<NativeCrypto>,
@@ -990,7 +749,6 @@ pub(crate) struct RuntimeBackend {
     verified_target: Option<u64>,
     scan: Option<RuntimeReplayScan>,
     background_progress: bool,
-    pending_selection: Option<Id>,
     exports: BTreeMap<Id, FrozenExport>,
     export_cancel: Arc<AtomicBool>,
     export_inflight: bool,
@@ -1015,52 +773,17 @@ pub(crate) struct RuntimeBackend {
 pub(crate) struct BackendReport {
     data: serde_json::Value,
     financial_submissions: Arc<AtomicU64>,
-    delivery_transport: Arc<Mutex<VecDeque<DeliveryTransportObservation>>>,
 }
 impl BackendReport {
     pub(crate) fn as_json(&self) -> serde_json::Value {
         let mut data = self.data.clone();
-        if data["released_delivery_only"] == true {
-            match self.delivery_transport.lock() {
-                Ok(records) => {
-                    let attempts = self.financial_submissions.load(Ordering::Acquire);
-                    data["financial_network_submissions"] = attempts.into();
-                    data["released_delivery_attempts"] = attempts.into();
-                    data["released_delivery_submission_overflow"] = (attempts > 64).into();
-                    data["released_delivery_submissions"] =
-                        serde_json::to_value(&*records).unwrap_or(serde_json::Value::Null);
-                    data["released_delivery_retryable_results"] = records
-                        .iter()
-                        .filter(|record| {
-                            matches!(
-                                record.response_class,
-                                "TRANSPORT_UNKNOWN" | "NODE_RETRYABLE"
-                            )
-                        })
-                        .count()
-                        .into();
-                    if let Some(record) = records.back() {
-                        data["released_delivery_last_submission_class"] =
-                            record.response_class.into();
-                    }
-                }
-                Err(_) => {
-                    data["financial_network_submissions"] = serde_json::Value::Null;
-                    data["released_delivery_attempts"] = serde_json::Value::Null;
-                    data["released_delivery_submissions"] = serde_json::Value::Null;
-                }
-            }
-        } else {
-            data["financial_network_submissions"] =
-                self.financial_submissions.load(Ordering::Acquire).into();
-        }
+        data["financial_network_submissions"] =
+            self.financial_submissions.load(Ordering::Acquire).into();
         data
     }
 }
 pub(crate) struct JobClock {
     financial_submissions: Arc<AtomicU64>,
-    delivery_scope: Option<ReleasedDeliveryScope>,
-    delivery_transport: Option<Arc<Mutex<VecDeque<DeliveryTransportObservation>>>>,
     origin: Instant,
     started: AtomicU64,
     finished: AtomicU64,
@@ -1069,20 +792,11 @@ pub(crate) struct JobClock {
     #[cfg(test)]
     sync_replay_ns: AtomicU64,
 }
-#[derive(Clone, Serialize)]
-struct DeliveryTransportObservation {
-    attempt: u64,
-    offset_ns: u64,
-    transaction_id_hex: String,
-    outbox_sha256: String,
-    response_class: &'static str,
-}
+
 impl JobClock {
     fn new(origin: Instant) -> Self {
         Self {
             financial_submissions: Arc::new(AtomicU64::new(0)),
-            delivery_scope: None,
-            delivery_transport: None,
             origin,
             started: AtomicU64::new(0),
             finished: AtomicU64::new(0),
@@ -1097,15 +811,6 @@ impl JobClock {
     }
     fn with_submission_counter(mut self, counter: Arc<AtomicU64>) -> Self {
         self.financial_submissions = counter;
-        self
-    }
-    fn with_delivery(
-        mut self,
-        scope: Option<ReleasedDeliveryScope>,
-        observations: Arc<Mutex<VecDeque<DeliveryTransportObservation>>>,
-    ) -> Self {
-        self.delivery_scope = scope;
-        self.delivery_transport = scope.map(|_| observations);
         self
     }
 }
@@ -1157,151 +862,18 @@ impl RuntimeBackend {
         &mut self,
         scope: ObservationScope,
     ) -> Result<(), ActorError> {
-        if self.observation_scope.is_some()
-            || self.delivery_scope.is_some()
-            || !self.flights.is_empty()
-            || self.scan.is_some()
-        {
+        if self.observation_scope.is_some() || !self.flights.is_empty() || self.scan.is_some() {
             return Err(ActorError::Backend);
         }
-        if let Some(local) = scope.local_command {
-            let intent = self.id(&hex::encode(local))?;
-            let row = self.row(&intent)?.ok_or(ActorError::Backend)?;
-            if !row.released
-                || row.tx != Some(scope.tx)
-                || row.association.original.is_some()
-                || row.association.kind != AssociationKind::Prepare
-            {
-                return Err(ActorError::Backend);
-            }
-            if !matches!(self.wallet.command_status(&intent).map_err(wallet_error)?, CommandStatus::Outbox { tx } if tx == scope.tx)
-            {
-                return Err(ActorError::Backend);
-            }
+        if scope.local_command.is_some() {
+            return Err(ActorError::Backend);
         }
         self.observation_scope = Some(scope);
         Ok(())
     }
     /// Installed before actor startup. Validate retained association and exact
     /// bytes without creating an intent, releasing it, or changing policy.
-    pub(crate) fn set_released_delivery(
-        &mut self,
-        scope: ReleasedDeliveryScope,
-    ) -> Result<(), ActorError> {
-        if self.observation_scope.is_some()
-            || self.delivery_scope.is_some()
-            || !self.flights.is_empty()
-            || self.scan.is_some()
-            || (scope.network_id, scope.profile_id, scope.wallet_id)
-                != (self.meta.network, self.meta.profile, self.meta.wallet)
-        {
-            return Err(ActorError::Backend);
-        }
-        let row = self.row(&scope.intent())?.ok_or(ActorError::Backend)?;
-        if !row.released
-            || row.tx != Some(scope.transaction_id)
-            || row.association.kind != AssociationKind::Prepare
-            || row.association.original.is_some()
-            || !matches!(
-                row.stage,
-                Stage::Outbox
-                    | Stage::AuthenticatedFinal
-                    | Stage::CheckpointIncluded
-                    | Stage::Spendable
-            )
-            || !matches!(self.wallet.command_status(&row.intent).map_err(wallet_error)?, CommandStatus::Outbox { tx } if tx == scope.transaction_id)
-        {
-            return Err(ActorError::Backend);
-        }
-        let operation = self
-            .wallet
-            .store
-            .operation(&scope.transaction_id)
-            .map_err(wallet_error)?
-            .ok_or(ActorError::Backend)?;
-        let mut bytes = Zeroizing::new(Vec::with_capacity(cec_crypto::PAYMENT_BYTES));
-        self.wallet
-            .store
-            .stream_blob(&operation.bytes, &mut *bytes)
-            .map_err(wallet_error)?;
-        if !scope.permits_bytes(scope.transaction_id, &bytes) {
-            return Err(ActorError::Backend);
-        }
-        self.delivery_scope = Some(scope);
-        Ok(())
-    }
-    pub(crate) fn set_selected_original_release(
-        &mut self,
-        scope: SelectedOriginalReleaseScope,
-    ) -> Result<(), ActorError> {
-        if self.observation_scope.is_some()
-            || self.delivery_scope.is_some()
-            || !self.flights.is_empty()
-            || self.scan.is_some()
-            || (
-                scope.delivery.network_id,
-                scope.delivery.profile_id,
-                scope.delivery.wallet_id,
-            ) != (self.meta.network, self.meta.profile, self.meta.wallet)
-        {
-            return Err(ActorError::Backend);
-        }
-        self.validate_selected_original(scope)?;
-        self.delivery_scope = Some(scope.delivery);
-        self.selected_release_scope = Some(scope);
-        Ok(())
-    }
-    fn validate_selected_original(
-        &mut self,
-        scope: SelectedOriginalReleaseScope,
-    ) -> Result<(), ActorError> {
-        let row = self
-            .row(&scope.delivery.intent())?
-            .ok_or(ActorError::Backend)?;
-        if row.association.kind != AssociationKind::Prepare
-            || row.association.original.is_some()
-            || row.tx != Some(scope.delivery.transaction_id)
-            || !matches!(
-                row.stage,
-                Stage::Outbox
-                    | Stage::AuthenticatedFinal
-                    | Stage::CheckpointIncluded
-                    | Stage::Spendable
-            )
-            || !matches!(self.wallet.command_status(&row.intent).map_err(wallet_error)?, CommandStatus::Outbox { tx } if tx == scope.delivery.transaction_id)
-        {
-            return Err(ActorError::Backend);
-        }
-        let request = crate::runtime_ipc::RuntimeRequest {
-            schema: crate::runtime_ipc::SCHEMA.into(),
-            command: TypedRuntimeCommand::Prepare {
-                command_id: hex::encode(scope.delivery.local_command),
-                address: row.association.address.ok_or(ActorError::Backend)?,
-                amount: row.association.amount.ok_or(ActorError::Backend)?,
-            },
-        };
-        if <Id>::from(Sha256::digest(&*encode(&request)?)) != scope.prepare_request_sha256 {
-            return Err(ActorError::Backend);
-        }
-        let operation = self
-            .wallet
-            .store
-            .operation(&scope.delivery.transaction_id)
-            .map_err(wallet_error)?
-            .ok_or(ActorError::Backend)?;
-        let mut bytes = Zeroizing::new(Vec::with_capacity(cec_crypto::PAYMENT_BYTES));
-        self.wallet
-            .store
-            .stream_blob(&operation.bytes, &mut *bytes)
-            .map_err(wallet_error)?;
-        if !scope
-            .delivery
-            .permits_bytes(scope.delivery.transaction_id, &bytes)
-        {
-            return Err(ActorError::Backend);
-        }
-        Ok(())
-    }
+
     pub(crate) fn set_selected_recipient_observation(
         &mut self,
         transactions: Vec<Id>,
@@ -1314,7 +886,6 @@ impl RuntimeBackend {
                 .len()
                 != transactions.len()
             || self.observation_scope.is_some()
-            || self.delivery_scope.is_some()
             || !self.flights.is_empty()
             || self.scan.is_some()
         {
@@ -1329,7 +900,6 @@ impl RuntimeBackend {
     }
     fn restricted_observation(&self) -> Option<ObservationScope> {
         self.observation_scope
-            .or_else(|| self.delivery_scope.map(ReleasedDeliveryScope::observation))
     }
     pub(crate) fn set_proof_pool(&mut self, pool: Arc<rayon::ThreadPool>) {
         self.proof_pool = pool;
@@ -1420,7 +990,6 @@ impl RuntimeBackend {
                 });
         *slot = Some(BackendReport {
             financial_submissions: self.financial_submissions.clone(),
-            delivery_transport: self.delivery_transport.clone(),
             data: {
                 let mut data = serde_json::json!({"schema":"cec-wallet-runtime-report-v1",
             "observation_only":self.observation_scope.is_some(),
@@ -1455,25 +1024,6 @@ impl RuntimeBackend {
             "completed_native_turns":self.replay_turns,"completed_native_turn_evictions":self.replay_evictions,
             "receipt_authentication_only_ns":null,"receipt_authentication_only_ns_reason":"WalletV2 combines genuine authentication and coherent private receipt commit; combined duration is traced",
             "open_bootstrap_ns":null,"open_bootstrap_ns_reason":"startup occurs before this retained backend owns the selected wallet"});
-                let delivery = serde_json::json!({"selected_original_release_only":self.selected_release_scope.is_some(),"released_delivery_only":self.delivery_scope.is_some(),
-                "selected_original_scope":self.selected_release_scope.map(|scope| serde_json::json!({
-                    "network_id_hex":hex::encode(scope.delivery.network_id),"profile_id_hex":hex::encode(scope.delivery.profile_id),
-                    "wallet_id_hex":hex::encode(scope.delivery.wallet_id),"command_id":hex::encode(scope.delivery.local_command),
-                    "transaction_id_hex":hex::encode(scope.delivery.transaction_id),"outbox_sha256":hex::encode(scope.delivery.outbox_sha256),
-                    "prepare_request_sha256":hex::encode(scope.prepare_request_sha256),"required_verified_height":scope.delivery.required_verified_height})),
-                "selected_recipient_observation_only":self.selected_recipient_transactions.is_some(),
-                "selected_recipient_transaction_count":self.selected_recipient_transactions.as_ref().map(Vec::len),
-                "released_delivery_authority_refusals":self.delivery_refusals,
-                "released_delivery_stop_reason":self.delivery_stop_reason,
-                "released_delivery_attempts":self.financial_submissions.load(Ordering::Acquire),
-                "released_delivery_retryable_results":self.delivery_retryable_results,
-                "released_delivery_last_submission_class":self.delivery_last_submission_class,
-                "released_delivery_submissions":self.delivery_transport.lock().ok().map(|records| records.clone()),
-                "released_delivery_submission_bound":64,
-                "released_delivery_submission_overflow":self.financial_submissions.load(Ordering::Acquire)>64});
-                data.as_object_mut()
-                    .unwrap()
-                    .extend(delivery.as_object().unwrap().clone());
                 data
             },
         });
@@ -1651,15 +1201,8 @@ impl RuntimeBackend {
         let sync_ticket = hash.finalize().into();
         let mut backend = Self {
             swap_clock_uncertainty: None,
-            selected_release_scope: None,
             selected_recipient_transactions: None,
             observation_scope: None,
-            delivery_scope: None,
-            delivery_refusals: 0,
-            delivery_stop_reason: None,
-            delivery_transport: Arc::new(Mutex::new(VecDeque::new())),
-            delivery_retryable_results: 0,
-            delivery_last_submission_class: None,
             observation_refusals: 0,
             financial_commands_started: 0,
             address_allocation_invocations: 0,
@@ -1667,12 +1210,6 @@ impl RuntimeBackend {
             wallet,
             view,
             crypto,
-            #[cfg(test)]
-            turn_gate: None,
-            #[cfg(test)]
-            proof_gate: None,
-            #[cfg(test)]
-            export_gate: None,
             proof_pool: Arc::new(
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(2)
@@ -1696,7 +1233,6 @@ impl RuntimeBackend {
             verified_target: None,
             scan: None,
             background_progress: false,
-            pending_selection: None,
             exports: BTreeMap::new(),
             export_cancel: Arc::new(AtomicBool::new(false)),
             export_inflight: false,
@@ -1902,7 +1438,7 @@ impl RuntimeBackend {
             }
         }
         let mut row = CommandRow {
-            released: association.kind != AssociationKind::Prepare,
+            released: true,
             association,
             payload_hash,
             intent,
@@ -2079,8 +1615,7 @@ impl RuntimeBackend {
     // attempted ineligible rows, and is durably retained independently of the
     // active command scheduling cursor. No terminal-history enumeration.
     fn discover_recovery(&mut self) -> Result<(), ActorError> {
-        if self.pending_selection.is_some()
-            || self.meta.paused
+        if self.meta.paused
             || !self.meta.policy.enabled
             || self.meta.active >= MAX_ACTIVE
             || self.clock()? < self.meta.discovery_after_ms
@@ -2115,8 +1650,6 @@ impl RuntimeBackend {
                 schema: SCHEMA.into(),
                 local_id: local,
                 kind: AssociationKind::Recover,
-                address: None,
-                amount: None,
                 original: Some(original),
             })?;
             if response.status == ResponseStatus::Refused {
@@ -2385,8 +1918,7 @@ impl RuntimeBackend {
                 pool,
                 clock: Arc::new(
                     JobClock::new(self.report_origin)
-                        .with_submission_counter(self.financial_submissions.clone())
-                        .with_delivery(self.delivery_scope, self.delivery_transport.clone()),
+                        .with_submission_counter(self.financial_submissions.clone()),
                 ),
             },
         );
@@ -2415,7 +1947,6 @@ impl RuntimeBackend {
             }
         };
         if finished {
-            self.pending_selection = None;
             self.view = self
                 .wallet
                 .commit_runtime_replay(scan, &self.config.genesis, &self.config.public_pages)
@@ -2577,8 +2108,7 @@ impl RuntimeBackend {
                 });
         // Selected-100 scopes expose only exact command/receipt observations.
         // General History paging can include foreign commands and is refused.
-        let foreign_history = (self.selected_release_scope.is_some()
-            || self.selected_recipient_transactions.is_some())
+        let foreign_history = self.selected_recipient_transactions.is_some()
             && matches!(&command, TypedRuntimeCommand::History { .. });
         let foreign_recipient = self
             .selected_recipient_transactions
@@ -2587,33 +2117,22 @@ impl RuntimeBackend {
                 matches!(&command, TypedRuntimeCommand::ReceivedSpendability { tx_id_hex }
                 if !transaction_id(tx_id_hex).is_ok_and(|tx| txs.contains(&tx)))
             });
-        let selected_release = self.selected_release_scope.is_some_and(|scope| {
-            matches!(&command, TypedRuntimeCommand::Release { command_id }
-                if local_id(command_id).is_ok_and(|id| id == scope.delivery.local_command))
-        });
         if self
             .restricted_observation()
             .is_some_and(|scope| !scope.permits(&command))
-            && !selected_release
             && !selected_recipient_query
             || foreign_history
             || foreign_recipient
         {
-            let refusals = if self.delivery_scope.is_some() {
-                &mut self.delivery_refusals
-            } else {
-                &mut self.observation_refusals
-            };
-            *refusals = refusals.checked_add(1).ok_or(ActorError::Counter)?;
+            self.observation_refusals = self
+                .observation_refusals
+                .checked_add(1)
+                .ok_or(ActorError::Counter)?;
             return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
         }
         if matches!(
             &command,
-            TypedRuntimeCommand::Prepare { .. }
-                | TypedRuntimeCommand::SwapPrepare { .. }
-                | TypedRuntimeCommand::Send { .. }
-                | TypedRuntimeCommand::Recover { .. }
-                | TypedRuntimeCommand::Release { .. }
+            TypedRuntimeCommand::SwapPrepare { .. } | TypedRuntimeCommand::Recover { .. }
         ) {
             self.financial_commands_started = self
                 .financial_commands_started
@@ -2859,40 +2378,6 @@ impl RuntimeBackend {
                 Ok(RuntimeResponse::new(ResponseStatus::Accepted))
             }
             TypedRuntimeCommand::Export { command_id, path } => self.admit_export(command_id, path),
-            TypedRuntimeCommand::Send {
-                command_id,
-                address,
-                amount,
-            } => {
-                if PaymentRequest::from_address(&address, &self.meta.network, amount).is_err() {
-                    return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused));
-                }
-                self.admit(Association {
-                    schema: SCHEMA.into(),
-                    local_id: local_id(&command_id)?,
-                    kind: AssociationKind::Send,
-                    address: Some(address),
-                    amount: Some(amount),
-                    original: None,
-                })
-            }
-            TypedRuntimeCommand::Prepare {
-                command_id,
-                address,
-                amount,
-            } => {
-                if PaymentRequest::from_address(&address, &self.meta.network, amount).is_err() {
-                    return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused));
-                }
-                self.admit(Association {
-                    schema: SCHEMA.into(),
-                    local_id: local_id(&command_id)?,
-                    kind: AssociationKind::Prepare,
-                    address: Some(address),
-                    amount: Some(amount),
-                    original: None,
-                })
-            }
             TypedRuntimeCommand::Recover {
                 command_id,
                 original_tx_id_hex,
@@ -2900,25 +2385,8 @@ impl RuntimeBackend {
                 schema: SCHEMA.into(),
                 local_id: local_id(&command_id)?,
                 kind: AssociationKind::Recover,
-                address: None,
-                amount: None,
                 original: Some(transaction_id(&original_tx_id_hex)?),
             }),
-            TypedRuntimeCommand::Release { command_id } => {
-                if self.scan.is_some() {
-                    return Ok(deferred());
-                }
-                if let Some(scope) = self.selected_release_scope {
-                    self.validate_selected_original(scope)?;
-                }
-                let id = self.id(&command_id)?;
-                let Some(mut row) = self.row(&id)? else {
-                    return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused));
-                };
-                row.released = true;
-                self.persist(Some(&row), false, false)?;
-                self.response_for_row(&row, false)
-            }
             TypedRuntimeCommand::Stop => Ok(RuntimeResponse::refused(ResponseCode::WrongLane)),
         }
     }
@@ -2927,19 +2395,7 @@ impl Backend for RuntimeBackend {
     fn take_background_progress(&mut self) -> bool {
         std::mem::take(&mut self.background_progress)
     }
-    #[cfg(test)]
-    fn before_actor_turn(&mut self) -> Result<(), ActorError> {
-        if let Some(gate) = &self.turn_gate {
-            if gate.turn_armed.swap(false, Ordering::AcqRel) {
-                gate.block(1).map_err(|_| ActorError::Backend)?;
-            }
-        }
-        Ok(())
-    }
-    #[cfg(test)]
-    fn proof_delivery_observer(job: &NativeProofJob) -> Option<Arc<AtomicBool>> {
-        job.gate.as_ref().map(|g| g.delivered.clone())
-    }
+
     type ProofJob = NativeProofJob;
     type NetworkJob = NativeNetworkJob;
     type ProofResult = NativeProofResult;
@@ -3018,10 +2474,7 @@ impl Backend for RuntimeBackend {
 
     fn prove(job: NativeProofJob) -> Result<NativeProofResult, WorkerError> {
         let _clock = JobClockGuard::start(job.clock.clone());
-        #[cfg(test)]
-        if let Some(gate) = &job.gate {
-            gate.block(1)?;
-        }
+
         let result = job
             .pool
             .install(|| match job.intent {
@@ -3031,10 +2484,7 @@ impl Backend for RuntimeBackend {
                 NativeProofIntent::Swap(p) => p.prove(&job.crypto).map(NativeProofResult::Swap),
             })
             .map_err(|_| WorkerError::Failed);
-        #[cfg(test)]
-        if let Some(gate) = &job.gate {
-            gate.block(2)?;
-        }
+
         result
     }
     fn network(job: NativeNetworkJob) -> Result<NativeNetworkResult, WorkerError> {
@@ -3155,29 +2605,12 @@ impl Backend for RuntimeBackend {
             }
 
             NativeNetworkJob::Export {
-                #[cfg(test)]
-                gate,
                 snapshot,
                 path,
                 cancel,
                 timeout,
                 ..
             } => {
-                #[cfg(test)]
-                let mut snapshot = snapshot;
-                #[cfg(test)]
-                if let Some(gate) = gate {
-                    *gate.census.lock().map_err(|_| WorkerError::Failed)? = Some(
-                        snapshot
-                            .runtime_fixture_census()
-                            .map_err(|_| WorkerError::Failed)?,
-                    );
-                    snapshot.runtime_fixture_stream_hook(Arc::new(move |path, written| {
-                        *gate.partial.lock().map_err(|_| WalletError::Busy)? =
-                            Some((path.to_path_buf(), written));
-                        gate.block(1).map_err(|_| WalletError::Busy)
-                    }));
-                }
                 let deadline = Instant::now()
                     .checked_add(timeout)
                     .ok_or(WorkerError::Failed)?;
@@ -3187,7 +2620,6 @@ impl Backend for RuntimeBackend {
                     .map_err(|_| WorkerError::Failed)
             }
             NativeNetworkJob::Outbox {
-                delivery_scope,
                 ticket,
                 submit,
                 tx,
@@ -3197,52 +2629,12 @@ impl Backend for RuntimeBackend {
                 config,
                 ..
             } => {
-                if delivery_scope != clock.delivery_scope {
-                    return Err(WorkerError::Failed);
-                }
-                if let Some(scope) = clock.delivery_scope {
-                    let context = config.genesis.ledger().context();
-                    if recovery
-                        || ticket.id != scope.intent()
-                        || (context.network, context.profile)
-                            != (scope.network_id, scope.profile_id)
-                        || tx != scope.transaction_id
-                        || if submit {
-                            !scope.permits_bytes(tx, &bytes)
-                        } else {
-                            !bytes.is_empty()
-                        }
-                    {
-                        return Err(WorkerError::Failed);
-                    }
-                }
                 let deadline = Instant::now()
                     .checked_add(config.job_timeout)
                     .ok_or(WorkerError::Failed)?;
                 let submit_invoked_ns = submit.then(|| clock.offset()).filter(|n| *n != 0);
-                let mut attempt = None;
                 let response = if submit {
-                    if let Some(records) = &clock.delivery_transport {
-                        let mut records = records.lock().map_err(|_| WorkerError::Failed)?;
-                        let sequence = clock
-                            .financial_submissions
-                            .fetch_add(1, Ordering::AcqRel)
-                            .checked_add(1)
-                            .ok_or(WorkerError::Failed)?;
-                        if records.len() == 64 {
-                            records.pop_front();
-                        }
-                        records.push_back(DeliveryTransportObservation {
-                            attempt: sequence,
-                            offset_ns: clock.offset(),
-                            transaction_id_hex: hex::encode(tx),
-                            outbox_sha256: hex::encode(Sha256::digest(&bytes)),
-                            response_class: "TRANSPORT_PENDING",
-                        });
-                        attempt = Some(sequence);
-                    } else {
-                        clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
-                    }
+                    clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
                     let request = if recovery {
                         Request::SubmitRecovery {
                             payment_b64: cec_api::encode(&bytes),
@@ -3289,29 +2681,6 @@ impl Backend for RuntimeBackend {
                 });
                 if submission_class == "ADMISSION_RESPONSE" && !admission_reported {
                     submission_class = "NODE_RESPONSE_MISMATCH";
-                }
-                if let (Some(records), Some(sequence)) = (&clock.delivery_transport, attempt) {
-                    let mut records = records.lock().map_err(|_| WorkerError::Failed)?;
-                    let record = records
-                        .iter_mut()
-                        .find(|record| record.attempt == sequence)
-                        .ok_or(WorkerError::Failed)?;
-                    record.response_class = submission_class;
-                }
-                if delivery_scope.is_some()
-                    && matches!(
-                        submission_class,
-                        "NODE_REFUSED" | "NODE_ALREADY_CHECKPOINTED" | "NODE_RESPONSE_MISMATCH"
-                    )
-                {
-                    return Ok(NativeNetworkResult::Outbox {
-                        tx,
-                        submission_class,
-                        admission_reported,
-                        submit_invoked_ns,
-                        admission_reported_ns: None,
-                        receipt: None,
-                    });
                 }
                 if Instant::now() >= deadline {
                     return Err(WorkerError::Failed);
@@ -3666,8 +3035,6 @@ impl RuntimeBackend {
             return Ok(Some(WorkJob::Network {
                 ticket,
                 job: NativeNetworkJob::Export {
-                    #[cfg(test)]
-                    gate: self.export_gate.clone(),
                     clock: self
                         .flights
                         .get(&id)
@@ -3739,10 +3106,8 @@ mod tests {
         Association {
             schema: SCHEMA.into(),
             local_id: [4; 16],
-            kind: AssociationKind::Prepare,
-            address: Some("fixture-address".into()),
-            amount: Some(100),
-            original: None,
+            kind: AssociationKind::Recover,
+            original: Some([9; 32]),
         }
     }
     fn command() -> CommandRow {
@@ -3769,8 +3134,6 @@ mod tests {
         let mut row = command();
         row.association.kind = AssociationKind::Recover;
         row.association.original = Some([9; 32]);
-        row.association.address = None;
-        row.association.amount = None;
         row.payload_hash = association_hash(&row.association).unwrap();
         assert!(row.check(&meta()).is_ok());
         assert!(queued_precharge_shape(&row, false));
@@ -3816,14 +3179,14 @@ mod tests {
         );
     }
     #[test]
-    fn retained_payload_cannot_change_amount_or_kind_under_same_id() {
+    fn retained_recovery_payload_cannot_change_original_under_same_id() {
         let m = meta();
         let mut row = command();
         assert!(row.check(&m).is_ok());
-        row.association.amount = Some(101);
+        row.association.original = Some([10; 32]);
         assert!(row.check(&m).is_err());
         row = command();
-        row.association.kind = AssociationKind::Send;
+        row.association.original = None;
         assert!(row.check(&m).is_err());
     }
     #[test]
@@ -3836,7 +3199,7 @@ mod tests {
         let duplicate = raw.replacen("{", "{\"generation\":0,", 1);
         assert!(decode::<CommandRow>(duplicate.as_bytes()).is_err());
         let mut row = command();
-        row.association.amount = Some(0);
+        row.association.original = None;
         row.payload_hash = association_hash(&row.association).unwrap();
         assert!(row.check(&meta()).is_err());
     }
@@ -4006,15 +3369,13 @@ mod tests {
     fn recovery_command() -> CommandRow {
         let mut row = command();
         row.association.kind = AssociationKind::Recover;
-        row.association.address = None;
-        row.association.amount = None;
         row.association.original = Some([9; 32]);
         row.released = true;
         row.payload_hash = association_hash(&row.association).unwrap();
         row
     }
     #[test]
-    fn queued_reason_codec_is_closed_bound_and_preserves_legacy_command_bytes() {
+    fn queued_reason_codec_is_closed_bound_and_preserves_retained_command_bytes() {
         let row = recovery_command();
         row.check(&meta()).unwrap();
         let prior = encode(&row).unwrap();
@@ -4528,10 +3889,7 @@ impl RuntimeBackend {
             self.discover_recovery()?;
         }
         let candidate = if pool == Pool::Proof {
-            match self.pending_selection.take() {
-                Some(id) => self.row(&id)?,
-                None => self.next_row(pool)?,
-            }
+            self.next_row(pool)?
         } else {
             self.next_row(pool)?
         };
@@ -4592,26 +3950,10 @@ impl RuntimeBackend {
                             original,
                         )
                     } else {
-                        let request = PaymentRequest::from_address(
-                            row.association
-                                .address
-                                .as_deref()
-                                .ok_or(ActorError::Backend)?,
-                            &self.meta.network,
-                            row.association.amount.ok_or(ActorError::Backend)?,
-                        )
-                        .map_err(wallet_error)?;
-                        self.wallet
-                            .select_payment(&mut self.view, row.intent, &request)
+                        return Err(ActorError::Backend);
                     };
                     let selected = match selected {
                         Ok(selected) => selected,
-                        Err(WalletError::NotSynchronized)
-                            if self.wallet.selection_pending(&row.intent) =>
-                        {
-                            self.pending_selection = Some(row.intent);
-                            return Ok(None);
-                        }
                         Err(error) if retryable(&error) => {
                             self.backoff_selection_error(&mut row, &error)?;
                             return Ok(None);
@@ -4701,8 +4043,6 @@ impl RuntimeBackend {
             Ok(Some(WorkJob::Proof {
                 ticket,
                 job: NativeProofJob {
-                    #[cfg(test)]
-                    gate: self.proof_gate.clone(),
                     pool: self.proof_pool.clone(),
                     clock: self
                         .flights
@@ -4736,7 +4076,6 @@ impl RuntimeBackend {
             Ok(Some(WorkJob::Network {
                 ticket,
                 job: NativeNetworkJob::Outbox {
-                    delivery_scope: None,
                     clock: self
                         .flights
                         .get(&ticket.id)
@@ -4757,144 +4096,9 @@ impl RuntimeBackend {
 
     fn select_observation(
         &mut self,
-        scope: ObservationScope,
+        _scope: ObservationScope,
     ) -> Result<Option<WorkJob<NativeProofJob, NativeNetworkJob>>, ActorError> {
-        let Some(local) = scope.local_command else {
-            return Ok(None);
-        };
-        let intent = self.id(&hex::encode(local))?;
-        let mut row = self.row(&intent)?.ok_or(ActorError::Backend)?;
-        if row.tx != Some(scope.tx) || row.association.original.is_some() {
-            return Err(ActorError::Backend);
-        }
-        if !row.released {
-            if self.selected_release_scope.is_some() {
-                return Ok(None);
-            }
-            return Err(ActorError::Backend);
-        }
-        if let Some(selected) = self.selected_release_scope {
-            self.validate_selected_original(selected)?;
-        }
-        if matches!(row.stage, Stage::CheckpointIncluded | Stage::Spendable)
-            || self.flights.contains_key(&intent)
-            || row.retry_after_ms > self.clock()?
-        {
-            return Ok(None);
-        }
-        // Genuine checkpoint inclusion is an observation commit. It is never a
-        // local timeout/ACK shortcut or permission to reserve another payment.
-        if self
-            .view
-            .applied(&scope.tx)
-            .map_err(|_| ActorError::Backend)?
-            .is_some()
-        {
-            let checked = self
-                .wallet
-                .inspect_inclusion(&self.crypto, &mut self.view, scope.tx)
-                .map_err(wallet_error)?;
-            self.wallet.apply_inclusion(checked).map_err(wallet_error)?;
-            self.wallet
-                .refresh_view(&mut self.view)
-                .map_err(wallet_error)?;
-            row.stage = Stage::CheckpointIncluded;
-            self.retire_runtime(&row)?;
-            self.phase(row.intent, "checkpoint_included_durable");
-            return Ok(None);
-        }
-        if row.stage == Stage::AuthenticatedFinal {
-            // Receipt authentication is durable, but checkpoint visibility can
-            // arrive in a later genuinely verified suffix. Retain the exact
-            // intent and wait for sync without another receipt or submission.
-            return Ok(None);
-        }
-        if row.stage != Stage::Outbox {
-            return Err(ActorError::Backend);
-        }
-        let bytes = if let Some(delivery) = self.delivery_scope {
-            if self.financial_submissions.load(Ordering::Acquire) >= 64 {
-                self.delivery_stop_reason = Some("SUBMISSION_BOUND_REACHED");
-            }
-            if self.meta.paused {
-                self.delivery_stop_reason = Some("SCHEDULER_PAUSED");
-            }
-            let (status, _, _) = self.wallet.runtime_status().map_err(wallet_error)?;
-            if status.seed_only_guard || status.contradiction_guard {
-                self.delivery_stop_reason = Some("WALLET_GUARDED");
-            }
-            if self.view.height() < delivery.required_verified_height
-                || status.private_floor.as_ref().map(|floor| floor.height)
-                    != Some(self.view.height())
-                || status.synchronizing
-                || self.sync_inflight
-                || self.sync_requested
-            {
-                return Ok(None);
-            }
-            if self.delivery_stop_reason.is_some() {
-                Zeroizing::new(Vec::new())
-            } else {
-                // Preserve native guard, accepted-root, input/lock, retry and proof
-                // validation on every attempt; no replacement or reproof path.
-                let submission =
-                    match self
-                        .wallet
-                        .selected_outbox(&self.crypto, &mut self.view, intent)
-                    {
-                        Ok(submission) => submission,
-                        Err(error) if retryable(&error) => {
-                            if matches!(
-                                error,
-                                WalletError::RecoveryGuarded
-                                    | WalletError::TerminalOperation
-                                    | WalletError::UnknownOperation
-                            ) {
-                                self.delivery_stop_reason = Some("OUTBOX_RETRY_GUARDED");
-                            } else {
-                                self.backoff(&mut row)?;
-                            }
-                            return Ok(None);
-                        }
-                        Err(error) => return Err(wallet_error(error)),
-                    };
-                if !delivery.permits_bytes(*submission.tx_id(), submission.bytes()) {
-                    return Err(ActorError::Backend);
-                }
-                Zeroizing::new(submission.bytes().to_vec())
-            }
-        } else {
-            Zeroizing::new(Vec::new())
-        };
-        let ticket = self.flight(&mut row, Pool::Network)?;
-        let address = self.endpoint();
-        self.phase(
-            row.intent,
-            if self.delivery_scope.is_some() {
-                "released_delivery_outbox_selected"
-            } else {
-                "observation_receipt_query_selected"
-            },
-        );
-        Ok(Some(WorkJob::Network {
-            ticket,
-            job: NativeNetworkJob::Outbox {
-                delivery_scope: self.delivery_scope,
-                clock: self
-                    .flights
-                    .get(&intent)
-                    .ok_or(ActorError::Backend)?
-                    .clock
-                    .clone(),
-                submit: self.delivery_scope.is_some() && !bytes.is_empty(),
-                ticket,
-                tx: scope.tx,
-                bytes,
-                recovery: false,
-                address,
-                config: self.config.clone(),
-            },
-        }))
+        Ok(None)
     }
 }
 
@@ -4915,7 +4119,7 @@ impl RuntimeBackend {
                 )
                 || scope.local_command.is_some_and(|local| {
                     self.id(&hex::encode(local)).is_ok_and(|id| id == ticket.id)
-                }) && matches!(&result, WorkerResult::Network(Ok(NativeNetworkResult::Outbox { tx, submit_invoked_ns, admission_reported, .. })) if *tx == scope.tx && (self.delivery_scope.is_some() || (submit_invoked_ns.is_none() && !admission_reported)))
+                }) && matches!(&result, WorkerResult::Network(Ok(NativeNetworkResult::Outbox { tx, submit_invoked_ns, admission_reported, .. })) if *tx == scope.tx && (submit_invoked_ns.is_none() && !admission_reported))
                 || scope.local_command.is_some_and(|local| {
                     self.id(&hex::encode(local)).is_ok_and(|id| id == ticket.id)
                 }) && matches!(&result, WorkerResult::Network(Err(_)));
@@ -5172,23 +4376,6 @@ impl RuntimeBackend {
                     admission_reported_ns,
                     receipt,
                 })) => {
-                    if self.delivery_scope.is_some() {
-                        if submission_class != "NOT_SUBMITTED" {
-                            self.delivery_last_submission_class = Some(submission_class);
-                        }
-                        if matches!(
-                            submission_class,
-                            "NODE_REFUSED" | "NODE_ALREADY_CHECKPOINTED" | "NODE_RESPONSE_MISMATCH"
-                        ) {
-                            self.delivery_stop_reason = Some(submission_class);
-                        } else if matches!(submission_class, "TRANSPORT_UNKNOWN" | "NODE_RETRYABLE")
-                        {
-                            self.delivery_retryable_results = self
-                                .delivery_retryable_results
-                                .checked_add(1)
-                                .ok_or(ActorError::Counter)?;
-                        }
-                    }
                     if let Some(offset_ns) = submit_invoked_ns {
                         self.record_stage(serde_json::json!({"id_hex":hex::encode(row.intent),"phase":"network_submit_invoked","local_command_id_hex":hex::encode(row.association.local_id),"offset_ns":offset_ns}));
                     }
@@ -5286,8 +4473,6 @@ impl RuntimeBackend {
         Ok(Some(WorkJob::Proof {
             ticket,
             job: NativeProofJob {
-                #[cfg(test)]
-                gate: self.proof_gate.clone(),
                 pool: self.proof_pool.clone(),
                 intent: NativeProofIntent::Swap(intent),
                 crypto: self.crypto.clone(),

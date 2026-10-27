@@ -25,7 +25,7 @@ use cec_abci::{
     joint_head::{Context as JointContext, OpenedJointHead},
 };
 use cec_core::Id;
-use cec_crypto::{ProfileArtifacts, pndr_contacts::RequestContext};
+use cec_crypto::pndr_contacts::RequestContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -38,7 +38,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub const SCHEMA: &str = "cec-pndr-owner-runtime-v1";
+pub const SCHEMA: &str = "cec-pndr-owner-runtime-v2";
 pub(crate) const RESTORE_INCOMPLETE_MARKER: &str = "pndr-restore-incomplete";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -294,13 +294,12 @@ impl CheckedLocalSelection {
         };
         let payment = Zeroizing::new(cec_api::decode(
             payment_b64,
-            cec_crypto::pndr_public::T_LEN,
+            cec_nam::operation::MAX_CANDIDATE,
         )?);
-        if payment.len() != cec_crypto::pndr_public::T_LEN {
-            return Err(cec_api::Code::Malformed);
-        }
+        let candidate = cec_nam::operation::Candidate::decode(&payment)
+            .map_err(|_| cec_api::Code::Malformed)?;
         let expected = serde_json::json!({
-            "tx_id_hex":hex::encode(cec_crypto::pndr_public::transaction_id(&payment)),
+            "tx_id_hex":hex::encode(candidate.identity().map_err(|_| cec_api::Code::Malformed)?),
             "status":"PENDING_UNKNOWN"
         });
         if response.clone().into_result()? != expected {
@@ -345,6 +344,8 @@ pub struct ServiceSettings {
     pub current_local_plan: Option<PinnedFile>,
     pub endpoint_root: PathBuf,
     pub enrollment: PinnedFile,
+    /// Independently protected incoming receiving arrangement, separate from the onward route.
+    pub receive_enrollment: PinnedFile,
     pub writer_context: PinnedFile,
     pub original: PinnedFile,
     /// Original-kit authenticated replacement authority, never a current route
@@ -361,8 +362,8 @@ pub struct ServiceSettings {
     pub archive_verifier: PinnedFile,
     pub envelope_worker: PinnedFile,
     pub provider_worker: PinnedFile,
-    /// Explicit maintained reader for current replacement directories. The
-    /// original kit's provider worker pin remains immutable.
+    /// Explicit maintained reader for current replacement directories or the
+    /// exact NAM own-receive arrangement. The enrolled provider pin remains immutable.
     #[serde(default)]
     pub current_discovery_worker: Option<PinnedFile>,
     pub required_until: u64,
@@ -414,6 +415,8 @@ pub struct OwnerRuntimeConfig {
     pub own_contact_root_hex: String,
     pub own_change_root_hex: String,
     pub engine_genesis: PinnedFile,
+    /// Independently reviewed current proof material and complete initialization pins.
+    pub profile_directory: PathBuf,
     pub history_helper: PinnedFile,
     pub history_blocks: PathBuf,
     pub public_pages: PathBuf,
@@ -698,6 +701,18 @@ impl OwnerRuntimeHandle {
             profile: id(&config.expected.profile_hex)?,
             genesis: id(&config.expected.genesis_hex)?,
         };
+        if !config.profile_directory.is_absolute()
+            || !config.profile_directory.is_dir()
+            || config
+                .profile_directory
+                .canonicalize()
+                .map_err(|_| Error::ArtifactPin)?
+                != config.profile_directory
+        {
+            return Err(Error::ArtifactPin);
+        }
+        let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory)
+            .map_err(|_| Error::ArtifactPin)?;
         let genesis = {
             let startup = Instant::now() + Duration::from_secs(config.startup_timeout_seconds);
             let deadline = parent.map_or(startup, |parent| parent.min(startup));
@@ -708,34 +723,37 @@ impl OwnerRuntimeHandle {
             if let ReleaseSettings::Local { authorization, .. } = &config.release {
                 let raw =
                     authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
-                ApplicationGenesis::load_pndr_local_candidate_with_cancel(
+                ApplicationGenesis::load_nam_local_with_cancel(
                     &helper.path,
                     &config.engine_genesis.path,
                     engine_sha,
                     expected_context.config,
-                    ProfileArtifacts::embedded(),
+                    profile.artifacts(),
+                    profile.trust(),
                     &raw,
                     Arc::new(AtomicBool::new(false)),
                     deadline,
                 )
             } else {
-                ApplicationGenesis::load_pndr_evaluation_with_cancel(
+                ApplicationGenesis::load_nam_with_cancel(
                     &helper.path,
                     &config.engine_genesis.path,
                     engine_sha,
                     expected_context.config,
-                    ProfileArtifacts::embedded(),
+                    profile.artifacts(),
+                    profile.trust(),
                     Arc::new(AtomicBool::new(false)),
                     deadline,
                 )
             }
             #[cfg(not(feature = "pndr-local-network-candidate"))]
-            ApplicationGenesis::load_pndr_evaluation_with_cancel(
+            ApplicationGenesis::load_nam_with_cancel(
                 &helper.path,
                 &config.engine_genesis.path,
                 engine_sha,
                 expected_context.config,
-                ProfileArtifacts::embedded(),
+                profile.artifacts(),
+                profile.trust(),
                 Arc::new(AtomicBool::new(false)),
                 deadline,
             )
@@ -770,12 +788,17 @@ impl OwnerRuntimeHandle {
         };
         let service = config.services;
         if service.enrollment.path != service.endpoint_root.join("enrollment")
+            || service.receive_enrollment.path
+                != service.endpoint_root.join("own-receive-enrollment")
             || !service.writer_context.path.starts_with(&config.owner_root)
         {
             return Err(Error::Configuration);
         }
         service.enrollment.private_bytes(16384)?;
+        service.receive_enrollment.private_bytes(16384)?;
         service.writer_context.private_bytes(40)?;
+        let replacement_discovery =
+            service.replacement_bootstrap.is_some() && service.current_discovery_worker.is_some();
         let services = Arc::new(
             PndrOwnerServices::new(
                 OwnerServiceConfig {
@@ -789,6 +812,7 @@ impl OwnerRuntimeHandle {
                         .transpose()?,
                     recovery_backend: service.recovery_backend.private_path(16384)?,
                     endpoint_root: service.endpoint_root,
+                    receive_enrollment: service.receive_enrollment.path,
                     writer_context: service.writer_context.path,
                     clock: service.clock,
                     recipient_key_cipher: service.recipient_key_cipher.private_path(65536)?,
@@ -799,7 +823,7 @@ impl OwnerRuntimeHandle {
                     archive_verifier: service.archive_verifier.worker()?,
                     envelope_worker: service.envelope_worker.worker()?,
                     provider_worker: service.provider_worker.worker()?,
-                    directory_floor: service.current_discovery_worker.as_ref().map(|_| {
+                    directory_floor: replacement_discovery.then(|| {
                         config
                             .keyring_directory
                             .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
@@ -1141,12 +1165,29 @@ mod archive_codec_settings_tests {
         };
         // Transport scheduling fixture only: these bytes are never submitted
         // to a native node or represented as a cryptographically valid payment.
-        let payment = vec![0; cec_crypto::pndr_public::T_LEN];
+        let candidate = cec_nam::operation::Candidate {
+            body: cec_nam::operation::Body {
+                context: cec_nam::operation::Context {
+                    bootstrap: [1; 32],
+                    genesis: [2; 32],
+                    proof: [3; 32],
+                    policy: [4; 32],
+                },
+                kind: cec_nam::operation::Kind::Transfer,
+                root: cec_nam::note::FieldBytes::new([1; 32]).unwrap(),
+                nullifiers: vec![cec_nam::note::FieldBytes::new([2; 32]).unwrap()],
+                outputs: vec![cec_nam::note::FieldBytes::new([3; 32]).unwrap()],
+                fee: 0,
+            },
+            proof: vec![1],
+            signature: None,
+        };
+        let payment = candidate.encode().unwrap();
         let request = cec_api::Request::SubmitPayment {
             payment_b64: cec_api::encode(&payment),
         };
         let response = cec_api::Response::success(serde_json::json!({
-            "tx_id_hex":hex::encode(cec_crypto::pndr_public::transaction_id(&payment)),
+            "tx_id_hex":hex::encode(candidate.identity().unwrap()),
             "status":"PENDING_UNKNOWN"
         }));
         let events = Arc::new(Mutex::new(Vec::new()));

@@ -13,7 +13,7 @@ use cec_abci::{
     joint_head::{Context, OpenedJointHead},
 };
 use cec_core::Id;
-use cec_crypto::{PaymentContext, RootMembership};
+use cec_nam::proof::Verifier;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,6 +43,16 @@ struct FreshInitialization<'a> {
     engine_genesis: Id,
 }
 
+// The current note importer is a compile-time capability. Missing it cannot
+// create a partially funded wallet or select an alternative monetary reader.
+fn require_nam_import() -> Result<()> {
+    if cfg!(feature = "pndr-note-import-candidate") {
+        Ok(())
+    } else {
+        Err(WalletError::Network)
+    }
+}
+
 /// Direct current initialization binds a fresh encrypted setup seed and the
 /// native public history in one protected Joint selection.
 pub(crate) fn create_fresh(
@@ -53,15 +63,7 @@ pub(crate) fn create_fresh(
     paths: &HistoryPaths<'_>,
     end_height: u64,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
-    create_fresh_inner(
-        wallet_dir,
-        keyring_dir,
-        seed,
-        genesis,
-        paths,
-        end_height,
-        false,
-    )
+    create_fresh_inner(wallet_dir, keyring_dir, seed, genesis, paths, end_height)
 }
 
 /// Resume the exact initial enrollment after a lost setup reply or interrupted
@@ -75,15 +77,13 @@ pub(crate) fn create_or_resume_fresh_enrollment(
     paths: &HistoryPaths<'_>,
     end_height: u64,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
+    require_nam_import()?;
     if end_height > i64::MAX as u64 {
         return Err(WalletError::Limit);
     }
 
     let descriptor = genesis.ledger().descriptor();
-    if !descriptor.is_pndr_public_candidate()
-        || descriptor.recovery_enabled()
-        || descriptor.swaps_enabled()
-        || genesis.ledger().height() != 0
+    if descriptor.recovery_enabled() || descriptor.swaps_enabled() || genesis.ledger().height() != 0
     {
         return Err(WalletError::Network);
     }
@@ -150,7 +150,7 @@ pub(crate) fn create_or_resume_fresh_enrollment(
             Ok((WalletV2::from_store(store), view))
         }
         Err(cec_abci::joint_head::Error::InitializationRequired) => {
-            let completed = incremental::bootstrap(
+            let mut completed = incremental::bootstrap(
                 genesis,
                 &head,
                 paths.pages,
@@ -171,6 +171,7 @@ pub(crate) fn create_or_resume_fresh_enrollment(
                 store
             };
             store.begin_initial_scan()?;
+            stage_nam_genesis_notes(&mut store, genesis, &mut completed)?;
             stage_public_effects(&mut store, genesis, completed, paths.pages)?;
             let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
                 .map_err(|_| WalletError::History)?;
@@ -191,20 +192,11 @@ pub(crate) fn create_fresh_local_network(
     paths: &HistoryPaths<'_>,
     end_height: u64,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
-    create_fresh_inner(
-        wallet_dir,
-        keyring_dir,
-        seed,
-        genesis,
-        paths,
-        end_height,
-        true,
-    )
+    create_fresh_inner(wallet_dir, keyring_dir, seed, genesis, paths, end_height)
 }
 
-/// Test-only adapter for genuine native completions with a legacy DATA layout.
-/// Uses the same candidate gate, genesis discovery and public effects staging as
-/// create_fresh_inner; no completion or selected-head check is substituted.
+/// Test-only adapter using the same current genesis discovery and public-effects
+/// staging as fresh owner enrollment. No selected-head check is substituted.
 #[cfg(all(
     test,
     feature = "local-fault-tests",
@@ -216,22 +208,16 @@ pub(crate) fn qualification_initialize_pndr(
     mut completed: CompletedReplay,
     pages: &Path,
 ) -> Result<WalletV2> {
+    require_nam_import()?;
     let descriptor = genesis.ledger().descriptor();
-    if !descriptor.is_pndr_public_candidate()
-        || descriptor.recovery_enabled()
-        || descriptor.swaps_enabled()
-        || genesis.ledger().height() != 0
+    if descriptor.recovery_enabled() || descriptor.swaps_enabled() || genesis.ledger().height() != 0
     {
         return Err(WalletError::Network);
     }
     store.begin_initial_scan()?;
-    let seed = store.seed_copy()?;
-    let sk = cec_crypto::SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
-        .map_err(|_| WalletError::Crypto)?;
-    let fvk = crate::retained_viewing_key(&sk);
-    let mut wallet = WalletV2::from_store(store);
-    wallet.stage_verified_genesis_notes(genesis, &mut completed, &fvk, 0)?;
-    stage_public_effects(&mut wallet.store, genesis, completed, pages)?;
+    stage_nam_genesis_notes(&mut store, genesis, &mut completed)?;
+    stage_public_effects(&mut store, genesis, completed, pages)?;
+    let wallet = WalletV2::from_store(store);
     VerifiedIncremental::restore(genesis, wallet.store.joint_head()?, pages)
         .map_err(|_| WalletError::History)?;
     Ok(wallet)
@@ -244,17 +230,14 @@ fn create_fresh_inner(
     genesis: &ApplicationGenesis,
     paths: &HistoryPaths<'_>,
     end_height: u64,
-    discover_genesis: bool,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
+    require_nam_import()?;
     if end_height > i64::MAX as u64 {
         return Err(WalletError::Limit);
     }
 
     let descriptor = genesis.ledger().descriptor();
-    if !descriptor.is_pndr_public_candidate()
-        || descriptor.recovery_enabled()
-        || descriptor.swaps_enabled()
-        || genesis.ledger().height() != 0
+    if descriptor.recovery_enabled() || descriptor.swaps_enabled() || genesis.ledger().height() != 0
     {
         return Err(WalletError::Network);
     }
@@ -311,14 +294,9 @@ fn create_fresh_inner(
     let engine = IndexedStore::stage_joint_fresh(&indexed, head)?;
     let mut store = WalletStore::stage_fresh(engine, *seed, genesis, [0; 11])?;
     store.begin_initial_scan()?;
-    if discover_genesis {
-        let sk = cec_crypto::SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
-            .map_err(|_| WalletError::Crypto)?;
-        let fvk = crate::retained_viewing_key(&sk);
-        let mut wallet = WalletV2::from_store(store);
-        wallet.stage_verified_genesis_notes(genesis, &mut completed, &fvk, 0)?;
-        store = wallet.store;
-    }
+    // Genesis allocations are current public initialization, not inserted balances.
+    // Discover all allocations actually owned by this current spending key.
+    stage_nam_genesis_notes(&mut store, genesis, &mut completed)?;
     stage_public_effects(&mut store, genesis, completed, paths.pages)?;
     let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
         .map_err(|_| WalletError::History)?;
@@ -441,6 +419,7 @@ pub(crate) fn create_native(
     end_height: u64,
     next_receiver: [u8; 11],
 ) -> Result<(WalletV2, VerifiedIncremental)> {
+    require_nam_import()?;
     if end_height > i64::MAX as u64 {
         return Err(WalletError::Limit);
     }
@@ -472,7 +451,7 @@ pub(crate) fn create_native(
         identity,
     )
     .map_err(|_| WalletError::JournalRollback)?;
-    let completed = incremental::bootstrap(
+    let mut completed = incremental::bootstrap(
         genesis,
         &head,
         paths.pages,
@@ -483,7 +462,7 @@ pub(crate) fn create_native(
     )
     .map_err(|_| WalletError::History)?;
     let mut engine = IndexedStore::stage_joint_fresh(&indexed, head)?;
-    let store = if engine.metadata()?.is_empty() {
+    let mut store = if engine.metadata()?.is_empty() {
         WalletStore::stage_fresh(engine, *seed, genesis, next_receiver)?
     } else {
         let mut store = WalletStore::from_joint_engine(engine)?;
@@ -494,7 +473,12 @@ pub(crate) fn create_native(
         }
         store
     };
-    WalletV2::initialize_current(store, genesis, completed, paths.pages)
+    store.begin_initial_scan()?;
+    stage_nam_genesis_notes(&mut store, genesis, &mut completed)?;
+    stage_public_effects(&mut store, genesis, completed, paths.pages)?;
+    let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
+        .map_err(|_| WalletError::History)?;
+    Ok((WalletV2::from_store(store), view))
 }
 
 /// Reopen uses the same keyring, identity, selected head and encrypted history.
@@ -792,15 +776,85 @@ pub(crate) fn resume_retained_history_completed(
     }
 }
 
+/// Import only public allocations owned by the current secret and included at
+/// their exact authenticated genesis append positions. Current spends remain
+/// in public replay and are rechecked by the ordinary selector.
+#[cfg(feature = "pndr-note-import-candidate")]
+fn stage_nam_genesis_notes(
+    store: &mut WalletStore,
+    genesis: &ApplicationGenesis,
+    completed: &mut CompletedReplay,
+) -> Result<()> {
+    use crate::wallet_store::{NamNoteData, pndr_import::ImportAssociation};
+    let secret = crate::nam_spending_secret(&*store.seed_copy()?)?;
+    let owner = cec_nam::note::FieldBytes::from_field(
+        cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Note)?,
+    );
+    let current = genesis.ledger().descriptor().nam_genesis();
+    let context = completed.context();
+    for position in 0..current.commitments().len() {
+        let opening = current.opening(position).map_err(|_| WalletError::Note)?;
+        if opening.owner != owner {
+            continue;
+        }
+        let commitment = opening.commitment().map_err(|_| WalletError::Note)?;
+        let membership = completed
+            .nam_witness(position as u64)
+            .map_err(|_| WalletError::History)?;
+        if completed
+            .commitment(position as u64)
+            .map_err(|_| WalletError::History)?
+            != commitment.bytes()
+            || membership.root(commitment).bytes() != completed.root()
+        {
+            return Err(WalletError::Note);
+        }
+        let nullifier = opening
+            .nullifier(secret.field())
+            .map_err(|_| WalletError::Note)?
+            .bytes();
+        let data = NamNoteData {
+            origin: genesis.ledger().genesis_hash(),
+            output_index: u16::try_from(position).map_err(|_| WalletError::Limit)?,
+            nullifier,
+            commitment: commitment.bytes(),
+            opening: opening.encode().map_err(|_| WalletError::Note)?.to_vec(),
+            internal: false,
+            position: position as u64,
+        };
+        let association = ImportAssociation {
+            network: context.network,
+            genesis: genesis.ledger().genesis_hash(),
+            profile: context.profile,
+            tid: data.origin,
+            output_index: data.output_index,
+            commitment: data.commitment,
+            nullifier,
+            position: data.position,
+            accepted_height: 0,
+            accepted_state: genesis.ledger().state_hash(),
+        };
+        store.nam_stage_genesis_note(&data, &association)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "pndr-note-import-candidate"))]
+fn stage_nam_genesis_notes(
+    _store: &mut WalletStore,
+    _genesis: &ApplicationGenesis,
+    _completed: &mut CompletedReplay,
+) -> Result<()> {
+    Err(WalletError::Network)
+}
+
 fn check_completed_metadata(
     store: &mut WalletStore,
     genesis: &ApplicationGenesis,
     completed: &CompletedReplay,
 ) -> Result<()> {
-    if !genesis.ledger().descriptor().is_pndr_public_candidate()
-        || completed.context() != genesis.ledger().context()
+    if completed.context() != genesis.ledger().context()
         || completed.genesis_hash() != genesis.ledger().genesis_hash()
-        || !completed.network_descriptor().is_pndr_public_candidate()
         || completed.swap_release_count() != 0
     {
         return Err(WalletError::Network);
@@ -845,43 +899,21 @@ fn stage_public_effect_rows(
 ) -> Result<CompletedReplay> {
     check_completed_metadata(store, genesis, &completed)?;
     let start = store.metadata()?.public_scan_count;
-    let context = completed.context();
-    let payment_context = PaymentContext {
-        network_id: context.network,
-        config_hash: context.config,
-        profile_id: context.profile,
-        fee: completed.network_descriptor().fee(),
-    };
-    let crypto = genesis.crypto();
-    let genesis_hash = completed.genesis_hash();
-    let profile = completed.network_descriptor().payment_profile();
+    let descriptor = completed.network_descriptor();
+    let verifier = Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
+        .map_err(|_| WalletError::Artifact)?;
     for index in start..completed.payment_count() {
         let row = completed.payment(index).map_err(|_| WalletError::History)?;
-        let anchor = crypto
-            .selected_anchor_hint(&row.payment, &payment_context, &genesis_hash, profile)
+        let payment = verifier
+            .verify(&row.payment)
             .map_err(|_| WalletError::Crypto)?;
         if !completed
-            .accepted_root(&anchor)
+            .accepted_root(&payment.body().root.bytes())
             .map_err(|_| WalletError::History)?
         {
             return Err(WalletError::History);
         }
-        struct SelectedRoot(Id);
-        impl RootMembership for SelectedRoot {
-            fn contains_root(&self, root: &Id) -> bool {
-                self.0 == *root
-            }
-        }
-        let payment = crypto
-            .verify_checked_payment(
-                &row.payment,
-                &payment_context,
-                &genesis_hash,
-                &SelectedRoot(anchor),
-                profile,
-            )
-            .map_err(|_| WalletError::Crypto)?;
-        if *payment.tx_id() != row.tx
+        if payment.identity() != row.tx
             || completed
                 .applied(&row.tx)
                 .map_err(|_| WalletError::History)?
@@ -889,7 +921,7 @@ fn stage_public_effect_rows(
         {
             return Err(WalletError::History);
         }
-        for (slot, cmx) in payment.commitments().iter().enumerate() {
+        for (slot, cmx) in payment.body().outputs.iter().enumerate() {
             let position = row
                 .first_position
                 .checked_add(slot as u64)
@@ -897,13 +929,14 @@ fn stage_public_effect_rows(
             if completed
                 .commitment(position)
                 .map_err(|_| WalletError::History)?
-                != *cmx
+                != cmx.bytes()
             {
                 return Err(WalletError::History);
             }
         }
-        for nf in payment.nullifiers() {
-            if completed.spend(nf).map_err(|_| WalletError::History)? != Some(row.tx) {
+        for nf in &payment.body().nullifiers {
+            let nf = nf.bytes();
+            if completed.spend(&nf).map_err(|_| WalletError::History)? != Some(row.tx) {
                 return Err(WalletError::History);
             }
         }
@@ -925,7 +958,12 @@ fn stage_public_effect_rows(
             "SCAN_CHUNK",
             store.stage_scan_chunk(
                 &[],
-                payment.nullifiers(),
+                &payment
+                    .body()
+                    .nullifiers
+                    .iter()
+                    .map(|nf| nf.bytes())
+                    .collect::<Vec<_>>(),
                 index.checked_add(1).ok_or(WalletError::Arithmetic)?,
             ),
         )?;

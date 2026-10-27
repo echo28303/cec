@@ -26,6 +26,12 @@ pub enum Reject {
     Proof,
     Artifact,
 }
+impl std::fmt::Display for Reject {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "NAM_{self:?}")
+    }
+}
+impl std::error::Error for Reject {}
 pub type Result<T> = std::result::Result<T, Reject>;
 
 /// Length framing is part of the hash: concatenations cannot alias.

@@ -514,6 +514,22 @@ fn original_catalog_records(raw: &[u8]) -> Result<[(&[u8], &[u8]); 2]> {
     }
     Ok(out)
 }
+fn check_outgoing_pair(
+    sender: &cec_core::pndr_publication::Pair,
+    recipient: &cec_core::pndr_publication::Pair,
+) -> Result<()> {
+    if recipient.capacity != sender.capacity
+        || recipient.original[..128] != sender.original[..128]
+        || recipient
+            .domains
+            .iter()
+            .zip(&sender.domains)
+            .any(|(receive, send)| receive.service != send.service || receive.key != send.key)
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
 /// Finite original-envelope structural walk. Nested role grant validation is
 /// performed by the provider's existing original recovery decoder at actual
 /// setup/restore readiness. Here no truncation, unknown role family, missing
@@ -521,9 +537,7 @@ fn original_catalog_records(raw: &[u8]) -> Result<[(&[u8], &[u8]); 2]> {
 fn service_recovery_structure(
     raw: &[u8],
     sender: &cec_core::pndr_publication::Pair,
-    recipient: &cec_core::pndr_publication::Pair,
     contexts: &[crate::pndr_send_protection::CatalogEnrollment],
-    receive: &[u8],
     change: &[u8],
 ) -> Result<()> {
     use cec_core::pndr_publication::{Capacity, Pair};
@@ -534,12 +548,16 @@ fn service_recovery_structure(
     if r.take(10)? != b"PNDRS19SK\x01" {
         return Err(WalletError::Artifact);
     }
-    if Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)? != *sender
-        || Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)? != *recipient
-    {
+    if Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)? != *sender {
         return Err(WalletError::Network);
     }
-    let receive = original_catalog_records(receive)?;
+    // The service kit describes the outgoing recipient, which can be another
+    // owner. Own receiving authority was checked independently above; it cannot
+    // be substituted by this peer's catalog or key material.
+    let recipient = Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)?;
+    check_outgoing_pair(sender, &recipient)?;
+    let mut outgoing_contexts = contexts.to_vec();
+    let mut outgoing_receive = Zeroizing::new(b"PNDRS17RK\x01".to_vec());
     let change = original_catalog_records(change)?;
     let prefix: &[u8] = match sender.capacity {
         Capacity::Legacy => b"PNDRS09C\x01",
@@ -586,23 +604,125 @@ fn service_recovery_structure(
                 return Err(WalletError::Artifact);
             }
         }
-        if r.blob(1000)? != receive[domain].0 || r.take(709)? != receive[domain].1 {
+        let endpoint = r.blob(1000)?;
+        let record = r.take(709)?;
+        blob(&mut outgoing_receive, endpoint)?;
+        outgoing_receive.extend(record);
+        let mut original = Reader {
+            raw: record,
+            offset: 0,
+        };
+        let receiving = crate::pndr_send_protection::CatalogEnrollment {
+            network: original.array()?,
+            key: original.array()?,
+            namespace: original.array()?,
+            catalog: original.array()?,
+            config: original.array()?,
+            account: original.array()?,
+            policy: original.array()?,
+            max_events: original.number()?,
+            service: recipient.domains[domain].service,
+            failure_domain: contexts[domain * 2].failure_domain,
+        };
+        if receiving.network != sender.original[..32]
+            || receiving.key != recipient.domains[domain].key
+            || receiving.max_events == 0
+            || receiving.max_events > sender.capacity.max_catalog_events() as u64
+            || [
+                receiving.namespace,
+                receiving.catalog,
+                receiving.config,
+                receiving.account,
+                receiving.policy,
+            ]
+            .contains(&[0; 32])
+            || receiving.namespace == contexts[domain * 2 + 1].namespace
+        {
             return Err(WalletError::Network);
         }
+        outgoing_contexts[domain * 2] = receiving;
+        let receiving = &outgoing_contexts[domain * 2];
+        let generation = &record[232..240];
         let put = r.take(226)?;
-        if !put.starts_with(prefix) || put[137] != 1 {
+        if !put.starts_with(prefix)
+            || put[137] != 1
+            || put[9..41] != receiving.network
+            || put[41..73] != receiving.service
+            || put[73..105] != receiving.namespace
+            || &put[154..162] != generation
+            || u32::from_be_bytes(
+                put[138..142]
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?,
+            ) == 0
+            || u32::from_be_bytes(
+                put[138..142]
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?,
+            ) as usize
+                > sender.capacity.max_object()
+            || u32::from_be_bytes(
+                put[150..154]
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?,
+            ) != 3
+            || u64::from_be_bytes(
+                put[142..150]
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?,
+            ) != 3 * 65536
+        {
             return Err(WalletError::Artifact);
         }
+        if u64::from(u32::from_be_bytes(
+            put[138..142]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        )) > u64::from_be_bytes(
+            put[142..150]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        ) {
+            return Err(WalletError::Artifact);
+        }
+        cec_core::pndr_send_protection::verify_service_signature(
+            receiving.key,
+            b"CEC-PNDR-S09-AUTH\x01",
+            1,
+            &put[..162],
+            &put[162..],
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
         for right in [1, 2] {
             let permission = r.take(338)?;
-            if !permission.starts_with(b"PNDRS10C\x01") || permission[273] != right {
+            if !permission.starts_with(b"PNDRS10C\x01")
+                || permission[273] != right
+                || permission[9..41] != receiving.network
+                || permission[41..73] != receiving.service
+                || permission[73..105] != receiving.namespace
+                || permission[137..169] != receiving.account
+                || permission[169..201] != receiving.policy
+                || permission[201..233] != put[105..137]
+                || permission[233..265] != [0; 32]
+                || &permission[265..273] != generation
+                || right == 1 && permission[105..137] != put[105..137]
+            {
                 return Err(WalletError::Artifact);
             }
+            cec_core::pndr_send_protection::verify_service_signature(
+                receiving.key,
+                b"CEC-PNDR-S10-AUTH\x01",
+                1,
+                &permission[..274],
+                &permission[274..],
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?;
         }
     }
     if r.offset != raw.len() {
         return Err(WalletError::Artifact);
     }
+    discovery_original(&outgoing_receive, &recipient, &outgoing_contexts, 0)?;
     Ok(())
 }
 fn semantic_check(
@@ -686,19 +806,17 @@ fn semantic_check(
     ] {
         let recovered =
             worker.recover_delivery_key(&original, backend, file(checked, role)?, workspace)?;
-        for purpose in [Purpose::Note, Purpose::LaterReference] {
-            let grant = recovered.grant(purpose);
-            let c = grant.context();
-            if c.role() != expected_role
-                || c.generation() != 1
-                || c.purpose() != purpose
-                || c.network() != trust.original[..32]
-                || c.config() != trust.original[32..64]
-                || c.profile() != trust.original[64..96]
-                || c.genesis() != trust.original[96..128]
-            {
-                return Err(WalletError::Network);
-            }
+        let grant = recovered.grant();
+        let c = grant.context();
+        if c.role() != expected_role
+            || c.generation() != 1
+            || c.purpose() != Purpose::Delivery
+            || c.network() != trust.original[..32]
+            || c.config() != trust.original[32..64]
+            || c.profile() != trust.original[64..96]
+            || c.genesis() != trust.original[96..128]
+        {
+            return Err(WalletError::Network);
         }
     }
     let owner = worker.open_owner_record(
@@ -730,9 +848,7 @@ fn semantic_check(
     service_recovery_structure(
         file(checked, KitFileRole::ServiceRecovery)?,
         &sender,
-        &recipient,
         &contexts,
-        file(checked, KitFileRole::ReceiveDiscovery)?,
         file(checked, KitFileRole::ChangeDiscovery)?,
     )?;
     if let Some((_, bootstrap)) = checked
@@ -994,6 +1110,39 @@ mod tests {
             let (raw, pair, contexts) = s28_discovery_fixture(object, bytes, objects);
             assert!(discovery_original(&raw, &pair, &contexts, 0).is_err());
         }
+    }
+
+    #[test]
+    fn distinct_owned_receive_and_outgoing_peer_keep_authenticated_scopes() {
+        use cec_core::pndr_publication::Capacity;
+        let (raw, sender, contexts) = s28_discovery_fixture(65536, 3 * 65536, 3);
+        let mut peer = sender.clone();
+        peer.original[128..].fill(42);
+        assert!(check_outgoing_pair(&sender, &peer).is_ok());
+        assert!(discovery_original(&raw, &peer, &contexts, 0).is_ok());
+        // These are genuine provider-signed originals, but they cannot stand
+        // in for the independently selected own receiving namespace.
+        let mut own = contexts.clone();
+        own[0].namespace = [151; 32];
+        own[2].namespace = [152; 32];
+        assert!(matches!(
+            discovery_original(&raw, &sender, &own, 0),
+            Err(WalletError::Network)
+        ));
+        for component in 0..4 {
+            let mut wrong = peer.clone();
+            wrong.original[component * 32] ^= 1;
+            assert!(check_outgoing_pair(&sender, &wrong).is_err());
+        }
+        let mut wrong = peer.clone();
+        wrong.capacity = Capacity::S18LabV1;
+        assert!(check_outgoing_pair(&sender, &wrong).is_err());
+        let mut wrong = peer.clone();
+        wrong.domains[1].service[0] ^= 1;
+        assert!(check_outgoing_pair(&sender, &wrong).is_err());
+        let mut wrong = peer;
+        wrong.domains[0].key[0] ^= 1;
+        assert!(check_outgoing_pair(&sender, &wrong).is_err());
     }
 
     #[test]

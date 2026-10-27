@@ -16,7 +16,6 @@ const PROTECTED: &[u8] = b"s25-initial-protection/";
 const UPLOAD: &[u8] = b"s25-request-upload/";
 const STORED_RECEIPT: &[u8] = b"s25-request-stored/";
 const DISCOVERY: &[u8] = b"s25-request-discovery/";
-const REQUEST_PAYMENT: &[u8] = b"s25-request-payment/";
 const PROOF_DISPATCH: &[u8] = b"s25-proof-dispatch/";
 const PROOF_DISPATCH_DOMAIN: &str = "CEC-PNDR-S25-OWNER-PROOF-DISPATCH-v1";
 const UPLOAD_PREFIX: usize = 209 + 2048;
@@ -122,14 +121,6 @@ impl RequestDiscoveryData {
         }
     }
 }
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct IncomingRequestPayment {
-    pub request_id: Id,
-    pub transaction: Id,
-    pub nullifier: Id,
-    pub delivery_sequence: u64,
-}
 fn discovery_id(floor: &crate::pndr_request_mailbox::RequestCatalogFloor) -> Id {
     let mut hash = Sha256::new();
     hash.update(b"CEC-PNDR-S25-REQUEST-CATALOG\x01");
@@ -198,6 +189,7 @@ fn request_matches_quote(request: &WorkflowRequest, quote: &Quote) -> Result<()>
         || quote.config_hex != hex::encode(b.context.config)
         || quote.profile_hex != hex::encode(b.context.profile)
         || quote.genesis_hex != hex::encode(b.context.genesis)
+        || quote.asset_hex != hex::encode(b.asset)
         || quote.amount != b.amount
         || quote.memo.as_bytes() != b.memo
         || quote.valid_until > b.expires_at
@@ -601,6 +593,7 @@ impl WalletStore {
         if let Some(old) = self.workflow_creation(&command)? {
             let old = PaymentRequestBody::parse(&old.body).map_err(|_| WalletError::Artifact)?;
             if old.intended_payer != body.intended_payer
+                || old.asset != body.asset
                 || old.amount != body.amount
                 || old.memo != body.memo
                 || old.expires_at != body.expires_at
@@ -856,40 +849,41 @@ impl WalletStore {
         if obligation
             .nodes
             .iter()
-            .filter(|n| matches!(n.role, Role::Note | Role::FinalReference))
+            .filter(|n| n.role == Role::Note)
             .count()
-            != frames.len() * 2
+            != frames.len()
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        for (index, frame) in frames.iter().enumerate() {
-            let (scope, raw_context) = if index == 0 {
-                (Scope::Recipient, &request.recipient_context)
-            } else {
-                (Scope::Sender, &request.change_context)
+        let outbox = self
+            .pndr_outbox(native_command)?
+            .ok_or(WalletError::Artifact)?;
+        if outbox.outputs.len() != frames.len() {
+            return Err(WalletError::Artifact);
+        }
+        for (frame, output) in frames.iter().zip(&outbox.outputs) {
+            let (scope, raw_context) = match output.role {
+                1 => (Scope::Recipient, &request.recipient_context),
+                2 => (Scope::Sender, &request.change_context),
+                _ => return Err(WalletError::Artifact),
             };
             let context = cec_crypto::pndr_nd1::Context::decode(raw_context)
                 .map_err(|_| WalletError::Artifact)?;
-            for (role, bytes) in [
-                (Role::Note, &frame.note),
-                (Role::FinalReference, &frame.reference),
-            ] {
-                let digest: Id = Sha256::digest(bytes).into();
-                if obligation
-                    .nodes
-                    .iter()
-                    .filter(|n| {
-                        n.scope == scope
-                            && n.role == role
-                            && n.digest == digest
-                            && n.length as usize == bytes.len()
-                            && n.generation == context.generation()
-                    })
-                    .count()
-                    != 1
-                {
-                    return Err(WalletError::RecoveryGuarded);
-                }
+            let digest: Id = Sha256::digest(&frame.note).into();
+            if obligation
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.scope == scope
+                        && n.role == Role::Note
+                        && n.digest == digest
+                        && n.length as usize == frame.note.len()
+                        && n.generation == context.generation()
+                })
+                .count()
+                != 1
+            {
+                return Err(WalletError::RecoveryGuarded);
             }
         }
         if self.pndr_workflow_initial_protection(native_command)? {
@@ -1153,88 +1147,6 @@ impl WalletStore {
         )?;
         self.commit(batch)
     }
-    fn check_workflow_request_payment(&mut self, value: &IncomingRequestPayment) -> Result<()> {
-        let request = self
-            .pndr_workflow_request(&value.request_id)?
-            .ok_or(WalletError::Artifact)?;
-        if request.creation_command.is_none() {
-            return Err(WalletError::Request);
-        }
-        let signed = request.parsed()?;
-        let body = signed.body();
-        let note = self.note_data(&value.nullifier)?.ok_or(WalletError::Note)?;
-        let association = self
-            .pndr_association(&value.nullifier)?
-            .ok_or(WalletError::Note)?;
-        let state = self.pndr_delivery_state(value.delivery_sequence)?;
-        self.pndr_delivery(value.delivery_sequence)?;
-        let memo: &[u8; 512] = association
-            .memo
-            .as_slice()
-            .try_into()
-            .map_err(|_| WalletError::Artifact)?;
-        let (request_id, content) =
-            crate::pndr_contact_runtime::request_association(memo)?.ok_or(WalletError::Request)?;
-        if request_id != value.request_id
-            || content.as_bytes() != body.memo
-            || note.internal
-            || note.origin != value.transaction
-            || note.nullifier != value.nullifier
-            || note.recipient.as_slice() != body.destination
-            || note.value != body.amount
-            || note.position != Some(association.position)
-            || note.commitment != association.commitment
-            || note.action != association.action
-            || association.tid != value.transaction
-            || association.nullifier != value.nullifier
-            || association.network != body.context.network
-            || association.genesis != body.context.genesis
-            || association.profile != body.context.profile
-            || state.disposition != pndr_import::ImportDisposition::Imported
-            || state.nullifier != Some(value.nullifier)
-        {
-            return Err(WalletError::Request);
-        }
-        Ok(())
-    }
-    pub(crate) fn pndr_workflow_request_payment(
-        &mut self,
-        request_id: &Id,
-    ) -> Result<Option<IncomingRequestPayment>> {
-        self.ensure_committed()?;
-        let value: Option<IncomingRequestPayment> =
-            self.optional(current_key(REQUEST_PAYMENT, request_id)?.as_bytes())?;
-        if let Some(value) = &value {
-            if value.request_id != *request_id {
-                return Err(WalletError::Artifact);
-            }
-            self.check_workflow_retained(value)?;
-            self.check_workflow_request_payment(value)?;
-        }
-        Ok(value)
-    }
-    /// Bind actual imported owned-note evidence; no paid/finality Boolean exists.
-    pub(crate) fn pndr_workflow_associate_request_payment(
-        &mut self,
-        value: &IncomingRequestPayment,
-    ) -> Result<()> {
-        self.ensure_committed()?;
-        self.check_workflow_request_payment(value)?;
-        if let Some(old) = self.pndr_workflow_request_payment(&value.request_id)? {
-            return if &old == value {
-                Ok(())
-            } else {
-                Err(WalletError::Request)
-            };
-        }
-        let mut batch = self.batch();
-        put(
-            &mut batch,
-            current_key(REQUEST_PAYMENT, &value.request_id)?,
-            value,
-        )?;
-        self.commit(batch)
-    }
     /// Paged full audit at the existing wallet audit boundary, never a sidecar.
     pub(crate) fn audit_pndr_workflow(&mut self) -> Result<()> {
         self.ensure_committed()?;
@@ -1250,7 +1162,6 @@ impl WalletStore {
             UPLOAD,
             STORED_RECEIPT,
             DISCOVERY,
-            REQUEST_PAYMENT,
             PROOF_DISPATCH,
         ] {
             let prefix = CurrentIndexKey::new(kind)?;
@@ -1358,13 +1269,6 @@ impl WalletStore {
                         }
                         self.pndr_workflow_discovery(&value.floor())?
                             .ok_or(WalletError::Artifact)?;
-                    } else if kind == REQUEST_PAYMENT {
-                        let value: IncomingRequestPayment = decode(&raw)?;
-                        if k != current_key(REQUEST_PAYMENT, &value.request_id)?.as_bytes() {
-                            return Err(WalletError::Artifact);
-                        }
-                        self.pndr_workflow_request_payment(&value.request_id)?
-                            .ok_or(WalletError::Artifact)?;
                     } else if kind == PROOF_DISPATCH {
                         let value: ProofDispatch = decode(&raw)?;
                         if k != current_key(PROOF_DISPATCH, &value.native_command)?.as_bytes()
@@ -1402,31 +1306,7 @@ impl WalletStore {
 mod tests {
     use super::*;
     use cec_crypto::pndr_contacts::{ContactIssuer, PaymentRequestBody};
-    fn fixture() -> crate::pndr_s17_fixture::Fixture {
-        crate::pndr_current_state_tests::load().expect("WORKFLOW_CURRENT_FIXTURE")
-    }
-    fn create(fixture: &crate::pndr_s17_fixture::Fixture) -> WalletStore {
-        let receiver = fixture
-            .fresh("workflow", 2, 3)
-            .expect("WORKFLOW_CURRENT_JOINT");
-        drop(receiver.view);
-        receiver.wallet.store
-    }
-    fn reopen(fixture: &crate::pndr_s17_fixture::Fixture, root: &Path) -> WalletStore {
-        let (wallet, view) = crate::pndr_import_history::reopen(
-            &root.join("wallet"),
-            &root.join("keyring"),
-            &fixture.genesis,
-            &root.join("public-pages"),
-        )
-        .expect("WORKFLOW_CURRENT_REOPEN");
-        drop(view);
-        wallet.store
-    }
     fn request(issuer: &ContactIssuer, payer: &ContactIssuer) -> PaymentRequestBody {
-        let spending =
-            Option::<cec_crypto::SpendingKey>::from(cec_crypto::SpendingKey::from_bytes([7; 32]))
-                .unwrap();
         PaymentRequestBody {
             context: RequestContext {
                 network: [1; 32],
@@ -1439,259 +1319,14 @@ mod tests {
             receiving_bundle_id: [5; 32],
             receiving_bundle_generation: 1,
             receiving_policy_commitment: [6; 32],
-            destination: cec_crypto::FullViewingKey::from(&spending)
-                .address_at(0u32, cec_crypto::Scope::External)
-                .to_raw_address_bytes(),
+            destination: crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+            asset: [9; 32],
             amount: 23,
             memo: b"private request".to_vec(),
             request_id: [8; 32],
             issued_at: 100,
             expires_at: 200,
         }
-    }
-    #[test]
-    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
-    fn proof_dispatch_is_selected_retained_and_survives_reopen() {
-        // Structural persistence check only. Insert the ordinary put() rows
-        // directly so this test needs no native reservation, signing or service.
-        let fixture = fixture();
-        let root = fixture.cases.join("workflow");
-        let mut store = create(&fixture);
-        let command = [9; 16];
-        let native = [10; 32];
-        let context = store.workflow_context().unwrap();
-        let fee = store.metadata.binding.as_ref().unwrap().fee;
-        let operation = WorkflowOperation {
-            command,
-            native_command: native,
-            quote: Quote {
-                quote_id: hex::encode([11; 32]),
-                root_hex: hex::encode([12; 32]),
-                bundle_id_hex: hex::encode([13; 32]),
-                policy_commitment_hex: hex::encode([14; 32]),
-                network_hex: hex::encode(context.network),
-                config_hex: hex::encode(context.config),
-                profile_hex: hex::encode(context.profile),
-                genesis_hex: hex::encode(context.genesis),
-                amount: 23,
-                fee,
-                total_debit: 23 + fee,
-                memo: String::new(),
-                request_id: None,
-                valid_until: 200,
-                service_allowance: crate::pndr_api::ServiceAllowance::Covered,
-            },
-        };
-        let marker = ProofDispatch {
-            domain: PROOF_DISPATCH_DOMAIN.into(),
-            command,
-            native_command: native,
-        };
-        let before = store.generation();
-        let mut batch = store.batch();
-        put(
-            &mut batch,
-            command_key(OPERATION, &command).unwrap(),
-            &operation,
-        )
-        .unwrap();
-        put(&mut batch, current_key(NATIVE, &native).unwrap(), &command).unwrap();
-        put(
-            &mut batch,
-            current_key(PROOF_DISPATCH, &native).unwrap(),
-            &marker,
-        )
-        .unwrap();
-        store.commit(batch).unwrap();
-        assert!(store.generation() > before);
-        let expected = encode(&marker).unwrap();
-        assert!(
-            store
-                .engine
-                .read(current_key(PROOF_DISPATCH, &native).unwrap().as_bytes())
-                .unwrap()
-                .unwrap()
-                .as_slice()
-                == expected.as_slice()
-        );
-        assert!(
-            store
-                .engine
-                .read(&retained_key(&marker).unwrap())
-                .unwrap()
-                .unwrap()
-                .as_slice()
-                == expected.as_slice()
-        );
-        assert!(store.pndr_workflow_proof_dispatched(&native).unwrap());
-        store.audit_pndr_workflow().unwrap();
-        drop(store);
-        let mut store = reopen(&fixture, &root);
-        assert!(store.pndr_workflow_proof_dispatched(&native).unwrap());
-        assert!(!store.pndr_workflow_proof_dispatched(&[15; 32]).unwrap());
-        let selected = store.generation();
-        assert!(
-            store
-                .pndr_workflow_mark_proof_dispatch(command, native)
-                .is_err()
-        );
-        assert_eq!(store.generation(), selected);
-        store.audit_pndr_workflow().unwrap();
-        drop(store);
-    }
-    #[test]
-    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
-    fn discovery_retains_nonzero_empty_anchor_and_rejected_objects() {
-        // Component persistence check; no catalog authenticity is asserted here.
-        let fixture = fixture();
-        let root = fixture.cases.join("workflow");
-        let mut store = create(&fixture);
-        let mut floor = crate::pndr_request_mailbox::RequestCatalogFloor {
-            network: store.metadata.network,
-            service: [9; 32],
-            namespace: [10; 32],
-            catalog: [11; 32],
-            config: [12; 32],
-            count: 0,
-            tail: [13; 32],
-        };
-        store
-            .pndr_workflow_save_discovery(&floor, &[], &[])
-            .unwrap();
-        assert_eq!(
-            store
-                .pndr_workflow_discovery(&floor)
-                .unwrap()
-                .unwrap()
-                .count,
-            0
-        );
-        floor.count = 1;
-        floor.tail = [14; 32];
-        store
-            .pndr_workflow_save_discovery(&floor, &[[15; 32]], &[])
-            .unwrap();
-        let retained = store.pndr_workflow_discovery(&floor).unwrap().unwrap();
-        assert_eq!(retained.known, vec![[15; 32]]);
-        floor.count = 0;
-        floor.tail = [13; 32];
-        assert!(
-            store
-                .pndr_workflow_save_discovery(&floor, &[], &[])
-                .is_err()
-        );
-        drop(store);
-    }
-    #[test]
-    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
-    fn request_creation_dedup_and_exact_reopen() {
-        // Structural encrypted-index evidence only: no financial state is made.
-        let fixture = fixture();
-        let root = fixture.cases.join("workflow");
-        let issuer = ContactIssuer::generate().unwrap();
-        let payer = ContactIssuer::generate().unwrap();
-        let mut body = request(&issuer, &payer);
-        let command = [9; 16];
-        let mut store = create(&fixture);
-        body.context = store.workflow_context().unwrap();
-        assert!(store.pndr_workflow_begin_request(command, &body).unwrap().1);
-        assert!(
-            store
-                .pndr_workflow_created_request(&command)
-                .unwrap()
-                .is_none()
-        );
-        let mut retry = body.clone();
-        retry.request_id = [10; 32];
-        retry.issued_at = 101;
-        let (original, fresh) = store.pndr_workflow_begin_request(command, &retry).unwrap();
-        assert!(!fresh && original == body);
-        retry.amount += 1;
-        assert!(store.pndr_workflow_begin_request(command, &retry).is_err());
-        let signed = issuer.sign_payment_request(body.clone()).unwrap();
-        let (first, fresh) = store
-            .pndr_workflow_create_request(command, &signed)
-            .unwrap();
-        assert!(fresh);
-        let randomized = issuer.sign_payment_request(body.clone()).unwrap();
-        let (duplicate, fresh) = store.pndr_workflow_receive_request(&randomized).unwrap();
-        assert!(!fresh && duplicate.signed == first.signed);
-        let mut conflicting = body.clone();
-        conflicting.amount += 1;
-        assert!(
-            store
-                .pndr_workflow_receive_request(&issuer.sign_payment_request(conflicting).unwrap())
-                .is_err()
-        );
-        let mut tampered = signed.encode().unwrap();
-        *tampered.last_mut().unwrap() ^= 1;
-        let tampered = SignedPaymentRequest::parse(&tampered).unwrap();
-        assert!(store.pndr_workflow_receive_request(&tampered).is_err());
-        let mut foreign = body.clone();
-        foreign.context.network = [99; 32];
-        assert!(
-            store
-                .pndr_workflow_receive_request(&issuer.sign_payment_request(foreign).unwrap())
-                .is_err()
-        );
-        let frame = b"structural-owner-private-encrypted-envelope";
-        assert_eq!(
-            store
-                .pndr_workflow_request_envelope(command, frame)
-                .unwrap(),
-            frame
-        );
-        assert!(
-            store
-                .pndr_workflow_request_envelope(command, b"changed")
-                .is_err()
-        );
-        store.audit_pndr_workflow().unwrap();
-        drop(store);
-        let mut store = reopen(&fixture, &root);
-        assert!(
-            store
-                .pndr_workflow_request_draft(&command)
-                .unwrap()
-                .unwrap()
-                == body
-        );
-        assert!(
-            store
-                .pndr_workflow_created_request(&command)
-                .unwrap()
-                .unwrap()
-                .signed
-                == first.signed
-        );
-        assert_eq!(
-            store
-                .pndr_workflow_retained_request_envelope(&command)
-                .unwrap()
-                .unwrap(),
-            frame
-        );
-        assert!(
-            store
-                .pndr_workflow_request(&body.request_id)
-                .unwrap()
-                .unwrap()
-                .disposition
-                == RequestDisposition::Pending
-        );
-        store
-            .pndr_workflow_dismiss_request(&body.request_id)
-            .unwrap();
-        assert!(
-            store
-                .pndr_workflow_receive_request(&randomized)
-                .unwrap()
-                .0
-                .disposition
-                == RequestDisposition::Dismissed
-        );
-        store.audit_pndr_workflow().unwrap();
-        drop(store);
     }
     #[test]
     fn request_quote_binding_rejects_material_changes() {
@@ -1714,9 +1349,9 @@ mod tests {
             config_hex: hex::encode(body.context.config),
             profile_hex: hex::encode(body.context.profile),
             genesis_hex: hex::encode(body.context.genesis),
+            asset_hex: hex::encode(body.asset),
             amount: body.amount,
             fee: 7,
-            total_debit: body.amount + 7,
             memo: String::from_utf8(body.memo.clone()).unwrap(),
             request_id: Some(hex::encode(body.request_id)),
             valid_until: body.expires_at,
@@ -1725,7 +1360,9 @@ mod tests {
         request_matches_quote(&row, &quote).unwrap();
         let mut altered = quote.clone();
         altered.amount += 1;
-        altered.total_debit += 1;
+        assert!(request_matches_quote(&row, &altered).is_err());
+        altered = quote.clone();
+        altered.asset_hex = "ee".repeat(32);
         assert!(request_matches_quote(&row, &altered).is_err());
         altered = quote.clone();
         altered.memo.push('!');

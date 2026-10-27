@@ -290,6 +290,7 @@ fn fixture(root: &Path, socks: PathBuf, onion: String) -> Result<(Driver, Vec<g:
         replacement: None,
         sender,
         recipient,
+        own_receive: None,
         domains: [l::random()?, l::random()?],
         children: vec![],
         child_receipt_root: root.to_owned(),

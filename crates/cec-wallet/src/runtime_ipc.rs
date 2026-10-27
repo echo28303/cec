@@ -91,16 +91,6 @@ pub enum TypedRuntimeCommand {
     Stop,
     Pause,
     Resume,
-    Send {
-        command_id: String,
-        address: String,
-        amount: u64,
-    },
-    Prepare {
-        command_id: String,
-        address: String,
-        amount: u64,
-    },
     /// Public escrow terms and destinations only; secrets remain in the shared
     /// encrypted swap engine. This command authorizes preparation, never funding.
     SwapPrepare {
@@ -119,9 +109,6 @@ pub enum TypedRuntimeCommand {
     #[cfg(feature = "pndr-send-candidate")]
     ContactPayment {
         operation: crate::pndr_api::Command,
-    },
-    Release {
-        command_id: String,
     },
     Recover {
         command_id: String,
@@ -795,11 +782,8 @@ impl TypedRuntimeCommand {
         match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.command_id(),
-            Self::Send { command_id, .. }
-            | Self::Prepare { command_id, .. }
-            | Self::SwapPrepare { command_id, .. }
+            Self::SwapPrepare { command_id, .. }
             | Self::SwapPrepared { command_id }
-            | Self::Release { command_id }
             | Self::Recover { command_id, .. }
             | Self::Export { command_id, .. }
             | Self::Receive { command_id }
@@ -848,25 +832,9 @@ impl TypedRuntimeCommand {
                     })
             }
             Self::SwapPrepared { command_id } => hex_id(command_id, 32),
-            Self::Send {
-                command_id,
-                address,
-                amount,
-            }
-            | Self::Prepare {
-                command_id,
-                address,
-                amount,
-            } => {
+            Self::CommandStatus { command_id } | Self::Receive { command_id } => {
                 hex_id(command_id, 32)
-                    && !address.is_empty()
-                    && address.len() <= 512
-                    && !address.chars().any(char::is_control)
-                    && *amount > 0
             }
-            Self::CommandStatus { command_id }
-            | Self::Release { command_id }
-            | Self::Receive { command_id } => hex_id(command_id, 32),
             Self::ReceivedSpendability { tx_id_hex } => hex_id(tx_id_hex, 64),
             Self::Recover {
                 command_id,
@@ -1661,10 +1629,9 @@ mod tests {
         )
     }
     fn send() -> TypedRuntimeCommand {
-        TypedRuntimeCommand::Send {
+        TypedRuntimeCommand::Recover {
             command_id: "0123456789abcdef0123456789abcdef".into(),
-            address: "transport-only-test-data".into(),
-            amount: 1,
+            original_tx_id_hex: "11".repeat(32),
         }
     }
     #[test]
@@ -2051,18 +2018,10 @@ mod tests {
     }
 
     #[test]
-    fn prepared_release_recovery_and_history_codec_is_strict() {
+    fn recovery_and_history_codec_is_strict() {
         let local = "01".repeat(16);
         let original = "02".repeat(32);
         let commands = vec![
-            TypedRuntimeCommand::Prepare {
-                command_id: local.clone(),
-                address: "transport-only-test-data".into(),
-                amount: 1,
-            },
-            TypedRuntimeCommand::Release {
-                command_id: local.clone(),
-            },
             TypedRuntimeCommand::Recover {
                 command_id: local.clone(),
                 original_tx_id_hex: original.clone(),
@@ -2541,16 +2500,6 @@ enum TypedRuntimeCommandWire {
     Stop,
     Pause,
     Resume,
-    Send {
-        command_id: String,
-        address: String,
-        amount: u64,
-    },
-    Prepare {
-        command_id: String,
-        address: String,
-        amount: u64,
-    },
     /// Public escrow terms and destinations only; secrets remain in the shared
     /// encrypted swap engine. This command authorizes preparation, never funding.
     SwapPrepare {
@@ -2569,9 +2518,6 @@ enum TypedRuntimeCommandWire {
     #[cfg(feature = "pndr-send-candidate")]
     ContactPayment {
         operation: crate::pndr_api::Command,
-    },
-    Release {
-        command_id: String,
     },
     Recover {
         command_id: String,
@@ -2610,24 +2556,6 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             TypedRuntimeCommandWire::Stop => Self::Stop,
             TypedRuntimeCommandWire::Pause => Self::Pause,
             TypedRuntimeCommandWire::Resume => Self::Resume,
-            TypedRuntimeCommandWire::Send {
-                command_id,
-                address,
-                amount,
-            } => Self::Send {
-                command_id,
-                address,
-                amount,
-            },
-            TypedRuntimeCommandWire::Prepare {
-                command_id,
-                address,
-                amount,
-            } => Self::Prepare {
-                command_id,
-                address,
-                amount,
-            },
             TypedRuntimeCommandWire::SwapPrepare {
                 command_id,
                 terms_hex,
@@ -2649,7 +2577,6 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             TypedRuntimeCommandWire::ContactPayment { operation } => {
                 Self::ContactPayment { operation }
             }
-            TypedRuntimeCommandWire::Release { command_id } => Self::Release { command_id },
             TypedRuntimeCommandWire::Recover {
                 command_id,
                 original_tx_id_hex,
@@ -3111,13 +3038,25 @@ mod lossless_native_codec_tests {
     }
 
     #[test]
+    fn obsolete_raw_address_payment_commands_are_unsupported() {
+        for command in ["send", "prepare", "release"] {
+            let mut raw = serde_json::json!({"schema": SCHEMA, "command": {
+                "command":command, "command_id":"11".repeat(16),
+            }});
+            if command != "release" {
+                raw["command"]["address"] = serde_json::json!("removed-predecessor-address");
+                raw["command"]["amount"] = serde_json::json!(1);
+            }
+            assert!(decode_request(&serde_json::to_vec(&raw).unwrap()).is_err());
+        }
+    }
+    #[test]
     fn typed_request_raw_dispatch_preserves_closed_wire_and_bounds() {
         for command in [
             TypedRuntimeCommand::Status,
-            TypedRuntimeCommand::Send {
+            TypedRuntimeCommand::Recover {
                 command_id: "01".repeat(16),
-                address: "codec-only".into(),
-                amount: u64::MAX,
+                original_tx_id_hex: "11".repeat(32),
             },
         ] {
             let request = RuntimeRequest {

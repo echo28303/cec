@@ -427,6 +427,7 @@ pub(super) fn load_original_bytes(
         replacement: None,
         sender,
         recipient,
+        own_receive: None,
         domains,
         children: vec![],
         child_receipt_root: root.to_path_buf(),
@@ -955,20 +956,14 @@ mod startup_pending_tests {
             StartupPendingNative::matching(Some(&pending), &statement, control, intent).is_some()
         );
         assert!(StartupPendingNative::matching(None, &statement, control, intent).is_none());
-        assert!(StartupPendingNative::matching(
-            Some(&pending),
-            &statement,
-            b"foreign-control",
-            intent
-        )
-        .is_none());
-        assert!(StartupPendingNative::matching(
-            Some(&pending),
-            &statement,
-            control,
-            b"changed-intent"
-        )
-        .is_none());
+        assert!(
+            StartupPendingNative::matching(Some(&pending), &statement, b"foreign-control", intent)
+                .is_none()
+        );
+        assert!(
+            StartupPendingNative::matching(Some(&pending), &statement, control, b"changed-intent")
+                .is_none()
+        );
         let mut request = statement.native.encode().to_vec();
         l::blob(&mut request, &pending.descriptor)?;
         request.extend(16u64.to_be_bytes());
@@ -1059,15 +1054,110 @@ pub(super) fn require_no_startup_pending(driver: &Driver) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn discover_current_startup(driver: &mut Driver) -> Result<()> {
+// One call-local authenticated observation. Only this module constructs it;
+// it cannot persist or confer protection/currentness authority across calls.
+pub(super) struct StartupSenderInventory {
+    pair: p::Id,
+    catalogs: [c::VerifiedCatalogPrefix; 2],
+    fetched: [Vec<Vec<u8>>; 2],
+}
+impl StartupSenderInventory {
+    pub(super) fn read(driver: &Driver) -> Result<Self> {
+        let catalogs = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
+        let mut fetched = [Vec::new(), Vec::new()];
+        for domain in 0..2 {
+            let receipts = catalogs[domain].objects();
+            l::need(receipts.len() <= driver.sender.pair.capacity.max_members())?;
+            let members = receipts
+                .iter()
+                .map(a::Association::from_receipt)
+                .collect::<Vec<_>>();
+            let mut first = 0;
+            while first < receipts.len() {
+                let service = &driver.sender.services[domain];
+                let end = evidence_member_batch_end(
+                    &members,
+                    first,
+                    driver.sender.pair.capacity == w::Capacity::S28LocalV1
+                        && l::is_s28_path(&service.endpoint),
+                );
+                if end == first + 1 {
+                    fetched[domain].push(driver.sender.fetch(domain, &receipts[first])?);
+                } else {
+                    let selected = &receipts[first..end];
+                    let queries = selected
+                        .iter()
+                        .map(|_| l::random())
+                        .collect::<Result<Vec<_>>>()?;
+                    let requests = selected
+                        .iter()
+                        .zip(&queries)
+                        .map(|(receipt, query)| {
+                            p::request(
+                                2,
+                                service.catalog.read(),
+                                *query,
+                                receipt.fields().object,
+                                &[],
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let response = l::exchange(
+                        &service.endpoint,
+                        &p::get_batch_request(&requests)?,
+                        p::GET_BATCH_MAX_RESPONSE,
+                    )?;
+                    let verified = p::verify_get_batch(
+                        &response,
+                        &queries,
+                        service.catalog.namespace(),
+                        &selected
+                            .iter()
+                            .map(|receipt| receipt.fields().object)
+                            .collect::<Vec<_>>(),
+                        service.catalog.pin(),
+                        &driver.sender.m,
+                    )?;
+                    l::need(verified.len() == selected.len())?;
+                    for (expected, (actual, bytes)) in selected.iter().zip(verified) {
+                        l::need(actual.bytes() == expected.bytes())?;
+                        fetched[domain].push(bytes);
+                    }
+                }
+                first = end;
+            }
+        }
+        Ok(Self {
+            pair: checked(driver.sender.pair.identity())?,
+            catalogs,
+            fetched,
+        })
+    }
+    pub(super) fn catalog(&self, domain: usize) -> &c::VerifiedCatalogPrefix {
+        &self.catalogs[domain]
+    }
+    pub(super) fn has_controls(&self, capacity: w::Capacity) -> bool {
+        self.fetched
+            .iter()
+            .flatten()
+            .any(|bytes| super::current_local::control_cipher(capacity, bytes))
+    }
+}
+
+pub(super) fn discover_current_startup(
+    driver: &mut Driver,
+    inventory: StartupSenderInventory,
+) -> Result<()> {
     let pending = load_startup_pending(driver)?;
     let mut stage = 0;
-    discover_at(driver, &mut stage, pending.as_ref(), true).inspect_err(|error| {
-        eprintln!(
-            "S28_STARTUP_DISCOVERY_FAIL stage={stage} class={}",
-            *error as u8
-        );
-    })?;
+    discover_at(driver, &mut stage, pending.as_ref(), true, Some(inventory)).inspect_err(
+        |error| {
+            eprintln!(
+                "S28_STARTUP_DISCOVERY_FAIL stage={stage} class={}",
+                *error as u8
+            );
+        },
+    )?;
     if let Some(pending) = pending {
         let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
         let current = driver.sender.current()?;
@@ -1146,7 +1236,7 @@ fn complete_terminal_retry(
 /// Every original decode/closure/ancestry/fresh-CURRENT check still executes.
 pub(super) fn discover_current_complete(driver: &mut Driver) -> Result<()> {
     let mut stage = 0;
-    discover_at(driver, &mut stage, None, true)
+    discover_at(driver, &mut stage, None, true, None)
         .inspect_err(|error| {
             eprintln!(
                 "S28_STRICT_DISCOVERY_FAIL stage={stage} class={}",
@@ -1254,7 +1344,7 @@ pub(super) fn discover_s30_original_pending(driver: &mut Driver) -> Result<()> {
 /// No current command/head/object list is supplied by the launching controller.
 pub(super) fn discover(d: &mut Driver) -> Result<Vec<u8>> {
     let mut stage = 0u8;
-    discover_at(d, &mut stage, None, false).inspect_err(|error| {
+    discover_at(d, &mut stage, None, false, None).inspect_err(|error| {
         let class = match error {
             Error::Invalid => "INVALID",
             Error::Denied => "DENIED",
@@ -1395,6 +1485,7 @@ fn discover_at(
     stage: &mut u8,
     startup_pending: Option<&StartupPendingNative>,
     same_owner_complete_retry: bool,
+    inventory: Option<StartupSenderInventory>,
 ) -> Result<Vec<u8>> {
     *stage = 1;
     l::need(
@@ -1407,20 +1498,25 @@ fn discover_at(
             || l::is_s23_path(&d.sender.work)
             || current_local_path(&d.sender.work),
     )?;
-    let catalogs = [d.sender.catalog(0)?, d.sender.catalog(1)?];
+    l::need(inventory.is_none() || same_owner_complete_retry)?;
+    let inventory = match inventory {
+        Some(inventory) => inventory,
+        None => StartupSenderInventory::read(d)?,
+    };
+    l::need(inventory.pair == checked(d.sender.pair.identity())?)?;
+    let StartupSenderInventory {
+        catalogs, fetched, ..
+    } = inventory;
     *stage = 2;
-    let mut fetched: [Vec<Vec<u8>>; 2] = [vec![], vec![]];
     let mut maps = [
         std::collections::BTreeMap::new(),
         std::collections::BTreeMap::new(),
     ];
     for domain in 0..2 {
-        l::need(catalogs[domain].objects().len() <= d.sender.pair.capacity.max_members())?;
-        for receipt in catalogs[domain].objects() {
-            let bytes = d.sender.fetch(domain, receipt)?;
+        l::need(catalogs[domain].objects().len() == fetched[domain].len())?;
+        for (receipt, bytes) in catalogs[domain].objects().iter().zip(&fetched[domain]) {
             let association = encode_association(&a::Association::from_receipt(receipt));
             l::need(maps[domain].insert(association, bytes.clone()).is_none())?;
-            fetched[domain].push(bytes);
         }
     }
     let mut controls = std::collections::BTreeMap::new();

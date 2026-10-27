@@ -1762,8 +1762,8 @@ impl Coordinator {
             let challenge = l::random()?;
             let request = c::request(1, e.discover(), challenge, &[])?;
             let response = l::exchange(&service.endpoint, &request, c::MAX_RESPONSE11)?;
+            let head = s17::current_local::checked_catalog_head(&response, e, &challenge, &self.m)?;
             let raw = c::response_body(&response, 1, &challenge)?;
-            let head = c::Head::verify(raw, e, &challenge, &self.m)?;
             let verifier = c::Verifier::begin(e.clone(), raw, challenge, None, &self.m)
                 .map_err(|_| Error::Denied)?;
             Ok((head, verifier))

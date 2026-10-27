@@ -60,16 +60,11 @@ class ProfileGate(unittest.TestCase):
     def put(self, path, value):
         path.write_bytes(lab.encoded(value))
 
-    def make_profile(self, directory, cargo, name="CEC-IRONWOOD-V3", status="VERIFIED_LOCAL"):
+    def make_profile(self, directory, cargo, name="CEC-NAM", status=None):
         directory.mkdir(mode=0o700, exist_ok=True)
-        profile = {"profile_name": name, "scope": "public synthetic parser fixture, not native qualification"}
-        key = b"public synthetic verification key"
-        cargo_bytes = b"public synthetic Cargo lock"
-        self.put(directory / "crypto-profile.json", profile)
-        (directory / "verification-key.bin").write_bytes(key)
-        cargo.write_bytes(cargo_bytes)
-        self.put(directory / "crypto-lock.json", {"profile_name": name, "status": status,
-            "verification_key_fingerprint": {"value_hex": sha(key)}, "cargo_lock_sha256": sha(cargo_bytes)})
+        (directory / "nam-parameters.bin").write_bytes(b"public synthetic NAM parameters:" + name.encode())
+        (directory / "nam-verifier.bin").write_bytes(b"public synthetic NAM verifier:" + name.encode())
+        cargo.write_bytes(b"public synthetic Cargo lock")
 
     def result(self, value=None, **changes):
         return SimpleNamespace(**{"returncode": 0, "stdout": self.output if value is None else lab.encoded(value),
@@ -88,13 +83,20 @@ class ProfileGate(unittest.TestCase):
             (path / "profile" / name).write_bytes(source.read_bytes())
         (path / "bin/cec-lab").write_bytes(self.generator.read_bytes())
         (path / "bin/cec-lab-driver.py").write_bytes(Path(lab.__file__).read_bytes())
-        self.put(path / "generated-public.json", {"schema": "cec-lab-generated-v0", "mode": "cec",
-                                                  "network_id_hex": "88" * 32,
-                                                  "profile_id_hex": self.identity["profile_id_hex"],
-                                                  "config_hash_hex": "66" * 32})
-        self.put(path / "network-descriptor.json", {"profile_id_hex": self.identity["profile_id_hex"]})
-        self.put(path / "app-state.json", {"crypto_profile_descriptor_hex":
-                                          (path / "profile/crypto-profile.json").read_bytes().hex()})
+        self.put(path / "generated-public.json", {"schema":"cec-lab-generated-v0","mode":"cec",
+            "network_id_hex":"88"*32,"profile_id_hex":self.identity["profile_id_hex"],"config_hash_hex":"66"*32,
+            "genesis_artifact_hex":"11"*32,"resource_policy_id_hex":"22"*32,"descriptor_id_hex":"33"*32,
+            "pndr_local_authorization":True})
+        self.put(path / "network-descriptor.json", {"schema_version":"cec-network-nam-v1",
+            "profile_id":self.identity["profile_id_hex"],"genesis_artifact":"11"*32})
+        (path / "nam-genesis.bin").write_bytes(b"public synthetic NAM genesis")
+        self.put(path / "app-state.json", {"schema_version":"cec-engine-app-state-nam-v1",
+            "network_descriptor_hex":(path/"network-descriptor.json").read_bytes().hex(),
+            "nam_genesis_hex":(path/"nam-genesis.bin").read_bytes().hex()})
+        self.put(path / "profile/initialization-trust.json", {"schema":"cec-nam-initialization-trust-v1",
+            "genesis_artifact":"11"*32,"proof":self.identity["profile_id_hex"],"policy":"22"*32,"descriptor":"33"*32})
+        self.put(path / "normalized-plan.json", {"pndr_local_authorization":True})
+        self.put(path / "pndr-local-authorization.json", {"scope":"synthetic parser component only"})
         sentinel = {"schema": "cec-lab-run-v0", "canonical_path": str(path), "run_id": "77" * 16}
         self.put(path / "RUN-SENTINEL.json", sentinel)
         (path / "operation.lock").write_bytes(b"")
@@ -104,6 +106,7 @@ class ProfileGate(unittest.TestCase):
             "mode": "cec", "network_id_hex": "88" * 32, "native_signing_guard_version": 1,
             "sentinel_sha256": lab.digest(path / "RUN-SENTINEL.json"),
             "profile_id_hex": self.identity["profile_id_hex"], "config_hash_hex": "66" * 32,
+            "pndr_local_authorization":"pndr-local-authorization.json",
             "driver_sha256": self.identity["driver_sha256"], "validators": [{"operator_id": "v000"}],
             "immutable_files_sha256": {str(item.relative_to(path)): lab.digest(item)
                                        for item in path.rglob("*") if item.is_file()},
@@ -297,28 +300,6 @@ class ProfileGate(unittest.TestCase):
         command.assert_called_once()
         self.assertEqual(snapshot(self.root), before)
 
-    def test_pending_scan_timing_completes_once_with_actual_initializer_clock_bounds(self):
-        path = self.root / "generation-timings.json"
-        original = {"schema": "cec-lab-generation-timings-v1", "clock": "CLOCK_MONOTONIC",
-            "wallet_creation": {"start_ns": 10, "end_ns": 12, "elapsed_ns": 2},
-            "genesis_funding": {"start_ns": 12, "end_ns": 25, "elapsed_ns": 13},
-            "genesis_scan": None, "genesis_scan_pending": True}
-        self.put(path, original)
-        with patch.dict(lab.os.environ, {"CEC_BENCH_TIMINGS_DIR": str(self.root)}):
-            before = snapshot(self.root)
-            with self.assertRaisesRegex(lab.LabError, "INITIALIZATION_TIMINGS_PENDING"):
-                lab.finish_wallet_initialization_timings(31, 30)
-            self.assertEqual(snapshot(self.root), before)
-            lab.finish_wallet_initialization_timings(30, 45)
-            value = lab.read_json(path)
-            self.assertEqual(value["genesis_scan"], {"start_ns": 30, "end_ns": 45, "elapsed_ns": 15})
-            self.assertIs(value["genesis_scan_pending"], False)
-            self.assertEqual(value["genesis_funding"], original["genesis_funding"])
-            before = snapshot(self.root)
-            with self.assertRaisesRegex(lab.LabError, "INITIALIZATION_TIMINGS_PENDING"):
-                lab.finish_wallet_initialization_timings(46, 47)
-            self.assertEqual(snapshot(self.root), before)
-
     def test_read_only_plan_query_binds_generator_and_refuses_foreign_plan_before_mutation(self):
         source = self.root / "foreign-plan.json"
         raw = lab.encoded({"schema": "retired-or-foreign-plan", "local": {}})
@@ -346,29 +327,14 @@ class ProfileGate(unittest.TestCase):
             with self.assertRaisesRegex(lab.LabError, "LOCAL_PLAN_INPUT_CHANGED"):
                 lab.validated_local_plan(self.generator, lab.digest(self.generator), source, raw)
 
-    def test_old_and_unqualified_root_profiles_refuse_before_query(self):
-        for name, status in [("CEC-ORCHARD-FIXED-V2", "VERIFIED_LOCAL"),
-                             (lab.ACTIVE_PROFILE_NAME, "UNVERIFIED"),
-                             (lab.ACTIVE_PROFILE_NAME, None)]:
-            with self.subTest(name=name, status=status):
-                self.make_profile(self.root / "artifacts", self.root / "Cargo.lock", name, status)
-                before = snapshot(self.root)
-                with patch.object(lab.subprocess, "run") as command:
-                    with self.assertRaisesRegex(lab.LabError, "^ACTIVE_QUALIFIED_PROFILE_REQUIRED$"):
-                        self.query()
-                command.assert_not_called()
-                self.assertEqual(snapshot(self.root), before)
-
-    def test_key_and_cargo_hash_mismatches_refuse_before_query(self):
-        for target in [self.root / "artifacts/verification-key.bin", self.root / "Cargo.lock"]:
-            with self.subTest(target=target.name):
-                original = target.read_bytes()
-                target.write_bytes(original + b"changed")
-                with patch.object(lab.subprocess, "run") as command:
-                    with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_ARTIFACT_MISMATCH$"):
-                        self.query()
-                command.assert_not_called()
-                target.write_bytes(original)
+    def test_changed_dependency_lock_refuses_compiled_identity_before_mutation(self):
+        (self.root / "Cargo.lock").write_bytes(b"changed dependency lock")
+        before=snapshot(self.root)
+        with patch.object(lab.subprocess,"run",return_value=self.result()) as query:
+            with self.assertRaisesRegex(lab.LabError,"REFERENCE_PROFILE_IDENTITY_MISMATCH"):
+                self.query()
+        query.assert_called_once()
+        self.assertEqual(snapshot(self.root),before)
 
     def test_wrong_frozen_generator_hash_refuses_before_query(self):
         with patch.object(lab.subprocess, "run") as command:
@@ -419,8 +385,8 @@ class ProfileGate(unittest.TestCase):
 
     def test_root_artifact_change_during_query_is_rejected(self):
         def respond(*_args, **_kwargs):
-            path = self.root / "artifacts/crypto-profile.json"
-            value = json.loads(path.read_bytes()); value["changed"] = True; self.put(path, value)
+            path = self.root / "Cargo.lock"
+            path.write_bytes(path.read_bytes()+b"changed")
             return self.result()
         with patch.object(lab.subprocess, "run", side_effect=respond):
             with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_ARTIFACT_CHANGED$"):
@@ -445,9 +411,63 @@ class ProfileGate(unittest.TestCase):
             run.require_active_profile()
         self.assertEqual(snapshot(run.path), before)
 
+    def test_repeated_signing_checks_derive_once_and_recheck_current_bindings(self):
+        run=self.make_run()
+        run.manifest["guarded_engine"]=lab.guarded_engine_provenance()
+        before=snapshot(run.path)
+        with patch.object(run,"validate_anchor_sync") as anchors, \
+             patch.object(run,"require_native_peer_proxy_listeners") as listeners, \
+             patch.object(lab.subprocess,"run",return_value=self.result()) as query:
+            run.require_reference_signing()
+            run.require_reference_signing()
+            query.assert_called_once()
+            self.assertEqual(anchors.call_count,2)
+            self.assertEqual(listeners.call_count,2)
+            # A changed immutable output/configuration still refuses on the
+            # warm path; the retained identity is no authority to alter context.
+            path=run.path/"app-state.json"
+            original=path.read_bytes()
+            changed=json.loads(original);changed["nam_genesis_hex"]="00"
+            self.put(path,changed)
+            with self.assertRaisesRegex(lab.LabError,"RUN_CURRENT_NAM_IDENTITY_MISMATCH"):
+                run.require_reference_signing()
+            path.write_bytes(original)
+            query.assert_called_once()
+        self.assertEqual(snapshot(run.path),before)
+
+    def test_cached_profile_refuses_replaced_generator_and_changed_expected_identity(self):
+        run=self.make_run()
+        with patch.object(lab.subprocess,"run",return_value=self.result()) as query:
+            run.require_active_profile()
+            generator=Path(run.binary("generator"))
+            original=generator.read_bytes()
+            metadata=generator.stat()
+            # Byte pinning still applies even if an in-place edit preserves
+            # the original size and timestamp.
+            generator.write_bytes(bytes([original[0]^1])+original[1:])
+            os.utime(generator,ns=(metadata.st_atime_ns,metadata.st_mtime_ns))
+            with self.assertRaisesRegex(lab.LabError,"RUN_BINARY_CHANGED"):
+                run.require_active_profile()
+            generator.write_bytes(original)
+            os.utime(generator,ns=(metadata.st_atime_ns,metadata.st_mtime_ns))
+            run.require_active_profile()
+            replacement=generator.with_name("same-bytes-new-inode")
+            replacement.write_bytes(generator.read_bytes())
+            replacement.replace(generator)
+            with self.assertRaisesRegex(lab.LabError,"RUN_PROFILE_GENERATOR_CHANGED"):
+                run.require_active_profile()
+            query.assert_called_once()
+        # Expected executable identity cannot be replaced by caller metadata.
+        run.manifest["binaries"]["generator"]["sha256"]="00"*32
+        with patch.object(lab.subprocess,"run") as query:
+            with self.assertRaisesRegex(lab.LabError,"RUN_PROFILE_GENERATOR_CHANGED"):
+                run.require_active_profile()
+        query.assert_not_called()
+
     def test_old_coherent_run_refuses_all_signing_paths_before_children_or_process_reads(self):
         run = self.make_run()
         self.make_profile(run.path / "profile", run.path / "profile/Cargo.lock", "CEC-ORCHARD-FIXED-V2")
+        (run.path / "profile/Cargo.lock").write_bytes(b"retired dependency lock")
         run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         for name in lab.PROFILE_FILES:
             run.manifest["immutable_files_sha256"]["profile/" + name] = lab.digest(run.path / "profile" / name)
@@ -464,13 +484,13 @@ class ProfileGate(unittest.TestCase):
 
     def test_manifest_generated_descriptor_and_wrapper_profile_labels_must_match(self):
         run = self.make_run()
-        cases = [("generated-public.json", "profile_id_hex"), ("network-descriptor.json", "profile_id_hex"),
-                 ("app-state.json", "crypto_profile_descriptor_hex")]
+        cases = [("generated-public.json", "profile_id_hex"), ("network-descriptor.json", "profile_id"),
+                 ("app-state.json", "nam_genesis_hex")]
         with patch.object(lab.subprocess, "run", return_value=self.result()):
             for name, field in cases:
                 path = run.path / name; before = path.read_bytes(); value = json.loads(before)
                 value[field] = "00" * 32; self.put(path, value)
-                with self.subTest(field=field), self.assertRaisesRegex(lab.LabError, "^RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH$"):
+                with self.subTest(field=field), self.assertRaisesRegex(lab.LabError, "^RUN_CURRENT_NAM_IDENTITY_MISMATCH$"):
                     run.require_active_profile()
                 path.write_bytes(before)
             for field in ["profile_id_hex", "config_hash_hex", "driver_sha256"]:
@@ -509,7 +529,7 @@ class ProfileGate(unittest.TestCase):
         return driver, store
 
     def test_fresh_init_refuses_old_profile_before_entropy_or_directory_creation(self):
-        self.make_profile(self.root / "artifacts", self.root / "Cargo.lock", "CEC-ORCHARD-FIXED-V2")
+        wrong=copy.deepcopy(self.identity);wrong["profile_name"]="CEC-ORCHARD-FIXED-V2"
         driver, store = self.maintained_init_fixture()
         destination = self.root / ".local/must-not-create"
         args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator, artifact_store=store,
@@ -518,10 +538,10 @@ class ProfileGate(unittest.TestCase):
         with patch.object(lab, "__file__", str(driver)), patch.object(sys, "dont_write_bytecode", True), \
              patch.object(lab.uuid, "uuid4", side_effect=AssertionError("no run entropy")), \
              patch.object(lab, "new_directory", side_effect=AssertionError("no run creation")), \
-             patch.object(lab.subprocess, "run") as query, patch.object(lab.subprocess, "Popen") as child:
-            with self.assertRaisesRegex(lab.LabError, "^ACTIVE_QUALIFIED_PROFILE_REQUIRED$"):
+             patch.object(lab.subprocess, "run",return_value=self.result(wrong)) as query, patch.object(lab.subprocess, "Popen") as child:
+            with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_IDENTITY_MISMATCH$"):
                 lab.initialize(args)
-        query.assert_not_called(); child.assert_not_called()
+        query.assert_called_once(); child.assert_not_called()
         self.assertFalse(destination.exists()); self.assertEqual(snapshot(self.root), before)
 
     def test_fresh_init_foreign_plan_refuses_before_destination_or_resource_mutation(self):
@@ -587,22 +607,20 @@ class ProfileGate(unittest.TestCase):
         query.assert_not_called(); child.assert_not_called()
         self.assertEqual(snapshot(self.root), before)
 
-    def test_current_cli_scenario_refuses_old_profile_before_frozen_dispatch(self):
-        run = self.make_run()
-        self.make_profile(run.path / "profile", run.path / "profile/Cargo.lock", "CEC-ORCHARD-FIXED-V2")
-        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
-        with patch.object(lab, "Run", return_value=run), patch.object(run, "validate_anchor_sync"), \
-             patch.object(run, "require_native_peer_proxy_listeners"), \
-             patch.object(sys, "argv", ["cec-lab", "scenario", "--run", str(run.path), "--name", "vertical"]), \
-             patch.object(sys, "stderr", new_callable=io.StringIO) as error, \
-             patch.object(lab.subprocess, "run") as dispatch:
-            self.assertEqual(lab.main(), 1)
-        self.assertEqual(json.loads(error.getvalue())["error"], "RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH")
+    def test_retired_scenario_command_refuses_before_run_or_child_dispatch(self):
+        with patch.object(sys,"argv",["cec-lab","scenario"]), \
+             patch.object(lab,"Run",side_effect=AssertionError("no run reads")), \
+             patch.object(lab.subprocess,"run") as dispatch, \
+             patch.object(sys,"stderr",new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as refused:
+                lab.main()
+        self.assertEqual(refused.exception.code,2)
         dispatch.assert_not_called()
 
     def test_retired_unguarded_run_refuses_before_mutation_or_executable_query(self):
         run = self.make_run()
         self.make_profile(run.path / "profile", run.path / "profile/Cargo.lock", "CEC-ORCHARD-FIXED-V2")
+        (run.path / "profile/Cargo.lock").write_bytes(b"retired dependency lock")
         for name in lab.PROFILE_FILES:
             run.manifest["immutable_files_sha256"]["profile/" + name] = lab.digest(run.path / "profile" / name)
         self.put(run.path / "manifest.json", run.manifest)

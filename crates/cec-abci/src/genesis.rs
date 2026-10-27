@@ -116,6 +116,59 @@ fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, Bo
 }
 
 impl ApplicationGenesis {
+    /// Current NAM startup with the existing checked, loopback-only development
+    /// authorization. The permit is local and never changes consensus bytes.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_nam_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_nam_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_nam_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+        )?;
+        check_control(&cancel, deadline)?;
+        genesis
+            .ledger
+            .authorize_pndr_local(authorization, expected_engine_sha256)?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
     /// Retained caller boundary until the S06-S09 runtime port. Predecessor
     /// initialization is unsupported; local authorization cannot enable it.
     #[cfg(feature = "pndr-local-network-candidate")]

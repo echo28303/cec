@@ -4,46 +4,84 @@ use crate::{
     transport::TransportLimits,
 };
 use cec_core::Id;
-use cec_crypto::ProfileArtifacts;
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
-use std::{
-    collections::BTreeMap,
-    fs,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path, sync::Arc};
 
 pub type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-pub struct ProfileFiles {
-    profile: Vec<u8>,
-    lock: Vec<u8>,
-    key: Vec<u8>,
-    cargo: Vec<u8>,
+/// Current NAM material and independently selected initialization pins. This
+/// file belongs to the reviewed launch configuration, never to app-state.
+pub struct NamProfileFiles {
+    artifacts: Arc<cec_nam::proof::Artifacts>,
+    trust: cec_ledger::InitializationTrust,
 }
-impl ProfileFiles {
+impl NamProfileFiles {
     pub fn load(directory: &Path) -> CliResult<Self> {
-        fn read(path: PathBuf) -> CliResult<Vec<u8>> {
-            if fs::metadata(&path)?.len() > 64 * 1024 * 1024 {
-                return Err("oversized public profile artifact".into());
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Pins {
+            schema: String,
+            genesis_artifact: String,
+            proof: String,
+            policy: String,
+            descriptor: String,
+        }
+        let path = directory.join("initialization-trust.json");
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return Err("invalid NAM initialization pins".into());
+        }
+        let pins: Pins = serde_json::from_slice(&fs::read(path)?)?;
+        if pins.schema != "cec-nam-initialization-trust-v1" {
+            return Err("unsupported NAM initialization pins".into());
+        }
+        let id = |value: &str| -> CliResult<Id> {
+            if value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err("invalid NAM initialization identity".into());
             }
-            Ok(fs::read(path)?)
+            Ok(hex::decode(value)?
+                .try_into()
+                .map_err(|_| "NAM identity length")?)
+        };
+        let trust = cec_ledger::InitializationTrust {
+            genesis: cec_nam::genesis::Trust {
+                artifact: id(&pins.genesis_artifact)?,
+                proof: id(&pins.proof)?,
+                policy: id(&pins.policy)?,
+            },
+            descriptor: id(&pins.descriptor)?,
+        };
+        let artifacts = Arc::new(cec_nam::proof::Artifacts::derive()?);
+        if artifacts.identity() != trust.genesis.proof {
+            return Err("NAM compiled proof material differs from launch pin".into());
         }
-        Ok(Self {
-            profile: read(directory.join("crypto-profile.json"))?,
-            lock: read(directory.join("crypto-lock.json"))?,
-            key: read(directory.join("verification-key.bin"))?,
-            cargo: read(directory.join("Cargo.lock"))?,
-        })
+        for file in ["nam-parameters.bin", "nam-verifier.bin", "Cargo.lock"] {
+            let path = directory.join(file);
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+                return Err("invalid NAM public material".into());
+            }
+        }
+        artifacts
+            .check_material(
+                &fs::read(directory.join("nam-parameters.bin"))?,
+                &fs::read(directory.join("nam-verifier.bin"))?,
+            )
+            .map_err(|_| "NAM retained public material differs from compiled derivation")?;
+        if fs::read(directory.join("Cargo.lock"))? != include_bytes!("../../../Cargo.lock") {
+            return Err("NAM dependency lock differs from compiled derivation".into());
+        }
+        Ok(Self { artifacts, trust })
     }
-    pub fn artifacts(&self) -> ProfileArtifacts<'_> {
-        ProfileArtifacts {
-            profile: Some(&self.profile),
-            lock: Some(&self.lock),
-            verification_key: Some(&self.key),
-            cargo_lock: Some(&self.cargo),
-        }
+    pub fn artifacts(&self) -> Arc<cec_nam::proof::Artifacts> {
+        self.artifacts.clone()
+    }
+    pub fn trust(&self) -> &cec_ledger::InitializationTrust {
+        &self.trust
     }
 }
 
@@ -116,34 +154,26 @@ impl NodeOptions {
             .try_into()
             .map_err(|_| "invalid identity length")?)
     }
-    pub fn load_genesis(&self, profile: &ProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
-        Ok(Arc::new(ApplicationGenesis::load(
+    pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
+        Ok(Arc::new(ApplicationGenesis::load_nam(
             self.path("--native-helper")?,
             self.path("--genesis")?,
             self.id("--genesis-sha256")?,
             self.id("--config-hash")?,
             profile.artifacts(),
+            profile.trust(),
         )?))
     }
-    pub fn load_writer(
-        &self,
-        genesis: &ApplicationGenesis,
-        profile: &ProfileFiles,
-    ) -> CliResult<Arc<DurableWriter>> {
+    pub fn load_writer(&self, genesis: &ApplicationGenesis) -> CliResult<Arc<DurableWriter>> {
         let config = WriterConfig {
             database: self.path("--store")?.to_path_buf(),
             identity: self.path("--identity")?.to_path_buf(),
         };
         Ok(Arc::new(if self.create {
             let identity = ProvisionedIdentity::open_unbound(&config.identity)?;
-            DurableWriter::create(
-                config,
-                identity,
-                genesis.ledger().clone(),
-                profile.artifacts(),
-            )?
+            DurableWriter::create_nam(config, identity, genesis.ledger().clone())?
         } else {
-            DurableWriter::open(config, genesis.ledger().clone(), profile.artifacts())?
+            DurableWriter::open_nam(config, genesis.ledger().clone())?
         }))
     }
     pub fn application(
@@ -154,9 +184,9 @@ impl NodeOptions {
         SocketAddr,
         TransportLimits,
     )> {
-        let profile = ProfileFiles::load(self.path("--profile")?)?;
+        let profile = NamProfileFiles::load(self.path("--profile")?)?;
         let genesis = self.load_genesis(&profile)?;
-        let writer = self.load_writer(&genesis, &profile)?;
+        let writer = self.load_writer(&genesis)?;
         let listen = self.value("--listen")?.parse::<SocketAddr>()?;
         if !listen.ip().is_loopback() {
             return Err("ABCI requires loopback".into());
@@ -170,7 +200,7 @@ impl NodeOptions {
     }
     pub fn execute(self) -> CliResult<()> {
         if self.replay {
-            let profile = ProfileFiles::load(self.path("--profile")?)?;
+            let profile = NamProfileFiles::load(self.path("--profile")?)?;
             let genesis = self.load_genesis(&profile)?;
             let replay = VerifiedReplay::replay(
                 &genesis,
@@ -187,9 +217,9 @@ impl NodeOptions {
                 "collected_fees_atomic":ledger.collected_fees().to_string(),"native_tip":hex::encode(replay.native_tip()),"verified_blocks":replay.blocks().len()})
             );
         } else if self.inspect {
-            let profile = ProfileFiles::load(self.path("--profile")?)?;
+            let profile = NamProfileFiles::load(self.path("--profile")?)?;
             let genesis = self.load_genesis(&profile)?;
-            let writer = self.load_writer(&genesis, &profile)?;
+            let writer = self.load_writer(&genesis)?;
             let head = writer.committed_head()?;
             let status = writer.status()?;
             let next = writer.checkpoint_record(head.height + 1)?;

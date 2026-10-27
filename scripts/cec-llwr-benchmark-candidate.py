@@ -47,7 +47,6 @@ RELEASE_SCHEMA_OBSERVATION = "cec-llwr-runtime-bulk-plan-v4"
 CAPACITY_CELL = "M4_CAPACITY"
 CAPACITY_PHASE_SECONDS = 2836
 DRIVER = "crates/cec-wallet/examples/llwr_runtime_benchmark.rs"
-DESCRIPTOR = "crates/cec-lab/examples/llwr_descriptor_preflight.rs"
 # Prospective whole-run allowance includes cold preparation and signed census.
 # Per-action, preparation, offer and drain windows remain independently fixed.
 WHOLE, CLEANUP = 14400, 150
@@ -433,7 +432,7 @@ def compiled_inventory():
     inherited = workspace.get("workspace", {}).get("dependencies", {})
     pending = [ROOT / "crates" / name for name in
                ("cec-wallet", "cec-lab", "cec-core", "cec-crypto", "cec-ledger", "cec-abci", "cec-network", "cec-node")]
-    visited, names = set(), {"Cargo.toml", "Cargo.lock", DRIVER, DESCRIPTOR,
+    visited, names = set(), {"Cargo.toml", "Cargo.lock", DRIVER,
                              "crates/cec-wallet/examples/llwr_fixture_support/trust_inputs.rs",
                              "crates/cec-wallet/examples/llwr_fixture_support/m4_age.rs",
                              "crates/cec-wallet/examples/llwr_pilot/lifecycle.rs"}
@@ -565,64 +564,7 @@ def shape(profile=None):
 
 
 def declaration(args):
-    b.validate_spec(read(b.PACK / "benchmark-plan.json"))
-    run, output, ipc = planned_path(args.run_dir), Path(args.output_dir).absolute(), planned_path(args.socket_root)
-    need(output == run / "evidence/llwr-runtime-healthy" and not output.exists(), "FRESH_RUN_EVIDENCE_PATH")
-    need(not ipc.exists() and len(str(ipc).encode()) <= 66, "FRESH_SHORT_SOCKET_ROOT")
-    need(re.fullmatch(r"B1-N9-[0-9]{2}", args.attempt_id or ""), "FRESH_B1_N9_ID")
-    for build in (args.runtime_build, args.auxiliary_build):
-        need(HEX.fullmatch(build or ""), "EXACT_BUILD_REQUIRED")
-    profile = getattr(args, "measurement_profile", None)
-    requested = getattr(args, "m4_preparation_cpu_threads", None)
-    need(all(getattr(args, name, None) is None for name in
-             ("m4_preparation_cpu_threads", "initializer_proof_threads", "resource_config"))
-         or healthy_profile(profile), "M4_RESOURCE_PROFILE")
-    prospective = dict(measurement_profile=profile)
-    requested_release = getattr(args, "m4_release_profile", False)
-    need(not requested_release or healthy_profile(profile), "M4_RELEASE_PROFILE_BINDING")
-    if healthy_profile(profile):
-        try:
-            policy = rp.load_policy(getattr(args, "resource_config", None))
-            envelope = rp.cpu_envelope(policy)
-            ceiling = rp.select_threads(policy, "llwr_preparation_cpu_threads", requested)
-            initializer = rp.select_threads(policy, "initializer_proof_threads",
-                                            getattr(args, "initializer_proof_threads", None))
-        except rp.ResourcePolicyError as error:
-            raise Refused(str(error)) from None
-        prospective.update(resource_policy=policy, cpu_envelope=envelope, initializer_proof_threads=initializer,
-                           m4_preparation_resources=m4_resources(ceiling, policy["effective_cpu_threads"]))
-        if requested_release:
-            prospective["m4_release_profile"] = select_release_profile(requested_release, policy)
-    timing_selection = getattr(args, "timing_policy", None)
-    if timing_selection is None and prospective.get("m4_release_profile") == release_profile(13,3):
-        timing_selection = TIMING_POLICY
-    if timing_selection not in (None, "legacy-strict"):
-        prospective["timing_policy"] = timing_selection
-        declared_timing_policy(prospective)
-    value = dict(schema=SCHEMA, goal="CEC-LLWR-v1.0", phase="G5", arm="B1", status="NOT_RUN",
-                 attempt_id=args.attempt_id, run_directory=str(run), output_directory=str(output),
-                 socket_root=str(ipc), runtime_build=args.runtime_build, auxiliary_build=args.auxiliary_build,
-                 source_binding=source_binding(), **shape(prospective))
-    if healthy_profile(profile):
-        value.update(measurement_profile=profile, attempt_kind="fresh_initialization", network_attempt_id=args.attempt_id,
-                     authorization_grant=dict(path=str(private(args.authorization_grant)),sha256=digest(args.authorization_grant)),
-                     allowance_reference=dict(path=str(private(args.allowance_reference)),sha256=digest(args.allowance_reference)))
-    value["network_plan_sha256"] = hashlib.sha256(encoded(value["network_plan"])).hexdigest()
-    value["descriptor_preflight"] = dict(schema="cec-llwr-descriptor-preflight-v1",
-        fixture_source_sha256=digest(ROOT / "crates/cec-lab/examples/llwr_descriptor_preflight.rs"),
-        network_plan_sha256=value["network_plan_sha256"],
-        required_scope="OFFLINE_COMPONENT_DESCRIPTOR_ADMISSION_NOT_NATIVE_INITIALIZATION")
-    timing = (f"Whole {value['deadlines']['whole_seconds']}-second cap includes cold preparation and signed census; "
-              "action and drain windows, M4's 250-second offer and all denominators remain fixed; M3 pacing is selected prospectively from readiness service observations."
-              if healthy_profile(profile) else
-              f"Whole {value['deadlines']['whole_seconds']}-second cap includes cold preparation and signed census; original action/offer/drain windows and denominators remain fixed.")
-    if declared_timing_policy(value):
-        timing = "Completion observation: schedule/action/drain/forecast clocks are diagnostic targets; one finite original execution safety epoch and finalization reserves remain mandatory."
-    value["limitations"] = [timing,
-        "Observed unsigned tips are data; only actual native verification/private witnesses establish completion.",
-        "Local Accepted is separate from observed validator admission. Stage clock intervals remain bounds.",
-        "B1 actor observation architecture differs from the baseline. Shared crypto intervals overlap and are not summed."]
-    return value
+    raise Refused("PRE_NAM_RUNTIME_UNSUPPORTED")
 
 
 def ledger_check(value, ledger, plan_sha, charged=False):
@@ -671,116 +613,12 @@ def provenance(bundle, required):
         need(path.is_file() and path.resolve(strict=True) == path and digest(path) == pin, "CLAIMED_SOURCE_CHANGED")
 
 
-def descriptor_role_binding(receipt, auxiliary):
-    role = auxiliary.get("roles",{}).get("llwr_descriptor_preflight")
-    need(role is not None and receipt.get("executable_sha256") == role["sha256"],
-         "DESCRIPTOR_RECEIPT_EXACT_QUALIFIED_ROLE")
-
-
 def require_current_plan(value):
-    need(value.get("schema") == SCHEMA and value.get("arm") == "B1" and value.get("phase") == "G5"
-         and value.get("goal") == "CEC-LLWR-v1.0" and value.get("status") == "NOT_RUN"
-         and re.fullmatch(r"B1-N9-[0-9]{2}",value.get("attempt_id", "")), "CANDIDATE_PLAN_REQUIRED")
-    need("execution_phase" not in value and "retained_input" not in value
-         and value.get("attempt_kind", "fresh_initialization") == "fresh_initialization",
-         "CURRENT_FRESH_WORKFLOW_REQUIRED")
+    raise Refused("PRE_NAM_RUNTIME_UNSUPPORTED")
 
 
 def preflight(args, initialized=False, prepared=False, inner=False):
-    private(args.plan)
-    value = read(args.plan)
-    require_current_plan(value)
-    for key, expected in shape(value).items():
-        need(value.get(key) == expected, "CANONICAL_WORKLOAD_CHANGED")
-    resources = declared_m4_resources(value)
-    release = declared_release_profile(value)
-    if release:
-        need(effective_cpu_count() >= release["release_lane_cpu_threads"], "M4_RELEASE_CPU_BUDGET_UNAVAILABLE")
-    if resources is not None and not initialized:
-        need(effective_cpu_count() >= max(resources["cpu_budget"], value["initializer_proof_threads"]),
-             "RESOURCE_CPU_BUDGET_UNAVAILABLE")
-    need(value["source_binding"] == source_binding(), "SOURCE_CLOSURE_CHANGED")
-    need(value["network_plan_sha256"] == hashlib.sha256(encoded(value["network_plan"])).hexdigest(), "NETWORK_PLAN_HASH")
-    descriptor_receipt = read(private(args.descriptor_preflight))
-    b.check_descriptor_preflight(value, descriptor_receipt)
-    ledger = ledger_check(value, read(private(args.attempt_ledger)), digest(args.plan), charged=initialized) if args.attempt_ledger.exists() else None
-    need(not initialized or ledger is not None, "INITIALIZER_LEDGER_REQUIRED")
-    artifacts = load("scripts/cec_artifacts.py", "llwr_healthy_artifacts")
-    store = artifacts.Store(ROOT / ".local/artifact-store")
-    bundles = [store.select(value[name])[1] for name in ("runtime_build", "auxiliary_build")]
-    runtime, auxiliary = bundles
-    descriptor_role_binding(descriptor_receipt,auxiliary)
-    need({"wallet", "driver", "artifact_helper", "node", "engine", "helper", "generator", "engine_guard", "scenario"} <= set(runtime["roles"]), "PRODUCTION_RUNTIME_ROLES")
-    need(ROLE in auxiliary["roles"], "REAL_RUNTIME_PRODUCER_ROLE")
-    required = value["source_binding"]["compiled_source_sha256"]
-    provenance(runtime, {n:p for n,p in required.items() if n not in (DRIVER,DESCRIPTOR)})
-    provenance(auxiliary, required)
-    for role, source in (("driver", "scripts/cec-lab"), ("artifact_helper", "scripts/cec_artifacts.py")):
-        need(runtime["roles"][role]["sha256"] == digest(ROOT / source), "MAINTAINED_HELPER_ROLE")
-    run_path = Path(value["run_directory"])
-    need(run_path.absolute() == run_path and run_path.parent.resolve(strict=True) == run_path.parent
-         and run_path.is_relative_to(ROOT / ".local"), "CANONICAL_RUN")
-    run = None
-    if run_path.exists():
-        private(run_path, True)
-        for name in ("input-plan.json", "normalized-plan.json"):
-            need(read(run_path / name) == value["network_plan"], "INITIALIZED_INVENTORY_ENVELOPE_CHANGED")
-        lab = load("scripts/cec-lab", "llwr_healthy_lab")
-        run = lab.Run(run_path)
-        need(run.processes() == [], "NEVER_STARTED_RUN_REQUIRED")
-        manifest = run.manifest
-        envelope = declared_cpu_envelope(value)
-        if envelope is not None:
-            need(all(name in manifest["immutable_files_sha256"] for name in
-                     ("resource-policy.json", "cpu-envelope.json")), "INITIALIZED_RESOURCE_PINS")
-            need(read(run_path / "resource-policy.json") == value["resource_policy"] and
-                 read(run_path / "cpu-envelope.json") == envelope, "INITIALIZED_RESOURCE_ENVELOPE_CHANGED")
-        need(manifest["schema"] == "cec-lab-manifest-v0" and manifest["mode"] == "cec"
-             and len(manifest["validators"]) == 9 and manifest["resources"] == expected_manifest_resources(value), "ACTUAL_N9_MANIFEST")
-        for role, pin in runtime["roles"].items():
-            need(manifest["binaries"].get(role, {}).get("sha256") == pin["sha256"], "INITIALIZED_RUNTIME_ROLE_CHANGED")
-        configs = set()
-        for wallet in value["network_plan"]["wallets"]:
-            path = run_path / "wallet-configs" / (wallet["name"] + ".json")
-            private(path)
-            config = read(path)
-            need(manifest["immutable_files_sha256"].get(str(path.relative_to(run_path))) == digest(path)
-                 and config.get("proof_threads", 2) == 2, "CONFIG_SOURCE_PIN")
-            pair = tuple(config[name] for name in ("wallet_dir", "keyring_dir"))
-            need(pair not in configs, "INDEPENDENT_WALLET_POPULATIONS")
-            configs.add(pair)
-            for name in ("wallet_dir", "keyring_dir"):
-                need(Path(config[name]).is_relative_to(run_path), "ORIGINAL_PRIVATE_STATE_REQUIRED")
-                private(config[name], True)  # Metadata only, never inspect contents.
-            for name in ("engine_genesis_file", "native_observer", "crypto_profile", "crypto_lock", "verification_key", "cargo_lock"):
-                trust = Path(config[name])
-                need(trust.is_relative_to(run_path) and trust.resolve(strict=True) == trust, "CONFIG_TRUST_CONTEXT_PIN")
-                if name == "native_observer":
-                    helper = manifest["binaries"]["helper"]
-                    helper_file = Path(helper["file"])
-                    need(not helper_file.is_absolute() and all(p not in ("", ".", "..") for p in helper["file"].split("/"))
-                         and str(run_path / helper_file) == str(trust)
-                         and HEX.fullmatch(helper["sha256"]) and helper["sha256"] == digest(trust), "CONFIG_TRUST_CONTEXT_PIN")
-                else:
-                    need(manifest["immutable_files_sha256"].get(str(trust.relative_to(run_path))) == digest(trust), "CONFIG_TRUST_CONTEXT_PIN")
-        marker = run_path / "LLWR-B1-HEALTHY-PHASE.json"
-        need(not marker.exists(), "HEALTHY_PHASE_ALREADY_STARTED")
-    need(not initialized or run is not None, "EXPLICIT_INITIALIZED_RUN_REQUIRED")
-    output, ipc = Path(value["output_directory"]), Path(value["socket_root"])
-    need(output == run_path / "evidence/llwr-runtime-healthy" and ipc.is_relative_to(ROOT / ".local")
-         and len(str(ipc).encode()) <= 66, "EVIDENCE_SOCKET_SCOPE")
-    if prepared:
-        validate_prepared(value, args.plan, run)
-        private(ipc, True)
-        need(all(not (ipc / c["id"]).exists() for c in cells(value)), "RUNTIME_SOCKET_EPOCH_ALREADY_USED")
-    elif initialized:
-        need(not output.exists() and not ipc.exists(), "PREPARATION_ALREADY_ATTEMPTED")
-    if not inner:
-        common = load("scripts/cec-contention-recovery.py","llwr_candidate_host")
-        common.host_preflight()
-        nsr = load("scripts/cec-nsr.py","llwr_candidate_quiet")
-        nsr.require_formal_quiet(store,bundles)
-    return value, store, runtime, auxiliary, run
+    raise Refused("PRE_NAM_RUNTIME_UNSUPPORTED")
 
 
 def prepare_all(value, run, output, provider):
@@ -2181,7 +2019,7 @@ def execute(args):
     need(all((not p.exists() for p in paths.values())), 'SUPERVISOR_ONCE_REQUIRED')
     atomic(evidence / (value['attempt_id'] + '-healthy-invoked.json'), dict(schema='cec-llwr-b1-measurement-invoked-v1', attempt_id=value['attempt_id'], plan_sha256=digest(args.plan), started_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), fresh_budget_precharged=True, additional_initializer_count=0))
     parent = Path('/proc/self/ns/net').stat()
-    argv = ['/usr/bin/time', '-v', '-o', str(paths['time']), '/usr/bin/unshare', '--user', '--map-current-user', '--keep-caps', '--net', sys.executable, '-B', str(Path(__file__).resolve()), '_inner', '--plan', str(args.plan.absolute()), '--attempt-ledger', str(args.attempt_ledger.absolute()), '--descriptor-preflight', str(args.descriptor_preflight.absolute()), '--parent-netns', f'{parent.st_dev}:{parent.st_ino}']
+    argv = ['/usr/bin/time', '-v', '-o', str(paths['time']), '/usr/bin/unshare', '--user', '--map-current-user', '--keep-caps', '--net', sys.executable, '-B', str(Path(__file__).resolve()), '_inner', '--plan', str(args.plan.absolute()), '--attempt-ledger', str(args.attempt_ledger.absolute()), '--parent-netns', f'{parent.st_dev}:{parent.st_ino}']
     env = {key: val for key, val in os.environ.items() if key in {'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'LD_LIBRARY_PATH'}}
     env.update(CEC_LAB_REPOSITORY=str(ROOT), CEC_ARTIFACT_STORE=str(ROOT / '.local/artifact-store'), RAYON_NUM_THREADS='2', GOMAXPROCS='1')
     receipt = dict(schema='cec-llwr-b1-healthy-supervisor-v1', attempt_id=value['attempt_id'], status='RUNNING', cleanup='PENDING', plan_sha256=digest(args.plan), whole_deadline_seconds=WHOLE, cleanup_grace_seconds=CLEANUP)
@@ -2243,7 +2081,7 @@ def execute_profile(args, value, run):
     origin = time.monotonic()
     final = origin + value['deadlines']['whole_seconds']
     deadline = final - CLEANUP - FINAL_PUBLICATION
-    argv = ['/usr/bin/unshare', '--user', '--map-current-user', '--keep-caps', '--net', sys.executable, '-B', str(Path(__file__).resolve()), '_inner', '--plan', str(args.plan.absolute()), '--attempt-ledger', str(args.attempt_ledger.absolute()), '--descriptor-preflight', str(args.descriptor_preflight.absolute()), '--parent-netns', f'{parent.st_dev}:{parent.st_ino}', '--absolute-deadline', str(deadline)]
+    argv = ['/usr/bin/unshare', '--user', '--map-current-user', '--keep-caps', '--net', sys.executable, '-B', str(Path(__file__).resolve()), '_inner', '--plan', str(args.plan.absolute()), '--attempt-ledger', str(args.attempt_ledger.absolute()), '--parent-netns', f'{parent.st_dev}:{parent.st_ino}', '--absolute-deadline', str(deadline)]
     logs = run.path / 'evidence' / (value['attempt_id'] + '-healthy-supervisor')
     logs.mkdir(mode=448)
     S = load('scripts/cec-llwr-owned-supervisor.py', 'llwr_healthy_root_supervisor')
@@ -2277,7 +2115,7 @@ def main():
     item.add_argument('--allowance-reference', type=Path)
     for command in ('preflight', 'prepare', 'execute', '_inner'):
         item = sub.add_parser(command)
-        for name in ('plan', 'attempt-ledger', 'descriptor-preflight'):
+        for name in ('plan', 'attempt-ledger'):
             item.add_argument('--' + name, type=Path, required=True)
         if command == 'preflight':
             item.add_argument('--prepared', action='store_true')
@@ -2317,6 +2155,9 @@ def main():
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (Refused,OSError,ValueError,KeyError,TypeError,RuntimeError,subprocess.SubprocessError):
+    except Refused as error:
+        print(json.dumps(dict(status="BLOCKED",failure_code=str(error))),file=sys.stderr)
+        raise SystemExit(1)
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError,subprocess.SubprocessError):
         print(json.dumps(dict(status="BLOCKED",failure_code="CANDIDATE_PREFLIGHT_OR_EVIDENCE_REFUSED")),file=sys.stderr)
         raise SystemExit(1)

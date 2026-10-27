@@ -2195,10 +2195,7 @@ impl Inner {
         phase: Phase,
         tx: Id,
     ) -> Result<VoteOutcome, StoreError> {
-        if !self.state.ledger.descriptor().network_admission_allowed()
-            || (self.state.ledger.descriptor().is_pndr_public_candidate()
-                && phase == Phase::Recover)
-        {
+        if !self.state.ledger.descriptor().network_admission_allowed() || phase == Phase::Recover {
             return Err(StoreError::FastPathDisabled);
         }
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
@@ -2768,11 +2765,7 @@ impl DurableWriter {
         self.check_request_size(payment.len(), 0)?;
         {
             let g = self.lock()?;
-            let tx = if g.state.ledger.descriptor().is_pndr_public_candidate() {
-                g.state.ledger.descriptor().payment_id(payment)?
-            } else {
-                cec_crypto::transaction_id(payment)
-            };
+            let tx = g.state.ledger.descriptor().payment_id(payment)?;
             if !g.state.intents.contains(&(Phase::Reserve, tx)) {
                 g.check_new_intent()?;
             }
@@ -3153,9 +3146,7 @@ impl DurableWriter {
         {
             return Err(StoreError::FastPathDisabled);
         }
-        if g.state.ledger.descriptor().is_pndr_public_candidate()
-            && kind == ArtifactKind::RecoverVote
-        {
+        if kind == ArtifactKind::RecoverVote {
             return Err(StoreError::FastPathDisabled);
         }
         if g.failed

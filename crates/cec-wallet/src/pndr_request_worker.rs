@@ -273,12 +273,11 @@ pub(crate) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cec_crypto::{FullViewingKey, Scope, SpendingKey, pndr_contacts::ContactIssuer};
+    use cec_crypto::pndr_contacts::ContactIssuer;
     #[test]
     fn refuses_substituted_worker_request_and_wrong_envelope_class() {
         let issuer = ContactIssuer::generate().unwrap();
         let payer = ContactIssuer::generate().unwrap();
-        let spending = Option::<SpendingKey>::from(SpendingKey::from_bytes([7; 32])).unwrap();
         let body = PaymentRequestBody {
             context: RequestContext {
                 network: [1; 32],
@@ -291,9 +290,8 @@ mod tests {
             receiving_bundle_id: [5; 32],
             receiving_bundle_generation: 1,
             receiving_policy_commitment: [6; 32],
-            destination: FullViewingKey::from(&spending)
-                .address_at(0u32, Scope::External)
-                .to_raw_address_bytes(),
+            destination: crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+            asset: [10; 32],
             amount: 42,
             memo: Vec::new(),
             request_id: [9; 32],

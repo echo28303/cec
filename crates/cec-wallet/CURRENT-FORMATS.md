@@ -2,9 +2,9 @@
 
 Current checkpoint operations use only CECCHK1 binary responses with original
 native files and mandatory committed replay metadata. Current payment rows use
-only CECPAY02; paged stores use only strict `cec-paged-ledger-v4`, without a
+only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v1`, without a
 cutoff or layout policy. JSON checkpoint clients, JSON payment rows and paged
-v1/v2/v3 descriptors are unsupported and never converted or reset. See the
+pre-NAM descriptors are unsupported and never converted or reset. See the
 [current API/storage contract](../../docs/current-data-formats.md) for exact
 bounds, ingress checks and current-format reconstruction requirements.
 
@@ -17,7 +17,8 @@ authorized coordinated cutover; replacing binaries does not upgrade old stores.
 
 S27b prospectively retires pre-Joint wallet serialization, format converters,
 legacy-to-Joint migration, and the direct v1 CLI. Current software opens only
-its supported current encrypted store and exact authenticated context. It never
+its supported current encrypted store (`cec-private-wallet-nam-v3`) and exact
+authenticated context. It never
 falls back to an old decoder, resets a head, or converts monetary state.
 
 Fresh setup retains purpose-tagged encrypted key enrollment before genesis
@@ -51,9 +52,15 @@ contention recovery use the current indexed runtime and retain their admission
 and funding guards; retirement of the duplicate disk wallet does not cancel
 those features or authorize their network activation.
 
-The upstream `orchard` dependency supplies current Ironwood cryptography. The
-base genesis representation supplies current verified initialization where
-required; neither is a retired wallet compatibility format.
+The ordinary NAM path uses direct authenticated NAM genesis and the selected
+compiled `cec-nam` proof artifacts. Retained swap/recovery consumers of upstream
+`orchard` do not confer current ordinary-payment acceptance. Current signed
+receiving bundles use owner32/grammar2, payment requests bind asset32/grammar2,
+and one `PNDRNAME` padded final envelope replaces paired note/reference formats.
+The owner runtime configuration schema is `cec-pndr-owner-runtime-v2` and requires
+current initialization trust and proof material. Client note/fee values use
+canonical decimal atomic strings; the retained internal values remain checked
+integers. Unsupported predecessor inputs fail without conversion or reset.
 
 The explicitly selected local PNDR feature admits fresh four- and nine-member
 configurations through the same checked descriptor/genesis/authorization path.
@@ -68,10 +75,9 @@ commit `cb3e39179cdfab6caa47d376031522a11286c932`. Its final scoped report is
 earlier contained reports remain historical evidence. The retained run and
 private histories stay paired with their recorded compatible executables.
 
-The [efficiency integration](../../docs/efficiency-integration.md) preserves S28
-behavior while applying the current formats above. Its recovery checks use fresh
-v4 state; source integration does not convert the retained S28 run or authorize
-restarting it. That integration did not authorize S29 execution. Subsequent
-bounded S29 work uses fresh current-format state and test-gated process cuts;
-its actual outcome is recorded in `cec-support/reports/CEC-PNDR/S29/SUMMARY.md`.
+The historical [efficiency integration](../../docs/efficiency-integration.md)
+preserves its recorded S28 formats and evidence. It does not establish current
+NAM wallet or recovery acceptance. Retained S28–S30 runs remain paired with
+their original executables and private signing history; no conversion or restart
+is authorized by this format change. Their reports retain their original scope.
 Public/mainnet activation remains disabled.

@@ -64,19 +64,20 @@ impl LocalPndrAuthorization {
                 "config_hash_hex",
                 "genesis_hash_hex",
                 "engine_genesis_sha256_hex",
-                "base_profile_id_hex",
-                "payment_profile_id_hex",
+                "proof_profile_id_hex",
+                "genesis_artifact_hex",
+                "resource_policy_id_hex",
+                "descriptor_id_hex",
                 "nodes",
             ],
         )?;
         let run_id = descriptor::text(&m["run_id"])?;
-        if m["schema_version"] != "cec-pndr-local-network-authorization-v1"
+        if m["schema_version"] != "cec-nam-local-network-authorization-v1"
             || run_id.len() != 32
             || !run_id
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || height != 0
-            || !descriptor.is_pndr_public_candidate()
             || !matches!(descriptor.members().len(), 4 | 9)
             || descriptor.recovery_enabled()
             || descriptor.recovery_v2_enabled()
@@ -85,8 +86,12 @@ impl LocalPndrAuthorization {
             || descriptor::hex_id(&m["config_hash_hex"])? != config
             || descriptor::hex_id(&m["genesis_hash_hex"])? != genesis
             || descriptor::hex_id(&m["engine_genesis_sha256_hex"])? != native_genesis_sha256
-            || descriptor::hex_id(&m["base_profile_id_hex"])? != descriptor.base_profile_id()
-            || descriptor::hex_id(&m["payment_profile_id_hex"])? != descriptor.profile_id()
+            || descriptor::hex_id(&m["proof_profile_id_hex"])? != descriptor.profile_id()
+            || descriptor::hex_id(&m["genesis_artifact_hex"])?
+                != descriptor.nam_genesis().artifact_identity()
+            || descriptor::hex_id(&m["resource_policy_id_hex"])? != descriptor.nam_context().policy
+            || descriptor::hex_id(&m["descriptor_id_hex"])?
+                != crate::descriptor_digest(descriptor.bytes())
         {
             return Err(LedgerError::Descriptor);
         }
@@ -187,31 +192,95 @@ mod binding_tests {
     use super::*;
     use serde_json::json;
     fn candidate_descriptor(count: usize) -> crate::NetworkDescriptor {
-        let mut value: Value = serde_json::from_slice(include_bytes!(
-            "../../../artifacts/ledger-vectors/network-descriptor.json"
-        ))
+        use cec_nam::{
+            genesis,
+            proof::Artifacts,
+            registry::GenesisConfig,
+            supply::{self, Allocation, Bootstrap, NativeSupply},
+        };
+        static ARTIFACTS: std::sync::OnceLock<Arc<Artifacts>> = std::sync::OnceLock::new();
+        let artifacts = ARTIFACTS
+            .get_or_init(|| Arc::new(Artifacts::derive().unwrap()))
+            .clone();
+        let authority = ed25519_dalek::SigningKey::from_bytes(&[91; 32])
+            .verifying_key()
+            .to_bytes();
+        let bootstrap = Bootstrap {
+            network: [9; 32],
+            native_precision: 0,
+            admission_key: authority,
+        }
+        .encode()
         .unwrap();
-        value["schema_version"] = json!("cec-network-descriptor-pndr-public-v1");
-        value["profile_id_hex"] = json!(hex::encode(cec_crypto::pndr_public::descriptor_id()));
-        value["base_profile_id_hex"] = json!(hex::encode(cec_crypto::reference_profile_id()));
-        value["consensus_limits"]["max_transaction_bytes"] = json!(cec_crypto::pndr_public::T_LEN);
-        value["roster"] = json!(
-            (0..count)
-                .map(|i| {
-                    let cec = ed25519_dalek::SigningKey::from_bytes(&[1 + i as u8; 32]);
-                    let comet = ed25519_dalek::SigningKey::from_bytes(&[65 + i as u8; 32]);
-                    let peer = libp2p_identity::Keypair::generate_ed25519()
-                        .public()
-                        .to_peer_id();
-                    json!({"cec_public_key_hex":hex::encode(cec.verifying_key().as_bytes()),
-                "comet_public_key_hex":hex::encode(comet.verifying_key().as_bytes()),
-                "transport_peer_id":peer.to_string()})
-                })
-                .collect::<Vec<_>>()
-        );
-        let bytes = cj::encode(&value).unwrap();
-        assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
-        crate::NetworkDescriptor::parse_pndr_evaluation(&bytes).unwrap()
+        let registry = supply::encode_registry(
+            &NativeSupply {
+                precision: 0,
+                genesis_issued: supply::GENESIS_CEC,
+                future_issued: 0,
+                burned: 0,
+                eligible_rewards: 0,
+            },
+            &[],
+        )
+        .unwrap();
+        let mut owner = [0; 32];
+        owner[0] = 1;
+        let allocations = supply::encode_allocations(&[Allocation {
+            asset: [0; 32],
+            ordinal: 0,
+            amount: supply::GENESIS_CEC as u64,
+            owner: cec_nam::note::FieldBytes::new(owner).unwrap(),
+        }])
+        .unwrap();
+        let policy = cec_nam::fees::ResourcePolicy {
+            weights: cec_nam::fees::ResourceUsage {
+                public_bytes: 1,
+                decode_items: 1,
+                monetary_proofs: 1,
+                auth_signatures: 1,
+                state_queries: 1,
+                nullifier_writes: 1,
+                output_appends: 1,
+            },
+            max_public_bytes: 1048576,
+            max_work: 2000000,
+        };
+        let bytes = genesis::build(
+            &GenesisConfig {
+                bootstrap: &bootstrap,
+                registry: &registry,
+                allocations: &allocations,
+            },
+            artifacts.identity(),
+            policy.id().unwrap(),
+        )
+        .unwrap();
+        let genesis = genesis::Genesis::authenticate(
+            &bytes,
+            &genesis::Trust {
+                artifact: genesis::artifact_identity(&bytes),
+                proof: artifacts.identity(),
+                policy: policy.id().unwrap(),
+            },
+        )
+        .unwrap();
+        let roster = (0..count).map(|i| {
+            let cec = ed25519_dalek::SigningKey::from_bytes(&[1+i as u8;32]);
+            let comet = ed25519_dalek::SigningKey::from_bytes(&[65+i as u8;32]);
+            let peer = libp2p_identity::Keypair::generate_ed25519().public().to_peer_id();
+            json!({"cec_public_key_hex":hex::encode(cec.verifying_key().as_bytes()),"comet_public_key_hex":hex::encode(comet.verifying_key().as_bytes()),"transport_peer_id":peer.to_string()})
+        }).collect::<Vec<_>>();
+        let bytes = cj::encode(&json!({"schema_version":"cec-network-nam-v1","genesis_artifact":hex::encode(genesis.artifact_identity()),
+            "profile_id":hex::encode(artifacts.identity()),"roster":roster,
+            "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
+            "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":1048576,"max_work":"2000000"}})).unwrap();
+        crate::NetworkDescriptor::parse_nam(
+            &bytes,
+            &genesis,
+            artifacts,
+            crate::descriptor_digest(&bytes),
+        )
+        .unwrap()
     }
     fn candidate_manifest(descriptor: &crate::NetworkDescriptor) -> Value {
         assert!(!descriptor.network_admission_allowed());
@@ -224,10 +293,11 @@ mod binding_tests {
                 "transport_address":format!("/ip4/127.0.0.1/tcp/{}",port+4),
                 "engine_config_path":format!("/public-test/config-{i}.toml"), "engine_config_sha256_hex":hex::encode([4;32])})
         }).collect::<Vec<_>>();
-        json!({"schema_version":"cec-pndr-local-network-authorization-v1", "run_id":"11".repeat(16),
+        json!({"schema_version":"cec-nam-local-network-authorization-v1", "run_id":"11".repeat(16),
             "network_id_hex":hex::encode(descriptor.network_id()), "config_hash_hex":hex::encode([1;32]),
             "genesis_hash_hex":hex::encode([2;32]), "engine_genesis_sha256_hex":hex::encode([3;32]),
-            "base_profile_id_hex":hex::encode(descriptor.base_profile_id()), "payment_profile_id_hex":hex::encode(descriptor.profile_id()),
+            "proof_profile_id_hex":hex::encode(descriptor.profile_id()), "genesis_artifact_hex":hex::encode(descriptor.nam_genesis().artifact_identity()),
+            "resource_policy_id_hex":hex::encode(descriptor.nam_context().policy), "descriptor_id_hex":hex::encode(crate::descriptor_digest(descriptor.bytes())),
             "nodes":nodes})
     }
     #[test]
@@ -252,11 +322,15 @@ mod binding_tests {
                 "config_hash_hex",
                 "genesis_hash_hex",
                 "engine_genesis_sha256_hex",
-                "base_profile_id_hex",
-                "payment_profile_id_hex",
+                "proof_profile_id_hex",
+                "genesis_artifact_hex",
+                "resource_policy_id_hex",
+                "descriptor_id_hex",
             ] {
                 let mut wrong = manifest.clone();
-                wrong[field] = json!(hex::encode([9; 32]));
+                let mut substituted = descriptor::hex_id(&manifest[field]).unwrap();
+                substituted[0] ^= 1;
+                wrong[field] = json!(hex::encode(substituted));
                 assert!(verify(&wrong).is_err(), "{field}");
             }
             for field in [
@@ -313,9 +387,14 @@ mod binding_tests {
             // Neither the bytes nor an unrelated parser acquire the in-memory permit.
             assert_eq!(descriptor.bytes(), bytes);
             assert!(
-                !crate::NetworkDescriptor::parse_pndr_evaluation(&bytes)
-                    .unwrap()
-                    .network_admission_allowed()
+                !crate::NetworkDescriptor::parse_nam(
+                    &bytes,
+                    descriptor.nam_genesis(),
+                    descriptor.nam_artifacts(),
+                    crate::descriptor_digest(&bytes)
+                )
+                .unwrap()
+                .network_admission_allowed()
             );
             assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
         }

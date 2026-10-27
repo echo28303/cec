@@ -3,9 +3,10 @@
 //! the retained S08 contact-history path and are deliberately not reconstructed
 //! from a bare latest bundle. No recipient secret enters this module.
 use crate::{Id, Result, WalletError, wallet_v2::WalletV2};
-use cec_crypto::pndr_contacts::{BUNDLE_BODY_LEN, ContactPublicKey};
+use cec_crypto::pndr_contacts::{
+    BUNDLE_BODY_LEN, BUNDLE_DELIVERY_GENERATION_OFFSET, ContactPublicKey,
+};
 use cec_crypto::pndr_nd1::{Context, Purpose};
-use orchard::Address;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -17,7 +18,7 @@ pub(crate) struct CheckedReceivingPolicy {
     bundle_generation: u64,
     parent: Id,
     context: Context,
-    destination: [u8; 43],
+    destination: [u8; 32],
     delivery_key: [u8; 1216],
     recovery_generation: u64,
     recovery_key: [u8; 1216],
@@ -62,7 +63,7 @@ impl CheckedReceivingPolicy {
         current: bool,
     ) -> Result<Self> {
         if signed_s08_bundle.len() != BUNDLE_BODY_LEN + 64
-            || expected_context.purpose() != Purpose::Note
+            || expected_context.purpose() != Purpose::Delivery
         {
             return Err(WalletError::Request);
         }
@@ -70,7 +71,7 @@ impl CheckedReceivingPolicy {
             bytes: signed_s08_bundle,
             position: 0,
         };
-        if r.take(9)? != b"PNDRS08B\x01" || r.u16()? != 1 {
+        if r.take(9)? != b"PNDRS08B\x02" || r.u16()? != 1 {
             return Err(WalletError::Request);
         }
         let root = r.array()?;
@@ -106,14 +107,14 @@ impl CheckedReceivingPolicy {
             .filter(|n| *n > 0 && *n <= MAX_LIFETIME)
             .is_none()
             || (current && (trusted_now < issued_at || trusted_now >= until))
-            || r.byte()? != 3
+            || r.byte()? != 4
         {
             return Err(WalletError::Request);
         }
         let destination = r.array()?;
-        let address = Option::<Address>::from(Address::from_raw_address_bytes(&destination))
-            .ok_or(WalletError::Address)?;
-        if address.to_raw_address_bytes() != destination {
+        let owner =
+            cec_nam::note::FieldBytes::new(destination).map_err(|_| WalletError::Address)?;
+        if owner.is_zero() {
             return Err(WalletError::Address);
         }
         let generation = r.u64()?;
@@ -148,7 +149,7 @@ impl CheckedReceivingPolicy {
             .verify_bundle(&signed_s08_bundle[..BUNDLE_BODY_LEN], &signature)
             .map_err(|_| WalletError::Request)?;
         let mut digest = Sha256::new();
-        digest.update(b"CEC-PNDR-S08-BUNDLE-ID\x01");
+        digest.update(b"CEC-PNDR-S08-BUNDLE-ID\x02");
         digest.update((BUNDLE_BODY_LEN as u32).to_be_bytes());
         digest.update(&signed_s08_bundle[..BUNDLE_BODY_LEN]);
         Ok(Self {
@@ -174,7 +175,7 @@ impl CheckedReceivingPolicy {
     pub(crate) fn signed_bundle(&self) -> &[u8] {
         &self.bundle
     }
-    pub(crate) fn destination(&self) -> [u8; 43] {
+    pub(crate) fn destination(&self) -> [u8; 32] {
         self.destination
     }
     pub(crate) fn delivery_key(&self) -> &[u8; 1216] {
@@ -284,7 +285,7 @@ fn base_context(context: &Context) -> Vec<u8> {
 fn selected_context(base: &Context, bundle: &[u8]) -> Result<Context> {
     let generation = u64::from_be_bytes(
         bundle
-            .get(271..279)
+            .get(BUNDLE_DELIVERY_GENERATION_OFFSET..BUNDLE_DELIVERY_GENERATION_OFFSET + 8)
             .ok_or(WalletError::Request)?
             .try_into()
             .map_err(|_| WalletError::Request)?,
@@ -294,7 +295,7 @@ fn selected_context(base: &Context, bundle: &[u8]) -> Result<Context> {
         base.config(),
         base.profile(),
         base.genesis(),
-        Purpose::Note,
+        Purpose::Delivery,
         base.role(),
         generation,
     )
@@ -313,7 +314,7 @@ fn data_context(data: &ContactData) -> Result<Context> {
         r.array()?,
         r.array()?,
         r.array()?,
-        Purpose::Note,
+        Purpose::Delivery,
         1,
         1,
     )
@@ -486,7 +487,7 @@ impl WalletV2 {
         trusted_now: u64,
         delivery_seed: Option<&[u8; 32]>,
     ) -> Result<(ContactData, CheckedReceivingPolicy)> {
-        if expected_context.purpose() != Purpose::Note {
+        if expected_context.purpose() != Purpose::Delivery {
             return Err(WalletError::Request);
         }
         let mut data = self.store.pndr_contact(&root)?.unwrap_or(ContactData {
@@ -616,18 +617,27 @@ impl WalletV2 {
                 CheckedReceivingPolicy::verify_inner(raw, root, &context, now, false, true)?;
             policies.push(policy);
         }
-        for policy in &policies {
-            self.pndr_validate_current_creation(policy, now)?;
-        }
-        Ok(())
+        self.pndr_validate_current_pair(&policies[0], &policies[1], now)
     }
-    /// Actual fresh creation re-reads the protected floor and supplied time.
+    /// Fresh creation re-reads both protected floors at the same supplied time.
     /// An old CheckedReceivingPolicy cannot lower either observation.
-    pub(crate) fn pndr_validate_current_creation(
+    pub(crate) fn pndr_validate_current_pair(
+        &mut self,
+        recipient: &CheckedReceivingPolicy,
+        sender: &CheckedReceivingPolicy,
+        now: u64,
+    ) -> Result<()> {
+        let floors = [
+            self.pndr_prepare_current_creation(recipient, now)?,
+            self.pndr_prepare_current_creation(sender, now)?,
+        ];
+        self.store.pndr_save_contacts(&floors)
+    }
+    fn pndr_prepare_current_creation(
         &mut self,
         policy: &CheckedReceivingPolicy,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<ContactData> {
         policy.valid_at(now)?;
         let mut data = match self.store.pndr_contact(&policy.root)? {
             Some(data) => data,
@@ -656,6 +666,6 @@ impl WalletV2 {
             return Err(WalletError::RecoveryGuarded);
         }
         data.highwater = now;
-        self.store.pndr_save_contact(&data)
+        Ok(data)
     }
 }

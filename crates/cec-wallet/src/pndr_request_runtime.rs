@@ -125,6 +125,7 @@ impl RequestRuntime {
         contact: &ContactRuntime,
         command: &str,
         payer: &str,
+        asset: Id,
         amount: u64,
         memo: &str,
         until: u64,
@@ -135,6 +136,7 @@ impl RequestRuntime {
         if !(Command::CreateRequest {
             command_id: command.into(),
             root_hex: payer.into(),
+            asset_hex: hex::encode(asset),
             amount,
             memo: memo.into(),
             valid_until: until,
@@ -147,6 +149,7 @@ impl RequestRuntime {
         // Repeat the original creation payload without manufacturing a new ID.
         if let Some(body) = wallet.store.pndr_workflow_request_draft(&cmd)? {
             if body.intended_payer.contact_exchange_bytes() != payer_root
+                || body.asset != asset
                 || body.amount != amount
                 || body.memo != memo.as_bytes()
                 || body.expires_at != until
@@ -172,6 +175,7 @@ impl RequestRuntime {
             receiving_bundle_generation: own.generation(),
             receiving_policy_commitment: own.policy_commitment(),
             destination: own.destination(),
+            asset,
             amount,
             memo: memo.as_bytes().to_vec(),
             request_id: error(PaymentRequestBody::unpredictable_id())?,
@@ -302,7 +306,7 @@ impl RequestRuntime {
             }
             for grant in &ring {
                 let c = error(Context::decode(&grant.context))?;
-                if c.purpose() != Purpose::Note
+                if c.purpose() != Purpose::Delivery
                     || c.role() != 1
                     || c.network() != contact.context.network
                     || c.config() != contact.context.config
@@ -633,6 +637,7 @@ fn body_view(
         creation_command_id: command,
         issuer_root_hex: hex::encode(body.requester.contact_exchange_bytes()),
         payer_root_hex: hex::encode(body.intended_payer.contact_exchange_bytes()),
+        asset_hex: hex::encode(body.asset),
         amount: body.amount,
         memo: String::from_utf8_lossy(&body.memo).into_owned(),
         valid_until: body.expires_at,
@@ -648,7 +653,7 @@ fn request_view(
     row: &WorkflowRequest,
 ) -> Result<RequestView> {
     let request = row.parsed()?;
-    let mut state = match row.disposition {
+    let state = match row.disposition {
         RequestDisposition::Pending => RequestState::Pending,
         RequestDisposition::Dismissed => RequestState::Dismissed,
         RequestDisposition::Approved { command } => {
@@ -668,22 +673,6 @@ fn request_view(
             }
         }
     };
-    if let Some(payment) = wallet
-        .store
-        .pndr_workflow_request_payment(&request.body().request_id)?
-    {
-        if view
-            .applied(&payment.transaction)
-            .map_err(|_| WalletError::History)?
-            .is_some()
-        {
-            // Incoming association has already checked the authenticated owned
-            // note and signed local request. No remote "paid" flag is accepted.
-            state = RequestState::Paid {
-                command_id: hex::encode(row.creation_command.ok_or(WalletError::Artifact)?),
-            };
-        }
-    }
     Ok(body_view(
         request.body(),
         row.creation_command.map(hex::encode),

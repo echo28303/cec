@@ -304,12 +304,12 @@ fn project(
     )
 }
 
-/// Reuse only three distinct, actually materialized and currently protected
+/// Reuse only the distinct, actually materialized and currently protected
 /// delivery objects in this exact original namespace. Ciphertext stays opaque.
-pub(super) fn completed_triplet(
+pub(super) fn completed_outputs(
     prefix: &c::VerifiedCatalogPrefix,
     put: &p::Capability,
-    digests: &[p::Id; 3],
+    digests: &[p::Id],
     key_length: u32,
     now: u64,
     until: u64,
@@ -321,11 +321,14 @@ pub(super) fn completed_triplet(
             && key_length > 0
             && key_length <= 65536
             && until > now
-            && (!recipient_only || prefix.objects().len() == 3),
+            && (1..=8).contains(&digests.len())
+            && (!recipient_only || prefix.objects().len() == digests.len()),
     )?;
-    let lengths = [key_length, 2048, 2048];
+    let lengths = std::iter::once(key_length)
+        .chain(std::iter::repeat_n(2048, digests.len() - 1))
+        .collect::<Vec<_>>();
     let mut selected = std::collections::BTreeSet::new();
-    for index in 0..3 {
+    for index in 0..digests.len() {
         let matches = prefix
             .objects()
             .iter()
@@ -395,6 +398,7 @@ pub(super) fn project_mode(
         s26,
         current_local,
         false,
+        1,
         metrics,
     )
 }
@@ -430,6 +434,45 @@ pub(super) fn project_completion(
         false,
         true,
         true,
+        1,
+        metrics,
+    )
+}
+pub(super) fn project_current(
+    enrollment: &c::Enrollment,
+    puts: &[p::Capability],
+    permissions: &[a::Permission],
+    prefix: &c::VerifiedCatalogPrefix,
+    policy: &a::Policy,
+    now: u64,
+    until: u64,
+    reserve: u64,
+    snapshots: usize,
+    key_length: u32,
+    sender: bool,
+    sealed_stream_limit: u32,
+    completion: bool,
+    note_count: usize,
+    metrics: &Metrics,
+) -> Result<[u64; 6]> {
+    project_mode_inner(
+        enrollment,
+        puts,
+        permissions,
+        prefix,
+        policy,
+        now,
+        until,
+        reserve,
+        snapshots,
+        key_length,
+        sender,
+        sealed_stream_limit,
+        false,
+        false,
+        true,
+        completion,
+        note_count,
         metrics,
     )
 }
@@ -450,8 +493,10 @@ fn project_mode_inner(
     s26: bool,
     current_local: bool,
     completion: bool,
+    note_count: usize,
     metrics: &Metrics,
 ) -> Result<[u64; 6]> {
+    quota(note_count <= 7)?;
     quota(
         !completion
             || (current_local && !retained && !s26 && policy.capacity == w::Capacity::S28LocalV1),
@@ -477,7 +522,7 @@ fn project_mode_inner(
             && puts.len() == if sender { 3 } else { 1 },
     )?;
     // Only the S26 recipient has a prospectively protected key. The sender
-    // retains its unchanged complete key/note/reference triplet projection.
+    // retains its complete key and final-output projection.
     quota(!s26 || (!sender && !retained))?;
     quota(
         !current_local
@@ -583,21 +628,21 @@ fn project_mode_inner(
         }
         Ok(())
     };
-    // New S25 note and reference are exactly the opted-in padded2048 bytes.
+    // The current final envelope is one object for each real output. Shared
+    // recovery material is retained once per owner scope.
     if !retained && !completion {
-        append(
-            0,
-            if s26 || (current_local && !sender) {
-                vec![2048, 2048]
-            } else {
-                vec![key_length, 2048, 2048]
-            },
-        )?;
+        let mut lengths = vec![2048; note_count];
+        if !(s26 || (current_local && !sender)) {
+            lengths.insert(0, key_length);
+        }
+        if !lengths.is_empty() {
+            append(0, lengths)?;
+        }
     }
     if sender {
         let archive = archive_lengths_for_capacity(sealed_stream_limit, policy.capacity)?;
         let archive_objects = archive.len() as u64;
-        // The ordinary triplet occupies grant0; complete archives use the same
+        // The current output collection occupies grant0; complete archives use the same
         // fixed next-fit preference as native_archive_slot, never split grants.
         let mut assigned = [0u64; 2];
         let archive_bytes = u64::from(sealed_stream_limit) + 5623;
@@ -608,12 +653,16 @@ fn project_mode_inner(
                 let ordinary_objects = if current_local {
                     add(
                         base_used[slot].0,
-                        if slot == 0 && !completion { 3 } else { 0 },
+                        if slot == 0 && !completion {
+                            1 + note_count as u64
+                        } else {
+                            0
+                        },
                     )?
                 } else if retained {
                     base_used[slot].0
                 } else if slot == 0 {
-                    3
+                    1 + note_count as u64
                 } else {
                     0
                 };
@@ -621,7 +670,7 @@ fn project_mode_inner(
                     add(
                         base_used[slot].1,
                         if slot == 0 && !completion {
-                            add(u64::from(key_length), 4096)?
+                            add(u64::from(key_length), 2048 * note_count as u64)?
                         } else {
                             0
                         },
@@ -629,7 +678,7 @@ fn project_mode_inner(
                 } else if retained {
                     base_used[slot].1
                 } else if slot == 0 {
-                    add(u64::from(key_length), 4096)?
+                    add(u64::from(key_length), 2048 * note_count as u64)?
                 } else {
                     0
                 };
@@ -1233,7 +1282,7 @@ mod codec_projection_tests {
                 stage.set("UNPROTECTED_COMPLETED_FRAME_REFUSAL");
                 let incomplete = prefix()?;
                 assert!(matches!(
-                    completed_triplet(
+                    completed_outputs(
                         &incomplete,
                         &puts[0],
                         &digests,
@@ -1255,7 +1304,7 @@ mod codec_projection_tests {
         let complete = prefix()?;
         let completion_mutations = mark();
         stage.set("AUTHENTICATED_COMPLETED_TRIPLET_POSITIVE");
-        completed_triplet(
+        completed_outputs(
             &complete,
             &puts[0],
             &digests,
@@ -1264,7 +1313,7 @@ mod codec_projection_tests {
             7300,
             true,
         )?;
-        completed_triplet(
+        completed_outputs(
             &complete,
             &puts[0],
             &digests,
@@ -1309,7 +1358,7 @@ mod codec_projection_tests {
         let mut wrong = digests;
         wrong[1] = [99; 32];
         assert!(
-            completed_triplet(
+            completed_outputs(
                 &complete,
                 &puts[0],
                 &wrong,
@@ -1321,7 +1370,7 @@ mod codec_projection_tests {
             .is_err()
         );
         assert!(
-            completed_triplet(
+            completed_outputs(
                 &complete,
                 &puts[0],
                 &digests,
@@ -1333,7 +1382,7 @@ mod codec_projection_tests {
             .is_err()
         );
         assert!(
-            completed_triplet(
+            completed_outputs(
                 &complete,
                 &puts[1],
                 &digests,
@@ -1345,7 +1394,7 @@ mod codec_projection_tests {
             .is_err()
         );
         assert!(
-            completed_triplet(
+            completed_outputs(
                 &complete,
                 &puts[0],
                 &digests,
@@ -1357,7 +1406,7 @@ mod codec_projection_tests {
             .is_err()
         );
         assert!(
-            completed_triplet(
+            completed_outputs(
                 &complete,
                 &puts[0],
                 &digests,

@@ -397,7 +397,8 @@ fn prefix(raw: &[u8]) -> u64 {
 }
 fn allowed(class: Class, secret: Secret) -> bool {
     // No class-wide owner interface exemption. A separate typed field review
-    // may exclude only a genuine address field, never memo/association/key data.
+    // may exclude only validated current owner-command fields, never arbitrary
+    // memo/association/key data elsewhere.
     matches!((class, secret), (Class::KeyringIdentity, Secret::Wrapping))
 }
 fn json_whitespace(byte: u8) -> bool {
@@ -758,15 +759,46 @@ fn reviewed_owner_fields(e: &Entry, raw: &[u8], network: &Id) -> Result<Zeroizin
     use crate::runtime_ipc::{ResponseStatus, TypedRuntimeCommand as Command};
     if e.class == Class::OwnerRequest {
         let (request, mut value, parent) = owner_request(raw)?;
-        if let Command::Send { address, .. } | Command::Prepare { address, .. } = &request.command {
-            checked(
-                crate::address::decode_address(address, network),
-                "OWNER_ADDRESS_CODEC",
-            )?;
-            let field = format!("{parent}/command/address");
-            *value
-                .pointer_mut(&field)
-                .ok_or(Failure("OWNER_ADDRESS_FIELD"))? = serde_json::Value::Null;
+        #[cfg(feature = "pndr-send-candidate")]
+        if let Command::ContactPayment { operation } = &request.command {
+            use crate::pndr_api::Command as OwnerCommand;
+            // Only fields of an independently decoded current owner command
+            // are intended private owner data. No class-wide exception applies
+            // to logs, arbitrary paths, keys, witnesses or unknown schemas.
+            let (base, fields): (&str, &[&str]) = match operation {
+                OwnerCommand::Quote { .. } => (
+                    "/command/operation",
+                    &[
+                        "root_hex",
+                        "asset_hex",
+                        "amount",
+                        "fee",
+                        "memo",
+                        "request_id",
+                    ],
+                ),
+                OwnerCommand::Confirm { .. } => (
+                    "/command/operation/quote",
+                    &[
+                        "root_hex",
+                        "asset_hex",
+                        "amount",
+                        "fee",
+                        "memo",
+                        "request_id",
+                    ],
+                ),
+                OwnerCommand::CreateRequest { .. } => (
+                    "/command/operation",
+                    &["root_hex", "asset_hex", "amount", "memo"],
+                ),
+                _ => ("", &[]),
+            };
+            for field in fields {
+                *value
+                    .pointer_mut(&format!("{parent}{base}/{field}"))
+                    .ok_or(Failure("OWNER_PAYMENT_FIELD"))? = serde_json::Value::Null;
+            }
         }
         Ok(Zeroizing::new(checked(
             serde_json::to_vec(&value),
@@ -1568,7 +1600,7 @@ fn actual_private_records_match_hex_base64_and_enclosing_alignments() {
             digest: [35; 32],
         },
         owned_real_inputs: vec![[36; 32]],
-        candidate_scope: [[36; 32], [37; 32]],
+        candidate_scope: vec![[36; 32], [37; 32]],
         original: Some([38; 32]),
         sequence: 11,
     };
@@ -1614,26 +1646,48 @@ fn actual_private_records_match_hex_base64_and_enclosing_alignments() {
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
 #[test]
-fn owner_request_exclusion_is_typed_address_field_only() {
+fn owner_request_exclusion_is_exact_current_payment_fields_only() {
+    use crate::pndr_api::{Command as OwnerCommand, Quote, ServiceAllowance};
     use crate::runtime_ipc::{RuntimeRequest, TypedRuntimeCommand as Command};
-    let seed = Zeroizing::new([63u8; 32]);
-    let spending = SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
-        .unwrap_or_else(|_| panic!("TEST_KEY"));
-    let fvk = FullViewingKey::from(&spending);
-    let network = [71u8; 32];
-    let address = Zeroizing::new(
-        crate::address::encode_address(
-            &network,
-            &fvk.address_at(zip32::DiversifierIndex::from([0; 11]), Scope::External),
-        )
-        .unwrap_or_else(|_| panic!("TEST_ADDRESS")),
-    );
+    let network = [71; 32];
+    let root = "11".repeat(32);
+    let asset = "aa".repeat(32);
+    let memo = "owner-private-fixture-memo";
+    let amount = 123_456_789_012_345u64;
+    let fee = 823_456_789u64;
     let mut m = Matchers::new();
-    m.add(Secret::Address, address.as_bytes())
+    for value in [&root, &asset] {
+        m.add(Secret::Association, value.as_bytes())
+            .unwrap_or_else(|_| panic!("MATCHER_SETUP"));
+    }
+    for value in [amount.to_string(), fee.to_string()] {
+        m.pattern(Secret::Association, Zeroizing::new(value.into_bytes()))
+            .unwrap_or_else(|_| panic!("MATCHER_SETUP"));
+    }
+    m.pattern(Secret::Memo, Zeroizing::new(memo.as_bytes().to_vec()))
         .unwrap_or_else(|_| panic!("MATCHER_SETUP"));
+    let seed = Zeroizing::new([63u8; 32]);
     m.add(Secret::Seed, seed.as_ref())
         .unwrap_or_else(|_| panic!("MATCHER_SETUP"));
+    let quote = Quote {
+        quote_id: "22".repeat(32),
+        root_hex: root.clone(),
+        asset_hex: asset.clone(),
+        amount,
+        fee,
+        bundle_id_hex: "33".repeat(32),
+        policy_commitment_hex: "44".repeat(32),
+        network_hex: hex::encode(network),
+        config_hex: "55".repeat(32),
+        profile_hex: "66".repeat(32),
+        genesis_hex: "77".repeat(32),
+        memo: memo.into(),
+        request_id: None,
+        valid_until: 100,
+        service_allowance: ServiceAllowance::Covered,
+    };
     let entry = Entry {
         path: PathBuf::from("/fixture/one.request.json"),
         sha256: String::new(),
@@ -1643,22 +1697,24 @@ fn owner_request_exclusion_is_typed_address_field_only() {
         owner_request: None,
         owner_original_request: None,
     };
-    for command in [
-        Command::Send {
-            command_id: "01".repeat(16),
-            address: address.to_string(),
-            amount: 1,
+    for operation in [
+        OwnerCommand::Quote {
+            root_hex: root,
+            asset_hex: asset,
+            amount,
+            fee,
+            memo: memo.into(),
+            request_id: None,
         },
-        Command::Prepare {
-            command_id: "02".repeat(16),
-            address: address.to_string(),
-            amount: 1,
+        OwnerCommand::Confirm {
+            command_id: "01".repeat(16),
+            quote,
         },
     ] {
         let raw = Zeroizing::new(
             serde_json::to_vec(&RuntimeRequest {
                 schema: crate::runtime_ipc::SCHEMA.into(),
-                command,
+                command: Command::ContactPayment { operation },
             })
             .unwrap_or_else(|_| panic!("REQUEST_CODEC")),
         );
@@ -1666,13 +1722,17 @@ fn owner_request_exclusion_is_typed_address_field_only() {
         let projected = reviewed_owner_fields(&entry, &raw, &network)
             .unwrap_or_else(|_| panic!("OWNER_FIELD_REVIEW"));
         assert_eq!(m.mask(Class::Work, &projected), 0);
+        // A current typed private command is still prohibited in public/log
+        // surfaces; only the exact owner-field review creates the scoped view.
+        assert!(m.mask(Class::DefaultLog, &raw) != 0);
+        assert!(m.mask(Class::PublicChain, &raw) != 0);
     }
     let raw = Zeroizing::new(
         serde_json::to_vec(&RuntimeRequest {
             schema: crate::runtime_ipc::SCHEMA.into(),
             command: Command::Export {
                 command_id: "03".repeat(16),
-                path: format!("/fixture/{}", address.as_str()),
+                path: format!("/fixture/{}", hex::encode(&*seed)),
             },
         })
         .unwrap_or_else(|_| panic!("REQUEST_CODEC")),
@@ -1680,11 +1740,11 @@ fn owner_request_exclusion_is_typed_address_field_only() {
     let projected = reviewed_owner_fields(&entry, &raw, &network)
         .unwrap_or_else(|_| panic!("OWNER_FIELD_REVIEW"));
     assert!(m.mask(Class::Work, &projected) != 0);
-    let unknown=br#"{"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"send","command_id":"01010101010101010101010101010101","address":"x","amount":1,"memo":[1,2,3]}}"#;
+    let unknown=br#"{"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"contact_payment","operation":{"operation":"quote","root_hex":"x","asset_hex":"x","amount":"1","fee":"0","memo":[],"request_id":null}}}"#;
     assert!(reviewed_owner_fields(&entry, unknown, &network).is_err());
-    assert!(!allowed(Class::OwnerTrace, Secret::Address));
+    assert!(!allowed(Class::OwnerTrace, Secret::Association));
     assert!(!allowed(Class::OwnerResponse, Secret::Memo));
-    assert!(!allowed(Class::OwnerRequest, Secret::Association));
+    assert!(!allowed(Class::OwnerRequest, Secret::Seed));
 }
 
 #[test]

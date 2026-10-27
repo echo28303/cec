@@ -898,6 +898,7 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
             archive_codec: request.archive_codec.into(),
             owner_root,
             original: inputs.join("original"),
+            receive_enrollment: inputs.join("enrollment"),
             recovery_backend: inputs.join("software-backend"),
             endpoint_root,
             writer_context: writer_context.clone(),

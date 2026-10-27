@@ -1,12 +1,13 @@
 //! Inactive contact planning. No financial release, directory transport or active writer.
-use super::{Context, Purpose, authority_vault as vault};
-use cec_crypto::{Address, PaymentContext, pndr_contacts as sig};
+use super::authority_vault as vault;
+use crate::nd1::{Context, Purpose};
+use cec_crypto::pndr_contacts as sig;
 use hpke::{Deserializable, Kem, Serializable, kem::XWing};
 use sha2::{Digest, Sha256};
 pub use sig::{ContactIssuer, ContactPublicKey};
 use zeroize::Zeroizing;
 
-pub const BUNDLE_BODY_LEN: usize = 2855;
+pub const BUNDLE_BODY_LEN: usize = 2844;
 pub const BUNDLE_LEN: usize = BUNDLE_BODY_LEN + 64;
 pub const NOTICE_BODY_LEN: usize = 265;
 pub const NOTICE_LEN: usize = NOTICE_BODY_LEN + 64;
@@ -70,14 +71,11 @@ impl TrustedContext {
     }
     fn delivery_context(&self, generation: u64) -> Result<Context> {
         Context::new(
-            &PaymentContext {
-                network_id: self.network,
-                config_hash: self.config,
-                profile_id: self.profile,
-                fee: 0,
-            },
+            self.network,
+            self.config,
+            self.profile,
             self.genesis,
-            Purpose::Note,
+            Purpose::Delivery,
             1,
             generation,
         )
@@ -100,7 +98,7 @@ pub struct BundleBody {
     pub parent: [u8; 32],
     pub issued_at: u64,
     pub new_send_until: u64,
-    pub destination: [u8; 43],
+    pub destination: [u8; 32],
     pub delivery_generation: u64,
     pub delivery_key: [u8; 1216],
     pub recovery_generation: u64,
@@ -118,7 +116,7 @@ pub struct BundleBody {
 impl BundleBody {
     pub fn contact_sharing_body(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(BUNDLE_BODY_LEN);
-        b.extend_from_slice(b"PNDRS08B\x01");
+        b.extend_from_slice(b"PNDRS08B\x02");
         b.extend_from_slice(&self.authentication_suite.to_be_bytes());
         b.extend_from_slice(&self.root.contact_exchange_bytes());
         self.context.encode(&mut b);
@@ -126,7 +124,7 @@ impl BundleBody {
         b.extend_from_slice(&self.parent);
         b.extend_from_slice(&self.issued_at.to_be_bytes());
         b.extend_from_slice(&self.new_send_until.to_be_bytes());
-        b.push(3);
+        b.push(4);
         b.extend_from_slice(&self.destination);
         b.extend_from_slice(&self.delivery_generation.to_be_bytes());
         b.extend_from_slice(&self.delivery_key);
@@ -215,7 +213,7 @@ impl SignedBundle {
             return Err(Error::Bounds);
         }
         let mut r = Reader::new(bytes);
-        if r.take(9)? != b"PNDRS08B\x01" {
+        if r.take(9)? != b"PNDRS08B\x02" {
             return Err(Error::Encoding);
         }
         let authentication_suite = r.u16()?;
@@ -225,13 +223,13 @@ impl SignedBundle {
         let parent = r.array()?;
         let issued_at = r.u64()?;
         let new_send_until = r.u64()?;
-        if r.u8()? != 3 {
+        if r.u8()? != 4 {
             return Err(Error::Address);
         }
         let destination = r.array()?;
-        let addr = Option::<Address>::from(Address::from_raw_address_bytes(&destination))
-            .ok_or(Error::Address)?;
-        if addr.to_raw_address_bytes() != destination {
+        let owner =
+            cec_crypto::pndr_nd1::FieldBytes::new(destination).map_err(|_| Error::Address)?;
+        if owner.is_zero() {
             return Err(Error::Address);
         }
         let delivery_generation = r.u64()?;
@@ -266,7 +264,7 @@ impl SignedBundle {
         let signature = r.array()?;
         r.end()?;
         let mut h = Sha256::new();
-        h.update(b"CEC-PNDR-S08-BUNDLE-ID\x01");
+        h.update(b"CEC-PNDR-S08-BUNDLE-ID\x02");
         h.update((BUNDLE_BODY_LEN as u32).to_be_bytes());
         h.update(&bytes[..BUNDLE_BODY_LEN]);
         Ok(Self {
@@ -292,6 +290,9 @@ impl SignedBundle {
         let b = &self.body;
         if b.authentication_suite != 1 || (b.mode, b.kem, b.kdf, b.aead) != (0, 0x647a, 1, 3) {
             return Err(Error::Policy);
+        }
+        if b.delivery_key == b.recovery_key {
+            return Err(Error::Key);
         }
         if b.authority != 1 {
             return Err(Error::Authority);
@@ -408,7 +409,7 @@ impl ProposedContactState {
     }
 }
 pub struct ProposedReceivingMaterial {
-    destination: [u8; 43],
+    destination: [u8; 32],
     delivery: [u8; 1216],
     recovery: [u8; 1216],
     context: Context,
@@ -416,7 +417,7 @@ pub struct ProposedReceivingMaterial {
     generation: u64,
 }
 impl ProposedReceivingMaterial {
-    pub fn proposed_destination(&self) -> [u8; 43] {
+    pub fn proposed_destination(&self) -> [u8; 32] {
         self.destination
     }
     pub fn proposed_delivery_key(&self) -> &[u8; 1216] {
@@ -936,13 +937,12 @@ fn history_worker_output(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 #[cfg(test)]
 mod s21_history_tests {
     use super::*;
-    use cec_crypto::{FullViewingKey, Scope, SpendingKey};
     fn body(issuer: &ContactIssuer) -> BundleBody {
-        let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes([7; 32]))
-            .expect("CONTACT_HISTORY_NATIVE_KEY");
-        let destination = FullViewingKey::from(&sk)
-            .address_at(0u32, Scope::External)
-            .to_raw_address_bytes();
+        let destination = {
+            let mut owner = [0; 32];
+            owner[0] = 11;
+            owner
+        };
         let key =
             crate::nd1::DeliveryKey::from_seed([8; 32]).expect("CONTACT_HISTORY_DELIVERY_KEY");
         let recovery =

@@ -220,23 +220,6 @@ impl FrozenExport {
             commitment: hash.finalize().into(),
         })
     }
-    #[cfg(all(test, feature = "pndr-local-network-candidate"))]
-    pub(crate) fn terminal_financial_projection(
-        self,
-        context: &JointContext,
-        wallet: Hash,
-        command: Hash,
-    ) -> crate::pndr_s17_fixture::Check<Zeroizing<Vec<u8>>> {
-        let reader = crate::wallet_store::WalletStore::audit_publication_candidate(
-            self.reader,
-            context,
-            wallet,
-        )
-        .map_err(|_| "S23_TERMINAL_DATA_AUDIT")?;
-        let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)
-            .map_err(|_| "S23_TERMINAL_DATA_READER")?;
-        crate::pndr_s19_recovery::terminal_financial_projection_data(&mut data, command)
-    }
     #[cfg(all(feature = "pndr-recovery-candidate", feature = "pndr-send-candidate"))]
     pub(crate) fn retained_signed_projection_diagnosed(
         self,

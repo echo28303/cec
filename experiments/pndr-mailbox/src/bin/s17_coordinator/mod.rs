@@ -96,6 +96,8 @@ struct Driver {
     replacement: Option<s30::Context>,
     sender: Coordinator,
     recipient: RecipientDelivery,
+    // Scoped receiving credentials prepared before provider DB ownership begins.
+    own_receive: Option<RecipientDelivery>,
     domains: [p::Id; 2],
     children: Vec<Child>,
     child_receipt_root: PathBuf,
@@ -804,6 +806,7 @@ fn assemble_driver_with_endpoints(
         replacement: None,
         sender,
         recipient,
+        own_receive: None,
         domains,
         children: vec![],
         child_receipt_root: root.to_path_buf(),
@@ -2732,6 +2735,11 @@ impl Driver {
             18 => self.objects(body),
             19 => self.draft(body, false),
             20 => self.commit(body),
+            44 if l::current_local_root(&self.sender.work)
+                .is_some_and(|root| l::is_nam_s06_root(&root)) =>
+            {
+                current_local::own_receive_evidence(self, body)
+            }
             21 => {
                 let mut r = l::Cursor::new(body);
                 let challenges = [r.array()?, r.array()?, r.array()?, r.array()?];
