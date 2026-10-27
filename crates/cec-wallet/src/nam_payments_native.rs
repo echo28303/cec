@@ -314,16 +314,24 @@ pub(super) struct Owner {
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ArchiveVerifierSelection {
+struct SupplementalArchiveVerifierSelection {
     schema: String,
     archive_verifier_build_id: String,
     original_runtime_sha256: String,
     native_manifest_sha256: String,
     original_verifier_sha256: String,
-    verifier: PinnedFile,
+    supplemental_verifier: PinnedFile,
 }
 fn select_archive_verifier(root: &Path, native: &Path, input: &Value, roles: &mut Value) -> Check {
-    let Some(selected) = std::env::var_os("CEC_NAM_ARCHIVE_VERIFIER_SELECTION") else {
+    let Some(selected) = std::env::var_os("CEC_NAM_SUPPLEMENTAL_ARCHIVE_VERIFIER_SELECTION") else {
+        need(
+            root != Path::new(FRESH_SUPPLY_ROOT)
+                || !root
+                    .join("owner-authorized-recovery-attempt.json")
+                    .try_exists()
+                    .map_err(|_| "OWNER_RECOVERY_ATTEMPT_METADATA")?,
+            "OWNER_RECOVERY_REQUIRES_CURRENT_SUPPLEMENTAL_AUDIT",
+        )?;
         return Ok(());
     };
     need(
@@ -335,16 +343,16 @@ fn select_archive_verifier(root: &Path, native: &Path, input: &Value, roles: &mu
         path.parent() == Some(root),
         "CURRENT_ARCHIVE_VERIFIER_SELECTION_PATH",
     )?;
-    let row: ArchiveVerifierSelection = ck(
+    let row: SupplementalArchiveVerifierSelection = ck(
         serde_json::from_slice(&read(&path, 65536)?),
         "CURRENT_ARCHIVE_VERIFIER_SELECTION",
     )?;
     hash(&row.archive_verifier_build_id)?;
     need(
         path == root.join(format!(
-            "archive-verifier-selection-{}.json",
+            "supplemental-archive-verifier-selection-{}.json",
             row.archive_verifier_build_id
-        )) && row.schema == "cec-nam-archive-verifier-selection-v1"
+        )) && row.schema == "cec-nam-supplemental-archive-verifier-selection-v1"
             && row.original_runtime_sha256
                 == hex::encode(Sha256::digest(read(&root.join("runtime.json"), 65536)?))
             && row.native_manifest_sha256
@@ -355,12 +363,12 @@ fn select_archive_verifier(root: &Path, native: &Path, input: &Value, roles: &mu
             && input["roles"]["verifier"]["sha256_hex"] == row.original_verifier_sha256,
         "CURRENT_ARCHIVE_VERIFIER_ORIGINAL_CONTEXT",
     )?;
-    hash(&row.verifier.sha256_hex)?;
+    hash(&row.supplemental_verifier.sha256_hex)?;
     let object =
         Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
-            .join(&row.verifier.sha256_hex);
+            .join(&row.supplemental_verifier.sha256_hex);
     need(
-        row.verifier.path == object
+        row.supplemental_verifier.path == object
             && ck(
                 std::fs::canonicalize(&object),
                 "CURRENT_ARCHIVE_VERIFIER_CANONICAL",
@@ -370,11 +378,12 @@ fn select_archive_verifier(root: &Path, native: &Path, input: &Value, roles: &mu
                 "CURRENT_ARCHIVE_VERIFIER_OBJECT",
             )?
             .is_file()
-            && pin(&object)?.sha256_hex == row.verifier.sha256_hex,
+            && pin(&object)?.sha256_hex == row.supplemental_verifier.sha256_hex
+            && row.supplemental_verifier.sha256_hex != row.original_verifier_sha256,
         "CURRENT_ARCHIVE_VERIFIER_ACTUAL_IMMUTABLE_PIN",
     )?;
-    roles["verifier"] = ck(
-        serde_json::to_value(&row.verifier),
+    roles["supplemental_verifier"] = ck(
+        serde_json::to_value(&row.supplemental_verifier),
         "CURRENT_ARCHIVE_VERIFIER_ROLE",
     )?;
     Ok(())
@@ -714,7 +723,7 @@ impl Run {
             serde_json::from_value(config["services"].clone()),
             "SERVICE_SETTINGS",
         )?;
-        ck(
+        let services = ck(
             PndrOwnerServices::new(
                 OwnerServiceConfig {
                     current_local_plan: s.current_local_plan,
@@ -763,7 +772,26 @@ impl Run {
                 self.genesis.clone(),
             ),
             "SERVICES",
-        )
+        )?;
+        match self.supplemental_verifier()? {
+            Some(auditor) => ck(
+                services.with_supplemental_archive_verifier(auditor),
+                "SERVICES_REQUIRED_SUPPLEMENTAL_AUDIT",
+            ),
+            None => Ok(services),
+        }
+    }
+    fn supplemental_verifier(&self) -> Check<Option<crate::pndr_owner_services::WorkerPin>> {
+        self.roles
+            .get("supplemental_verifier")
+            .map(|value| {
+                let pin: PinnedFile = ck(
+                    serde_json::from_value(value.clone()),
+                    "SUPPLEMENTAL_AUDITOR",
+                )?;
+                ck(pin.worker(), "SUPPLEMENTAL_AUDITOR_PIN")
+            })
+            .transpose()
     }
     pub(super) fn published(&self, n: usize, config: &Value) -> Check<Owner> {
         let services = self.services(config)?;
@@ -862,18 +890,27 @@ impl Run {
             "ACTOR_CONFIG",
         )?;
         let actor = ck(
-            match (deadline, native_ready, recovery) {
-                (Some(deadline), Some(ready), Some(recovery)) => {
-                    OwnerRuntimeHandle::start_until_with_owner_recovery(
-                        config, deadline, ready, recovery,
-                    )
+            if let Some(auditor) = self.supplemental_verifier()? {
+                OwnerRuntimeHandle::start_fixture_with_supplemental_auditor(
+                    config,
+                    deadline,
+                    native_ready,
+                    recovery,
+                    auditor,
+                )
+            } else {
+                match (deadline, native_ready, recovery) {
+                    (Some(deadline), Some(ready), None) => {
+                        OwnerRuntimeHandle::start_until_with_native_ready(
+                            config, deadline, ready, None,
+                        )
+                    }
+                    (Some(deadline), None, None) => {
+                        OwnerRuntimeHandle::start_until(config, deadline)
+                    }
+                    (None, None, None) => OwnerRuntimeHandle::start(config),
+                    _ => return Err("NATIVE_READY_ORIGINAL_PARENT_REQUIRED".into()),
                 }
-                (Some(deadline), Some(ready), None) => {
-                    OwnerRuntimeHandle::start_until_with_native_ready(config, deadline, ready, None)
-                }
-                (Some(deadline), None, None) => OwnerRuntimeHandle::start_until(config, deadline),
-                (None, None, None) => OwnerRuntimeHandle::start(config),
-                _ => return Err("NATIVE_READY_ORIGINAL_PARENT_REQUIRED".into()),
             }
             .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=START class={error}")),
             "ACTOR_START",
@@ -3073,16 +3110,59 @@ impl Run {
             .ok_or("OWNER_RECOVERY_VERIFIER_BUILD")?;
         hash(verifier_build)?;
         need(
-            std::env::var_os("CEC_NAM_ARCHIVE_VERIFIER_SELECTION").map(PathBuf::from)
-                == Some(
-                    self.root
-                        .join(format!("archive-verifier-selection-{verifier_build}.json")),
-                )
+            std::env::var_os("CEC_NAM_SUPPLEMENTAL_ARCHIVE_VERIFIER_SELECTION").map(PathBuf::from)
+                == Some(self.root.join(format!(
+                    "supplemental-archive-verifier-selection-{verifier_build}.json"
+                )))
                 && self.roles["verifier"]["sha256_hex"]
+                    == self.input["roles"]["verifier"]["sha256_hex"]
+                && self.roles["supplemental_verifier"]["sha256_hex"]
                     != self.input["roles"]["verifier"]["sha256_hex"],
             "OWNER_RECOVERY_CURRENT_WORKFLOW_AUDITOR",
         )?;
-        let build = attempt["owner_build_id"]
+        let correction_path = std::env::var_os("CEC_NAM_OWNER_RECOVERY_ARTIFACT_CORRECTION")
+            .map(PathBuf::from)
+            .ok_or("OWNER_RECOVERY_EXPLICIT_PRECONSUMPTION_CORRECTION")?;
+        need(
+            correction_path
+                == self
+                    .root
+                    .join("owner-authorized-recovery-artifact-correction.json"),
+            "OWNER_RECOVERY_CORRECTION_PATH",
+        )?;
+        let correction_raw = read(&correction_path, 65536)?;
+        let correction: Value = ck(
+            serde_json::from_slice(&correction_raw),
+            "OWNER_RECOVERY_CORRECTION",
+        )?;
+        let attempt_sha = hex::encode(Sha256::digest(&attempt_raw));
+        need(
+            attempt_sha == "07c78cf1dc4671399d7bccdbcb3d14f0fcfad61f2799f84be9fcbfa866ba3c53"
+                && correction.as_object().is_some_and(|v| v.len() == 17)
+                && correction["schema"]
+                    == "cec-nam-owner-authorized-mint-c-recovery-artifact-correction-v1"
+                && correction["original_attempt_sha256"] == attempt_sha
+                && correction["original_owner_build_id"] == attempt["owner_build_id"]
+                && correction["original_owner_build_id"]
+                    == "db3025f55de9aba3add329235639199ace051979ea2266b22381edb3f7a28033"
+                && correction["corrected_owner_build_id"] != correction["original_owner_build_id"]
+                && correction["provider_build_id"] == attempt["provider_build_id"]
+                && correction["archive_verifier_build_id"] == attempt["archive_verifier_build_id"]
+                && correction["primary_verifier_sha256"] == self.roles["verifier"]["sha256_hex"]
+                && correction["supplemental_verifier_sha256"]
+                    == self.roles["supplemental_verifier"]["sha256_hex"]
+                && correction["decision_sha256"] == attempt["decision_sha256"]
+                && correction["evidence_sha256"] == attempt["evidence_sha256"]
+                && correction["runtime_sha256"] == attempt["runtime_sha256"]
+                && correction["manifest_sha256"] == attempt["manifest_sha256"]
+                && correction["boot_id"] == attempt["boot_id"]
+                && correction["issued_monotonic_ns"] == attempt["issued_monotonic_ns"]
+                && correction["deadline_monotonic_ns"] == attempt["deadline_monotonic_ns"]
+                && correction["proof_seconds"] == 1800
+                && correction["attempt_seconds"] == 7200,
+            "OWNER_RECOVERY_CORRECTION_PRESERVES_ORIGINAL_AUTHORITY_AND_PARENT",
+        )?;
+        let build = correction["corrected_owner_build_id"]
             .as_str()
             .ok_or("OWNER_RECOVERY_OWNER_BUILD")?;
         hash(build)?;
@@ -3163,11 +3243,29 @@ impl Run {
         evidence_hash.update(b"CEC-NAM-OWNER-RECOVERY-EVIDENCE-AND-ABSOLUTE-ATTEMPT\x01");
         evidence_hash.update(&evidence);
         evidence_hash.update(&attempt_raw);
+        evidence_hash.update(&correction_raw);
         evidence_hash.update(hash(
             self.roles["verifier"]["sha256_hex"]
                 .as_str()
                 .ok_or("OWNER_RECOVERY_VERIFIER_PIN")?,
         )?);
+        evidence_hash.update(hash(
+            self.roles["supplemental_verifier"]["sha256_hex"]
+                .as_str()
+                .ok_or("OWNER_RECOVERY_SUPPLEMENTAL_VERIFIER_PIN")?,
+        )?);
+        for name in [
+            "execution-outcome-1.json",
+            "captures/supply-recover-2/process.json",
+            "captures/supply-recover-2/stdout",
+            "captures/supply-recover-2/stderr",
+            "captures/supply-recover-2/wait.json",
+        ] {
+            evidence_hash.update(Sha256::digest(read(
+                &self.root.join(name),
+                16 * 1024 * 1024,
+            )?));
+        }
         let grant = OwnerAuthorizedProofRecovery {
             binding,
             request_sha256: hash(REQUEST)?,

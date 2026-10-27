@@ -30,6 +30,7 @@ pub struct Verifier {
     binary: Id,
     root: PathBuf,
     seconds: u64,
+    supplemental: Option<Box<Verifier>>,
 }
 impl Verifier {
     pub fn pin(executable: &Path, expected: Id, private_root: &Path, seconds: u64) -> Result<Self> {
@@ -74,7 +75,21 @@ impl Verifier {
             binary: expected,
             root: private_root.to_path_buf(),
             seconds,
+            supplemental: None,
         })
+    }
+    /// Require one additional pinned auditor without replacing the enrolled
+    /// executable or its identity. Both actual helpers must accept identical
+    /// inputs and descriptors within one shared verification deadline.
+    pub fn with_supplemental(mut self, supplemental: Self) -> Result<Self> {
+        if self.supplemental.is_some()
+            || supplemental.supplemental.is_some()
+            || self.binary == supplemental.binary
+        {
+            return Err(Error::Protocol);
+        }
+        self.supplemental = Some(Box::new(supplemental));
+        Ok(self)
     }
     pub fn binary_identity(&self) -> Id {
         self.binary
@@ -89,6 +104,59 @@ impl Verifier {
         identity: &[u8],
         archive: Vec<u8>,
     ) -> Result<ProtectedArchive> {
+        let seconds = self
+            .supplemental
+            .as_ref()
+            .map_or(self.seconds, |extra| self.seconds.min(extra.seconds));
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(seconds))
+            .ok_or(Error::Protocol)?;
+        let primary = self.verify_before(
+            original,
+            binding,
+            head,
+            source_head,
+            source_private,
+            identity,
+            archive,
+            deadline,
+        )?;
+        if let Some(supplemental) = &self.supplemental {
+            let checked = supplemental.verify_before(
+                original,
+                primary.binding.clone(),
+                head,
+                source_head,
+                source_private,
+                identity,
+                primary.bytes.clone(),
+                deadline,
+            )?;
+            if checked.descriptor != primary.descriptor {
+                return Err(Error::Protocol);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Guarded);
+        }
+        // The returned token was minted by the actual enrolled executable;
+        // supplementary acceptance cannot relabel or replace that identity.
+        Ok(primary)
+    }
+    fn verify_before(
+        &self,
+        original: [u8; 160],
+        binding: NativeBinding,
+        head: &[u8],
+        source_head: &[u8],
+        source_private: &[u8],
+        identity: &[u8],
+        archive: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<ProtectedArchive> {
+        if Instant::now() >= deadline {
+            return Err(Error::Guarded);
+        }
         if archive.is_empty()
             || archive.len() > MAX_ARCHIVE
             || head.is_empty()
@@ -161,7 +229,6 @@ impl Verifier {
             }
             result
         });
-        let deadline = started + Duration::from_secs(self.seconds);
         let mut timed_out = false;
         let exit = loop {
             match child.try_wait() {
@@ -196,7 +263,7 @@ impl Verifier {
         .and_then(|_| status.sync_all())
         .map_err(|_| Error::Io)?;
         let wrote = writer.join().map_err(|_| Error::Io)?;
-        if timed_out || !exit.success() || wrote.is_err() {
+        if timed_out || !exit.success() || wrote.is_err() || Instant::now() >= deadline {
             return Err(Error::Guarded);
         }
         let mut output = OpenOptions::new()
@@ -223,6 +290,9 @@ impl Verifier {
             as usize;
         if length == 0 || length > 24576 || actual.len() != at + 4 + length {
             return Err(Error::Protocol);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Guarded);
         }
         let descriptor = actual.split_off(at + 4);
         Ok(ProtectedArchive {
@@ -314,4 +384,177 @@ fn private_file(path: &Path) -> Result<File> {
         .custom_flags(NOFOLLOW)
         .open(path)
         .map_err(|_| Error::Io)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    // Fixed subprocess framing DATA only; these helpers do not perform native
+    // replay or cryptography and cannot establish a financial acceptance claim.
+    const ORIGINAL: [u8; 160] = [7; 160];
+    const HEAD: &[u8] = b"candidate head";
+    const SOURCE: &[u8] = b"retained source head";
+    const PRIVATE: &[u8] = b"retained private head";
+    const IDENTITY: &[u8] = b"synthetic identity DATA";
+    fn data() -> (NativeBinding, Vec<u8>) {
+        let archive = b"opaque archive framing DATA".to_vec();
+        (
+            NativeBinding {
+                parent: digest(SOURCE),
+                head: digest(HEAD),
+                private_manifest: [2; 32],
+                public_record: [3; 32],
+                command: [4; 32],
+                command_kind: 1,
+                archive_digest: digest(&archive),
+                archive_length: archive.len() as u64,
+            },
+            archive,
+        )
+    }
+    fn input_digest() -> Id {
+        let (binding, archive) = data();
+        let mut input = INPUT.to_vec();
+        input.extend(ORIGINAL);
+        input.extend(binding.encode());
+        for bytes in [HEAD, SOURCE, PRIVATE, IDENTITY] {
+            input.extend((bytes.len() as u32).to_be_bytes());
+            input.extend(bytes);
+        }
+        input.extend((archive.len() as u64).to_be_bytes());
+        input.extend(archive);
+        digest(&input)
+    }
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let mut nonce = [0; 16];
+            File::open("/dev/urandom")
+                .unwrap()
+                .read_exact(&mut nonce)
+                .unwrap();
+            let path = std::env::temp_dir()
+                .join(format!("cec-supplemental-verifier-{}", hex::encode(nonce)));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+        fn helper(&self, name: &str, mode: u8, delay_ms: u64) -> Verifier {
+            let (binding, _) = data();
+            let mut output = OUTPUT.to_vec();
+            output.extend(ORIGINAL);
+            output.extend(binding.encode());
+            if mode == 3 {
+                output[OUTPUT.len()] ^= 1;
+            }
+            let descriptor: &[u8] = if mode == 2 { b"different" } else { b"same" };
+            output.extend((descriptor.len() as u32).to_be_bytes());
+            output.extend(descriptor);
+            let script = format!(
+                "#!/usr/bin/python3\nimport hashlib, os, sys, time\ndata = sys.stdin.buffer.read()\nassert hashlib.sha256(data).hexdigest() == '{}'\nfd = os.open(os.path.join(sys.argv[2], '{}.ran'), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)\nos.close(fd)\ntime.sleep({delay_ms}/1000)\nif {mode} == 1: sys.exit(9)\nsys.stdout.buffer.write(bytes.fromhex('{}'))\n",
+                hex::encode(input_digest()),
+                name,
+                hex::encode(output)
+            );
+            let path = self.0.join(name);
+            fs::write(&path, script.as_bytes()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+            Verifier::pin(&path, digest(script.as_bytes()), &self.0, 1).unwrap()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn verify(verifier: &Verifier) -> Result<ProtectedArchive> {
+        let (binding, archive) = data();
+        verifier.verify(ORIGINAL, binding, HEAD, SOURCE, PRIVATE, IDENTITY, archive)
+    }
+    #[test]
+    fn supplemental_verification_requires_both_actual_helpers_and_equal_descriptors() {
+        for (primary_mode, extra_mode, accepted) in [
+            (0, 0, true),
+            (1, 0, false),
+            (0, 1, false),
+            (0, 2, false),
+            (0, 3, false),
+        ] {
+            let root = Scratch::new();
+            let primary = root.helper("primary", primary_mode, 0);
+            let extra = root.helper("extra", extra_mode, 0);
+            let primary_id = primary.binary_identity();
+            let extra_id = extra.binary_identity();
+            let verifier = primary.with_supplemental(extra).unwrap();
+            assert_eq!(verifier.binary_identity(), primary_id);
+            let result = verify(&verifier);
+            assert_eq!(result.is_ok(), accepted);
+            assert!(root.0.join("primary.ran").exists());
+            assert_eq!(root.0.join("extra.ran").exists(), primary_mode != 1);
+            if let Ok(checked) = result {
+                let (binding, archive) = data();
+                checked.validate(&binding, &ORIGINAL, primary_id).unwrap();
+                assert!(checked.validate(&binding, &ORIGINAL, extra_id).is_err());
+                assert_eq!(checked.bytes(), archive);
+                assert_eq!(checked.descriptor(), b"same");
+            }
+        }
+    }
+    #[test]
+    fn supplemental_verification_shares_one_absolute_deadline() {
+        let root = Scratch::new();
+        let verifier = root
+            .helper("primary", 0, 700)
+            .with_supplemental(root.helper("extra", 0, 700))
+            .unwrap();
+        // Each helper fits a separate one-second timeout; together they do not.
+        assert!(matches!(verify(&verifier), Err(Error::Guarded)));
+        assert!(root.0.join("primary.ran").exists());
+        assert!(root.0.join("extra.ran").exists());
+        let root = Scratch::new();
+        let verifier = root.helper("expired", 0, 0);
+        let (binding, archive) = data();
+        assert!(matches!(
+            verifier.verify_before(
+                ORIGINAL,
+                binding,
+                HEAD,
+                SOURCE,
+                PRIVATE,
+                IDENTITY,
+                archive,
+                Instant::now()
+            ),
+            Err(Error::Guarded)
+        ));
+        assert!(!root.0.join("expired.ran").exists());
+    }
+    #[test]
+    fn supplemental_verification_refuses_aliases_and_chains() {
+        let root = Scratch::new();
+        let primary = root.helper("primary", 0, 0);
+        let same = Verifier::pin(
+            &root.0.join("primary"),
+            primary.binary_identity(),
+            &root.0,
+            1,
+        )
+        .unwrap();
+        assert!(primary.with_supplemental(same).is_err());
+        let first = root
+            .helper("first", 0, 0)
+            .with_supplemental(root.helper("second", 0, 0))
+            .unwrap();
+        assert!(first.with_supplemental(root.helper("third", 0, 0)).is_err());
+        let nested = root
+            .helper("nested", 0, 0)
+            .with_supplemental(root.helper("leaf", 0, 0))
+            .unwrap();
+        assert!(
+            root.helper("outer", 0, 0)
+                .with_supplemental(nested)
+                .is_err()
+        );
+    }
 }

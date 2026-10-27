@@ -101,6 +101,7 @@ pub(crate) struct PndrOwnerServices {
     pub(crate) genesis: Arc<ApplicationGenesis>,
     archive: PinnedArchiveWorker,
     envelope: PinnedWorker,
+    supplemental_archive_verifier: Option<WorkerPin>,
 }
 
 /// Constructed from real provider inventory and the selected sender archive.
@@ -1361,6 +1362,21 @@ impl WorkerPin {
 }
 
 impl PndrOwnerServices {
+    /// Add a required current audit while retaining and actually executing the
+    /// original verifier bound into enrollment. No configuration fallback.
+    pub(crate) fn with_supplemental_archive_verifier(
+        mut self,
+        verifier: WorkerPin,
+    ) -> Result<Self> {
+        if self.supplemental_archive_verifier.is_some()
+            || verifier.sha256 == self.config.archive_verifier.sha256
+        {
+            return Err(WalletError::Request);
+        }
+        verifier.open()?;
+        self.supplemental_archive_verifier = Some(verifier);
+        Ok(self)
+    }
     pub(crate) fn send_publication_bound(&self) -> usize {
         if self.config.archive_codec == ArchiveCodec::S28LocalV1 {
             S28Local::MAX_SEND_PUBLICATIONS
@@ -1459,6 +1475,7 @@ impl PndrOwnerServices {
             genesis,
             archive,
             envelope,
+            supplemental_archive_verifier: None,
         };
         let original = services.original()?;
         let own_receiving = read(&services.config.receive_enrollment, 16384)?;
@@ -2538,15 +2555,22 @@ impl PndrOwnerServices {
             return Err(WalletError::Artifact);
         }
         let verifier_root = workspace(&self.config.owner_root, "publication-verifier")?;
-        let verifier = Arc::new(
-            cec_abci::pndr_archive::Verifier::pin(
-                &self.config.archive_verifier.path,
-                self.config.archive_verifier.sha256,
-                &verifier_root,
-                60,
-            )
-            .map_err(|_| WalletError::RecoveryGuarded)?,
-        );
+        let mut verifier = cec_abci::pndr_archive::Verifier::pin(
+            &self.config.archive_verifier.path,
+            self.config.archive_verifier.sha256,
+            &verifier_root,
+            60,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        if let Some(extra) = &self.supplemental_archive_verifier {
+            let root = workspace(&self.config.owner_root, "publication-supplemental-verifier")?;
+            let extra = cec_abci::pndr_archive::Verifier::pin(&extra.path, extra.sha256, &root, 60)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            verifier = verifier
+                .with_supplemental(extra)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+        }
+        let verifier = Arc::new(verifier);
         let transport = Arc::new(
             UnixTransport::new_for_capacity_with_archive_codec(
                 &self.config.endpoint_root.join("c.sock"),

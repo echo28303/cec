@@ -631,11 +631,11 @@ impl OwnerRuntimeHandle {
     }
 
     pub fn start(config: OwnerRuntimeConfig) -> Result<Self> {
-        Self::start_inner(config, None, None, None, None)
+        Self::start_inner(config, None, None, None, None, None)
     }
 
     pub(crate) fn start_until(config: OwnerRuntimeConfig, deadline: Instant) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), None, None, None)
+        Self::start_inner(config, Some(deadline), None, None, None, None)
     }
 
     pub(crate) fn start_until_with_native_ready(
@@ -644,19 +644,23 @@ impl OwnerRuntimeHandle {
         ready: NativeReadyHook,
         response: Option<NativeResponseHook>,
     ) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), Some(ready), response, None)
+        Self::start_inner(config, Some(deadline), Some(ready), response, None, None)
     }
 
     /// Explicit fixture-only owner recovery. Ordinary configuration and IPC
     /// cannot supply this authority, and reopen cannot recreate its RAM permit.
     #[cfg(test)]
-    pub(crate) fn start_until_with_owner_recovery(
+    pub(crate) fn start_fixture_with_supplemental_auditor(
         config: OwnerRuntimeConfig,
-        deadline: Instant,
-        ready: NativeReadyHook,
-        recovery: OwnerAuthorizedProofRecovery,
+        parent: Option<Instant>,
+        ready: Option<NativeReadyHook>,
+        recovery: Option<OwnerAuthorizedProofRecovery>,
+        auditor: WorkerPin,
     ) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), Some(ready), None, Some(recovery))
+        if recovery.is_some() && (parent.is_none() || ready.is_none()) {
+            return Err(Error::Configuration);
+        }
+        Self::start_inner(config, parent, ready, None, recovery, Some(auditor))
     }
 
     fn start_inner(
@@ -665,6 +669,7 @@ impl OwnerRuntimeHandle {
         native_ready: Option<NativeReadyHook>,
         native_response: Option<NativeResponseHook>,
         recovery: Option<OwnerAuthorizedProofRecovery>,
+        supplemental_auditor: Option<WorkerPin>,
     ) -> Result<Self> {
         if parent.is_some_and(|end| Instant::now() >= end) {
             return Err(Error::Configuration);
@@ -819,62 +824,66 @@ impl OwnerRuntimeHandle {
         service.writer_context.private_bytes(40)?;
         let replacement_discovery =
             service.replacement_bootstrap.is_some() && service.current_discovery_worker.is_some();
-        let services = Arc::new(
-            PndrOwnerServices::new(
-                OwnerServiceConfig {
-                    current_local_plan: service.current_local_plan,
-                    archive_codec: service.archive_codec.into(),
-                    owner_root: config.owner_root.clone(),
-                    original: service.original.private_path(160)?,
-                    replacement_bootstrap: service
-                        .replacement_bootstrap
-                        .map(|bootstrap| bootstrap.private_path(262144))
-                        .transpose()?,
-                    recovery_backend: service.recovery_backend.private_path(16384)?,
-                    endpoint_root: service.endpoint_root,
-                    receive_enrollment: service.receive_enrollment.path,
-                    writer_context: service.writer_context.path,
-                    clock: service.clock,
-                    recipients: service
-                        .recipients
-                        .into_iter()
-                        .map(|(route, setting)| {
-                            Ok((
-                                id(&route)?,
-                                crate::pndr_owner_services::RecipientServiceConfig {
-                                    enrollment: setting.enrollment.private_path(16384)?,
-                                    key_cipher: setting.key_cipher.private_path(65536)?,
-                                },
-                            ))
-                        })
-                        .collect::<std::result::Result<_, Error>>()?,
-                    sender_key_cipher: service.sender_key_cipher.private_path(65536)?,
-                    discovery_original: service.discovery_original.private_path(16384)?,
-                    discovery_key_cipher: service.discovery_key_cipher.private_path(65536)?,
-                    archive_worker: service.archive_worker.worker()?,
-                    archive_verifier: service.archive_verifier.worker()?,
-                    envelope_worker: service.envelope_worker.worker()?,
-                    provider_worker: service.provider_worker.worker()?,
-                    directory_floor: replacement_discovery.then(|| {
-                        config
-                            .keyring_directory
-                            .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
-                    }),
-                    current_discovery_worker: service
-                        .current_discovery_worker
-                        .as_ref()
-                        .map(PinnedFile::worker)
-                        .transpose()?,
-                    history_helper: helper,
-                    engine_genesis: config.engine_genesis.path,
-                    history_blocks: config.history_blocks,
-                    public_pages: config.public_pages.clone(),
-                    required_until: service.required_until,
-                },
-                genesis.clone(),
-            )
-            .map_err(|_| Error::Configuration)?,
-        );
+        let services = PndrOwnerServices::new(
+            OwnerServiceConfig {
+                current_local_plan: service.current_local_plan,
+                archive_codec: service.archive_codec.into(),
+                owner_root: config.owner_root.clone(),
+                original: service.original.private_path(160)?,
+                replacement_bootstrap: service
+                    .replacement_bootstrap
+                    .map(|bootstrap| bootstrap.private_path(262144))
+                    .transpose()?,
+                recovery_backend: service.recovery_backend.private_path(16384)?,
+                endpoint_root: service.endpoint_root,
+                receive_enrollment: service.receive_enrollment.path,
+                writer_context: service.writer_context.path,
+                clock: service.clock,
+                recipients: service
+                    .recipients
+                    .into_iter()
+                    .map(|(route, setting)| {
+                        Ok((
+                            id(&route)?,
+                            crate::pndr_owner_services::RecipientServiceConfig {
+                                enrollment: setting.enrollment.private_path(16384)?,
+                                key_cipher: setting.key_cipher.private_path(65536)?,
+                            },
+                        ))
+                    })
+                    .collect::<std::result::Result<_, Error>>()?,
+                sender_key_cipher: service.sender_key_cipher.private_path(65536)?,
+                discovery_original: service.discovery_original.private_path(16384)?,
+                discovery_key_cipher: service.discovery_key_cipher.private_path(65536)?,
+                archive_worker: service.archive_worker.worker()?,
+                archive_verifier: service.archive_verifier.worker()?,
+                envelope_worker: service.envelope_worker.worker()?,
+                provider_worker: service.provider_worker.worker()?,
+                directory_floor: replacement_discovery.then(|| {
+                    config
+                        .keyring_directory
+                        .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
+                }),
+                current_discovery_worker: service
+                    .current_discovery_worker
+                    .as_ref()
+                    .map(PinnedFile::worker)
+                    .transpose()?,
+                history_helper: helper,
+                engine_genesis: config.engine_genesis.path,
+                history_blocks: config.history_blocks,
+                public_pages: config.public_pages.clone(),
+                required_until: service.required_until,
+            },
+            genesis.clone(),
+        )
+        .map_err(|_| Error::Configuration)?;
+        let services = Arc::new(match supplemental_auditor {
+            Some(auditor) => services
+                .with_supplemental_archive_verifier(auditor)
+                .map_err(|_| Error::Configuration)?,
+            None => services,
+        });
         let release = match config.release {
             ReleaseSettings::OfflineFixture { path } => {
                 if !path.starts_with(&config.owner_root) {

@@ -241,7 +241,10 @@ prepares the first proof with fresh output randomness while preserving every
 retained recipient/amount/key/input obligation. One explicit absolute 7200-second
 attempt and 1800-second proof cap remain limited by original signed expiries.
 Current archive verification audits the same workflow records; this path requires
-an explicitly selected matched auditor. It cannot authorize another fixture,
+an explicitly selected current supplemental auditor alongside the actually
+executed original verifier bound into enrollment. Both must accept identical
+archive/context bytes and descriptors under one shared verification deadline;
+the original verifier identity and token remain unchanged. It cannot authorize another fixture,
 command, automatic retry, replacement transaction or history reset.
 
 At each signing or sealing boundary, all distinct recipient and sender contact
