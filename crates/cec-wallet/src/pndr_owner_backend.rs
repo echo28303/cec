@@ -53,6 +53,50 @@ fn history_observation_deadline(parent: Option<Instant>, now: Instant) -> Result
     Ok(deadline)
 }
 
+fn checked_proof_deadline(
+    deadline: Instant,
+    parent: Option<Instant>,
+    now: Instant,
+) -> Result<Instant> {
+    let deadline = parent.map_or(deadline, |parent| deadline.min(parent));
+    if deadline <= now {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(deadline)
+}
+
+#[cfg(test)]
+#[test]
+fn proof_deadline_preserves_original_cap_parent_and_expiry() {
+    let start = Instant::now();
+    let configured = start + Duration::from_secs(1800);
+    let parent = start + Duration::from_secs(120);
+    let effective = checked_proof_deadline(configured, Some(parent), start).unwrap();
+    assert_eq!(effective, parent);
+    assert_eq!(
+        checked_proof_deadline(parent, Some(configured), start).unwrap(),
+        parent
+    );
+    assert_eq!(
+        checked_proof_deadline(configured, None, start).unwrap(),
+        configured
+    );
+    assert_eq!(
+        checked_proof_deadline(effective, None, start + Duration::from_secs(119)).unwrap(),
+        parent
+    );
+    for now in [parent, parent + Duration::from_secs(1)] {
+        assert!(matches!(
+            checked_proof_deadline(effective, None, now),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert!(matches!(
+            checked_proof_deadline(configured, Some(parent), now),
+            Err(WalletError::RecoveryGuarded)
+        ));
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn history_turn_keeps_original_parent_instead_of_resetting_allowance() {
@@ -204,8 +248,8 @@ pub(crate) struct PndrOwnerBackend {
     last_discovery: Option<(u16, u16)>,
 }
 // Closed scalar diagnostics only: no identifiers, paths or private payloads.
-fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorError {
-    let class = match error {
+fn backend_error_class(error: &WalletError) -> &'static str {
+    match error {
         WalletError::Address => "address",
         WalletError::Network => "network",
         WalletError::Artifact => "artifact",
@@ -229,8 +273,27 @@ fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorErro
         WalletError::UnknownOperation => "unknown_operation",
         WalletError::RecoveryGuarded => "recovery_guarded",
         WalletError::TerminalOperation => "terminal_operation",
+    }
+}
+fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorError {
+    ActorError::BackendAt {
+        stage,
+        class: backend_error_class(error),
+    }
+}
+fn proof_stage<T>(stage: &'static str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    eprintln!("PNDR_OWNER_PROOF stage={stage} event=START");
+    let result = action();
+    let (status, class) = match &result {
+        Ok(_) => ("PASS", "none"),
+        Err(error) => ("FAIL", backend_error_class(error)),
     };
-    ActorError::BackendAt { stage, class }
+    eprintln!(
+        "PNDR_OWNER_PROOF stage={stage} event=END status={status} class={class} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    result
 }
 fn code(error: &WalletError) -> ResponseCode {
     match error {
@@ -1472,6 +1535,19 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        #[cfg(test)]
+        let financial_kind = match &request.command {
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Supply { .. },
+            } => Some("SUPPLY"),
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Confirm { .. },
+            } => Some("CONFIRM"),
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Continue { .. },
+            } => Some("CONTINUE"),
+            _ => None,
+        };
         self.wallet
             .refresh_view(&mut self.view)
             .map_err(|error| terminal_backend_error("execute_before_refresh", &error))?;
@@ -1484,7 +1560,17 @@ impl Backend for PndrOwnerBackend {
             .map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
         match result {
             Ok(response) => Ok(response),
-            Err(error) => Ok(RuntimeResponse::refused(code(&error))),
+            Err(error) => {
+                let response = RuntimeResponse::refused(code(&error));
+                #[cfg(test)]
+                if let Some(kind) = financial_kind {
+                    eprintln!(
+                        "PNDR_OWNER_FINANCIAL kind={kind} response={}",
+                        serde_json::json!({"status":response.status,"code":response.error_code})
+                    );
+                }
+                Ok(response)
+            }
         }
     }
     fn select_work(
@@ -1498,7 +1584,7 @@ impl Backend for PndrOwnerBackend {
             let Some(mut pending) = self.pending.take() else {
                 return Ok(None);
             };
-            let result = (|| -> Result<Option<PndrProofIntent>> {
+            let result = (|| -> Result<Option<(PndrProofIntent, Instant)>> {
                 if matches!(pending.phase, Phase::Begin | Phase::ProofReady)
                     && self
                         .wallet
@@ -1579,7 +1665,8 @@ impl Backend for PndrOwnerBackend {
                     .filter(|seconds| *seconds > 0)
                     .ok_or(WalletError::RecoveryGuarded)?;
                 // Admission's exact quote remains immutable. Signing retains
-                // the configured proof cap and actual policy/request horizons.
+                // the configured proof cap, actual policy/request horizons and
+                // original caller's absolute parent. No boundary restarts it.
                 let deadline = checked_at
                     .checked_add(
                         self.config
@@ -1587,6 +1674,11 @@ impl Backend for PndrOwnerBackend {
                             .min(Duration::from_secs(creation_remaining)),
                     )
                     .ok_or(WalletError::Limit)?;
+                let deadline = checked_proof_deadline(
+                    deadline,
+                    self.config.observation_deadline,
+                    Instant::now(),
+                )?;
                 let intent = pending.intent.as_mut().ok_or(WalletError::Artifact)?;
                 self.wallet.pndr_prepare_current_proof(
                     &mut self.view,
@@ -1596,43 +1688,58 @@ impl Backend for PndrOwnerBackend {
                 )?;
                 // Persist before handing spending material to any worker. A
                 // lost result or crash after this boundary remains guarded.
+                checked_proof_deadline(deadline, None, Instant::now())?;
                 self.wallet.pndr_mark_owner_proof_dispatch(
                     pending.operation.command,
                     pending.operation.native_command,
                 )?;
                 // The dispatch history is part of the selected financial
                 // archive; bind the observer to that commit before dispatch.
-                self.wallet.refresh_view(&mut self.view)?;
+                proof_stage("POST_DISPATCH_REFRESH", || {
+                    self.wallet.refresh_view(&mut self.view)
+                })?;
                 if self.services.bounded_capacity_failures() {
                     // Contact floors and dispatch history can select new bytes.
                     // Rebind actual usage/funding/workload to the final head
                     // before any proof worker receives spending material.
-                    let admitted = self.services.preflight_full_workflow(
-                        &mut self.wallet,
-                        pending.operation.native_command,
-                        self.services.send_publication_bound(),
-                    )?;
-                    if admitted.admitted_head
-                        != Some(
-                            self.wallet
-                                .store
-                                .joint_head()?
-                                .selection_hash()
-                                .map_err(|_| WalletError::History)?,
+                    let admitted = proof_stage("POST_DISPATCH_PREFLIGHT", || {
+                        self.services.preflight_full_workflow(
+                            &mut self.wallet,
+                            pending.operation.native_command,
+                            self.services.send_publication_bound(),
                         )
-                        || admitted.admission_commitment.is_none()
-                    {
-                        return Err(WalletError::RecoveryGuarded);
-                    }
+                    })?;
+                    proof_stage("POST_DISPATCH_HEAD", || {
+                        if admitted.admitted_head
+                            != Some(
+                                self.wallet
+                                    .store
+                                    .joint_head()?
+                                    .selection_hash()
+                                    .map_err(|_| WalletError::History)?,
+                            )
+                            || admitted.admission_commitment.is_none()
+                        {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                        Ok(())
+                    })?;
                 }
-                Ok(pending.intent.take())
+                Ok(pending.intent.take().map(|intent| (intent, deadline)))
             })();
             match result {
-                Ok(Some(intent)) => {
+                Ok(Some((intent, deadline))) => {
                     pending.phase = Phase::ProofFlight;
                     let id = pending.operation.native_command;
                     self.pending = Some(pending);
                     let ticket = self.ticket(id, pool).map_err(|_| ActorError::Backend)?;
+                    // Ticket persistence and final provider admission can be
+                    // slow. Recheck the unchanged deadline at the last owner
+                    // boundary; refusal keeps the durable dispatch history.
+                    proof_stage("WORKER_HANDOFF_DEADLINE", || {
+                        checked_proof_deadline(deadline, None, Instant::now())
+                    })
+                    .map_err(|error| terminal_backend_error("proof_handoff_deadline", &error))?;
                     Ok(Some(WorkJob::Proof {
                         ticket,
                         job: OwnerProofJob {
@@ -1856,8 +1963,7 @@ impl Backend for PndrOwnerBackend {
         }
     }
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
-        job.intent
-            .prove_current(&job.crypto)
+        proof_stage("WORKER", || job.intent.prove_current(&job.crypto))
             .map_err(|_| WorkerError::Failed)
     }
     fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError> {
