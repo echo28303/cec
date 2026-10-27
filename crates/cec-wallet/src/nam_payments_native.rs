@@ -782,6 +782,9 @@ impl Run {
                 "SUPPLY_ORIGINAL_OBSERVATION_DEADLINE" => "SUPPLY_ORIGINAL_OBSERVATION_DEADLINE",
                 "AUTHENTICATED_IMPORT_ACTOR_TERMINATED" => "AUTHENTICATED_IMPORT_ACTOR_TERMINATED",
                 "SUPPLY_QUERY_EXACT_SETTLED_OPERATION" => "SUPPLY_QUERY_EXACT_SETTLED_OPERATION",
+                "SUPPLY_ADMISSION_REFUSED" => "SUPPLY_ADMISSION_REFUSED",
+                "SUPPLY_ADMISSION_DEFERRED" => "SUPPLY_ADMISSION_DEFERRED",
+                "SUPPLY_ADMISSION_STOPPED" => "SUPPLY_ADMISSION_STOPPED",
                 _ => "PHASE_ACTION_FAILED",
             };
             eprintln!("NAM_OWNER_ACTOR stage=ACTION class={class}");
@@ -2894,10 +2897,31 @@ impl Run {
                 (command,retained)
             };
             let receipt=ck(client.receipt_file(&retained),"SUPPLY_DELIVERY_RECORD")?;
-            if !receipt.exists() {
-                ck(client.deliver_once(&retained),"SUPPLY_DELIVER_ORIGINAL_ONCE")?;
-            } else if submit {
-                ck(client.continue_original_contact_payment(&retained),"SUPPLY_CONTINUE_ORIGINAL")?;
+            let (action, admission) = if !receipt.exists() {
+                ("deliver",client.deliver_once(&retained))
+            } else {
+                ("continue",client.continue_original_contact_payment(&retained))
+            };
+            let admission = match admission {
+                Ok(response) => response,
+                Err(ClientError::UnknownQueryOriginal) => {
+                    let mut response=crate::runtime_ipc::RuntimeResponse::new(ResponseStatus::Unknown);
+                    response.error_code=Some(crate::runtime_ipc::ResponseCode::QueryCommand);
+                    response
+                }
+                Err(error) => {
+                    eprintln!("NAM_SUPPLY_ADMISSION action={action} client_error={error}");
+                    return Err("SUPPLY_ADMISSION_CLIENT_ERROR".into());
+                }
+            };
+            // Only closed enums are logged. Unknown permits observation of this
+            // exact original command, never another delivery or proof request.
+            eprintln!("NAM_SUPPLY_ADMISSION {}",json!({"action":action,"status":admission.status,"error_code":admission.error_code}));
+            match admission.status {
+                ResponseStatus::Refused => return Err("SUPPLY_ADMISSION_REFUSED".into()),
+                ResponseStatus::Deferred => return Err("SUPPLY_ADMISSION_DEFERRED".into()),
+                ResponseStatus::Stopped => return Err("SUPPLY_ADMISSION_STOPPED".into()),
+                ResponseStatus::Accepted | ResponseStatus::Observed | ResponseStatus::Unknown => {}
             }
             let end=deadline.unwrap_or_else(||Instant::now()+Duration::from_secs(1800));
             loop {
@@ -2927,6 +2951,157 @@ impl Run {
             self.supply_prepared_readback(stage, target, false)?;
         }
         Ok(())
+    }
+    /// Use only while the runtime writer is stopped. The normal exclusive,
+    /// authenticated published open may reconcile its retained publication;
+    /// subsequent reads neither admit work nor prepare protection or release.
+    fn supply_diagnose(&self, stage: usize, target: u64) -> Check {
+        need(self.supply_journey() && stage < 10, "SELECTED_SUPPLY_STAGE")?;
+        let original: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("supply-operation-{stage}.json")),
+                65536,
+            )?),
+            "SUPPLY_DIAGNOSTIC_ORIGINAL",
+        )?;
+        need(
+            original["stage"].as_u64() == Some(stage as u64),
+            "SUPPLY_DIAGNOSTIC_STAGE",
+        )?;
+        let command = original["command"].as_str().ok_or("SUPPLY_COMMAND")?;
+        let command_bytes: [u8; 16] = ck(
+            ck(hex::decode(command), "SUPPLY_COMMAND_HEX")?.try_into(),
+            "SUPPLY_COMMAND_LENGTH",
+        )?;
+        let sender = Self::supply_sender(stage);
+        let clients = self.owner(sender).join("client");
+        let socket = self.root.join(format!("owner-{sender}.sock"));
+        // Require the existing context before opening the ordinary loader: no
+        // context creation, receipt write or socket exchange is needed here.
+        need(
+            read(&clients.join("context.json"), 4096)?
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clients),
+                    "SUPPLY_DIAGNOSTIC_CLIENT_CONTEXT",
+                )?,
+            "SUPPLY_DIAGNOSTIC_EXISTING_CLIENT_CONTEXT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &clients),
+            "SUPPLY_DIAGNOSTIC_CLIENT",
+        )?;
+        let retained = ck(
+            client.load(
+                original["local_request_id"]
+                    .as_str()
+                    .ok_or("SUPPLY_LOCAL_REQUEST")?,
+            ),
+            "SUPPLY_DIAGNOSTIC_RETAINED_REQUEST",
+        )?;
+        need(
+            retained.command_id() == Some(command)
+                && retained.local_request_id() == command
+                && Some(retained.request_sha256_hex()) == original["request_sha256"].as_str(),
+            "SUPPLY_DIAGNOSTIC_EXACT_ORIGINAL_REQUEST",
+        )?;
+        let expected = self.supply_request(stage)?;
+        need(
+            original["supply"] == ck(serde_json::to_value(&expected), "SUPPLY_DIAGNOSTIC_REQUEST")?,
+            "SUPPLY_DIAGNOSTIC_SELECTED_REQUEST",
+        )?;
+        let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command_bytes),
+            "SUPPLY_DIAGNOSTIC_WORKFLOW",
+        )?;
+        let mut summary = json!({
+            "stage":stage,"command":command,"request_sha256":retained.request_sha256_hex(),"original_request_bound":true,
+            "scope":"authenticated_published_open_then_retained_observation",
+            "authenticated_history_height":owner.view.height(),"workflow_exists":operation.is_some(),
+            "native_command":null,"proof_or_signing_dispatch_retained":null,"outbox_exists":null,
+            "transaction":null,"candidate_sha256":null,"intent_state":null,"state":null,
+            "retained_frame_count":null,"initial_protection_observed":null
+        });
+        if let Some(operation) = operation {
+            need(
+                operation.supply().map(|s| &s.request) == expected.as_ref(),
+                "SUPPLY_DIAGNOSTIC_WORKFLOW_REQUEST",
+            )?;
+            if stage == 4 {
+                need(
+                    operation.delivery().payments() == self.supply_return_legs()?
+                        && operation.delivery().fee == 0,
+                    "SUPPLY_DIAGNOSTIC_RETURN_REQUEST",
+                )?;
+            }
+            let native = operation.native_command;
+            let dispatched = ck(
+                owner.wallet.pndr_owner_proof_dispatched(native),
+                "SUPPLY_DIAGNOSTIC_DISPATCH",
+            )?;
+            let outbox = ck(
+                owner.wallet.store.pndr_outbox(&native),
+                "SUPPLY_DIAGNOSTIC_OUTBOX",
+            )?;
+            let intent = ck(
+                owner.wallet.store.intent_state(&native),
+                "SUPPLY_DIAGNOSTIC_INTENT",
+            )?;
+            let (intent_state, transaction) = match intent {
+                None => (None, outbox.as_ref().map(|row| row.tx)),
+                Some(crate::wallet_store::IntentState::Prepared) => {
+                    (Some("prepared"), outbox.as_ref().map(|row| row.tx))
+                }
+                Some(crate::wallet_store::IntentState::Proved { tx }) => {
+                    need(
+                        outbox.as_ref().is_none_or(|row| row.tx == tx),
+                        "SUPPLY_DIAGNOSTIC_INTENT_OUTBOX",
+                    )?;
+                    (Some("proved"), Some(tx))
+                }
+            };
+            let state = match transaction {
+                Some(tx) => ck(
+                    owner.wallet.store.state_data(&tx),
+                    "SUPPLY_DIAGNOSTIC_STATE",
+                )?
+                .map(|row| row.state),
+                None => None,
+            };
+            let mut frames = 0;
+            for output in 0..outbox.as_ref().map_or(0, |row| row.outputs.len()) {
+                frames += usize::from(
+                    ck(
+                        owner.wallet.store.pndr_frame(
+                            &native,
+                            output,
+                            cec_crypto::pndr_nd1::Purpose::Delivery,
+                        ),
+                        "SUPPLY_DIAGNOSTIC_FRAME",
+                    )?
+                    .is_some(),
+                );
+            }
+            let protected = ck(
+                owner.wallet.store.pndr_workflow_initial_protection(&native),
+                "SUPPLY_DIAGNOSTIC_INITIAL_PROTECTION",
+            )?;
+            summary["native_command"] = json!(hex::encode(native));
+            summary["proof_or_signing_dispatch_retained"] = json!(dispatched);
+            summary["outbox_exists"] = json!(outbox.is_some());
+            summary["transaction"] = json!(transaction.map(hex::encode));
+            summary["candidate_sha256"] = json!(
+                outbox
+                    .as_ref()
+                    .map(|row| hex::encode(Sha256::digest(&row.bytes)))
+            );
+            summary["intent_state"] = json!(intent_state);
+            summary["state"] = json!(state);
+            summary["retained_frame_count"] = json!(frames);
+            summary["initial_protection_observed"] = json!(protected);
+        }
+        let label = self.unused_label(&format!("supply-diagnose-{stage}"))?;
+        save(&self.root.join(format!("{label}-before.json")), &summary)
     }
     fn supply_query(&self, stage: usize, target: u64) -> Check {
         let original: Value = ck(
@@ -3407,6 +3582,12 @@ fn native_two_payment_phase() {
             ),
             name if name.starts_with("supply-inspect-") => run.supply_query(
                 name.trim_start_matches("supply-inspect-")
+                    .parse()
+                    .map_err(|_| "SUPPLY_STAGE")?,
+                target,
+            ),
+            name if name.starts_with("supply-diagnose-") => run.supply_diagnose(
+                name.trim_start_matches("supply-diagnose-")
                     .parse()
                     .map_err(|_| "SUPPLY_STAGE")?,
                 target,
