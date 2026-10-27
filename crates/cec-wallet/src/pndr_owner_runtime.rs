@@ -16,7 +16,7 @@ use crate::{
     pndr_seal::PinnedSealWorker,
     pndr_send_contact::PinnedContactWorker,
     runtime_actor::{ActorError, ActorReport, RuntimeActor},
-    wallet_store::WalletStore,
+    wallet_store::{WalletStore, pndr_workflow_store::OwnerAuthorizedProofRecovery},
     wallet_v2::WalletV2,
 };
 use cec_abci::{
@@ -631,11 +631,11 @@ impl OwnerRuntimeHandle {
     }
 
     pub fn start(config: OwnerRuntimeConfig) -> Result<Self> {
-        Self::start_inner(config, None, None, None)
+        Self::start_inner(config, None, None, None, None)
     }
 
     pub(crate) fn start_until(config: OwnerRuntimeConfig, deadline: Instant) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), None, None)
+        Self::start_inner(config, Some(deadline), None, None, None)
     }
 
     pub(crate) fn start_until_with_native_ready(
@@ -644,7 +644,19 @@ impl OwnerRuntimeHandle {
         ready: NativeReadyHook,
         response: Option<NativeResponseHook>,
     ) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), Some(ready), response)
+        Self::start_inner(config, Some(deadline), Some(ready), response, None)
+    }
+
+    /// Explicit fixture-only owner recovery. Ordinary configuration and IPC
+    /// cannot supply this authority, and reopen cannot recreate its RAM permit.
+    #[cfg(test)]
+    pub(crate) fn start_until_with_owner_recovery(
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+        ready: NativeReadyHook,
+        recovery: OwnerAuthorizedProofRecovery,
+    ) -> Result<Self> {
+        Self::start_inner(config, Some(deadline), Some(ready), None, Some(recovery))
     }
 
     fn start_inner(
@@ -652,6 +664,7 @@ impl OwnerRuntimeHandle {
         parent: Option<Instant>,
         native_ready: Option<NativeReadyHook>,
         native_response: Option<NativeResponseHook>,
+        recovery: Option<OwnerAuthorizedProofRecovery>,
     ) -> Result<Self> {
         if parent.is_some_and(|end| Instant::now() >= end) {
             return Err(Error::Configuration);
@@ -977,7 +990,7 @@ impl OwnerRuntimeHandle {
             .requests
             .map(|request| request.checked(context.network))
             .transpose()?;
-        let backend = PndrOwnerBackend::new(
+        let mut backend = PndrOwnerBackend::new(
             wallet,
             view,
             contact,
@@ -997,6 +1010,11 @@ impl OwnerRuntimeHandle {
             },
         )
         .map_err(|_| Error::Wallet)?;
+        if let Some(recovery) = recovery {
+            backend
+                .consume_owner_authorized_proof_recovery(recovery)
+                .map_err(|_| Error::Wallet)?;
+        }
         if parent.is_some_and(|end| Instant::now() >= end) {
             return Err(Error::Configuration);
         }

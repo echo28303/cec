@@ -32,6 +32,7 @@ ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
 SELECTOR = 'nam_payments_native::native_two_payment_phase'
 _VALIDATED_BUILDS = {}
+_ARCHIVE_VERIFIER_SELECTION = None
 os.umask(0o077)
 
 
@@ -263,10 +264,16 @@ class Capture:
         self.children.append((process, folder, record))
         return process, folder
 
-    def call(self, label, argv, env=None, timeout=300, native_ready=None):
+    def call(self, label, argv, env=None, timeout=300, native_ready=None, native_ready_deadline_ns=None):
         parent = child = None
         parent_seconds = 7200 if ROOT == FRESH_SUPPLY_ROOT else 1800
-        deadline_ns = time.monotonic_ns()+min(timeout, parent_seconds)*1_000_000_000 if native_ready else None
+        if native_ready_deadline_ns is not None:
+            remaining_ns = native_ready_deadline_ns-time.monotonic_ns() if type(native_ready_deadline_ns) is int else 0
+            need(0 < remaining_ns <= min(timeout, parent_seconds)*1_000_000_000,
+                 'EXPLICIT_ORIGINAL_NATIVE_READY_PARENT_REQUIRED')
+            deadline_ns = native_ready_deadline_ns
+        else:
+            deadline_ns = time.monotonic_ns()+min(timeout, parent_seconds)*1_000_000_000 if native_ready else None
         deadline = deadline_ns/1_000_000_000 if deadline_ns is not None else None
         launch_env = dict(os.environ if env is None else env)
         for name in ['CEC_NAM_NATIVE_READY_FD', 'CEC_NAM_NATIVE_READY_DEADLINE_NS']:
@@ -350,18 +357,29 @@ class Capture:
         return rows
 
 
-def phase(capture, roles, name, height=1, current_discovery_selection=None, native_ready=None):
+def phase(capture, roles, name, height=1, current_discovery_selection=None, native_ready=None, native_ready_deadline_ns=None, owner_authorized_recovery_attempt=None):
+    if name == 'supply-recover-2':
+        need(ROOT == FRESH_SUPPLY_ROOT and owner_authorized_recovery_attempt is not None
+             and owner_authorized_recovery_attempt.get('command') == 'bf4a8b921b1f90dcff271e9dc348d41e'
+             and owner_authorized_recovery_attempt.get('request_sha256') == 'c918aee7a935b1b74f080df757ed7ef35b1097d57a350af43b76b7e0cb222df8'
+             and native_ready is not None
+             and native_ready_deadline_ns == owner_authorized_recovery_attempt.get('deadline_monotonic_ns'),
+             'EXPLICIT_OWNER_AUTHORIZED_RECOVERY_CALL_REQUIRED')
     env = {**os.environ, 'RAYON_NUM_THREADS': '4', 'RUST_TEST_THREADS': '1',
            'CEC_NAM_PAYMENTS_PHASE': name, 'CEC_NAM_PAYMENTS_HEIGHT': str(height),
            'CEC_NAM_PAYMENTS_ROOT': str(ROOT)}
     env.pop('CEC_NAM_CURRENT_DISCOVERY_SELECTION', None)
+    env.pop('CEC_NAM_ARCHIVE_VERIFIER_SELECTION', None)
+    if _ARCHIVE_VERIFIER_SELECTION is not None:
+        env['CEC_NAM_ARCHIVE_VERIFIER_SELECTION'] = str(_ARCHIVE_VERIFIER_SELECTION)
     if current_discovery_selection is not None:
         env['CEC_NAM_CURRENT_DISCOVERY_SELECTION'] = str(current_discovery_selection)
     if name == 'contacts':
         env['CEC_NAM_PAYMENTS_CONTACT_TRACE'] = '1'
     folder = capture.call(name, [roles['wallet_test']['path'], SELECTOR, '--ignored',
                                 '--exact', '--nocapture', '--test-threads=1'], env,
-                          7200 if ROOT == FRESH_SUPPLY_ROOT else 2400, native_ready=native_ready)
+                          7200 if ROOT == FRESH_SUPPLY_ROOT else 2400, native_ready=native_ready,
+                          native_ready_deadline_ns=native_ready_deadline_ns)
     stdout = (folder / 'stdout').read_bytes()
     need(b'1 passed; 0 failed; 0 ignored' in stdout and b'NAM_S07_PHASE_PASS' in stdout,
          'NONZERO_CURRENT_PHASE_REQUIRED')
@@ -406,6 +424,36 @@ def validated_build_selection(store, build_id):
     if key not in _VALIDATED_BUILDS:
         _VALIDATED_BUILDS[key] = store.select(build_id)
     return _VALIDATED_BUILDS[key]
+
+
+def select_archive_verifier(runtime, roles, build_id=None):
+    """Select the explicitly named current auditor, preserving original service pins."""
+    global _ARCHIVE_VERIFIER_SELECTION
+    _ARCHIVE_VERIFIER_SELECTION = None
+    if build_id is None:
+        return roles
+    need(ROOT == FRESH_SUPPLY_ROOT and isinstance(build_id, str) and len(build_id) == 64
+         and all(c in '0123456789abcdef' for c in build_id), 'EXACT_ARCHIVE_VERIFIER_BUILD_REQUIRED')
+    artifact = module('nam_payments_verifier_artifacts', C/'scripts/cec_artifacts.py')
+    store = artifact.Store()
+    need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_ARCHIVE_VERIFIER_STORE_REQUIRED')
+    selected, build = validated_build_selection(store, build_id)
+    need(selected == build_id and set(build['roles']) == {'verifier'}, 'EXACT_SINGLE_ARCHIVE_VERIFIER_ROLE_REQUIRED')
+    bindings = {'original_runtime_sha256': sha(ROOT/'runtime.json'),
+                'native_manifest_sha256': sha(Path(runtime['native_directory'])/'manifest.json'),
+                'original_verifier_sha256': runtime['roles']['verifier']['sha256_hex']}
+    need(isinstance(build['provenance'], dict)
+         and all(build['provenance'].get(name) == digest for name, digest in bindings.items()),
+         'ARCHIVE_VERIFIER_ORIGINAL_CONTEXT_REQUIRED')
+    need(build['provenance'].get('features') == ['pndr-local-network-candidate'],
+         'ARCHIVE_VERIFIER_CURRENT_WORKFLOW_AUDIT_FEATURE_REQUIRED')
+    row = build['roles']['verifier']
+    verifier = {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+    path = ROOT/f'archive-verifier-selection-{build_id}.json'
+    exact(path, encoded({'schema': 'cec-nam-archive-verifier-selection-v1',
+                        'archive_verifier_build_id': build_id, **bindings, 'verifier': verifier}))
+    _ARCHIVE_VERIFIER_SELECTION = path
+    return {**roles, 'verifier': verifier}
 
 
 def select_provider_daemon(runtime, build_id=None):
@@ -558,6 +606,79 @@ def select_controller(runtime, build_id):
     return build_id, build, store.object(row['sha256'])
 
 
+def select_owner_authorized_mint_c_recovery_attempt(args):
+    if not args.owner_authorized_mint_c_recovery:
+        return None
+    need(args.action == 'resume' and ROOT == FRESH_SUPPLY_ROOT,
+         'OWNER_AUTHORIZED_MINT_C_RECOVERY_EXACT_RESUME_REQUIRED')
+    need(all(isinstance(value, str) and len(value) == 64
+             and all(c in '0123456789abcdef' for c in value)
+             for value in [args.owner_build, args.provider_daemon_build, args.archive_verifier_build]),
+         'OWNER_AUTHORIZED_RECOVERY_EXPLICIT_OWNER_PROVIDER_AND_VERIFIER_BUILDS_REQUIRED')
+    prerequisites = ['create-result.json', 'setup-result.json', 'supply-provisioned.json',
+                     'contacts-result.json', 'initial-2-snapshot.json']
+    prerequisites += [f'supply-captured-{stage}.json' for stage in (0, 1)]
+    prerequisites += [f'supply-{stage}-verified-final-query.json' for stage in (0, 1)]
+    for name in prerequisites:
+        path = ROOT/name
+        need(os.path.lexists(path), 'OWNER_AUTHORIZED_RECOVERY_RETAINED_PREREQUISITES_REQUIRED')
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+             and info.st_mode & 0o777 == 0o600 and info.st_nlink == 1
+             and 0 < info.st_size <= 1024*1024 and isinstance(read(path), dict),
+             'OWNER_AUTHORIZED_RECOVERY_COMPLETE_PRIVATE_PREREQUISITES_REQUIRED')
+    command = 'bf4a8b921b1f90dcff271e9dc348d41e'
+    request_sha256 = 'c918aee7a935b1b74f080df757ed7ef35b1097d57a350af43b76b7e0cb222df8'
+    operation = read(ROOT/'supply-operation-2.json')
+    need(operation.get('command') == command and operation.get('request_sha256') == request_sha256,
+         'OWNER_AUTHORIZED_RECOVERY_EXACT_ORIGINAL_REQUEST_REQUIRED')
+    decision = 'd555db256c0478d3e1ae0e0244378f2c2e087be05b5370ae139827ac0e5e2170'
+    evidence = 'a296b124edd1259425a95fb6d2e8dd41ec0eae19dc89196b7f71a712bba93cc4'
+    need(sha(ROOT/'owner-authorized-recovery-decision.json') == decision
+         and sha(ROOT/'owner-authorized-recovery-evidence.json') == evidence,
+         'OWNER_AUTHORIZED_RECOVERY_DECISION_AND_EVIDENCE_REQUIRED')
+    runtime = read(ROOT/'runtime.json')
+    native = Path(runtime['native_directory'])
+    need(native == ROOT/'native' and native.resolve(strict=True) == native,
+         'OWNER_AUTHORIZED_RECOVERY_ORIGINAL_NATIVE_REQUIRED')
+    context = {'schema': 'cec-nam-owner-authorized-mint-c-recovery-attempt-v1',
+               'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+               'command': command, 'request_sha256': request_sha256,
+               'attempt_seconds': 7200, 'proof_seconds': 1800,
+               'decision_sha256': decision, 'evidence_sha256': evidence,
+               'runtime_sha256': sha(ROOT/'runtime.json'),
+               'manifest_sha256': sha(native/'manifest.json'),
+               'owner_build_id': args.owner_build, 'provider_build_id': args.provider_daemon_build,
+               'archive_verifier_build_id': args.archive_verifier_build}
+    path = ROOT/'owner-authorized-recovery-attempt.json'
+    if not os.path.lexists(path):
+        issued = time.monotonic_ns()
+        record = {**context, 'issued_monotonic_ns': issued,
+                  'deadline_monotonic_ns': issued+7200*1_000_000_000}
+        try:
+            put(path, encoded(record))
+            directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except FileExistsError:
+            pass  # Observe the sole concurrently-created record; never renew it.
+    info = path.lstat()
+    need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+         and info.st_mode & 0o777 == 0o600 and info.st_nlink == 1 and 0 < info.st_size <= 65536,
+         'BOUNDED_PRIVATE_OWNER_AUTHORIZED_ATTEMPT_REQUIRED')
+    record = read(path)
+    need(isinstance(record, dict)
+         and set(record) == set(context) | {'issued_monotonic_ns', 'deadline_monotonic_ns'}
+         and all(record.get(name) == value for name, value in context.items())
+         and type(record['issued_monotonic_ns']) is int and type(record['deadline_monotonic_ns']) is int
+         and record['deadline_monotonic_ns'] == record['issued_monotonic_ns']+7200*1_000_000_000
+         and 0 <= record['issued_monotonic_ns'] <= time.monotonic_ns() < record['deadline_monotonic_ns'],
+         'OWNER_AUTHORIZED_ATTEMPT_CONTEXT_OR_ORIGINAL_DEADLINE_REFUSED')
+    return record
+
+
 def prepare(args):
     need(not ROOT.exists(), 'FRESH_ABSENT_SELECTED_RUN_REQUIRED')
     roles_input = read(args.roles)
@@ -653,10 +774,12 @@ def prepare(args):
 
 
 class Journey:
-    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None, controller_build=None):
+    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None, controller_build=None, recovery_attempt=None, archive_verifier_build=None):
+        self.recovery_attempt = recovery_attempt
+        self.recovery_deadline_ns = None if recovery_attempt is None else recovery_attempt['deadline_monotonic_ns']
         self.runtime = read(ROOT/'runtime.json')
         initial_roles = select_pre_enrollment_workers(self.runtime, select_owner(self.runtime, owner_build), pre_enrollment_build)
-        self.roles = initial_roles
+        self.roles = select_archive_verifier(self.runtime, initial_roles, archive_verifier_build)
         self.current_discovery_selection = select_current_discovery(self.runtime, self.roles, current_discovery_build)
         effective_runtime = self.runtime
         if (ROOT/'pre-enrollment-worker-selection.json').exists():
@@ -694,6 +817,8 @@ class Journey:
 
     def until(self, action, predicate, code, seconds=120):
         end = time.monotonic()+seconds
+        if self.recovery_deadline_ns is not None:
+            end = min(end, self.recovery_deadline_ns/1_000_000_000)
         while time.monotonic() < end:
             need(self.clock_error is None, self.clock_error or 'CLOCK_FAILURE')
             if self.provider is not None:
@@ -796,7 +921,8 @@ class Journey:
 
     def phase_unless_complete(self, name, marker, height=1):
         if not (ROOT/marker).exists():
-            phase(self.capture, self.roles, name, height, self.current_discovery_selection)
+            phase(self.capture, self.roles, name, height, self.current_discovery_selection,
+                  native_ready_deadline_ns=self.recovery_deadline_ns)
 
     def leg(self, payment, previous_height):
         submitted_path = ROOT/f'submitted-{payment}.json'
@@ -900,6 +1026,12 @@ class Journey:
 
     def execute_supply(self, resume=False):
         need(self.runtime.get('journey') == 'supply' and ROOT in SUPPLY_ROOTS, 'EXACT_SUPPLY_JOURNEY')
+        if self.recovery_attempt is not None:
+            need(resume and ROOT == FRESH_SUPPLY_ROOT
+                 and self.recovery_attempt['command'] == 'bf4a8b921b1f90dcff271e9dc348d41e'
+                 and self.recovery_attempt['request_sha256'] == 'c918aee7a935b1b74f080df757ed7ef35b1097d57a350af43b76b7e0cb222df8'
+                 and time.monotonic_ns() < self.recovery_deadline_ns,
+                 'OWNER_AUTHORIZED_RECOVERY_EXACT_LIVE_ATTEMPT_REQUIRED')
         if resume:
             stopped_owned_handles(self.run)
         else:
@@ -965,11 +1097,12 @@ class Journey:
                 if captured.exists():
                     through = read(captured)['height']
                 else:
+                    recovering = self.recovery_attempt is not None and stage == 2
                     if stage == 0 and (ROOT/f'supply-operation-{stage}.json').exists():
                         # This retained first operation completed protection in
                         # the original attempt. Verify that fact without dispatch.
                         self.phase_unless_complete(f'supply-prepare-{stage}', f'supply-{stage}-prepared-retained.json', previous)
-                    if (ROOT/f'supply-{stage}-prepared-retained.json').exists():
+                    if not recovering and (ROOT/f'supply-{stage}-prepared-retained.json').exists():
                         # Authenticated readback only; this never resumes signing,
                         # protection or ESCAPE while native production is stopped.
                         start(f'supply-native-start-{stage}')
@@ -982,8 +1115,15 @@ class Journey:
                             need(self.clock_error is None, self.clock_error or 'CLOCK_FAILURE')
                             need(time.monotonic() < deadline, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
                             start(f'supply-native-start-{stage}')
-                        phase(self.capture, self.roles, f'supply-submit-{stage}', previous,
-                              self.current_discovery_selection, native_ready=ready)
+                        phase(self.capture, self.roles, 'supply-recover-2' if recovering else f'supply-submit-{stage}', previous,
+                              self.current_discovery_selection, native_ready=ready,
+                              native_ready_deadline_ns=self.recovery_deadline_ns if recovering else None,
+                              owner_authorized_recovery_attempt=self.recovery_attempt if recovering else None)
+                        if recovering:
+                            # Only this explicitly selected recovery invocation
+                            # consumes the original attempt parent. Normal later
+                            # stages retain their ordinary unchanged scheduling.
+                            self.recovery_deadline_ns = None
                     through = self.supply_settlement(stage)
                     stop(f'supply-native-pause-{stage}')
                 for owner in ['issuer', 'holder']:
@@ -1146,6 +1286,9 @@ def main():
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--phase', help='explicit retained phase; send refuses a retained operation')
     parser.add_argument('--height', type=int, default=1)
+    parser.add_argument('--owner-authorized-mint-c-recovery', action='store_true',
+                        help='one explicitly owner-authorized recovery of the exact retained Mint-C command')
+    parser.add_argument('--archive-verifier-build', help='exact one-role current archive auditor, fresh02 resume/phase only')
     parser.add_argument('--owner-build', help='exact one-role owner repair for this retained run, resume/phase only')
     parser.add_argument('--pre-enrollment-build', help='exact archive/provider pair before initial enrollment; existing selection is immutable')
     parser.add_argument('--controller-build', help='exact reviewed current controller artifact; original native driver stays pinned')
@@ -1167,11 +1310,18 @@ def main():
          'CURRENT_DISCOVERY_SELECTION_REQUIRES_RETAINED_CONTINUATION')
     need(args.provider_daemon_build is None or args.action == 'resume',
          'PROVIDER_DAEMON_REPAIR_REQUIRES_EXPLICIT_RESUME')
+    need(args.archive_verifier_build is None or (ROOT == FRESH_SUPPLY_ROOT and args.action in ('resume', 'phase')),
+         'ARCHIVE_VERIFIER_SELECTION_REQUIRES_EXACT_FRESH_RETAINED_CONTINUATION')
+    # This explicit owner choice is required on every invocation; an existing
+    # attempt record alone never selects recovery or grants another execution.
+    recovery_attempt = select_owner_authorized_mint_c_recovery_attempt(args)
+    need(args.action != 'phase' or args.phase != 'supply-recover-2',
+         'OWNER_AUTHORIZED_RECOVERY_REQUIRES_EXPLICIT_RESUME_ONLY')
     if args.action == 'prepare':
         need(args.roles is not None, 'CURRENT_ROLES_REQUIRED')
         prepare(args)
     elif args.action in ('run', 'resume'):
-        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build, current_discovery_build=args.current_discovery_build, controller_build=args.controller_build)
+        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build, current_discovery_build=args.current_discovery_build, controller_build=args.controller_build, recovery_attempt=recovery_attempt, archive_verifier_build=args.archive_verifier_build)
         if ROOT in SUPPLY_ROOTS:
             journey.execute_supply(resume=args.action == 'resume')
         else:
@@ -1182,6 +1332,7 @@ def main():
         try:
             runtime = read(ROOT/'runtime.json')
             roles = select_pre_enrollment_workers(runtime, select_owner(runtime, args.owner_build), args.pre_enrollment_build)
+            roles = select_archive_verifier(runtime, roles, args.archive_verifier_build)
             discovery_selection = select_current_discovery(runtime, roles, args.current_discovery_build)
             phase(capture, roles, args.phase, args.height, discovery_selection)
         finally:

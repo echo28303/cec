@@ -229,6 +229,21 @@ Prepared inputs remain reserved and are reconstructed exactly. A recorded proof
 dispatch without a reconciled outbox refuses another proof. A retained outbox
 continues only its exact candidate bytes; a verified completed payment queues no
 new work. Querying alone never resumes a payment after an actor restart.
+
+The separately owner-authorized S08 run02 Mint-C recovery is a fixture-only
+startup path, absent from ordinary IPC/configuration. Its retrospective decision
+binds the original request, complete retained preparation, selected head and
+execution/artifact evidence. One selected financial-history transaction appends
+and consumes that decision, yielding one process-local, non-cloneable permit.
+Reopen never recreates it. Original dispatch, nonce and reservations remain;
+failure after consumption exhausts the grant. No candidate existed, so this
+prepares the first proof with fresh output randomness while preserving every
+retained recipient/amount/key/input obligation. One explicit absolute 7200-second
+attempt and 1800-second proof cap remain limited by original signed expiries.
+Current archive verification audits the same workflow records; this path requires
+an explicitly selected matched auditor. It cannot authorize another fixture,
+command, automatic retry, replacement transaction or history reset.
+
 At each signing or sealing boundary, all distinct recipient and sender contact
 floors use one captured time. Every prospective row prepares before the existing
 atomic batch commits; a later invalid policy leaves the entire batch unchanged.

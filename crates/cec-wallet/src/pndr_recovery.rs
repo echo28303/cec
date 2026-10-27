@@ -429,6 +429,8 @@ fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
     store.audit_pndr_send()?;
     #[cfg(feature = "pndr-send-candidate")]
     store.audit_pndr_contacts()?;
+    #[cfg(feature = "pndr-send-candidate")]
+    store.audit_pndr_workflow()?;
     Ok(())
 }
 /// Validate the retained S16 domains with the normal archive import. This is a

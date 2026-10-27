@@ -31,6 +31,14 @@ only unsigned in-flight framing, without converting retained provider stores,
 private wallet history, grants or signed publication records. Refresh both the
 provider/coordinator and wallet observation caller together.
 
+Current financial workflow archives also retain an explicit consumed
+owner-authorized recovery disposition when that separate decision applies.
+The existing workflow auditor validates its exact preparation/evidence binding
+both locally and at the offline archive/import boundary. Use a matched current
+auditor for such an archive; older software cannot establish this new record's
+invariants. There is no conversion, dispatch deletion or restored signing permit
+from that retained record. Preserve original compatible software and evidence.
+
 Experimental replacements remove obsolete code and migrate current callers
 together, without backward compatibility unless the user explicitly requests
 it. Earlier heights in the supported format still require genuine recovery,

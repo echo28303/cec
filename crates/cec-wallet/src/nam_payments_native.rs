@@ -10,7 +10,7 @@ use crate::{
     pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
     runtime_client::{ClientError, RuntimeClient},
     runtime_ipc::ResponseStatus,
-    wallet_store::WalletStore,
+    wallet_store::{WalletStore, pndr_workflow_store::OwnerAuthorizedProofRecovery},
     wallet_v2::WalletV2,
 };
 use cec_abci::{
@@ -312,6 +312,73 @@ pub(super) struct Owner {
     pub(super) view: VerifiedIncremental,
     pub(super) root: PathBuf,
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveVerifierSelection {
+    schema: String,
+    archive_verifier_build_id: String,
+    original_runtime_sha256: String,
+    native_manifest_sha256: String,
+    original_verifier_sha256: String,
+    verifier: PinnedFile,
+}
+fn select_archive_verifier(root: &Path, native: &Path, input: &Value, roles: &mut Value) -> Check {
+    let Some(selected) = std::env::var_os("CEC_NAM_ARCHIVE_VERIFIER_SELECTION") else {
+        return Ok(());
+    };
+    need(
+        root == Path::new(FRESH_SUPPLY_ROOT),
+        "CURRENT_ARCHIVE_VERIFIER_EXACT_SCOPE",
+    )?;
+    let path = PathBuf::from(selected);
+    need(
+        path.parent() == Some(root),
+        "CURRENT_ARCHIVE_VERIFIER_SELECTION_PATH",
+    )?;
+    let row: ArchiveVerifierSelection = ck(
+        serde_json::from_slice(&read(&path, 65536)?),
+        "CURRENT_ARCHIVE_VERIFIER_SELECTION",
+    )?;
+    hash(&row.archive_verifier_build_id)?;
+    need(
+        path == root.join(format!(
+            "archive-verifier-selection-{}.json",
+            row.archive_verifier_build_id
+        )) && row.schema == "cec-nam-archive-verifier-selection-v1"
+            && row.original_runtime_sha256
+                == hex::encode(Sha256::digest(read(&root.join("runtime.json"), 65536)?))
+            && row.native_manifest_sha256
+                == hex::encode(Sha256::digest(ck(
+                    std::fs::read(native.join("manifest.json")),
+                    "CURRENT_ARCHIVE_VERIFIER_MANIFEST",
+                )?))
+            && input["roles"]["verifier"]["sha256_hex"] == row.original_verifier_sha256,
+        "CURRENT_ARCHIVE_VERIFIER_ORIGINAL_CONTEXT",
+    )?;
+    hash(&row.verifier.sha256_hex)?;
+    let object =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
+            .join(&row.verifier.sha256_hex);
+    need(
+        row.verifier.path == object
+            && ck(
+                std::fs::canonicalize(&object),
+                "CURRENT_ARCHIVE_VERIFIER_CANONICAL",
+            )? == object
+            && ck(
+                std::fs::symlink_metadata(&object),
+                "CURRENT_ARCHIVE_VERIFIER_OBJECT",
+            )?
+            .is_file()
+            && pin(&object)?.sha256_hex == row.verifier.sha256_hex,
+        "CURRENT_ARCHIVE_VERIFIER_ACTUAL_IMMUTABLE_PIN",
+    )?;
+    roles["verifier"] = ck(
+        serde_json::to_value(&row.verifier),
+        "CURRENT_ARCHIVE_VERIFIER_ROLE",
+    )?;
+    Ok(())
+}
 pub(super) struct Run {
     pub(super) root: PathBuf,
     pub(super) genesis: Arc<ApplicationGenesis>,
@@ -351,7 +418,8 @@ impl Run {
             )?),
             "MANIFEST",
         )?;
-        let roles = selected_initial_workers(&root, &native, &input)?;
+        let mut roles = selected_initial_workers(&root, &native, &input)?;
+        select_archive_verifier(&root, &native, &input, &mut roles)?;
         select_current_discovery_input(&root, &native, &mut input, &roles)?;
         let helper: PinnedFile = ck(
             serde_json::from_value(roles["helper"].clone()),
@@ -760,6 +828,28 @@ impl Run {
         native_ready: Option<NativeReadyHook>,
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
+        self.actor_until_with_recovery(
+            n,
+            target,
+            change,
+            label,
+            deadline,
+            native_ready,
+            None,
+            action,
+        )
+    }
+    fn actor_until_with_recovery<T>(
+        &self,
+        n: usize,
+        target: u64,
+        change: bool,
+        label: &str,
+        deadline: Option<Instant>,
+        native_ready: Option<NativeReadyHook>,
+        recovery: Option<OwnerAuthorizedProofRecovery>,
+        action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
+    ) -> Check<T> {
         // A failed backend drops its release target before this thread can
         // collect the terminal report. Retain the same channel until the report
         // is captured, so EOF cannot make the supervisor kill those diagnostics.
@@ -772,13 +862,18 @@ impl Run {
             "ACTOR_CONFIG",
         )?;
         let actor = ck(
-            match (deadline, native_ready) {
-                (Some(deadline), Some(ready)) => {
+            match (deadline, native_ready, recovery) {
+                (Some(deadline), Some(ready), Some(recovery)) => {
+                    OwnerRuntimeHandle::start_until_with_owner_recovery(
+                        config, deadline, ready, recovery,
+                    )
+                }
+                (Some(deadline), Some(ready), None) => {
                     OwnerRuntimeHandle::start_until_with_native_ready(config, deadline, ready, None)
                 }
-                (Some(deadline), None) => OwnerRuntimeHandle::start_until(config, deadline),
-                (None, None) => OwnerRuntimeHandle::start(config),
-                (None, Some(_)) => return Err("NATIVE_READY_ORIGINAL_PARENT_REQUIRED".into()),
+                (Some(deadline), None, None) => OwnerRuntimeHandle::start_until(config, deadline),
+                (None, None, None) => OwnerRuntimeHandle::start(config),
+                _ => return Err("NATIVE_READY_ORIGINAL_PARENT_REQUIRED".into()),
             }
             .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=START class={error}")),
             "ACTOR_START",
@@ -2854,7 +2949,248 @@ impl Run {
         // routine is called, and existing exposure is never cleared.
         self.supply_capture(stage, target, "prepared")
     }
+    fn supply_owner_recovery(
+        &self,
+        target: u64,
+        deadline: Instant,
+    ) -> Check<OwnerAuthorizedProofRecovery> {
+        const COMMAND: &str = "bf4a8b921b1f90dcff271e9dc348d41e";
+        const NATIVE: &str = "44380526a2394d2415f0a95a50b15e9f0a6c329cfbe548979072aeab8fbff41e";
+        const REQUEST: &str = "c918aee7a935b1b74f080df757ed7ef35b1097d57a350af43b76b7e0cb222df8";
+        const DECISION: &str = "d555db256c0478d3e1ae0e0244378f2c2e087be05b5370ae139827ac0e5e2170";
+        const EVIDENCE: &str = "a296b124edd1259425a95fb6d2e8dd41ec0eae19dc89196b7f71a712bba93cc4";
+        need(
+            self.root == Path::new(FRESH_SUPPLY_ROOT) && target == 6 && Instant::now() < deadline,
+            "EXACT_OWNER_RECOVERY_SCOPE",
+        )?;
+        let decision = read(
+            &self.root.join("owner-authorized-recovery-decision.json"),
+            65536,
+        )?;
+        let evidence = read(
+            &self.root.join("owner-authorized-recovery-evidence.json"),
+            65536,
+        )?;
+        need(
+            hex::encode(Sha256::digest(&decision)) == DECISION
+                && hex::encode(Sha256::digest(&evidence)) == EVIDENCE,
+            "EXACT_OWNER_DECISION_AND_HISTORICAL_EVIDENCE",
+        )?;
+        let evidence_data: Value =
+            ck(serde_json::from_slice(&evidence), "OWNER_RECOVERY_EVIDENCE")?;
+        let files = [
+            "runtime.json",
+            "supply-operation-2.json",
+            "supply-submit-2-actor.json",
+            "execution-outcome.json",
+            "supply-diagnose-2-before.json",
+            "observation-codec-diagnostic-outcome.json",
+            "captures/supply-submit-2/process.json",
+            "captures/supply-submit-2/stdout",
+            "captures/supply-submit-2/stderr",
+            "captures/supply-submit-2/wait.json",
+        ];
+        need(
+            evidence_data["files"]
+                .as_object()
+                .is_some_and(|v| v.len() == files.len()),
+            "OWNER_RECOVERY_EVIDENCE_FILES",
+        )?;
+        for name in files {
+            need(
+                evidence_data["files"][name].as_str()
+                    == Some(
+                        hex::encode(Sha256::digest(read(
+                            &self.root.join(name),
+                            16 * 1024 * 1024,
+                        )?))
+                        .as_str(),
+                    ),
+                "OWNER_RECOVERY_RETAINED_EVIDENCE_CHANGED",
+            )?;
+        }
+        let manifest_sha = hex::encode(Sha256::digest(ck(
+            std::fs::read(self.native.join("manifest.json")),
+            "OWNER_RECOVERY_MANIFEST",
+        )?));
+        need(
+            evidence_data["run_id"] == self.manifest["run_id"]
+                && evidence_data["native_manifest_sha256"] == manifest_sha
+                && evidence_data["failed_actor_sha256"]
+                    == self.input["roles"]["wallet_test"]["sha256_hex"],
+            "OWNER_RECOVERY_ORIGINAL_ARTIFACTS",
+        )?;
+        let attempt_raw = read(
+            &self.root.join("owner-authorized-recovery-attempt.json"),
+            65536,
+        )?;
+        let attempt: Value = ck(
+            serde_json::from_slice(&attempt_raw),
+            "OWNER_RECOVERY_ATTEMPT",
+        )?;
+        let issued = attempt["issued_monotonic_ns"]
+            .as_u64()
+            .ok_or("OWNER_RECOVERY_ISSUED")?;
+        let end = attempt["deadline_monotonic_ns"]
+            .as_u64()
+            .ok_or("OWNER_RECOVERY_END")?;
+        let inherited: u64 = std::env::var("CEC_NAM_NATIVE_READY_DEADLINE_NS")
+            .map_err(|_| "OWNER_RECOVERY_PARENT")?
+            .parse()
+            .map_err(|_| "OWNER_RECOVERY_PARENT")?;
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                && clock.tv_sec >= 0
+                && clock.tv_nsec >= 0,
+            "OWNER_RECOVERY_MONOTONIC",
+        )?;
+        let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
+        let boot = ck(
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+            "OWNER_RECOVERY_BOOT",
+        )?;
+        need(
+            attempt["schema"] == "cec-nam-owner-authorized-mint-c-recovery-attempt-v1"
+                && attempt["boot_id"].as_str() == Some(boot.trim())
+                && attempt["command"] == COMMAND
+                && attempt["request_sha256"] == REQUEST
+                && attempt["attempt_seconds"] == 7200
+                && attempt["proof_seconds"] == 1800
+                && attempt["decision_sha256"] == DECISION
+                && attempt["evidence_sha256"] == EVIDENCE
+                && attempt["runtime_sha256"] == evidence_data["files"]["runtime.json"]
+                && attempt["manifest_sha256"] == manifest_sha
+                && attempt["provider_build_id"] == evidence_data["provider_build"]
+                && issued.checked_add(7_200_000_000_000) == Some(end)
+                && end == inherited
+                && u128::from(issued) <= now
+                && now < u128::from(end),
+            "OWNER_RECOVERY_EXACT_ABSOLUTE_ATTEMPT",
+        )?;
+        let verifier_build = attempt["archive_verifier_build_id"]
+            .as_str()
+            .ok_or("OWNER_RECOVERY_VERIFIER_BUILD")?;
+        hash(verifier_build)?;
+        need(
+            std::env::var_os("CEC_NAM_ARCHIVE_VERIFIER_SELECTION").map(PathBuf::from)
+                == Some(
+                    self.root
+                        .join(format!("archive-verifier-selection-{verifier_build}.json")),
+                )
+                && self.roles["verifier"]["sha256_hex"]
+                    != self.input["roles"]["verifier"]["sha256_hex"],
+            "OWNER_RECOVERY_CURRENT_WORKFLOW_AUDITOR",
+        )?;
+        let build = attempt["owner_build_id"]
+            .as_str()
+            .ok_or("OWNER_RECOVERY_OWNER_BUILD")?;
+        hash(build)?;
+        let selected: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("owner-selection-{build}.json")),
+                65536,
+            )?),
+            "OWNER_RECOVERY_OWNER_SELECTION",
+        )?;
+        let executable = ck(std::env::current_exe(), "OWNER_RECOVERY_EXECUTABLE")?;
+        let actual = pin(&executable)?;
+        need(
+            selected["owner_build_id"] == build
+                && selected["wallet_test"]["sha256_hex"] == actual.sha256_hex
+                && selected["wallet_test"]["path"].as_str() == executable.to_str()
+                && selected["original_runtime_sha256"] == attempt["runtime_sha256"]
+                && selected["native_manifest_sha256"] == manifest_sha,
+            "OWNER_RECOVERY_ACTUAL_SELECTED_EXECUTABLE",
+        )?;
+        let original: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("supply-operation-2.json"), 65536)?),
+            "OWNER_RECOVERY_ORIGINAL_REQUEST",
+        )?;
+        need(
+            original["stage"] == 2
+                && original["command"] == COMMAND
+                && original["local_request_id"] == COMMAND
+                && original["request_sha256"] == REQUEST
+                && original["supply"]
+                    == ck(
+                        serde_json::to_value(self.supply_request(2)?),
+                        "OWNER_RECOVERY_APPROVAL",
+                    )?,
+            "OWNER_RECOVERY_EXACT_APPROVAL",
+        )?;
+        let clients = self.owner(0).join("client");
+        let socket = self.root.join("owner-0.sock");
+        need(
+            read(&clients.join("context.json"), 4096)?
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clients),
+                    "OWNER_RECOVERY_CLIENT_CONTEXT",
+                )?,
+            "OWNER_RECOVERY_EXISTING_CLIENT_CONTEXT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &clients),
+            "OWNER_RECOVERY_CLIENT",
+        )?;
+        let retained = ck(
+            client.load(COMMAND),
+            "OWNER_RECOVERY_RETAINED_CLIENT_REQUEST",
+        )?;
+        need(
+            retained.command_id() == Some(COMMAND)
+                && retained.local_request_id() == COMMAND
+                && retained.request_sha256_hex() == REQUEST,
+            "OWNER_RECOVERY_RETAINED_APPROVAL_BINDING",
+        )?;
+        let mut owner = self.published(0, &self.config(0, target, true)?)?;
+        need(
+            owner.view.height() == target,
+            "OWNER_RECOVERY_AUTHENTICATED_HEIGHT",
+        )?;
+        let command: [u8; 16] = ck(
+            ck(hex::decode(COMMAND), "OWNER_RECOVERY_COMMAND")?.try_into(),
+            "OWNER_RECOVERY_COMMAND_LENGTH",
+        )?;
+        let binding = ck(
+            owner
+                .wallet
+                .store
+                .pndr_owner_recovery_binding(command, hash(NATIVE)?),
+            "OWNER_RECOVERY_COMPLETE_RETAINED_PREPARATION",
+        )?;
+        let mut evidence_hash = Sha256::new();
+        evidence_hash.update(b"CEC-NAM-OWNER-RECOVERY-EVIDENCE-AND-ABSOLUTE-ATTEMPT\x01");
+        evidence_hash.update(&evidence);
+        evidence_hash.update(&attempt_raw);
+        evidence_hash.update(hash(
+            self.roles["verifier"]["sha256_hex"]
+                .as_str()
+                .ok_or("OWNER_RECOVERY_VERIFIER_PIN")?,
+        )?);
+        let grant = OwnerAuthorizedProofRecovery {
+            binding,
+            request_sha256: hash(REQUEST)?,
+            native_manifest_sha256: hash(&manifest_sha)?,
+            owner_decision_sha256: hash(DECISION)?,
+            evidence_sha256: evidence_hash.finalize().into(),
+            failed_actor_sha256: hash(
+                evidence_data["failed_actor_sha256"]
+                    .as_str()
+                    .ok_or("OWNER_RECOVERY_FAILED_ARTIFACT")?,
+            )?,
+            recovery_actor_sha256: hash(&actual.sha256_hex)?,
+        };
+        save(
+            &self.root.join("owner-authorized-recovery-grant.json"),
+            &grant,
+        )?;
+        Ok(grant)
+    }
     fn supply_stage(&self, stage: usize, target: u64, submit: bool) -> Check {
+        self.supply_stage_inner(stage, target, submit, false)
+    }
+    fn supply_stage_inner(&self, stage: usize, target: u64, submit: bool, recover: bool) -> Check {
         need(self.supply_journey() && stage < 10, "SELECTED_SUPPLY_STAGE")?;
         if !submit {
             return self.supply_prepared_readback(stage, target, true);
@@ -2871,8 +3207,23 @@ impl Run {
         need(gated || path.exists(), "SUPPLY_ORIGINAL_OPERATION_REQUIRED")?;
         let label = self.unused_label(&format!(
             "supply-{}-{stage}",
-            if submit { "submit" } else { "prepare" }
+            if recover {
+                "recover"
+            } else if submit {
+                "submit"
+            } else {
+                "prepare"
+            }
         ))?;
+        let recovery = if recover {
+            need(
+                stage == 2 && submit && gated,
+                "OWNER_RECOVERY_EXACT_FIRST_PROOF_PHASE",
+            )?;
+            Some(self.supply_owner_recovery(target, deadline.ok_or("OWNER_RECOVERY_PARENT")?)?)
+        } else {
+            None
+        };
         let refusal_path = self
             .root
             .join("protection-later-supply-change-refusal.json");
@@ -2884,7 +3235,7 @@ impl Run {
         } else {
             None
         };
-        self.actor_until(sender,target,true,&label,deadline,ready,|client,actor| {
+        self.actor_until_with_recovery(sender,target,true,&label,deadline,ready,recovery,|client,actor| {
             let (command, retained) = if path.exists() {
                 let previous: Value = ck(serde_json::from_slice(&read(&path,65536)?),"SUPPLY_RETAINED_OPERATION")?;
                 let retained = ck(client.load(previous["local_request_id"].as_str().ok_or("SUPPLY_LOCAL_REQUEST")?),"SUPPLY_RETAINED_CLIENT")?;
@@ -3219,6 +3570,34 @@ impl Run {
         )?;
         let sender = Self::supply_sender(stage);
         let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        if stage == 2 && suffix == "inspect" && self.root == Path::new(FRESH_SUPPLY_ROOT) {
+            let grant: OwnerAuthorizedProofRecovery = ck(
+                serde_json::from_slice(&read(
+                    &self.root.join("owner-authorized-recovery-grant.json"),
+                    65536,
+                )?),
+                "OWNER_RECOVERY_REOPEN_GRANT",
+            )?;
+            need(
+                grant.binding.command == command,
+                "OWNER_RECOVERY_REOPEN_EXACT_COMMAND",
+            )?;
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_owner_recovery_check_consumed(&grant),
+                "OWNER_RECOVERY_DURABLE_REOPEN_DUPLICATE_REFUSAL",
+            )?;
+            save(
+                &self.root.join("owner-authorized-recovery-reopen.json"),
+                &json!({
+                    "command":hex::encode(command),"authenticated_height":owner.view.height(),
+                    "selected_consumption_retained":true,"second_consumption_refused":true,
+                    "scope":"normal authenticated reopened financial history; duplicate refusal leaves head unchanged"
+                }),
+            )?;
+        }
         let operation = ck(
             owner.wallet.store.pndr_workflow_operation(&command),
             "SUPPLY_RETAINED_INTENT",
@@ -3604,6 +3983,7 @@ fn native_two_payment_phase() {
                 target,
             ),
             "supply-holder-observe" => run.observe(1, target, &format!("supply-holder-{target}")),
+            "supply-recover-2" => run.supply_stage_inner(2, target, true, true),
             name if name.starts_with("supply-prepare-") => run.supply_stage(
                 name.trim_start_matches("supply-prepare-")
                     .parse()

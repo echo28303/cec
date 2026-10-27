@@ -454,6 +454,39 @@ impl WalletV2 {
         sender: &CheckedReceivingPolicy,
         trusted_now: u64,
     ) -> Result<PndrBegin> {
+        self.pndr_begin_supply_inner(view, operation, recipients, sender, trusted_now, None)
+    }
+    /// One first candidate from the retained obligations. Original ephemeral
+    /// output randomness was never retained; no existing candidate is replaced.
+    pub(crate) fn pndr_resume_owner_authorized_supply(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
+        permit: crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit,
+    ) -> Result<PndrBegin> {
+        self.store
+            .pndr_check_owner_recovery_permit(&permit, operation)?;
+        self.pndr_begin_supply_inner(
+            view,
+            operation,
+            recipients,
+            sender,
+            trusted_now,
+            Some(&permit),
+        )
+    }
+    fn pndr_begin_supply_inner(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
+        recovery: Option<&crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit>,
+    ) -> Result<PndrBegin> {
         self.pndr_context(view)?;
         let approval = operation.supply().ok_or(WalletError::Request)?.clone();
         let command = operation.native_command;
@@ -500,7 +533,7 @@ impl WalletV2 {
         if let Some(old) = self.store.pndr_send_request(&command)? {
             data.checked_at = old.checked_at;
             data.changes = old.changes.clone();
-            if old != data || self.pndr_owner_proof_dispatched(command)? {
+            if old != data || (recovery.is_none() && self.pndr_owner_proof_dispatched(command)?) {
                 return Err(WalletError::RecoveryGuarded);
             }
             self.pndr_validate_saved_creation(&old, trusted_now)?;
@@ -510,6 +543,9 @@ impl WalletV2 {
             return self
                 .pndr_nam_proof_intent(view, intent, inputs, &old, recipients, sender)
                 .map(PndrBegin::Proof);
+        }
+        if recovery.is_some() {
+            return Err(WalletError::RecoveryGuarded);
         }
         self.pndr_validate_current_set(recipients, sender, trusted_now)?;
         self.refresh_view(view)?;

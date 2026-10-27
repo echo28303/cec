@@ -17,7 +17,9 @@ use crate::{
         ReceivedSpendabilityPayload, ResponseCode, ResponseStatus, RuntimeRequest, RuntimeResponse,
         StatusPayload, SyncPhase, TypedRuntimeCommand,
     },
-    wallet_store::pndr_workflow_store::WorkflowOperation,
+    wallet_store::pndr_workflow_store::{
+        OwnerAuthorizedProofRecovery, OwnerRecoveryPermit, WorkflowOperation,
+    },
     wallet_v2::{
         WalletV2,
         pndr_send::{PndrBegin, PndrProofIntent, PndrProofResult},
@@ -236,6 +238,7 @@ pub(crate) struct PndrOwnerBackend {
     policy_id: Id,
     pending: Option<Pending>,
     inflight: Option<(JobTicket, Pool)>,
+    owner_recovery: Option<OwnerRecoveryPermit>,
     pending_request: Option<[u8; 16]>,
     request_deferred: bool,
     request_work: Option<RequestWork>,
@@ -629,6 +632,7 @@ impl PndrOwnerBackend {
             policy_id,
             pending: None,
             inflight: None,
+            owner_recovery: None,
             pending_request: None,
             request_deferred: false,
             request_work: None,
@@ -640,6 +644,55 @@ impl PndrOwnerBackend {
             discovery_limit: api::MAX_ACTIVITY,
             last_discovery: None,
         })
+    }
+    /// Only explicit fixture startup supplies this reviewed owner disposition.
+    /// Consumption does not queue work; the same authenticated Continue is still
+    /// required. Neither ordinary reopen nor a retained row reconstructs a permit.
+    pub(crate) fn consume_owner_authorized_proof_recovery(
+        &mut self,
+        grant: OwnerAuthorizedProofRecovery,
+    ) -> Result<()> {
+        let remaining = self
+            .config
+            .observation_deadline
+            .and_then(|end| end.checked_duration_since(Instant::now()))
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if remaining.is_zero()
+            || remaining > Duration::from_secs(7200)
+            || self.config.proof_timeout != Duration::from_secs(1800)
+            || self.policy.paused
+            || self.pending.is_some()
+            || self.inflight.is_some()
+            || self.owner_recovery.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        #[cfg(test)]
+        self.wallet
+            .store
+            .pndr_owner_recovery_check_rejected_bindings(&grant)?;
+        #[cfg(test)]
+        eprintln!("PNDR_OWNER_RECOVERY phase=BEFORE_CONSUME_BINDING_REFUSALS status=PASS");
+        #[cfg(test)]
+        let consumed_grant = grant.clone();
+        let permit = self.wallet.store.pndr_consume_owner_recovery(grant)?;
+        #[cfg(test)]
+        self.wallet
+            .store
+            .pndr_owner_recovery_check_consumed(&consumed_grant)?;
+        #[cfg(test)]
+        eprintln!("PNDR_OWNER_RECOVERY phase=AFTER_CONSUME_DUPLICATE_REFUSAL status=PASS");
+        // Any failure after the selected consumption drops the only permit.
+        self.wallet.refresh_view(&mut self.view)?;
+        checked_proof_deadline(
+            self.config
+                .observation_deadline
+                .ok_or(WalletError::RecoveryGuarded)?,
+            None,
+            Instant::now(),
+        )?;
+        self.owner_recovery = Some(permit);
+        Ok(())
     }
     fn persist_policy(&mut self) -> Result<()> {
         let bytes = serde_json::to_vec(&self.policy).map_err(|_| WalletError::Artifact)?;
@@ -870,7 +923,11 @@ impl PndrOwnerBackend {
         }
     }
     fn check_payment_lane(&self, id: [u8; 16]) -> Result<()> {
-        if self.pending_request.is_some() && !self.request_deferred
+        if self
+            .owner_recovery
+            .as_ref()
+            .is_some_and(|permit| permit.owner_command() != id)
+            || self.pending_request.is_some() && !self.request_deferred
             || self.request_work.is_some()
             || self.inflight.is_some()
                 && self
@@ -915,7 +972,13 @@ impl PndrOwnerBackend {
                 return Err(WalletError::TerminalOperation);
             }
         }
-        if proof_dispatched && !has_outbox {
+        if proof_dispatched
+            && !has_outbox
+            && self
+                .owner_recovery
+                .as_ref()
+                .is_none_or(|permit| !permit.matches(operation))
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         if let Some(pending) = &mut self.pending {
@@ -1535,6 +1598,18 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        let recovery_targeted = match &request.command {
+            TypedRuntimeCommand::ContactPayment {
+                operation:
+                    Command::Supply { command_id, .. }
+                    | Command::Confirm { command_id, .. }
+                    | Command::Continue { command_id },
+            } => self
+                .owner_recovery
+                .as_ref()
+                .is_some_and(|permit| local(command_id).ok() == Some(permit.owner_command())),
+            _ => false,
+        };
         #[cfg(test)]
         let financial_kind = match &request.command {
             TypedRuntimeCommand::ContactPayment {
@@ -1552,6 +1627,11 @@ impl Backend for PndrOwnerBackend {
             .refresh_view(&mut self.view)
             .map_err(|error| terminal_backend_error("execute_before_refresh", &error))?;
         let result = self.commands(request.command);
+        if recovery_targeted && result.is_err() {
+            // A refused attempt on the authorized command also exhausts the
+            // process-local permit. Queries and unrelated refusals do not run it.
+            self.owner_recovery = None;
+        }
         // Workflow/contact commits advance the same encrypted joint selection.
         // Keep the genuine native view bound to that selected head before a
         // later signing/import job; this creates no new financial observation.
@@ -1584,11 +1664,22 @@ impl Backend for PndrOwnerBackend {
             let Some(mut pending) = self.pending.take() else {
                 return Ok(None);
             };
+            // Taking consumes the process-local continuation even if any later
+            // preparation/preflight fails. The durable disposition stays spent.
+            let mut owner_recovery = if pending.phase == Phase::Begin {
+                self.owner_recovery.take()
+            } else {
+                None
+            };
+            let recovering = owner_recovery.is_some();
             let result = (|| -> Result<Option<(PndrProofIntent, Instant)>> {
                 if matches!(pending.phase, Phase::Begin | Phase::ProofReady)
                     && self
                         .wallet
                         .pndr_owner_proof_dispatched(pending.operation.native_command)?
+                    && owner_recovery
+                        .as_ref()
+                        .is_none_or(|permit| !permit.matches(&pending.operation))
                 {
                     return Err(WalletError::RecoveryGuarded);
                 }
@@ -1601,13 +1692,24 @@ impl Backend for PndrOwnerBackend {
                             approval,
                             now,
                         )?;
-                        self.wallet.pndr_begin_supply(
-                            &mut self.view,
-                            &pending.operation,
-                            &recipients,
-                            &sender,
-                            now,
-                        )?
+                        if let Some(permit) = owner_recovery.take() {
+                            self.wallet.pndr_resume_owner_authorized_supply(
+                                &mut self.view,
+                                &pending.operation,
+                                &recipients,
+                                &sender,
+                                now,
+                                permit,
+                            )?
+                        } else {
+                            self.wallet.pndr_begin_supply(
+                                &mut self.view,
+                                &pending.operation,
+                                &recipients,
+                                &sender,
+                                now,
+                            )?
+                        }
                     } else {
                         self.contact.begin_confirmed(
                             &mut self.wallet,
@@ -1689,10 +1791,17 @@ impl Backend for PndrOwnerBackend {
                 // Persist before handing spending material to any worker. A
                 // lost result or crash after this boundary remains guarded.
                 checked_proof_deadline(deadline, None, Instant::now())?;
-                self.wallet.pndr_mark_owner_proof_dispatch(
-                    pending.operation.command,
-                    pending.operation.native_command,
-                )?;
+                if !recovering {
+                    self.wallet.pndr_mark_owner_proof_dispatch(
+                        pending.operation.command,
+                        pending.operation.native_command,
+                    )?;
+                } else if !self
+                    .wallet
+                    .pndr_owner_proof_dispatched(pending.operation.native_command)?
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
                 // The dispatch history is part of the selected financial
                 // archive; bind the observer to that commit before dispatch.
                 proof_stage("POST_DISPATCH_REFRESH", || {
@@ -2296,6 +2405,7 @@ impl Backend for PndrOwnerBackend {
         // Results arriving during pause remain bound and may be retained by the
         // actor. Stop invalidates tickets, preserving all durable locks/bytes.
         if reason == DeferReason::Stopping {
+            self.owner_recovery = None;
             self.inflight = None;
             let work = self.request_work.take();
             self.defer_request_work(work);
