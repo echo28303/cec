@@ -579,7 +579,16 @@ pub(super) fn stale_socket(path: &Path) -> Result<()> {
             && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.mode() & 0o7777 == 0o600,
     )?;
-    match UnixStream::connect(path) {
+    let address = pndr_mailbox::local_socket::PinnedSocketPath::new(path)
+        .map_err(|_| Error::StorageUnavailable)?;
+    address
+        .check_current()
+        .map_err(|_| Error::StorageUnavailable)?;
+    let connected = UnixStream::connect(address.kernel_path());
+    address
+        .check_current()
+        .map_err(|_| Error::StorageUnavailable)?;
+    match connected {
         Ok(_) => return Err(Error::Busy),
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => (),
         Err(_) => return Err(Error::StorageUnavailable),
@@ -590,6 +599,7 @@ pub(super) fn stale_socket(path: &Path) -> Result<()> {
 }
 pub(super) struct Listener {
     socket: PathBuf,
+    socket_path: pndr_mailbox::local_socket::PinnedSocketPath,
     pub(super) listener: Option<UnixListener>,
 }
 impl Listener {
@@ -598,6 +608,9 @@ impl Listener {
     }
     fn remove(&mut self) -> Result<()> {
         if self.listener.take().is_some() {
+            self.socket_path
+                .check_current()
+                .map_err(|_| Error::StorageUnavailable)?;
             std::fs::remove_file(&self.socket).map_err(|_| Error::StorageUnavailable)?;
         }
         Ok(())
@@ -982,11 +995,20 @@ pub(super) fn protect_keys(
 }
 pub(super) fn listener(root: &Path) -> Result<Listener> {
     let socket = root.join("c.sock");
-    l::need(socket.as_os_str().len() <= 100)?;
     stale_socket(&socket)?;
-    let listener = UnixListener::bind(&socket).map_err(|_| Error::StorageUnavailable)?;
+    let socket_path = pndr_mailbox::local_socket::PinnedSocketPath::new(&socket)
+        .map_err(|_| Error::StorageUnavailable)?;
+    socket_path
+        .check_current()
+        .map_err(|_| Error::StorageUnavailable)?;
+    let bound = UnixListener::bind(socket_path.kernel_path());
+    socket_path
+        .check_current()
+        .map_err(|_| Error::StorageUnavailable)?;
+    let listener = bound.map_err(|_| Error::StorageUnavailable)?;
     let owned = Listener {
         socket,
+        socket_path,
         listener: Some(listener),
     };
     std::fs::set_permissions(&owned.socket, std::fs::Permissions::from_mode(0o600))

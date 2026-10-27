@@ -1,5 +1,7 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
 pub mod laboratory;
+#[path = "../../../crates/cec-core/src/local_socket.rs"]
+pub mod local_socket;
 pub mod migration_client;
 #[path = "../../../crates/cec-core/src/pndr_s28_capacity.rs"]
 pub mod pndr_s28_capacity;
@@ -362,6 +364,7 @@ pub struct Node {
     store: Arc<store::Store>,
     listener: UnixListener,
     socket: PathBuf,
+    socket_path: local_socket::PinnedSocketPath,
     metrics: Arc<Metrics>,
 }
 /// Narrow owner-local administration. This grants no protocol capability or
@@ -433,7 +436,6 @@ impl Node {
             admission_free_bytes,
         )?);
         if !socket.is_absolute()
-            || socket.as_os_str().len() > 100
             || !socket
                 .components()
                 .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
@@ -449,7 +451,16 @@ impl Node {
             return Err(Error::StorageUnavailable);
         }
         private_root(socket.parent().ok_or(Error::Denied)?)?;
-        let listener = UnixListener::bind(&socket).map_err(|_| Error::StorageUnavailable)?;
+        let socket_path =
+            local_socket::PinnedSocketPath::new(socket).map_err(|_| Error::StorageUnavailable)?;
+        socket_path
+            .check_current()
+            .map_err(|_| Error::StorageUnavailable)?;
+        let bound = UnixListener::bind(socket_path.kernel_path());
+        socket_path
+            .check_current()
+            .map_err(|_| Error::StorageUnavailable)?;
+        let listener = bound.map_err(|_| Error::StorageUnavailable)?;
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
             .map_err(|_| Error::StorageUnavailable)?;
         listener
@@ -459,6 +470,7 @@ impl Node {
             store,
             listener,
             socket: socket.to_path_buf(),
+            socket_path,
             metrics,
         })
     }
@@ -881,6 +893,9 @@ impl Node {
             }
         }
         // This instance owns this exact path. Crashed instances are cleaned by their supervisor.
+        self.socket_path
+            .check_current()
+            .map_err(|_| Error::StorageUnavailable)?;
         fs::remove_file(&self.socket).map_err(|_| Error::StorageUnavailable)?;
         if failed {
             Err(Error::StorageUnavailable)

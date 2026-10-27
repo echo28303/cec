@@ -240,10 +240,9 @@ fn connect_selected(endpoint: &Path) -> Result<UnixStream> {
         #[link_name = "connect"]
         fn connect_socket(fd: i32, address: *const Address, length: u32) -> i32;
     }
-    let bytes = endpoint.as_os_str().as_bytes();
-    if bytes.len() >= 108 || bytes.contains(&0) {
-        return Err(Error::Permissions);
-    }
+    let (selected, before) = checked_endpoint(endpoint)?;
+    selected.check_current().map_err(|_| Error::Permissions)?;
+    let bytes = selected.kernel_path().as_os_str().as_bytes();
     // SAFETY: AF_UNIX, SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC on Linux.
     let raw = unsafe { socket(1, 1 | 0o4000 | 0o2000000, 0) };
     if raw < 0 {
@@ -261,18 +260,64 @@ fn connect_selected(endpoint: &Path) -> Result<UnixStream> {
         return Err(Error::Unavailable);
     }
     let stream = UnixStream::from(owned);
+    selected.check_current().map_err(|_| Error::Permissions)?;
+    let (_, after) = checked_endpoint(endpoint)?;
+    check_endpoint_identity(&before, &after)?;
+    check_owner_peer(&stream, before.uid())?;
     stream.set_nonblocking(false).map_err(|_| Error::Io)?;
+    selected.check_current().map_err(|_| Error::Permissions)?;
     Ok(stream)
 }
 #[cfg(not(target_os = "linux"))]
 fn connect_selected(_: &Path) -> Result<UnixStream> {
     Err(Error::Unavailable)
 }
+#[cfg(target_os = "linux")]
+fn check_owner_peer(stream: &UnixStream, owner: u32) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Credentials {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    unsafe extern "C" {
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            name: i32,
+            value: *mut core::ffi::c_void,
+            length: *mut u32,
+        ) -> i32;
+    }
+    let mut credentials = Credentials {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<Credentials>() as u32;
+    // Linux SOL_SOCKET/SO_PEERCRED. All pointers name live correctly sized data.
+    if unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            1,
+            17,
+            (&mut credentials as *mut Credentials).cast(),
+            &mut length,
+        )
+    } != 0
+        || length as usize != std::mem::size_of::<Credentials>()
+        || credentials.pid <= 0
+        || credentials.uid != owner
+    {
+        return Err(Error::Permissions);
+    }
+    Ok(())
+}
 /// Connect to an explicitly selected owner-local socket without waiting for a
 /// full backlog. Validates the same owner/path permissions as UnixTransport.
 /// Success grants no application identity, delivery, or retry authority.
 pub fn connect_owner_nonblocking(endpoint: &Path) -> Result<UnixStream> {
-    validate_endpoint(endpoint)?;
     connect_selected(endpoint)
 }
 /// Owner startup selects the reviewed archive codec together with the pinned
@@ -383,7 +428,7 @@ impl UnixTransport {
             let deadline = admitted_deadline(budget)?;
             return selected_exchange(stream, op, body, deadline);
         }
-        let mut stream = UnixStream::connect(&self.endpoint).map_err(|_| Error::Unavailable)?;
+        let mut stream = connect_owner_nonblocking(&self.endpoint)?;
         stream
             .set_read_timeout(Some(Duration::from_secs(600)))
             .map_err(|_| Error::Io)?;
@@ -705,11 +750,12 @@ impl<'a> Reader<'a> {
         }
     }
 }
-fn validate_endpoint(path: &Path) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    if !path.is_absolute() || path.as_os_str().as_bytes().len() > 100 {
-        return Err(Error::Permissions);
-    }
+#[cfg(target_os = "linux")]
+fn checked_endpoint(
+    path: &Path,
+) -> Result<(cec_core::local_socket::PinnedSocketPath, fs::Metadata)> {
+    let selected =
+        cec_core::local_socket::PinnedSocketPath::new(path).map_err(|_| Error::Permissions)?;
     let owner = fs::metadata("/proc/self").map_err(|_| Error::Io)?.uid();
     let metadata = fs::symlink_metadata(path).map_err(|_| Error::Unavailable)?;
     let parent = path.parent().ok_or(Error::Permissions)?;
@@ -726,7 +772,25 @@ fn validate_endpoint(path: &Path) -> Result<()> {
     if parent.canonicalize().map_err(|_| Error::Io)? != parent {
         return Err(Error::Permissions);
     }
-    Ok(())
+    selected.check_current().map_err(|_| Error::Permissions)?;
+    Ok((selected, metadata))
+}
+#[cfg(target_os = "linux")]
+fn validate_endpoint(path: &Path) -> Result<()> {
+    checked_endpoint(path).map(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn validate_endpoint(_: &Path) -> Result<()> {
+    Err(Error::Unavailable)
+}
+#[cfg(target_os = "linux")]
+fn check_endpoint_identity(before: &fs::Metadata, after: &fs::Metadata) -> Result<()> {
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        Err(Error::Permissions)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -748,6 +812,51 @@ mod tests {
             let _ = fs::remove_file(self.0.join("c.sock"));
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn long_logical_endpoint_connect_keeps_peer_and_inode_guards() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "pndr-long-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            "x".repeat(105)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scratch = Scratch(root);
+        let endpoint = scratch.0.join("c.sock");
+        assert!(endpoint.as_os_str().as_encoded_bytes().len() > 108);
+        let selected = cec_core::local_socket::PinnedSocketPath::new(&endpoint).unwrap();
+        let listener = UnixListener::bind(selected.kernel_path()).unwrap();
+        selected.check_current().unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::symlink_metadata(&endpoint).unwrap();
+        let mut client = connect_owner_nonblocking(&endpoint).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        check_owner_peer(&client, before.uid()).unwrap();
+        assert_eq!(
+            check_owner_peer(&client, before.uid().wrapping_add(1)),
+            Err(Error::Permissions)
+        );
+        client.write_all(b"x").unwrap();
+        let mut actual = [0];
+        server.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, [b'x']);
+        fs::remove_file(&endpoint).unwrap();
+        let replacement = UnixListener::bind(selected.kernel_path()).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, after) = checked_endpoint(&endpoint).unwrap();
+        assert_eq!(
+            check_endpoint_identity(&before, &after),
+            Err(Error::Permissions)
+        );
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(matches!(
+            connect_owner_nonblocking(&endpoint),
+            Err(Error::Permissions)
+        ));
+        drop(replacement);
     }
 
     #[test]
@@ -1264,6 +1373,7 @@ mod tests {
         let scratch = Scratch(root);
         let endpoint = scratch.0.join("c.sock");
         let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
         use std::os::fd::AsRawFd;
         unsafe extern "C" {
             #[link_name = "listen"]

@@ -198,6 +198,84 @@ fn selected_initial_workers(root: &Path, native: &Path, input: &Value) -> Check<
     Ok(roles)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentDiscoverySelection {
+    schema: String,
+    discovery_build_id: String,
+    original_runtime_sha256: String,
+    native_manifest_sha256: String,
+    pre_enrollment_selection_sha256: String,
+    provider_plan_sha256: String,
+    original_provider_sha256: String,
+    current_discovery: PinnedFile,
+}
+fn select_current_discovery_input(
+    root: &Path,
+    native: &Path,
+    input: &mut Value,
+    roles: &Value,
+) -> Check {
+    let path = root.join("current-discovery-selection.json");
+    if !path.exists() {
+        return Ok(());
+    }
+    need(
+        root == Path::new(SUPPLY_ROOT) && input["current_discovery"].is_null(),
+        "CURRENT_DISCOVERY_EXACT_ORIGINAL_SCOPE",
+    )?;
+    let selected: CurrentDiscoverySelection = ck(
+        serde_json::from_slice(&read(&path, 65536)?),
+        "CURRENT_DISCOVERY_SELECTION",
+    )?;
+    need(
+        selected.schema == "cec-nam-current-discovery-selection-v1"
+            && hash(&selected.discovery_build_id).is_ok()
+            && selected.original_runtime_sha256
+                == hex::encode(Sha256::digest(read(&root.join("runtime.json"), 65536)?))
+            && selected.native_manifest_sha256
+                == hex::encode(Sha256::digest(read(
+                    &native.join("manifest.json"),
+                    4 * 1024 * 1024,
+                )?))
+            && selected.pre_enrollment_selection_sha256
+                == hex::encode(Sha256::digest(read(
+                    &root.join("pre-enrollment-worker-selection.json"),
+                    65536,
+                )?))
+            && selected.provider_plan_sha256
+                == hex::encode(Sha256::digest(read(&root.join("provider-plan"), 65536)?))
+            && roles["provider"]["sha256_hex"].as_str()
+                == Some(selected.original_provider_sha256.as_str()),
+        "CURRENT_DISCOVERY_ORIGINAL_CONTEXT",
+    )?;
+    hash(&selected.current_discovery.sha256_hex)?;
+    let expected =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
+            .join(&selected.current_discovery.sha256_hex);
+    need(
+        selected.current_discovery.path == expected
+            && ck(
+                std::fs::canonicalize(&expected),
+                "CURRENT_DISCOVERY_CANONICAL_OBJECT",
+            )? == expected
+            && ck(
+                std::fs::symlink_metadata(&expected),
+                "CURRENT_DISCOVERY_OBJECT",
+            )?
+            .is_file()
+            && pin(&expected)?.sha256_hex == selected.current_discovery.sha256_hex,
+        "CURRENT_DISCOVERY_ACTUAL_IMMUTABLE_PIN",
+    )?;
+    // This is the existing read-only discovery selection. Original provider
+    // pins, setup settings and all enrolled endpoint/grant bytes stay retained.
+    input["current_discovery"] = ck(
+        serde_json::to_value(selected.current_discovery),
+        "CURRENT_DISCOVERY_INPUT",
+    )?;
+    Ok(())
+}
+
 pub(super) struct Owner {
     pub(super) wallet: WalletV2,
     pub(super) view: VerifiedIncremental,
@@ -218,7 +296,7 @@ impl Run {
     }
     fn load() -> Check<Self> {
         let root = selected_root()?;
-        let input: Value = ck(
+        let mut input: Value = ck(
             serde_json::from_slice(&read(&root.join("runtime.json"), 65536)?),
             "RUNTIME_INPUT",
         )?;
@@ -243,6 +321,7 @@ impl Run {
             "MANIFEST",
         )?;
         let roles = selected_initial_workers(&root, &native, &input)?;
+        select_current_discovery_input(&root, &native, &mut input, &roles)?;
         let helper: PinnedFile = ck(
             serde_json::from_value(roles["helper"].clone()),
             "HELPER_ROLE",

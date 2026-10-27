@@ -1571,7 +1571,18 @@ fn exchange_with_response_deadline(
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
     need(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o600)?;
-    let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    let address = super::local_socket::PinnedSocketPath::new(endpoint)
+        .map_err(|_| Error::StorageUnavailable)?;
+    address
+        .check_current()
+        .map_err(|_| Error::StorageUnavailable)?;
+    let connected = UnixStream::connect(address.kernel_path());
+    address
+        .check_current()
+        .map_err(|_| Error::StorageUnavailable)?;
+    let mut stream = connected.map_err(|_| Error::StorageUnavailable)?;
+    let current = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    need(meta.dev() == current.dev() && meta.ino() == current.ino())?;
     let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     use std::os::fd::AsRawFd;
@@ -1640,11 +1651,23 @@ pub fn observation_exchange(
             && meta.mode() & 0o777 == 0o600,
     )
     .map_err(Fault)?;
-    let mut stream = match UnixStream::connect(endpoint) {
+    let address = super::local_socket::PinnedSocketPath::new(endpoint)
+        .map_err(|_| Fault(Error::StorageUnavailable))?;
+    address
+        .check_current()
+        .map_err(|_| Fault(Error::StorageUnavailable))?;
+    let connected = UnixStream::connect(address.kernel_path());
+    address
+        .check_current()
+        .map_err(|_| Fault(Error::StorageUnavailable))?;
+    let mut stream = match connected {
         Ok(stream) => stream,
         Err(e) if unavailable_connect(&e) => return Err(Unavailable),
         Err(_) => return Err(Fault(Error::StorageUnavailable)),
     };
+    let current =
+        std::fs::symlink_metadata(endpoint).map_err(|_| Fault(Error::StorageUnavailable))?;
+    need(meta.dev() == current.dev() && meta.ino() == current.ino()).map_err(Fault)?;
     let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     use std::os::fd::AsRawFd;

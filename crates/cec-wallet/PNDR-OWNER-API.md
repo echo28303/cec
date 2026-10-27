@@ -101,6 +101,12 @@ admission or activate a network profile.
 
 ## Confirm once and reconnect
 
+Linux owner and PNDR sockets keep their canonical configured filesystem paths.
+Bind/connect addresses resolve the same socket through a pinned private parent
+directory descriptor, so a long worktree path does not exceed `sockaddr_un`.
+Parent identity, socket permissions/inode, peer UID and request deadlines remain
+checked; no alternative endpoint is selected or serialized.
+
 Open [`RuntimeClient`](src/runtime_client.rs) on the owner socket and a private
 client-state directory. [`pndr_api::Command` and `Response`](src/pndr_api.rs) define
 the callable DTOs.

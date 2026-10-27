@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -154,12 +155,14 @@ def coordinator_available(record):
             continue
         if target.startswith('socket:[') and target.endswith(']'):
             owned_sockets.add(target[8:-1])
-    listening = {}
+    listening = []
     for line in Path('/proc/net/unix').read_text().splitlines()[1:]:
         fields = line.split(maxsplit=7)
         if (len(fields) == 8 and int(fields[3], 16) & 0x10000
                 and fields[4] == '0001' and fields[6] in owned_sockets):
-            listening[fields[7]] = fields[6]
+            parent_fd = re.fullmatch(r'/proc/self/fd/([0-9]+)/c\.sock', fields[7])
+            if parent_fd is not None:
+                listening.append((int(parent_fd[1]), fields[6]))
     for name in ['p', 'q', 'r']:
         parent = ROOT/name
         info = parent.lstat()
@@ -168,12 +171,35 @@ def coordinator_available(record):
              'PRIVATE_COORDINATOR_SOCKET_PARENT_REQUIRED')
         endpoint = parent/'c.sock'
         try:
-            info = endpoint.lstat()
+            socket_info = endpoint.lstat()
         except FileNotFoundError:
             return False
-        need(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
-             and info.st_mode & 0o7777 == 0o600, 'PRIVATE_COORDINATOR_SOCKET_REQUIRED')
-        if str(endpoint) not in listening:
+        need(stat.S_ISSOCK(socket_info.st_mode) and socket_info.st_uid == os.geteuid()
+             and socket_info.st_mode & 0o7777 == 0o600, 'PRIVATE_COORDINATOR_SOCKET_REQUIRED')
+        matched = False
+        for descriptor, _socket_inode in listening:
+            parent_handle = Path('/proc')/str(record['pid'])/'fd'/str(descriptor)
+            try:
+                target = os.readlink(parent_handle)
+                opened = parent_handle.stat()
+            except FileNotFoundError:
+                continue
+            if target != str(parent):
+                continue
+            need(stat.S_ISDIR(opened.st_mode) and opened.st_uid == os.geteuid()
+                 and opened.st_mode & 0o7777 == 0o700
+                 and (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
+                 'OWNED_COORDINATOR_PARENT_HANDLE_REQUIRED')
+            # The kernel listener inode already belongs to this retained
+            # process. Its still-live parent descriptor must remain the exact
+            # logical endpoint directory, rather than a serialized alias.
+            current = parent_handle.stat()
+            need((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)
+                 and os.readlink(parent_handle) == str(parent),
+                 'OWNED_COORDINATOR_PARENT_HANDLE_CHANGED')
+            matched = True
+            break
+        if not matched:
             return False
     return retained_handle_live(record)
 
@@ -388,6 +414,44 @@ def select_pre_enrollment_workers(runtime, roles, build_id=None):
     return selected_roles
 
 
+def select_current_discovery(runtime, roles, build_id=None):
+    """Select only the maintained read-only current-discovery worker seam."""
+    path = ROOT/'current-discovery-selection.json'
+    previous = None
+    if os.path.lexists(path):
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+             and info.st_mode & 0o777 == 0o600 and info.st_nlink == 1
+             and 0 < info.st_size <= 65536, 'BOUNDED_PRIVATE_CURRENT_DISCOVERY_SELECTION')
+        previous = read(path)
+        need(isinstance(previous, dict) and previous.get('schema') == 'cec-nam-current-discovery-selection-v1',
+             'CURRENT_DISCOVERY_SELECTION_SCHEMA')
+        if build_id is None:
+            build_id = previous.get('discovery_build_id')
+        need(build_id == previous.get('discovery_build_id'), 'RETAINED_CURRENT_DISCOVERY_SELECTION_CHANGED')
+    if build_id is None:
+        return
+    need(ROOT == SUPPLY_ROOT and isinstance(build_id, str) and len(build_id) == 64
+         and all(c in '0123456789abcdef' for c in build_id), 'EXACT_CURRENT_DISCOVERY_BUILD_REQUIRED')
+    bindings = {'original_runtime_sha256': sha(ROOT/'runtime.json'),
+                'native_manifest_sha256': sha(Path(runtime['native_directory'])/'manifest.json'),
+                'pre_enrollment_selection_sha256': sha(ROOT/'pre-enrollment-worker-selection.json'),
+                'provider_plan_sha256': sha(ROOT/'provider-plan'),
+                'original_provider_sha256': roles['provider']['sha256_hex']}
+    artifact = module('nam_payments_current_discovery_artifacts', C/'scripts/cec_artifacts.py')
+    store = artifact.Store()
+    need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_CURRENT_DISCOVERY_STORE_REQUIRED')
+    selected, build = store.select(build_id)
+    need(selected == build_id and set(build['roles']) == {'provider'}, 'EXACT_CURRENT_DISCOVERY_ROLE_REQUIRED')
+    need(isinstance(build['provenance'], dict)
+         and all(build['provenance'].get(name) == digest for name, digest in bindings.items()),
+         'CURRENT_DISCOVERY_ORIGINAL_CONTEXT_REQUIRED')
+    row = build['roles']['provider']
+    worker = {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+    exact(path, encoded({'schema': 'cec-nam-current-discovery-selection-v1',
+                        'discovery_build_id': build_id, **bindings, 'current_discovery': worker}))
+
+
 def prepare(args):
     need(not ROOT.exists(), 'FRESH_ABSENT_SELECTED_RUN_REQUIRED')
     roles_input = read(args.roles)
@@ -479,12 +543,14 @@ def prepare(args):
 
 
 class Journey:
-    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None):
+    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None):
         self.runtime = read(ROOT/'runtime.json')
-        self.roles = select_pre_enrollment_workers(self.runtime, select_owner(self.runtime, owner_build), pre_enrollment_build)
+        initial_roles = select_pre_enrollment_workers(self.runtime, select_owner(self.runtime, owner_build), pre_enrollment_build)
+        self.roles = initial_roles
+        select_current_discovery(self.runtime, self.roles, current_discovery_build)
         effective_runtime = self.runtime
         if (ROOT/'pre-enrollment-worker-selection.json').exists():
-            effective_runtime = {**self.runtime, 'coordinator': self.roles['provider']}
+            effective_runtime = {**self.runtime, 'coordinator': initial_roles['provider']}
         self.coordinator = select_provider_daemon(effective_runtime, provider_daemon_build)
         need(set(self.coordinator) == {'path', 'sha256_hex'}, 'COORDINATOR_PIN_REQUIRED')
         previous_repository = os.environ.get('CEC_LAB_REPOSITORY')
@@ -954,6 +1020,7 @@ def main():
     parser.add_argument('--height', type=int, default=1)
     parser.add_argument('--owner-build', help='exact one-role owner repair for this retained run, resume/phase only')
     parser.add_argument('--pre-enrollment-build', help='exact archive/provider pair before initial enrollment; existing selection is immutable')
+    parser.add_argument('--current-discovery-build', help='exact immutable worker for the maintained read-only current-discovery seam')
     parser.add_argument('--provider-daemon-build', help='exact one-role daemon server repair, resume only; enrolled client pins stay unchanged')
     args = parser.parse_args()
     need(args.root in (MIXED_ROOT, SUPPLY_ROOT) and args.root.is_absolute()
@@ -965,13 +1032,15 @@ def main():
          'INITIAL_WORKER_REPAIR_REQUIRES_EXPLICIT_RETAINED_CONTINUATION')
     need(args.pre_enrollment_build is None or args.provider_daemon_build is None,
          'INITIAL_WORKER_SELECTION_CANNOT_COMBINE_SERVER_ONLY_REPAIR')
+    need(args.current_discovery_build is None or args.action in ('resume', 'phase'),
+         'CURRENT_DISCOVERY_SELECTION_REQUIRES_RETAINED_CONTINUATION')
     need(args.provider_daemon_build is None or args.action == 'resume',
          'PROVIDER_DAEMON_REPAIR_REQUIRES_EXPLICIT_RESUME')
     if args.action == 'prepare':
         need(args.roles is not None, 'CURRENT_ROLES_REQUIRED')
         prepare(args)
     elif args.action in ('run', 'resume'):
-        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build)
+        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build, current_discovery_build=args.current_discovery_build)
         if ROOT == SUPPLY_ROOT:
             journey.execute_supply(resume=args.action == 'resume')
         else:
@@ -982,6 +1051,7 @@ def main():
         try:
             runtime = read(ROOT/'runtime.json')
             roles = select_pre_enrollment_workers(runtime, select_owner(runtime, args.owner_build), args.pre_enrollment_build)
+            select_current_discovery(runtime, roles, args.current_discovery_build)
             phase(capture, roles, args.phase, args.height)
         finally:
             capture.stop()
