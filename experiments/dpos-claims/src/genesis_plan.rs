@@ -709,6 +709,100 @@ impl InitializationPlan {
     pub fn identity(&self) -> Id {
         plan_identity(&self.frozen.bytes)
     }
+    pub fn preparation(&self) -> Id {
+        self.frozen.context
+    }
+    /// Reconstruct stake once from the checked S03 dispositions. No desired
+    /// validator vector, claim value, liquid allocation or locked grant is stake.
+    pub fn checked_funding(
+        &self,
+        trust: &PlanTrust,
+        registry: &Registry,
+    ) -> Result<BTreeMap<Id, Funded>> {
+        if self.identity() != trust.artifact
+            || self.preparation() != trust.preparation
+            || self.registry_root() != registry.root()
+        {
+            return Err(Reject::Context);
+        }
+        let mut funded: BTreeMap<Id, Funded> = BTreeMap::new();
+        let mut liquid = 0u128;
+        let mut bonded = 0u128;
+        let mut locked = 0u128;
+        let mut seen = BTreeSet::new();
+        for disposition in self.dispositions() {
+            if !seen.insert(disposition.allocation) {
+                return Err(Reject::Conflict);
+            }
+            let allocation = self
+                .allocations()
+                .iter()
+                .find(|a| AllocationKey::of(a) == disposition.allocation)
+                .ok_or(Reject::Context)?;
+            if allocation.owner != disposition.owner {
+                return Err(Reject::Authorization);
+            }
+            let mut amount = u128::from(disposition.liquid)
+                .checked_add(u128::from(disposition.locked))
+                .ok_or(Reject::Bounds)?;
+            for leg in &disposition.bonded {
+                let record = registry.get(&leg.pool)?;
+                if disposition.allocation.asset != note::NATIVE
+                    || leg.amount == 0
+                    || (leg.role == Role::SelfBond && record.financial_owner() != disposition.owner)
+                {
+                    return Err(Reject::Authorization);
+                }
+                let entry = funded.entry(leg.pool).or_default();
+                let value = match leg.role {
+                    Role::SelfBond => &mut entry.self_bond,
+                    Role::Delegation => &mut entry.delegation,
+                };
+                *value = value
+                    .checked_add(u128::from(leg.amount))
+                    .ok_or(Reject::Bounds)?;
+                amount = amount
+                    .checked_add(u128::from(leg.amount))
+                    .ok_or(Reject::Bounds)?;
+                bonded = bonded
+                    .checked_add(u128::from(leg.amount))
+                    .ok_or(Reject::Bounds)?;
+            }
+            if amount != u128::from(allocation.amount) {
+                return Err(Reject::Bounds);
+            }
+            if disposition.allocation.asset == note::NATIVE {
+                liquid = liquid
+                    .checked_add(u128::from(disposition.liquid))
+                    .ok_or(Reject::Bounds)?;
+                locked = locked
+                    .checked_add(u128::from(disposition.locked))
+                    .ok_or(Reject::Bounds)?;
+            } else if disposition.locked != 0 {
+                return Err(Reject::Authorization);
+            }
+        }
+        let totals = self.totals();
+        if seen.len() != self.allocations().len()
+            || liquid != totals.liquid
+            || bonded != totals.bonded
+            || locked != totals.locked
+            || liquid
+                .checked_add(bonded)
+                .and_then(|v| v.checked_add(locked))
+                != Some(totals.issued)
+            || totals.issued != supply::GENESIS_CEC
+            || totals.future_unissued != supply::FUTURE_CEC
+            || totals.issued.checked_add(totals.future_unissued) != Some(supply::TOTAL_CEC)
+            || totals.subsidy_paid_blocks != 0
+            || totals.cumulative_subsidy != 0
+            || totals.fee_holdings != 0
+            || registry.select_initial(&funded)? != self.selection()
+        {
+            return Err(Reject::Bounds);
+        }
+        Ok(funded)
+    }
     pub(crate) fn locked_grant(&self) -> LockedGrant {
         self.frozen.partition.locked.clone()
     }
@@ -720,7 +814,7 @@ impl InitializationPlan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         registry::{FinancialMapping, Request, SignedRequest, stable_id},
@@ -728,16 +822,16 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use pasta_curves::Fp;
-    fn sk(n: u8) -> SigningKey {
+    pub(crate) fn sk(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
     }
-    fn pk(n: u8) -> Id {
+    pub(crate) fn pk(n: u8) -> Id {
         sk(n).verifying_key().to_bytes()
     }
-    fn owner(n: u64) -> FieldBytes {
+    pub(crate) fn owner(n: u64) -> FieldBytes {
         FieldBytes::from_field(note::owner(Fp::from(n)).unwrap())
     }
-    fn register(r: &mut Registry, n: u8, financial: u64) -> Id {
+    pub(crate) fn register(r: &mut Registry, n: u8, financial: u64) -> Id {
         let pool = stable_id([1; 32], pk(n));
         let request = Request {
             network: [1; 32],
@@ -769,7 +863,7 @@ mod tests {
         r.apply(&signed).unwrap();
         pool
     }
-    fn fixture() -> (Preparation, Registry, Id, Id) {
+    pub(crate) fn fixture() -> (Preparation, Registry, Id, Id) {
         let mut r = Registry::new([1; 32], [2; 32], pk(250), 250_000_000_000).unwrap();
         let a = register(&mut r, 1, 10);
         let b = register(&mut r, 2, 8);
@@ -854,7 +948,7 @@ mod tests {
             b,
         )
     }
-    fn instruction(ordinal: u32, revision: u32, mut legs: Vec<Leg>) -> Instruction {
+    pub(crate) fn instruction(ordinal: u32, revision: u32, mut legs: Vec<Leg>) -> Instruction {
         legs.sort_by_key(|l| l.pool);
         Instruction {
             allocation: AllocationKey {
@@ -865,7 +959,7 @@ mod tests {
             legs,
         }
     }
-    fn leg(pool: Id, amount: u64, role: Role) -> Leg {
+    pub(crate) fn leg(pool: Id, amount: u64, role: Role) -> Leg {
         Leg { pool, amount, role }
     }
     #[test]

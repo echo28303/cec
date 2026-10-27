@@ -6,6 +6,8 @@ use ff::Field;
 use pasta_curves::Fp;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Pinned CometBFT v0.38.26 MaxTotalVotingPower = i64::MAX / 8.
+pub const ENGINE_MAX_TOTAL_POWER: u128 = (i64::MAX / 8) as u128;
 pub const MAX_METADATA: usize = 256;
 pub const MAX_CANDIDATES: usize = 4096;
 pub const MAX_SEQUENCE: u32 = 1024;
@@ -546,6 +548,9 @@ impl Registry {
     pub fn network(&self) -> Id {
         self.network
     }
+    pub fn protocol_floor(&self) -> u64 {
+        self.protocol_floor
+    }
     pub fn get(&self, pool: &Id) -> Result<&Record> {
         self.records.get(pool).ok_or(Reject::State)
     }
@@ -662,21 +667,52 @@ impl Registry {
     /// Caller must supply checked, already-effective backing from its authenticated
     /// plan/ledger boundary. This pure arithmetic helper cannot create funding.
     pub fn select_initial(&self, funded: &BTreeMap<Id, Funded>) -> Result<Vec<Selected>> {
+        self.select_with_incumbents(funded, &BTreeSet::new())
+    }
+    /// Shared exact comparator. The caller derives incumbents from effective
+    /// authority at the calculation height, never a pending or desired roster.
+    /// Backing is selected component DATA here, not proof of native money.
+    pub fn select_with_incumbents(
+        &self,
+        funded: &BTreeMap<Id, Funded>,
+        incumbents: &BTreeSet<Id>,
+    ) -> Result<Vec<Selected>> {
         let mut selected = vec![];
+        let mut backed = 0u128;
         for (pool, value) in funded {
             let record = self.get(pool)?;
             let power = value
                 .self_bond
                 .checked_add(value.delegation)
                 .ok_or(Reject::Bounds)?;
+            // Check all supplied backing, including excluded/unselected pools.
+            backed = backed.checked_add(power).ok_or(Reject::Bounds)?;
+            if power > i64::MAX as u128 || backed > cec_nam::supply::TOTAL_CEC {
+                return Err(Reject::Bounds);
+            }
             if record.eligible(*value, self.protocol_floor) {
                 selected.push(Selected { pool: *pool, power });
             }
         }
-        selected.sort_by(|a, b| b.power.cmp(&a.power).then_with(|| a.pool.cmp(&b.pool)));
+        selected.sort_by(|a, b| {
+            b.power
+                .cmp(&a.power)
+                .then_with(|| {
+                    incumbents
+                        .contains(&b.pool)
+                        .cmp(&incumbents.contains(&a.pool))
+                })
+                .then_with(|| a.pool.cmp(&b.pool))
+        });
         selected.truncate(32);
-        if selected.is_empty() {
+        let total = selected.iter().try_fold(0u128, |total, entry| {
+            total.checked_add(entry.power).ok_or(Reject::Bounds)
+        })?;
+        if selected.is_empty() || total == 0 {
             return Err(Reject::State);
+        }
+        if total > ENGINE_MAX_TOTAL_POWER {
+            return Err(Reject::Bounds);
         }
         Ok(selected)
     }

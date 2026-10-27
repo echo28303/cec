@@ -1,7 +1,8 @@
-# DPoS S03 bootstrap and bounded claim components
+# DPoS S04 effective-authority and bounded claim components
 
-This standalone workspace implements authenticated registry/preparation/vesting
-components and the retained bounded funding/continuation Halo2 construction. It has no production dispatch, persistent
+This standalone workspace implements checked bootstrap DATA, an in-memory
+effective-authority component, and the retained bounded funding/continuation
+Halo2 construction. It has no production dispatch, persistent
 ledger, native services or PNDR integration. S01 economics remain **PROPOSED**:
 separate reward sources, post-net commission, deferred power, fixed historical
 principal and exact Fraction ownership are not approved production rules here.
@@ -13,6 +14,87 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --release --locked \
   --manifest-path experiments/dpos-claims/Cargo.toml \
   --target-dir .local/dpos-s02-target -- --nocapture --test-threads=1
 ```
+
+## S04 effective-height component
+
+`effective::Reducer::from_plan` takes the checked S03 plan, independently selected
+artifact/preparation pins and matching accepted registry. `checked_funding`
+rederives native self-bond/delegation from dispositions, checks owner/role and full
+partition conservation, and compares the exact initial selection. Liquid151T,
+locked45T, future-unissued800T and claim representations do not add stake to the
+4T bonded fixture. There is no constructor accepting a desired validator vector.
+The additional small selected-fixture constructor is test-only.
+
+Initial/routine selection share one comparator: exact positive whole-backed power,
+then eligible currently effective incumbent on a tie, then stable pool ID; up to32
+from the complete bounded funded candidate set. Aggregation, per-entry i64,
+1Q supply and pinned CometBFT total bounds are checked. The existing `Funded`
+interface requires each pool's self-bond and delegation
+aggregates separately integral; unsupported snapshots refuse without rounding,
+even when their combined backing is whole. Exact ownership fractions remain
+retained. This component restriction does not select production precision or
+whole-backed projection/carry rules. Component power uses precision0 independently
+of tokens.
+
+Selected `ComponentBlock` DATA bind network, plan context, contiguous height,
+block identity, previous state, distinct maturity-time DATA and ordered event IDs
+and bytes. These records **do not prove native finality or monetary authority**.
+`prepare` works on a clone; rejected inputs leave full state unchanged. An exact
+previous block returns its saved result with no second effect; same-height changes
+and reused operation IDs refuse. This is in-memory replay, not crash durability.
+
+Pending funding and outgoing reservations are distinct from effective authority.
+Routine H operations and net rewards precede snapshot selection; H/H+1 use old
+powers, H+2 applies emitted updates and entitlement changes before rewards.
+The explicit **test-only** epoch convention starts at initial_height and snapshots
+at initial_height+239, then every240 blocks. Height is never multiplied by15.
+Maturity time is separate selected input; seven-day exit DATA do not grant a spend
+or prove production clock/hold/liability checks.
+
+A small exact share book exercises S01's **PROPOSED / COMPONENT-TESTED** construction:
+B=S=100, outgoing20, pending30 schedules110; H+1 net reward10 gives exit22,
+retained88, entry shares300/11, total shares1180/11 and backing118. Emitted110 stays
+frozen and deferred8 waits for a later snapshot. Net rewards transfer selected
+already-issued liquid reserve; the scheduler mints no fee/subsidy. These fractions
+are not encoded in S02 proofs, whose denominator/width limits remain unchanged.
+This is not the full reward, commission, slash, monetary or private-claim engine.
+
+**S04-A02 BLOCKED: inactive-exit/activation conflict.** If P has zero current power
+but H schedules its delegation100 plus pending self-bond1 as power101 at H+2,
+a full exit of the delegation finalized H+1 must start its countdown under
+decision30C.1. Remaining backing1 cannot support emitted101, while
+any H+1 correction only reaches H+3. Reserving it through another epoch would
+change a confirmed exit right. `diagnose_block` names
+`InactiveExitConflictsWithEmittedPower`; applying that unsupported normal event
+refuses unchanged. This diagnostic preserves the counterexample and explicitly
+means the general transition construction is incomplete. It is not a protocol
+rejection policy, successful runtime recovery or an excuse to halt at H+2.
+An owner decision is required before this component can become a native reducer.
+
+Removal-only security events use S03's actual strict lifecycle signatures as
+explicit component trust inputs; they create no production emergency key or
+evidence verifier. Future deltas compose against already projected updates,
+including key rotations, with no earlier revocation or stale-key resurrection.
+Immutable logical history records pool/key/power, context, start and transition;
+current reward, next-height and previous-commit roles are separate. The digest is
+**not CometBFT ValidatorsHash**. Empty authority refuses before emission; quorum-loss
+and all-removed recovery are unimplemented.
+
+Strict Ed25519 component messages bind purpose, payload, network, context, roster
+and height. Historical attribution selects immutable history and checks unique
+signers with `3*signed_power > 2*total_power`. It does not use signer count.
+`record_current_example` adds a current-height/replay boundary and retains an
+outstanding obligation reference, without any reserve/spend/cancel capability.
+Old evidence remains attributable but cannot authorize current admission.
+Durable private signing restrictions and obligation transfer across disjoint
+rosters remain required; weighted signatures alone do not provide that safety.
+
+**Native activation NOT_READY; durable/PNDR/native consensus NOT_RUN.** Resolve the
+30C.1 counterexample first, then obtain named shared-file owners for S04-I's true
+NAM initializer/full claims, accounting/time/durable schedule, dynamic ABCI/observer
+verification, historical weighted CEC authority and cross-roster obligations.
+S05 requires actual block-bound fees under native effective authority. No native
+installation, new certificate codec, network launch or next-slice execution occurs.
 
 ## S03 checked bootstrap interfaces
 
@@ -31,7 +113,7 @@ consensus and independently selected lifecycle credentials have distinct roles.
 Metadata edits, unequivocal commission decreases, pause/unpause and permanent
 retirement preserve immutable economic/financial commitments. A valid lifecycle
 signature adds jail/tombstone state; operator pause/unpause cannot erase it. No
-unjailing/evidence-verifier or H+2 engine scheduler is implemented. Commission
+unjailing/evidence-verifier or native H+2 engine scheduler is implemented. Commission
 restoration after a decrease remains **NOT_SELECTED**. The positive protocol floor
 is independently selected and committed in the registry root; eligibility uses
 max(protocol floor, declared minimum). Registration itself requires no funded floor.

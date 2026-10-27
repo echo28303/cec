@@ -1,11 +1,14 @@
 //! Isolated S02 proof component. No production admission, signing, storage or PNDR.
 mod circuit;
+pub mod effective;
 mod gadget;
 pub mod genesis_plan;
 pub mod owner_auth;
 pub mod registry;
 #[cfg(test)]
 mod s03_tests;
+#[cfg(test)]
+mod s04_tests;
 mod state;
 #[cfg(test)]
 mod tests;
