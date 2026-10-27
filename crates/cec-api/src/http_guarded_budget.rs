@@ -4,12 +4,13 @@ use super::*;
 use std::sync::Mutex;
 
 struct State {
-    parent: Instant,
+    parent: Option<Instant>,
     end: Option<Instant>,
 }
 impl State {
     fn check(&self, now: Instant) -> Result<Instant> {
-        let end = self.end.ok_or(Code::Unavailable)?.min(self.parent);
+        let end = self.end.ok_or(Code::Unavailable)?;
+        let end = self.parent.map_or(end, |parent| end.min(parent));
         if now >= end {
             return Err(Code::Unavailable);
         }
@@ -17,7 +18,10 @@ impl State {
     }
     fn start(&mut self, now: Instant, allowance: Duration) -> Result<()> {
         let end = now.checked_add(allowance).ok_or(Code::Unavailable)?;
-        if self.end.is_some() || allowance.is_zero() || end > self.parent {
+        if self.end.is_some()
+            || allowance.is_zero()
+            || self.parent.is_some_and(|parent| end > parent)
+        {
             return Err(Code::Unavailable);
         }
         self.end = Some(end);
@@ -28,9 +32,9 @@ impl State {
         let previous = self.check(start)?;
         let elapsed = end.checked_duration_since(start).ok_or(Code::Unavailable)?;
         let extended = previous.checked_add(elapsed).ok_or(Code::Unavailable)?;
-        self.end = Some(extended.min(self.parent));
+        self.end = Some(self.parent.map_or(extended, |parent| extended.min(parent)));
         // Never dispatch by truncating the unspent I/O allowance after a guard.
-        if extended > self.parent {
+        if self.parent.is_some_and(|parent| extended > parent) {
             return Err(Code::Unavailable);
         }
         self.check(end).map(|_| ())
@@ -42,14 +46,23 @@ pub(super) struct Budget(Arc<Mutex<State>>);
 impl Budget {
     pub(super) fn with_deadline(end: Instant) -> Result<Self> {
         let state = State {
-            parent: end,
+            parent: Some(end),
             end: Some(end),
         };
         state.check(Instant::now())?;
         Ok(Self(Arc::new(Mutex::new(state))))
     }
     pub(super) fn new(parent: Instant) -> Self {
-        Self(Arc::new(Mutex::new(State { parent, end: None })))
+        Self(Arc::new(Mutex::new(State {
+            parent: Some(parent),
+            end: None,
+        })))
+    }
+    pub(super) fn without_parent() -> Self {
+        Self(Arc::new(Mutex::new(State {
+            parent: None,
+            end: None,
+        })))
     }
     pub(super) fn start(&self, allowance: Duration) -> Result<()> {
         self.0
@@ -66,10 +79,11 @@ impl Budget {
     // Observation only: None includes an unstarted or unavailable budget.
     pub(super) fn remaining_ms(&self) -> Option<u128> {
         let state = self.0.lock().ok()?;
+        let end = state.end?;
         Some(
             state
-                .end?
-                .min(state.parent)
+                .parent
+                .map_or(end, |parent| end.min(parent))
                 .saturating_duration_since(Instant::now())
                 .as_millis(),
         )
@@ -206,7 +220,7 @@ mod tests {
     fn cumulative_io_budget_excludes_only_guard_intervals() {
         let base = Instant::now();
         let mut state = State {
-            parent: base + Duration::from_secs(100),
+            parent: Some(base + Duration::from_secs(100)),
             end: None,
         };
         state.start(base, Duration::from_secs(30)).unwrap();
@@ -238,7 +252,7 @@ mod tests {
     fn parent_expiry_during_guard_cannot_extend_or_revive_budget() {
         let base = Instant::now();
         let mut state = State {
-            parent: base + Duration::from_secs(35),
+            parent: Some(base + Duration::from_secs(35)),
             end: None,
         };
         state.start(base, Duration::from_secs(30)).unwrap();
@@ -252,7 +266,7 @@ mod tests {
         );
         assert!(state.check(base + Duration::from_secs(36)).is_err());
         let mut state = State {
-            parent: base + Duration::from_secs(100),
+            parent: Some(base + Duration::from_secs(100)),
             end: None,
         };
         state.start(base, Duration::from_secs(30)).unwrap();
@@ -270,7 +284,7 @@ mod tests {
     fn positive_parent_remainder_must_fit_unspent_cumulative_io() {
         let base = Instant::now();
         let mut state = State {
-            parent: base + Duration::from_secs(40),
+            parent: Some(base + Duration::from_secs(40)),
             end: None,
         };
         state.start(base, Duration::from_secs(30)).unwrap();
@@ -303,7 +317,7 @@ mod tests {
                 },
                 guard: Box::new(move || {
                     // Deterministically expire the parent inside authorization.
-                    guard_budget.0.lock().unwrap().parent = Instant::now();
+                    guard_budget.0.lock().unwrap().parent = Some(Instant::now());
                     Ok(())
                 }),
             };
@@ -332,7 +346,7 @@ mod tests {
         let inner_budget = budget.clone();
         assert!(
             run(&budget, async move {
-                inner_budget.0.lock().unwrap().parent = Instant::now();
+                inner_budget.0.lock().unwrap().parent = Some(Instant::now());
                 Ok(())
             })
             .await
@@ -360,7 +374,7 @@ mod tests {
                 _: &mut Context<'_>,
                 bytes: &[u8],
             ) -> Poll<io::Result<usize>> {
-                self.0.0.lock().unwrap().parent = Instant::now();
+                self.0.0.lock().unwrap().parent = Some(Instant::now());
                 Poll::Ready(Ok(bytes.len()))
             }
             fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {

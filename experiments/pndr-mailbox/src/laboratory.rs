@@ -24,11 +24,20 @@ pub const PRIVATE_S23: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_S25: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
 pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
+pub const PRIVATE_NAM_S06: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01";
+pub const PRIVATE_NAM_S06_SECOND: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
 pub const PRIVATE_S30: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
 pub const PRIVATE_S29_SECOND: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
+
+pub fn is_nam_s06_root(path: &Path) -> bool {
+    [PRIVATE_NAM_S06, PRIVATE_NAM_S06_SECOND]
+        .iter()
+        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+}
 
 /// Current fresh local lifecycle allocation; no historical state is admitted.
 pub fn current_local_root(path: &Path) -> Option<PathBuf> {
@@ -43,6 +52,8 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .into_iter()
     .map(|name| parent.join(name))
     .chain([
+        PathBuf::from(PRIVATE_NAM_S06),
+        PathBuf::from(PRIVATE_NAM_S06_SECOND),
         PathBuf::from(PRIVATE_S29),
         PathBuf::from(PRIVATE_S29_SECOND),
         PathBuf::from(PRIVATE_S30),
@@ -55,6 +66,8 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
     path.is_absolute()
         && [
+            PathBuf::from(PRIVATE_NAM_S06),
+            PathBuf::from(PRIVATE_NAM_S06_SECOND),
             parent.join("run-03"),
             parent.join("run-04"),
             parent.join("capacity-recovery-01/offline"),
@@ -1454,6 +1467,31 @@ pub fn provision_pair(
 /// Bounded owner-local transport; authentic fixed responses are parsed by callers.
 pub fn exchange(endpoint: &Path, request: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>> {
     exchange_with_response_deadline(endpoint, request, max, None)
+}
+/// Current provider startup readiness only: a complete authenticated catalog
+/// HEAD request, bounded by the existing common startup deadline.
+pub fn exchange_catalog_head_until(
+    endpoint: &Path,
+    request: &[u8],
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>> {
+    need(
+        request.len() == 4 + c::HEADER
+            && request.get(4..13) == Some(b"PNDRS11Q\x01")
+            && request.get(13) == Some(&1)
+            && request[request.len() - 4..] == [0; 4],
+    )?;
+    let budget = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(Error::Invalid)?;
+    let _scope = s23_request_scope(deadline);
+    exchange_with_response_deadline(
+        endpoint,
+        request,
+        c::MAX_RESPONSE11,
+        Some(budget.min(Duration::from_secs(10))),
+    )
 }
 /// Explicit injected PREPARE only: the provider barrier is bounded at 120s.
 /// This adds the normal 10s response allowance, never decision authority.

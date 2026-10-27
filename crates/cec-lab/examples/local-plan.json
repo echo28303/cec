@@ -3,26 +3,10 @@
   "mode": "cec",
   "validator_count": 4,
   "wallets": [
-    {
-      "name": "alice",
-      "allocations_atomic": [
-        "100",
-        "100"
-      ]
-    },
-    {
-      "name": "bob",
-      "allocations_atomic": [
-        "100",
-        "100"
-      ]
-    },
-    {
-      "name": "recipient",
-      "allocations_atomic": []
-    }
+    "alice",
+    "bob",
+    "recipient"
   ],
-  "fixed_fee_atomic": "1",
   "consensus_limits": {
     "max_transaction_bytes": 10000,
     "max_frame_bytes": 65536,

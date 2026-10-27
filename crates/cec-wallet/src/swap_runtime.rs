@@ -1,5 +1,6 @@
 //! Rooted native escrow authority for the production actor. Ordinary IntentData
 //! is deliberately absent: both native branches use their separate swap domain.
+const SELECTION_ROWS: usize = 128;
 use super::*;
 use crate::wallet_store::{SwapIntentData, SwapOutboxData};
 use cec_crypto::swap::{SwapBranch, SwapPublicTerms, VerifiedSwapLock};

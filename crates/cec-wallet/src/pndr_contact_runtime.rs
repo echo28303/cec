@@ -35,584 +35,56 @@ fn digest_quote(quote: &Quote) -> Result<String> {
     let mut canonical = quote.clone();
     canonical.quote_id.clear();
     let mut hash = Sha256::new();
-    hash.update(b"CEC-PNDR-S25-QUOTE\x01");
+    hash.update(b"CEC-PNDR-NAM-QUOTE\x01");
     hash.update(serde_json::to_vec(&canonical).map_err(|_| WalletError::Artifact)?);
     Ok(hex::encode(hash.finalize()))
 }
-/// Private memo association. It authenticates no claimed sender identity; the
-/// receiver still verifies the note/transaction and its locally retained request.
+/// Owner-private command association. The quote retains both memo and request
+/// identity; current NAM output payloads intentionally carry no request reference.
 pub(crate) fn payment_memo(quote: &Quote) -> Result<Vec<u8>> {
-    let Some(request) = &quote.request_id else {
-        return Ok(quote.memo.as_bytes().to_vec());
-    };
-    let mut memo = b"PNDRS25A\x01".to_vec();
-    memo.extend(id::<32>(request)?);
-    memo.extend(
-        u16::try_from(quote.memo.len())
-            .map_err(|_| WalletError::Limit)?
-            .to_be_bytes(),
-    );
-    memo.extend(quote.memo.as_bytes());
-    if memo.len() > 512 {
-        return Err(WalletError::Limit);
-    }
-    Ok(memo)
-}
-pub(crate) fn request_association(memo: &[u8; 512]) -> Result<Option<(Id, &str)>> {
-    if !memo.starts_with(b"PNDRS25A\x01") {
-        return Ok(None);
-    }
-    let request = memo[9..41].try_into().map_err(|_| WalletError::Artifact)?;
-    let size =
-        u16::from_be_bytes(memo[41..43].try_into().map_err(|_| WalletError::Artifact)?) as usize;
-    if size > 256 || memo[43 + size..].iter().any(|b| *b != 0) {
-        return Err(WalletError::Artifact);
-    }
-    Ok(Some((
-        request,
-        std::str::from_utf8(&memo[43..43 + size]).map_err(|_| WalletError::Artifact)?,
-    )))
-}
-/// Optional memo metadata cannot hide an independently authenticated payment.
-pub(crate) fn optional_request_association(memo: &[u8; 512]) -> Option<(Id, &str)> {
-    request_association(memo).ok().flatten()
+    Ok(quote.memo.as_bytes().to_vec())
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
-    #[ignore = "current offline fixture, genuine signed policies/request and native reservation; no proof or network"]
-    fn accepted_expired_quote_preserves_exact_operation_and_real_creation_horizons() {
-        use super::*;
-        use crate::{
-            pndr_s17_fixture::{EnrollmentRefs, read_private},
-            wallet_v2::pndr_send::PndrBegin,
+    fn quote_identity_binds_exact_asset_amount_fee_recipient_and_context() {
+        let quote = Quote {
+            quote_id: String::new(),
+            root_hex: "11".repeat(32),
+            bundle_id_hex: "22".repeat(32),
+            policy_commitment_hex: "33".repeat(32),
+            network_hex: "44".repeat(32),
+            config_hex: "55".repeat(32),
+            profile_hex: "66".repeat(32),
+            genesis_hex: "77".repeat(32),
+            asset_hex: "aa".repeat(32),
+            amount: 100,
+            fee: 7,
+            memo: "private".into(),
+            request_id: Some("88".repeat(32)),
+            valid_until: 200,
+            service_allowance: ServiceAllowance::Covered,
         };
-        use cec_crypto::pndr_contacts::{ContactIssuer, PaymentRequestBody};
-        use std::{
-            path::PathBuf,
-            time::{Duration, Instant},
-        };
-
-        let f = crate::pndr_current_state_tests::load().expect("ACCEPTED_QUOTE_FIXTURE");
-        let mut owner = f
-            .fresh_sender("accepted-quote-owner")
-            .expect("ACCEPTED_QUOTE_OWNER");
-        let public = read_private(
-            &PathBuf::from(
-                std::env::var_os("CEC_PNDR_S21_PUBLIC_BUNDLE").expect("ACCEPTED_QUOTE_PUBLIC"),
-            ),
-            cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
-        )
-        .expect("ACCEPTED_QUOTE_PUBLIC_READ");
-        assert!(
-            public.len() == cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64
-                && public.starts_with(b"PNDRS08B\x01")
-        );
-        let refs = EnrollmentRefs {
-            recovery_key: public[1503..2719].try_into().unwrap(),
-            directory: [1; 32],
-            arrangement: [2; 32],
-            policy: [3; 32],
-            locator: [4; 32],
-        };
-        let recipient_issuer = ContactIssuer::generate().expect("ACCEPTED_QUOTE_RECIPIENT_ISSUER");
-        let sender_issuer = ContactIssuer::generate().expect("ACCEPTED_QUOTE_SENDER_ISSUER");
-        let recipient = f
-            .original_policy_with_issuer(
-                2,
-                1,
-                &public[279..1495],
-                &refs,
-                &f.cases.join("accepted-recipient"),
-                100,
-                900,
-                &recipient_issuer,
-            )
-            .expect("ACCEPTED_QUOTE_RECIPIENT");
-        let sender = f
-            .original_policy_with_issuer(
-                1,
-                2,
-                &public[279..1495],
-                &refs,
-                &f.cases.join("accepted-sender"),
-                100,
-                600,
-                &sender_issuer,
-            )
-            .expect("ACCEPTED_QUOTE_SENDER");
-        let worker_path = PathBuf::from(
-            std::env::var_os("CEC_PNDR_S21_CONTACT_WORKER").expect("ACCEPTED_QUOTE_WORKER"),
-        );
-        let worker_sha = hex::decode(
-            std::env::var("CEC_PNDR_S21_CONTACT_WORKER_SHA256").expect("ACCEPTED_QUOTE_WORKER_SHA"),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let c = f.genesis.ledger().context();
-        let runtime = ContactRuntime {
-            own_root: sender.root(),
-            change_root: sender.root(),
-            context: RequestContext {
-                network: c.network,
-                config: c.config,
-                profile: c.profile,
-                genesis: f.genesis.ledger().genesis_hash(),
-            },
-            worker: PinnedContactWorker::pin(&worker_path, worker_sha)
-                .expect("ACCEPTED_QUOTE_WORKER_PIN"),
-        };
-        for policy in [&recipient, &sender] {
-            runtime
-                .verify_contact(
-                    &mut owner.wallet,
-                    &hex::encode(policy.root()),
-                    "accepted quote contact",
-                    &[cec_api::encode(policy.signed_bundle())],
-                    100,
-                )
-                .expect("ACCEPTED_QUOTE_CONTACT");
+        let identity = digest_quote(&quote).unwrap();
+        for field in 0..12 {
+            let mut changed = quote.clone();
+            match field {
+                0 => changed.asset_hex = "bb".repeat(32),
+                1 => changed.amount += 1,
+                2 => changed.fee += 1,
+                3 => changed.root_hex = "99".repeat(32),
+                4 => changed.bundle_id_hex = "99".repeat(32),
+                5 => changed.policy_commitment_hex = "99".repeat(32),
+                6 => changed.network_hex = "99".repeat(32),
+                7 => changed.config_hex = "99".repeat(32),
+                8 => changed.profile_hex = "99".repeat(32),
+                9 => changed.genesis_hex = "99".repeat(32),
+                10 => changed.memo.push('!'),
+                _ => changed.request_id = None,
+            }
+            assert_ne!(digest_quote(&changed).unwrap(), identity);
         }
-        owner.wallet.refresh_view(&mut owner.view).unwrap();
-        let root = hex::encode(recipient.root());
-        let memo = "accepted exact payment";
-        let quote = runtime
-            .quote(&mut owner.wallet, &owner.view, &root, 500, memo, None, 100)
-            .unwrap();
-        assert!(quote.valid_until == 400);
-        let (operation, _) = runtime
-            .confirm(
-                &mut owner.wallet,
-                &owner.view,
-                &"11".repeat(16),
-                &quote,
-                101,
-            )
-            .unwrap();
-        owner.wallet.refresh_view(&mut owner.view).unwrap();
-        let signed_request = recipient_issuer
-            .sign_payment_request(PaymentRequestBody {
-                context: runtime.context.clone(),
-                requester: recipient_issuer.public_key(),
-                intended_payer: sender_issuer.public_key(),
-                receiving_bundle_id: recipient.bundle_id(),
-                receiving_bundle_generation: recipient.generation(),
-                receiving_policy_commitment: recipient.policy_commitment(),
-                destination: recipient.destination(),
-                amount: 500,
-                memo: memo.as_bytes().to_vec(),
-                request_id: PaymentRequestBody::unpredictable_id().unwrap(),
-                issued_at: 100,
-                expires_at: 500,
-            })
-            .unwrap();
-        runtime
-            .verify_request(&signed_request, &recipient, 100)
-            .unwrap();
-        owner
-            .wallet
-            .store
-            .pndr_workflow_receive_request(&signed_request)
-            .unwrap();
-        owner.wallet.refresh_view(&mut owner.view).unwrap();
-        let request_quote = runtime
-            .quote(
-                &mut owner.wallet,
-                &owner.view,
-                &root,
-                500,
-                memo,
-                Some(hex::encode(signed_request.body().request_id)),
-                100,
-            )
-            .unwrap();
-        let (requested, _) = runtime
-            .confirm(
-                &mut owner.wallet,
-                &owner.view,
-                &"22".repeat(16),
-                &request_quote,
-                101,
-            )
-            .unwrap();
-        owner.wallet.refresh_view(&mut owner.view).unwrap();
-        let selected = owner
-            .wallet
-            .store
-            .joint_head()
-            .unwrap()
-            .selection_hash()
-            .unwrap();
-        assert!(
-            runtime
-                .confirm(
-                    &mut owner.wallet,
-                    &owner.view,
-                    &"33".repeat(16),
-                    &quote,
-                    450
-                )
-                .is_err()
-        );
-        let mut changed = operation.clone();
-        changed.quote.memo.push('x');
-        assert!(
-            runtime
-                .begin_confirmed(&mut owner.wallet, &mut owner.view, &changed, 450)
-                .is_err()
-        );
-        let mut missing = operation.clone();
-        missing.command = [4; 16];
-        assert!(
-            runtime
-                .begin_confirmed(&mut owner.wallet, &mut owner.view, &missing, 450)
-                .is_err()
-        );
-        let mut changed_native = operation.clone();
-        changed_native.native_command[0] ^= 1;
-        assert!(
-            runtime
-                .begin_confirmed(&mut owner.wallet, &mut owner.view, &changed_native, 450)
-                .is_err()
-        );
-        // The request expires while both policies remain valid; the sender
-        // policy expires separately on the operation without a request.
-        assert!(
-            runtime
-                .accepted_request_expiry(&mut owner.wallet, &requested, 450)
-                .unwrap()
-                == 500
-        );
-        assert!(
-            runtime
-                .accepted_request_expiry(&mut owner.wallet, &requested, 500)
-                .is_err()
-        );
-        assert!(
-            runtime
-                .begin_confirmed(&mut owner.wallet, &mut owner.view, &requested, 500)
-                .is_err()
-        );
-        assert!(
-            runtime
-                .begin_confirmed(&mut owner.wallet, &mut owner.view, &operation, 650)
-                .is_err()
-        );
-        assert!(
-            owner
-                .wallet
-                .store
-                .joint_head()
-                .unwrap()
-                .selection_hash()
-                .unwrap()
-                == selected
-        );
-        assert!(
-            owner
-                .wallet
-                .store
-                .inspection_notes_and_locks()
-                .unwrap()
-                .1
-                .is_empty()
-        );
-        assert!(matches!(
-            runtime
-                .begin_confirmed(&mut owner.wallet, &mut owner.view, &operation, 450)
-                .unwrap(),
-            PndrBegin::Proof(_)
-        ));
-        // Match the owner backend: reservation selects a new private head.
-        owner.wallet.refresh_view(&mut owner.view).unwrap();
-        let saved = owner
-            .wallet
-            .store
-            .pndr_send_request(&operation.native_command)
-            .unwrap()
-            .unwrap();
-        let inputs = owner
-            .wallet
-            .store
-            .intent_data(&operation.native_command)
-            .unwrap()
-            .inputs;
-        assert!(
-            inputs.len() == 1
-                && owner
-                    .wallet
-                    .store
-                    .inspection_notes_and_locks()
-                    .unwrap()
-                    .1
-                    .len()
-                    == 1
-        );
-        let mut resumed = match runtime
-            .begin_confirmed(&mut owner.wallet, &mut owner.view, &operation, 460)
-            .unwrap()
-        {
-            PndrBegin::Proof(intent) => intent,
-            _ => panic!("ACCEPTED_QUOTE_RESUME_INTENT"),
-        };
-        assert!(
-            owner
-                .wallet
-                .store
-                .pndr_send_request(&operation.native_command)
-                .unwrap()
-                .as_ref()
-                == Some(&saved)
-        );
-        assert!(
-            owner
-                .wallet
-                .store
-                .intent_data(&operation.native_command)
-                .unwrap()
-                .inputs
-                == inputs
-        );
-        assert!(
-            owner
-                .wallet
-                .store
-                .pndr_workflow_operation(&operation.command)
-                .unwrap()
-                .as_ref()
-                == Some(&operation)
-        );
-        assert!(
-            !owner
-                .wallet
-                .pndr_owner_proof_dispatched(operation.native_command)
-                .unwrap()
-        );
-        owner
-            .wallet
-            .pndr_prepare_current_proof(
-                &mut owner.view,
-                &mut resumed,
-                460,
-                Instant::now() + Duration::from_secs(180),
-            )
-            .unwrap();
-        assert!(
-            owner
-                .wallet
-                .store
-                .inspection_notes_and_locks()
-                .unwrap()
-                .1
-                .len()
-                == 1
-        );
-        assert!(
-            owner
-                .wallet
-                .store
-                .pndr_outbox(&operation.native_command)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    #[ignore = "existing current offline fixture and pinned contact worker; no providers or financial network"]
-    fn genuine_partial_contact_completion_preserves_floor_and_refuses_invalid_history_or_time() {
-        use super::*;
-        use crate::pndr_s17_fixture::EnrollmentRefs;
-        use std::path::PathBuf;
-
-        let f = crate::pndr_current_state_tests::load().expect("CONTACT_PARTIAL_FIXTURE");
-        let mut owner = f
-            .fresh_sender("partial-contact-owner")
-            .expect("CONTACT_PARTIAL_OWNER");
-        // Public keys only; this bundle supplies no fixture context, root trust
-        // or private authority. original_policy below uses the maintained codec
-        // and a fresh issuer, and the actual contact worker checks these keys.
-        let public_bundle = crate::pndr_s17_fixture::read_private(
-            &PathBuf::from(
-                std::env::var_os("CEC_PNDR_S21_PUBLIC_BUNDLE")
-                    .expect("CONTACT_PARTIAL_PUBLIC_BUNDLE"),
-            ),
-            cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
-        )
-        .expect("CONTACT_PARTIAL_PUBLIC_BUNDLE_READ");
-        assert!(
-            public_bundle.len() == cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64
-                && public_bundle.starts_with(b"PNDRS08B\x01")
-        );
-        let refs = EnrollmentRefs {
-            recovery_key: public_bundle[1503..2719]
-                .try_into()
-                .expect("CONTACT_PARTIAL_RECOVERY_LENGTH"),
-            directory: [1; 32],
-            arrangement: [2; 32],
-            policy: [3; 32],
-            locator: [4; 32],
-        };
-        let policy = f
-            .original_policy(
-                2,
-                1,
-                &public_bundle[279..1495],
-                &refs,
-                &f.cases.join("partial-contact-policy"),
-                100,
-                200,
-            )
-            .expect("CONTACT_PARTIAL_SIGNED_POLICY");
-        let worker_path = PathBuf::from(
-            std::env::var_os("CEC_PNDR_S21_CONTACT_WORKER").expect("CONTACT_PARTIAL_WORKER"),
-        );
-        let worker_sha = hex::decode(
-            std::env::var("CEC_PNDR_S21_CONTACT_WORKER_SHA256")
-                .expect("CONTACT_PARTIAL_WORKER_SHA"),
-        )
-        .expect("CONTACT_PARTIAL_WORKER_SHA_HEX")
-        .try_into()
-        .expect("CONTACT_PARTIAL_WORKER_SHA_LENGTH");
-        let c = f.genesis.ledger().context();
-        let runtime = ContactRuntime {
-            own_root: policy.root(),
-            change_root: [0; 32],
-            context: RequestContext {
-                network: c.network,
-                config: c.config,
-                profile: c.profile,
-                genesis: f.genesis.ledger().genesis_hash(),
-            },
-            worker: PinnedContactWorker::pin(&worker_path, worker_sha)
-                .expect("CONTACT_PARTIAL_WORKER_PIN"),
-        };
-        let root = policy.root();
-        let root_hex = hex::encode(root);
-        let history = vec![policy.signed_bundle().to_vec()];
-        owner
-            .wallet
-            .pndr_check_contact_history(
-                &runtime.worker,
-                root,
-                &runtime.context(1).unwrap(),
-                &history,
-                100,
-            )
-            .expect("CONTACT_PARTIAL_RETAINED_HISTORY");
-        let retained = owner.wallet.store.pndr_contact(&root).unwrap().unwrap();
-        let head = owner
-            .wallet
-            .store
-            .joint_head()
-            .unwrap()
-            .selection_hash()
-            .unwrap();
-        assert!(
-            owner
-                .wallet
-                .store
-                .pndr_workflow_contact(&root)
-                .unwrap()
-                .is_none()
-        );
-        let encoded = vec![cec_api::encode(&history[0])];
-        let mut forged = history[0].clone();
-        *forged.last_mut().unwrap() ^= 1;
-        for (now, supplied) in [
-            (99, encoded.clone()),
-            (200, encoded.clone()),
-            (150, vec![cec_api::encode(&forged)]),
-        ] {
-            assert!(
-                runtime
-                    .verify_contact(
-                        &mut owner.wallet,
-                        &root_hex,
-                        "retained partial contact",
-                        &supplied,
-                        now
-                    )
-                    .is_err()
-            );
-            assert!(
-                owner
-                    .wallet
-                    .store
-                    .pndr_workflow_contact(&root)
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(owner.wallet.store.pndr_contact(&root).unwrap().as_ref() == Some(&retained));
-            assert!(
-                owner
-                    .wallet
-                    .store
-                    .joint_head()
-                    .unwrap()
-                    .selection_hash()
-                    .unwrap()
-                    == head
-            );
-        }
-        let observed = runtime
-            .verify_contact(
-                &mut owner.wallet,
-                &root_hex,
-                "retained partial contact",
-                &encoded,
-                150,
-            )
-            .expect("CONTACT_PARTIAL_COMPLETION");
-        assert!(observed.root_hex == root_hex && observed.label == "retained partial contact");
-        assert!(owner.wallet.store.pndr_contact(&root).unwrap().as_ref() == Some(&retained));
-        assert!(
-            owner
-                .wallet
-                .store
-                .pndr_workflow_contact(&root)
-                .unwrap()
-                .unwrap()
-                .label
-                == "retained partial contact"
-        );
-        // A fully trusted verification keeps its existing floor-advance semantics.
-        runtime
-            .verify_contact(
-                &mut owner.wallet,
-                &root_hex,
-                "retained partial contact",
-                &encoded,
-                160,
-            )
-            .expect("CONTACT_FULL_VERIFICATION");
-        assert!(
-            owner
-                .wallet
-                .store
-                .pndr_contact(&root)
-                .unwrap()
-                .unwrap()
-                .highwater
-                == 160
-        );
-    }
-
-    #[test]
-    fn malformed_optional_association_is_not_payment_failure() {
-        let mut memo = [0u8; 512];
-        memo[..9].copy_from_slice(b"PNDRS25A\x01");
-        memo[41..43].copy_from_slice(&257u16.to_be_bytes());
-        assert!(super::request_association(&memo).is_err());
-        assert!(super::optional_request_association(&memo).is_none());
-        memo[41..43].copy_from_slice(&1u16.to_be_bytes());
-        memo[43] = 0xff;
-        assert!(super::optional_request_association(&memo).is_none());
-        memo[43] = b'a';
-        assert_eq!(
-            super::optional_request_association(&memo),
-            Some(([0; 32], "a"))
-        );
     }
 }
 impl ContactRuntime {
@@ -622,7 +94,7 @@ impl ContactRuntime {
             self.context.config,
             self.context.profile,
             self.context.genesis,
-            Purpose::Note,
+            Purpose::Delivery,
             role,
             1,
         )
@@ -710,6 +182,7 @@ impl ContactRuntime {
         wallet: &mut WalletV2,
         request_id: &str,
         policy: &CheckedReceivingPolicy,
+        asset: Id,
         amount: u64,
         memo: &str,
         now: u64,
@@ -721,7 +194,8 @@ impl ContactRuntime {
         let signed = request.parsed()?;
         self.verify_request(&signed, policy, now)?;
         let b = signed.body();
-        if b.amount != amount
+        if b.asset != asset
+            || b.amount != amount
             || b.memo != memo.as_bytes()
             || request.disposition == RequestDisposition::Dismissed
         {
@@ -759,14 +233,18 @@ impl ContactRuntime {
         wallet: &mut WalletV2,
         view: &VerifiedIncremental,
         root_hex: &str,
+        asset: Id,
         amount: u64,
+        fee: u64,
         memo: &str,
         request_id: Option<String>,
         now: u64,
     ) -> Result<Quote> {
         if !(Command::Quote {
             root_hex: root_hex.into(),
+            asset_hex: hex::encode(asset),
             amount,
+            fee,
             memo: memo.into(),
             request_id: request_id.clone(),
         })
@@ -774,14 +252,24 @@ impl ContactRuntime {
         {
             return Err(WalletError::Request);
         }
+        if asset != cec_nam::note::NATIVE
+            && !view
+                .network_descriptor()
+                .nam_genesis()
+                .registry()
+                .tokens()
+                .contains_key(&asset)
+        {
+            return Err(WalletError::Request);
+        }
         let policy = self.selected(wallet, id(root_hex)?, 1, now)?;
-        let fee = view.network_descriptor().fee();
         let mut until = now
             .checked_add(300)
             .ok_or(WalletError::Arithmetic)?
             .min(policy.valid_until());
         if let Some(request_id) = &request_id {
-            let request = self.check_request(wallet, request_id, &policy, amount, memo, now)?;
+            let request =
+                self.check_request(wallet, request_id, &policy, asset, amount, memo, now)?;
             until = until.min(request.parsed()?.body().expires_at);
         }
         if view.context().network != self.context.network
@@ -800,9 +288,9 @@ impl ContactRuntime {
             config_hex: hex::encode(self.context.config),
             profile_hex: hex::encode(self.context.profile),
             genesis_hex: hex::encode(self.context.genesis),
+            asset_hex: hex::encode(asset),
             amount,
             fee,
-            total_debit: amount.checked_add(fee).ok_or(WalletError::Arithmetic)?,
             memo: memo.into(),
             request_id,
             valid_until: until,
@@ -837,7 +325,9 @@ impl ContactRuntime {
             wallet,
             view,
             &quote.root_hex,
+            id(&quote.asset_hex)?,
             quote.amount,
+            quote.fee,
             &quote.memo,
             quote.request_id.clone(),
             now,
@@ -881,6 +371,7 @@ impl ContactRuntime {
             wallet,
             quote.request_id.as_deref().ok_or(WalletError::Request)?,
             &recipient,
+            id(&quote.asset_hex)?,
             quote.amount,
             &quote.memo,
             now,
@@ -911,7 +402,7 @@ impl ContactRuntime {
         }
         self.revalidate(wallet, view, quote, now)?;
         let mut hash = Sha256::new();
-        hash.update(b"CEC-PNDR-S25-NATIVE-COMMAND\x01");
+        hash.update(b"CEC-PNDR-NAM-NATIVE-COMMAND\x01");
         hash.update(self.context.network);
         hash.update(self.context.genesis);
         hash.update(self.own_root);
@@ -939,13 +430,13 @@ impl ContactRuntime {
         // operation became durable. Current policy/request validity still runs.
         let recipient = self.revalidate_current_policy(wallet, view, &operation.quote, now)?;
         let sender = self.selected(wallet, self.change_root, 2, now)?;
-        let request = crate::PaymentRequest {
+        let request = crate::NamPaymentRequest {
             network: self.context.network,
+            asset: id(&operation.quote.asset_hex)?,
             amount: operation.quote.amount,
-            receiver: Option::<cec_crypto::Address>::from(
-                cec_crypto::Address::from_raw_address_bytes(&recipient.destination()),
-            )
-            .ok_or(WalletError::Address)?,
+            fee: operation.quote.fee,
+            receiver: cec_nam::note::FieldBytes::new(recipient.destination())
+                .map_err(|_| WalletError::Address)?,
         };
         if wallet
             .store
@@ -973,6 +464,33 @@ impl ContactRuntime {
             now,
             &payment_memo(&operation.quote)?,
         )
+    }
+    /// A continuation cannot admit a quote or create an operation. The selected
+    /// wallet row and its audit/reverse associations are the earlier approval.
+    pub(crate) fn continue_operation(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        command_id: &str,
+    ) -> Result<WorkflowOperation> {
+        let operation = wallet
+            .store
+            .pndr_workflow_operation(&id(command_id)?)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let quote = &operation.quote;
+        if digest_quote(quote)? != quote.quote_id
+            || quote.network_hex != hex::encode(self.context.network)
+            || quote.config_hex != hex::encode(self.context.config)
+            || quote.profile_hex != hex::encode(self.context.profile)
+            || quote.genesis_hex != hex::encode(self.context.genesis)
+            || view.context().network != self.context.network
+            || view.context().config != self.context.config
+            || view.context().profile != self.context.profile
+            || view.genesis_hash() != self.context.genesis
+        {
+            return Err(WalletError::Network);
+        }
+        Ok(operation)
     }
     pub(crate) fn activity(
         &self,
@@ -1019,7 +537,9 @@ impl ContactRuntime {
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: outbox.map(|o| hex::encode(o.tx)),
             root_hex: operation.quote.root_hex.clone(),
+            asset_hex: operation.quote.asset_hex.clone(),
             amount: operation.quote.amount,
+            fee: Some(operation.quote.fee),
             request_id: operation.quote.request_id.clone(),
             financial,
             delivery: if protected {

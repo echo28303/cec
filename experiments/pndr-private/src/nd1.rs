@@ -1,7 +1,7 @@
 //! S16 isolated ND1 HPKE worker. Holds only a scoped delivery key and context.
 //! No viewing/spending key, wallet/store path, or accepted-history capability.
 use cec_crypto::pndr_nd1 as codec;
-pub use cec_crypto::pndr_nd1::{Context, Package, Purpose, Reference};
+pub use cec_crypto::pndr_nd1::{Association, Context, KeyPurpose, Payload, Purpose};
 use hpke::{
     Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
     kem::XWing,
@@ -59,7 +59,7 @@ pub fn seal(public_key: &[u8], plaintext: &[u8], context: &Context) -> Result<Ve
         public_key,
         plaintext,
         context,
-        codec::EnvelopePolicy::Legacy,
+        codec::EnvelopePolicy::Current,
     )
 }
 pub fn seal_with_policy(
@@ -68,6 +68,7 @@ pub fn seal_with_policy(
     context: &Context,
     policy: codec::EnvelopePolicy,
 ) -> Result<Vec<u8>> {
+    codec::check_seal_key(context, public_key, plaintext).map_err(|_| Error::Key)?;
     let padded = policy
         .encode_plaintext(plaintext, context)
         .map_err(|_| Error::Codec)?;
@@ -109,6 +110,30 @@ pub fn open(key: &DeliveryKey, frame: &[u8], context: &Context) -> Result<Zeroiz
         .map_err(|_| Error::Codec)?;
     Ok(Zeroizing::new(raw.to_vec()))
 }
+fn open_worker_output(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let request = codec::OpenRequest::decode(raw).map_err(|_| Error::Input)?;
+    let key = DeliveryKey::from_seed(*request.seed)?;
+    let key_id = codec::key_id(key.public_key()).map_err(|_| Error::Key)?;
+    let expected = match request.context.purpose() {
+        Purpose::Delivery => request.grant.delivery_key,
+        Purpose::Recovery => request.grant.recovery_key,
+    };
+    let binding = codec::request_binding(raw);
+    if key_id != expected {
+        return Ok(codec::encode_refusal(binding));
+    }
+    match open(&key, &request.frame, &request.context) {
+        Ok(plain) => {
+            let payload = Payload::decode(&plain).map_err(|_| Error::Codec)?;
+            if payload.association != request.grant {
+                return Ok(codec::encode_refusal(binding));
+            }
+            codec::encode_response(binding, &plain).map_err(|_| Error::Codec)
+        }
+        Err(Error::Authentication) => Ok(codec::encode_refusal(binding)),
+        Err(error) => Err(error),
+    }
+}
 pub fn run_worker() -> Result<()> {
     let mut raw = Zeroizing::new(Vec::new());
     std::io::stdin()
@@ -118,14 +143,7 @@ pub fn run_worker() -> Result<()> {
     if raw.len() > codec::INPUT_CAP {
         return Err(Error::Input);
     }
-    let request = codec::OpenRequest::decode(&raw).map_err(|_| Error::Input)?;
-    let key = DeliveryKey::from_seed(*request.seed)?;
-    let binding = codec::request_binding(&raw);
-    let response = match open(&key, &request.frame, &request.context) {
-        Ok(plain) => codec::encode_response(binding, &plain).map_err(|_| Error::Codec)?,
-        Err(Error::Authentication) => codec::encode_refusal(binding),
-        Err(error) => return Err(error),
-    };
+    let response = open_worker_output(&raw)?;
     std::io::stdout()
         .write_all(&response)
         .map_err(|_| Error::Io)?;
@@ -178,7 +196,7 @@ pub fn run_fixture() -> Result<()> {
     std::io::stdout().flush().map_err(|_| Error::Io)
 }
 fn fixture_output(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if raw.len() > codec::INPUT_CAP || raw.get(..9) != Some(b"PNDRND1F\x01") {
+    if raw.len() > codec::INPUT_CAP || raw.get(..9) != Some(b"PNDRNAMF\x01") {
         return Err(Error::Input);
     }
     let op = *raw.get(9).ok_or(Error::Input)?;
@@ -219,488 +237,201 @@ fn fixture_output(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cec_crypto::{FullViewingKey, Scope, SpendingKey, pndr_private as native};
-
-    fn package() -> Package {
-        let key =
-            Option::<SpendingKey>::from(SpendingKey::from_bytes([7; 32])).expect("ND1_TEST_KEY");
-        let address = FullViewingKey::from(&key).address_at(0_u32, Scope::External);
-        let opening = (0..=255)
-            .find_map(|n| {
-                let opening = native::Opening {
-                    version: 3,
-                    cmx: [0; 32],
-                    address: address.to_raw_address_bytes(),
-                    value: 1000,
-                    rho: [0; 32],
-                    rseed: [n; 32],
-                    memo: [0; 512],
-                };
-                native::canonical_opening(&opening).ok().map(|_| opening)
-            })
-            .expect("ND1_CANONICAL_OPENING");
-        Package {
-            role: 1,
-            eid: [2; 32],
-            slot: 0,
-            generation: 1,
-            opening,
-        }
+    fn field(n: u8) -> codec::FieldBytes {
+        let mut bytes = [0; 32];
+        bytes[0] = n;
+        codec::FieldBytes::new(bytes).unwrap()
     }
     fn context(purpose: Purpose, role: u8, generation: u64) -> Context {
         Context::new(
             [1; 32], [2; 32], [3; 32], [4; 32], purpose, role, generation,
         )
-        .expect("ND1_TEST_CONTEXT")
+        .unwrap()
+    }
+    fn payload(delivery: &DeliveryKey, recovery: &DeliveryKey, purpose: Purpose) -> Payload {
+        Payload {
+            context: [8; 32],
+            transaction: [9; 32],
+            output_index: 6,
+            opening: codec::Opening {
+                asset: [7; 32],
+                amount: 17,
+                owner: field(11),
+                rho: field(13),
+            },
+            association: Association {
+                recipient: field(11).bytes(),
+                delivery_key: codec::key_id(delivery.public_key()).unwrap(),
+                recovery_key: codec::key_id(recovery.public_key()).unwrap(),
+                generation: 1,
+                purpose: purpose.key_purpose(),
+            },
+        }
     }
     #[test]
-    fn s24_policy_codec_and_hpke() {
-        use codec::EnvelopePolicy::{Legacy, PaddedV2};
-        let key = DeliveryKey::generate().expect("S24_KEY");
-        let package = package().encode().expect("S24_PACKAGE");
-        let reference = Reference {
-            tid: [8; 32],
-            eid: [2; 32],
-            slot: 0,
-        }
-        .encode()
-        .expect("S24_REFERENCE");
-        for (purpose, plain) in [
-            (Purpose::Note, package),
-            (Purpose::LaterReference, reference),
-        ] {
-            let c = context(purpose, 1, 1);
-            for policy in [Legacy, PaddedV2] {
-                let request = codec::SealRequest {
-                    association: [3; 32],
-                    context: c.clone(),
-                    public_key: key.public_key().try_into().unwrap(),
-                    plaintext: plain.clone(),
-                }
-                .encode_for_policy(policy)
-                .unwrap();
-                let response = seal_worker_output(&request).expect("S24_SEAL_WORKER");
-                let binding = codec::request_binding(&request);
-                let frame = codec::decode_seal_response_for_policy(&response, &binding, &c, policy)
-                    .unwrap();
-                assert_eq!(frame.len(), policy.frame_len(purpose));
-                assert!(open(&key, frame, &c).unwrap().as_slice() == plain.as_slice());
-                let other = if policy == Legacy { PaddedV2 } else { Legacy };
-                assert!(
-                    codec::decode_seal_response_for_policy(&response, &binding, &c, other).is_err()
-                );
-                let open_request = codec::OpenRequest {
-                    association: [1; 32],
-                    context: c.clone(),
-                    seed: Zeroizing::new(*key.seed()),
-                    frame: frame.to_vec(),
-                }
-                .encode()
-                .unwrap();
-                assert!(codec::OpenRequest::decode(&open_request).is_ok());
-                for n in [0, 15, codec::HEADER_LEN, frame.len() - 1] {
-                    assert!(codec::parse_frame(&frame[..n], purpose).is_err());
-                }
-                let mut extra = frame.to_vec();
-                extra.push(0);
-                assert!(codec::parse_frame(&extra, purpose).is_err());
-                let mut over = frame.to_vec();
-                over[18..22].copy_from_slice(&u32::MAX.to_be_bytes());
-                assert!(codec::parse_frame(&over, purpose).is_err());
-                let mut bad = frame.to_vec();
-                *bad.last_mut().unwrap() ^= 1;
-                assert!(matches!(open(&key, &bad, &c), Err(Error::Authentication)));
-                assert!(open(&key, frame, &context(purpose, 1, 2)).is_err());
-                if policy == PaddedV2 {
-                    assert!(codec::SealRequest::decode(&request).is_err());
-                    let mut inner = policy.encode_plaintext(&plain, &c).unwrap();
-                    inner[..4].copy_from_slice(&u32::MAX.to_be_bytes());
-                    assert!(policy.decode_plaintext(&inner, &c).is_err());
-                    let mut inner = policy.encode_plaintext(&plain, &c).unwrap();
-                    *inner.last_mut().unwrap() = 1;
-                    assert!(policy.decode_plaintext(&inner, &c).is_err());
-                    for n in [0, 4, inner.len() - 1] {
-                        assert!(policy.decode_plaintext(&inner[..n], &c).is_err());
-                    }
-                    inner.push(0);
-                    assert!(policy.decode_plaintext(&inner, &c).is_err());
-                }
+    fn final_payload_current_frame_and_authenticated_context() {
+        let delivery = DeliveryKey::generate().unwrap();
+        let recovery = DeliveryKey::generate().unwrap();
+        for purpose in [Purpose::Delivery, Purpose::Recovery] {
+            let c = context(purpose, 2, 1);
+            let p = payload(&delivery, &recovery, purpose);
+            let plain = p.encode().unwrap();
+            let key = if purpose == Purpose::Delivery {
+                &delivery
+            } else {
+                &recovery
+            };
+            let frame = seal(key.public_key(), &plain, &c).unwrap();
+            assert_eq!(frame.len(), codec::NOTE_FRAME_LEN);
+            assert_eq!(open(key, &frame, &c).unwrap().as_slice(), plain.as_slice());
+            assert_ne!(seal(key.public_key(), &plain, &c).unwrap(), frame);
+            let restored = DeliveryKey::from_seed(*key.seed()).unwrap();
+            assert_eq!(
+                open(&restored, &frame, &c).unwrap().as_slice(),
+                plain.as_slice()
+            );
+            let wrong = DeliveryKey::generate().unwrap();
+            assert!(matches!(
+                open(&wrong, &frame, &c),
+                Err(Error::Authentication)
+            ));
+            for i in 0..4 {
+                let mut encoded = c.encode();
+                encoded[18 + 32 * i] ^= 1;
+                let foreign = Context::decode(&encoded).unwrap();
+                assert!(matches!(
+                    open(key, &frame, &foreign),
+                    Err(Error::Authentication)
+                ));
             }
+            assert!(open(key, &frame, &context(purpose, 1, 1)).is_err());
+            assert!(open(key, &frame, &context(purpose, 2, 2)).is_err());
+            let other = if purpose == Purpose::Delivery {
+                Purpose::Recovery
+            } else {
+                Purpose::Delivery
+            };
+            assert!(open(key, &frame, &context(other, 2, 1)).is_err());
+            let mut corrupt = frame.clone();
+            *corrupt.last_mut().unwrap() ^= 1;
+            assert!(matches!(
+                open(key, &corrupt, &c),
+                Err(Error::Authentication)
+            ));
+            for n in [0, 15, codec::HEADER_LEN, frame.len() - 1] {
+                assert!(codec::parse_frame(&frame[..n], purpose).is_err());
+            }
+            let mut old = frame.clone();
+            old[..8].copy_from_slice(b"PNDRND1E");
+            assert!(codec::parse_frame(&old, purpose).is_err());
+            let mut padded = codec::EnvelopePolicy::Current
+                .encode_plaintext(&plain, &c)
+                .unwrap();
+            *padded.last_mut().unwrap() = 1;
+            assert!(
+                codec::EnvelopePolicy::Current
+                    .decode_plaintext(&padded, &c)
+                    .is_err()
+            );
         }
     }
-
-    /// One actual funded provider/retrieval composition. Executable pin and
-    /// private capture are supplied by the primary; no financial keys or proofs.
     #[test]
-    #[ignore = "requires pinned S24 mailbox test and private capture"]
-    fn s24_service_roundtrip() {
-        use crate::authority_vault::{Enrollment, OwnerDataPurpose, Route, SoftwareBackend};
-        use std::{
-            fs,
-            io::Write,
-            os::unix::fs::{MetadataExt, OpenOptionsExt},
-            process::{Command, Stdio},
-        };
-        let root = std::path::PathBuf::from(std::env::var_os("PNDR_S24_ROOT").expect("S24_ROOT"));
-        let meta = fs::symlink_metadata(&root).unwrap();
-        assert!(
-            meta.is_dir()
-                && !meta.file_type().is_symlink()
-                && meta.mode() & 0o777 == 0o700
-                && meta.uid() == unsafe { libc::geteuid() }
-        );
-        let write = |name: &str, bytes: &[u8]| {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(root.join(name))
-                .unwrap();
-            f.write_all(bytes).unwrap();
-        };
-        let key = DeliveryKey::generate().unwrap();
-        let note = package().encode().unwrap();
-        let reference = Reference {
-            tid: [8; 32],
-            eid: [2; 32],
-            slot: 0,
-        }
-        .encode()
-        .unwrap();
-        let mut frames = Vec::new();
-        let mut legacy = Vec::new();
-        for (purpose, plain) in [
-            (Purpose::Note, &note),
-            (Purpose::LaterReference, &reference),
-        ] {
+    fn worker_roles_bind_exact_request_and_actual_key_purpose() {
+        let delivery = DeliveryKey::generate().unwrap();
+        let recovery = DeliveryKey::generate().unwrap();
+        for purpose in [Purpose::Delivery, Purpose::Recovery] {
             let c = context(purpose, 1, 1);
-            let request = codec::SealRequest {
+            let p = payload(&delivery, &recovery, purpose);
+            let plain = p.encode().unwrap();
+            let key = if purpose == Purpose::Delivery {
+                &delivery
+            } else {
+                &recovery
+            };
+            let seal_request = codec::SealRequest {
                 association: [3; 32],
                 context: c.clone(),
                 public_key: key.public_key().try_into().unwrap(),
                 plaintext: plain.clone(),
             }
-            .encode_for_policy(codec::EnvelopePolicy::PaddedV2)
+            .encode()
             .unwrap();
-            let response = seal_worker_output(&request).unwrap();
-            frames.push(
-                codec::decode_seal_response_for_policy(
-                    &response,
-                    &codec::request_binding(&request),
-                    &c,
-                    codec::EnvelopePolicy::PaddedV2,
-                )
-                .unwrap()
-                .to_vec(),
-            );
-            legacy.push(seal(key.public_key(), plain, &c).unwrap().len());
-        }
-        let mut ids = [[0; 32]; 5];
-        for id in &mut ids {
-            getrandom::fill(id).unwrap();
-        }
-        let backend = SoftwareBackend::enroll(
-            Enrollment {
-                network: ids[0],
-                config: ids[1],
-                profile: ids[2],
-                genesis: ids[3],
-                vault: ids[4],
-            },
-            Route::Recovery,
-        )
-        .unwrap();
-        let mut recovery = Zeroizing::new(vec![0; 2048]);
-        getrandom::fill(&mut recovery).unwrap();
-        frames.push(
-            backend
-                .seal_owner_data(OwnerDataPurpose::DeliveryLineage, 0, &recovery)
-                .unwrap(),
-        );
-        for (i, frame) in frames.iter().enumerate() {
-            write(&format!("object{i}"), frame);
-        }
-        let executable =
-            std::path::PathBuf::from(std::env::var_os("PNDR_S24_MAILBOX").expect("S24_EXECUTABLE"));
-        let meta = fs::symlink_metadata(&executable).unwrap();
-        assert!(meta.is_file() && !meta.file_type().is_symlink() && meta.mode() & 0o777 == 0o500);
-        // The caller publishes/verifies this immutable object via cec_artifacts.
-        let capture = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(root.join("service.log"))
-            .unwrap();
-        let status = Command::new(executable)
-            .args([
-                "s24_metadata_tests::s24_service",
-                "--exact",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .stdin(Stdio::null())
-            .stdout(capture.try_clone().unwrap())
-            .stderr(capture)
-            .status()
-            .unwrap();
-        write("service-exit", format!("{:?}\n", status.code()).as_bytes());
-        assert!(status.success(), "S24_SERVICE_CHILD_FAILED");
-        for (i, (purpose, plain)) in [
-            (Purpose::Note, &note),
-            (Purpose::LaterReference, &reference),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let received = fs::read(root.join(format!("received{i}"))).unwrap();
-            assert!(received == frames[i], "S24_RETAINED_CIPHERTEXT");
-            let c = context(purpose, 1, 1);
+            let sealed = seal_worker_output(&seal_request).unwrap();
+            let binding = codec::request_binding(&seal_request);
+            let frame = codec::decode_seal_response(&sealed, &binding, &c).unwrap();
+            assert!(codec::decode_seal_response(&sealed, &[4; 32], &c).is_err());
+            assert!(codec::OpenRequest::decode(&seal_request).is_err());
             let request = codec::OpenRequest {
-                association: [1; 32],
+                association: [5; 32],
                 context: c.clone(),
                 seed: Zeroizing::new(*key.seed()),
-                frame: received,
-            }
-            .encode()
-            .unwrap();
-            let decoded = codec::OpenRequest::decode(&request).unwrap();
-            assert!(
-                open(&key, &decoded.frame, &decoded.context)
-                    .unwrap()
-                    .as_slice()
-                    == plain.as_slice()
-            );
-        }
-        let received = fs::read(root.join("received2")).unwrap();
-        assert!(received == frames[2]);
-        assert!(
-            backend
-                .open_owner_data(OwnerDataPurpose::DeliveryLineage, 0, &received)
-                .unwrap()
-                .as_slice()
-                == recovery.as_slice()
-        );
-        write("envelope-sizes",format!("legacy_note={} legacy_reference={} padded_note={} padded_reference={} recovery_unchanged={}\n",legacy[0],legacy[1],frames[0].len(),frames[1].len(),frames[2].len()).as_bytes());
-        println!("S24_ENCRYPTED_ROUNDTRIP_PASS objects=3");
-    }
-
-    #[test]
-    fn canonical_codec_and_frame_controls() {
-        let p = package();
-        let bytes = p.encode().expect("ND1_TEST_PACKAGE");
-        assert_eq!(bytes.len(), codec::PACKAGE_LEN);
-        assert!(Package::decode(&bytes).is_ok());
-        for n in [0, 14, 716] {
-            assert!(Package::decode(&bytes[..n]).is_err());
-        }
-        let mut extra = bytes.to_vec();
-        extra.push(0);
-        assert!(Package::decode(&extra).is_err());
-        for (offset, value) in [(14, 2), (15, 0), (48, 2), (49, 2)] {
-            let mut changed = bytes.to_vec();
-            changed[offset] = value;
-            assert!(Package::decode(&changed).is_err());
-        }
-        let mut changed = bytes.to_vec();
-        changed[50..58].fill(0);
-        assert!(Package::decode(&changed).is_err());
-        let key = DeliveryKey::generate().expect("ND1_TEST_DELIVERY_KEY");
-        let c = context(Purpose::Note, 1, 1);
-        let frame = seal(key.public_key(), &bytes, &c).expect("ND1_TEST_SEAL");
-        assert_eq!(frame.len(), codec::NOTE_FRAME_LEN);
-        assert!(codec::parse_frame(&frame, Purpose::Note).is_ok());
-        assert!(codec::parse_frame(&frame, Purpose::LaterReference).is_err());
-        for offset in [8, 9, 10, 12, 14, 16, 18] {
-            let mut changed = frame.clone();
-            changed[offset] ^= 0xff;
-            assert!(codec::parse_frame(&changed, Purpose::Note).is_err());
-        }
-        let mut changed = frame.clone();
-        changed[18..22].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(codec::parse_frame(&changed, Purpose::Note).is_err());
-        let reference = Reference {
-            tid: [8; 32],
-            eid: p.eid,
-            slot: p.slot,
-        }
-        .encode()
-        .expect("ND1_TEST_REFERENCE");
-        assert_eq!(reference.len(), 80);
-        let frame = seal(
-            key.public_key(),
-            &reference,
-            &context(Purpose::LaterReference, 1, 1),
-        )
-        .expect("ND1_TEST_REF_SEAL");
-        assert_eq!(frame.len(), codec::REFERENCE_FRAME_LEN);
-    }
-    #[test]
-    fn hpke_context_and_retained_generations() {
-        let p = package();
-        let bytes = p.encode().expect("ND1_TEST_PACKAGE");
-        let key = DeliveryKey::generate().expect("ND1_TEST_KEY");
-        let c = context(Purpose::Note, 1, 1);
-        let frame = seal(key.public_key(), &bytes, &c).expect("ND1_TEST_SEAL");
-        assert!(open(&key, &frame, &c).is_ok());
-        let wrong = DeliveryKey::generate().expect("ND1_TEST_KEY");
-        assert!(matches!(
-            open(&wrong, &frame, &c),
-            Err(Error::Authentication)
-        ));
-        let mut badtag = frame.clone();
-        *badtag.last_mut().expect("ND1_TEST_FRAME") ^= 1;
-        assert!(matches!(
-            open(&key, &badtag, &c),
-            Err(Error::Authentication)
-        ));
-        for field in 0..4 {
-            let mut info = c.encode();
-            info[18 + field * 32] ^= 1;
-            let foreign = Context::decode(&info).expect("ND1_TEST_FOREIGN");
-            assert!(matches!(
-                open(&key, &frame, &foreign),
-                Err(Error::Authentication)
-            ));
-        }
-        assert!(matches!(
-            open(&key, &frame, &context(Purpose::Note, 2, 1)),
-            Err(Error::Authentication)
-        ));
-        assert!(matches!(
-            open(&key, &frame, &context(Purpose::Note, 1, 2)),
-            Err(Error::Authentication)
-        ));
-        assert!(open(&key, &frame, &context(Purpose::LaterReference, 1, 1)).is_err());
-        let mut p2 = p.clone();
-        p2.generation = 2;
-        let c2 = context(Purpose::Note, 1, 2);
-        let b2 = p2.encode().expect("ND1_TEST_PACKAGE2");
-        let frame2 = seal(wrong.public_key(), &b2, &c2).expect("ND1_TEST_SEAL2");
-        assert!(open(&wrong, &frame2, &c2).is_ok());
-        let restored = DeliveryKey::from_seed(*key.seed()).expect("ND1_TEST_RESTORE");
-        assert!(open(&restored, &frame, &c).is_ok());
-        assert_ne!(
-            frame,
-            seal(key.public_key(), &bytes, &c).expect("ND1_TEST_REWRAP")
-        );
-    }
-    #[test]
-    fn response_binding_and_refusal_are_exact() {
-        let c = context(Purpose::LaterReference, 1, 1);
-        let plain = Reference {
-            tid: [8; 32],
-            eid: [9; 32],
-            slot: 1,
-        }
-        .encode()
-        .expect("ND1_TEST_REF");
-        let response = codec::encode_response([3; 32], &plain).expect("ND1_TEST_RESPONSE");
-        assert!(matches!(
-            codec::decode_response(&response, &[3; 32], &c),
-            Ok(codec::OpenResponse::Authenticated(_))
-        ));
-        assert!(codec::decode_response(&response, &[4; 32], &c).is_err());
-        for n in [0, 14, 45, response.len() - 1] {
-            assert!(codec::decode_response(&response[..n], &[3; 32], &c).is_err());
-        }
-        let mut extra = response.to_vec();
-        extra.push(0);
-        assert!(codec::decode_response(&extra, &[3; 32], &c).is_err());
-        let refused = codec::encode_refusal([3; 32]);
-        assert!(matches!(
-            codec::decode_response(&refused, &[3; 32], &c),
-            Ok(codec::OpenResponse::Refused)
-        ));
-        assert!(codec::decode_response(&refused, &[4; 32], &c).is_err());
-    }
-    #[test]
-    fn fixture_public_key_only_seal() {
-        let key = DeliveryKey::generate().expect("ND1_TEST_DELIVERY_KEY");
-        let package = package().encode().expect("ND1_TEST_PACKAGE");
-        let c = context(Purpose::Note, 1, 1);
-        // The request carries exactly public1216 + info156 + package717. No
-        // private key is passed into the fixture dispatch/seal operation.
-        let mut request = Zeroizing::new(b"PNDRND1F\x01\x03".to_vec());
-        request.extend(key.public_key());
-        request.extend(c.encode().as_slice());
-        request.extend(package.as_slice());
-        assert_eq!(request.len(), 2099);
-        let frame = fixture_output(&request).expect("ND1_TEST_PUBLIC_SEAL");
-        assert_eq!(frame.len(), codec::NOTE_FRAME_LEN);
-        assert!(open(&key, &frame, &c).is_ok());
-        assert!(fixture_output(&request[..request.len() - 1]).is_err());
-        request.push(0);
-        assert!(fixture_output(&request).is_err());
-    }
-    #[test]
-    fn seal_only_codec_worker_and_role_controls() {
-        let key = DeliveryKey::generate().expect("SEAL_TEST_KEY");
-        for (c, plain) in [
-            (
-                context(Purpose::Note, 1, 1),
-                package().encode().expect("SEAL_TEST_PACKAGE"),
-            ),
-            (
-                context(Purpose::LaterReference, 1, 1),
-                Reference {
-                    tid: [8; 32],
-                    eid: [9; 32],
-                    slot: 1,
-                }
-                .encode()
-                .expect("SEAL_TEST_REFERENCE"),
-            ),
-        ] {
-            let request = codec::SealRequest {
-                association: [3; 32],
-                context: c.clone(),
-                public_key: key.public_key().try_into().expect("SEAL_TEST_PUBLIC"),
-                plaintext: plain.clone(),
-            }
-            .encode()
-            .expect("SEAL_TEST_REQUEST");
-            let response = seal_worker_output(&request).expect("SEAL_TEST_WORKER");
-            let binding = codec::request_binding(&request);
-            let frame =
-                codec::decode_seal_response(&response, &binding, &c).expect("SEAL_TEST_RESPONSE");
-            let opened = open(&key, frame, &c).expect("SEAL_TEST_OPEN");
-            assert!(opened.as_slice() == plain.as_slice(), "SEAL_TEST_PLAINTEXT");
-            assert!(codec::decode_seal_response(&response, &[4; 32], &c).is_err());
-            assert!(codec::OpenRequest::decode(&request).is_err());
-            assert!(fixture_output(&request).is_err());
-            for n in [0, 14, 46, request.len() - 1] {
-                assert!(codec::SealRequest::decode(&request[..n]).is_err());
-            }
-            let mut extra = request.to_vec();
-            extra.push(0);
-            assert!(seal_worker_output(&extra).is_err());
-            for n in [0, 14, 46, response.len() - 1] {
-                assert!(codec::decode_seal_response(&response[..n], &binding, &c).is_err());
-            }
-            let mut extra = response.to_vec();
-            extra.push(0);
-            assert!(codec::decode_seal_response(&extra, &binding, &c).is_err());
-            let open_request = codec::OpenRequest {
-                association: [3; 32],
-                context: c.clone(),
-                seed: Zeroizing::new(*key.seed()),
+                grant: p.association.clone(),
                 frame: frame.to_vec(),
             }
             .encode()
-            .expect("SEAL_TEST_OPEN_REQUEST");
-            assert!(seal_worker_output(&open_request).is_err());
-            assert!(seal_worker_output(b"PNDRND1F\x01\x01").is_err());
-            let wrong = codec::SealRequest {
-                association: [3; 32],
-                context: context(c.purpose(), 2, 2),
-                public_key: key.public_key().try_into().expect("SEAL_TEST_PUBLIC"),
-                plaintext: plain,
+            .unwrap();
+            let opened = open_worker_output(&request).unwrap();
+            assert!(
+                matches!(codec::decode_response(&opened,&codec::request_binding(&request),&c),
+                Ok(codec::OpenResponse::Authenticated(bytes)) if bytes == plain.as_slice())
+            );
+            assert!(seal_worker_output(&request).is_err());
+            assert!(codec::decode_response(&opened, &[7; 32], &c).is_err());
+            let mut wrong = codec::OpenRequest::decode(&request).unwrap();
+            wrong.seed = Zeroizing::new(*DeliveryKey::generate().unwrap().seed());
+            assert!(matches!(
+                codec::decode_response(
+                    &open_worker_output(&wrong.encode().unwrap()).unwrap(),
+                    &codec::request_binding(&wrong.encode().unwrap()),
+                    &c
+                ),
+                Ok(codec::OpenResponse::Refused)
+            ));
+            wrong = codec::OpenRequest::decode(&request).unwrap();
+            wrong.grant.recipient = field(12).bytes();
+            assert!(matches!(
+                codec::decode_response(
+                    &open_worker_output(&wrong.encode().unwrap()).unwrap(),
+                    &codec::request_binding(&wrong.encode().unwrap()),
+                    &c
+                ),
+                Ok(codec::OpenResponse::Refused)
+            ));
+            for n in [0, 15, request.len() - 1] {
+                assert!(open_worker_output(&request[..n]).is_err());
             }
-            .encode();
-            if c.purpose() == Purpose::Note {
-                assert!(wrong.is_err());
-            }
+            let refusal = codec::encode_refusal([6; 32]);
+            assert!(matches!(
+                codec::decode_response(&refusal, &[6; 32], &c),
+                Ok(codec::OpenResponse::Refused)
+            ));
+            assert!(codec::decode_response(&refusal, &[7; 32], &c).is_err());
         }
+    }
+    #[test]
+    fn final_payload_parser_and_seal_only_fixture_refuse_old_grammar() {
+        let delivery = DeliveryKey::generate().unwrap();
+        let recovery = DeliveryKey::generate().unwrap();
+        let c = context(Purpose::Delivery, 1, 1);
+        let p = payload(&delivery, &recovery, Purpose::Delivery);
+        let plain = p.encode().unwrap();
+        assert_eq!(plain.len(), codec::PAYLOAD_LEN);
+        for n in [0, 14, plain.len() - 1] {
+            assert!(Payload::decode(&plain[..n]).is_err());
+        }
+        let mut extra = plain.to_vec();
+        extra.push(0);
+        assert!(Payload::decode(&extra).is_err());
+        assert!(Payload::decode(b"CEC-PNDR-ND1-P\x01").is_err());
+        let mut request = Zeroizing::new(b"PNDRNAMF\x01\x03".to_vec());
+        request.extend(delivery.public_key());
+        request.extend(c.encode().as_slice());
+        request.extend(plain.as_slice());
+        let frame = fixture_output(&request).unwrap();
+        assert_eq!(
+            open(&delivery, &frame, &c).unwrap().as_slice(),
+            plain.as_slice()
+        );
+        assert!(fixture_output(b"PNDRND1F\x01\x01").is_err());
     }
 }

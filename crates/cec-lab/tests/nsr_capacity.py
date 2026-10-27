@@ -92,35 +92,23 @@ class CapacityTests(unittest.TestCase):
             lab.capacity_report(self.plan, generated)
 
     def test_complete_1000_pair_plan_survives_reader(self):
-        self.plan["wallets"] = [{"name": f"S{index:04}", "allocations_atomic": ["100"]}
-                                for index in range(1000)] + [
-                               {"name": f"R{index:04}", "allocations_atomic": []}
-                                for index in range(1000)]
+        self.plan["wallets"] = [f"W{index:04}" for index in range(2000)]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "plan.json"
             path.write_bytes(lab.encoded(self.plan))
             observed = lab.read_json(path)
             self.assertEqual(len(observed["wallets"]), 2000)
-            self.assertEqual(sum(len(w["allocations_atomic"]) for w in observed["wallets"]), 1000)
+            self.assertEqual(len(set(observed["wallets"])), 2000)
             path.write_bytes(b" " * (lab.MAX_LOCAL_PLAN + 1))
             with self.assertRaisesRegex(lab.LabError, "JSON_INPUT_LIMIT"):
                 lab.read_json(path)
 
-    def test_generation_deadline_uses_complete_inventory_and_stays_finite(self):
-        self.assertEqual(lab.generation_deadline_seconds(self.plan), 900)
-        self.plan["wallets"] = [{"name": "sender", "allocations_atomic": ["100"] * 1000},
-                                {"name": "recipient", "allocations_atomic": []}]
-        self.assertEqual(lab.generation_deadline_seconds(self.plan), 6002)
-        self.plan["wallets"] = [{"name": f"W{index}", "allocations_atomic": ["100"]}
-                               for index in range(2048)]
-        self.assertEqual(lab.generation_deadline_seconds(self.plan), 14336)
-        self.assertLessEqual(lab.generation_deadline_seconds(self.plan), 18000)
-        self.plan["wallets"][0]["allocations_atomic"].append("100")
-        with self.assertRaisesRegex(lab.LabError, "GENERATION_ALLOCATION_BOUND"):
-            lab.generation_deadline_seconds(self.plan)
-        self.plan["wallets"][0]["allocations_atomic"].pop()
-        self.plan["wallets"].append({"name": "one-over", "allocations_atomic": []})
-        with self.assertRaisesRegex(lab.LabError, "GENERATION_WALLET_BOUND"):
+    def test_current_genesis_initialization_deadline_is_finite_and_does_not_pack_old_proofs(self):
+        self.assertEqual(lab.generation_deadline_seconds(self.plan), 180)
+        self.plan["wallets"]=[f"W{index}" for index in range(2048)]
+        self.assertEqual(lab.generation_deadline_seconds(self.plan), 180)
+        self.plan["wallets"].append("one-over")
+        with self.assertRaisesRegex(lab.LabError,"GENERATION_WALLET_BOUND"):
             lab.generation_deadline_seconds(self.plan)
 
     def test_initializer_threads_defaults_and_finite_exact_integer_bounds(self):
@@ -155,7 +143,7 @@ class CapacityTests(unittest.TestCase):
                 result = lab.generation_command("synthetic-generator", request, log, self.plan)
                 invocation = run.call_args
                 self.assertEqual(invocation.args[0], ["synthetic-generator", "__generate", str(request)])
-                self.assertEqual(invocation.kwargs["timeout"], 900)
+                self.assertEqual(invocation.kwargs["timeout"], 180)
                 self.assertEqual(invocation.kwargs["env"]["RAYON_NUM_THREADS"], "8")
                 self.assertEqual(result["configured_environment"], dict(RAYON_NUM_THREADS="8", GOMAXPROCS="8"))
                 self.plan["local"]["initializer_proof_threads"] = 32

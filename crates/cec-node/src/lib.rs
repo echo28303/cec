@@ -18,9 +18,6 @@ mod swap;
 mod work;
 
 #[cfg(test)]
-mod w08_gate;
-
-#[cfg(test)]
 mod low_disk_tests;
 #[cfg(test)]
 mod never_committed_root_tests;
@@ -99,15 +96,13 @@ impl Node {
     /// Parsing yields only an advisory root, never a verified-payment token.
     fn anchor_result<T>(&self, payment: &[u8], result: Result<T>) -> (Result<T>, Option<Id>) {
         let hint = if matches!(&result, Err(Code::UnknownAnchor)) {
-            self.writer
-                .crypto()
-                .selected_anchor_hint(
-                    payment,
-                    &self.genesis.ledger().payment_context(),
-                    &self.genesis.ledger().genesis_hash(),
-                    self.descriptor.payment_profile(),
-                )
+            cec_nam::operation::Candidate::decode(payment)
                 .ok()
+                .and_then(|candidate| {
+                    (candidate.body.context == *self.descriptor.nam_context()
+                        && matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer))
+                    .then(|| candidate.body.root.bytes())
+                })
         } else {
             None
         };
@@ -592,31 +587,15 @@ pub fn require_network_admission(descriptor: &NetworkDescriptor) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "pndr-ledger-candidate"))]
+#[cfg(test)]
 #[test]
-fn pndr_evaluation_descriptor_never_authorizes_node_consumers() {
-    let mut descriptor: Value = serde_json::from_slice(include_bytes!(
-        "../../../artifacts/ledger-vectors/network-descriptor.json"
-    ))
-    .unwrap();
-    descriptor["schema_version"] = "cec-network-descriptor-pndr-public-v1".into();
-    descriptor["profile_id_hex"] = hex::encode(cec_crypto::pndr_public::descriptor_id()).into();
-    descriptor["base_profile_id_hex"] = hex::encode(cec_crypto::reference_profile_id()).into();
-    descriptor["consensus_limits"]["max_transaction_bytes"] = cec_crypto::pndr_public::T_LEN.into();
-    let bytes = cec_core::cj::encode(&descriptor).unwrap();
-    assert!(NetworkDescriptor::parse(&bytes).is_err());
-    let evaluation = NetworkDescriptor::parse_pndr_evaluation(&bytes).unwrap();
-    // This is the exact production guard used before node startup, request
-    // dispatch, peer framing, queues, control work and API projections.
-    assert_eq!(
-        require_network_admission(&evaluation),
-        Err(Code::FastPathDisabled)
+fn predecessor_descriptors_and_private_lookup_routes_refuse() {
+    assert!(
+        NetworkDescriptor::parse(include_bytes!(
+            "../../../artifacts/ledger-vectors/network-descriptor.json"
+        ))
+        .is_err()
     );
-    let legacy = NetworkDescriptor::parse(include_bytes!(
-        "../../../artifacts/ledger-vectors/network-descriptor.json"
-    ))
-    .unwrap();
-    assert_eq!(require_network_admission(&legacy), Ok(()));
     // These unsupported routes are refused by the actual strict API parser,
     // before an operation or owned-note/ciphertext lookup can be constructed.
     for raw in [

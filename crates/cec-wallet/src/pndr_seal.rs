@@ -224,11 +224,10 @@ pub fn seal(
         plaintext,
         context,
         timeout,
-        codec::EnvelopePolicy::Legacy,
+        codec::EnvelopePolicy::Current,
     )
 }
-/// Prospective opt-in only, with a matching pinned worker and enrolled capacity.
-/// A refused profile is not retried as Legacy. Persist and retry the returned bytes.
+/// Persist and retry the exact bytes from the sole current envelope class.
 pub fn seal_with_policy(
     worker: &PinnedSealWorker,
     public_key: &[u8],
@@ -418,7 +417,7 @@ fn exchange(worker: &PinnedSealWorker, raw: &[u8], deadline: Instant) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cec_crypto::pndr_nd1::{Purpose, Reference};
+    use cec_crypto::pndr_nd1::{Association, KeyPurpose, Payload, Purpose};
     use std::{
         fs,
         os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -442,15 +441,32 @@ mod tests {
             [2; 32],
             [3; 32],
             [4; 32],
-            Purpose::LaterReference,
+            Purpose::Delivery,
             1,
             1,
         ));
+        let mut owner = [0; 32];
+        owner[0] = 11;
+        let mut rho = [0; 32];
+        rho[0] = 13;
         let plain = good(
-            Reference {
-                tid: [8; 32],
-                eid: [9; 32],
-                slot: 1,
+            Payload {
+                context: [8; 32],
+                transaction: [9; 32],
+                output_index: 6,
+                opening: codec::Opening {
+                    asset: [7; 32],
+                    amount: 17,
+                    owner: good(codec::FieldBytes::new(owner)),
+                    rho: good(codec::FieldBytes::new(rho)),
+                },
+                association: Association {
+                    recipient: owner,
+                    delivery_key: good(codec::key_id(&[0; codec::DELIVERY_PUBLIC_KEY_LEN])),
+                    recovery_key: [2; 32],
+                    generation: 1,
+                    purpose: KeyPurpose::Delivery,
+                },
             }
             .encode(),
         );
@@ -473,7 +489,7 @@ mod tests {
     fn control(root: &Path, name: &str, body: &str) -> PinnedSealWorker {
         let path = root.join(name);
         let script = format!(
-            "#!/usr/bin/python3\nimport sys,hashlib,struct,time,os\nq=sys.stdin.buffer.read(32769)\nf=b'PNDRND1E\\x01\\x00\\x64\\x7a\\x00\\x01\\x00\\x03'+struct.pack('>HI',1120,96)+bytes(1120+96)\nr=b'CEC-ND1-SEAL-R\\x01'+hashlib.sha256(q).digest()+struct.pack('>I',len(f))+f\n{body}\n"
+            "#!/usr/bin/python3\nimport sys,hashlib,struct,time,os\nq=sys.stdin.buffer.read(32769)\nf=b'PNDRNAME\\x01\\x00\\x64\\x7a\\x00\\x01\\x00\\x03'+struct.pack('>HI',1120,906)+bytes(1120+906)\nr=b'CEC-NAM-SEAL-R\\x01'+hashlib.sha256(q).digest()+struct.pack('>I',len(f))+f\n{body}\n"
         );
         let mut file = good(
             OpenOptions::new()
@@ -523,14 +539,18 @@ mod tests {
         let root = private_root();
         let (context, plain) = data();
         let public_key = [0; codec::DELIVERY_PUBLIC_KEY_LEN];
-        let worker = control(&root, "s24_legacy_only", "sys.stdout.buffer.write(r)");
+        let worker = control(
+            &root,
+            "old_frame",
+            "r=r.replace(b\'PNDRNAME\',b\'PNDRND1E\',1)\nsys.stdout.buffer.write(r)",
+        );
         let error = refused(seal_with_policy(
             &worker,
             &public_key,
             &plain,
             &context,
             Duration::from_secs(5),
-            codec::EnvelopePolicy::PaddedV2,
+            codec::EnvelopePolicy::Current,
         ));
         retain(&root, "downgrade", &error);
         assert_eq!(error.kind(), ErrorKind::Output);
@@ -539,7 +559,7 @@ mod tests {
         let worker = control(
             &root,
             "s24_matching",
-            "assert q[:15] == b'CEC-ND1-SEAL-Q\\x02'\nf=b'PNDRND1E\\x02\\x00\\x64\\x7a\\x00\\x01\\x00\\x03'+struct.pack('>HI',1120,906)+bytes(1120+906)\nr=b'CEC-ND1-SEAL-R\\x01'+hashlib.sha256(q).digest()+struct.pack('>I',len(f))+f\nsys.stdout.buffer.write(r)",
+            "assert q[:15] == b'CEC-NAM-SEAL-Q\\x01'\nf=b'PNDRNAME\\x01\\x00\\x64\\x7a\\x00\\x01\\x00\\x03'+struct.pack('>HI',1120,906)+bytes(1120+906)\nr=b'CEC-NAM-SEAL-R\\x01'+hashlib.sha256(q).digest()+struct.pack('>I',len(f))+f\nsys.stdout.buffer.write(r)",
         );
         let token = good(seal_with_policy(
             &worker,
@@ -547,7 +567,7 @@ mod tests {
             &plain,
             &context,
             Duration::from_secs(5),
-            codec::EnvelopePolicy::PaddedV2,
+            codec::EnvelopePolicy::Current,
         ));
         assert_eq!(token.frame().len(), codec::PADDED_FRAME_LEN);
         assert_eq!(token.child_exit_code(), 0);
@@ -571,7 +591,7 @@ mod tests {
         ));
         assert_eq!(token.child_exit_code(), 0);
         assert!(token.child_signal().is_none());
-        assert_eq!(token.frame().len(), codec::REFERENCE_FRAME_LEN);
+        assert_eq!(token.frame().len(), codec::NOTE_FRAME_LEN);
         assert!(token.context() == &context);
         for (name, body, kind, timeout) in [
             ("empty", "pass", ErrorKind::Output, 5000),
@@ -728,13 +748,23 @@ mod tests {
         ));
         let generated = good(exchange(
             &fixture,
-            b"PNDRND1F\x01\x01",
+            b"PNDRNAMF\x01\x01",
             Instant::now() + Duration::from_secs(5),
         ));
         let generated = generated.stdout;
         assert_eq!(generated.len(), 32 + codec::DELIVERY_PUBLIC_KEY_LEN);
         let seed = good(generated[..32].try_into());
+        let recovered = good(exchange(
+            &fixture,
+            b"PNDRNAMF\x01\x01",
+            Instant::now() + Duration::from_secs(5),
+        ));
         let (context, plain) = data();
+        let mut payload = good(Payload::decode(&plain));
+        payload.association.delivery_key = good(codec::key_id(&generated[32..]));
+        payload.association.recovery_key = good(codec::key_id(&recovered.stdout[32..]));
+        let association = payload.association.clone();
+        let plain = good(payload.encode());
         let sealed = good(seal(
             &worker,
             &generated[32..],
@@ -742,7 +772,7 @@ mod tests {
             &context,
             Duration::from_secs(5),
         ));
-        let grant = DeliveryGrant::new(seed, context.clone());
+        let grant = DeliveryGrant::new(seed, context.clone(), association);
         let opened = good(crate::pndr_envelope::open(
             &opener,
             &grant,

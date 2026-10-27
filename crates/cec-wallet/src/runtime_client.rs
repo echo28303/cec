@@ -39,7 +39,6 @@ pub enum ClientError {
     UnknownQueryOriginal,
     Deferred,
     RuntimeRefused,
-    NotPrepared,
     PublicLimit,
     PublicBudget,
 }
@@ -57,7 +56,6 @@ impl std::fmt::Display for ClientError {
             Self::UnknownQueryOriginal => "RUNTIME_CLIENT_UNKNOWN_QUERY_ORIGINAL_COMMAND",
             Self::Deferred => "RUNTIME_CLIENT_DEFERRED",
             Self::RuntimeRefused => "RUNTIME_CLIENT_RUNTIME_REFUSED",
-            Self::NotPrepared => "RUNTIME_CLIENT_PROOF_NOT_HELD",
             Self::PublicLimit => "RUNTIME_CLIENT_PUBLIC_STORAGE_LIMIT",
             Self::PublicBudget => "RUNTIME_CLIENT_PUBLIC_STORAGE_AUTHORITY",
         })
@@ -668,14 +666,6 @@ impl RuntimeClient {
         }
     }
 
-    pub fn retain_send(&self, address: String, amount: u64) -> Result<RetainedCommand> {
-        self.retain(TypedRuntimeCommand::Send {
-            command_id: random_id()?,
-            address,
-            amount,
-        })
-    }
-
     /// Read/verify/quote owner-private data. Spending confirmations and request
     /// creation first use the durable retention methods below. Discovery is
     /// asynchronous: use discover_contact_payments to observe its real admission
@@ -688,6 +678,7 @@ impl RuntimeClient {
         if matches!(
             operation,
             crate::pndr_api::Command::Confirm { .. }
+                | crate::pndr_api::Command::Continue { .. }
                 | crate::pndr_api::Command::CreateRequest { .. }
                 | crate::pndr_api::Command::Discover { .. }
         ) {
@@ -740,6 +731,62 @@ impl RuntimeClient {
         })
     }
 
+    /// One explicit continuation of the original attempted approval. This does
+    /// not redeliver Confirm, renew its quote, or create another local action.
+    /// After any missing reply, query_original observes this same operation.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn continue_original_contact_payment(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<RuntimeResponse> {
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let approval = &current.record.request.command;
+        let TypedRuntimeCommand::ContactPayment {
+            operation: original @ crate::pndr_api::Command::Confirm { command_id, .. },
+        } = approval
+        else {
+            return Err(ClientError::Invalid);
+        };
+        if command_id != current.local_request_id() {
+            return Err(ClientError::Context);
+        }
+        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+            &self.receipt_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?)
+        .map_err(|_| ClientError::Invalid)?;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != current.local_request_id()
+            || receipt.request_sha256_hex != current.request_sha256_hex()
+        {
+            return Err(ClientError::Context);
+        }
+        let response = runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Continue {
+                    command_id: command_id.clone(),
+                },
+            },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        if response
+            .contact_payment
+            .as_ref()
+            .is_some_and(|operation| !operation.valid_for(original))
+            || matches!(
+                response.status,
+                ResponseStatus::Accepted | ResponseStatus::Observed
+            ) && response.contact_payment.is_none()
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(response)
+    }
+
     #[cfg(feature = "pndr-send-candidate")]
     pub fn new_contact_command_id(&self) -> Result<String> {
         random_id()
@@ -750,6 +797,7 @@ impl RuntimeClient {
         &self,
         command_id: String,
         root_hex: String,
+        asset_hex: String,
         amount: u64,
         memo: String,
         valid_until: u64,
@@ -758,6 +806,7 @@ impl RuntimeClient {
             operation: crate::pndr_api::Command::CreateRequest {
                 command_id,
                 root_hex,
+                asset_hex,
                 amount,
                 memo,
                 valid_until,
@@ -835,20 +884,7 @@ impl RuntimeClient {
             _ => Err(ClientError::RuntimeRefused),
         }
     }
-    pub fn prepare_send(&self, address: String, amount: u64) -> Result<RetainedCommand> {
-        self.retain(TypedRuntimeCommand::Prepare {
-            command_id: random_id()?,
-            address,
-            amount,
-        })
-    }
-    /// Targets the exact original durable intent/outbox. No bytes are prepared,
-    /// reconstructed, signed or submitted by this client.
-    pub fn release_prepared(&self, command_id: &str) -> Result<RetainedCommand> {
-        self.retain(TypedRuntimeCommand::Release {
-            command_id: command_id.into(),
-        })
-    }
+
     pub fn recover(&self, original_tx_id_hex: &str) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::Recover {
             command_id: random_id()?,
@@ -956,10 +992,9 @@ mod tests {
         }
     }
     fn command() -> TypedRuntimeCommand {
-        TypedRuntimeCommand::Send {
+        TypedRuntimeCommand::Recover {
             command_id: "01".repeat(16),
-            address: "transport-only-test-data".into(),
-            amount: 1,
+            original_tx_id_hex: "11".repeat(32),
         }
     }
 
@@ -978,9 +1013,9 @@ mod tests {
             config_hex: "66".repeat(32),
             profile_hex: "77".repeat(32),
             genesis_hex: "88".repeat(32),
+            asset_hex: "aa".repeat(32),
             amount: 10,
             fee: 1,
-            total_debit: 11,
             memo: "private".into(),
             request_id: Some("99".repeat(32)),
             valid_until: 100,
@@ -1009,6 +1044,91 @@ mod tests {
             reopened.load(&id).unwrap().request_sha256_hex(),
             first.request_sha256_hex()
         );
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn continuation_requires_original_attempt_and_sends_only_original_id_once() {
+        use crate::pndr_api::{Command, Quote, ServiceAllowance};
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let quote = Quote {
+            quote_id: "11".repeat(32),
+            root_hex: "22".repeat(32),
+            bundle_id_hex: "33".repeat(32),
+            policy_commitment_hex: "44".repeat(32),
+            network_hex: "55".repeat(32),
+            config_hex: "66".repeat(32),
+            profile_hex: "77".repeat(32),
+            genesis_hex: "88".repeat(32),
+            asset_hex: "aa".repeat(32),
+            amount: 200,
+            fee: 7,
+            memo: "original approval".into(),
+            request_id: None,
+            valid_until: 1,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        let id = "ab".repeat(16);
+        let retained = client
+            .retain_contact_confirmation(id.clone(), quote)
+            .unwrap();
+        assert!(client.continue_original_contact_payment(&retained).is_err());
+        let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+        let receipt_before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor_id = id.clone();
+        let actor = std::thread::spawn(move || {
+            let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(message.command,
+                TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Continue { command_id },
+                } if command_id == actor_id));
+            let mut response = RuntimeResponse::new(ResponseStatus::Unknown);
+            response.command_id = Some(actor_id);
+            message.reply.send(response).unwrap();
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        let reopened = fixture.client();
+        let same = reopened.load(&id).unwrap();
+        assert!(
+            reopened
+                .continue_original_contact_payment(&same)
+                .unwrap()
+                .status
+                == ResponseStatus::Unknown
+        );
+        actor.join().unwrap();
+        assert!(matches!(
+            reopened.deliver_once(&same),
+            Err(ClientError::AlreadyAttempted)
+        ));
+        assert_eq!(
+            fs::read(reopened.request_file(&same).unwrap()).unwrap(),
+            request_before
+        );
+        assert_eq!(
+            fs::read(reopened.receipt_file(&same).unwrap()).unwrap(),
+            receipt_before
+        );
+        let unrelated = reopened.retain(command()).unwrap();
+        assert!(matches!(
+            reopened.continue_original_contact_payment(&unrelated),
+            Err(ClientError::Invalid)
+        ));
+        let mut changed = same;
+        changed.record.request_sha256_hex = "ff".repeat(32);
+        assert!(matches!(
+            reopened.continue_original_contact_payment(&changed),
+            Err(ClientError::Context)
+        ));
     }
 
     fn public_budget(
@@ -1313,8 +1433,11 @@ mod tests {
             &read_private_file(&path, RECORD_BYTES).expect("private request"),
         )
         .expect("record schema");
-        if let TypedRuntimeCommand::Send { amount, .. } = &mut record.request.command {
-            *amount = 2;
+        if let TypedRuntimeCommand::Recover {
+            original_tx_id_hex, ..
+        } = &mut record.request.command
+        {
+            *original_tx_id_hex = "22".repeat(32);
         }
         assert!(fs::write(&path, encode(&record).expect("test corruption")).is_ok());
         assert!(matches!(
@@ -1367,42 +1490,6 @@ mod tests {
             Err(ClientError::Invalid)
         ));
         assert!(actor.join().is_ok());
-    }
-
-    #[test]
-    fn prepare_release_use_same_intent_and_wait_has_finite_budget() {
-        let fixture = Fixture::new();
-        let client = fixture.client();
-        let prepared = client
-            .prepare_send("transport-only-test-data".into(), 1)
-            .expect("retained prepare data");
-        let release = client
-            .release_prepared(prepared.command_id().expect("intent id"))
-            .expect("retained release data");
-        assert_eq!(prepared.command_id(), release.command_id());
-        assert_ne!(prepared.local_request_id(), release.local_request_id());
-        assert!(matches!(
-            client.wait_prepared(
-                &prepared,
-                QueryBudget {
-                    timeout: Duration::ZERO,
-                    interval: Duration::from_millis(10),
-                    max_queries: 1
-                }
-            ),
-            Err(ClientError::Invalid)
-        ));
-        assert!(matches!(
-            client.wait_prepared(
-                &prepared,
-                QueryBudget {
-                    timeout: Duration::from_secs(1),
-                    interval: Duration::from_millis(10),
-                    max_queries: 1
-                }
-            ),
-            Err(ClientError::UnknownQueryOriginal)
-        ));
     }
 
     #[test]
@@ -1622,63 +1709,5 @@ mod tests {
             Err(ClientError::Deferred)
         ));
         assert!(peer.join().is_ok());
-    }
-}
-
-/// An operator's finite query budget, independent of wallet history lifetime.
-pub struct QueryBudget {
-    pub timeout: Duration,
-    pub interval: Duration,
-    pub max_queries: u32,
-}
-impl RuntimeClient {
-    pub fn wait_prepared(
-        &self,
-        retained: &RetainedCommand,
-        budget: QueryBudget,
-    ) -> Result<RuntimeResponse> {
-        if !matches!(
-            retained.record.request.command,
-            TypedRuntimeCommand::Prepare { .. }
-        ) || budget.timeout.is_zero()
-            || budget.timeout > Duration::from_secs(7200)
-            || budget.interval < Duration::from_millis(10)
-            || budget.interval > Duration::from_secs(2)
-            || budget.max_queries == 0
-            || budget.max_queries > 8192
-        {
-            return Err(ClientError::Invalid);
-        }
-        let deadline = Instant::now() + budget.timeout;
-        for _ in 0..budget.max_queries {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let response = self.query_original(retained)?;
-            if Instant::now() >= deadline {
-                return Err(ClientError::UnknownQueryOriginal);
-            }
-            if matches!(response.status, ResponseStatus::Refused) {
-                return Err(ClientError::RuntimeRefused);
-            }
-            match response.command_progress {
-                Some(CommandProgress::ProvedHeld)
-                    if matches!(response.status, ResponseStatus::Observed) =>
-                {
-                    return Ok(response);
-                }
-                Some(
-                    CommandProgress::Released
-                    | CommandProgress::AuthenticatedFinal
-                    | CommandProgress::CheckpointIncluded
-                    | CommandProgress::Spendable,
-                ) => return Err(ClientError::NotPrepared),
-                _ => {}
-            }
-            if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                std::thread::sleep(budget.interval.min(remaining));
-            }
-        }
-        Err(ClientError::UnknownQueryOriginal)
     }
 }

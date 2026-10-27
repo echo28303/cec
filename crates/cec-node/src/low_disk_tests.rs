@@ -1,14 +1,15 @@
 //! Genuine low-free-space admission and retained-publication component test.
 //!
-//! The ignored test consumes one fresh n4/q3 CEC lab run with funded `alice`
-//! and `recipient`. Synthetic checkpoint identities are marked application-only.
+//! The ignored test consumes one separate fresh current NAM n4/q3 lab run and
+//! an explicitly retained genuine candidate. Synthetic checkpoint identities
+//! are marked application-only. It does not construct an owner payment.
 //! No native engine is started. A real fixed transport is opened on an
 //! ephemeral loopback port and immediately shut down to obtain its closed
 //! handle; all assertions then call the real node handlers in process.
 use crate::{Node, engine::Engine, health, metrics::Metrics, peer, runtime};
 use cec_abci::{
-    NativeApplication, application::CecApplication, cli::ProfileFiles, genesis::ApplicationGenesis,
-    native_messages::*,
+    NativeApplication, application::CecApplication, cli::NamProfileFiles,
+    genesis::ApplicationGenesis, native_messages::*,
 };
 use cec_api::{Code, Request};
 use cec_core::{
@@ -21,7 +22,6 @@ use cec_store::{
     ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, PendingVote, VoteOutcome,
     WriterConfig, WriterResourceLimits, WriterStatus,
 };
-use cec_wallet::{CurrentWallet, PaymentRequest};
 use libp2p::{Multiaddr, identity, multiaddr::Protocol};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -151,7 +151,7 @@ fn durable_view(
     writer: &DurableWriter,
     identity: &Path,
     tx: Id,
-    nfs: &[Id; 2],
+    nfs: &[Id],
 ) -> TestResult<DurableView> {
     Ok(DurableView {
         head: writer.committed_head()?,
@@ -313,13 +313,13 @@ async fn retained_reads(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-#[ignore = "requires a fresh genuine n4 CEC lab run in CEC_NODE_LOW_DISK_RUN; retains application-only histories"]
+#[ignore = "requires separate fresh NAM n4 lab run and genuine CEC_NODE_LOW_DISK_PAYMENT; retains application-only histories"]
 async fn genuine_low_free_space_preserves_publication_reads_and_checkpoint() -> TestResult {
     case(false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-#[ignore = "requires a separate fresh genuine n4 CEC lab fixture; no native engines; retains histories"]
+#[ignore = "requires separate fresh NAM n4 lab run and current candidate; no native engines; retains histories"]
 async fn genuine_collector_readiness_handoff() -> TestResult {
     case(true).await
 }
@@ -371,19 +371,32 @@ async fn case(readiness_handoff: bool) -> TestResult {
     for relative in [
         "engine-genesis.json",
         "profile/Cargo.lock",
-        "profile/crypto-lock.json",
-        "profile/crypto-profile.json",
-        "profile/verification-key.bin",
+        "profile/initialization-trust.json",
+        "profile/nam-parameters.bin",
+        "profile/nam-verifier.bin",
+        "pndr-local-authorization.json",
     ] {
         immutable(&run, &manifest, relative, 64 * 1024 * 1024)?;
     }
-    let profile = ProfileFiles::load(&run.join("profile"))?;
-    let genesis = Arc::new(ApplicationGenesis::load(
+    let profile = NamProfileFiles::load(&run.join("profile"))?;
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let genesis = Arc::new(ApplicationGenesis::load_nam_local(
         &run.join("bin/cec-engine-observer"),
         &run.join("engine-genesis.json"),
         cec_api::id(manifest["engine_genesis_sha256"].as_str().unwrap())?,
         cec_api::id(manifest["config_hash_hex"].as_str().unwrap())?,
         profile.artifacts(),
+        profile.trust(),
+        &fs::read(run.join("pndr-local-authorization.json"))?,
+    )?);
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    let genesis = Arc::new(ApplicationGenesis::load_nam(
+        &run.join("bin/cec-engine-observer"),
+        &run.join("engine-genesis.json"),
+        cec_api::id(manifest["engine_genesis_sha256"].as_str().unwrap())?,
+        cec_api::id(manifest["config_hash_hex"].as_str().unwrap())?,
+        profile.artifacts(),
+        profile.trust(),
     )?);
     assert_eq!(genesis.ledger().descriptor().mode(), cec_ledger::Mode::Cec);
     assert_eq!(genesis.ledger().descriptor().roster().len(), 4);
@@ -431,13 +444,12 @@ async fn case(readiness_handoff: bool) -> TestResult {
             config.engine_genesis_sha256_hex,
             manifest["engine_genesis_sha256"].as_str().unwrap()
         );
-        let writer = Arc::new(DurableWriter::open_with_limits(
+        let writer = Arc::new(DurableWriter::open_nam_with_limits(
             WriterConfig {
                 database: config.database.clone(),
                 identity: config.identity.clone(),
             },
             genesis.ledger().clone(),
-            profile.artifacts(),
             WriterResourceLimits {
                 proof_workers: 1,
                 queued_verifications: 4,
@@ -451,60 +463,21 @@ async fn case(readiness_handoff: bool) -> TestResult {
         configs.push(config);
         writers.push(writer);
     }
+    // This component consumes an explicitly retained genuine current candidate;
+    // ordinary owner construction/protection/import is exercised by S06 itself.
+    // No predecessor wallet adapter, copied witness or synthetic credit exists.
     let crypto = genesis.crypto();
-    for relative in [
-        "wallets/alice",
-        "wallets/recipient",
-        "keyrings/alice",
-        "keyrings/recipient",
-    ] {
-        let path = run.join(relative);
-        assert_eq!(path.canonicalize()?, path);
-        let metadata = fs::symlink_metadata(&path)?;
-        assert!(metadata.is_dir());
-        assert_eq!(metadata.mode() & 0o077, 0);
-        assert_eq!(metadata.uid(), owner()?);
-    }
-    // Fresh lab generation directly initializes the current Joint wallets.
-    // Open their pinned current configurations; never create or convert an old
-    // financial wallet here. Preserve the exact wallet/keyring fixture binding.
-    let open_wallet = |name: &str| -> TestResult<CurrentWallet> {
-        let relative = format!("wallet-configs/{name}.json");
-        let path = immutable(&run, &manifest, &relative, 1024 * 1024)?;
-        let config = private_json(&path, 1024 * 1024)?;
-        assert_eq!(config["wallet_dir"], json!(run.join("wallets").join(name)));
-        assert_eq!(
-            config["keyring_dir"],
-            json!(run.join("keyrings").join(name))
-        );
-        assert_eq!(
-            config["engine_genesis_file"],
-            json!(run.join("engine-genesis.json"))
-        );
-        assert_eq!(
-            config["expected_engine_sha256"],
-            manifest["engine_genesis_sha256"]
-        );
-        assert_eq!(config["expected_config_hash"], manifest["config_hash_hex"]);
-        Ok(CurrentWallet::open(&path)?)
-    };
-    let mut sender = open_wallet("alice")?;
-    let mut recipient = open_wallet("recipient")?;
-    sender.initialize_genesis(&crypto, genesis.ledger(), genesis.ledger().genesis_hash())?;
-    recipient.initialize_genesis(&crypto, genesis.ledger(), genesis.ledger().genesis_hash())?;
-    let request = PaymentRequest::from_address(
-        &recipient.receiver()?,
-        &genesis.ledger().context().network,
-        40,
-    )?;
-    let payment = sender.prepare_payment(&crypto, &request)?.bytes().to_vec();
-    let tx = cec_crypto::transaction_id(&payment);
-    let checked = crypto.verify_payment(
-        &payment,
-        &genesis.ledger().payment_context(),
-        genesis.ledger().accepted_roots(),
-    )?;
-    let nfs = *checked.nullifiers();
+    let payment_path = PathBuf::from(
+        std::env::var_os("CEC_NODE_LOW_DISK_PAYMENT").ok_or("CURRENT_NAM_CANDIDATE_REQUIRED")?,
+    );
+    let mut payment = Vec::new();
+    private_file(&payment_path, cec_nam::operation::MAX_CANDIDATE as u64)?
+        .take(cec_nam::operation::MAX_CANDIDATE as u64 + 1)
+        .read_to_end(&mut payment)?;
+    assert!(payment.len() <= cec_nam::operation::MAX_CANDIDATE);
+    let checked = genesis.ledger().verify_payment(&crypto, &payment)?;
+    let tx = *checked.tx_id();
+    let nfs = checked.nullifiers().to_vec();
     let config = &configs[0];
     let disk = rustix::fs::statvfs(&config.database)?;
     let available = disk
@@ -699,12 +672,13 @@ async fn case(readiness_handoff: bool) -> TestResult {
     );
     let pc = Certificate::collect(&context, roster, Phase::Publish, tx, &publish_votes)?;
     pc.verify(&context, roster)?;
-    let receipt = Receipt::encode(&payment, &rc, &pc)?;
-    Receipt::decode(
+    let receipt = Receipt::encode_selected(&payment, &rc, &pc, node.descriptor.receipt_profile())?;
+    Receipt::decode_selected(
         &receipt,
         &context,
         roster,
         node.descriptor.limits().max_transaction_bytes,
+        node.descriptor.receipt_profile(),
     )?;
     let (kind, learned) = peer_call(&node, 5, &receipt).await?;
     assert_eq!(kind, 9);
@@ -812,13 +786,12 @@ async fn case(readiness_handoff: bool) -> TestResult {
     drop(application);
     drop(node);
     drop(writers);
-    let reopened = DurableWriter::open_with_limits(
+    let reopened = DurableWriter::open_nam_with_limits(
         WriterConfig {
             database: config.database.clone(),
             identity: config.identity.clone(),
         },
         genesis.ledger().clone(),
-        profile.artifacts(),
         checkpointed.status.resources,
     )?;
     assert!(durable_view(&reopened, &config.identity, tx, &nfs)? == checkpointed);

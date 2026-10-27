@@ -3776,10 +3776,12 @@ fn original_joint_run(
     horizon_polls: Option<u64>,
     scope: OriginalJointScope,
 ) -> Result<()> {
-    use cec_wallet::{
-        runtime_client::QueryBudget,
-        runtime_ipc::{NativeBranch, ResponseStatus},
-    };
+    use cec_wallet::runtime_ipc::{NativeBranch, ResponseStatus};
+    if scope != OriginalJointScope::UnfundedPortableBeforeFirstPoll {
+        // Refuse the known unsupported financial fixture before launching EVM,
+        // native actors or any external effect.
+        return Err("NAM_S08_CURRENT_FUNDING_REQUIRED".into());
+    }
     let started = Instant::now();
     let root = output(label)?;
     let mut lifecycle = Lifecycle::fresh()?;
@@ -4265,204 +4267,10 @@ fn original_joint_run(
         } else {
             Value::Null
         };
-        // Ordinary payment uses the recipient's actual original WalletV2 and
-        // retained same-ID Prepare/Release bytes. B had zero genesis funds.
-        if horizon_polls.is_none() {
-            joint.advance_to(t0 + 250 + financial_offset)?;
-            set_clock(joint.upper_now()?);
-            evm.mine_at(clock()).local()?;
-        } else {
-            chain.borrow_mut().resume_live_visibility()?;
-        }
-        let client_root = b.root.join("actor/recipient-payment-client");
-        let client = open_budgeted_runtime_client(
-            joint.socket(Role::ExternalContributor),
-            &client_root,
-            &b.budget,
-        )
-        .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_CLIENT_OPEN", e))?;
-        register_immutable_client_metadata(&b.budget, &client_root.join("context.json"))
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_CONTEXT_VERIFY", e))?;
-        let address = chain
-            .borrow()
-            .role(Role::ExternalContributor)
-            .address
-            .clone();
-        joint.set_paused(Role::ExternalContributor, false)?;
-        let prepared = client
-            .prepare_send(address, 99)
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_PREPARE_RETAIN", Box::new(e)))?;
-        register_immutable_client_metadata(&b.budget, &client.request_file(&prepared)?)
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_PREPARE_REGISTRATION", e))?;
-        let preparation = client
-            .deliver_once(&prepared)
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_PREPARE_DELIVERY", Box::new(e)))?;
-        register_completed_client_delivery(&b.budget, &client, &client_root, &prepared)
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_PREPARE_IMMUTABLE_CAPTURE", e))?;
-        assert!(matches!(
-            preparation.status,
-            ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Observed
-        ));
-        let held = client
-            .wait_prepared(
-                &prepared,
-                QueryBudget {
-                    timeout: Duration::from_secs(180),
-                    interval: Duration::from_millis(50),
-                    max_queries: 3600,
-                },
-            )
-            .map_err(|e| {
-                staged_error("COMPOSED_JOINT_ORDINARY_PREPARED_PROOF_WAIT", Box::new(e))
-            })?;
-        let tx: Hash = hex::decode(
-            held.transaction_id_hex
-                .as_ref()
-                .ok_or("COMPOSED_JOINT_ORDINARY_PREPARED_TX")?,
-        )?
-        .try_into()
-        .map_err(|_| "COMPOSED_JOINT_ORDINARY_TX_LENGTH")?;
-        assert!(
-            b.adapter
-                .native
-                .recipient_spendability(&quote.terms)
-                .is_err()
-        );
-        let released = client
-            .release_prepared(
-                prepared
-                    .command_id()
-                    .ok_or("COMPOSED_JOINT_ORIGINAL_ORDINARY_ID")?,
-            )
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_RELEASE_RETAIN", Box::new(e)))?;
-        register_immutable_client_metadata(&b.budget, &client.request_file(&released)?)
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_RELEASE_REGISTRATION", e))?;
-        let target = chain.borrow().visible_height + 1;
-        let ordinary_refusals = joint.first_refusals(Role::ExternalContributor)?;
-        client
-            .deliver_once(&released)
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_RELEASE_DELIVERY", Box::new(e)))?;
-        register_completed_client_delivery(&b.budget, &client, &client_root, &released)
-            .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_RELEASE_IMMUTABLE_CAPTURE", e))?;
-        joint
-            .await_native_height(
-                &chain,
-                target,
-                Role::ExternalContributor,
-                &ordinary_refusals,
-            )
-            .map_err(|e| staged_error("COMPOSED_JOINT_RECIPIENT_PAYMENT_INCLUSION", e))?;
-        if let Some(polls) = horizon_polls {
-            let elapsed = if polls <= 5400 {
-                polls * 30
-            } else {
-                162000 + (polls - 5400) * 5
-            };
-            let native = chain.borrow();
-            assert_eq!(native.visible_height, 1 + elapsed / 15);
-            assert_eq!(native.ledger.height(), native.visible_height);
-            assert_eq!(native.safety_seconds, t0 + elapsed);
-        }
-        let final_upper = joint.upper_now()?;
-        let final_native_height = chain.borrow().visible_height;
-        let final_eth_timestamp = evm.now().local()?;
-        let final_http_requests = joint.financial_requests();
-        let final_submissions = evm.submissions().local()?;
-        let final_followup = timeline.receipt_followups.len();
-        timeline.receipt_followups.push(json!({"kind":"final_recipient_current_head_foreground",
-            "common_upper":final_upper,"native_height":final_native_height,"eth_timestamp":final_eth_timestamp,
-            "attempted_role_observations":0,"completed_role_observations":0,
-            "extra_scheduled_rounds":0,"extra_due_monitor_ticks":0,
-            "mine_native_advance_or_clock_update":false}));
-        for (index, runtime) in [&mut *a, &mut *b].into_iter().enumerate() {
-            timeline.receipt_followups[final_followup]["attempted_role_observations"] =
-                json!(index + 1);
-            runtime.reconcile().map_err(|e| {
-                staged_error(
-                    if index == 0 {
-                        "COMPOSED_JOINT_FINAL_CURRENT_HEAD_OBSERVATION_A"
-                    } else {
-                        "COMPOSED_JOINT_FINAL_CURRENT_HEAD_OBSERVATION_B"
-                    },
-                    e,
-                )
-            })?;
-            timeline.receipt_followups[final_followup]["completed_role_observations"] =
-                json!(index + 1);
-            assert_eq!(
-                runtime
-                    .engine
-                    .public_observation(runtime.swap)?
-                    .cec_verified
-                    .ok_or(cec_swap_core::Error::Observation)?
-                    .cursor
-                    .height,
-                final_native_height
-            );
-            assert_eq!(
-                runtime.engine.status(runtime.swap)?.workflow,
-                Workflow::Completed
-            );
-        }
-        assert_eq!(joint.upper_now()?, final_upper);
-        assert_eq!(evm.now().local()?, final_eth_timestamp);
-        assert_eq!(chain.borrow().visible_height, final_native_height);
-        assert_eq!(joint.financial_requests(), final_http_requests);
-        assert_eq!(evm.submissions().local()?, final_submissions);
-        assert_eq!(a.engine.public_projection_basis(a.swap)?, initial_basis[0]);
-        assert_eq!(b.engine.public_projection_basis(b.swap)?, initial_basis[1]);
-        save(
-            &root.join("final-recipient-current-head-observations.json"),
-            &json!({
-            "actual_cadence":joint_actual_cadence(&timeline)?,"role_a":a.evidence()?,"role_b":b.evidence()?,
-            "original_projection_bases_unchanged":true,"current_head_and_clock_unchanged":true}),
-        )?;
-        // Check every retained client path after completion. This verifies all
-        // seven original immutable records without a second debit.
-        let mut client_files = fs::read_dir(&client_root)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        client_files.sort();
-        if client_files.len() != 7 {
-            return Err(cec_swap_core::Error::Observation.into());
-        }
-        for path in &client_files {
-            register_immutable_client_metadata(&b.budget, path)
-                .map_err(|e| staged_error("COMPOSED_JOINT_ORDINARY_FINAL_IMMUTABLE_CAPTURE", e))?;
-        }
-        let lock_id = {
-            let native = chain.borrow();
-            *native
-                .crypto
-                .verify_swap_lock(
-                    &branches.lock,
-                    &native.ledger.payment_context(),
-                    &native.ledger.genesis_hash(),
-                    native.ledger.accepted_roots(),
-                )?
-                .lock_id()
-        };
-        let provenance = joint_actor(&b.adapter.native)?.released_note_provenance(
-            lock_id,
-            NativeBranch::Claim,
-            tx,
-        )?;
-        assert_eq!(provenance.consumed_by_ordinary_tx, 1);
-        assert!(provenance.ordinary_included);
-        assert!(
-            b.adapter
-                .native
-                .recipient_spendability(&quote.terms)
-                .is_err()
-        );
-        let census_a = refresh_joint_role_census(&mut a, WriteClass::Routine)
-            .map_err(|e| staged_error("COMPOSED_JOINT_FINAL_RECIPIENT_CENSUS_A", e))?;
-        let census_b = refresh_joint_role_census(&mut b, WriteClass::Routine)
-            .map_err(|e| staged_error("COMPOSED_JOINT_FINAL_RECIPIENT_CENSUS_B", e))?;
-        let census = json!({"role_a":census_a,"role_b":census_b});
-        let financial = json!({"cec_funding":hex::encode(cec_fund.locator),"eth_funding":hex::encode(eth_fund.locator),"eth_claim":hex::encode(claim.locator),"native_claim":hex::encode(native_claim.locator),"native_claim_reused_protective_intent":retained_claim.is_some(),"restart":restart,"horizon":horizon,"recipient_ordinary_payment":hex::encode(tx),"released_note_provenance":{"lock_id":hex::encode(provenance.lock_id),"ordinary_txid":hex::encode(provenance.ordinary_txid),"owned_outputs":provenance.owned_outputs,"spendable_outputs":provenance.spendable_outputs,"consumed_by_ordinary_tx":provenance.consumed_by_ordinary_tx,"ordinary_included":provenance.ordinary_included,"release_height":provenance.release_height,"release_index":provenance.release_index,"release_first_position":provenance.release_first_position,"checkpoint":provenance.checkpoint},"recipient_handoff":{"original_captured_at":old_capture,"fresh_captured_at":fresh_snapshot.captured_at(),"same_cursor_age_refused":true,"changed_protected_cursor_refused":true,"wrong_agreement_refused":true,"wrong_role_refused":true,"pending_and_spent_capture_refused":true},"balances_before":initial_balances.map(|v|v.to_string()),"balances_after":balances.map(|v|v.to_string()),"gas_charged":[gas_a.to_string(),gas_b.to_string()],"role_a_receipts":receipts_a,"role_b_receipts":receipts_b,"role_a_signed_history":public_history(&a)?,"role_b_signed_history":public_history(&b)?,"gas_estimate_measurement":{"role_a":gas_estimate_measurement(&a)?,"role_b":gas_estimate_measurement(&b)?},"actual_final_native_census":census,"actual_original_retention_snapshot":original_retention_snapshots(&chain),"role_a":a.evidence()?,"role_b":b.evidence()?,"joint":joint.measurement()?,"final_role_budgets":[{"usage":a.budget.usage()?,"forecast":a.budget.forecast()?,"head":a.budget.head()?},{"usage":b.budget.usage()?,"forecast":b.budget.forecast()?,"head":b.budget.head()?}]});
-        save(&root.join("completed-financial-path.json"), &financial)?;
-        Ok(financial)
+        // The removed raw-address Prepare/Release wallet is not a current NAM
+        // funding or onward-spend path. Preserve completed swap state on error;
+        // current escrow/funding composition belongs to its S08 integration.
+        Err("NAM_S08_CURRENT_FUNDING_REQUIRED".into())
     })();
     let financial = match result {
         Ok(value) => value,

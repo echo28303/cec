@@ -292,12 +292,81 @@ impl Plan {
     }
 }
 
+fn same_catalog_scope(a: &c::Enrollment, b: &c::Enrollment) -> bool {
+    a.pin().network() == b.pin().network()
+        && a.pin().service() == b.pin().service()
+        && a.pin().public_key() == b.pin().public_key()
+        && a.namespace() == b.namespace()
+        && a.catalog() == b.catalog()
+        && a.config_digest() == b.config_digest()
+        && a.account() == b.account()
+        && a.policy() == b.policy()
+        && a.generation() == b.generation()
+        && a.max_events() == b.max_events()
+        && a.discover().bytes() == b.discover().bytes()
+        && a.read().bytes() == b.read().bytes()
+}
+
+pub(in super::super) fn checked_catalog_head(
+    response: &[u8],
+    enrollment: &c::Enrollment,
+    challenge: &p::Id,
+    metrics: &Metrics,
+) -> Result<c::Head> {
+    let result = c::response_body(response, 1, challenge)
+        .and_then(|raw| c::Head::verify(raw, enrollment, challenge, metrics));
+    if result.is_err() {
+        let family = match response.get(4..13) {
+            Some(b"PNDRS09R\x01") => "S09",
+            Some(b"PNDRS11R\x01") => "S11",
+            _ => "OTHER",
+        };
+        eprintln!(
+            "CURRENT_LOCAL_CATALOG_HEAD_FAIL family={family} op={} error={} len={} query_matches={}",
+            response.get(13).copied().unwrap_or(255),
+            response.get(14).copied().unwrap_or(255),
+            response.len(),
+            response.get(15..47) == Some(challenge.as_slice()),
+        );
+    }
+    result
+}
+
 struct Providers {
     children: Vec<Child>,
     root: PathBuf,
 }
 impl Providers {
-    fn start(root: &Path, clock: &Path, roots: &[PathBuf; 10]) -> Result<Self> {
+    fn start(
+        root: &Path,
+        clock: &Path,
+        roots: &[PathBuf],
+        scopes: &[(PathBuf, c::Enrollment)],
+    ) -> Result<Self> {
+        // One authenticated HEAD per exact namespace. No empty connections are
+        // left occupying the provider's two bounded workers before inventory.
+        let mut readiness = Vec::<(&Path, &c::Enrollment)>::new();
+        for (endpoint, enrollment) in scopes {
+            if let Some((_, previous)) = readiness
+                .iter()
+                .find(|(path, _)| *path == endpoint.as_path())
+            {
+                l::need(same_catalog_scope(previous, enrollment))?;
+            } else {
+                readiness.push((endpoint.as_path(), enrollment));
+            }
+        }
+        l::need(
+            readiness.len() == roots.len()
+                && roots.iter().all(|root| {
+                    readiness
+                        .iter()
+                        .any(|(endpoint, _)| *endpoint == root.join("m.sock"))
+                }),
+        )?;
+        for namespace in roots {
+            s26::stale_socket(&namespace.join("m.sock"))?;
+        }
         let mut owned = Self {
             children: Vec::new(),
             root: root.to_owned(),
@@ -309,7 +378,7 @@ impl Providers {
             path_blob(&mut request, root)?;
             path_blob(&mut request, clock)?;
             request.push(domain);
-            for index in [0, 2, 4, 6, 8] {
+            for index in (0..roots.len()).step_by(2) {
                 path_blob(&mut request, &roots[index + domain as usize])?;
             }
             let plan = root.join(format!("provider-{domain}.plan"));
@@ -338,17 +407,23 @@ impl Providers {
             owned.children.push(child);
         }
         let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            owned.check()?;
-            if roots
-                .iter()
-                .all(|root| UnixStream::connect(root.join("m.sock")).is_ok())
-            {
-                break;
+        for (endpoint, enrollment) in readiness {
+            // Only an absent listener is retried. Any reply, malformed framing,
+            // foreign context or failed signature remains a hard startup error.
+            loop {
+                owned.check()?;
+                l::need(Instant::now() < deadline)?;
+                if std::fs::symlink_metadata(endpoint).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            l::need(Instant::now() < deadline)?;
-            std::thread::sleep(Duration::from_millis(20));
+            let challenge = l::random()?;
+            let request = c::request(1, enrollment.discover(), challenge, &[])?;
+            let response = l::exchange_catalog_head_until(endpoint, &request, deadline)?;
+            checked_catalog_head(&response, enrollment, &challenge, &Metrics::default())?;
         }
+        owned.check()?;
         Ok(owned)
     }
     fn check(&mut self) -> Result<()> {
@@ -413,10 +488,16 @@ fn provider(raw: &[u8]) -> Result<()> {
             && clock == root.join("clock")
             && domain < 2,
     )?;
-    let names = if domain == 0 {
-        ["p/sa", "p/ra", "q/sa", "q/ra", "r/sa"]
+    let names: Vec<&str> = if l::is_nam_s06_root(&root) {
+        if domain == 0 {
+            vec!["p/sa", "p/ra", "q/sa", "q/ra", "r/sa", "r/ra"]
+        } else {
+            vec!["p/sb", "p/rb", "q/sb", "q/rb", "r/sb", "r/rb"]
+        }
+    } else if domain == 0 {
+        vec!["p/sa", "p/ra", "q/sa", "q/ra", "r/sa"]
     } else {
-        ["p/sb", "p/rb", "q/sb", "q/rb", "r/sb"]
+        vec!["p/sb", "p/rb", "q/sb", "q/rb", "r/sb"]
     };
     let mut nodes = Vec::new();
     for name in names {
@@ -664,17 +745,28 @@ fn workflow_header(
         WorkflowStage::Fresh if expanded => b"PNDRCURRENTCAP\x02",
         WorkflowStage::Fresh => CAPACITY,
     };
+    let minimum = tag.len()
+        + if expanded { 32 } else { 0 }
+        + usize::from(stage.mode().is_some())
+        + 1
+        + 4
+        + 4
+        + 8
+        + 8
+        + 2;
+    l::need(body.len() >= minimum)?;
+    let recipient = usize::from(body[minimum - 2]);
+    let sender = usize::from(body[minimum - 1]);
     l::need(
-        body.len()
-            == tag.len()
-                + if expanded { 32 } else { 0 }
-                + usize::from(stage.mode().is_some())
-                + 1
-                + 4
-                + 4
-                + 8
-                + 8
-                + if stage.reuses_delivery() { 6 * 32 } else { 0 },
+        recipient > 0
+            && recipient + sender <= 7
+            && body.len()
+                == minimum
+                    + if stage.reuses_delivery() {
+                        (2 + recipient + sender) * 32
+                    } else {
+                        0
+                    },
     )?;
     request.tag(tag)?;
     if expanded {
@@ -684,6 +776,29 @@ fn workflow_header(
         l::need(request.byte()? == mode)?;
     }
     Ok(stage)
+}
+
+fn recipient_funding_root<'a>(
+    run: &Path,
+    service: &'a delivery::DeliveryService,
+    pair: &w::Pair,
+    domain: usize,
+) -> Result<&'a Path> {
+    let expected = pair.domains.get(domain).ok_or(Error::Denied)?;
+    let root = service.endpoint.parent().ok_or(Error::Denied)?;
+    l::need(
+        service.endpoint == root.join("m.sock")
+            && root.file_name().and_then(|name| name.to_str())
+                == Some(if domain == 0 { "ra" } else { "rb" })
+            && l::is_s28_path(root)
+            && l::current_local_root(root).as_deref() == Some(run)
+            && service.catalog.pin().network().as_slice() == &pair.original[..32]
+            && service.catalog.pin().service() == &expected.service
+            && service.catalog.pin().public_key() == &expected.key
+            && service.catalog.read().grant().capacity == pair.capacity
+            && service.put.grant().namespace == *service.catalog.namespace(),
+    )?;
+    Ok(root)
 }
 
 pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
@@ -700,12 +815,17 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     let sender_key = u32::from_be_bytes(request.array()?);
     let until = u64::from_be_bytes(request.array()?);
     let reserve = u64::from_be_bytes(request.array()?);
+    let recipient_outputs = usize::from(request.byte()?);
+    let sender_outputs = usize::from(request.byte()?);
+    l::need(recipient_outputs > 0 && recipient_outputs + sender_outputs <= 7)?;
     let completed = if stage.reuses_delivery() {
-        let mut digests = [[0; 32]; 6];
-        for digest in &mut digests {
-            *digest = request.array()?;
+        let mut groups = [Vec::new(), Vec::new()];
+        for (group, outputs) in groups.iter_mut().zip([recipient_outputs, sender_outputs]) {
+            for _ in 0..=outputs {
+                group.push(request.array()?);
+            }
         }
-        Some(digests)
+        Some(groups)
     } else {
         None
     };
@@ -724,7 +844,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     let run = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     let (receive, change, selected_origin) = if driver.replacement.is_some() {
         let (receive, change, origin) =
-            s30::workflow_keys(driver, completed.as_ref().map(|digests| &digests[0]))?;
+            s30::workflow_keys(driver, completed.as_ref().map(|digests| &digests[0][0]))?;
         (receive, change, Some(origin))
     } else {
         let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
@@ -760,8 +880,8 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     l::need(receive.len() == recipient_key as usize && change.len() == sender_key as usize)?;
     if let Some(digests) = &completed {
         l::need(
-            digests[0] == p::hash(&receive, &driver.sender.m)
-                && digests[3] == p::hash(&change, &driver.sender.m),
+            digests[0][0] == p::hash(&receive, &driver.sender.m)
+                && digests[1][0] == p::hash(&change, &driver.sender.m),
         )?;
     }
     let now = driver.sender.now()?;
@@ -796,19 +916,19 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
             checked_stages(driver, &sender, &recipient, domain)?;
         }
         if let Some(digests) = &completed {
-            preflight::completed_triplet(
+            preflight::completed_outputs(
                 &recipient,
                 &driver.recipient.services[domain].put,
-                &[digests[0], digests[1], digests[2]],
+                &digests[0],
                 recipient_key,
                 now,
                 until,
                 true,
             )?;
-            preflight::completed_triplet(
+            preflight::completed_outputs(
                 &sender,
                 &driver.sender.services[domain].puts[0],
-                &[digests[3], digests[4], digests[5]],
+                &digests[1],
                 sender_key,
                 now,
                 until,
@@ -850,104 +970,107 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         if let Some(origin) = selected_origin {
             l::need(policy.origin()? == origin)?;
         }
-        let report = if stage.reuses_delivery() {
-            preflight::project_completion(
-                &service.catalog,
-                &service.puts,
-                &service.funded,
-                &sender,
-                &policy,
-                now,
-                until,
-                reserve,
-                remaining,
-                sender_key,
-                true,
-                stream_limit(&driver.sender.work),
-                &driver.sender.m,
-            )
-        } else {
-            preflight::project_mode(
-                &service.catalog,
-                &service.puts,
-                &service.funded,
-                &sender,
-                &policy,
-                now,
-                until,
-                reserve,
-                remaining,
-                sender_key,
-                true,
-                stream_limit(&driver.sender.work),
-                false,
-                false,
-                true,
-                &driver.sender.m,
-            )
-        }?;
+        let report = preflight::project_current(
+            &service.catalog,
+            &service.puts,
+            &service.funded,
+            &sender,
+            &policy,
+            now,
+            until,
+            reserve,
+            remaining,
+            sender_key,
+            true,
+            stream_limit(&driver.sender.work),
+            stage.reuses_delivery(),
+            sender_outputs,
+            &driver.sender.m,
+        )?;
         for value in report {
             response.extend(value.to_be_bytes());
         }
         let service = &driver.recipient.services[domain];
-        let policy_root = if root == run.join("r") {
-            run.join("q")
-        } else {
-            root.to_path_buf()
-        };
         let policy = if driver.replacement.is_some() {
             s30::funding_policy(driver, true, domain)?
         } else {
-            l::original_funding_policy(
-                &policy_root.join(if domain == 0 { "ra" } else { "rb" }),
-                &service.catalog,
-            )?
+            // The outgoing peer can use another owner's receive namespace.
+            // Its original endpoint selects the config; its signed catalog
+            // still authenticates that config's exact digest and funding scope.
+            let policy_root =
+                recipient_funding_root(&run, service, &driver.recipient.pair, domain)?;
+            l::original_funding_policy(policy_root, &service.catalog)?
         };
         let permissions = [service.stage.clone(), service.sponsor.clone()];
         if let Some(origin) = selected_origin {
             l::need(policy.origin()? == origin)?;
         }
-        let report = if stage.reuses_delivery() {
-            preflight::project_completion(
-                &service.catalog,
-                std::slice::from_ref(&service.put),
-                &permissions,
-                &recipient,
-                &policy,
-                now,
-                until,
-                reserve,
-                remaining,
-                recipient_key,
-                false,
-                stream_limit(&driver.sender.work),
-                &driver.recipient.m,
-            )
-        } else {
-            preflight::project_mode(
-                &service.catalog,
-                std::slice::from_ref(&service.put),
-                &permissions,
-                &recipient,
-                &policy,
-                now,
-                until,
-                reserve,
-                remaining,
-                recipient_key,
-                false,
-                stream_limit(&driver.sender.work),
-                false,
-                false,
-                true,
-                &driver.recipient.m,
-            )
-        }?;
+        let report = preflight::project_current(
+            &service.catalog,
+            std::slice::from_ref(&service.put),
+            &permissions,
+            &recipient,
+            &policy,
+            now,
+            until,
+            reserve,
+            remaining,
+            recipient_key,
+            false,
+            stream_limit(&driver.sender.work),
+            stage.reuses_delivery(),
+            recipient_outputs,
+            &driver.recipient.m,
+        )?;
         for value in report {
             response.extend(value.to_be_bytes());
         }
     }
     Ok(response)
+}
+fn own_recipient(driver: &Driver) -> Result<RecipientDelivery> {
+    let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
+    l::need(l::current_local_root(root).is_some_and(|run| l::is_nam_s06_root(&run)))?;
+    let a = l::reopen_s28_domain(&root.join("ra"), &driver.sender.clock)?;
+    let b = l::reopen_s28_domain(&root.join("rb"), &driver.sender.clock)?;
+    let pair = pair(driver.sender.pair.original, &a, &b, &driver.sender.m);
+    s26::directory(&root.join("own-recv"))?;
+    RecipientDelivery::reopen(
+        pair,
+        [a, b],
+        root.join("own-recv"),
+        driver.sender.clock.clone(),
+    )
+}
+pub(super) fn own_receive_evidence(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
+    // Never reopen provider-owned databases at request time. The immutable
+    // scoped credentials were authenticated before the provider children start.
+    let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
+    let mut r = l::Cursor::new(body);
+    let challenges = [r.array()?, r.array()?, r.array()?, r.array()?];
+    r.end()?;
+    let mut scopes = driver.evidence_scopes()?;
+    for domain in 0..2 {
+        let prefix = own.catalog(domain)?;
+        scopes[domain * 2] = ReadEvidenceScope {
+            endpoint: &own.services[domain].endpoint,
+            catalog: &own.services[domain].catalog,
+            metrics: &own.m,
+            domain: driver.declared_domain(domain),
+            upload: s19::discovered_upload(
+                &prefix,
+                own.services[domain].catalog.pin(),
+                driver.sender.now()?,
+            )?,
+        };
+    }
+    read_evidence(
+        &driver.sender.pair,
+        &scopes,
+        Some(&challenges),
+        None,
+        || driver.sender.now(),
+    )
 }
 /// Bounded offline read-only proof that retained renewal capabilities do or
 /// do not match the exact set identities already selected by this execution.
@@ -1089,7 +1212,16 @@ fn run_offline_sender(plan: &Plan) -> Result<()> {
         "p/sa", "p/sb", "p/ra", "p/rb", "q/sa", "q/sb", "q/ra", "q/rb", "r/sa", "r/sb",
     ]
     .map(|path| plan.root.join(path));
-    let mut providers = Providers::start(&plan.root, &plan.clock, &roots)?;
+    let scopes = roots
+        .iter()
+        .map(|root| {
+            Ok((
+                root.join("m.sock"),
+                l::reopen_s28_domain(root, &plan.clock)?.catalog,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut providers = Providers::start(&plan.root, &plan.clock, &roots, &scopes)?;
     s30::install_original_admission(&mut driver)?;
     s19::discover_s30_original_pending(&mut driver)?;
     let listener = s26::listener(&root)?;
@@ -1179,7 +1311,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
         pin.extend(plan.worker_hash);
         s26::stable(&root.join("archive-worker-pin"), &pin)?;
     }
-    let roots = [
+    let mut roots = vec![
         p_root.join("sa"),
         p_root.join("sb"),
         p_root.join("ra"),
@@ -1191,6 +1323,10 @@ fn run_at(raw: &[u8]) -> Result<()> {
         r_root.join("sa"),
         r_root.join("sb"),
     ];
+    let nam = l::is_nam_s06_root(&plan.root);
+    if nam {
+        roots.extend([r_root.join("ra"), r_root.join("rb")]);
+    }
     let sessions = [
         *s26::retained_random(&plan.root.join("session-a"))?,
         *s26::retained_random(&plan.root.join("session-b"))?,
@@ -1208,6 +1344,8 @@ fn run_at(raw: &[u8]) -> Result<()> {
             "DOMAIN_Q_RB",
             "DOMAIN_R_SA",
             "DOMAIN_R_SB",
+            "DOMAIN_R_RA",
+            "DOMAIN_R_RB",
         ][index];
         startup(stage, || {
             s26::domain(
@@ -1220,6 +1358,14 @@ fn run_at(raw: &[u8]) -> Result<()> {
             )
         })
     };
+    if nam {
+        domain(2, 0, true)?;
+        domain(3, 0, true)?;
+        domain(6, 1, true)?;
+        domain(7, 1, true)?;
+        domain(10, 2, true)?;
+        domain(11, 2, true)?;
+    }
     // Each sender's archive pair is fixed for its entire wallet lifetime.
     let mut a = startup("ASSEMBLE_P", || {
         assemble_driver(
@@ -1231,9 +1377,17 @@ fn run_at(raw: &[u8]) -> Result<()> {
             plan.worker_hash,
             [originals[0].clone(), originals[1].clone()],
             domain(0, 0, false)?,
-            domain(2, 1, true)?,
+            if nam {
+                domain(6, 1, true)?
+            } else {
+                domain(2, 1, true)?
+            },
             domain(1, 0, false)?,
-            domain(3, 1, true)?,
+            if nam {
+                domain(7, 1, true)?
+            } else {
+                domain(3, 1, true)?
+            },
             domains,
         )
     })?;
@@ -1254,13 +1408,17 @@ fn run_at(raw: &[u8]) -> Result<()> {
                 },
             ],
             domain(4, 1, false)?,
-            if s30::is_root(&plan.root) {
+            if nam {
+                domain(10, 2, true)?
+            } else if s30::is_root(&plan.root) {
                 l::reopen_s28_domain(&roots[2], &plan.clock)?
             } else {
                 domain(6, 2, true)?
             },
             domain(5, 1, false)?,
-            if s30::is_root(&plan.root) {
+            if nam {
+                domain(11, 2, true)?
+            } else if s30::is_root(&plan.root) {
                 l::reopen_s28_domain(&roots[3], &plan.clock)?
             } else {
                 domain(7, 2, true)?
@@ -1280,18 +1438,56 @@ fn run_at(raw: &[u8]) -> Result<()> {
             plan.owners[2].backend.clone(),
             plan.worker.clone(),
             plan.worker_hash,
-            [originals[2].clone(), originals[2].clone()],
+            [
+                originals[2].clone(),
+                if nam {
+                    originals[0].clone()
+                } else {
+                    originals[2].clone()
+                },
+            ],
             domain(8, 2, false)?,
             startup("DOMAIN_R_RA", || {
-                l::reopen_s28_domain(&roots[6], &plan.clock)
+                l::reopen_s28_domain(&roots[if nam { 2 } else { 6 }], &plan.clock)
             })?,
             domain(9, 2, false)?,
             startup("DOMAIN_R_RB", || {
-                l::reopen_s28_domain(&roots[7], &plan.clock)
+                l::reopen_s28_domain(&roots[if nam { 3 } else { 7 }], &plan.clock)
             })?,
             domains,
         )
     })?;
+    if nam {
+        for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+            let own = own_recipient(driver)?;
+            let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
+            let mut enrolled = b"PNDRS17EN\x01".to_vec();
+            l::blob(&mut enrolled, &checked(driver.sender.pair.encode())?)?;
+            l::blob(&mut enrolled, &checked(own.pair.encode())?)?;
+            for domain in 0..2 {
+                enrollment(
+                    &mut enrolled,
+                    &own.services[domain].catalog,
+                    driver.domains[domain],
+                )?;
+                enrollment(
+                    &mut enrolled,
+                    &driver.sender.services[domain].catalog,
+                    driver.domains[domain],
+                )?;
+            }
+            s26::stable(&root.join("own-receive-enrollment"), &enrolled)?;
+            delivery::save_original(
+                &root.join("own-receive-original"),
+                [
+                    (own.services[0].endpoint.as_path(), &own.services[0].catalog),
+                    (own.services[1].endpoint.as_path(), &own.services[1].catalog),
+                ],
+            )?;
+            l::need(own.pair.original.as_slice() == originals[index].as_slice())?;
+            driver.own_receive = Some(own);
+        }
+    }
     for (index, driver) in [&a, &b, &c].into_iter().enumerate() {
         let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
         let kit = startup(
@@ -1322,8 +1518,17 @@ fn run_at(raw: &[u8]) -> Result<()> {
                 && checked.recipient.pair == driver.recipient.pair,
         )?;
     }
+    let mut scopes = Vec::new();
+    for driver in [&a, &b, &c] {
+        for service in &driver.sender.services {
+            scopes.push((service.endpoint.clone(), service.catalog.clone()));
+        }
+        for service in &driver.recipient.services {
+            scopes.push((service.endpoint.clone(), service.catalog.clone()));
+        }
+    }
     let mut providers = startup("PROVIDER_START", || {
-        Providers::start(&plan.root, &plan.clock, &roots)
+        Providers::start(&plan.root, &plan.clock, &roots, &scopes)
     })?;
     for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
         startup(["ADMISSION_P", "ADMISSION_Q", "ADMISSION_R"][index], || {
@@ -1344,59 +1549,70 @@ fn run_at(raw: &[u8]) -> Result<()> {
             .count()
             <= 1,
     )?;
-    // Ordinary owner setup challenges both original key records before its
-    // first archive. Other local workflows protect change during the candidate
-    // upload and retained full snapshot before release.
-    startup("KEY_P", || {
-        let change = if s30::is_root(&plan.root) {
-            Some(l::read(&plan.owners[0].change, 65536)?)
-        } else {
-            None
-        };
-        s26::protect_keys(
-            &mut a,
-            Some(&l::read(&plan.owners[1].receive, 65536)?),
-            change.as_ref().map(|bytes| bytes.as_slice()),
-        )
-    })?;
-    if s30::is_root(&plan.root) {
-        startup("KEY_Q_HOME", || {
-            s26::protect_keys(&mut b, None, Some(&l::read(&plan.owners[1].change, 65536)?))
-        })?;
-    }
-    startup("KEY_Q", || {
-        let change = if s30::is_root(&plan.root) {
-            Some(l::read(&plan.owners[2].change, 65536)?)
-        } else {
-            None
-        };
-        s26::protect_keys(
-            if s30::is_root(&plan.root) {
-                &mut c
+    if nam {
+        for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+            let target = (index + 1) % 3;
+            s26::protect_keys(
+                driver,
+                Some(&l::read(&plan.owners[target].receive, 65536)?),
+                Some(&l::read(&plan.owners[index].change, 65536)?),
+            )?;
+        }
+    } else {
+        // Ordinary owner setup challenges both original key records before its
+        // first archive. Other local workflows protect change during the candidate
+        // upload and retained full snapshot before release.
+        startup("KEY_P", || {
+            let change = if s30::is_root(&plan.root) {
+                Some(l::read(&plan.owners[0].change, 65536)?)
             } else {
-                &mut b
-            },
-            Some(&l::read(&plan.owners[2].receive, 65536)?),
-            change.as_ref().map(|bytes| bytes.as_slice()),
-        )
-    })?;
-    if s30::is_root(&plan.root) {
-        // Bob's home route shares the receiving namespace already protected
-        // by the first sender. Reconstruct its genuine service inventory;
-        // another upload would duplicate the key and consume a delivery slot.
-        startup("KEY_Q_HOME_RECEIVE_INVENTORY", || {
-            let now = b.sender.now()?;
-            for domain in 0..2 {
-                let prefix = b.recipient.catalog(domain)?;
-                let upload = s19::discovered_upload(
-                    &prefix,
-                    b.recipient.services[domain].catalog.pin(),
-                    now,
-                )?;
-                b.upload.as_mut().ok_or(Error::MissingObject)?[domain * 2] = upload;
-            }
-            Ok(())
+                None
+            };
+            s26::protect_keys(
+                &mut a,
+                Some(&l::read(&plan.owners[1].receive, 65536)?),
+                change.as_ref().map(|bytes| bytes.as_slice()),
+            )
         })?;
+        if s30::is_root(&plan.root) {
+            startup("KEY_Q_HOME", || {
+                s26::protect_keys(&mut b, None, Some(&l::read(&plan.owners[1].change, 65536)?))
+            })?;
+        }
+        startup("KEY_Q", || {
+            let change = if s30::is_root(&plan.root) {
+                Some(l::read(&plan.owners[2].change, 65536)?)
+            } else {
+                None
+            };
+            s26::protect_keys(
+                if s30::is_root(&plan.root) {
+                    &mut c
+                } else {
+                    &mut b
+                },
+                Some(&l::read(&plan.owners[2].receive, 65536)?),
+                change.as_ref().map(|bytes| bytes.as_slice()),
+            )
+        })?;
+        if s30::is_root(&plan.root) {
+            // Bob's home route shares the receiving namespace already protected
+            // by the first sender. Reconstruct its genuine service inventory;
+            // another upload would duplicate the key and consume a delivery slot.
+            startup("KEY_Q_HOME_RECEIVE_INVENTORY", || {
+                let now = b.sender.now()?;
+                for domain in 0..2 {
+                    let prefix = b.recipient.catalog(domain)?;
+                    let upload = s19::discovered_upload(
+                        &prefix,
+                        b.recipient.services[domain].catalog.pin(),
+                        now,
+                    )?;
+                    b.upload.as_mut().ok_or(Error::MissingObject)?[domain * 2] = upload;
+                }
+                Ok(())
+            })?;
+        }
     }
     let listeners = [
         startup("LISTENER_P", || s26::listener(&p_root))?,
@@ -1453,8 +1669,9 @@ mod tests {
             body.extend(101u32.to_be_bytes());
             body.extend(180u64.to_be_bytes());
             body.extend(32768u64.to_be_bytes());
+            body.extend([1, 2]);
             if mode.is_some() {
-                body.extend([7; 6 * 32]);
+                body.extend([7; 5 * 32]);
             }
             body
         };
@@ -1516,5 +1733,18 @@ mod tests {
         ));
         assert_eq!(STREAM_LIMIT, 851968);
         assert_eq!(PUBLICATION_LIMIT, 10);
+        for nam in [l::PRIVATE_NAM_S06, l::PRIVATE_NAM_S06_SECOND] {
+            let nam = Path::new(nam);
+            assert!(j5(&nam.join("p/send")) && j5(&nam.join("q/send")) && j6(&nam.join("r/send")));
+            assert_eq!(capacity(nam), w::Capacity::S28LocalV1);
+            assert!(l::is_nam_s06_root(nam));
+            assert!(!l::is_s28_path(&nam.join("../run-02/p/send")));
+        }
+        assert!(!l::is_s28_path(
+            &Path::new(l::PRIVATE_NAM_S06)
+                .parent()
+                .unwrap()
+                .join("run-03/p/send")
+        ));
     }
 }

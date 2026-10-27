@@ -3776,6 +3776,7 @@ fn complete_probe_mode(reader: &mut l::Cursor<'_>, scope_only: bool) -> Result<(
         replacement: None,
         sender,
         recipient,
+        own_receive: None,
         domains,
         children: vec![],
         child_receipt_root: output.clone(),

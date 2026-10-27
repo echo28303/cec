@@ -59,15 +59,6 @@ async fn request_with_support_observed(
         node.descriptor.limits().max_frame_bytes,
     )
     .map_err(|error| (error::network(error), Origin::Local))?;
-    #[cfg(test)]
-    if kind == 1 {
-        crate::w08_gate::remote_reserve_call(node, body).map_err(|code| (code, Origin::Local))?;
-    }
-    #[cfg(test)]
-    if kind == 3 {
-        crate::w08_gate::remote_publish_call(node, peer, _obligation_body.unwrap_or(body))
-            .map_err(|code| (code, Origin::Local))?;
-    }
     node.network
         .request_with_requirement(peer, packet, require_reference)
         .await
@@ -244,21 +235,9 @@ async fn phase(
                                 Phase::Recover => writer.recover(&payment),
                                 Phase::Publish => {
                                     let rc = rc.as_ref().ok_or(Code::Malformed)?;
-                                    #[cfg(test)]
-                                    crate::w08_gate::publish_call(
-                                        &admission,
-                                        &payment,
-                                        rc,
-                                        index as u32,
-                                        true,
-                                    )?;
                                     writer.publish(&payment, rc)
                                 }
-                                Phase::Reserve => {
-                                    #[cfg(test)]
-                                    crate::w08_gate::acquire_call(&admission, &payment)?;
-                                    writer.reserve(&payment)
-                                }
+                                Phase::Reserve => writer.reserve(&payment),
                             }
                             .map_err(error::store);
                             Ok(admission.anchor_result(&payment, result))
@@ -345,22 +324,6 @@ async fn phase(
                 }
             }
             .await;
-            #[cfg(test)]
-            let result = if phase == Phase::Publish {
-                let observed = crate::w08_gate::publish_result(
-                    &node,
-                    &tx,
-                    result.as_ref().map(|_| ()).map_err(|e| *e),
-                    index as u32,
-                    local,
-                );
-                match result {
-                    Err(primary) => Err(primary),
-                    Ok(vote) => observed.map(|_| vote),
-                }
-            } else {
-                result
-            };
             (index as u32, origin, result)
         });
     }
@@ -387,9 +350,7 @@ async fn phase(
                     .map_err(error::core);
             node.metrics.diagnostic(summary.result(&result));
             #[cfg(test)]
-            if crate::w08_gate::joins_phase_jobs(&node)
-                || crate::low_disk_tests::readiness_handoff_tests::joins_phase_jobs(&node, tx)
-            {
+            if crate::low_disk_tests::readiness_handoff_tests::joins_phase_jobs(&node, tx) {
                 // A quorum is genuine, but a dropped future is not a joined
                 // acquisition. Only the selected measurement gate waits for
                 // already-started ordinary jobs before releasing its slot.
@@ -551,10 +512,6 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     }
     let mut receipt = retained(node.clone(), tx, 4).await;
     let mut retained_candidate = receipt.is_some();
-    #[cfg(test)]
-    if retained_candidate {
-        crate::w08_gate::reject_receipt_shortcut(&node, &tx)?;
-    }
     let payment = Arc::new(payment);
     let preferences = Arc::new(publish_reference::Preferences::default());
     let mut reservation = if receipt.is_none() && !recovery {
@@ -622,10 +579,6 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                     reservation = Some(rc.encode().map_err(error::core)?);
                 }
                 if let Some(rc) = &reservation {
-                    #[cfg(test)]
-                    let selected_rc = crate::w08_gate::before_publish(&node, &payment, rc).await?;
-                    #[cfg(test)]
-                    let rc = &selected_rc;
                     let publication = phase(
                         node.clone(),
                         payment.clone(),
@@ -635,8 +588,6 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                         preferences.clone(),
                     )
                     .await;
-                    #[cfg(test)]
-                    crate::w08_gate::phase_result(&node, &tx, &publication)?;
                     if let Ok(pc) = publication {
                         let rc = Certificate::decode(rc, node.descriptor.roster())
                             .map_err(error::core)?;
@@ -688,21 +639,6 @@ pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
         Outcome::Started,
     );
     node.metrics.diagnostic(diagnostic);
-    #[cfg(test)]
-    let admitted = crate::w08_gate::before_collect(&node, &payment).await;
-    #[cfg(test)]
-    let result = match admitted {
-        Err(primary) => Err(primary),
-        Ok(()) => {
-            let result = collect_inner(node.clone(), payment).await;
-            let observed = crate::w08_gate::after_collect(&node, &tx, &result);
-            match result {
-                Err(primary) => Err(primary),
-                Ok(()) => observed,
-            }
-        }
-    };
-    #[cfg(not(test))]
     let result = collect_inner(node.clone(), payment).await;
     node.metrics.diagnostic(diagnostic.result(&result));
     // All terminal paths, including readiness, admission and persistence

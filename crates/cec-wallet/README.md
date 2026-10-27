@@ -60,7 +60,7 @@ status request is:
 {"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"status"}}
 ```
 
-Other typed commands include `receive`, `prepare`, `send`, `release`,
+Other typed commands include `receive`,
 `command_status`, `received_spendability`, `sync`, `history`, `policy`, `pause`,
 `resume`, `export` and `stop`. Generate a local command ID once and retain the
 client's exact request association before delivery. A lost response is queried
@@ -103,49 +103,23 @@ discovery, stable command associations and original-kit recovery. Historical
 LLWR reports remain evidence for their recorded revisions, not instructions to
 recreate a retired wallet or convert historical private state.
 
-Other commands use an owner-only JSON configuration with absolute paths:
-
-```json
-{
-  "schema": "cec-wallet-cli-v1",
-  "wallet_dir": "/absolute/run/wallets/alice",
-  "keyring_dir": "/absolute/run/keyrings/alice",
-  "api_address": "127.0.0.1:28080",
-  "engine_genesis_file": "/absolute/run/engine-genesis.json",
-  "expected_engine_sha256": "64_lowercase_hex_characters",
-  "expected_config_hash": "64_lowercase_hex_characters",
-  "native_observer": "/absolute/cec/.local/bin/cec-engine-observer",
-  "crypto_profile": "/absolute/run/profile/crypto-profile.json",
-  "crypto_lock": "/absolute/run/profile/crypto-lock.json",
-  "verification_key": "/absolute/run/profile/verification-key.bin",
-  "cargo_lock": "/absolute/run/profile/Cargo.lock",
-  "history_cache": "/absolute/run/public-history/alice",
-  "proof_threads": 2
-}
-```
-
-The hash placeholders must be replaced with the locally trusted run identities.
-Profile artifacts must match the wallet binary's reviewed build. The history
-cache must be separate from both private directories. The API accepts only a
-literal loopback socket address; it does not follow redirects or use DNS/proxies.
-One to four proof threads are supported. These are local resource limits, not
-protocol parameters.
-
-Maintained in-process development workloads use `CurrentWallet` and
-`current_wallet_command` over the same indexed store and authenticated incremental
-observer. They take the same sole writer and transport pin; they contain no old
-wallet decoder. Current constructor timing spans for bootstrap and opening overlap
-because that public constructor performs both. Their source bindings apply to newly generated
-evidence only. The isolated native microbenchmark measures common cryptography,
-receipt validation, recipient decryption and tree operations; it makes no wallet
-persistence or spendability measurement.
+Ordinary NAM payments use the enrolled [owner runtime/API](PNDR-OWNER-API.md),
+with configuration schema `cec-pndr-owner-runtime-v2`, current initialization
+trust/material and encrypted store domain `cec-private-wallet-nam-v3`. The raw
+address `send`/`prepare`/`release` commands, duplicate in-process command wallet and their
+old ordinary-payment benchmark adapters have been removed. Unsupported
+predecessor command/store/profile inputs refuse without conversion or reset.
+Retained swap/recovery-specific primitives keep their authority guards; their
+remaining current-NAM integration belongs to S08/S09 and is not established by
+the ordinary S06 journey.
 
 The actor owns receiver allocation, proof construction, durable pending locks,
 exact outboxes, native history verification and recovery. The CLI sends typed
 requests through owner-local IPC; it does not open a second direct wallet stack.
 Use `receive` to allocate a receiver, `sync` for authenticated continuation,
-`send` or `prepare`/`release` for a retained payment, `command_status` to query
-that same command, and `recover` with an explicit current recovery policy.
+the owner API's exact quote/confirm/query for ordinary payments, and
+`command_status` for retained command observations. `recover` retains its
+explicit policy and authority boundaries; the full NAM recovery journey is S09.
 `received_spendability` remains distinct from a transport reply or receipt.
 Unknown/duplicate fields, changed IDs/payloads and unsupported formats refuse.
 No command accepts a seed, viewing key or witness as an argument.

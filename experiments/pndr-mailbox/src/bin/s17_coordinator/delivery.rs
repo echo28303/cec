@@ -431,6 +431,7 @@ pub(super) fn save_original(path: &Path, scopes: [(&Path, &c::Enrollment); 2]) -
     }
 }
 
+#[derive(Clone)]
 struct OriginalReadScope {
     endpoint: PathBuf,
     enrollment: c::Enrollment,
@@ -495,10 +496,125 @@ fn parallel_original_domains<T: Send>(
         Ok(values)
     })
 }
+fn original_reference(r: &mut l::Cursor<'_>) -> Result<([[u8; 32]; 9], u64)> {
+    let mut fields = [[0; 32]; 9];
+    for field in &mut fields {
+        *field = r.array()?;
+    }
+    Ok((fields, u64::from_be_bytes(r.array()?)))
+}
+fn original_reference_matches(fields: &[[u8; 32]; 9], maximum: u64, e: &c::Enrollment) -> bool {
+    fields[0] == *e.pin().network()
+        && fields[1] == *e.pin().service()
+        && fields[2] == *e.pin().public_key()
+        && fields[4] == *e.namespace()
+        && fields[5] == *e.account()
+        && fields[6] == *e.policy()
+        && fields[7] == *e.catalog()
+        && fields[8] == *e.config_digest()
+        && maximum == e.max_events()
+}
+
+fn authenticate_own_receive_original(
+    root: &Path,
+    scopes: &[OriginalReadScope],
+    own_enrollment: &[u8],
+) -> Result<()> {
+    let run = l::current_local_root(root).ok_or(Error::Denied)?;
+    l::need(
+        l::is_nam_s06_root(&run)
+            && ["p", "q", "r"]
+                .iter()
+                .any(|role| root.as_os_str() == run.join(role).as_os_str())
+            && scopes.len() == 2,
+    )?;
+    // Independent original archive authority anchors this owner's sender Pair,
+    // both provider identities, original context and failure-domain references.
+    pndr_mailbox::pndr_s28_grant::verify_s28_endpoint_files(&root.join("c.sock"))
+        .map_err(|_| Error::Denied)?;
+    let anchored = l::read(&root.join("enrollment"), 16384)?;
+    let mut original = l::Cursor::new(&anchored);
+    original.tag(b"PNDRS17EN\x01")?;
+    let sender_bytes = original.blob(4096)?;
+    let sender = checked(w::Pair::parse_for_capacity(
+        sender_bytes,
+        w::Capacity::S28LocalV1,
+    ))?;
+    checked(w::Pair::parse_for_capacity(
+        original.blob(4096)?,
+        w::Capacity::S28LocalV1,
+    ))?;
+    let mut sender_references = Vec::new();
+    for _ in 0..2 {
+        original_reference(&mut original)?;
+        sender_references.push(original_reference(&mut original)?);
+    }
+    original.end()?;
+
+    let mut own = l::Cursor::new(own_enrollment);
+    own.tag(b"PNDRS17EN\x01")?;
+    l::need(own.blob(4096)? == sender_bytes)?;
+    let receiving = checked(w::Pair::parse_for_capacity(
+        own.blob(4096)?,
+        w::Capacity::S28LocalV1,
+    ))?;
+    l::need(receiving.original == sender.original)?;
+    let metrics = Metrics::default();
+    let mut namespaces = std::collections::BTreeSet::new();
+    for reference in &sender_references {
+        l::need(namespaces.insert(reference.0[4]))?;
+    }
+    for domain in 0..2 {
+        let receive_reference = original_reference(&mut own)?;
+        let sender_reference = original_reference(&mut own)?;
+        l::need(sender_reference == sender_references[domain])?;
+        let e = &scopes[domain].enrollment;
+        let provider = &sender.domains[domain];
+        let namespace_root = root.join(["ra", "rb"][domain]);
+        l::need(
+            scopes[domain].endpoint.as_os_str() == namespace_root.join("m.sock").as_os_str()
+                && receiving.domains[domain].service == provider.service
+                && receiving.domains[domain].key == provider.key
+                && *e.pin().network() == sender.original[..32]
+                && *e.pin().service() == provider.service
+                && *e.pin().public_key() == provider.key
+                && e.read().grant().capacity == w::Capacity::S28LocalV1
+                && e.generation() == 1
+                && receive_reference.0[3] == sender_reference.0[3]
+                && namespaces.insert(*e.namespace())
+                && original_reference_matches(&receive_reference.0, receive_reference.1, e),
+        )?;
+        // Bind the receiving Pair to its exact original journal enrollment and
+        // authenticated READ capability without opening a DB or reading a seed.
+        let config = l::read(&namespace_root.join("config"), j::MAX_CONFIG12)?;
+        let mut outer = l::Cursor::new(&config);
+        outer.tag(b"PNDRJ12F\x01")?;
+        outer.blob(j::MAX_CONFIG12)?;
+        let journal = outer.blob(j::MAX_CONFIG12)?;
+        outer.end()?;
+        l::need(journal.len() == 444 + 3 * j::CAP_LEN12)?;
+        let enrolled = j::Enrollment::parse(&journal[..444], e.pin(), &metrics)?;
+        let read = j::Capability12::parse(
+            &journal[444 + j::CAP_LEN12..444 + 2 * j::CAP_LEN12],
+            e.pin(),
+            &metrics,
+        )?;
+        l::need(enrolled.identity(&metrics) == receiving.domains[domain].enrollment)?;
+        // This existing verifier supports delivery's one-PUT public funding
+        // base, checks the exact config digest and signed scoped journal READ.
+        l::s30_public_funding_base(&config, e, &enrolled, &read)?;
+    }
+    own.end()
+}
+
 // The kit's new-profile read capabilities select finite response framing only
 // after the maintained endpoint's complete original grant/configuration proof.
 fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
     let root = kit.parent().ok_or(Error::Denied)?;
+    if kit.file_name().is_some_and(|n| n == "own-receive-original") {
+        let own = l::read(&root.join("own-receive-enrollment"), 16384)?;
+        return authenticate_own_receive_original(root, scopes, &own);
+    }
     let selected = if kit.file_name().is_some_and(|n| n == "recipient-original") {
         0
     } else if kit.file_name().is_some_and(|n| n == "sender-original") {
@@ -520,11 +636,7 @@ fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Re
     l::need(scopes.len() == 2)?;
     for domain in 0..2 {
         for role in 0..2 {
-            let mut fields = [[0; 32]; 9];
-            for field in &mut fields {
-                *field = r.array()?;
-            }
-            let maximum = u64::from_be_bytes(r.array()?);
+            let (fields, maximum) = original_reference(&mut r)?;
             if role == selected {
                 let e = &scopes[domain].enrollment;
                 let namespace_root = if selected == 0 && root.file_name().is_some_and(|n| n == "r")
@@ -539,17 +651,7 @@ fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Re
                     ["ra", "rb"][domain]
                 };
                 l::need(scopes[domain].endpoint == namespace_root.join(service).join("m.sock"))?;
-                l::need(
-                    fields[0] == *e.pin().network()
-                        && fields[1] == *e.pin().service()
-                        && fields[2] == *e.pin().public_key()
-                        && fields[4] == *e.namespace()
-                        && fields[5] == *e.account()
-                        && fields[6] == *e.policy()
-                        && fields[7] == *e.catalog()
-                        && fields[8] == *e.config_digest()
-                        && maximum == e.max_events(),
-                )?;
+                l::need(original_reference_matches(&fields, maximum, e))?;
             }
         }
     }
@@ -644,7 +746,36 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     let output = r.path()?;
     r.end()?;
     let raw = l::read(&kit, 4096)?;
-    let mut r = l::Cursor::new(&raw);
+    let (capacity, scopes) = parse_original_scopes(&raw)?;
+    if capacity == w::Capacity::S28LocalV1 {
+        authenticate_current_original(&kit, &scopes)?;
+    }
+    let deadline =
+        original_retrieval_deadline(&kit, [&scopes[0].endpoint, &scopes[1].endpoint], started);
+    let domains = original_domains(deadline, |domain| {
+        retrieve_original_domain(&scopes[domain], deadline)
+    })?;
+    let limit = if capacity == w::Capacity::S28LocalV1 {
+        w::S28Local::MAX_INVENTORY_BYTES
+    } else {
+        10 + 2 * (1 + capacity.max_members() * (140 + 4 + 65536))
+    };
+    let mut out = zeroize::Zeroizing::new(original_response_tag(capacity).to_vec());
+    for domain in domains {
+        l::need(
+            out.len()
+                .checked_add(domain.len())
+                .is_some_and(|n| n <= limit),
+        )?;
+        out.extend_from_slice(&domain);
+    }
+    l::need(out.len() <= limit && deadline.is_none_or(|deadline| Instant::now() < deadline))?;
+    // No output exists until both full verified copies have succeeded.
+    l::write(&output, &out)
+}
+
+fn parse_original_scopes(raw: &[u8]) -> Result<(w::Capacity, Vec<OriginalReadScope>)> {
+    let mut r = l::Cursor::new(raw);
     r.tag(b"PNDRS17RK\x01")?;
     let m = Metrics::default();
     let mut scopes = Vec::with_capacity(2);
@@ -674,37 +805,85 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     }
     // Validate the entire original kit before contacting either domain.
     r.end()?;
-    let capacity = capacity.ok_or(Error::Denied)?;
-    if capacity == w::Capacity::S28LocalV1 {
-        authenticate_current_original(&kit, &scopes)?;
-    }
-    let deadline =
-        original_retrieval_deadline(&kit, [&scopes[0].endpoint, &scopes[1].endpoint], started);
-    let domains = original_domains(deadline, |domain| {
-        retrieve_original_domain(&scopes[domain], deadline)
-    })?;
-    let limit = if capacity == w::Capacity::S28LocalV1 {
-        w::S28Local::MAX_INVENTORY_BYTES
-    } else {
-        10 + 2 * (1 + capacity.max_members() * (140 + 4 + 65536))
-    };
-    let mut out = zeroize::Zeroizing::new(original_response_tag(capacity).to_vec());
-    for domain in domains {
-        l::need(
-            out.len()
-                .checked_add(domain.len())
-                .is_some_and(|n| n <= limit),
-        )?;
-        out.extend_from_slice(&domain);
-    }
-    l::need(out.len() <= limit && deadline.is_none_or(|deadline| Instant::now() < deadline))?;
-    // No output exists until both full verified copies have succeeded.
-    l::write(&output, &out)
+    Ok((capacity.ok_or(Error::Denied)?, scopes))
 }
 
 #[cfg(test)]
 mod parallel_original_tests {
     use super::*;
+    #[test]
+    #[ignore = "read-only retained current NAM own-receive authority; no services"]
+    fn nam_own_receive_original_authenticates_actual_scopes_and_refuses_substitution() -> Result<()>
+    {
+        let run = Path::new(l::PRIVATE_NAM_S06_SECOND);
+        let load = |role| -> Result<_> {
+            let root = run.join(role);
+            let raw = l::read(&root.join("own-receive-original"), 4096)?;
+            let (_, scopes) = parse_original_scopes(&raw)?;
+            let enrollment = l::read(&root.join("own-receive-enrollment"), 16384)?;
+            Ok((root, scopes, enrollment))
+        };
+        let bob = load("q")?;
+        let carol = load("r")?;
+        for (owner, peer) in [(&bob, &carol), (&carol, &bob)] {
+            authenticate_current_original(&owner.0.join("own-receive-original"), &owner.1)?;
+            let mut foreign = owner.1.clone();
+            foreign[0].enrollment = peer.1[0].enrollment.clone();
+            assert!(authenticate_own_receive_original(&owner.0, &foreign, &owner.2).is_err());
+            let mut swapped = owner.1.clone();
+            swapped.swap(0, 1);
+            assert!(authenticate_own_receive_original(&owner.0, &swapped, &owner.2).is_err());
+            let parse_pairs = |raw: &[u8]| -> Result<_> {
+                let mut r = l::Cursor::new(raw);
+                r.tag(b"PNDRS17EN\x01")?;
+                let sender = checked(w::Pair::parse_for_capacity(
+                    r.blob(4096)?,
+                    w::Capacity::S28LocalV1,
+                ))?;
+                let recipient = checked(w::Pair::parse_for_capacity(
+                    r.blob(4096)?,
+                    w::Capacity::S28LocalV1,
+                ))?;
+                Ok((sender, recipient))
+            };
+            let (sender, recipient) = parse_pairs(&owner.2)?;
+            let (foreign_sender, _) = parse_pairs(&peer.2)?;
+            let replace = |sender: &w::Pair, recipient: &w::Pair| -> Result<Vec<u8>> {
+                let mut raw = b"PNDRS17EN\x01".to_vec();
+                l::blob(&mut raw, &checked(sender.encode())?)?;
+                l::blob(&mut raw, &checked(recipient.encode())?)?;
+                raw.extend_from_slice(&owner.2[owner.2.len() - 4 * 296..]);
+                Ok(raw)
+            };
+            assert!(
+                authenticate_own_receive_original(
+                    &owner.0,
+                    &owner.1,
+                    &replace(&foreign_sender, &recipient)?
+                )
+                .is_err()
+            );
+            let mut foreign_context = recipient.clone();
+            foreign_context.original[96] ^= 1;
+            assert!(
+                authenticate_own_receive_original(
+                    &owner.0,
+                    &owner.1,
+                    &replace(&sender, &foreign_context)?
+                )
+                .is_err()
+            );
+            assert!(
+                authenticate_current_original(
+                    &owner.0.join("own-receive-original-other"),
+                    &owner.1
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn current_original_serialization_keeps_wide_counts_and_old_framing() -> Result<()> {
         let cap = w::Capacity::S28LocalV1;

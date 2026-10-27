@@ -4,23 +4,10 @@
   "recovery_contract": "cec-recovery-convergence-v2",
   "validator_count": 4,
   "wallets": [
-    {
-      "name": "A",
-      "allocations_atomic": [
-        "50",
-        "50"
-      ]
-    },
-    {
-      "name": "B",
-      "allocations_atomic": []
-    },
-    {
-      "name": "recipient",
-      "allocations_atomic": []
-    }
+    "A",
+    "B",
+    "recipient"
   ],
-  "fixed_fee_atomic": "1",
   "consensus_limits": {
     "max_transaction_bytes": 10000,
     "max_frame_bytes": 1048576,

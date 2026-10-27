@@ -1,6 +1,6 @@
 //! Default-off native ND1 open boundary. Only this module constructs the sealed
 //! authenticated result; it conveys envelope integrity, never sender/history credit.
-use cec_crypto::pndr_nd1::{self as codec, Context, Package, Reference};
+use cec_crypto::pndr_nd1::{self as codec, Association, Context, Payload};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
@@ -112,13 +112,18 @@ impl PinnedWorker {
 pub struct DeliveryGrant {
     seed: Zeroizing<[u8; 32]>,
     context: Context,
+    association: Association,
 }
 impl DeliveryGrant {
-    pub fn new(seed: [u8; 32], context: Context) -> Self {
+    pub fn new(seed: [u8; 32], context: Context, association: Association) -> Self {
         Self {
             seed: Zeroizing::new(seed),
             context,
+            association,
         }
+    }
+    pub fn association(&self) -> &Association {
+        &self.association
     }
     pub fn context(&self) -> &Context {
         &self.context
@@ -143,17 +148,8 @@ impl AuthenticatedEnvelope {
     pub fn plaintext(&self) -> &[u8] {
         &self.plaintext
     }
-    pub fn package(&self) -> std::result::Result<Package, codec::Reject> {
-        if self.context.purpose() != codec::Purpose::Note {
-            return Err(codec::Reject::Context);
-        }
-        Package::decode(&self.plaintext)
-    }
-    pub fn reference(&self) -> std::result::Result<Reference, codec::Reject> {
-        if self.context.purpose() != codec::Purpose::LaterReference {
-            return Err(codec::Reject::Context);
-        }
-        Reference::decode(&self.plaintext)
+    pub fn payload(&self) -> std::result::Result<Payload, codec::Reject> {
+        Payload::decode(&self.plaintext).map_err(|_| codec::Reject::Encoding)
     }
     /// Constructed only after exact request/response binding, full pipe EOF and
     /// normal status zero. These are local IPC facts, not remote sender identity.
@@ -254,6 +250,8 @@ pub fn open(
     frame: &[u8],
     timeout: Duration,
 ) -> Result<AuthenticatedEnvelope> {
+    codec::check_association(&grant.context, &grant.association)
+        .map_err(|_| EnvelopeError::new(ErrorKind::Input))?;
     codec::parse_frame(frame, grant.context.purpose())
         .map_err(|_| EnvelopeError::new(ErrorKind::Input))?;
     if timeout.is_zero() || timeout > Duration::from_secs(120) {
@@ -270,6 +268,7 @@ pub fn open(
         association,
         context: grant.context.clone(),
         seed: Zeroizing::new(*grant.seed),
+        grant: grant.association.clone(),
         frame: frame.to_vec(),
     }
     .encode()
@@ -378,7 +377,12 @@ pub fn open(
         match codec::decode_response(&evidence.stdout, &binding, &grant.context)
             .map_err(|_| ErrorKind::Output)?
         {
-            codec::OpenResponse::Authenticated(_) => (),
+            codec::OpenResponse::Authenticated(plaintext) => {
+                let payload = Payload::decode(plaintext).map_err(|_| ErrorKind::Output)?;
+                if payload.association != grant.association {
+                    return Err(ErrorKind::Authentication);
+                }
+            }
             codec::OpenResponse::Refused => return Err(ErrorKind::Authentication),
         }
         Ok(())
@@ -480,7 +484,7 @@ mod tests {
         assert_eq!(meta.uid(), unsafe { libc::geteuid() });
         let expected: [u8; 32] = Sha256::digest(good(fs::read(&worker_path))).into();
         let worker = good(PinnedWorker::pin(&worker_path, expected));
-        let generated = invoke(&fixture_path, b"PNDRND1F\x01\x01");
+        let generated = invoke(&fixture_path, b"PNDRNAMF\x01\x01");
         assert_eq!(generated.len(), 1248);
         let seed: [u8; 32] = good(generated[..32].try_into());
         let context = good(Context::new(
@@ -488,29 +492,48 @@ mod tests {
             [2; 32],
             [3; 32],
             [4; 32],
-            codec::Purpose::LaterReference,
+            codec::Purpose::Delivery,
             1,
             1,
         ));
+        let recovered = invoke(&fixture_path, b"PNDRNAMF\x01\x01");
+        let mut owner = [0; 32];
+        owner[0] = 11;
+        let mut rho = [0; 32];
+        rho[0] = 13;
+        let association = codec::Association {
+            recipient: owner,
+            delivery_key: good(codec::key_id(&generated[32..])),
+            recovery_key: good(codec::key_id(&recovered[32..])),
+            generation: 1,
+            purpose: codec::KeyPurpose::Delivery,
+        };
         let plain = good(
-            Reference {
-                tid: [8; 32],
-                eid: [9; 32],
-                slot: 1,
+            Payload {
+                context: [8; 32],
+                transaction: [9; 32],
+                output_index: 6,
+                opening: codec::Opening {
+                    asset: [7; 32],
+                    amount: 17,
+                    owner: good(codec::FieldBytes::new(owner)),
+                    rho: good(codec::FieldBytes::new(rho)),
+                },
+                association: association.clone(),
             }
             .encode(),
         );
-        let mut q = Zeroizing::new(b"PNDRND1F\x01\x02".to_vec());
+        let mut q = Zeroizing::new(b"PNDRNAMF\x01\x02".to_vec());
         q.extend(seed);
         q.extend(context.encode().as_slice());
         q.extend(plain.as_slice());
         let frame = invoke(&fixture_path, &q);
-        let grant = DeliveryGrant::new(seed, context.clone());
+        let grant = DeliveryGrant::new(seed, context.clone(), association.clone());
         let token = good(open(&worker, &grant, &frame, Duration::from_secs(5)));
         assert!(token.request_bound());
         assert_eq!(token.child_exit_code(), 0);
-        assert!(token.reference().is_ok());
-        let wrong = DeliveryGrant::new([0; 32], context.clone());
+        assert!(token.payload().is_ok());
+        let wrong = DeliveryGrant::new([0; 32], context.clone(), association.clone());
         let error = refused(open(&worker, &wrong, &frame, Duration::from_secs(5)));
         assert_eq!(error.kind(), ErrorKind::Authentication);
         assert_eq!(error.exit_code(), Some(0));
@@ -525,14 +548,14 @@ mod tests {
             [2; 32],
             [3; 32],
             [4; 32],
-            codec::Purpose::LaterReference,
+            codec::Purpose::Delivery,
             1,
             1,
         ));
         assert_eq!(
             refused(open(
                 &worker,
-                &DeliveryGrant::new(seed, foreign),
+                &DeliveryGrant::new(seed, foreign, association.clone()),
                 &frame,
                 Duration::from_secs(5)
             ))

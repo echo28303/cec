@@ -32,9 +32,6 @@ use std::{
 pub mod admission;
 #[path = "runtime_inspection.rs"]
 mod inspection;
-pub use crate::runtime_backend::{
-    ReleasedDeliveryInspection, ReleasedDeliveryScope, SelectedOriginalReleaseScope,
-};
 use admission::{Branch, Stage, Trace};
 pub use inspection::{InventoryInspection, OwnedNoteInspection};
 
@@ -188,8 +185,6 @@ pub struct RuntimeEnvironment {
     inputs: TrustedInputs,
     shared_proof_pool: Option<Arc<rayon::ThreadPool>>,
     observation_scope: Option<ObservationScope>,
-    delivery_scope: Option<ReleasedDeliveryScope>,
-    selected_release_scope: Option<SelectedOriginalReleaseScope>,
     selected_recipient_transactions: Option<Vec<Id>>,
     #[cfg(feature = "pndr-recovery-candidate")]
     pndr_authority: Option<Arc<cec_abci::pndr_publication::Authority>>,
@@ -263,8 +258,6 @@ impl RuntimeEnvironment {
             inputs: TrustedInputs::from(&config),
             shared_proof_pool: None,
             observation_scope: None,
-            delivery_scope: None,
-            selected_release_scope: None,
             selected_recipient_transactions: None,
             #[cfg(feature = "pndr-recovery-candidate")]
             pndr_authority: None,
@@ -289,37 +282,6 @@ impl RuntimeEnvironment {
         self.observation_scope = Some(ObservationScope { local_command, tx });
         self
     }
-    /// Retry only the exact original released outbox. All new financial
-    /// commands, address/proof/recovery work and foreign outboxes are refused.
-    pub fn with_released_delivery(mut self, scope: ReleasedDeliveryScope) -> Result<Self> {
-        if self.observation_scope.is_some()
-            || self.delivery_scope.is_some()
-            || self.selected_release_scope.is_some()
-            || (scope.network_id, scope.profile_id)
-                != (self.context().network, self.context().profile)
-        {
-            return Err(RuntimeError::Configuration);
-        }
-        self.delivery_scope = Some(scope);
-        Ok(self)
-    }
-    /// Release and deliver one exact selected original Prepare. The actor
-    /// refuses every other financial, address, proof, and recovery command.
-    pub fn with_selected_original_release(
-        mut self,
-        scope: SelectedOriginalReleaseScope,
-    ) -> Result<Self> {
-        if self.observation_scope.is_some()
-            || self.delivery_scope.is_some()
-            || self.selected_release_scope.is_some()
-            || (scope.delivery.network_id, scope.delivery.profile_id)
-                != (self.context().network, self.context().profile)
-        {
-            return Err(RuntimeError::Configuration);
-        }
-        self.selected_release_scope = Some(scope);
-        Ok(self)
-    }
     /// Observation-only recipient for the exact remaining original payments.
     pub fn with_selected_recipient_observation(mut self, transactions: Vec<Id>) -> Result<Self> {
         if transactions.is_empty()
@@ -330,8 +292,6 @@ impl RuntimeEnvironment {
                 .len()
                 != transactions.len()
             || self.observation_scope.is_some()
-            || self.delivery_scope.is_some()
-            || self.selected_release_scope.is_some()
         {
             return Err(RuntimeError::Configuration);
         }
@@ -472,16 +432,6 @@ impl RuntimeEnvironment {
         if let Some(scope) = self.observation_scope {
             backend
                 .set_observation_only(scope)
-                .map_err(|_| RuntimeError::Admission)?;
-        }
-        if let Some(scope) = self.delivery_scope {
-            backend
-                .set_released_delivery(scope)
-                .map_err(|_| RuntimeError::Admission)?;
-        }
-        if let Some(scope) = self.selected_release_scope {
-            backend
-                .set_selected_original_release(scope)
                 .map_err(|_| RuntimeError::Admission)?;
         }
         if let Some(transactions) = &self.selected_recipient_transactions {
@@ -777,14 +727,10 @@ impl RuntimeEnvironment {
                 &[&metadata.next_receiver],
             )),
             receive_assignment_digest: None,
-            ordinary_change_draw: None,
             input_origins_hex: Vec::new(),
             input_nullifiers_hex: Vec::new(),
             input_spenders_hex: Vec::new(),
             owned_input_value_atomic: "0".into(),
-            payment_amount_atomic: None,
-            change_amount_atomic: None,
-            fee_atomic: None,
         };
         match (receiver, intent_state) {
             (Some(used), None) => {
@@ -811,10 +757,8 @@ impl RuntimeEnvironment {
                 );
                 if row.association.schema != "cec-wallet-runtime-backend-v1"
                     || row.association.local_id != local_id
-                    || !matches!(
-                        row.association.kind.as_str(),
-                        "prepare" | "send" | "recover"
-                    )
+                    || row.association.kind != "recover"
+                    || row.association.original.is_none()
                     || row.intent != expanded
                     || row.tx != Some(tx)
                     || row.payload_hash
@@ -828,6 +772,7 @@ impl RuntimeEnvironment {
                     .map_err(wallet_error)?
                     .ok_or(RuntimeError::PrivateState)?;
                 if operation.owned_real_inputs != intent.inputs
+                    || intent.original.is_none()
                     || operation.original != intent.original
                     || operation.original != row.association.original
                 {
@@ -863,7 +808,7 @@ impl RuntimeEnvironment {
                     )
                     .map_err(|_| RuntimeError::PrivateState)?;
                 if *payment.tx_id() != tx
-                    || *payment.nullifiers() != operation.candidate_scope
+                    || payment.nullifiers().as_slice() != operation.candidate_scope.as_slice()
                     || (payment.kind() == cec_crypto::PaymentKind::Recovery)
                         != operation.original.is_some()
                 {
@@ -917,31 +862,6 @@ impl RuntimeEnvironment {
                         result.reservation_owned_count += 1;
                     }
                 }
-                if matches!(row.association.kind.as_str(), "prepare" | "send") {
-                    let request = crate::PaymentRequest::from_address(
-                        row.association
-                            .address
-                            .as_deref()
-                            .ok_or(RuntimeError::PrivateState)?,
-                        &metadata.network,
-                        intent.amount,
-                    )
-                    .map_err(|_| RuntimeError::PrivateState)?;
-                    if row.association.amount != Some(intent.amount)
-                        || request.receiver().to_raw_address_bytes().as_slice() != intent.receiver
-                        || owned_value
-                            != u128::from(intent.amount)
-                                + u128::from(intent.change)
-                                + u128::from(binding.fee)
-                        || intent.change_index.is_some() != (intent.change > 0)
-                    {
-                        return Err(RuntimeError::PrivateState);
-                    }
-                    result.ordinary_change_draw = Some(intent.change > 0);
-                    result.payment_amount_atomic = Some(intent.amount);
-                    result.change_amount_atomic = Some(intent.change);
-                    result.fee_atomic = Some(binding.fee);
-                }
                 result.owned_input_value_atomic = owned_value.to_string();
                 result.kind = row.association.kind;
                 result.payload_sha256 = hex::encode(row.payload_hash);
@@ -955,52 +875,6 @@ impl RuntimeEnvironment {
             .check_joint_selection(view.selection_hash())
             .map_err(wallet_error)?;
         Ok(result)
-    }
-
-    /// Read original persisted delivery DATA before runtime boot/retry rebasing.
-    /// Requires the stopped original sole writer; performs no durable commit.
-    pub fn inspect_released_delivery(
-        &self,
-        configuration: &Path,
-        local_id: [u8; 16],
-        deadline: Instant,
-    ) -> Result<ReleasedDeliveryInspection> {
-        check_deadline(deadline)?;
-        let config = self.configuration(configuration)?;
-        owner_directory(&config.wallet_dir)?;
-        owner_directory(&config.keyring_dir)?;
-        check_cache_separation(&config)?;
-        if require_joint_format(&config.keyring_dir).is_err() {
-            return Err(RuntimeError::PrivateState);
-        }
-        let id = wallet_identity(&config.keyring_dir)?;
-        let objects = config.wallet_dir.join("indexed-objects-v2");
-        let public = public_pages(&config);
-        check_public_separation(&config, &objects, &public)?;
-        let head = self
-            .open_native_head(
-                &config.keyring_dir,
-                &objects.join("objects"),
-                self.context(),
-                id,
-            )
-            .map_err(head_error)?;
-        let mut store = WalletStore::open_joint(&objects, head).map_err(wallet_error)?;
-        let mut view = VerifiedIncremental::restore(
-            &self.genesis,
-            store.joint_head().map_err(wallet_error)?,
-            &public,
-        )
-        .map_err(|_| RuntimeError::PublicCacheRepairRequired)?;
-        let snapshot = crate::runtime_backend::inspect_released_delivery_state(
-            &mut store, &mut view, id, local_id,
-        )
-        .map_err(|_| RuntimeError::PrivateState)?;
-        store
-            .check_joint_selection(view.selection_hash())
-            .map_err(wallet_error)?;
-        check_deadline(deadline)?;
-        Ok(snapshot)
     }
 
     /// Complete an offline export under the same original writer after the
@@ -1445,17 +1319,11 @@ pub struct CommandInspection {
     pub internal_counter_digest: String,
     pub external_counter_digest: String,
     pub receive_assignment_digest: Option<String>,
-    /// Derived from authenticated owned inputs and the exact retained ordinary
-    /// request/fee/change conservation. Owner-local inspection is private DATA.
-    pub ordinary_change_draw: Option<bool>,
     /// Explicit owner-local inspection DATA. Never emitted in routine IPC/logs.
     pub input_origins_hex: Vec<String>,
     pub input_nullifiers_hex: Vec<String>,
     pub input_spenders_hex: Vec<Option<String>>,
     pub owned_input_value_atomic: String,
-    pub payment_amount_atomic: Option<u64>,
-    pub change_amount_atomic: Option<u64>,
-    pub fee_atomic: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1464,8 +1332,6 @@ struct InspectionAssociation {
     schema: String,
     local_id: [u8; 16],
     kind: String,
-    address: Option<String>,
-    amount: Option<u64>,
     original: Option<Id>,
 }
 #[derive(Deserialize)]

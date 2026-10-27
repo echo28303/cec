@@ -19,7 +19,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 type Id = [u8; 32];
-pub(crate) const DOMAIN: &str = "cec-private-wallet-indexed-v2";
+pub(crate) const DOMAIN: &str = "cec-private-wallet-nam-v3";
 const CHUNK: usize = 128 * 1024;
 const MAX_BLOB: u64 = 64 * 1024 * 1024;
 const MAX_BATCH_WRITES: usize = 64;
@@ -528,7 +528,7 @@ pub struct OperationRecord {
     pub tx: Id,
     pub bytes: BlobRef,
     pub owned_real_inputs: Vec<Id>,
-    pub candidate_scope: [Id; 2],
+    pub candidate_scope: Vec<Id>,
     pub original: Option<Id>,
     pub sequence: u64,
 }
@@ -537,7 +537,7 @@ pub struct OperationRecord {
 pub struct ReceiptRecord {
     pub tx: Id,
     pub bytes: BlobRef,
-    pub candidate_scope: [Id; 2],
+    pub candidate_scope: Vec<Id>,
     pub sequence: u64,
 }
 
@@ -619,6 +619,31 @@ pub struct NoteData {
     pub note_version: u8,
     pub internal: bool,
     pub position: Option<u64>,
+}
+
+/// Current NAM note DATA retained in the same encrypted wallet index. Neither
+/// this row nor its delivery provenance confers eligibility; the owner checks
+/// its opening, ownership and current authenticated history before selection.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamNoteData {
+    pub origin: Id,
+    pub output_index: u16,
+    pub nullifier: Id,
+    pub commitment: Id,
+    pub opening: Vec<u8>,
+    pub internal: bool,
+    pub position: u64,
+}
+impl NamNoteData {
+    pub fn opening(&self) -> Result<cec_nam::note::Opening> {
+        let opening =
+            cec_nam::note::Opening::decode(&self.opening).map_err(|_| WalletError::Note)?;
+        if opening.commitment().map_err(|_| WalletError::Note)?.bytes() != self.commitment {
+            return Err(WalletError::Note);
+        }
+        Ok(opening)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1315,7 +1340,7 @@ impl WalletStore {
         if operation.original.is_some()
             || data.consumed.len() != operation.owned_real_inputs.len()
             || data.consumed.is_empty()
-            || data.consumed.len() > 2
+            || data.consumed.len() > cec_nam::note::INPUTS
             || data
                 .consumed
                 .iter()
@@ -1400,8 +1425,8 @@ impl WalletStore {
             if intent.original != Some(tx)
                 || !matches!(self.intent_state(&child)?, Some(IntentState::Prepared))
                 || intent.inputs.is_empty()
-                || intent.inputs.len() > 2
-                || (intent.inputs.len() == 2 && intent.inputs[0] == intent.inputs[1])
+                || intent.inputs.len() > cec_nam::note::INPUTS
+                || !valid_scope(&intent.inputs)
                 || intent
                     .inputs
                     .iter()
@@ -1540,7 +1565,9 @@ impl WalletStore {
         let data: Option<TerminalConflictData> =
             self.optional(&key(b"p/terminal-conflict/", tx))?;
         if data.as_ref().is_some_and(|row| {
-            row.original != *tx || row.consumed.is_empty() || row.consumed.len() > 2
+            row.original != *tx
+                || row.consumed.is_empty()
+                || row.consumed.len() > cec_nam::note::INPUTS
         }) {
             return Err(WalletError::Artifact);
         }
@@ -1551,7 +1578,9 @@ impl WalletStore {
         let data: Option<TerminalPreparedData> =
             self.optional(&key(b"p/terminal-prepared/", id))?;
         if data.as_ref().is_some_and(|row| {
-            row.intent != *id || row.consumed.is_empty() || row.consumed.len() > 2
+            row.intent != *id
+                || row.consumed.is_empty()
+                || row.consumed.len() > cec_nam::note::INPUTS
         }) {
             return Err(WalletError::Artifact);
         }
@@ -1568,7 +1597,7 @@ impl WalletStore {
         if intent.original.is_some()
             || !matches!(self.intent_state(&id)?, Some(IntentState::Prepared))
             || data.consumed.len() != intent.inputs.len()
-            || (intent.inputs.len() == 2 && intent.inputs[0] == intent.inputs[1])
+            || !valid_scope(&intent.inputs)
             || data
                 .consumed
                 .iter()
@@ -1650,8 +1679,8 @@ impl WalletStore {
             || parent.original.is_some()
             || !matches!(self.intent_state(&child)?, Some(IntentState::Prepared))
             || intent.inputs.is_empty()
-            || intent.inputs.len() > 2
-            || (intent.inputs.len() == 2 && intent.inputs[0] == intent.inputs[1])
+            || intent.inputs.len() > cec_nam::note::INPUTS
+            || !valid_scope(&intent.inputs)
             || intent
                 .inputs
                 .iter()
@@ -1921,12 +1950,12 @@ impl WalletStore {
             if record.tx != *tx
                 || record.sequence == 0
                 || record.sequence > self.metadata.operation_count
-                || record.bytes.length != selected_payment_length(&self.metadata.profile) as u64
+                || record.bytes.length > selected_payment_length(&self.metadata.profile) as u64
                 || record.owned_real_inputs.is_empty()
-                || record.owned_real_inputs.len() > 2
+                || record.owned_real_inputs.len() > cec_nam::note::INPUTS
                 || (record.owned_real_inputs.len() == 2
                     && record.owned_real_inputs[0] == record.owned_real_inputs[1])
-                || record.candidate_scope[0] == record.candidate_scope[1]
+                || !valid_scope(&record.candidate_scope)
                 || record
                     .owned_real_inputs
                     .iter()
@@ -1946,7 +1975,7 @@ impl WalletStore {
             if record.tx != *tx
                 || record.sequence == 0
                 || record.sequence > self.metadata.receipt_count
-                || record.candidate_scope[0] == record.candidate_scope[1]
+                || !valid_scope(&record.candidate_scope)
             {
                 return Err(WalletError::Artifact);
             }
@@ -1986,7 +2015,7 @@ impl WalletStore {
         tx: Id,
         bytes: &[u8],
         owned: &[Id],
-        candidate_scope: [Id; 2],
+        candidate_scope: impl AsRef<[Id]>,
         original: Option<Id>,
     ) -> Result<bool> {
         self.ensure_committed()?;
@@ -1997,7 +2026,7 @@ impl WalletStore {
         tx: Id,
         bytes: &[u8],
         owned: &[Id],
-        candidate_scope: [Id; 2],
+        candidate_scope: impl AsRef<[Id]>,
         original: Option<Id>,
         active: bool,
         reservation: Option<Id>,
@@ -2018,42 +2047,52 @@ impl WalletStore {
         tx: Id,
         bytes: &[u8],
         owned: &[Id],
-        candidate_scope: [Id; 2],
+        candidate_scope: impl AsRef<[Id]>,
         original: Option<Id>,
         active: bool,
         reservation: Option<Id>,
         extra: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
     ) -> Result<bool> {
+        let candidate_scope = candidate_scope.as_ref().to_vec();
         self.metadata()?;
         if self.metadata.seed_only_guard || self.metadata.contradiction_guard {
             return Err(WalletError::RecoveryGuarded);
         }
-        if bytes.len() != selected_payment_length(&self.metadata.profile)
+        if bytes.len() > selected_payment_length(&self.metadata.profile)
             || selected_transaction_id(&self.metadata.profile, bytes) != tx
             || owned.is_empty()
-            || owned.len() > 2
+            || owned.len() > cec_nam::note::INPUTS
             || (owned.len() == 2 && owned[0] == owned[1])
-            || candidate_scope[0] == candidate_scope[1]
+            || !valid_scope(&candidate_scope)
             || owned.iter().any(|nf| !candidate_scope.contains(nf))
         {
             return Err(WalletError::Artifact);
         }
         if let Some(binding) = &self.metadata.binding {
-            let context = cec_crypto::PaymentContext {
-                network_id: self.metadata.network,
-                config_hash: binding.config,
-                profile_id: self.metadata.profile,
-                fee: binding.fee,
-            };
-            let header = context
-                .header_bytes_for(if original.is_some() {
-                    cec_crypto::PaymentKind::Recovery
-                } else {
-                    cec_crypto::PaymentKind::Ordinary
-                })
-                .map_err(|_| WalletError::Artifact)?;
-            if selected_payment_header(&self.metadata.profile, bytes)? != header {
-                return Err(WalletError::Network);
+            if let Ok(candidate) = cec_nam::operation::Candidate::decode(bytes) {
+                if candidate.body.context.proof != self.metadata.profile
+                    || candidate.identity().map_err(|_| WalletError::Artifact)? != tx
+                    || original.is_some()
+                {
+                    return Err(WalletError::Network);
+                }
+            } else {
+                let context = cec_crypto::PaymentContext {
+                    network_id: self.metadata.network,
+                    config_hash: binding.config,
+                    profile_id: self.metadata.profile,
+                    fee: binding.fee,
+                };
+                let header = context
+                    .header_bytes_for(if original.is_some() {
+                        cec_crypto::PaymentKind::Recovery
+                    } else {
+                        cec_crypto::PaymentKind::Ordinary
+                    })
+                    .map_err(|_| WalletError::Artifact)?;
+                if selected_payment_header(&self.metadata.profile, bytes)? != header {
+                    return Err(WalletError::Network);
+                }
             }
         }
         if let Some(old) = self.operation(&tx)? {
@@ -2142,7 +2181,7 @@ impl WalletStore {
             tx,
             bytes: blob,
             owned_real_inputs: owned.to_vec(),
-            candidate_scope,
+            candidate_scope: candidate_scope.clone(),
             original,
             sequence,
         };
@@ -2249,7 +2288,7 @@ impl WalletStore {
         &mut self,
         tx: Id,
         bytes: &[u8],
-        candidate_scope: [Id; 2],
+        candidate_scope: impl AsRef<[Id]>,
     ) -> Result<bool> {
         self.ensure_committed()?;
         self.retain_checked_receipt(tx, bytes, candidate_scope, false, &[])
@@ -2263,19 +2302,17 @@ impl WalletStore {
         &mut self,
         tx: Id,
         bytes: &[u8],
-        candidate_scope: [Id; 2],
+        candidate_scope: impl AsRef<[Id]>,
         contradiction: bool,
         notes: &[NoteData],
     ) -> Result<bool> {
+        let candidate_scope = candidate_scope.as_ref().to_vec();
         self.ensure_committed()?;
         self.metadata()?;
         if notes.len() > 4 {
             return Err(WalletError::Limit);
         }
-        if bytes.is_empty()
-            || bytes.len() as u64 > MAX_BLOB
-            || candidate_scope[0] == candidate_scope[1]
-        {
+        if bytes.is_empty() || bytes.len() as u64 > MAX_BLOB || !valid_scope(&candidate_scope) {
             return Err(WalletError::Artifact);
         }
         if let Some(old) = self.receipt(&tx)? {
@@ -2301,7 +2338,7 @@ impl WalletStore {
             &ReceiptRecord {
                 tx,
                 bytes: blob,
-                candidate_scope,
+                candidate_scope: candidate_scope.clone(),
                 sequence,
             },
         )?;
@@ -3602,8 +3639,8 @@ impl WalletStore {
         let intent: IntentData = self.required(&key(b"p/intent/", id))?;
         if intent.id != *id
             || intent.inputs.is_empty()
-            || intent.inputs.len() > 2
-            || intent.receiver.len() != 43
+            || intent.inputs.len() > cec_nam::note::INPUTS
+            || !matches!(intent.receiver.len(), 32 | 43)
             || intent.sequence == 0
             || intent.sequence > self.metadata.intent_count
             || intent.witnesses.len() != intent.inputs.len()
@@ -3637,10 +3674,10 @@ impl WalletStore {
         if self.metadata.seed_only_guard
             || self.metadata.contradiction_guard
             || intent.inputs.is_empty()
-            || intent.inputs.len() > 2
-            || intent.receiver.len() != 43
+            || intent.inputs.len() > cec_nam::note::INPUTS
+            || !matches!(intent.receiver.len(), 32 | 43)
             || intent.amount == 0
-            || (intent.inputs.len() == 2 && intent.inputs[0] == intent.inputs[1])
+            || !valid_scope(&intent.inputs)
             || intent.witnesses.len() != intent.inputs.len()
             || intent.witnesses.iter().any(|w| w.siblings.len() != 32)
         {
@@ -3690,7 +3727,7 @@ impl WalletStore {
                 used,
             })?;
         }
-        if intent.change > 0 {
+        if intent.receiver.len() == 43 && intent.change > 0 {
             intent.change_index = Some(batch.metadata.next_change);
             increment(&mut batch.metadata.next_change)?;
             batch.event(EventData::Counter {
@@ -3710,7 +3747,15 @@ impl WalletStore {
             } {
                 return Err(WalletError::RecoveryGuarded);
             }
-            let note = self.note_data(nf)?.ok_or(WalletError::Note)?;
+            let old_note = if intent.receiver.len() == 43 {
+                Some(self.note_data(nf)?.ok_or(WalletError::Note)?)
+            } else {
+                #[cfg(feature = "pndr-note-import-candidate")]
+                self.nam_note(nf)?.ok_or(WalletError::Note)?;
+                #[cfg(not(feature = "pndr-note-import-candidate"))]
+                return Err(WalletError::Network);
+                None
+            };
             batch.current(
                 lock_key(nf)?,
                 &LockData {
@@ -3719,7 +3764,9 @@ impl WalletStore {
                 },
             )?;
             batch.bound()?;
-            batch.removed.push(note_value_key(note.value, nf)?);
+            if let Some(note) = old_note {
+                batch.removed.push(note_value_key(note.value, nf)?);
+            }
         }
         batch.retained(key(b"p/intent/", &intent.id), &intent)?;
         batch.retained(sequence_key(b"p/intent-seq/", intent.sequence), &intent.id)?;
@@ -3825,7 +3872,7 @@ impl WalletStore {
         let operation = self.operation(&tx)?.ok_or(WalletError::UnknownOperation)?;
         if operation.original != original
             || consumed.is_empty()
-            || consumed.len() > 2
+            || consumed.len() > cec_nam::note::INPUTS
             || (original.is_none() && operation.owned_real_inputs != consumed)
         {
             return Err(WalletError::Artifact);
@@ -4068,8 +4115,8 @@ impl WalletStore {
                     count = count.checked_add(1).ok_or(WalletError::Limit)?;
                     let sequence = match item {
                         HistoryItem::Operation(record) => {
-                            for nf in record.candidate_scope {
-                                let mut reverse = key(b"p/candidate/", &nf);
+                            for nf in &record.candidate_scope {
+                                let mut reverse = key(b"p/candidate/", nf);
                                 reverse.extend(record.tx);
                                 let id: Id = self.required(&reverse)?;
                                 if id != record.tx {
@@ -5448,9 +5495,9 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
                     let (actual, sequence, blob) = if kind == 0 {
                         let op: OperationRecord = decode(&record)?;
                         if op.owned_real_inputs.is_empty()
-                            || op.owned_real_inputs.len() > 2
-                            || op.bytes.length != selected_payment_length(&metadata.profile) as u64
-                            || op.candidate_scope[0] == op.candidate_scope[1]
+                            || op.owned_real_inputs.len() > cec_nam::note::INPUTS
+                            || op.bytes.length > selected_payment_length(&metadata.profile) as u64
+                            || !valid_scope(&op.candidate_scope)
                         {
                             return Err(WalletError::Artifact);
                         }
@@ -5498,8 +5545,8 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
         if intent.id != id
             || intent.sequence != sequence
             || intent.inputs.is_empty()
-            || intent.inputs.len() > 2
-            || intent.receiver.len() != 43
+            || intent.inputs.len() > cec_nam::note::INPUTS
+            || !matches!(intent.receiver.len(), 32 | 43)
             || intent.witnesses.len() != intent.inputs.len()
             || intent.witnesses.iter().any(|w| w.siblings.len() != 32)
         {
@@ -5542,8 +5589,12 @@ fn audit_blob_engine(engine: &mut IndexedStore, blob: &BlobRef) -> Result<()> {
 pub(crate) fn receipt_parser_max(roster: &cec_core::certificate::Roster) -> Result<usize> {
     let certificate =
         cec_core::certificate::Certificate::max_size(roster).map_err(|_| WalletError::Receipt)?;
-    cec_crypto::PAYMENT_BYTES
-        .checked_add(certificate.checked_mul(2).ok_or(WalletError::Receipt)?)
+    cec_nam::operation::MAX_CANDIDATE
+        .checked_add(
+            certificate
+                .checked_mul(cec_nam::note::INPUTS)
+                .ok_or(WalletError::Receipt)?,
+        )
         .and_then(|bytes| bytes.checked_add(12))
         .map(|bytes| bytes.min(MAX_BLOB as usize))
         .ok_or(WalletError::Receipt)
@@ -5554,30 +5605,37 @@ pub(crate) fn receipt_parser_max(roster: &cec_core::certificate::Roster) -> Resu
 mod codec_tests;
 
 // Current format selection is explicit and rejects unsupported descriptors.
+fn valid_scope(scope: &[Id]) -> bool {
+    !scope.is_empty()
+        && scope.len() <= cec_nam::note::INPUTS
+        && scope.iter().all(|v| *v != [0; 32])
+        && scope
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == scope.len()
+}
 fn selected_payment_length(profile: &Id) -> usize {
-    #[cfg(feature = "pndr-send-candidate")]
-    if *profile == cec_crypto::pndr_public::descriptor_id() {
-        return cec_crypto::pndr_public::T_LEN;
+    if *profile == cec_crypto::reference_profile_id() {
+        // Still-used escrow/recovery consumers have their separate S08/S09 port.
+        cec_crypto::PAYMENT_BYTES
+    } else {
+        cec_nam::operation::MAX_CANDIDATE
     }
-    let _ = profile;
-    cec_crypto::PAYMENT_BYTES
 }
 fn selected_transaction_id(profile: &Id, bytes: &[u8]) -> Id {
-    #[cfg(feature = "pndr-send-candidate")]
-    if *profile == cec_crypto::pndr_public::descriptor_id() {
-        return cec_crypto::pndr_public::transaction_id(bytes);
+    if *profile == cec_crypto::reference_profile_id() {
+        cec_crypto::transaction_id(bytes)
+    } else {
+        cec_nam::operation::Candidate::decode(bytes)
+            .and_then(|c| c.identity())
+            .unwrap_or([0; 32])
     }
-    let _ = profile;
-    cec_crypto::transaction_id(bytes)
 }
 fn selected_payment_header(profile: &Id, bytes: &[u8]) -> Result<[u8; cec_crypto::HEADER_BYTES]> {
-    #[cfg(feature = "pndr-send-candidate")]
-    if *profile == cec_crypto::pndr_public::descriptor_id() {
-        return cec_crypto::pndr_public::parse(bytes)
-            .map(|p| p.effects.header)
-            .map_err(|_| WalletError::Artifact);
+    if *profile != cec_crypto::reference_profile_id() {
+        return Err(WalletError::Artifact);
     }
-    let _ = profile;
     bytes
         .get(..cec_crypto::HEADER_BYTES)
         .ok_or(WalletError::Artifact)?

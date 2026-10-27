@@ -26,45 +26,53 @@ impl WalletStore {
         Ok(value)
     }
     pub(crate) fn pndr_save_contact(&mut self, value: &ContactData) -> Result<()> {
-        self.pndr_save_contact_with_ring(value, None)
+        self.pndr_save_contacts(std::slice::from_ref(value))
     }
-    pub(crate) fn pndr_save_contact_with_ring(
-        &mut self,
-        value: &ContactData,
-        ring: Option<&[super::pndr_import::GrantData]>,
-    ) -> Result<()> {
+    /// At one creation boundary, both roots share one captured trusted time.
+    /// Validate every row before atomically selecting their unchanged formats.
+    pub(crate) fn pndr_save_contacts(&mut self, values: &[ContactData]) -> Result<()> {
         self.ensure_committed()?;
-        crate::pndr_send_contact::audit_contact_data(value)?;
-        self.check_contact_wallet_context(value)?;
-        if let Some(old) = self.pndr_contact(&value.root)? {
-            if ring.is_none() && &old == value {
-                return Ok(());
-            }
-            if value.context != old.context
-                || value.highwater < old.highwater
-                || !value.history.starts_with(&old.history)
-                || (old.conflict.is_some() && value.conflict != old.conflict)
-            {
-                return Err(WalletError::RecoveryGuarded);
-            }
-        } else if self.pndr_contact_roots()?.len() >= 128 {
+        if values.is_empty() || values.len() > 2 {
             return Err(WalletError::Limit);
         }
-        let encoded = encode(value)?;
-        let mut digest = Sha256::new();
-        digest.update(b"CEC-PNDR-S21-CONTACT-OBSERVATION\x01");
-        digest.update(encoded.as_slice());
-        let id: Id = digest.finalize().into();
         let mut batch = self.batch();
-        batch.retained(key(RETAINED, &id), value)?;
-        batch.current(current_key(PREFIX, &value.root)?, value)?;
-        if let Some(ring) = ring {
-            if ring.len() > 128 {
-                return Err(WalletError::Limit);
+        let mut added = 0;
+        for (index, value) in values.iter().enumerate() {
+            if let Some(previous) = values[..index].iter().find(|old| old.root == value.root) {
+                if previous != value {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                continue;
             }
-            // The existing ND1 ring is selected together with the contact floor;
-            // no intermediate selected head can advertise an unavailable key.
-            batch.current(CurrentIndexKey::new(b"nd1-ring/")?, &ring)?;
+            crate::pndr_send_contact::audit_contact_data(value)?;
+            self.check_contact_wallet_context(value)?;
+            if let Some(old) = self.pndr_contact(&value.root)? {
+                if &old == value {
+                    continue;
+                }
+                if value.context != old.context
+                    || value.highwater < old.highwater
+                    || !value.history.starts_with(&old.history)
+                    || (old.conflict.is_some() && value.conflict != old.conflict)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            } else {
+                added += 1;
+            }
+            let encoded = encode(value)?;
+            let mut digest = Sha256::new();
+            digest.update(b"CEC-PNDR-S21-CONTACT-OBSERVATION\x01");
+            digest.update(encoded.as_slice());
+            let id: Id = digest.finalize().into();
+            batch.retained(key(RETAINED, &id), value)?;
+            batch.current(current_key(PREFIX, &value.root)?, value)?;
+        }
+        if added > 0 && self.pndr_contact_roots()?.len() + added > 128 {
+            return Err(WalletError::Limit);
+        }
+        if batch.current.is_empty() {
+            return Ok(());
         }
         self.commit(batch)
     }

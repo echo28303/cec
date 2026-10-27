@@ -686,10 +686,6 @@ impl Application for CecApplication {
 }
 
 #[cfg(test)]
-#[path = "p1_tests.rs"]
-mod p1_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

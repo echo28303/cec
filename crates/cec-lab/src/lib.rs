@@ -1,16 +1,17 @@
 //! Genuine local experiment construction. Plan/resource limits are operational
 //! choices; the exact CEC descriptor and genesis remain ledger-validated bytes.
-use cec_abci::{cli::ProfileFiles, genesis::ApplicationGenesis, observer::VerifiedReplay};
+use cec_abci::{cli::NamProfileFiles, genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_core::{Id, cj};
-use cec_crypto::ProfileArtifacts;
+use cec_nam::{genesis, proof::Artifacts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -37,41 +38,21 @@ fn require_initializer_pool_threads(requested: usize, actual: usize) -> Result<(
     }
     Ok(())
 }
-pub const REFERENCE_PROFILE_NAME: &str = "CEC-IRONWOOD-V3";
+pub const REFERENCE_PROFILE_NAME: &str = "CEC-NAM";
 pub const REFERENCE_DRIVER: &[u8] = include_bytes!("../../../scripts/cec-lab");
 
-/// Public build identity only: no entropy, native key construction, proof or
-/// filesystem mutation. Unqualified or historical artifacts are not a fallback.
+/// Exact current compiled NAM material, queried before provisioning identities.
 pub fn profile_identity() -> Result<Value> {
-    let artifacts = ProfileArtifacts::embedded();
-    let profile_id =
-        cec_crypto::verify_profile_artifacts(artifacts, &cec_crypto::reference_profile_id())?;
-    let profile: Value = serde_json::from_slice(artifacts.profile.ok_or("LAB_PROFILE_MISSING")?)?;
-    let lock: Value = serde_json::from_slice(artifacts.lock.ok_or("LAB_PROFILE_MISSING")?)?;
-    if profile["profile_name"] != REFERENCE_PROFILE_NAME
-        || lock["profile_name"] != REFERENCE_PROFILE_NAME
-    {
-        return Err("LAB_ACTIVE_PROFILE_REQUIRED".into());
-    }
-    let mut hashes = serde_json::Map::new();
-    for (name, bytes) in [
-        ("crypto-profile.json", artifacts.profile),
-        ("crypto-lock.json", artifacts.lock),
-        ("verification-key.bin", artifacts.verification_key),
-        ("Cargo.lock", artifacts.cargo_lock),
-    ] {
-        hashes.insert(
-            name.to_owned(),
-            Value::String(hex::encode(Sha256::digest(
-                bytes.ok_or("LAB_PROFILE_MISSING")?,
-            ))),
-        );
-    }
+    let artifacts = Artifacts::derive()?;
     Ok(json!({
         "schema": "cec-lab-profile-identity-v1",
         "profile_name": REFERENCE_PROFILE_NAME,
-        "profile_id_hex": hex::encode(profile_id),
-        "artifact_sha256": hashes,
+        "profile_id_hex": hex::encode(artifacts.identity()),
+        "artifact_sha256": {
+            "nam-parameters.bin": hex::encode(Sha256::digest(artifacts.parameter_bytes())),
+            "nam-verifier.bin": hex::encode(Sha256::digest(artifacts.verifier_bytes())),
+            "Cargo.lock": hex::encode(Sha256::digest(include_bytes!("../../../Cargo.lock"))),
+        },
         "driver_sha256": hex::encode(Sha256::digest(REFERENCE_DRIVER))
     }))
 }
@@ -83,12 +64,6 @@ pub struct ConsensusLimits {
     pub max_frame_bytes: usize,
     pub max_checkpoint_bytes: usize,
     pub max_checkpoint_transactions: usize,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WalletPlan {
-    pub name: String,
-    pub allocations_atomic: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,8 +93,10 @@ pub struct Plan {
     pub schema: String,
     pub mode: String,
     pub validator_count: usize,
-    pub wallets: Vec<WalletPlan>,
-    pub fixed_fee_atomic: String,
+    pub wallets: Vec<String>,
+    /// Public owner commitments from already-created ordinary owner wallets.
+    #[serde(default)]
+    pub nam_owners: BTreeMap<String, String>,
     pub consensus_limits: ConsensusLimits,
     pub local: LocalPlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +127,9 @@ impl Plan {
     pub fn read(path: &Path) -> Result<Self> {
         let plan: Self = read_json(path)?;
         plan.validate()?;
+        if plan.pndr_local_authorization != Some(true) {
+            return Err("LAB_CURRENT_NAM_LOCAL_SELECTION_REQUIRED".into());
+        }
         Ok(plan)
     }
     pub fn validate(&self) -> Result<()> {
@@ -163,27 +143,30 @@ impl Plan {
                 || self.recovery_contract.is_some()
                 || self.swap_contract.is_some()
                 || self.swap_fee_policy_id_hex.is_some()
-                || self.wallets.len() != 3
-                || !["alice", "bob", "carol"]
-                    .iter()
-                    .all(|name| self.wallets.iter().any(|wallet| wallet.name == *name))
-                || self.wallets.iter().any(|wallet| {
-                    if wallet.name == "alice" {
-                        wallet.allocations_atomic.is_empty()
-                            || wallet.allocations_atomic.iter().any(|value| {
-                                !cj::decimal_amount(value, i64::MAX as u64)
-                                    .is_ok_and(|amount| amount > 0)
-                            })
-                    } else {
-                        !wallet.allocations_atomic.is_empty()
-                    }
+                || !["alice", "bob", "reserve"]
+                    .into_iter()
+                    .all(|name| self.nam_owners.contains_key(name))
+                || self
+                    .nam_owners
+                    .keys()
+                    .any(|name| !["alice", "bob", "carol", "reserve"].contains(&name.as_str()))
+                || self.nam_owners.values().any(|value| {
+                    id(value)
+                        .ok()
+                        .and_then(|bytes| cec_nam::note::FieldBytes::new(bytes).ok())
+                        .is_none_or(|owner| owner.is_zero())
                 })
+                || self.nam_owners.values().collect::<BTreeSet<_>>().len() != self.nam_owners.len()
+                || self.wallets.len() < 2
+                || !["alice", "bob"]
+                    .iter()
+                    .all(|name| self.wallets.iter().any(|wallet| wallet == name))
             {
                 return Err("LAB_PNDR_LOCAL_SELECTION".into());
             }
             #[cfg(feature = "pndr-local-network-candidate")]
-            if limits.max_transaction_bytes != cec_crypto::pndr_public::T_LEN
-                || limits.max_frame_bytes > 65536
+            if limits.max_transaction_bytes != cec_nam::operation::MAX_CANDIDATE
+                || limits.max_frame_bytes < 131072
             {
                 return Err("LAB_PNDR_LOCAL_CAPACITY".into());
             }
@@ -253,22 +236,11 @@ impl Plan {
         if needed > local.native_block_max_bytes {
             return Err("LAB_NATIVE_CAPACITY".into());
         }
-        cj::decimal_amount(&self.fixed_fee_atomic, i64::MAX as u64)?;
         let mut names = BTreeSet::new();
-        let mut outputs = 0_usize;
         for wallet in &self.wallets {
-            if !identifier(&wallet.name) || !names.insert(&wallet.name) {
+            if !identifier(wallet) || !names.insert(wallet) {
                 return Err("LAB_WALLET_IDENTITY".into());
             }
-            outputs = outputs
-                .checked_add(wallet.allocations_atomic.len())
-                .ok_or("LAB_ALLOCATION_LIMIT")?;
-            for amount in &wallet.allocations_atomic {
-                cj::decimal_amount(amount, i64::MAX as u64)?;
-            }
-        }
-        if outputs > MAX_ALLOCATIONS {
-            return Err("LAB_ALLOCATION_LIMIT".into());
         }
         // Canonical ASCII and exact integer rules also apply to local generated
         // inputs; this prevents float/string coercion or hidden Unicode labels.
@@ -336,9 +308,289 @@ fn check_run(run: &Path) -> Result<()> {
     }
     Ok(())
 }
-/// The owner-runtime wallet setup remains an explicit S06 port boundary.
-pub fn generate(_request: GenerationRequest) -> Result<Value> {
-    Err("LAB_NAM_WALLET_PORT_REQUIRED_S06".into())
+/// Fresh current NAM initialization for the selected isolated development plan.
+/// Owner commitments come from already-enrolled owner wallets; no wallet credit
+/// or private witness is inserted by this generator.
+pub fn generate(request: GenerationRequest) -> Result<Value> {
+    use cec_abci::genesis::EngineAppState;
+    use cec_crypto::NativeCrypto;
+    use cec_ledger::{InitializationTrust, Ledger};
+    use cec_nam::{
+        fees::{ResourcePolicy, ResourceUsage},
+        note::{FieldBytes, NATIVE},
+        registry::GenesisConfig,
+        supply::{self, Allocation, Bootstrap, NativeSupply, SupplyPolicy, TokenRecord},
+    };
+    use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
+    use libp2p_identity::Keypair;
+    use rand_core::{OsRng, RngCore};
+    let run = &request.run_directory;
+    check_run(run)?;
+    request.plan.validate()?;
+    let plan = &request.plan;
+    if request.schema != "cec-lab-generation-request-v0"
+        || request.validators.len() != plan.validator_count
+        || plan.pndr_local_authorization != Some(true)
+    {
+        return Err("LAB_CURRENT_NAM_LOCAL_SELECTION_REQUIRED".into());
+    }
+    let initializer_threads = cec_wallet::current_proof_pool_threads();
+    require_initializer_pool_threads(plan.local.initializer_proof_threads, initializer_threads)?;
+    let artifacts = Arc::new(Artifacts::derive()?);
+    let mut operators = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut identities = Vec::new();
+    let mut members = Vec::new();
+    let mut resolved_validators = Vec::new();
+    let mut native_node_ids = BTreeSet::new();
+    let mut network = [0; 32];
+    OsRng
+        .try_fill_bytes(&mut network)
+        .map_err(|_| "LAB_ENTROPY")?;
+    let mut possession = Vec::new();
+    for validator in &request.validators {
+        if !identifier(&validator.operator_id)
+            || !operators.insert(validator.operator_id.clone())
+            || validator.engine_node_id.len() != 40
+            || !validator
+                .engine_node_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !native_node_ids.insert(validator.engine_node_id.clone())
+        {
+            return Err("LAB_VALIDATOR_IDENTITY".into());
+        }
+        for address in [
+            &validator.abci_listen_address,
+            &validator.api_listen_address,
+        ] {
+            let socket: std::net::SocketAddr = address.parse()?;
+            if !socket.ip().is_loopback() || socket.port() == 0 || !endpoints.insert(socket) {
+                return Err("LAB_LOOPBACK_ENDPOINT".into());
+            }
+        }
+        let port = validator
+            .listen_multiaddress
+            .strip_prefix("/ip4/127.0.0.1/tcp/")
+            .ok_or("LAB_LOOPBACK_TRANSPORT")?
+            .parse::<u16>()?;
+        if port == 0 || !endpoints.insert(([127, 0, 0, 1], port).into()) {
+            return Err("LAB_LOOPBACK_TRANSPORT".into());
+        }
+        let directory = run.join("validators").join(&validator.operator_id);
+        let identity = ProvisionedIdentity::provision(&directory.join("identity"))?;
+        let transport = Keypair::generate_ed25519();
+        write_new(
+            &directory.join("transport-key.bin"),
+            &transport.to_protobuf_encoding()?,
+        )?;
+        let peer = transport.public().to_peer_id().to_string();
+        let mut token = [0; 32];
+        OsRng
+            .try_fill_bytes(&mut token)
+            .map_err(|_| "LAB_ENTROPY")?;
+        write_new(
+            &directory.join("metrics-token"),
+            hex::encode(token).as_bytes(),
+        )?;
+        let comet = id(&validator.comet_public_key_hex)?;
+        members.push(
+            json!({"cec_public_key_hex":hex::encode(identity.public_key()),
+            "comet_public_key_hex":hex::encode(comet),"transport_peer_id":peer}),
+        );
+        resolved_validators.push(json!({"operator_id":validator.operator_id,
+            "cec_public_key_hex":hex::encode(identity.public_key()),"comet_public_key_hex":validator.comet_public_key_hex,
+            "libp2p_peer_id":peer,"listen_multiaddress":validator.listen_multiaddress,
+            "abci_listen_address":validator.abci_listen_address,"api_listen_address":validator.api_listen_address}));
+        possession.push(identity.prove_possession(network)?);
+        identities.push(identity);
+    }
+    // Same bounded S05 synthetic policy and precision0 full issuance. No runtime
+    // supply operation or new issuance is used to fund the two-payment journey.
+    let policy = ResourcePolicy {
+        weights: ResourceUsage {
+            public_bytes: 1,
+            decode_items: 1,
+            monetary_proofs: 1,
+            auth_signatures: 1,
+            state_queries: 1,
+            nullifier_writes: 1,
+            output_appends: 1,
+        },
+        max_public_bytes: plan.consensus_limits.max_checkpoint_bytes as u64,
+        max_work: 2_000_000,
+    };
+    let authority = Keypair::generate_ed25519()
+        .public()
+        .try_into_ed25519()?
+        .to_bytes();
+    let bootstrap = Bootstrap {
+        network,
+        native_precision: 0,
+        admission_key: authority,
+    }
+    .encode()?;
+    let native = NativeSupply {
+        precision: 0,
+        genesis_issued: supply::GENESIS_CEC,
+        future_issued: 0,
+        burned: 0,
+        eligible_rewards: 0,
+    };
+    let tokens = [
+        TokenRecord {
+            asset: [1; 32],
+            precision: 0,
+            issuer: authority,
+            policy: SupplyPolicy::LifetimeCap(2000),
+            lifetime_issued: 1400,
+            burned: 0,
+            authority_nonce: 0,
+        },
+        TokenRecord {
+            asset: [2; 32],
+            precision: 0,
+            issuer: authority,
+            policy: SupplyPolicy::IssuerManaged,
+            lifetime_issued: 1800,
+            burned: 0,
+            authority_nonce: 0,
+        },
+    ];
+    let alice = FieldBytes::new(id(&plan.nam_owners["alice"])?)?;
+    let reserve = FieldBytes::new(id(&plan.nam_owners["reserve"])?)?;
+    let allocations = [
+        (NATIVE, 0, 1000, alice),
+        (NATIVE, 1, 100, reserve),
+        (
+            NATIVE,
+            2,
+            u64::try_from(supply::GENESIS_CEC)? - 1100,
+            reserve,
+        ),
+        ([1; 32], 0, 700, alice),
+        ([1; 32], 1, 300, reserve),
+        ([1; 32], 2, 400, reserve),
+        ([2; 32], 0, 900, alice),
+        ([2; 32], 1, 900, reserve),
+    ]
+    .map(|(asset, ordinal, amount, owner)| Allocation {
+        asset,
+        ordinal,
+        amount,
+        owner,
+    });
+    let registry = supply::encode_registry(&native, &tokens)?;
+    let allocations = supply::encode_allocations(&allocations)?;
+    let genesis_bytes = genesis::build(
+        &GenesisConfig {
+            bootstrap: &bootstrap,
+            registry: &registry,
+            allocations: &allocations,
+        },
+        artifacts.identity(),
+        policy.id()?,
+    )?;
+    let genesis_trust = genesis::Trust {
+        artifact: genesis::artifact_identity(&genesis_bytes),
+        proof: artifacts.identity(),
+        policy: policy.id()?,
+    };
+    let descriptor = cj::encode(
+        &json!({"schema_version":"cec-network-nam-v1", "genesis_artifact":hex::encode(genesis_trust.artifact),
+        "profile_id":hex::encode(artifacts.identity()), "roster":members,"consensus_limits":plan.consensus_limits,
+        "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()}}),
+    )?;
+    let trust = InitializationTrust {
+        genesis: genesis_trust,
+        descriptor: cec_ledger::descriptor_digest(&descriptor),
+    };
+    let ledger = Ledger::initialize_nam(
+        &NativeCrypto::new(),
+        artifacts.clone(),
+        &descriptor,
+        &genesis_bytes,
+        &trust,
+    )?;
+    ledger
+        .descriptor()
+        .roster()
+        .verify_possession(network, &possession)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(run.join("profile"))?;
+    for (name, bytes) in [
+        ("nam-parameters.bin", artifacts.parameter_bytes()),
+        ("nam-verifier.bin", artifacts.verifier_bytes()),
+        (
+            "Cargo.lock",
+            include_bytes!("../../../Cargo.lock").as_slice(),
+        ),
+    ] {
+        write_new(&run.join("profile").join(name), bytes)?;
+    }
+    write_new(
+        &run.join("profile/initialization-trust.json"),
+        &serde_json::to_vec(&json!({"schema":"cec-nam-initialization-trust-v1",
+        "genesis_artifact":hex::encode(trust.genesis.artifact), "proof":hex::encode(trust.genesis.proof),
+        "policy":hex::encode(trust.genesis.policy), "descriptor":hex::encode(trust.descriptor)}))?,
+    )?;
+    write_new(&run.join("network-descriptor.json"), &descriptor)?;
+    write_new(&run.join("nam-genesis.bin"), &genesis_bytes)?;
+    write_new(
+        &run.join("key-possession.json"),
+        &serde_json::to_vec(
+            &json!({"challenge_hex":hex::encode(network),"signatures_hex":possession.iter().map(hex::encode).collect::<Vec<_>>()}),
+        )?,
+    )?;
+    let app_state = EngineAppState {
+        network_descriptor: descriptor,
+        nam_genesis: genesis_bytes,
+        config_hash: ledger.context().config,
+    }
+    .encode()?;
+    write_new(&run.join("app-state.json"), &app_state)?;
+    for (validator, identity) in request.validators.iter().zip(identities) {
+        let directory = run.join("validators").join(&validator.operator_id);
+        let writer = DurableWriter::create_nam(
+            WriterConfig {
+                database: directory.join("cec-data"),
+                identity: directory.join("identity"),
+            },
+            identity,
+            ledger.clone(),
+        )?;
+        if writer.committed_head()?.state_hash != ledger.state_hash()
+            || writer.status()?.reserve_count != 0
+        {
+            return Err("LAB_INITIAL_DURABLE_STATE".into());
+        }
+    }
+    for directory in ["wallets", "keyrings", "wallet-configs", "public-history"] {
+        let path = run.join(directory);
+        if !path.exists() {
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+    }
+    write_new(
+        &run.join("resolved-network-input.json"),
+        &cj::encode(&serde_json::to_value(plan)?)?,
+    )?;
+    let public = json!({"schema":"cec-lab-generated-v0","mode":plan.mode,"network_id_hex":hex::encode(ledger.context().network),
+        "config_hash_hex":hex::encode(ledger.context().config),"profile_id_hex":hex::encode(ledger.context().profile),
+        "genesis_hash_hex":hex::encode(ledger.genesis_hash()),"genesis_state_hash_hex":hex::encode(ledger.state_hash()),
+        "genesis_root_hex":hex::encode(ledger.root()),"issued_atomic":ledger.issued().to_string(),
+        "validators":resolved_validators,"wallet_names":plan.wallets,
+        "chain_id":ledger.chain_id(),"tree_size":ledger.tree_size(),"pndr_local_authorization":true,
+        "genesis_artifact_hex":hex::encode(trust.genesis.artifact),"resource_policy_id_hex":hex::encode(trust.genesis.policy),"descriptor_id_hex":hex::encode(trust.descriptor),
+        "capacity":{"initializer_proof_threads_requested":plan.local.initializer_proof_threads, "initializer_proof_threads_actual":initializer_threads, "certificate_max_bytes":cec_core::certificate::Certificate::max_size(ledger.descriptor().roster())?,
+            "payment_bytes":cec_nam::operation::MAX_CANDIDATE,"quorum":ledger.descriptor().roster().quorum(),
+            "app_state_bytes":app_state.len(),"genesis_allocation_count":8,"wallet_count":plan.wallets.len(),"max_wallets":MAX_WALLETS,"max_allocations":MAX_ALLOCATIONS}});
+    write_new(
+        &run.join("generated-public.json"),
+        &serde_json::to_vec_pretty(&public)?,
+    )?;
+    Ok(public)
 }
 
 /// Public-only validation; it neither opens a validator DB nor reconstructs
@@ -347,7 +599,7 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
     check_run(run)?;
     let manifest: Value = read_json(&run.join("manifest.json"))?;
     let generated: Value = read_json(&run.join("generated-public.json"))?;
-    let profile = ProfileFiles::load(&run.join("profile"))?;
+    let profile = NamProfileFiles::load(&run.join("profile"))?;
     if let Some(relative) = manifest.get("pndr_local_authorization") {
         if relative.as_str() != Some("pndr-local-authorization.json")
             || generated.get("pndr_local_authorization") != Some(&json!(true))
@@ -365,7 +617,7 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
             return Err("LAB_PNDR_LOCAL_AUTHORIZATION_PIN".into());
         }
         #[cfg(feature = "pndr-local-network-candidate")]
-        return Ok(ApplicationGenesis::load_pndr_local_candidate(
+        return Ok(ApplicationGenesis::load_nam_local(
             &run.join("bin/cec-engine-observer"),
             &run.join("engine-genesis.json"),
             id(manifest["engine_genesis_sha256"]
@@ -375,12 +627,13 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
                 .as_str()
                 .ok_or("LAB_MANIFEST")?)?,
             profile.artifacts(),
+            profile.trust(),
             &fs::read(&authorization_path)?,
         )?);
         #[cfg(not(feature = "pndr-local-network-candidate"))]
         return Err("LAB_PNDR_LOCAL_FEATURE_REQUIRED".into());
     }
-    Ok(ApplicationGenesis::load(
+    Ok(ApplicationGenesis::load_nam(
         &run.join("bin/cec-engine-observer"),
         &run.join("engine-genesis.json"),
         id(manifest["engine_genesis_sha256"]
@@ -390,6 +643,7 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
             .as_str()
             .ok_or("LAB_MANIFEST")?)?,
         profile.artifacts(),
+        profile.trust(),
     )?)
 }
 pub fn validate_run(run: &Path) -> Result<Value> {
@@ -730,57 +984,46 @@ mod tests {
 
     fn benchmark_plan() -> Plan {
         let mut plan: Plan =
-            serde_json::from_str(include_str!("../examples/local-plan.json")).expect("sample plan");
+            serde_json::from_str(include_str!("../examples/local-plan.json")).unwrap();
         plan.wallets = (1..=100)
-            .map(|index| WalletPlan {
-                name: format!("S{index:03}"),
-                allocations_atomic: vec!["100".into()],
-            })
-            .chain((1..=100).map(|index| WalletPlan {
-                name: format!("R{index:03}"),
-                allocations_atomic: vec![],
-            }))
+            .map(|index| format!("S{index:03}"))
+            .chain((1..=100).map(|index| format!("R{index:03}")))
             .collect();
         plan
     }
 
     #[test]
-    fn pndr_local_plan_requires_explicit_feature_and_only_alice_funding() {
+    fn current_local_plan_requires_explicit_feature_exact_owner_context_and_topology() {
         let mut plan = benchmark_plan();
-        assert!(plan.pndr_local_authorization.is_none());
-        assert!(
-            serde_json::to_value(&plan)
-                .unwrap()
-                .get("pndr_local_authorization")
-                .is_none()
-        );
         plan.pndr_local_authorization = Some(true);
-        plan.wallets = ["alice", "bob", "carol"]
+        plan.wallets = ["alice", "bob", "carol"].map(String::from).to_vec();
+        plan.nam_owners = [("alice", 1u8), ("bob", 2), ("carol", 3), ("reserve", 4)]
             .into_iter()
-            .map(|name| WalletPlan {
-                name: name.into(),
-                allocations_atomic: if name == "alice" {
-                    vec!["1000".into()]
-                } else {
-                    vec![]
-                },
-            })
+            .map(|(name, byte)| (name.into(), hex::encode([byte; 32])))
             .collect();
+        plan.consensus_limits.max_transaction_bytes = cec_nam::operation::MAX_CANDIDATE;
+        plan.consensus_limits.max_frame_bytes = 131072;
         #[cfg(feature = "pndr-local-network-candidate")]
-        {
-            plan.consensus_limits.max_transaction_bytes = cec_crypto::pndr_public::T_LEN;
-            plan.consensus_limits.max_frame_bytes = 65536;
-            for count in 1..=16 {
-                plan.validator_count = count;
-                assert_eq!(plan.validate().is_ok(), matches!(count, 4 | 9), "{count}");
-            }
-            plan.validator_count = 9;
+        for count in 1..=16 {
+            plan.validator_count = count;
+            assert_eq!(plan.validate().is_ok(), matches!(count, 4 | 9), "{count}");
         }
         #[cfg(not(feature = "pndr-local-network-candidate"))]
         assert!(plan.validate().is_err());
-        plan.wallets[1].allocations_atomic.push("1".into());
+        plan.validator_count = 4;
+        let original = plan.clone();
+        plan.nam_owners.remove("bob");
         assert!(plan.validate().is_err());
-        plan.wallets[1].allocations_atomic.clear();
+        let mut plan = original.clone();
+        plan.nam_owners
+            .insert("bob".into(), plan.nam_owners["alice"].clone());
+        assert!(plan.validate().is_err());
+        for invalid in ["00".repeat(32), "ff".repeat(32)] {
+            let mut invalid_plan = original.clone();
+            invalid_plan.nam_owners.insert("bob".into(), invalid);
+            assert!(invalid_plan.validate().is_err());
+        }
+        let mut plan = original;
         plan.pndr_local_authorization = Some(false);
         assert!(plan.validate().is_err());
     }
@@ -838,69 +1081,27 @@ mod tests {
     }
 
     #[test]
-    fn plan_accepts_1000_independent_wallet_requests_and_rejects_2049_wallets() {
+    fn current_plan_preserves_finite_unique_wallet_names_and_refuses_old_monetary_fields() {
         let mut plan = benchmark_plan();
-        assert_eq!(plan.wallets.len(), 200);
-        assert_eq!(
-            plan.wallets
-                .iter()
-                .filter(|wallet| wallet.allocations_atomic.is_empty())
-                .count(),
-            100
-        );
         assert!(plan.validate().is_ok());
-        let encoded = serde_json::to_vec(&plan).expect("plan encoding");
-        assert!(encoded.len() as u64 <= MAX_INPUT);
-        let decoded: Plan = serde_json::from_slice(&encoded).expect("plan round trip");
-        assert!(decoded.validate().is_ok());
         plan.wallets = (0..MAX_WALLETS)
-            .map(|index| WalletPlan {
-                name: format!("W{index:04}"),
-                allocations_atomic: vec![],
-            })
+            .map(|index| format!("W{index:04}"))
             .collect();
-        for wallet in plan.wallets.iter_mut().take(1000) {
-            wallet.allocations_atomic.push("100".into());
-        }
         assert!(plan.validate().is_ok());
-        plan.wallets.push(WalletPlan {
-            name: "one-over".into(),
-            allocations_atomic: vec![],
-        });
-        assert_eq!(
-            plan.validate().unwrap_err().to_string(),
-            "LAB_PLAN_OR_RESOURCE_LIMIT"
-        );
-    }
-
-    #[test]
-    fn plan_200_wallets_preserves_unique_safe_names() {
-        let mut plan = benchmark_plan();
-        plan.wallets[199].name = plan.wallets[0].name.clone();
-        assert_eq!(
-            plan.validate().unwrap_err().to_string(),
-            "LAB_WALLET_IDENTITY"
-        );
-        plan.wallets[199].name = "../R100".into();
-        assert_eq!(
-            plan.validate().unwrap_err().to_string(),
-            "LAB_WALLET_IDENTITY"
-        );
-    }
-
-    #[test]
-    fn plan_preserves_2048_allocation_bound_and_amount_validation() {
-        let mut plan = benchmark_plan();
-        plan.wallets[0].allocations_atomic = vec!["100".into(); MAX_ALLOCATIONS - 99];
-        assert!(plan.validate().is_ok());
-        plan.wallets[0].allocations_atomic.push("100".into());
-        assert_eq!(
-            plan.validate().unwrap_err().to_string(),
-            "LAB_ALLOCATION_LIMIT"
-        );
-        plan.wallets[0].allocations_atomic.pop();
-        plan.wallets[0].allocations_atomic[0] = "1.5".into();
+        plan.wallets.push("one-over".into());
         assert!(plan.validate().is_err());
+        let mut plan = benchmark_plan();
+        plan.wallets[1] = plan.wallets[0].clone();
+        assert!(plan.validate().is_err());
+        plan.wallets[1] = "../escape".into();
+        assert!(plan.validate().is_err());
+        let value = serde_json::to_value(benchmark_plan()).unwrap();
+        let mut old_fee = value.clone();
+        old_fee["fixed_fee_atomic"] = json!("1");
+        assert!(serde_json::from_value::<Plan>(old_fee).is_err());
+        let mut old_wallet = value;
+        old_wallet["wallets"][0] = json!({"name":"alice","allocations_atomic":["1000"]});
+        assert!(serde_json::from_value::<Plan>(old_wallet).is_err());
     }
 
     #[test]
@@ -1024,7 +1225,3 @@ mod tests {
         assert!(plan.validate().is_ok());
     }
 }
-
-#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
-#[path = "nsr_wallet_lifecycle_tests.rs"]
-mod nsr_wallet_lifecycle_tests;

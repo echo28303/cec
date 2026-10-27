@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
+cec-nam = { path = "../../crates/cec-nam" }
 cec-crypto = { path = "../../crates/cec-crypto", features = ["pndr-private-candidate"] }
 # AMEND-004 combined experimental graph; qualified separately from both inputs.
 zeroize = "=1.9.1"

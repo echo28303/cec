@@ -15,7 +15,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOTS: [&str; 18] = [
+const NAM_S06_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01";
+const NAM_S06_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02";
+const ROOTS: [&str; 20] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -23,6 +25,8 @@ const ROOTS: [&str; 18] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline",
+    NAM_S06_ROOT,
+    NAM_S06_SECOND_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -72,6 +76,8 @@ fn j4_scope(paths: &[&Path]) -> Result<()> {
 }
 fn s28_scope(paths: &[&Path]) -> Result<()> {
     let roots = [
+        NAM_S06_ROOT,
+        NAM_S06_SECOND_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -253,29 +259,23 @@ fn enrollment(raw: &[u8]) -> Result<Enrollment> {
 fn delivery_record(raw: &[u8], e: &Enrollment) -> Result<Vec<u8>> {
     use cec_crypto::pndr_nd1::{Context, INFO_LEN, Purpose};
     need(
-        raw.len() == 9 + 2 * INFO_LEN + 32 && raw.starts_with(b"PNDRS17K\x01"),
+        raw.len() == 9 + INFO_LEN + 64 && raw.starts_with(b"PNDRNAMK\x01"),
         Error::Encoding,
     )?;
     let note = Context::decode(&raw[9..9 + INFO_LEN]).map_err(|_| Error::Encoding)?;
-    let reference =
-        Context::decode(&raw[9 + INFO_LEN..9 + 2 * INFO_LEN]).map_err(|_| Error::Encoding)?;
-    for context in [&note, &reference] {
-        need(
-            context.network() == e.network
-                && context.config() == e.config
-                && context.profile() == e.profile
-                && context.genesis() == e.genesis,
-            Error::Context,
-        )?;
-    }
     need(
-        note.purpose() == Purpose::Note
-            && reference.purpose() == Purpose::LaterReference
-            && note.role() == reference.role()
-            && note.generation() == reference.generation(),
+        note.network() == e.network
+            && note.config() == e.config
+            && note.profile() == e.profile
+            && note.genesis() == e.genesis
+            && note.purpose() == Purpose::Delivery,
         Error::Context,
     )?;
-    let seed = raw[9 + 2 * INFO_LEN..]
+    let owner = raw[9 + INFO_LEN..9 + INFO_LEN + 32]
+        .try_into()
+        .map_err(|_| Error::Encoding)?;
+    cec_nam::note::FieldBytes::new(owner).map_err(|_| Error::Encoding)?;
+    let seed = raw[9 + INFO_LEN + 32..]
         .try_into()
         .map_err(|_| Error::Encoding)?;
     let key = pndr_private::nd1::DeliveryKey::from_seed(seed).map_err(|_| Error::Key)?;
@@ -824,9 +824,9 @@ mod tests {
             )
             .expect("PUBLIC_CONTEXT")
         };
-        let mut raw = Zeroizing::new(b"PNDRS17K\x01".to_vec());
-        raw.extend_from_slice(&context(Purpose::Note, 1).encode());
-        raw.extend_from_slice(&context(Purpose::LaterReference, 1).encode());
+        let mut raw = Zeroizing::new(b"PNDRNAMK\x01".to_vec());
+        raw.extend_from_slice(&context(Purpose::Delivery, 1).encode());
+        raw.extend([1; 32]);
         raw.extend([9; 32]);
         let key = pndr_private::nd1::DeliveryKey::from_seed([9; 32]).expect("DISPOSABLE_KEY");
         assert_eq!(
@@ -841,9 +841,8 @@ mod tests {
             delivery_record(&raw, &foreign),
             Err(Error::Context)
         ));
-        let start = 9 + cec_crypto::pndr_nd1::INFO_LEN;
-        raw[start..start + cec_crypto::pndr_nd1::INFO_LEN]
-            .copy_from_slice(&context(Purpose::LaterReference, 2).encode());
+        raw[9..9 + cec_crypto::pndr_nd1::INFO_LEN]
+            .copy_from_slice(&context(Purpose::Recovery, 1).encode());
         assert!(matches!(delivery_record(&raw, &e), Err(Error::Context)));
         assert!(matches!(
             delivery_record(&raw[..raw.len() - 1], &e),

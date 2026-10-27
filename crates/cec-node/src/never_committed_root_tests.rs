@@ -190,9 +190,7 @@ fn application(
     let profile = ProfileArtifacts::embedded();
     let wrapper = EngineAppState {
         network_descriptor: ledger.descriptor().bytes().to_vec(),
-        crypto_profile_descriptor: profile.profile.ok_or("PROFILE")?.to_vec(),
-        genesis_metadata: ledger.genesis_artifacts().metadata.clone(),
-        genesis_bundles: ledger.genesis_artifacts().bundles.clone(),
+        nam_genesis: ledger.descriptor().nam_genesis().bytes().to_vec(),
         config_hash: ledger.context().config,
     };
     let state: Value = checked(

@@ -1,7 +1,7 @@
 //! Component controls for the checked original S08 adapter. All generated
 //! contact secrets remain in memory; assertions expose fixed labels only.
 use super::*;
-use cec_crypto::{FullViewingKey, Scope, SpendingKey, pndr_contacts::ContactIssuer};
+use cec_crypto::pndr_contacts::ContactIssuer;
 
 const ROOT: usize = 11;
 const NETWORK: usize = 43;
@@ -11,16 +11,16 @@ const ISSUED: usize = 211;
 const UNTIL: usize = 219;
 const NOTE_VERSION: usize = 227;
 const DESTINATION: usize = 228;
-const DELIVERY_GENERATION: usize = 271;
-const DELIVERY_KEY: usize = 279;
-const RECOVERY_GENERATION: usize = 1495;
-const RECOVERY_KEY: usize = 1503;
-const MODE: usize = 2719;
-const KEM: usize = 2720;
-const KDF: usize = 2722;
-const AEAD: usize = 2724;
-const DIRECTORY: usize = 2726;
-const AUTHORITY: usize = 2854;
+const DELIVERY_GENERATION: usize = BUNDLE_DELIVERY_GENERATION_OFFSET;
+const DELIVERY_KEY: usize = 268;
+const RECOVERY_GENERATION: usize = 1484;
+const RECOVERY_KEY: usize = 1492;
+const MODE: usize = 2708;
+const KEM: usize = 2709;
+const KDF: usize = 2711;
+const AEAD: usize = 2713;
+const DIRECTORY: usize = 2715;
+const AUTHORITY: usize = 2843;
 const NOW: u64 = 150;
 
 fn good<T>(result: std::result::Result<T, impl Sized>) -> T {
@@ -35,21 +35,17 @@ fn context() -> Context {
         [2; 32],
         [3; 32],
         [4; 32],
-        Purpose::Note,
+        Purpose::Delivery,
         1,
         1,
     ))
 }
-fn destination() -> [u8; 43] {
-    let spending = Option::<SpendingKey>::from(SpendingKey::from_bytes([7; 32]))
-        .expect("CONTACT_CONTROL_NATIVE_KEY");
-    FullViewingKey::from(&spending)
-        .address_at(0u32, Scope::External)
-        .to_raw_address_bytes()
+fn destination() -> [u8; 32] {
+    crate::nam_owner_from_seed(&[7; 32]).expect("CONTACT_CONTROL_NAM_OWNER")
 }
 fn unsigned_body(issuer: &ContactIssuer) -> Zeroizing<Vec<u8>> {
     let mut body = Zeroizing::new(Vec::with_capacity(BUNDLE_BODY_LEN));
-    body.extend(b"PNDRS08B\x01");
+    body.extend(b"PNDRS08B\x02");
     body.extend(1u16.to_be_bytes());
     body.extend(issuer.public_key().contact_exchange_bytes());
     for value in [[1; 32], [2; 32], [3; 32], [4; 32]] {
@@ -59,7 +55,7 @@ fn unsigned_body(issuer: &ContactIssuer) -> Zeroizing<Vec<u8>> {
     body.extend([0; 32]);
     body.extend(100u64.to_be_bytes());
     body.extend(200u64.to_be_bytes());
-    body.push(3);
+    body.push(4);
     body.extend(destination());
     body.extend(1u64.to_be_bytes());
     // Public fixed bytes exercise the contact codec only. The separate actual
@@ -140,7 +136,7 @@ fn genuine_original_signed_contact_and_valid_at_boundaries() {
         "CONTACT_CONTROL_DEPENDENCIES"
     );
     let mut digest = Sha256::new();
-    digest.update(b"CEC-PNDR-S08-BUNDLE-ID\x01");
+    digest.update(b"CEC-PNDR-S08-BUNDLE-ID\x02");
     digest.update((BUNDLE_BODY_LEN as u32).to_be_bytes());
     digest.update(body.as_slice());
     let expected_id: Id = digest.finalize().into();
@@ -204,7 +200,7 @@ fn independent_root_context_and_real_signature_refusals() {
         [2; 32],
         [3; 32],
         [4; 32],
-        Purpose::LaterReference,
+        Purpose::Recovery,
         1,
         1,
     ));
@@ -257,7 +253,7 @@ fn signed_suite_time_rotation_and_destination_refusals() {
         request(verify(&signed(&issuer, &changed), root, &c, NOW));
     }
     let mut invalid = body.to_vec();
-    invalid[DESTINATION..DESTINATION + 43].fill(0xff);
+    invalid[DESTINATION..DESTINATION + 32].fill(0xff);
     assert!(
         matches!(
             class(verify(&signed(&issuer, &invalid), root, &c, NOW)),
@@ -266,18 +262,13 @@ fn signed_suite_time_rotation_and_destination_refusals() {
         "CONTACT_CONTROL_DESTINATION_CLASS"
     );
     let mut substituted = original.to_vec();
-    // Replace the canonical destination with another canonical native address
-    // but retain the original signature, so this reaches authentication refusal.
-    let spending = Option::<SpendingKey>::from(SpendingKey::from_bytes([8; 32]))
-        .expect("CONTACT_CONTROL_NATIVE_KEY");
-    let alternative = FullViewingKey::from(&spending)
-        .address_at(0u32, Scope::External)
-        .to_raw_address_bytes();
+    // Replace the canonical owner but retain the original genuine signature.
+    let alternative = crate::nam_owner_from_seed(&[8; 32]).expect("CONTACT_CONTROL_NAM_OWNER");
     assert!(
         alternative != destination(),
         "CONTACT_CONTROL_DISTINCT_DESTINATION"
     );
-    substituted[DESTINATION..DESTINATION + 43].copy_from_slice(&alternative);
+    substituted[DESTINATION..DESTINATION + 32].copy_from_slice(&alternative);
     request(verify(&substituted, root, &c, NOW));
 }
 
@@ -300,7 +291,7 @@ fn protected_history_checks_expired_parent_link_key_floors_and_equivocation() {
         [2; 32],
         [3; 32],
         [4; 32],
-        Purpose::Note,
+        Purpose::Delivery,
         1,
         2,
     ));

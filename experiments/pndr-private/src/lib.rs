@@ -20,7 +20,9 @@ use std::{sync::Mutex, time::Instant};
 use x_wing::{Decapsulator, KeyExport};
 use zeroize::Zeroizing;
 
-pub use cec_crypto::pndr_nd1::{PACKAGE_LEN, REFERENCE_LEN};
+// Retained owner delivery-lineage challenge framing; S09 owns its remaining caller.
+pub const PACKAGE_LEN: usize = 717;
+pub const REFERENCE_LEN: usize = 80;
 pub const INFO_LEN: usize = 156;
 pub const HEADER_LEN: usize = 1142;
 pub const NOTE_FRAME_LEN: usize = 1875;

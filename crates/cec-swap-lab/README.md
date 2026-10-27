@@ -65,7 +65,7 @@ regular owner-only files. No private scalar appears in argv or stdout.
 | `export-recovery` | Exports encrypted engine state to a new file |
 | `import-recovery` | Imports engine archive into fresh configured engine paths, then resumes |
 | `export-bundle`, `import-bundle` | Complete role/native/adapter/engine portable archive with separate recovery keyring; import requires authenticated cache repair, restart and reconciliation |
-| `actor-status`, `actor-send`, `actor-stop` | Current daemon status, typed durable ordinary send and joined owner stop |
+| `actor-status`, `actor-stop` | Current daemon status and joined owner stop |
 | `actor-receive`, `actor-received-spendability` | Current actor receive address and exact-transaction owned-note/witness observation; available before a swap quote |
 | `verify-received` | After joining the recipient actor, verifies the original expected amount/address, transaction inclusion and witnesses through the same current protected wallet |
 
@@ -103,3 +103,10 @@ its actual fault boundaries. A source/unit result does not establish a fresh
 financial integration result. Historical direct-wallet offline, risk and crash
 campaigns are retained as records at their original revisions; current entry
 points do not reopen them or execute their retired wallet format.
+
+Current NAM integration does not provide the predecessor raw-address ordinary
+Prepare/Release funding path. Original-Joint financial qualification cases that
+required it refuse with `NAM_S08_CURRENT_FUNDING_REQUIRED` before service or EVM
+launch. Their actual escrow authority and recovery guards remain maintained;
+current NAM escrow/funding composition is S08 work. Historical qualification
+results retain their original source and do not qualify the current NAM path.

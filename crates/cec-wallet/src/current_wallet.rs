@@ -1,6 +1,6 @@
 //! In-process current wallet composition. The sole protected store and genuine
 //! incremental observer retain financial authority across every public call.
-use crate::{Balances, Id, PaymentRequest, Result, Submission, WalletError, WalletTimings};
+use crate::{Balances, Id, PaymentRequest, Result, Submission, WalletError};
 use crate::{
     cli::Config,
     runtime_daemon::RuntimeEnvironment,
@@ -231,33 +231,6 @@ impl CurrentWallet {
         }
         Ok(())
     }
-    pub fn prepare_payment(
-        &mut self,
-        crypto: &NativeCrypto,
-        request: &PaymentRequest,
-    ) -> Result<Submission> {
-        self.wallet
-            .prepare_current(crypto, &mut self.view, request, None, None)
-    }
-    pub fn prepare_payment_with_timings(
-        &mut self,
-        crypto: &NativeCrypto,
-        request: &PaymentRequest,
-        timings: &mut WalletTimings,
-    ) -> Result<Submission> {
-        self.wallet
-            .prepare_current(crypto, &mut self.view, request, Some(timings), None)
-    }
-    pub fn prepare_payment_with_timings_in_proof_pool(
-        &mut self,
-        crypto: &NativeCrypto,
-        request: &PaymentRequest,
-        timings: &mut WalletTimings,
-        pool: &rayon::ThreadPool,
-    ) -> Result<Submission> {
-        self.wallet
-            .prepare_current(crypto, &mut self.view, request, Some(timings), Some(pool))
-    }
     pub fn pending_ids(&mut self) -> Result<Vec<Id>> {
         let mut ids = Vec::new();
         let mut cursor = None;
@@ -352,7 +325,9 @@ impl CurrentWallet {
         let context = self.wallet.check_observer(&mut self.view)?;
         let checked =
             wallet_v2::verify_payment(&self.genesis.crypto(), &mut self.view, &context, &bytes)?;
-        if checked.tx_id() != tx || *checked.nullifiers() != operation.candidate_scope {
+        if checked.tx_id() != tx
+            || checked.nullifiers().as_slice() != operation.candidate_scope.as_slice()
+        {
             return Err(WalletError::Artifact);
         }
         self.wallet

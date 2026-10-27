@@ -330,6 +330,16 @@ impl VerifiedIncremental {
     pub fn witness(&mut self, position: u64) -> Result<cec_crypto::MerklePath, ReplayError> {
         self.read(|ledger| ledger.witness(position))
     }
+    /// Current NAM membership under this protected selected public history.
+    pub fn nam_witness(
+        &mut self,
+        position: u64,
+    ) -> Result<cec_nam::proof::Membership, ReplayError> {
+        self.read(|ledger| ledger.nam_witness(position))
+    }
+    pub fn collected_fees(&mut self) -> Result<u128, ReplayError> {
+        self.read(|ledger| Ok(ledger.collected_fees()))
+    }
     pub fn spend(&mut self, nf: &Id) -> Result<Option<Id>, ReplayError> {
         self.read(|ledger| ledger.spend(nf))
     }
@@ -720,6 +730,12 @@ impl CompletedReplay {
     }
     pub fn witness(&mut self, position: u64) -> Result<cec_crypto::MerklePath, ReplayError> {
         Ok(self.ledger.witness(position)?)
+    }
+    pub fn nam_witness(
+        &mut self,
+        position: u64,
+    ) -> Result<cec_nam::proof::Membership, ReplayError> {
+        Ok(self.ledger.nam_witness(position)?)
     }
     pub fn spend(&mut self, nf: &Id) -> Result<Option<Id>, ReplayError> {
         Ok(self.ledger.spend(nf)?)

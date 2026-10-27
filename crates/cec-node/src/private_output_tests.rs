@@ -870,9 +870,7 @@ fn genesis(root: &Path, ledger: &Ledger, comet: Id) -> Check<ApplicationGenesis>
     let profile = ProfileArtifacts::embedded();
     let wrapper = EngineAppState {
         network_descriptor: ledger.descriptor().bytes().to_vec(),
-        crypto_profile_descriptor: profile.profile.ok_or("PROFILE_MISSING")?.to_vec(),
-        genesis_metadata: ledger.genesis_artifacts().metadata.clone(),
-        genesis_bundles: ledger.genesis_artifacts().bundles.clone(),
+        nam_genesis: ledger.descriptor().nam_genesis().bytes().to_vec(),
         config_hash: ledger.context().config,
     };
     let state: Value = checked(
@@ -2286,9 +2284,7 @@ fn v2_private_genesis(root: &Path, ledger: &Ledger) -> Check<ApplicationGenesis>
     let profile = ProfileArtifacts::embedded();
     let wrapper = EngineAppState {
         network_descriptor: ledger.descriptor().bytes().to_vec(),
-        crypto_profile_descriptor: profile.profile.ok_or("PROFILE_MISSING")?.to_vec(),
-        genesis_metadata: ledger.genesis_artifacts().metadata.clone(),
-        genesis_bundles: ledger.genesis_artifacts().bundles.clone(),
+        nam_genesis: ledger.descriptor().nam_genesis().bytes().to_vec(),
         config_hash: ledger.context().config,
     };
     let state: Value = checked(

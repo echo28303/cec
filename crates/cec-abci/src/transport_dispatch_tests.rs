@@ -3,7 +3,7 @@
 use super::{dispatch, read_request};
 use crate::{
     application::CecApplication,
-    cli::{CliResult, NodeOptions, ProfileFiles},
+    cli::{CliResult, NamProfileFiles, NodeOptions},
     native::NativeProcess,
 };
 use cec_store::DurableWriter;
@@ -240,9 +240,9 @@ fn genuine_native_dispatch_disabled_features() -> CliResult<()> {
         ]
         .into_iter(),
     )?;
-    let profile = ProfileFiles::load(&run.join("profile"))?;
+    let profile = NamProfileFiles::load(&run.join("profile"))?;
     let genesis = options.load_genesis(&profile)?;
-    let writer = options.load_writer(&genesis, &profile)?;
+    let writer = options.load_writer(&genesis)?;
     assert_eq!(writer.committed_head()?.height, 0);
     let app = CecApplication::new(Arc::clone(&writer), Arc::clone(&genesis))?;
     assert!(!app.handshake_observed());

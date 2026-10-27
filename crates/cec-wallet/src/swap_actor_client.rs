@@ -2165,10 +2165,9 @@ mod command_identity_tests {
             TypedRuntimeCommand::CommandStatus {
                 command_id: command_id.clone(),
             },
-            TypedRuntimeCommand::Send {
+            TypedRuntimeCommand::Recover {
                 command_id,
-                address: "destination".into(),
-                amount: 40,
+                original_tx_id_hex: "11".repeat(32),
             },
         ] {
             let bytes = serde_json::to_vec(&runtime_ipc::RuntimeRequest {

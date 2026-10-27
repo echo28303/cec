@@ -371,12 +371,13 @@ field, separate opening commitment, provisional transaction reference or second
 later-reference object. The authoritative commitment is recomputed from the
 opening and compared to the exact output.
 
-The current predecessor path still requires `opening.rho == action_nf`,
-pairs same-index action/output in `pndr_note_import`, and limits ND1 package
-and reference slots to 0/1. S02 replaces those assumptions in the NAM contract,
-not in the active predecessor runtime. S05–S09 own moving current runtime callers and
-removing displaced ND1/package/reference/import code only after its last use;
-historical evidence stays retained and is not a runtime dependency.
+The maintained S06 owner path uses this final payload through the existing
+HPKE carrier. Current signed receiving bundles bind canonical owner32 and
+purpose-separated X-Wing delivery/recovery keys. The padded `PNDRNAME` envelope
+has one final payload per real output; no same-index input pairing,
+nullifier-derived rho, slot-0/1 rule or separate later-reference object remains
+in ordinary send/import. Sender role is explicit per output; two sender changes
+share sender authority without depending on their output indices.
 
 S02 `check_association` compares caller-provided context/transaction, expected
 recipient/owner/key purposes/generation and the indexed output commitment.
@@ -388,14 +389,28 @@ history, append position and current spent state, then deduplicate by canonical
 note identity (commitment/nullifier with authenticated origin), never by
 ciphertext/envelope instance. Repeated delivery cannot produce a second credit.
 
-Later slices reuse existing HPKE carriers, signed grants and protection
-machinery rather than adding encryption/signatures here. They must authenticate
+The maintained owner path reuses existing HPKE carriers, signed grants and
+protection machinery. Those boundaries authenticate
 all context, transaction/output and recipient/key-purpose associations in AAD
-and grants, keep spending/viewing/delivery/recovery authorities distinct, and
+and grants, retain separate spending/viewing/delivery/recovery authorities, and
 protect **every** active output including change before exposure. Discovery can
 use transport indexes/grants outside the monetary ID; the one final payload is
 sufficient once the immutable candidate is completed. Retransmission uses that
 same payload association; envelope identity remains a transport property.
+
+The current owner quote and retained command bind full asset identity, exact
+amount, separately authorized CEC fee, recipient/current policy and context.
+Client amounts/fees are canonical atomic strings; internal values are checked
+integers. Funding is selected per asset: token value cannot pay CEC fees,
+zero-fee token-only needs no CEC note, and CEC amount plus fee is selected once.
+All expected sender changes validate and commit coherently with input
+retirement. Reconnect preserves the exact operation/candidate/proof/frames.
+
+Memo/request association stays owner-private in the retained command. The final
+payload intentionally has no memo/request field. Incoming request status cannot
+be inferred as paid from an equal asset/amount; outgoing approved-request state
+uses its exact authenticated operation. General mixed-recipient authoring
+remains S07 and full original-kit restoration/FENCE remains S09.
 
 A current kit made before later receipts must retain current network/bootstrap/
 genesis/proof/policy trust, appropriate spending and independent discovery/
@@ -432,11 +447,14 @@ or placeholder cryptographic genesis was added. S05 replaces the common genesis
 generator with complete authenticated current note construction.
 
 S03 registry/allocation construction, S04 cryptography and S05 direct genesis,
-common settlement, exclusion and durable replay are implemented. NAM network
-admission remains disabled. S06–S09 own the owner payment, private protection,
-import and recovery journeys; S08 owns post-genesis value entry; S10 owns the
-conditional lifecycle and economic calibration/distribution. Readiness does
-not authorize those slices or activation.
+common settlement, exclusion and durable replay are implemented. The maintained
+owner API now binds current asset/amount/fee intent to the existing protected
+outbox and authenticated import. Public NAM admission remains disabled; an
+isolated development fixture needs its explicit local permit. S06's report owns
+the executed payment scope. S07 owns general mixed-recipient authoring, S08
+post-genesis value entry, S09 full recovery, and S10 the conditional lifecycle and
+economic calibration/distribution. Readiness does not authorize those slices or
+activation.
 
 ## Maintained S04 verifier and reproducible artifacts
 
@@ -550,13 +568,15 @@ initialization before signing or recovery. Missing private signing history still
 forbids signing; public replay cannot recreate it. Reopen accepts the same
 initialization and refuses different populated state without reset/conversion.
 `ApplicationGenesis::load_nam` retains original trust pins for current public
-replay. Live admission remains unconditionally disabled.
+replay. Public admission remains disabled; explicitly selected isolated local
+admission uses the same current initialization/verifier.
 
 Predecessor initialization/profile dispatch and fee burning have been removed
-from the common ledger. Remaining owner/wallet/PNDR and swap/recovery consumers
-belong to S06–S09; their old initialization entry points explicitly refuse.
-Retained cryptographic helpers and historical fixtures are not alternate current
-ledger profiles. The old standalone generators, common-ledger proof fixtures
+from the common ledger. Ordinary owner send/protection/import uses the current
+NAM implementation. Genuinely retained swap/recovery-specific consumers keep
+their selected authority guards until their owning slices port them; they are
+not alternate current ordinary monetary profiles. Unsupported predecessor
+initialization entry points refuse. The old standalone generators, common-ledger proof fixtures
 and orphan generation scripts were removed. Historical reports/private runtime
 data remain untouched.
 

@@ -25,6 +25,37 @@ const COMPLETION_CAPACITY: usize = 16;
 const PER_POOL_OUTSTANDING: usize = POOL_THREADS + WORK_QUEUE;
 const POLL: Duration = Duration::from_millis(5);
 
+#[cfg(test)]
+fn contact_trace_kind(command: &TypedRuntimeCommand) -> Option<&'static str> {
+    if std::env::var_os("CEC_NAM_S06_CONTACT_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    match command {
+        TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Contact { .. },
+        } => return Some("contact"),
+        TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::VerifyContact { .. },
+        } => return Some("verify_contact"),
+        _ => (),
+    }
+    let _ = command;
+    None
+}
+
+#[cfg(test)]
+fn contact_trace_status(status: ResponseStatus) -> &'static str {
+    match status {
+        ResponseStatus::Accepted => "accepted",
+        ResponseStatus::Observed => "observed",
+        ResponseStatus::Deferred => "deferred",
+        ResponseStatus::Unknown => "unknown",
+        ResponseStatus::Refused => "refused",
+        ResponseStatus::Stopped => "stopped",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActorError {
     Ipc,
@@ -785,6 +816,8 @@ fn run<B: Backend>(
                         let pause = matches!(&command, TypedRuntimeCommand::Pause);
                         let resume = matches!(&command, TypedRuntimeCommand::Resume);
                         let read_key = LateReadKey::command(&command);
+                        #[cfg(test)]
+                        let contact_trace = contact_trace_kind(&command);
                         if backend.retain_late_observations()
                             && proof_outstanding == 0
                             && network_outstanding == 0
@@ -793,7 +826,12 @@ fn run<B: Backend>(
                                 .is_some_and(|cached| Some(&cached.key) == read_key.as_ref())
                         {
                             let cached = late_observation.as_ref().expect("LATE_READ_PRESENT");
-                            if message.reply.try_send(cached.response.clone()).is_ok() {
+                            let delivered = message.reply.try_send(cached.response.clone()).is_ok();
+                            #[cfg(test)]
+                            if let Some(kind) = contact_trace {
+                                eprintln!("NAM_S06_CONTACT_TRACE stage=cache_delivery kind={kind} delivered={delivered} normal_commands={}", stats.normal_commands);
+                            }
+                            if delivered {
                                 late_observation = None;
                             }
                             // A disconnected next receiver does not destroy the
@@ -801,8 +839,17 @@ fn run<B: Backend>(
                             continue;
                         }
                         late_observation = None;
+                        #[cfg(test)]
+                        let contact_started = contact_trace.map(|kind| {
+                            eprintln!("NAM_S06_CONTACT_TRACE stage=execute_begin kind={kind} normal_commands={}", stats.normal_commands);
+                            std::time::Instant::now()
+                        });
                         match safe_execute(&mut backend, command) {
                             Ok(response) => {
+                                #[cfg(test)]
+                                if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
+                                    eprintln!("NAM_S06_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status={} normal_commands={}", started.elapsed().as_millis(), contact_trace_status(response.status), stats.normal_commands);
+                                }
                                 if matches!(
                                     response.status,
                                     ResponseStatus::Accepted | ResponseStatus::Observed
@@ -814,9 +861,12 @@ fn run<B: Backend>(
                                         paused = false;
                                     }
                                 }
-                                if let Err(TrySendError::Disconnected(response)) =
-                                    message.reply.try_send(response)
-                                {
+                                let delivery = message.reply.try_send(response);
+                                #[cfg(test)]
+                                if let Some(kind) = contact_trace {
+                                    eprintln!("NAM_S06_CONTACT_TRACE stage=reply kind={kind} delivered={} normal_commands={}", delivery.is_ok(), stats.normal_commands);
+                                }
+                                if let Err(TrySendError::Disconnected(response)) = delivery {
                                     if backend.retain_late_observations()
                                         && proof_outstanding == 0
                                         && network_outstanding == 0
@@ -825,9 +875,17 @@ fn run<B: Backend>(
                                             LateObservation::capture(key, response)
                                         });
                                     }
+                                    #[cfg(test)]
+                                    if let Some(kind) = contact_trace {
+                                        eprintln!("NAM_S06_CONTACT_TRACE stage=late_capture kind={kind} captured={} normal_commands={}", late_observation.is_some(), stats.normal_commands);
+                                    }
                                 }
                             }
                             Err(error) => {
+                                #[cfg(test)]
+                                if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
+                                    eprintln!("NAM_S06_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status=actor_error normal_commands={}", started.elapsed().as_millis(), stats.normal_commands);
+                                }
                                 reply(
                                     message,
                                     RuntimeResponse::refused(ResponseCode::RuntimeRefused),
@@ -1010,6 +1068,13 @@ fn run<B: Backend>(
     refuse_queue(&emergency);
     let joined = workers.stop_join();
     workers.stats(&mut stats);
+    #[cfg(test)]
+    if std::env::var_os("CEC_NAM_S06_CONTACT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!(
+            "NAM_S06_CONTACT_TRACE stage=stop normal_commands={}",
+            stats.normal_commands
+        );
+    }
     drop(server);
     let result =
         result
@@ -1452,10 +1517,6 @@ mod shutdown_race_tests {
 #[path = "runtime_scan_progress_tests.rs"]
 mod scan_progress_tests;
 
-#[cfg(feature = "pndr-send-candidate")]
-#[path = "pndr_send_actor.rs"]
-pub(crate) mod pndr_send_actor;
-
 #[cfg(test)]
 mod late_read_tests {
     use super::*;
@@ -1519,7 +1580,9 @@ mod late_read_tests {
         use crate::pndr_api::{Command, Quote, Response, ServiceAllowance};
         let Command::Quote {
             root_hex,
+            asset_hex,
             amount,
+            fee,
             memo,
             request_id,
         } = command
@@ -1537,9 +1600,9 @@ mod late_read_tests {
                 config_hex: "77".repeat(32),
                 profile_hex: "88".repeat(32),
                 genesis_hex: "99".repeat(32),
+                asset_hex: asset_hex.clone(),
                 amount: *amount,
-                fee: 1,
-                total_debit: *amount + 1,
+                fee: *fee,
                 memo: memo.clone(),
                 request_id: request_id.clone(),
                 valid_until: 100 + generation,
@@ -1877,7 +1940,9 @@ mod late_read_tests {
         .unwrap();
         let request = Command::Quote {
             root_hex: "11".repeat(32),
+            asset_hex: "aa".repeat(32),
             amount: 7,
+            fee: 1,
             memo: "exact quote request".into(),
             request_id: Some("aa".repeat(32)),
         };
@@ -1925,17 +1990,21 @@ mod late_read_tests {
         use crate::pndr_api::{Command, Response};
         let request = Command::Quote {
             root_hex: "11".repeat(32),
+            asset_hex: "aa".repeat(32),
             amount: 7,
+            fee: 1,
             memo: "exact quote request".into(),
             request_id: Some("aa".repeat(32)),
         };
         let key =
             |operation| LateReadKey::command(&TypedRuntimeCommand::ContactPayment { operation });
-        for field in 0..4 {
+        for field in 0..6 {
             let mut changed = request.clone();
             if let Command::Quote {
                 root_hex,
+                asset_hex,
                 amount,
+                fee,
                 memo,
                 request_id,
             } = &mut changed
@@ -1945,6 +2014,8 @@ mod late_read_tests {
                     1 => *amount += 1,
                     2 => *memo = "different quote request".into(),
                     3 => *request_id = None,
+                    4 => *asset_hex = "bb".repeat(32),
+                    5 => *fee += 1,
                     _ => unreachable!(),
                 }
             }
@@ -2278,7 +2349,9 @@ mod late_read_tests {
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: Some("22".repeat(32)),
             root_hex: "33".repeat(32),
+            asset_hex: "aa".repeat(32),
             amount: 1,
+            fee: Some(7),
             request_id: None,
             financial: FinancialState::VerifiedFinal,
             delivery: DeliveryState::Protected,

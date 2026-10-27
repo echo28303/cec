@@ -23,13 +23,13 @@ pub enum Scope {
     Sender,
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum Role {
-    Note,
-    FinalReference,
-    RecoveryKey,
-    FinancialArchive,
-    OwnerCapsule,
-    OwnerControl,
+    Note = 0,
+    RecoveryKey = 2,
+    FinancialArchive = 3,
+    OwnerCapsule = 4,
+    OwnerControl = 5,
 }
 /// Nodes contain ciphertext associations only. Secret authority never enters
 /// this verifier. Every node dependency is a lower index: finite, acyclic graph.
@@ -72,7 +72,7 @@ impl Obligation {
             .iter()
             .filter(|n| n.scope == Scope::Recipient)
             .count()
-            > 3
+            > capacity.max_members()
             || self
                 .nodes
                 .iter()
@@ -106,7 +106,7 @@ impl Obligation {
             {
                 return Err(Error::Incomplete);
             }
-            if matches!(n.role, Role::Note | Role::FinalReference)
+            if n.role == Role::Note
                 && !n.ancestors.iter().any(|a| {
                     self.nodes[*a].role == Role::RecoveryKey
                         && self.nodes[*a].generation == n.generation
@@ -131,19 +131,15 @@ impl Obligation {
                 }
             }
         }
-        for role in [Role::Note, Role::FinalReference, Role::RecoveryKey] {
+        for role in [Role::Note, Role::RecoveryKey] {
             if !roles.contains(&(Scope::Recipient, role)) {
                 return Err(Error::Incomplete);
             }
         }
-        if !roles.contains(&(Scope::Sender, Role::RecoveryKey))
-            || roles.contains(&(Scope::Sender, Role::Note))
-                != roles.contains(&(Scope::Sender, Role::FinalReference))
-        {
+        if !roles.contains(&(Scope::Sender, Role::RecoveryKey)) {
             return Err(Error::Incomplete);
         }
-        // The actual native outbox/frame join independently requires both
-        // sender Note and FinalReference exactly when internal change exists.
+        // Exact every-output coverage is joined to the retained outbox at release.
 
         for role in [Role::FinancialArchive, Role::OwnerCapsule] {
             if !roles.contains(&(Scope::Sender, role)) {
@@ -559,6 +555,10 @@ pub(crate) struct SocketProtectionSource {
     contact_references: [EnrolledContactReferences; 2],
 }
 impl SocketProtectionSource {
+    #[cfg(test)]
+    pub(crate) fn test_obligation(&self) -> &Obligation {
+        &self.obligation
+    }
     pub(crate) fn enrolled(
         endpoint: std::path::PathBuf,
         original_enrollment: &[u8],
@@ -998,7 +998,7 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     std::time::Duration::from_secs(if capacity == Capacity::S28LocalV1 && op == 43 {
         7200
     } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
-        && (matches!(op, 18 | 21 | 32 | 34) || capacity == Capacity::S28LocalV1 && op == 40)
+        && (matches!(op, 18 | 21 | 32 | 34 | 44) || capacity == Capacity::S28LocalV1 && op == 40)
     {
         600
     } else {
@@ -1209,6 +1209,30 @@ pub(crate) fn check_enrollment_protection(
     receive_key: &[u8],
     change_key: &[u8],
 ) -> Result<()> {
+    check_enrollment_protection_at(
+        endpoint,
+        enrollment,
+        now,
+        until,
+        receive_key,
+        change_key,
+        21,
+    )
+}
+
+/// Same complete challenge verification for the selected owner's receiving pair.
+pub(crate) fn check_enrollment_protection_at(
+    endpoint: &std::path::Path,
+    enrollment: &[u8],
+    now: u64,
+    until: u64,
+    receive_key: &[u8],
+    change_key: &[u8],
+    op: u8,
+) -> Result<()> {
+    if !matches!(op, 21 | 44) {
+        return Err(Error::Authority);
+    }
     use rand_core::{OsRng, RngCore};
     if now == 0 || until <= now || receive_key.is_empty() || change_key.is_empty() {
         return Err(Error::Retention);
@@ -1232,7 +1256,7 @@ pub(crate) fn check_enrollment_protection(
             .try_fill_bytes(challenge)
             .map_err(|_| Error::Authority)?;
     }
-    let raw = coordinator_request_for_capacity(endpoint, 21, &challenges.concat(), pair.capacity)?;
+    let raw = coordinator_request_for_capacity(endpoint, op, &challenges.concat(), pair.capacity)?;
     let providers = decode_evidence(&raw, &pair, &contexts, &challenges)?;
     let mut domains = BTreeSet::new();
     for provider in &providers {
@@ -1532,7 +1556,7 @@ mod evidence_wire_tests {
                 receipt,
             }];
             catalog(&mut scope);
-            let nodes = [Role::RecoveryKey, Role::Note, Role::FinalReference]
+            let nodes = [Role::RecoveryKey, Role::Note]
                 .into_iter()
                 .zip([b"key".as_slice(), b"note", b"reference"])
                 .map(|(role, bytes)| Dependency {
@@ -1708,7 +1732,7 @@ mod evidence_wire_tests {
                 let seconds = if capacity == Capacity::S28LocalV1 && op == 43 {
                     7200
                 } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
-                    && (matches!(op, 18 | 21 | 32 | 34)
+                    && (matches!(op, 18 | 21 | 32 | 34 | 44)
                         || capacity == Capacity::S28LocalV1 && op == 40)
                 {
                     600

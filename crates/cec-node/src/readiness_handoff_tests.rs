@@ -23,7 +23,7 @@ struct Gate {
     resume_rounds: bool,
     lose_retention: bool,
     pause_anchor: bool,
-    nfs: [Id; 2],
+    nfs: Vec<Id>,
     observed: Mutex<Observed>,
 }
 struct Installed(GateKey);
@@ -47,7 +47,7 @@ fn selected(node: &Node, tx: Id) -> Option<Arc<Gate>> {
 fn install(
     node: &Node,
     tx: Id,
-    nfs: [Id; 2],
+    nfs: Vec<Id>,
     resume_rounds: bool,
     lose_retention: bool,
     pause_anchor: bool,
@@ -96,10 +96,10 @@ pub(crate) fn before_round(node: &Node, tx: Id, attempt: u8) {
         }
     }
 }
-fn signing(node: &Node, tx: Id, nfs: &[Id; 2]) -> TestResult<Vec<Option<Vec<u8>>>> {
+fn signing(node: &Node, tx: Id, nfs: &[Id]) -> TestResult<Vec<Option<Vec<u8>>>> {
     // artifact() deliberately does not expose certified_owner. Preserve exact
     // supported durable rows AND require authentic local signed publication
-    // ownership of this verified original two-input payment; no raw-owner-row
+    // ownership of this verified original complete-input payment; no raw-owner-row
     // snapshot claim is made by this component.
     let mut records = Vec::new();
     let signer = node
@@ -146,11 +146,7 @@ fn signing(node: &Node, tx: Id, nfs: &[Id; 2]) -> TestResult<Vec<Option<Vec<u8>>
         .pop()
         .ok_or("ORIGINAL_DURABLE_PAYMENT_MISSING")?;
     let ledger = node.writer.snapshot()?;
-    let verified = node.writer.crypto().verify_payment(
-        &payment,
-        &ledger.payment_context(),
-        ledger.accepted_roots(),
-    )?;
+    let verified = ledger.verify_payment(&node.writer.crypto(), &payment)?;
     assert!(
         verified.tx_id() == &tx && verified.nullifiers() == nfs,
         "ORIGINAL_SIGNED_PUBLICATION_INPUT_OWNERSHIP"
@@ -389,14 +385,14 @@ pub(super) async fn run_case(
     configs: &[runtime::Config],
     payment: &[u8],
     tx: Id,
-    nfs: &[Id; 2],
+    nfs: &[Id],
     identity: &Path,
 ) -> TestResult {
     let (networks, nodes, jobs, mut receiver) = networks(template, writers, configs).await?;
     let node = &nodes[0];
     let result = std::panic::AssertUnwindSafe(async {
         let pristine = durable_view(&node.writer, identity, tx, nfs)?;
-        let (installed, gate) = install(node, tx, *nfs, false, false, false);
+        let (installed, gate) = install(node, tx, nfs.to_vec(), false, false, false);
         let packet = submitted_packet(node, &mut receiver, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
         // Duplicate admission while this packet remains pending never creates
@@ -451,7 +447,7 @@ pub(super) async fn run_case(
         // An explicit same-packet submission after terminal cleanup owns one
         // new job. This patch adds no automatic requeue or client attempts.
         node.ready.store(true, Ordering::Release);
-        let (installed, gate) = install(node, tx, *nfs, true, true, false);
+        let (installed, gate) = install(node, tx, nfs.to_vec(), true, true, false);
         let packet = submitted_packet(node, &mut receiver, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
         node.ready.store(false, Ordering::Release);
@@ -473,11 +469,12 @@ pub(super) async fn run_case(
         let receipt = observed.receipts[0].clone();
         drop(observed);
         drop(installed);
-        let verified = Receipt::decode(
+        let verified = Receipt::decode_selected(
             &receipt,
             &node.context,
             node.descriptor.roster(),
             node.descriptor.limits().max_transaction_bytes,
+            node.descriptor.receipt_profile(),
         )?;
         assert!(verified.payment == payment, "EXACT_RECEIPT_PAYMENT");
         assert!(
@@ -498,7 +495,7 @@ pub(super) async fn run_case(
             signed_before.iter().all(Option::is_some),
             "ORIGINAL_LOCAL_VOTES_AND_OWNERS_EXIST"
         );
-        let (installed, gate) = install(node, tx, *nfs, true, true, true);
+        let (installed, gate) = install(node, tx, nfs.to_vec(), true, true, true);
         let packet = submitted_packet(node, &mut receiver, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
         gate.release.notify_one();

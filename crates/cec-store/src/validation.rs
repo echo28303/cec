@@ -36,13 +36,14 @@ impl Validated {
         event: &Event,
         admission: bool,
     ) -> Result<Self, StoreError> {
-        if ledger.descriptor().is_pndr_public_candidate()
-            && (matches!(event, Event::Recover(_))
-                || (!ledger.descriptor().network_admission_allowed()
-                    && matches!(event, Event::Reserve(_) | Event::Publish { .. })))
+        if matches!(event, Event::Recover(_))
+            || (admission
+                && !ledger.descriptor().network_admission_allowed()
+                && matches!(event, Event::Reserve(_) | Event::Publish { .. }))
         {
             return Err(StoreError::FastPathDisabled);
         }
+
         let mut v = Self {
             event: event.clone(),
             context: ledger.context(),

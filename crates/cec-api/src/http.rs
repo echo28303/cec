@@ -360,7 +360,9 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
     ready: Option<R>,
 ) -> Result<Response> {
     let diagnostic = LocalGuardedDiagnostic::new();
-    let budget = deadline.map(guarded_budget::Budget::new);
+    let budget = deadline
+        .map(guarded_budget::Budget::new)
+        .unwrap_or_else(guarded_budget::Budget::without_parent);
     let result = async {
         if !address.ip().is_loopback()
             || address.port() == 0
@@ -395,12 +397,14 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
             }
             readiness?;
         }
-        if let Some(budget) = &budget {
-            diagnostic.stage("PARENT_BUDGET");
-            // The whole unchanged I/O allowance must still fit after initial
-            // authorization. A callback cannot authorize truncating the reply.
-            budget.start(timeout)?;
-        }
+        diagnostic.stage(if deadline.is_some() {
+            "PARENT_BUDGET"
+        } else {
+            "IO_BUDGET"
+        });
+        // The whole unchanged I/O allowance must fit any absolute parent.
+        // Only synchronous write authorization is excluded from this allowance.
+        budget.start(timeout)?;
         let task = async {
             diagnostic.stage("TCP_CONNECT");
             let stream = TcpStream::connect(address)
@@ -411,14 +415,11 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
                 first_payment_write: matches!(request, Request::SubmitPayment { .. }),
                 stream: guarded_budget::BudgetIo {
                     stream,
-                    budget: budget.clone(),
+                    budget: Some(budget.clone()),
                 },
                 guard: Box::new(|| {
                     let mut check = || diagnostic.guard(false, &mut guard);
-                    match &budget {
-                        Some(budget) => budget.guard(&mut check),
-                        None => check(),
-                    }
+                    budget.guard(&mut check)
                 }),
             };
             diagnostic.stage("HTTP_HANDSHAKE");
@@ -451,9 +452,7 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
                     .to_bytes();
                 diagnostic.stage("DECODE");
                 let response = serde_json::from_slice(&raw).map_err(|_| Code::Malformed);
-                if let Some(budget) = &budget {
-                    budget.check()?;
-                }
+                budget.check()?;
                 response
             };
             // Drive both borrowed futures. If the connection ends first, the
@@ -467,12 +466,7 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
                 _ = drive => unreachable!(),
             }
         };
-        match &budget {
-            Some(budget) => guarded_budget::run(budget, task).await,
-            None => tokio::time::timeout(timeout, task)
-                .await
-                .map_err(|_| Code::Unavailable)?,
-        }
+        guarded_budget::run(&budget, task).await
     }
     .await;
     if let Err(code) = result {
@@ -2374,6 +2368,69 @@ mod tests {
         assert_eq!(result["guarded"], true);
         assert!(checks.get() >= 2);
         server.shutdown().await;
+    }
+
+    #[test]
+    fn parentless_guarded_tcp_excludes_only_authorization_and_never_restarts_request() {
+        use std::sync::atomic::AtomicUsize;
+        for stall in [false, true] {
+            let (address_tx, address_rx) = std::sync::mpsc::channel();
+            let entered = Arc::new(AtomicUsize::new(0));
+            let handler_entered = entered.clone();
+            // An independent real server keeps HTTP timing independent from
+            // the client's synchronous authorization callbacks.
+            let server = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        address_tx.send(listener.local_addr().unwrap()).unwrap();
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let handler = Arc::new(move |_, _| {
+                            handler_entered.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                if stall {
+                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                }
+                                ServerResponse::Json(Response::success(
+                                    serde_json::json!({"once":true}),
+                                ))
+                            }
+                        });
+                        serve_connection_profile(
+                            stream,
+                            128,
+                            handler,
+                            ConnectionProfile::GuardedLocal,
+                            Instant::now(),
+                        )
+                        .await;
+                    });
+            });
+            let checks = Cell::new(0);
+            let result = post_blocking_guarded(
+                address_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                &Request::GetHealth,
+                1024,
+                Duration::from_millis(150),
+                || {
+                    checks.set(checks.get() + 1);
+                    // Each guard individually exceeds the I/O allowance.
+                    std::thread::sleep(Duration::from_millis(300));
+                    Ok(())
+                },
+            );
+            server.join().unwrap();
+            assert!(checks.get() >= 2);
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+            if stall {
+                assert_eq!(result.unwrap_err(), Code::Unavailable);
+            } else {
+                assert_eq!(result.unwrap().into_result().unwrap()["once"], true);
+            }
+        }
     }
 
     #[test]

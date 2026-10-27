@@ -692,6 +692,14 @@ fn restore_inventory_mode(
     current_startup: bool,
     complete_retry: bool,
 ) -> Result<()> {
+    fn stage<T>(name: &'static str, domain: usize, result: Result<T>) -> Result<T> {
+        result.inspect_err(|error| {
+            eprintln!(
+                "CURRENT_LOCAL_INVENTORY_FAIL stage={name} domain={domain} class={}",
+                *error as u8
+            )
+        })
+    }
     let mut uploads = std::array::from_fn(|_| Upload {
         members: vec![],
         sets: vec![],
@@ -699,21 +707,33 @@ fn restore_inventory_mode(
     });
     let now = driver.sender.now()?;
     let mut any = false;
-    let mut controls = false;
+    let inventory = stage(
+        "SENDER_INVENTORY",
+        2,
+        s19::StartupSenderInventory::read(driver),
+    )?;
+    let controls = inventory.has_controls(driver.sender.pair.capacity);
     for domain in 0..2 {
-        let sender = driver.sender.catalog(domain)?;
-        for object in sender.objects() {
-            let bytes = driver.sender.fetch(domain, object)?;
-            controls |= super::current_local::control_cipher(driver.sender.pair.capacity, &bytes);
-        }
-        let recipient = driver.recipient.catalog(domain)?;
+        let sender = inventory.catalog(domain);
+        let recipient = stage(
+            "RECIPIENT_CATALOG",
+            domain,
+            driver.recipient.catalog(domain),
+        )?;
         any |= !sender.objects().is_empty() || !recipient.objects().is_empty();
-        uploads[domain * 2 + 1] =
-            s19::discovered_upload(&sender, driver.sender.services[domain].catalog.pin(), now)?;
-        uploads[domain * 2] = s19::discovered_upload(
-            &recipient,
-            driver.recipient.services[domain].catalog.pin(),
-            now,
+        uploads[domain * 2 + 1] = stage(
+            "SENDER_UPLOAD",
+            domain,
+            s19::discovered_upload(&sender, driver.sender.services[domain].catalog.pin(), now),
+        )?;
+        uploads[domain * 2] = stage(
+            "RECIPIENT_UPLOAD",
+            domain,
+            s19::discovered_upload(
+                &recipient,
+                driver.recipient.services[domain].catalog.pin(),
+                now,
+            ),
         )?;
     }
     if any {
@@ -721,7 +741,7 @@ fn restore_inventory_mode(
     }
     if controls {
         if current_startup {
-            s19::discover_current_startup(driver)?;
+            s19::discover_current_startup(driver, inventory)?;
         } else if complete_retry {
             s19::discover_current_complete(driver)?;
         } else {
@@ -730,7 +750,11 @@ fn restore_inventory_mode(
     } else if current_startup {
         // A local pending operation without its complete authenticated control
         // inventory cannot acquire a startup exception.
-        s19::require_no_startup_pending(driver)?;
+        stage(
+            "NO_STARTUP_PENDING",
+            2,
+            s19::require_no_startup_pending(driver),
+        )?;
     }
     Ok(())
 }

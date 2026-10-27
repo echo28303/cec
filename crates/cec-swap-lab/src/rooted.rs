@@ -83,50 +83,7 @@ pub(super) fn run(c: &ActorConfig, s: &ActorState, op: &Operation) -> Result<Val
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
-    if op.action == "actor-send" {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct SendInput {
-            address: String,
-            amount: u64,
-        }
-        let request: SendInput = read(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?;
-        cec_wallet::PaymentRequest::from_address(
-            &request.address,
-            &q.terms.cec_network,
-            request.amount,
-        )?;
-        let intent = op.intent.ok_or("SWAP_LAB_INTENT")?;
-        let id = actor_command_id(intent);
-        let mut response = runtime_ipc::call(
-            socket,
-            TypedRuntimeCommand::Send {
-                command_id: id.clone(),
-                address: request.address,
-                amount: request.amount,
-            },
-        )?;
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        loop {
-            if let Some(tx) = response.transaction_id_hex {
-                cec_api::id(&tx)?;
-                return Ok(
-                    json!({"state":"ROOTED_ORDINARY_SEND_DURABLE","tx_id_hex":tx,"command_id":id}),
-                );
-            }
-            check(
-                std::time::Instant::now() < end,
-                "SWAP_LAB_ACTOR_SEND_TIMEOUT",
-            )?;
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            response = runtime_ipc::call(
-                socket,
-                TypedRuntimeCommand::CommandStatus {
-                    command_id: id.clone(),
-                },
-            )?;
-        }
-    }
+
     let raw = fs::read(c.run.join("swap-lock.bin"))?;
     let mut native =
         ActorCecWallet::new(socket.clone(), q.clone(), raw.clone(), salt.clone(), c.role)?;

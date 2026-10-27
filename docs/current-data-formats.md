@@ -20,7 +20,7 @@ The page cap is 64 MiB; each block is at most 48 MiB and each commit at most
 4 MiB. Native/profile limits and the actual Comet RPC base64 budget also apply.
 There is no JSON reserve or outer base64-size projection. Records retain the
 original native file bytes and require committed replay metadata for that exact
-height: app state hash, Orchard root/tree size and native block hash. These are
+height: app state hash, NAM root/tree size and native block hash. These are
 DATA; consumers still authenticate native signatures and common ledger replay.
 
 Get returns the requested record with zero next/tip fields. Stream accepts
@@ -45,23 +45,25 @@ version is distinct from the paged ledger descriptor version below.
 
 ## Paged payment state
 
-Each payment row uses only CECPAY02: an 8-byte magic followed by little-endian
-height (8), checkpoint-local applied-payment index (4), first output position
-(8), transaction ID (32), and the complete profile-sized payment bytes. Thus
-row length is exactly `60 + payment_bytes`, bounded by 1 MiB. Height and first
-position retain the canonical integer domain; the index remains u32. The index
-key is big-endian u64. Proof/ciphertext bytes are complete, and ordinary shared
-verification still checks transaction ID, height, positions, applied-map
-commitments and genuine monetary validity. A Resolve entry can emit multiple
-payment rows; its native transaction index is not the row enumeration.
+Each payment row uses only CECPAY03. Its 66-byte header contains the 8-byte
+magic, little-endian height (8), checkpoint-local applied-payment index (4),
+first real output position (8), transaction ID (32), active-input count (1),
+active-output count (1) and candidate byte length (4). Complete current NAM
+candidate bytes follow, bounded to 67,000; total row length is exactly
+`66 + candidate_bytes`. Counts must match canonical candidate effects. An output
+at ordered index `i` is appended at `first_position + i`; proof padding creates
+no ledger note. Common verification checks candidate identity, genuine proof,
+context and current eligibility independently of row decoding.
 
-Only the strict canonical `cec-paged-ledger-v4` descriptor is accepted. It has
-the current common context/genesis, state/history/supply/accounting, tree/index
-and recovery fields, without a payment cutoff. Swap configuration requires all
-four swap fields (`swap_root`, `swap_digest`, `block_context`,
-`swap_release_count`); partial or stray fields refuse. Network configuration and
-descriptor bindings must agree. The PageStore outer encoding, namespace and
-identity, object hashes, budgets and limits are unchanged.
+Only strict canonical `cec-paged-ledger-nam-v1` is accepted. It binds complete
+authenticated NAM genesis, common context, state/history, exact issued value and
+conserved fee total/digest, tree/index and recovery fields. Its fourteen index
+roots include exact commitment membership and fee holdings. `block_context` is
+present independently of swaps; selected swap state additionally requires
+`swap_root`, `swap_digest` and `swap_release_count` together. Partial or stray
+fields refuse. Network configuration and descriptor bindings must agree. The
+PageStore outer encoding, namespace/object identity, hashes, budgets and limits
+are unchanged.
 
 Bootstrap, ordinary checkpoints and reconstruction use one writer. Protected
 head/open/prospective/archive/restore paths validate the supported descriptor
@@ -77,10 +79,30 @@ permitted; all other fields remain exact. Successful repair reopens the original
 selected descriptor/head. Historical prospective finish still requires exact
 prepared head, metadata, publication binding and archive equality.
 
+## Current owner-private payment formats
+
+The sole PNDR owner runtime uses `cec-pndr-owner-runtime-v2` with independently
+selected current initialization trust and proof material. Its ordinary quote
+binds full `asset_hex`, exact positive amount and separately offered CEC fee;
+amount/fee JSON fields are canonical decimal atomic strings, never floating
+point or numeric coercions. There is no cross-asset scalar debit. Signed
+receiving bundle grammar 2 binds a canonical 32-byte NAM owner and separate
+X-Wing delivery/recovery keys. Signed payment-request grammar 2 includes the
+full asset ID.
+
+Every real output has one final fixed-length NAM payload inside a 2048-byte
+`PNDRNAME` HPKE envelope. Payloads bind exact context, completed transaction,
+ordered `u16` output index, opening and recipient/key-purpose/generation
+associations. The opening reconstructs the authenticated commitment; input
+nullifiers and envelope identities do not determine output identities. There
+is no separate later reference. Import deduplicates the monetary note and
+requires authenticated current history and eligibility before usable credit.
+See [the owner API](../crates/cec-wallet/PNDR-OWNER-API.md).
+
 ## Unsupported inputs and coordinated cutover
 
-Old JSON checkpoint responses/clients, JSON payment rows, paged descriptor
-v1/v2/v3, removed cutoff fields and unknown versions are unsupported. They fail
+Old JSON checkpoint responses/clients, JSON/pre-NAM payment rows including
+CECPAY02, pre-NAM paged descriptors, removed cutoff fields and unknown versions are unsupported. They fail
 explicitly, without migration, reset, translation or old-reader fallback.
 Native observer frames-v2, current inspection/prefix metadata, actual Comet
 exports and public schedule-authoring inputs retain their own current formats.

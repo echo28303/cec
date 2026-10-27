@@ -40,8 +40,7 @@ pub fn provenance() -> Result<Value> {
     Ok(json!({
         "node_binary_sha256": executable_hash()?,
         "cargo_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../Cargo.lock"))),
-        "crypto_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../artifacts/crypto-lock.json"))),
-        "crypto_profile_sha256": hex::encode(Sha256::digest(include_bytes!("../../../artifacts/crypto-profile.json"))),
+        "monetary_format": "cec-nam-v1",
         "native_observer_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../artifacts/abci-observer-lock.json"))),
         "version": env!("CARGO_PKG_VERSION")
     }))
@@ -88,4 +87,18 @@ pub fn reservation_space(path: &Path, minimum: u64) -> Result<()> {
         return Err(Code::Busy);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn current_reservation_disk_guard_refuses_without_filling_the_filesystem() {
+    let path = std::env::temp_dir();
+    let observed = rustix::fs::statvfs(&path).unwrap();
+    let total = observed.f_blocks.checked_mul(observed.f_frsize).unwrap();
+    assert!(observed.f_bavail > 0);
+    assert_eq!(reservation_space(&path, 1), Ok(()));
+    assert_eq!(
+        reservation_space(&path, total.checked_add(1).unwrap()),
+        Err(Code::Busy)
+    );
 }

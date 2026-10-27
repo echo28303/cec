@@ -9,13 +9,19 @@ qualification results or network activation.
 ## Open an enrolled owner
 
 Use [`OwnerRuntimeHandle::start_file` or `start`](src/pndr_owner_runtime.rs) with
-`OwnerRuntimeConfig`, schema `cec-pndr-owner-runtime-v1`. Configuration selects an
+`OwnerRuntimeConfig`, schema `cec-pndr-owner-runtime-v2`. Configuration selects an
 already enrolled wallet/keyring, expected native network/configuration/profile/
-genesis identities, pinned immutable workers, private service enrollment and
+genesis identities, the canonical `profile_directory` with independently selected
+`initialization-trust.json`, current `nam-parameters.bin`, `nam-verifier.bin` and
+`Cargo.lock`, pinned immutable workers, private service enrollment and
 catalog kits, signed contact roots, and the existing authenticated private
 transport selection. `own_contact_root_hex` identifies receiving/request
 authority; `own_change_root_hex` selects the separately enrolled internal change
-arrangement. Payment commands do not accept provider configuration or keys.
+arrangement. `services.receive_enrollment` pins the distinct
+`endpoint_root/own-receive-enrollment`; incoming discovery uses its protected own
+receive original/key material. The onward enrollment and recipient key continue
+to select the next recipient. Neither can be substituted for the other.
+Payment commands do not accept provider configuration or keys.
 
 The internal [`OwnerHandoff`](src/pndr_owner_handoff.rs) composition consumes an
 already owned wallet and verified view before a service-pair transition. It
@@ -63,7 +69,7 @@ private identifiers or payloads.
 S28 protection evidence retains every physical catalog association, including
 separate object IDs for identical ciphertext, within the selected capacity and
 response-byte limits. The recipient obligation still permits only its exact
-recovery-key, note and reference content. Every signed protected-set member
+recovery-key and final output-envelope content. Every signed protected-set member
 requires authenticated readback; an alias cannot replace a missing member.
 
 `services.archive_codec` defaults to `j3`. The inactive S18 laboratory settings
@@ -100,10 +106,15 @@ the callable DTOs.
    `Contact` reads the current checked receiving arrangement. A label or
    directory answer does not grant trust; a different root needs a new explicit
    trust decision. Monotonic authenticated history floors remain enforced.
-2. Call `contact_payment(Quote { ... })`. Show the recipient, amount, CEC fee,
-   `total_debit`, memo and expiry for explicit confirmation. A quote binds the
-   native context and exact receiving arrangement; its normal validity is at
-   most 300 seconds and may expire earlier with the contact or request.
+2. Call `contact_payment(Quote { root_hex, asset_hex, amount, fee, memo, request_id })`.
+   `asset_hex` is the complete authenticated 32-byte asset identity in lowercase
+   hex; native CEC is all zeroes. `amount` and `fee` are canonical decimal atomic
+   strings in JSON, positive-u64 amount and zero-or-positive-u64 CEC fee. Show
+   asset, recipient, amount, separately offered CEC fee, memo and expiry for
+   confirmation. There is no cross-asset `total_debit`. The quote binds the
+   current network/configuration/profile/genesis and exact receiving arrangement;
+   its normal validity is at most 300 seconds and may expire earlier with the
+   contact or request. Confirm authorizes that exact fee, with no escalation.
 3. Generate one stable ID using `new_contact_command_id`, then call
    `retain_contact_confirmation` with that ID and exact quote before delivery.
    Keep the returned `RetainedCommand` association across client restarts.
@@ -121,6 +132,27 @@ the actor. `Unknown` does not prove non-admission. Preserve that retained comman
 for explicit reconciliation; the helper supplies no autonomous resend, new ID,
 replacement payment or refund.
 
+After an authenticated query establishes that the original approval was accepted,
+an owner may explicitly call `continue_original_contact_payment(&retained)` once
+to resume that same payment, then return to `query_original`. The helper checks
+the original retained Confirm body, its SHA256 and delivery receipt, and sends
+only `Continue { command_id }`. It does not create another ID, Confirm or quote,
+change the fee, or retransmit after an Unknown reply. `contact_payment` refuses
+this mutating command; use the explicit retained-command helper.
+
+The actor requires the existing authenticated operation and its retained approval
+in the current wallet context. Missing or foreign operations refuse before work
+is queued. Continuation respects pause and current signing/service/history gates.
+An accepted quote's initial admission expiry does not erase its approval or renew
+its expiry: current receiving and request policies are checked before signing.
+Prepared inputs remain reserved and are reconstructed exactly. A recorded proof
+dispatch without a reconciled outbox refuses another proof. A retained outbox
+continues only its exact candidate bytes; a verified completed payment queues no
+new work. Querying alone never resumes a payment after an actor restart.
+At each signing or sealing validation boundary, the recipient and sender contact
+floors use the same captured time and commit together, with both retained
+observations. A refusal for either policy selects neither update.
+
 Native checks may finish after the bounded IPC wait. While the owner is idle,
 the next identical Status or outgoing Query can retrieve one completed,
 previously undelivered observation. It is marked Cached (or remains Guarded),
@@ -136,29 +168,29 @@ waits, validation, or the restrictions on reusing a late observation.
 
 An identical Contact read or Quote request can also retrieve one previously
 undelivered result while the owner remains idle. Contact matches the exact root;
-Quote matches the root, amount, memo and request association and retains its
+Quote matches the root, asset, amount, offered fee, memo and request association and retains its
 original quote bytes and expiry. These informational results do not establish
 freshness or spending authority; Confirm still checks current policy and the
 quote's expiry before admission. VerifyContact and Confirm are not cached or
 automatically repeated after an uncertain reply.
 
-A bounded process-local crypto cache may reuse an actually verified public-only
+A bounded process-local crypto cache may reuse an actually verified NAM
 payment for the same verifier, exact bytes, context and genesis. Canonical
 profile parsing and current anchor membership still run on every call. This
 caches no finality or eligibility verdict: recipient availability still checks
 the actual imported note, native position, ownership, current witness, spending,
-seals, locks and selected head each time. Supported retained envelope versions
-remain exact-byte delivery data; they do not enable old wallet decoding.
+seals, locks and selected head each time. Retained current envelopes remain
+exact-byte delivery data and do not enable old wallet decoding.
 
 After reopening, an explicit identical Confirm can request a guarded continuation
-of a fully signed, unapplied operation from its authenticated bootstrap or
+of a proved, unapplied operation from its authenticated bootstrap or
 exact private SELECT. An inherited SELECT after a verified successor FENCE can
 precede first protection; it must match the owned head, private manifest and
 public record, with the exact signed/proof-dispatched pending operation still
 unapplied. This does not establish initial protection. It reuses the exact original
 outbox, frames and locks, refreshes actual protection, and must pass the ordinary
 current-head, native escape and write gates before release. Before initial
-protection, an authenticated two-output signed operation with incomplete delivery
+protection, an authenticated bounded all-output operation with incomplete delivery
 frames may seal only its missing frames under current policy. This requires the
 exact selected private/public binding and refuses any authenticated ESCAPE
 decision. It never reproves, reseals an existing frame, repeats bootstrap or
@@ -179,6 +211,14 @@ bytes never escaped. A positive authenticated ESCAPE record remains guarded;
 an empty lookup is inconclusive and supplies no release permit. The fresh common
 release gate still supplies the required authority.
 
+Selection funds each asset independently. A positive token-payment fee requires
+real eligible CEC notes; a zero-fee token payment requires no CEC note. For a
+CEC payment, amount plus fee is funded once with no duplicate input. One bounded
+output collection carries the recipient and every nonzero change note. Both
+required provider copies must cover every exact output and required dependency
+before the common release gate. Sender completion validates and installs all
+expected changes coherently before retiring inputs.
+
 CEC monetary cost and sponsored service admission are separate. A quote reports
 the configured covered service policy; the actual finite storage/funding
 preflight still runs before proof/release and can defer admission. A cached quote
@@ -188,12 +228,12 @@ two-copy recovery protection or release gate.
 ## Requests, discovery and activity
 
 Use `retain_payment_request` with one stable creation ID, intended payer contact,
-fixed positive amount, memo and expiry; deliver/query that retained command as
+full `asset_hex`, fixed positive amount, memo and expiry; deliver/query that retained command as
 above. Creation and private delivery are asynchronous. Requests allow at most
 604,800 seconds of lifetime, bounded further by the authenticated receiving
 arrangement. Request memos are at most 256 UTF-8 bytes without control characters;
 ordinary payment memos allow at most 512 bytes. The requester signature binds
-the intended payer, native context, amount, memo, receiving arrangement and
+the intended payer, current context, complete asset ID, amount, memo, receiving arrangement and
 expiry. It authorizes no payment or debit.
 
 Call `discover_contact_payments(32)` to queue or observe discovery. The current
@@ -213,10 +253,10 @@ stable-ID confirmation. Repeated approval retains the same association and does
 not create another spend. An expired, foreign or altered request refuses.
 
 Payment discovery authenticates the complete bounded catalogs and two-copy
-object equality before selecting the `PNDRND1E` envelope family. Shared recovery
+object equality before selecting the current `PNDRNAME` envelope family. Shared recovery
 capsules, archive chunks and other opaque objects remain retained outside payment
-intake. Recognized ND1 objects still require strict supported framing, HPKE,
-package/reference and native checks; malformed or unauthentic frames cannot fall
+intake. Recognized NAM output objects still require strict supported framing, HPKE,
+final-payload association and native checks; malformed or unauthentic frames cannot fall
 back to opaque nonpayment data. This selection neither deletes recovery
 dependencies nor relaxes their protection obligations.
 
@@ -232,9 +272,12 @@ initial protection, freshness and verified height separately.
 protection; it does not mean the recipient opened the payment. `Available`
 requires authenticated recipient ownership and eligibility. Postdispatch
 uncertainty remains `CheckingPayment`; later protection degradation does not
-undo verified finality. Request `Paid` association requires the actual verified
-payment/import relationship. Request approval, mailbox receipts and successful
-decryption alone establish neither credit nor spendability.
+undo verified finality. Outgoing approved requests can report `Paid` from their
+exact retained operation's verified finality. The current final private payload
+contains no memo/request reference: incoming requests remain pending rather than
+inferring `Paid` from equal asset/amount. Owner-local memo and request association
+remain bound to the exact sender command. Request approval, mailbox receipts and
+successful decryption alone establish neither credit nor spendability.
 
 ## Privacy and scope
 
@@ -251,26 +294,23 @@ Discovery works without notifications. An optional notifier can use
 `Wallet activity available`; keep amounts, contacts, memos, request/transaction
 IDs, handles and derived identifiers out of notification/default telemetry.
 
-New note/reference creation selects S24 `PaddedV2` envelopes and rejects
-downgrade; retained legacy retries preserve their exact original frames. Intake
-retention uses the existing strict ND1 parser: Legacy note/reference lengths are
-1875/1238 bytes and PaddedV2 uses 2048 bytes for each. When a reference is present,
-both frames must use the same policy; malformed, unknown-version and mixed-policy
-pairs refuse without advancing delivery progress. Retention preserves exact
-ciphertext bytes and existing limits. Padding
-does not hide provider access, equality or timing. The accepted
-[D09 observer model](../../../cec-support/programs/CEC-PNDR/decisions/D09-S24-METADATA.md)
+Current creation and intake use one 2048-byte padded final envelope per real
+output. The final plaintext is `cec_nam::private::Payload`: exact completed
+transaction ID, ordered output index, owned opening and recipient/delivery-key/
+recovery-key/generation/purpose associations. No paired action/nullifier-derived
+rho, separate reference, predecessor frame or fallback reader remains. The
+purpose-separated X-Wing keys and signed receiving arrangement bind a canonical
+32-byte NAM owner. Padding does not hide provider access, equality or timing;
+the accepted [D09 observer model](../../../cec-support/programs/CEC-PNDR/decisions/D09-S24-METADATA.md)
 uses no PIR.
 
-The public PNDR payment format contains context, fees/net balance, anchor,
-commitments, nullifiers, randomized verification keys, proofs and signatures.
-Public receipts wrap that payment and certificates; checkpoints expose committed
-history and finality. Recipient/change openings, memos, contact roots, private
-delivery frames, mailbox credentials and recovery kits are not public attachments.
-The exact-ID node status/artifact APIs expose these public records, not wallet
-ownership or a public recipient/owned-note query. Legacy genesis/payment encrypted
-allocations and public swap locks/claim preimages have their own intended
-disclosures; the PNDR boundary does not remove them.
+The current public NAM payment contains context/kind, offered CEC fee, root,
+ordered commitments/nullifiers and the joined proof. It contains no private
+asset/amount/owner/opening or recipient/change envelope. Certificates and native
+checkpoints establish their own public authentication/finality boundaries.
+Owner-local activity carries asset and exact amount; outgoing activity includes
+the known offered fee, while incoming activity leaves that sender fee unknown.
+Generic notifications stay constant.
 
 Providers see scoped credentials, selected records/handles, ciphertext lengths
 and equality, timing, volume and replica/migration associations. Receipt aliases
@@ -290,7 +330,7 @@ refuse unsupported Tor selections before dispatch; they do not implement a Tor
 enrollment/recovery carrier. The local S30 directory-renewal/helper path uses
 signed metadata and authenticated private Unix IPC, not an Internet fallback.
 
-The 2048-byte policy applies to note/reference envelopes, not every archive,
+The 2048-byte policy applies to final output envelopes, not every archive,
 recovery/control object, batch response or carrier. Encryption does not establish
 IP hiding, provider-query privacy, global timing resistance, physical provider
 independence, secure erasure, malicious-provider completeness, global latest-history

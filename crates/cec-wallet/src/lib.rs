@@ -4,9 +4,10 @@ pub mod address;
 pub mod bench_events;
 pub mod cli;
 mod indexed_store;
-/// Explicit wallet-private assertions for the bounded native note-shape example.
-/// This is not a node API, transaction constructor, or alternate verifier.
-pub mod note_shapes;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod nam_s06_checks;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod nam_s06_native;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
@@ -15,11 +16,7 @@ pub mod pndr_archive_verifier;
 mod pndr_contact_runtime;
 #[cfg(feature = "pndr-note-import-candidate")]
 mod pndr_envelope;
-#[cfg(all(test, feature = "pndr-recovery-candidate"))]
-mod pndr_fixture;
 mod pndr_import_history;
-#[cfg(all(test, feature = "pndr-recovery-candidate"))]
-mod pndr_integration;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_key_metrics;
 #[cfg(feature = "pndr-send-candidate")]
@@ -29,9 +26,9 @@ mod pndr_owner_backend;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_owner_handoff;
 #[cfg(feature = "pndr-send-candidate")]
-pub mod pndr_owner_restore;
-#[cfg(feature = "pndr-send-candidate")]
 mod pndr_owner_replacement;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_owner_restore;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_owner_runtime;
 #[cfg(feature = "pndr-send-candidate")]
@@ -46,40 +43,6 @@ mod pndr_request_mailbox;
 mod pndr_request_runtime;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_request_worker;
-#[cfg(all(test, feature = "pndr-recovery-candidate"))]
-mod pndr_s13_integration;
-#[cfg(all(test, feature = "pndr-note-import-candidate"))]
-mod pndr_s16_fixture;
-#[cfg(all(test, feature = "pndr-note-import-candidate"))]
-mod pndr_s16_kill_tests;
-#[cfg(all(test, feature = "pndr-send-candidate"))]
-mod pndr_s17_fixture;
-#[cfg(all(test, feature = "pndr-send-candidate"))]
-mod pndr_s17_kill_tests;
-#[cfg(all(test, feature = "pndr-send-candidate"))]
-mod pndr_s17_observed_actor;
-#[cfg(all(test, feature = "pndr-send-candidate"))]
-mod pndr_s17_sender_controls;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s18_capacity;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s18_local_network;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s19_recovery;
-#[cfg(all(test, feature = "pndr-send-candidate"))]
-mod pndr_s20_lifecycle;
-#[cfg(all(test, feature = "pndr-send-candidate"))]
-mod pndr_s21_lifecycle;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s23_transport;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s25_integration;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s26_integration;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s28_capacity;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s28_native;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_seal;
 #[cfg(feature = "pndr-send-candidate")]
@@ -90,19 +53,11 @@ mod private_authority_store;
 mod private_network;
 mod runtime_actor;
 mod runtime_backend;
-#[cfg(test)]
-mod runtime_child_offline_tests;
-#[cfg(test)]
-mod runtime_child_persistence_tests;
 pub mod runtime_client;
-#[cfg(test)]
-mod runtime_competing_tip_tests;
 #[cfg(test)]
 mod runtime_contract;
 pub mod runtime_daemon;
 mod runtime_history;
-#[cfg(test)]
-mod runtime_integration_tests;
 pub mod runtime_ipc;
 #[cfg(test)]
 mod runtime_privacy_tests;
@@ -118,7 +73,6 @@ pub use timings::{CommandStage, CommandTimings, WalletStage, WalletTimings};
 mod secret_store;
 
 pub mod current_wallet;
-pub mod current_wallet_command;
 pub mod wallet_setup;
 pub use current_wallet::{CurrentWallet, EscrowPreparation, EscrowSubmission};
 
@@ -236,6 +190,63 @@ pub struct Balances {
     pub guarded: u128,
 }
 
+/// Exact current monetary intent. Assets and CEC fees have separate units.
+/// Construction does not reserve inputs or confer release authority.
+pub struct NamPaymentRequest {
+    pub(crate) network: Id,
+    pub(crate) asset: Id,
+    pub(crate) receiver: cec_nam::note::FieldBytes,
+    pub(crate) amount: u64,
+    pub(crate) fee: u64,
+}
+impl NamPaymentRequest {
+    pub fn new(
+        network: Id,
+        asset: Id,
+        receiver: [u8; 32],
+        amount: &str,
+        fee: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            network,
+            asset,
+            receiver: cec_nam::note::FieldBytes::new(receiver).map_err(|_| WalletError::Request)?,
+            amount: cec_nam::amount::Atomic::parse(amount)
+                .and_then(|v| v.note())
+                .map_err(|_| WalletError::Request)?,
+            fee: cec_nam::amount::Atomic::parse(fee)
+                .and_then(|v| v.fee())
+                .map_err(|_| WalletError::Request)?,
+        })
+    }
+}
+
+/// Derive the current spending authority from the retained private seed. Rejection
+/// sampling preserves a canonical nonzero Fp without reduction aliases.
+pub fn nam_spending_secret(seed: &[u8; 32]) -> Result<cec_nam::note::FieldBytes> {
+    use sha2::{Digest, Sha256};
+    for counter in 0u32..1024 {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-NAM-wallet-spending-secret-v1\0");
+        hash.update(seed);
+        hash.update(counter.to_le_bytes());
+        let bytes: [u8; 32] = hash.finalize().into();
+        if let Ok(secret) = cec_nam::note::FieldBytes::new(bytes) {
+            if !secret.is_zero() {
+                return Ok(secret);
+            }
+        }
+    }
+    Err(WalletError::Crypto)
+}
+
+pub fn nam_owner_from_seed(seed: &[u8; 32]) -> Result<[u8; 32]> {
+    let secret = nam_spending_secret(seed)?;
+    cec_nam::note::owner(secret.field())
+        .map(|owner| cec_nam::note::FieldBytes::from_field(owner).bytes())
+        .map_err(|_| WalletError::Crypto)
+}
+
 pub struct PaymentRequest {
     network: Id,
     receiver: Address,
@@ -312,9 +323,6 @@ fn increment_diversifier(index: &mut [u8; 11]) -> Result<()> {
     *index = *native.as_bytes();
     Ok(())
 }
-
-#[cfg(all(test, feature = "pndr-send-candidate"))]
-mod pndr_current_state_tests;
 
 #[cfg(test)]
 mod proof_pool_tests;

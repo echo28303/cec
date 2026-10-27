@@ -21,13 +21,21 @@ pub enum Command {
     },
     Quote {
         root_hex: String,
+        asset_hex: String,
+        #[serde(with = "atomic_note")]
         amount: u64,
         memo: String,
         request_id: Option<String>,
+        #[serde(with = "atomic_fee")]
+        fee: u64,
     },
     Confirm {
         command_id: String,
         quote: Quote,
+    },
+    /// Explicitly continue an already authenticated, accepted payment.
+    Continue {
+        command_id: String,
     },
     Query {
         command_id: String,
@@ -39,6 +47,8 @@ pub enum Command {
     CreateRequest {
         command_id: String,
         root_hex: String,
+        asset_hex: String,
+        #[serde(with = "atomic_note")]
         amount: u64,
         memo: String,
         valid_until: u64,
@@ -91,6 +101,7 @@ impl Command {
     pub fn command_id(&self) -> Option<&str> {
         match self {
             Self::Confirm { command_id, .. }
+            | Self::Continue { command_id }
             | Self::CreateRequest { command_id, .. }
             | Self::Query { command_id } => Some(command_id),
             _ => None,
@@ -119,17 +130,20 @@ impl Command {
             Self::Contact { root_hex } => hex_id(root_hex, 64),
             Self::Quote {
                 root_hex,
+                asset_hex,
                 amount,
                 memo,
                 request_id,
+                fee: _,
             } => {
                 hex_id(root_hex, 64)
+                    && hex_id(asset_hex, 64)
                     && *amount > 0
                     && memo_valid(memo)
                     && request_id_valid(request_id)
             }
             Self::Confirm { command_id, quote } => hex_id(command_id, 32) && quote.valid(),
-            Self::Query { command_id } => hex_id(command_id, 32),
+            Self::Query { command_id } | Self::Continue { command_id } => hex_id(command_id, 32),
             Self::Activity { after, limit } => {
                 *limit > 0
                     && *limit <= MAX_ACTIVITY
@@ -140,12 +154,14 @@ impl Command {
             Self::CreateRequest {
                 command_id,
                 root_hex,
+                asset_hex,
                 amount,
                 memo,
                 valid_until,
             } => {
                 hex_id(command_id, 32)
                     && hex_id(root_hex, 64)
+                    && hex_id(asset_hex, 64)
                     && *amount > 0
                     && memo_valid(memo)
                     && memo.len() <= 256
@@ -170,9 +186,11 @@ pub struct Quote {
     pub config_hex: String,
     pub profile_hex: String,
     pub genesis_hex: String,
+    pub asset_hex: String,
+    #[serde(with = "atomic_note")]
     pub amount: u64,
+    #[serde(with = "atomic_fee")]
     pub fee: u64,
-    pub total_debit: u64,
     pub memo: String,
     pub request_id: Option<String>,
     pub valid_until: u64,
@@ -193,7 +211,7 @@ impl Quote {
         .iter()
         .all(|v| hex_id(v, 64))
             && self.amount > 0
-            && self.amount.checked_add(self.fee) == Some(self.total_debit)
+            && hex_id(&self.asset_hex, 64)
             && self.valid_until > 0
             && memo_valid(&self.memo)
             && request_id_valid(&self.request_id)
@@ -306,7 +324,11 @@ pub struct ActivityItem {
     pub sender_identity: SenderIdentity,
     pub transaction_id_hex: Option<String>,
     pub root_hex: String,
+    pub asset_hex: String,
+    #[serde(with = "atomic_note")]
     pub amount: u64,
+    #[serde(with = "optional_fee")]
+    pub fee: Option<u64>,
     pub request_id: Option<String>,
     pub financial: FinancialState,
     pub delivery: DeliveryState,
@@ -322,16 +344,18 @@ impl ActivityItem {
             ActivityDirection::Outgoing => {
                 self.command_id.as_ref().is_some_and(|id| {
                     hex_id(id, 32) && self.activity_id == format!("outgoing:{id}")
-                }) && !matches!(
-                    self.financial,
-                    FinancialState::OwnedAwaitingEligibility
-                        | FinancialState::Available
-                        | FinancialState::OwnedReserved
-                        | FinancialState::ReceivedSpent
-                )
+                }) && self.fee.is_some()
+                    && !matches!(
+                        self.financial,
+                        FinancialState::OwnedAwaitingEligibility
+                            | FinancialState::Available
+                            | FinancialState::OwnedReserved
+                            | FinancialState::ReceivedSpent
+                    )
             }
             ActivityDirection::Incoming => {
                 self.command_id.is_none()
+                    && self.fee.is_none()
                     && matches!(
                         activity_cursor(&self.activity_id),
                         Some(ActivityCursor::Incoming(_))
@@ -347,6 +371,7 @@ impl ActivityItem {
             }
         }) && hex_id(&self.root_hex, 64)
             && self.amount > 0
+            && hex_id(&self.asset_hex, 64)
             && self
                 .transaction_id_hex
                 .as_ref()
@@ -381,6 +406,8 @@ pub struct RequestView {
     pub creation_command_id: Option<String>,
     pub issuer_root_hex: String,
     pub payer_root_hex: String,
+    pub asset_hex: String,
+    #[serde(with = "atomic_note")]
     pub amount: u64,
     pub memo: String,
     pub valid_until: u64,
@@ -428,20 +455,32 @@ impl Response {
                     Self::Quote { quote },
                     Command::Quote {
                         root_hex,
+                        asset_hex,
                         amount,
                         memo,
                         request_id,
+                        fee,
                     },
                 ) => {
                     &quote.root_hex == root_hex
+                        && &quote.asset_hex == asset_hex
+                        && quote.fee == *fee
                         && quote.amount == *amount
                         && &quote.memo == memo
                         && &quote.request_id == request_id
                 }
                 (
                     Self::Operation { operation },
-                    Command::Query { command_id } | Command::Confirm { command_id, .. },
+                    Command::Query { command_id } | Command::Continue { command_id },
                 ) => operation.command_id.as_ref() == Some(command_id),
+                (Self::Operation { operation }, Command::Confirm { command_id, quote }) => {
+                    operation.command_id.as_ref() == Some(command_id)
+                        && operation.root_hex == quote.root_hex
+                        && operation.asset_hex == quote.asset_hex
+                        && operation.amount == quote.amount
+                        && operation.fee == Some(quote.fee)
+                        && operation.request_id == quote.request_id
+                }
                 (Self::Activity { items, .. }, Command::Activity { limit, .. }) => {
                     items.len() <= usize::from(*limit)
                 }
@@ -453,6 +492,7 @@ impl Response {
                     Command::CreateRequest {
                         command_id,
                         root_hex,
+                        asset_hex,
                         amount,
                         memo,
                         valid_until,
@@ -461,6 +501,7 @@ impl Response {
                 ) => {
                     request.creation_command_id.as_ref() == Some(command_id)
                         && &request.payer_root_hex == root_hex
+                        && &request.asset_hex == asset_hex
                         && request.amount == *amount
                         && &request.memo == memo
                         && request.valid_until == *valid_until
@@ -507,6 +548,7 @@ impl Response {
                         .is_none_or(|id| hex_id(id, 32))
                     && hex_id(&r.issuer_root_hex, 64)
                     && hex_id(&r.payer_root_hex, 64)
+                    && hex_id(&r.asset_hex, 64)
                     && r.amount > 0
                     && memo_valid(&r.memo)
                     && r.memo.len() <= 256
@@ -566,7 +608,9 @@ mod tests {
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: Some("34".repeat(32)),
             root_hex: "56".repeat(32),
+            asset_hex: "aa".repeat(32),
             amount: 23,
+            fee: None,
             request_id: None,
             financial: FinancialState::Available,
             delivery: DeliveryState::Retrieved,
@@ -612,6 +656,8 @@ mod tests {
     fn request_and_quote_boundaries_are_strict() {
         let command = Command::Quote {
             root_hex: "ab".repeat(32),
+            asset_hex: "00".repeat(32),
+            fee: 0,
             amount: 1,
             memo: String::new(),
             request_id: None,
@@ -630,6 +676,8 @@ mod tests {
         assert!(
             !(Command::Quote {
                 root_hex: "AB".repeat(32),
+                asset_hex: "00".repeat(32),
+                fee: 0,
                 amount: 1,
                 memo: String::new(),
                 request_id: None
@@ -639,6 +687,8 @@ mod tests {
         assert!(
             !(Command::Quote {
                 root_hex: "ab".repeat(32),
+                asset_hex: "00".repeat(32),
+                fee: 0,
                 amount: 0,
                 memo: String::new(),
                 request_id: None
@@ -649,6 +699,112 @@ mod tests {
             serde_json::from_str::<Command>(r#"{"operation":"discover","limit":1,"paid":true}"#)
                 .is_err()
         );
+    }
+    #[test]
+    fn continuation_is_only_an_existing_command_identity() {
+        let id = "ab".repeat(16);
+        let command = Command::Continue {
+            command_id: id.clone(),
+        };
+        let raw = serde_json::to_vec(&command).unwrap();
+        assert!(serde_json::from_slice::<Command>(&raw).unwrap() == command);
+        assert!(command.valid());
+        assert_eq!(command.command_id(), Some(id.as_str()));
+        for raw in [
+            format!(r#"{{"operation":"continue","command_id":"{id}","quote":{{}}}}"#),
+            format!(r#"{{"operation":"continue","command_id":"{id}","command_id":"{id}"}}"#),
+        ] {
+            assert!(serde_json::from_str::<Command>(&raw).is_err());
+        }
+        assert!(
+            !Command::Continue {
+                command_id: "ab".repeat(32)
+            }
+            .valid()
+        );
+    }
+    #[test]
+    fn current_atomic_client_codec_and_quote_associations_are_exact() {
+        let command = Command::Quote {
+            root_hex: "11".repeat(32),
+            asset_hex: "aa".repeat(32),
+            amount: u64::MAX,
+            fee: 7,
+            memo: "private".into(),
+            request_id: None,
+        };
+        let raw = serde_json::to_value(&command).unwrap();
+        let decode = |value: &serde_json::Value| {
+            serde_json::from_slice::<Command>(&serde_json::to_vec(value).unwrap())
+        };
+        assert_eq!(raw["amount"], u64::MAX.to_string());
+        assert_eq!(raw["fee"], "7");
+        assert!(decode(&raw).unwrap() == command);
+        for value in [
+            serde_json::json!(1),
+            serde_json::json!("01"),
+            serde_json::json!("+1"),
+            serde_json::json!("1e3"),
+            serde_json::json!("18446744073709551616"),
+            serde_json::json!("0"),
+        ] {
+            let mut changed = raw.clone();
+            changed["amount"] = value;
+            assert!(decode(&changed).is_err());
+        }
+        for value in [
+            serde_json::json!(0),
+            serde_json::json!("00"),
+            serde_json::json!("-1"),
+            serde_json::json!("18446744073709551616"),
+        ] {
+            let mut changed = raw.clone();
+            changed["fee"] = value;
+            assert!(decode(&changed).is_err());
+        }
+        let quote = Quote {
+            quote_id: "22".repeat(32),
+            root_hex: "11".repeat(32),
+            asset_hex: "aa".repeat(32),
+            amount: u64::MAX,
+            fee: 7,
+            bundle_id_hex: "33".repeat(32),
+            policy_commitment_hex: "44".repeat(32),
+            network_hex: "55".repeat(32),
+            config_hex: "66".repeat(32),
+            profile_hex: "77".repeat(32),
+            genesis_hex: "88".repeat(32),
+            memo: "private".into(),
+            request_id: None,
+            valid_until: 100,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        let response = Response::Quote {
+            quote: quote.clone(),
+        };
+        assert!(response.valid_for(&command));
+        for field in [
+            "asset_hex",
+            "amount",
+            "fee",
+            "root_hex",
+            "memo",
+            "request_id",
+        ] {
+            let mut changed = raw.clone();
+            changed[field] = match field {
+                "asset_hex" => serde_json::json!("bb".repeat(32)),
+                "amount" => serde_json::json!("23"),
+                "fee" => serde_json::json!("0"),
+                "root_hex" => serde_json::json!("99".repeat(32)),
+                "memo" => serde_json::json!("other"),
+                _ => serde_json::json!("99".repeat(32)),
+            };
+            assert!(!response.valid_for(&decode(&changed).unwrap()));
+        }
+        // Token amount and CEC fee remain independent units, even when their
+        // scalar sum would overflow a note amount.
+        assert!(quote.valid());
     }
 }
 
@@ -666,13 +822,20 @@ enum CommandWire {
     },
     Quote {
         root_hex: String,
+        asset_hex: String,
+        #[serde(with = "atomic_note")]
         amount: u64,
         memo: String,
         request_id: Option<String>,
+        #[serde(with = "atomic_fee")]
+        fee: u64,
     },
     Confirm {
         command_id: String,
         quote: Quote,
+    },
+    Continue {
+        command_id: String,
     },
     Query {
         command_id: String,
@@ -684,6 +847,8 @@ enum CommandWire {
     CreateRequest {
         command_id: String,
         root_hex: String,
+        asset_hex: String,
+        #[serde(with = "atomic_note")]
         amount: u64,
         memo: String,
         valid_until: u64,
@@ -702,7 +867,8 @@ enum CommandWire {
 impl<'de> Deserialize<'de> for Command {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = crate::runtime_ipc::lossless_tagged_json(deserializer, "operation")?;
-        let wire: CommandWire = serde_json::from_str(&raw).map_err(serde::de::Error::custom)?;
+        let wire: CommandWire =
+            serde_json::from_str(&raw).map_err(|e| serde::de::Error::custom(format!("{e:?}")))?;
         Ok(match wire {
             CommandWire::VerifyContact {
                 root_hex,
@@ -716,27 +882,34 @@ impl<'de> Deserialize<'de> for Command {
             CommandWire::Contact { root_hex } => Self::Contact { root_hex },
             CommandWire::Quote {
                 root_hex,
+                asset_hex,
                 amount,
                 memo,
                 request_id,
+                fee,
             } => Self::Quote {
                 root_hex,
+                asset_hex,
                 amount,
                 memo,
                 request_id,
+                fee,
             },
             CommandWire::Confirm { command_id, quote } => Self::Confirm { command_id, quote },
+            CommandWire::Continue { command_id } => Self::Continue { command_id },
             CommandWire::Query { command_id } => Self::Query { command_id },
             CommandWire::Activity { after, limit } => Self::Activity { after, limit },
             CommandWire::CreateRequest {
                 command_id,
                 root_hex,
+                asset_hex,
                 amount,
                 memo,
                 valid_until,
             } => Self::CreateRequest {
                 command_id,
                 root_hex,
+                asset_hex,
                 amount,
                 memo,
                 valid_until,
@@ -745,5 +918,50 @@ impl<'de> Deserialize<'de> for Command {
             CommandWire::DismissRequest { request_id } => Self::DismissRequest { request_id },
             CommandWire::Discover { limit } => Self::Discover { limit },
         })
+    }
+}
+
+/// Canonical NAM client amounts. JSON numbers and alternate decimal spellings
+/// are refused before any owner command reaches authorization.
+mod atomic_note {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        cec_nam::amount::Atomic::parse(&value)
+            .and_then(|n| n.note())
+            .map_err(|e| serde::de::Error::custom(format!("{e:?}")))
+    }
+}
+mod atomic_fee {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        cec_nam::amount::Atomic::parse(&value)
+            .and_then(|n| n.fee())
+            .map_err(|e| serde::de::Error::custom(format!("{e:?}")))
+    }
+}
+
+mod optional_fee {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&value.map(|n| n.to_string()), serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|s| {
+                cec_nam::amount::Atomic::parse(&s)
+                    .and_then(|n| n.fee())
+                    .map_err(|e| serde::de::Error::custom(format!("{e:?}")))
+            })
+            .transpose()
     }
 }

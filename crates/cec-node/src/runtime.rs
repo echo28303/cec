@@ -5,7 +5,7 @@ use crate::{
 };
 use cec_abci::{
     application::CecApplication,
-    cli::ProfileFiles,
+    cli::NamProfileFiles,
     genesis::ApplicationGenesis,
     transport::{TransportLimits, serve_loopback_with_limits},
 };
@@ -277,8 +277,8 @@ fn outbox_id(node: &Node, kind: u8, body: &[u8]) -> Option<u64> {
 }
 /// Read-only startup admission check; opens no writer, queues or listeners.
 pub fn preflight(config: &Config) -> Result<()> {
-    let profile = ProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
-    load_admitted_genesis(config, profile.artifacts())?;
+    let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
+    load_admitted_genesis(config, &profile)?;
     Ok(())
 }
 
@@ -304,19 +304,20 @@ where
 /// No durable state, command queue, transport or listener is opened here.
 fn load_admitted_genesis(
     config: &Config,
-    profile: cec_crypto::ProfileArtifacts<'_>,
+    profile: &NamProfileFiles,
 ) -> Result<Arc<ApplicationGenesis>> {
     if let Some(path) = &config.pndr_local_authorization {
         #[cfg(feature = "pndr-local-network-candidate")]
         {
             let authorization = private(path, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64)?;
             let genesis = Arc::new(
-                ApplicationGenesis::load_pndr_local_candidate(
+                ApplicationGenesis::load_nam_local(
                     &config.native_observer,
                     &config.engine_genesis,
                     cec_api::id(&config.engine_genesis_sha256_hex)?,
                     cec_api::id(&config.config_hash_hex)?,
-                    profile,
+                    profile.artifacts(),
+                    profile.trust(),
                     &authorization,
                 )
                 .map_err(|_| Code::SafetyHalt)?,
@@ -331,12 +332,13 @@ fn load_admitted_genesis(
         }
     }
     let genesis = Arc::new(
-        ApplicationGenesis::load(
+        ApplicationGenesis::load_nam(
             &config.native_observer,
             &config.engine_genesis,
             cec_api::id(&config.engine_genesis_sha256_hex)?,
             cec_api::id(&config.config_hash_hex)?,
-            profile,
+            profile.artifacts(),
+            profile.trust(),
         )
         .map_err(|_| Code::SafetyHalt)?,
     );
@@ -354,8 +356,8 @@ where
     if let Some(path) = &config.private_api_unix {
         cec_api::http::validate_unix_listener_path(path)?;
     }
-    let profile = ProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
-    let genesis = load_admitted_genesis(&config, profile.artifacts())?;
+    let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
+    let genesis = load_admitted_genesis(&config, &profile)?;
     // Select the finite guard-aware HTTP window only after the existing local
     // authorization and pinned configuration have passed admission. Merely
     // setting an option in untrusted config cannot widen the server window.
@@ -370,8 +372,6 @@ where
     let guarded_local_http = false;
     // Reject incompatible readers before opening durable state or listeners.
     let engine_response_bytes = crate::engine::rpc_response_bytes(genesis.native_block_bytes())?;
-    #[cfg(test)]
-    crate::w08_gate::check_loaded(&config, &genesis, create)?;
     let resources = WriterResourceLimits {
         proof_workers: config.verification_workers,
         queued_verifications: config.max_pending,
@@ -411,20 +411,14 @@ where
         if create {
             let identity =
                 ProvisionedIdentity::open_unbound(&config.identity).map_err(error::store)?;
-            DurableWriter::create_with_limits(
+            DurableWriter::create_nam_with_limits(
                 writer_config,
                 identity,
                 genesis.ledger().clone(),
-                profile.artifacts(),
                 resources,
             )
         } else {
-            DurableWriter::open_with_limits(
-                writer_config,
-                genesis.ledger().clone(),
-                profile.artifacts(),
-                resources,
-            )
+            DurableWriter::open_nam_with_limits(writer_config, genesis.ledger().clone(), resources)
         }
         .map_err(error::store)?,
     );
@@ -568,8 +562,6 @@ where
         minimum_free_disk_bytes: config.minimum_free_disk_bytes,
         anchor_sync: shared_sync,
     });
-    #[cfg(test)]
-    let _w08_monitor = crate::w08_gate::attach(&node).await?;
     let api_node = node.clone();
     // Select exactly one public API transport, preserving the aggregate request
     // allocation/concurrency bound across TCP development and private Unix mode.
@@ -947,57 +939,20 @@ async fn queued_admissions_survive_pause_and_resume_without_other_traffic() {
     assert_eq!(receiver.len(), 2);
 }
 
-/// Uses only fresh S15-created public fixture inputs. The production loader must
-/// reject the candidate before opening identity/transport state or a listener.
-#[cfg(all(test, feature = "pndr-ledger-candidate"))]
+/// The same selected current native genesis validates with its explicit local
+/// permit and refuses without it before any writer or listener is opened.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
 #[test]
-#[ignore = "requires explicitly selected fresh offline S15 fixture and pinned verifier"]
-fn pndr_runtime_startup_refuses_before_state_or_listener() {
-    use sha2::Digest;
-    let root =
-        PathBuf::from(std::env::var_os("CEC_PNDR_S15_FIXTURE_DIR").expect("S15_FIXTURE_INPUT"));
-    let helper = PathBuf::from(
-        std::env::var_os("CEC_PNDR_S15_NATIVE_VERIFIER").expect("S15_VERIFIER_INPUT"),
-    );
-    let engine = root.join("engine-genesis.json");
-    let bytes = fs::read(&engine).expect("S15_ENGINE_INPUT");
-    let expected: serde_json::Value = serde_json::from_slice(
-        &fs::read(root.join("cec-fixture.json")).expect("S15_CONTEXT_INPUT"),
-    )
-    .expect("S15_CONTEXT_SHAPE");
-    let forbidden = root.join("node-refusal-unopened");
-    assert!(!forbidden.exists(), "S15_FRESH_REFUSAL_DESTINATION");
-    let config: Config = serde_json::from_value(serde_json::json!({
-        "schema":"cec-node-config-v1",
-        "engine_genesis":engine,
-        "engine_genesis_sha256_hex":hex::encode(sha2::Sha256::digest(&bytes)),
-        "config_hash_hex":expected["config_hash_hex"],
-        "native_observer":helper,"profile_dir":"unused-embedded-profile",
-        "database":forbidden.join("database"),"identity":forbidden.join("identity"),
-        "transport_key":forbidden.join("transport"),"metrics_token":forbidden.join("metrics"),
-        "abci_address":"127.0.0.1:10101","api_address":"127.0.0.1:10102",
-        "engine_rpc":"127.0.0.1:10103","engine_node_id":"00".repeat(20),
-        "anchor_sync":{"run_id":"00".repeat(16),"guard_directory":forbidden.join("guard"),"sources":[]},
-        "routes":[],"verification_workers":1,"proof_threads":1,"collector_workers":1,
-        "max_pending":1,"max_per_peer":1,"request_timeout_ms":1000,
-        "minimum_free_disk_bytes":1
-    }))
-    .expect("S15_NODE_CONFIG_SHAPE");
-    // Establish the same native genesis/context is valid under the separately
-    // authorized evaluation factory; the negative cannot pass on a bad fixture.
-    let evaluation = ApplicationGenesis::load_pndr_evaluation(
-        &config.native_observer,
-        &config.engine_genesis,
-        cec_api::id(&config.engine_genesis_sha256_hex).expect("S15_ENGINE_ID"),
-        cec_api::id(&config.config_hash_hex).expect("S15_CONFIG_ID"),
-        cec_crypto::ProfileArtifacts::embedded(),
-    )
-    .unwrap_or_else(|_| panic!("S15_EVALUATION_POSITIVE"));
-    assert!(evaluation.ledger().descriptor().is_pndr_public_candidate());
-    let rejected = load_admitted_genesis(&config, cec_crypto::ProfileArtifacts::embedded());
-    assert!(
-        matches!(rejected, Err(Code::SafetyHalt)),
-        "S15_DEFAULT_NODE_REFUSAL"
-    );
-    assert!(!forbidden.exists(), "S15_REFUSAL_BEFORE_STATE_OPEN");
+#[ignore = "requires selected current NAM native configuration"]
+fn nam_runtime_startup_requires_exact_local_permit_before_state_or_listener() {
+    let path = PathBuf::from(std::env::var_os("CEC_NAM_NODE_CONFIG").expect("NAM_NODE_CONFIG"));
+    let mut config = read_config(&path).unwrap();
+    let profile = NamProfileFiles::load(&config.profile_dir).unwrap();
+    let selected = load_admitted_genesis(&config, &profile).unwrap();
+    assert!(selected.ledger().descriptor().network_admission_allowed());
+    config.pndr_local_authorization = None;
+    assert!(matches!(
+        load_admitted_genesis(&config, &profile),
+        Err(Code::FastPathDisabled)
+    ));
 }

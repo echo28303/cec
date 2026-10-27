@@ -34,7 +34,7 @@ python3 -B scripts/cec_artifacts.py publish \
   --role engine_guard=.local/engine-guard-builds/nsr-logging-candidate-01/bin/cec-engine-guard \
   --role generator=target/release/cec-lab --role node=target/release/cec-node \
   --role wallet=target/release/cec-wallet --role driver=scripts/cec-lab \
-  --role scenario=scripts/cec-scenarios.py --role artifact_helper=scripts/cec_artifacts.py \
+  --role artifact_helper=scripts/cec_artifacts.py \
   --selector dev-current
 python3 -B scripts/cec_artifacts.py select dev-current
 ```
@@ -66,11 +66,11 @@ renew native campaign authority or qualify old binaries for a changed driver.
 
 ```sh
 python3 -B scripts/cec-lab init --artifact-build dev-current \
-  --input crates/cec-lab/examples/local-plan.json --run .local/my-new-run
+  --input /absolute/private/nam-plan.json --run .local/my-new-nam-run
 ```
 
 Use a new directory and fresh identities. The selector resolves once. The lab
-requires the exact compatible role set, driver/helper/scenario hashes, compiled
+requires the exact compatible role set, driver/helper hashes, compiled
 profile identity and reviewed engine guard; there is no rebuild fallback. Runs
 retain their own network identity, keys, signing state, logs and configuration.
 `artifact-build.json` is manifest-pinned and records the store, exact build ID and
@@ -79,7 +79,7 @@ artifact helper. Frozen drivers may read/replay their own inputs; only the
 maintained initializer creates new runs.
 
 Two source-matched test runs were initialized with one exact build and distinct
-network identities; their nine executable roles shared the same object inodes.
+network identities; their historical nine executable roles shared the same object inodes.
 Creating the second run allocated no second executable payload copy.
 
 ## Inspect, verify, and migrate
@@ -137,34 +137,52 @@ for the `/proc` census. The process restores owner credentials after every censu
 Never send sudo passwords or credentials in chat. Sudo is not required for
 ordinary builds, publication or disposable fixture tests.
 
-## Fresh initializer proof capacity
+## Current NAM initialization and proof material
 
-Local plans normalize `local.initializer_proof_threads` to 8 when omitted,
-with an explicit finite range of 1 through 32. New healthy LLWR declarations
-select and pin this value from `cec-support/config/resource-policy.json`, bounded
-by available CPUs; the supplied policy selects up to 32. Existing frozen plans
-keep their recorded width. Before fresh keys, the generator checks actual Rayon
-pool width against the normalized plan and rejects mismatches;
-its public capacity report records requested and actual widths. It controls only the Rayon pool in
-`__generate`, including genuine Orchard proving. Genesis bundles remain generated
-and verified in their original indexed order. Runtime `proof_workers`, node proof
-threads, checkpoint intervals and native round timeouts keep their own settings.
-The maintained P1 fixture explicitly selects its original two initializer threads.
-The original resolved network-input schema does not carry this setup-only field;
-its bytes and the cryptographic profile remain unchanged.
+The maintained current role map contains exactly eight roles: engine, helper,
+engine_guard, generator, node, wallet, driver and artifact_helper. The retired
+indexed-wallet scenario is neither frozen nor dispatched by a current lab run.
+Historical manifests retain their original role maps and immutable objects.
 
-The normalized plan and `manifest.resources` pin the selected width; generator
-command records contain only the two selected worker environment settings.
-Capacity/preflight reports retain separate initialization and runtime opportunity,
-checking their maximum against the aggregate budget because these phases do not
-overlap. These opportunities describe configured pools, not measured utilization.
+Use matched current binaries built with `pndr-local-network-candidate`; the
+feature alone grants no admission. [The lab guide](README.md) describes the
+current selected NAM plan, public owner commitments and approved complete
+synthetic allocations. A current plan has wallet names only; predecessor
+fixed-fee/allocation-request objects refuse. Owner setup, service enrollment and
+funding stay outside the native generator.
 
-Rebuild the generator, regenerate source-matched artifact provenance and qualify
-the new driver/harness before a fresh run. The generator embeds the driver bytes,
-so an old generator with a new driver is not compatible. Existing runs retain their
-original frozen executables, manifests, resource settings and histories. Changing
-setup capacity does not qualify a speedup; measure genuine proving wall time and
-resource use before making that claim. Setup finishes before formal measurement.
+The generator derives the one compiled NAM relation, parameters and verifier.
+It exports `nam-parameters.bin`, `nam-verifier.bin` and the exact `Cargo.lock`
+alongside independent `initialization-trust.json` pins for complete genesis,
+proof, resource policy and descriptor. Startup checks exported material against
+compiled derivation; supplied files cannot appoint a different verifier. The
+launcher derives its compiled profile identity once per `Run` process and keeps
+that validated result only in memory. Do not repeat the expensive identity query
+for each child launch, readiness poll or completion report. A relevant artifact,
+source or binding change, or a diagnosed failure that invalidates the result,
+requires revalidation; a warm-check mismatch refuses startup. Subsequent launch
+checks recheck current executable
+bytes/inode, source/material/driver/context pins and network/signing-history
+prerequisites. Neither a serialized client cache nor cached mutable readiness is
+accepted. Each node still performs its own trusted material initialization.
+The native-genesis and checked loopback development permit bind the selected
+configuration, original roster, endpoints and guarded native files.
+
+`local.initializer_proof_threads` defaults to8, bounded1 through32. Before fresh
+validator identities the generator compares the actual Rayon pool width with
+the selected plan and records both. This pool serves current compiled-artifact
+and complete-genesis initialization; no predecessor Orchard genesis proof or
+paired genesis bundle is generated. The fixed eight approved allocations are
+installed through common current initialization. Setup has a finite180-second
+deadline. These are development settings, not measured throughput or prover
+performance results.
+
+Runtime proof workers, verification workers and native timing keep their own
+finite settings. Initialization and runtime do not overlap, so capacity checks
+compare the larger phase opportunity against the aggregate declared budget.
+Rebuild the generator after driver edits because it embeds the exact driver;
+new bytes require a new artifact build. Never overwrite executables in use or
+reinterpret an old run as a current-format store.
 
 ## Retention and disk pressure
 

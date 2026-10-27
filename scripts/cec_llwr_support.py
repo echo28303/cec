@@ -243,22 +243,6 @@ def require_isolated_namespace(parent):
     need((current.st_dev, current.st_ino) != parent
          and {name for _, name in interfaces} == {"lo"}, "ISOLATED_LOOPBACK_NAMESPACE_REQUIRED")
 
-def check_descriptor_preflight(declared, receipt):
-    binding = declared.get("descriptor_preflight", {})
-    need(binding.get("network_plan_sha256") == hashlib.sha256(encoded(declared["network_plan"])).hexdigest()
-         and binding.get("fixture_source_sha256") == digest(ROOT / "crates/cec-lab/examples/llwr_descriptor_preflight.rs")
-         and receipt.get("schema") == binding.get("schema")
-         and receipt.get("fixture_source_sha256") == binding.get("fixture_source_sha256")
-         and receipt.get("plan_sha256") == binding.get("network_plan_sha256")
-         and receipt.get("scope") == binding.get("required_scope"), "DESCRIPTOR_PREFLIGHT_BINDING")
-    need(receipt.get("status") == "PASS" and receipt.get("validators") == 9 and receipt.get("quorum") == 7
-         and type(receipt.get("executable_sha256")) is str and HEX.fullmatch(receipt["executable_sha256"])
-         and receipt.get("healthy_v0_descriptor") == "PASS"
-         and receipt.get("previous_v2_64k_descriptor") == "REJECTED_INVALID_DESCRIPTOR"
-         and receipt.get("normalized_recovery_contract_absent") is True
-         and receipt.get("native_initialized") is False and receipt.get("keys_persisted") is False,
-         "ACTUAL_DESCRIPTOR_PREFLIGHT_REQUIRED")
-
 def raw_evidence_hashes(output, maximum_files=65536):
     """Hash this new evidence tree only; content remains in private storage."""
     # All maintained future callers share this finite allowance. Explicit lower

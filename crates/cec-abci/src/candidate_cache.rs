@@ -381,7 +381,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "candidate_cache_genuine_tests.rs"]
-mod genuine_tests;

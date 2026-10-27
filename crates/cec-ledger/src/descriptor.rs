@@ -275,13 +275,17 @@ impl NetworkDescriptor {
         false
     }
     pub fn network_admission_allowed(&self) -> bool {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if self.local_authorization.is_some() {
+            return true;
+        }
         false
     }
     #[cfg(feature = "pndr-local-network-candidate")]
     pub fn local_pndr_authorization(
         &self,
     ) -> Option<&crate::local_authorization::LocalPndrAuthorization> {
-        None
+        self.local_authorization.as_deref()
     }
     pub fn base_profile_id(&self) -> Id {
         self.profile_id()

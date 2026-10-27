@@ -1,11 +1,11 @@
-//! ND1 delivery DATA in the existing encrypted native index. These records
+//! Current NAM delivery DATA in the existing encrypted native index. These records
 //! cannot authenticate an envelope, an accepted output, or a spendable balance.
 use super::*;
 
-const PROGRESS: &[u8] = b"nd1-progress/";
-const DELIVERY: &[u8] = b"p/nd1-delivery/";
-const STATE: &[u8] = b"nd1-delivery-state/";
-const RING: &[u8] = b"nd1-ring/";
+const PROGRESS: &[u8] = b"nam-delivery-progress/";
+const DELIVERY: &[u8] = b"p/nam-delivery/";
+const STATE: &[u8] = b"nam-delivery-state/";
+const RING: &[u8] = b"nam-delivery-ring/";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ImportDisposition {
@@ -20,7 +20,6 @@ pub(crate) struct DeliveryData {
     pub sequence: u64,
     pub cursor: Vec<u8>,
     pub frame: Vec<u8>,
-    pub reference: Option<Vec<u8>>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +42,9 @@ pub(crate) struct GrantData {
     pub context: Vec<u8>,
     pub seed_commitment: Id,
     pub seed: Option<[u8; 32]>,
+    pub recipient: Id,
+    pub delivery_key: Id,
+    pub recovery_key: Id,
 }
 impl Drop for GrantData {
     fn drop(&mut self) {
@@ -56,15 +58,13 @@ pub(crate) struct ImportAssociation {
     pub network: Id,
     pub genesis: Id,
     pub profile: Id,
-    pub eid: Id,
     pub tid: Id,
-    pub action: u8,
+    pub output_index: u16,
     pub commitment: Id,
     pub nullifier: Id,
     pub position: u64,
     pub accepted_height: u64,
     pub accepted_state: Id,
-    pub memo: Vec<u8>,
 }
 fn state_key(sequence: u64) -> Result<CurrentIndexKey> {
     CurrentIndexKey::new(&sequence_key(STATE, sequence))
@@ -139,11 +139,7 @@ impl WalletStore {
     /// pages. Return the earliest exact pair if historical callers retained it
     /// more than once. A match does not authenticate an envelope or a payment;
     /// the wallet must still prepare and commit the ordinary checked import.
-    pub(crate) fn pndr_find_delivery(
-        &mut self,
-        frame: &[u8],
-        reference: Option<&[u8]>,
-    ) -> Result<Option<u64>> {
+    pub(crate) fn pndr_find_delivery(&mut self, frame: &[u8]) -> Result<Option<u64>> {
         self.ensure_committed()?;
         let delivered = self.pndr_progress()?.delivered;
         let mut cursor = None;
@@ -159,7 +155,7 @@ impl WalletStore {
                 {
                     return Err(WalletError::Artifact);
                 }
-                if delivery.frame == frame && delivery.reference.as_deref() == reference {
+                if delivery.frame == frame {
                     return Ok(Some(delivery.sequence));
                 }
             }
@@ -178,7 +174,6 @@ impl WalletStore {
         &mut self,
         cursor: &[u8],
         frame: &[u8],
-        reference: Option<&[u8]>,
         disposition: ImportDisposition,
     ) -> Result<PlannedDelivery> {
         self.ensure_committed()?;
@@ -186,24 +181,11 @@ impl WalletStore {
             return Err(WalletError::Limit);
         }
         use cec_crypto::pndr_nd1::{self as nd1, Purpose};
-        let policy = nd1::parse_frame(frame, Purpose::Note)
-            .map_err(|_| WalletError::Artifact)?
-            .policy;
-        if let Some(reference) = reference {
-            let reference_policy = nd1::parse_frame(reference, Purpose::LaterReference)
-                .map_err(|_| WalletError::Artifact)?
-                .policy;
-            if reference_policy != policy {
-                return Err(WalletError::Artifact);
-            }
-        }
+        nd1::parse_frame(frame, Purpose::Delivery).map_err(|_| WalletError::Artifact)?;
         let mut progress = self.pndr_progress()?;
         if progress.delivered != 0 && progress.cursor == cursor {
             let data = self.pndr_delivery(progress.delivered)?;
-            if data.cursor != cursor
-                || data.frame != frame
-                || data.reference.as_deref() != reference
-            {
+            if data.cursor != cursor || data.frame != frame {
                 return Err(WalletError::Artifact);
             }
             let state = self.pndr_delivery_state(progress.delivered)?;
@@ -223,7 +205,6 @@ impl WalletStore {
             sequence,
             cursor: cursor.to_vec(),
             frame: frame.to_vec(),
-            reference: reference.map(<[u8]>::to_vec),
         };
         let state = DeliveryState {
             disposition,
@@ -244,10 +225,9 @@ impl WalletStore {
         &mut self,
         cursor: &[u8],
         frame: &[u8],
-        reference: Option<&[u8]>,
         disposition: ImportDisposition,
     ) -> Result<u64> {
-        let planned = self.pndr_plan_delivery(cursor, frame, reference, disposition)?;
+        let planned = self.pndr_plan_delivery(cursor, frame, disposition)?;
         let sequence = planned.data.sequence;
         if !planned.fresh {
             return Ok(sequence);
@@ -267,7 +247,7 @@ impl WalletStore {
     }
     pub(crate) fn pndr_association(&mut self, nf: &Id) -> Result<Option<ImportAssociation>> {
         self.ensure_committed()?;
-        self.optional(&key(b"p/nd1-native/", nf))
+        self.optional(&key(b"p/nam-note-association/", nf))
     }
     /// Exact imported-output DATA index; ownership and current eligibility are
     /// still verified by the wallet against its checked native payment/history.
@@ -276,7 +256,7 @@ impl WalletStore {
         position: u64,
     ) -> Result<Option<Id>> {
         self.ensure_committed()?;
-        self.optional(&sequence_key(b"p/nd1-position/", position))
+        self.optional(&sequence_key(b"p/nam-note-position/", position))
     }
     pub(crate) fn pndr_imported_nullifiers(
         &mut self,
@@ -287,7 +267,7 @@ impl WalletStore {
         if limit == 0 || limit > 32 {
             return Err(WalletError::Limit);
         }
-        let prefix = b"p/nd1-native/";
+        let prefix = b"p/nam-note-association/";
         let mut lower = after.map_or_else(|| prefix.to_vec(), |nf| key(prefix, &nf));
         if after.is_some() {
             lower.push(0);
@@ -314,7 +294,7 @@ impl WalletStore {
     #[cfg(test)]
     pub(crate) fn pndr_spent_association(&mut self, nf: &Id) -> Result<Option<OwnedSpendData>> {
         self.ensure_committed()?;
-        self.optional(&key(b"p/nd1-spent/", nf))
+        self.optional(&key(b"p/nam-note-spent/", nf))
     }
     /// Invoked only after actor validation and exact current-generation/selection
     /// checks. Native note, association and local progress share ONE batch/head.
@@ -322,7 +302,7 @@ impl WalletStore {
         &mut self,
         sequence: u64,
         state: DeliveryState,
-        note: Option<NoteData>,
+        note: Option<NamNoteData>,
         association: Option<ImportAssociation>,
         spend: Option<OwnedSpendData>,
     ) -> Result<ImportDisposition> {
@@ -352,41 +332,43 @@ impl WalletStore {
         old: &DeliveryState,
         mut progress: ImportProgress,
         state: DeliveryState,
-        note: Option<NoteData>,
+        note: Option<NamNoteData>,
         association: Option<ImportAssociation>,
         spend: Option<OwnedSpendData>,
     ) -> Result<bool> {
         if sequence == 0 || sequence > progress.delivered {
             return Err(WalletError::Artifact);
         }
-        if let (Some(note), Some(mut association)) = (note, association) {
+        if let (Some(note), Some(association)) = (note, association) {
             if note.nullifier != association.nullifier
                 || note.commitment != association.commitment
-                || note.position != Some(association.position)
+                || note.position != association.position
             {
                 return Err(WalletError::Note);
             }
             // Native identity is nullifier-keyed, independent of wrapping, memo,
             // profile provenance and accepted transaction labels.
             if let Some(original) = self.pndr_association(&note.nullifier)? {
-                association.memo = original.memo.clone();
                 if original != association {
                     return Err(WalletError::Note);
                 }
-                let current = self.note_data(&note.nullifier)?.ok_or(WalletError::Note)?;
+                let current = self.nam_note(&note.nullifier)?.ok_or(WalletError::Note)?;
                 if encode(&current)?.as_slice() != encode(&note)?.as_slice() {
                     return Err(WalletError::Note);
                 }
             } else {
-                let output = sequence_key(b"p/nd1-position/", association.position);
+                let output = sequence_key(b"p/nam-note-position/", association.position);
                 if self
                     .optional::<Id>(&output)?
                     .is_some_and(|nf| nf != note.nullifier)
                 {
                     return Err(WalletError::Note);
                 }
-                self.stage_note(batch, &note)?;
-                batch.retained(key(b"p/nd1-native/", &note.nullifier), &association)?;
+                self.nam_stage_note(batch, &note)?;
+                batch.retained(
+                    key(b"p/nam-note-association/", &note.nullifier),
+                    &association,
+                )?;
                 batch.retained(output, &note.nullifier)?;
             }
             // A spent late note is never selected with an available-value row.
@@ -395,10 +377,7 @@ impl WalletStore {
                 if spent.nullifier != note.nullifier {
                     return Err(WalletError::Note);
                 }
-                batch.retained(key(b"p/nd1-spent/", &note.nullifier), &spent)?;
-                batch
-                    .removed
-                    .push(note_value_key(note.value, &note.nullifier)?);
+                batch.retained(key(b"p/nam-note-spent/", &note.nullifier), &spent)?;
             }
         } else if state.disposition == ImportDisposition::Imported {
             // Cursor-only revisit of an already selected import whose old
@@ -406,7 +385,7 @@ impl WalletStore {
             let nf = state.nullifier.ok_or(WalletError::Artifact)?;
             if *old != state
                 || self.pndr_association(&nf)?.is_none()
-                || self.note_data(&nf)?.is_none()
+                || self.nam_note(&nf)?.is_none()
             {
                 return Err(WalletError::Artifact);
             }
@@ -437,275 +416,183 @@ impl WalletStore {
         Ok(true)
     }
 
-    /// Actor-validated ordinary sender completion, selected in one private
-    /// transaction. Pending intake is not separately selected: its exact source
-    /// frames already exist in the durable outbox, and DeliveryData is retained
-    /// together with the final native imported note and retirement history.
+    /// The entire authenticated sender change set and consumed input retirement
+    /// are selected together through the existing wallet batch. No intermediate
+    /// private head can expose only the first change as complete.
     #[cfg(feature = "pndr-send-candidate")]
-    pub(crate) fn pndr_complete_sender_import(
+    pub(crate) fn pndr_complete_nam_imports(
         &mut self,
         tx: Id,
-        expected: &pndr_send_store::RetainedSenderChange,
         consumed: &[Id],
-        planned: PlannedDelivery,
-        state: DeliveryState,
-        note: NoteData,
-        association: ImportAssociation,
+        changes: &[(NamNoteData, ImportAssociation)],
     ) -> Result<()> {
         self.ensure_committed()?;
-        if self.generation() != planned.generation {
-            return Err(WalletError::JournalRollback);
+        if changes.len() > cec_nam::note::OUTPUTS {
+            return Err(WalletError::Limit);
         }
-        expected.check(tx, &note, &association)?;
-        if state.disposition != ImportDisposition::Imported
-            || state.nullifier != Some(note.nullifier)
-            || !note.internal
-            || note.origin != tx
-            || association.tid != tx
-            || consumed.contains(&note.nullifier)
-        {
-            return Err(WalletError::Note);
-        }
+        let mut seen = std::collections::BTreeSet::new();
         let mut batch = self.batch();
+        for (note, association) in changes {
+            if !note.internal
+                || note.origin != tx
+                || association.tid != tx
+                || note.nullifier != association.nullifier
+                || note.commitment != association.commitment
+                || note.output_index != association.output_index
+                || note.position != association.position
+                || consumed.contains(&note.nullifier)
+                || !seen.insert(note.commitment)
+            {
+                return Err(WalletError::Note);
+            }
+            self.nam_append_owned_note(&mut batch, note, association)?;
+        }
         let retired = self.append_included(&mut batch, tx, None, consumed, None)?;
-        Self::append_delivery_data(&mut batch, &planned)?;
-        let imported = self.append_import(
-            &mut batch,
-            planned.data.sequence,
-            &planned.state,
-            planned.progress,
-            state,
-            Some(note),
-            Some(association),
-            None,
-        )?;
-        if retired || imported {
+        if retired || !batch.retained.is_empty() || !batch.current.is_empty() {
             self.commit(batch)?;
         }
         Ok(())
     }
-}
 
-// Structural DATA fixture only. No HPKE/native validation or financial token.
-#[cfg(test)]
-pub(super) fn fixture_frame(
-    policy: cec_crypto::pndr_nd1::EnvelopePolicy,
-    purpose: cec_crypto::pndr_nd1::Purpose,
-    fill: u8,
-) -> Vec<u8> {
-    use cec_crypto::pndr_nd1::{self as nd1, EnvelopePolicy};
-    let mut bytes = vec![fill; policy.frame_len(purpose)];
-    let prefix: &[u8] = match policy {
-        EnvelopePolicy::Legacy => nd1::FRAME_PREFIX,
-        EnvelopePolicy::PaddedV2 => b"PNDRND1E\x02\x00\x64\x7a\x00\x01\x00\x03",
-    };
-    bytes[..16].copy_from_slice(prefix);
-    bytes[16..18].copy_from_slice(&1120u16.to_be_bytes());
-    let ciphertext = (bytes.len() - nd1::HEADER_LEN) as u32;
-    bytes[18..22].copy_from_slice(&ciphertext.to_be_bytes());
-    bytes
-}
-#[cfg(all(test, feature = "pndr-send-candidate"))]
-mod retention_policy_tests {
-    use super::*;
-    use cec_crypto::pndr_nd1::{EnvelopePolicy, Purpose};
-    #[test]
-    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required; DATA retention only"]
-    fn catalog_identity_reuses_legacy_and_nonconsecutive_exact_deliveries() {
-        let fixture = crate::pndr_current_state_tests::load().expect("CATALOG_CURRENT_FIXTURE");
-        let receiver = fixture
-            .fresh("catalog-cursor-replay", 2, 3)
-            .expect("CATALOG_CURRENT_JOINT");
-        let root = receiver.root;
-        let mut store = receiver.wallet.store;
-        drop(receiver.view);
-        let note = fixture_frame(EnvelopePolicy::PaddedV2, Purpose::Note, 1);
-        let reference = fixture_frame(EnvelopePolicy::PaddedV2, Purpose::LaterReference, 2);
-        let second_note = fixture_frame(EnvelopePolicy::PaddedV2, Purpose::Note, 3);
-        let second_reference = fixture_frame(EnvelopePolicy::PaddedV2, Purpose::LaterReference, 4);
-        let legacy = b"pndr-owner-catalog-v1";
-        let first = store
-            .pndr_retain_delivery(legacy, &note, Some(&reference), ImportDisposition::Pending)
-            .unwrap();
-        let first_data = store.pndr_delivery(first).unwrap();
-        // The original defect remains rejected by the strict storage contract.
-        assert!(matches!(
-            store.pndr_retain_delivery(
-                legacy,
-                &second_note,
-                Some(&second_reference),
-                ImportDisposition::Pending,
-            ),
-            Err(WalletError::Artifact)
-        ));
-        let retain_catalog = |store: &mut WalletStore, tx, note: &[u8], reference: &[u8]| {
-            if let Some(sequence) = store.pndr_find_delivery(note, Some(reference))? {
-                return Ok(sequence);
-            }
-            let cursor = crate::pndr_owner_services::catalog_delivery_cursor(tx, note, reference);
-            store.pndr_retain_delivery(&cursor, note, Some(reference), ImportDisposition::Pending)
-        };
-        let second = retain_catalog(&mut store, [2; 32], &second_note, &second_reference).unwrap();
-        assert_eq!((first, second), (1, 2));
-        let generation = store.generation();
-        // Both the old constant-cursor pair and the new stable pair are reused,
-        // even when the legacy pair is no longer the most recent delivery.
-        assert_eq!(
-            retain_catalog(&mut store, [1; 32], &note, &reference).unwrap(),
-            first
-        );
-        assert_eq!(
-            retain_catalog(&mut store, [2; 32], &second_note, &second_reference).unwrap(),
-            second
-        );
-        assert_eq!(store.generation(), generation);
-        assert_eq!(store.pndr_progress().unwrap().delivered, 2);
-        let retained = store.pndr_delivery(first).unwrap();
-        assert_eq!(retained.cursor, first_data.cursor);
-        assert_eq!(retained.frame, first_data.frame);
-        assert_eq!(retained.reference, first_data.reference);
-        assert!(
-            store
-                .pndr_find_delivery(&note, Some(&second_reference))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            store
-                .pndr_find_delivery(&second_note, Some(&reference))
-                .unwrap()
-                .is_none()
-        );
-        let original_cursor =
-            crate::pndr_owner_services::catalog_delivery_cursor([1; 32], &note, &reference);
-        for cursor in [
-            crate::pndr_owner_services::catalog_delivery_cursor([1; 32], &second_note, &reference),
-            crate::pndr_owner_services::catalog_delivery_cursor([1; 32], &note, &second_reference),
-            crate::pndr_owner_services::catalog_delivery_cursor([2; 32], &note, &reference),
-        ] {
-            assert_ne!(cursor, original_cursor);
+    pub(crate) fn nam_note(&mut self, nf: &Id) -> Result<Option<NamNoteData>> {
+        self.ensure_committed()?;
+        let note: Option<NamNoteData> = self.optional(&key(b"p/nam-note/", nf))?;
+        if note.as_ref().is_some_and(|n| n.nullifier != *nf) {
+            return Err(WalletError::Note);
         }
-        let third = retain_catalog(&mut store, [1; 32], &note, &second_reference).unwrap();
-        assert_eq!(third, 3);
-        assert_eq!(
-            retain_catalog(&mut store, [1; 32], &note, &reference).unwrap(),
-            first
-        );
-        assert_eq!(store.pndr_progress().unwrap().delivered, 3);
-        drop(store);
-        let (wallet, view) = crate::pndr_import_history::reopen(
-            &root.join("wallet"),
-            &root.join("keyring"),
-            &fixture.genesis,
-            &root.join("public-pages"),
-        )
-        .expect("CATALOG_CURRENT_REOPEN");
-        let mut store = wallet.store;
-        drop(view);
-        let generation = store.generation();
-        assert_eq!(
-            retain_catalog(&mut store, [1; 32], &note, &reference).unwrap(),
-            first
-        );
-        assert_eq!(
-            retain_catalog(&mut store, [2; 32], &second_note, &second_reference).unwrap(),
-            second
-        );
-        assert_eq!(store.pndr_progress().unwrap().delivered, 3);
-        assert_eq!(store.generation(), generation);
-        assert_eq!(store.pndr_delivery(first).unwrap().cursor, legacy);
+        Ok(note)
     }
 
-    #[test]
-    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
-    fn actual_retention_accepts_matched_legacy_and_padded_pairs_and_reopens() {
-        let fixture = crate::pndr_current_state_tests::load().expect("RETENTION_CURRENT_FIXTURE");
-        for (name, policy) in [
-            ("original-policy", EnvelopePolicy::Legacy),
-            ("padded-policy", EnvelopePolicy::PaddedV2),
-        ] {
-            let receiver = fixture.fresh(name, 2, 3).expect("RETENTION_CURRENT_JOINT");
-            let root = receiver.root;
-            let mut store = receiver.wallet.store;
-            drop(receiver.view);
-            let frame = fixture_frame(policy, Purpose::Note, 1);
-            let reference = fixture_frame(policy, Purpose::LaterReference, 2);
-            let sequence = store
-                .pndr_retain_delivery(b"one", &frame, Some(&reference), ImportDisposition::Pending)
-                .unwrap();
-            let generation = store.generation();
-            assert_eq!(sequence, 1);
-            assert_eq!(
-                store
-                    .pndr_retain_delivery(
-                        b"one",
-                        &frame,
-                        Some(&reference),
-                        ImportDisposition::Pending
-                    )
-                    .unwrap(),
-                sequence
-            );
-            assert_eq!(store.generation(), generation);
-            let other = fixture_frame(
-                if policy == EnvelopePolicy::Legacy {
-                    EnvelopePolicy::PaddedV2
-                } else {
-                    EnvelopePolicy::Legacy
-                },
-                Purpose::LaterReference,
-                3,
-            );
-            assert!(matches!(
-                store.pndr_retain_delivery(
-                    b"two",
-                    &frame,
-                    Some(&other),
-                    ImportDisposition::Pending
-                ),
-                Err(WalletError::Artifact)
-            ));
-            let mut malformed = frame.clone();
-            malformed[8] = 0xff;
-            assert!(matches!(
-                store.pndr_retain_delivery(
-                    b"two",
-                    &malformed,
-                    Some(&reference),
-                    ImportDisposition::Pending
-                ),
-                Err(WalletError::Artifact)
-            ));
-            assert!(matches!(
-                store.pndr_retain_delivery(
-                    &[0; 513],
-                    &frame,
-                    Some(&reference),
-                    ImportDisposition::Pending
-                ),
-                Err(WalletError::Limit)
-            ));
-            assert_eq!(store.generation(), generation);
-            assert_eq!(store.pndr_progress().unwrap().delivered, 1);
-            drop(store);
-            let (wallet, view) = crate::pndr_import_history::reopen(
-                &root.join("wallet"),
-                &root.join("keyring"),
-                &fixture.genesis,
-                &root.join("public-pages"),
-            )
-            .expect("RETENTION_CURRENT_REOPEN");
-            let mut reopened = wallet.store;
-            drop(view);
-            let retained = reopened.pndr_delivery(sequence).unwrap();
-            assert_eq!(retained.frame, frame);
-            assert_eq!(retained.reference.as_deref(), Some(reference.as_slice()));
-            assert_eq!(reopened.pndr_progress().unwrap().delivered, 1);
-            assert!(
-                reopened.pndr_delivery_state(sequence).unwrap().disposition
-                    == ImportDisposition::Pending
-            );
-            drop(reopened);
+    pub(crate) fn nam_notes(&mut self, after: Option<Id>, limit: u16) -> Result<Vec<NamNoteData>> {
+        self.ensure_committed()?;
+        if limit == 0 || limit > 128 {
+            return Err(WalletError::Limit);
         }
+        let prefix = b"p/nam-note/";
+        let mut lower = after.map_or_else(|| prefix.to_vec(), |nf| key(prefix, &nf));
+        if after.is_some() {
+            lower.push(0);
+        }
+        let mut upper = prefix.to_vec();
+        *upper.last_mut().ok_or(WalletError::Artifact)? += 1;
+        let page = self.engine.range(
+            Some(&lower),
+            Some(&upper),
+            None,
+            usize::from(limit),
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        let mut notes = Vec::with_capacity(page.rows.len());
+        for (row, raw) in page.rows {
+            let note: NamNoteData = decode(&raw)?;
+            if row != key(prefix, &note.nullifier) {
+                return Err(WalletError::Note);
+            }
+            note.opening()?;
+            notes.push(note);
+        }
+        Ok(notes)
+    }
+
+    fn nam_stage_note(&mut self, batch: &mut Batch, note: &NamNoteData) -> Result<bool> {
+        note.opening()?;
+        if note.origin
+            != self
+                .metadata()?
+                .binding
+                .as_ref()
+                .ok_or(WalletError::Network)?
+                .genesis
+            && usize::from(note.output_index) >= cec_nam::note::OUTPUTS
+        {
+            return Err(WalletError::Note);
+        }
+        if let Some(old) = self.optional::<NamNoteData>(&key(b"p/nam-note/", &note.nullifier))? {
+            if old != *note {
+                return Err(WalletError::Note);
+            }
+            return Ok(false);
+        }
+        // A canonical monetary note has one identity even when delivered again
+        // under another encrypted instance or through another provider copy.
+        if self
+            .optional::<Id>(&key(b"p/nam-commitment/", &note.commitment))?
+            .is_some_and(|nf| nf != note.nullifier)
+        {
+            return Err(WalletError::Note);
+        }
+        batch.retained(key(b"p/nam-note/", &note.nullifier), note)?;
+        batch.retained(key(b"p/nam-commitment/", &note.commitment), &note.nullifier)?;
+        batch.event(EventData::Note {
+            nullifier: note.nullifier,
+        })?;
+        Ok(true)
+    }
+
+    fn nam_append_owned_note(
+        &mut self,
+        batch: &mut Batch,
+        note: &NamNoteData,
+        association: &ImportAssociation,
+    ) -> Result<()> {
+        if let Some(old) =
+            self.optional::<ImportAssociation>(&key(b"p/nam-note-association/", &note.nullifier))?
+        {
+            if old != *association
+                || self
+                    .optional::<NamNoteData>(&key(b"p/nam-note/", &note.nullifier))?
+                    .as_ref()
+                    != Some(note)
+            {
+                return Err(WalletError::Note);
+            }
+            return Ok(());
+        }
+        if self
+            .optional::<Id>(&sequence_key(b"p/nam-note-position/", association.position))?
+            .is_some_and(|nf| nf != note.nullifier)
+        {
+            return Err(WalletError::Note);
+        }
+        self.nam_stage_note(batch, note)?;
+        batch.retained(
+            key(b"p/nam-note-association/", &note.nullifier),
+            association,
+        )?;
+        batch.retained(
+            sequence_key(b"p/nam-note-position/", association.position),
+            &note.nullifier,
+        )?;
+        Ok(())
+    }
+
+    /// Initialization takes only an opening from the independently authenticated
+    /// complete genesis and a caller-checked native witness, never a balance.
+    pub(crate) fn nam_stage_genesis_note(
+        &mut self,
+        note: &NamNoteData,
+        association: &ImportAssociation,
+    ) -> Result<()> {
+        if !self.synchronizing() {
+            return Err(WalletError::Busy);
+        }
+        if association.accepted_height != 0
+            || association.tid
+                != self
+                    .metadata()?
+                    .binding
+                    .as_ref()
+                    .ok_or(WalletError::Network)?
+                    .genesis
+            || note.origin != association.tid
+        {
+            return Err(WalletError::Note);
+        }
+        let mut batch = self.batch();
+        self.nam_append_owned_note(&mut batch, note, association)?;
+        if !batch.retained.is_empty() {
+            self.commit(batch)?;
+        }
+        Ok(())
     }
 }
