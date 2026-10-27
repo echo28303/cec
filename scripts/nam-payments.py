@@ -21,7 +21,11 @@ import threading
 import time
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-NAM/S07/run-03'
+MAIN = Path('/media/echo/WD4TB1/privacy_coin/cec')
+MIXED_ROOT = MAIN / '.local/CEC-NAM/S07/run-03'
+SUPPLY_ROOT = C / '.local/CEC-NAM/S08/integration-run-01'
+ROOT = MIXED_ROOT
+os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
 SELECTOR = 'nam_payments_native::native_two_payment_phase'
 os.umask(0o077)
 
@@ -279,7 +283,7 @@ def select_owner(runtime, build_id=None):
          'EXACT_OWNER_BUILD_ID_REQUIRED')
     artifact = module('nam_payments_owner_artifacts', C/'scripts/cec_artifacts.py')
     store = artifact.Store()
-    need(store.root == C/'.local/artifact-store', 'CANONICAL_OWNER_ARTIFACT_STORE_REQUIRED')
+    need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_OWNER_ARTIFACT_STORE_REQUIRED')
     selected, build = store.select(build_id)
     need(selected == build_id and set(build['roles']) == {'wallet_test'},
          'EXACT_SINGLE_OWNER_ROLE_REQUIRED')
@@ -308,7 +312,7 @@ def select_provider_daemon(runtime, build_id=None):
          'EXACT_PROVIDER_DAEMON_BUILD_ID_REQUIRED')
     artifact = module('nam_payments_daemon_artifacts', C/'scripts/cec_artifacts.py')
     store = artifact.Store()
-    need(store.root == C/'.local/artifact-store', 'CANONICAL_PROVIDER_DAEMON_STORE_REQUIRED')
+    need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_PROVIDER_DAEMON_STORE_REQUIRED')
     selected, build = store.select(build_id)
     need(selected == build_id and set(build['roles']) == {'provider'},
          'EXACT_SINGLE_PROVIDER_DAEMON_ROLE_REQUIRED')
@@ -345,6 +349,7 @@ def prepare(args):
          'MAINTAINED_INITIALIZER_REQUIRED')
     artifact = module('nam_payments_artifacts', C / 'scripts/cec_artifacts.py')
     store = artifact.Store()
+    need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_PREPARE_ARTIFACT_STORE_REQUIRED')
     git = lambda command: subprocess.check_output(['git', *command], cwd=C, timeout=30)
     # These are this slice's new executable source files. Keep unrelated
     # untracked owner work outside both content reads and this source snapshot.
@@ -362,7 +367,7 @@ def prepare(args):
         need(path.is_file() and not path.is_symlink() and path.resolve() == path,
              'EXACT_CURRENT_NEW_SOURCE_REQUIRED')
         new_source_files[name] = {'sha256': sha(path), 'bytes': path.stat().st_size}
-    provenance = {'scope': 'NAM-S07 current isolated synthetic development journey',
+    provenance = {'scope': 'NAM current isolated synthetic '+('supply' if ROOT == SUPPLY_ROOT else 'mixed payment')+' development journey',
                   'source_head': git(['rev-parse', 'HEAD']).decode().strip(),
                   'tracked_diff_sha256': hashlib.sha256(git(['diff', '--binary', 'HEAD'])).hexdigest(),
                   'new_source_files': new_source_files,
@@ -381,15 +386,18 @@ def prepare(args):
     helper = runtime['roles']['helper']
     roles['helper'] = {'path': str(store.object(helper['sha256'])),
                        'sha256_hex': helper['sha256']}
-    for path in [C/'.local/CEC-NAM', C/'.local/CEC-NAM/S07', ROOT]:
+    fixture_source = C if ROOT == SUPPLY_ROOT else MAIN
+    if ROOT == SUPPLY_ROOT:
+        private_dir(C/'.local')
+    for path in [fixture_source/'.local/CEC-NAM', ROOT.parent, ROOT]:
         private_dir(path)
     for name in ['captures', 'history', 'surfaces']:
         private_dir(ROOT/name)
     native_directory = ROOT/'native'
-    save(ROOT/'runtime.json', {'schema': 'cec-nam-payments-runtime-v1', 'roles': roles,
+    save(ROOT/'runtime.json', {'schema': 'cec-nam-payments-runtime-v1', 'journey': 'supply' if ROOT == SUPPLY_ROOT else 'mixed', 'roles': roles,
                               'native_directory': str(native_directory),
                               'coordinator': roles['provider'],
-                              'token_hex': '01'*32, 'token_b_hex': '02'*32, 'runtime_build': runtime_build,
+                              'token_hex': '01'*32, 'token_b_hex': '02'*32, 'token_c_hex': '03'*32, 'token_d_hex': '04'*32, 'runtime_build': runtime_build,
                               'worker_build': worker_build})
     save(ROOT/'artifact-bindings.json', {'runtime': runtime, 'workers': workers,
                                        'provenance': provenance})
@@ -399,6 +407,8 @@ def prepare(args):
         plan = read(C/'crates/cec-lab/examples/local-plan.json')
         plan.update(wallets=['alice', 'bob', 'carol'], validator_count=4,
                     nam_owners=read(ROOT/'owners.json'), pndr_local_authorization=True)
+        if ROOT == SUPPLY_ROOT:
+            plan['nam_admission_key_hex'] = read(ROOT/'supply-authorities.json')['admission']
         plan['consensus_limits'].update(max_transaction_bytes=67000, max_frame_bytes=131072,
                                        max_checkpoint_bytes=1048576, max_checkpoint_transactions=64)
         plan['local'].update(initializer_proof_threads=4)
@@ -419,7 +429,15 @@ class Journey:
         self.roles = select_owner(self.runtime, owner_build)
         self.coordinator = select_provider_daemon(self.runtime, provider_daemon_build)
         need(set(self.coordinator) == {'path', 'sha256_hex'}, 'COORDINATOR_PIN_REQUIRED')
-        self.lab = module('nam_payments_lab', C/'scripts/cec-lab')
+        previous_repository = os.environ.get('CEC_LAB_REPOSITORY')
+        os.environ['CEC_LAB_REPOSITORY'] = str(C)
+        try:
+            self.lab = module('nam_payments_lab', C/'scripts/cec-lab')
+        finally:
+            if previous_repository is None:
+                os.environ.pop('CEC_LAB_REPOSITORY', None)
+            else:
+                os.environ['CEC_LAB_REPOSITORY'] = previous_repository
         self.native_directory = Path(self.runtime['native_directory'])
         need(self.native_directory.is_absolute() and self.native_directory.is_dir()
              and not self.native_directory.is_symlink()
@@ -615,6 +633,157 @@ class Journey:
              'COMPLETE_ORIGINAL_SIGNED_HISTORY_FOR_SETTLED_RECEIPTS')
         return through
 
+    def supply_settlement(self, stage):
+        submitted = read(ROOT/f'supply-submitted-{stage}.json')
+        tx = submitted['transaction']
+        path = ROOT/f'supply-stage-{stage}-node-observations.json'
+        if path.exists():
+            rows = read(path)
+        else:
+            rows = self.until(lambda: [self.api(index, 'get_payment_status', tx_id_hex=tx) for index in range(4)],
+                              lambda rows: all(row.get('status') == 'CHECKPOINTED' for row in rows),
+                              'SUPPLY_FOUR_MEMBER_INCLUSION', seconds=240)
+            exact(path, encoded(rows))
+        heights = {row['checkpoint_height'] for row in rows}
+        need(len(heights) == 1 and all(row.get('status') == 'CHECKPOINTED' for row in rows),
+             'SUPPLY_COMMON_INCLUSION_HEIGHT')
+        through = next(iter(heights))+1
+        need(through <= read(ROOT/'limits.json')['max_native_height'], 'SUPPLY_FINITE_HISTORY_BUDGET')
+        self.until(lambda: min(self.api(index, 'get_health')['height'] for index in range(4)),
+                   lambda height: height >= through, 'SUPPLY_FOLLOW_ON_HEADER', seconds=240)
+        self.history(through)
+        for kind in ['payment', 'reservation_certificate', 'publish_vote', 'receipt']:
+            path = ROOT/'surfaces'/f'supply-{kind}-{stage}.json'
+            response = read(path) if path.exists() else self.api(0, 'get_artifact', tx_id_hex=tx, kind=kind)
+            exact(path, encoded(response))
+            exact(ROOT/'surfaces'/f'supply-{kind}-{stage}.bin', base64.b64decode(response['artifact_b64'], validate=True))
+        exact(ROOT/f'supply-captured-{stage}.json', encoded({'height': through, 'transaction': tx}))
+        return through
+
+    def execute_supply(self, resume=False):
+        need(self.runtime.get('journey') == 'supply' and ROOT == SUPPLY_ROOT, 'EXACT_SUPPLY_JOURNEY')
+        if resume:
+            stopped_owned_handles(self.run)
+        else:
+            need(not any(ROOT.glob('execution-outcome*.json')), 'EXPLICIT_RETAINED_CONTINUATION_REQUIRED')
+        ordinal = 0
+        while (ROOT/('execution-outcome.json' if ordinal == 0 else f'execution-outcome-{ordinal}.json')).exists():
+            ordinal += 1
+        outcome_path = ROOT/('execution-outcome.json' if ordinal == 0 else f'execution-outcome-{ordinal}.json')
+        env = {**os.environ, 'CEC_LAB_REPOSITORY': str(C), 'RAYON_NUM_THREADS': '4'}
+        native_running, complete, error, cleanup = False, False, None, []
+        def lifecycle(label, operation):
+            # Reuse this actual validated Run and its process-local immutable
+            # profile result. Its public lifecycle methods retain fresh locks,
+            # warm profile/context checks and original signing/process guards.
+            folder = ROOT/'captures'/label
+            ordinal = 1
+            while folder.exists():
+                ordinal += 1
+                folder = ROOT/'captures'/f'{label}-{ordinal:02}'
+            private_dir(folder)
+            started = time.monotonic()
+            try:
+                result = getattr(self.run, operation)()
+            except BaseException as problem:
+                save(folder/'lifecycle.json', {'operation': operation, 'success': False,
+                     'duration_seconds': time.monotonic()-started,
+                     'error_class': type(problem).__name__,
+                     'error_code': str(problem) if isinstance(problem, self.lab.LabError) else None,
+                     'same_validated_run': True})
+                raise
+            save(folder/'lifecycle.json', {'operation': operation, 'success': True,
+                 'duration_seconds': time.monotonic()-started, 'result': result,
+                 'same_validated_run': True})
+            return result
+        def start(label):
+            nonlocal native_running
+            native_running = True
+            lifecycle(label, 'start')
+        def stop(label):
+            nonlocal native_running
+            result = lifecycle(label, 'stop')
+            need(result.get('status') == 'STOPPED', 'OWNED_NATIVE_STOP_REQUIRED')
+            native_running = False
+        try:
+            if (ROOT/'clock').exists():
+                validate_resume_clock(ROOT)
+            if not (ROOT/'history/block-1.json').exists():
+                start('supply-native-bootstrap')
+                self.until(lambda: min(self.api(index, 'get_health')['height'] for index in range(4)),
+                           lambda h: h >= 2, 'SUPPLY_INITIAL_HISTORY', seconds=240)
+                self.history(2)
+                stop('supply-native-pause-before-setup')
+            self.clock(resume=(ROOT/'clock').exists())
+            self.phase_unless_complete('create', 'create-result.json')
+            self.start_providers()
+            self.phase_unless_complete('protect', 'setup-result.json')
+            self.phase_unless_complete('supply-provision', 'supply-provisioned.json')
+            self.phase_unless_complete('contacts', 'contacts-result.json')
+            self.phase_unless_complete('initial', 'initial-2-snapshot.json')
+            previous = 1
+            for stage in range(10):
+                captured = ROOT/f'supply-captured-{stage}.json'
+                if captured.exists():
+                    through = read(captured)['height']
+                else:
+                    # Proof, signatures and all required archives are completed
+                    # with checkpoint production stopped, under original deadlines.
+                    self.phase_unless_complete(f'supply-prepare-{stage}', f'supply-{stage}-prepared-retained.json', previous)
+                    start(f'supply-native-start-{stage}')
+                    phase(self.capture, self.roles, f'supply-submit-{stage}', previous)
+                    through = self.supply_settlement(stage)
+                    stop(f'supply-native-pause-{stage}')
+                for owner in ['issuer', 'holder']:
+                    self.phase_unless_complete(f'supply-{owner}-observe', f'supply-{owner}-{through}-snapshot.json', through)
+                # Inspect after authenticated finality without replacement proof,
+                # key selection, signature, supply mutation or new funding.
+                self.phase_unless_complete(f'supply-inspect-{stage}', f'supply-{stage}-inspect-retained.json', through)
+                if stage in (6, 7, 8):
+                    label = {6: 'capped-21', 7: 'old-key', 8: 'capped-extra-1'}[stage]
+                    self.phase_unless_complete(f'supply-refusals-{stage}', f'supply-refusal-{label}.json', through)
+                if stage == 3:
+                    self.phase_unless_complete('supply-two-factor-refusals', 'supply-two-factor-refusals.json', through)
+                previous = through
+            self.phase_unless_complete('supply-carol-observe', 'supply-carol-final-snapshot.json', previous)
+            self.phase_unless_complete('supply-accounting', 'result.json', previous)
+            folder = self.capture.call('supply-native-replay', [self.run.binary('generator'), '__replay_identity',
+                                      self.native_directory, ROOT/'history', str(previous)], env, 180)
+            replay = json.loads((folder/'stdout').read_bytes())
+            result = read(ROOT/'result.json')
+            need(replay['status'] == 'VERIFIED_SIGNED_FULL_REPLAY'
+                 and replay['height'] == previous and replay['operation_count'] == 10
+                 and replay['state_hash_hex'] == result['state_hash']
+                 and replay['root_hex'] == result['tree_root']
+                 and replay['tree_size'] == result['tree_size'] and replay['spent_count'] == 5
+                 and replay['collected_fees_atomic'] == '7'
+                 and replay['registry_records_sha256_hex'] == result['supplies']['records_sha256'],
+                 'SUPPLY_SIGNED_FULL_REPLAY_EXACT_FINAL_RECONCILIATION')
+            exact(ROOT/'supply-final-replay.json', encoded(replay))
+            complete = True
+        except Exception as problem:
+            error = str(problem)
+            raise
+        finally:
+            if native_running:
+                try:
+                    stop('supply-native-final-stop')
+                except Exception as problem:
+                    cleanup.append(str(problem))
+            try:
+                stopped = self.capture.stop()
+            except Exception as problem:
+                stopped = None
+                cleanup.append(str(problem))
+            self.stop_clock.set()
+            if self.clock_thread is not None:
+                self.clock_thread.join(3)
+            save(outcome_path, {'success': complete and not cleanup and not native_running,
+                 'work_success': complete, 'primary_error': error, 'native_stopped': not native_running,
+                 'owned_stop': stopped, 'cleanup_errors': cleanup,
+                 'clock_thread_stopped': self.clock_thread is None or not self.clock_thread.is_alive(),
+                 'clock_failure': self.clock_error})
+
     def execute(self, resume=False):
         if resume:
             stopped_owned_handles(self.run)
@@ -728,8 +897,8 @@ def main():
     parser.add_argument('--owner-build', help='exact one-role owner repair for this retained run, resume/phase only')
     parser.add_argument('--provider-daemon-build', help='exact one-role daemon server repair, resume only; enrolled client pins stay unchanged')
     args = parser.parse_args()
-    need(args.root == C/'.local/CEC-NAM/S07/run-03' and args.root.is_absolute()
-         and not args.root.is_symlink(), 'EXPLICIT_CANONICAL_S07_FIXTURE_ROOT_REQUIRED')
+    need(args.root in (MIXED_ROOT, SUPPLY_ROOT) and args.root.is_absolute()
+         and not args.root.is_symlink(), 'EXPLICIT_CANONICAL_NAM_FIXTURE_ROOT_REQUIRED')
     ROOT = args.root
     need(args.owner_build is None or args.action in ('resume', 'phase'),
          'OWNER_REPAIR_REQUIRES_EXPLICIT_RETAINED_CONTINUATION')
@@ -739,7 +908,11 @@ def main():
         need(args.roles is not None, 'CURRENT_ROLES_REQUIRED')
         prepare(args)
     elif args.action in ('run', 'resume'):
-        Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build).execute(resume=args.action == 'resume')
+        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build)
+        if ROOT == SUPPLY_ROOT:
+            journey.execute_supply(resume=args.action == 'resume')
+        else:
+            journey.execute(resume=args.action == 'resume')
     else:
         need(args.phase is not None, 'EXPLICIT_PHASE_REQUIRED')
         capture = Capture(ROOT/'captures')

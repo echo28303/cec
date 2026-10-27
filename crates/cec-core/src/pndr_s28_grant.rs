@@ -161,9 +161,9 @@ fn cap<'a>(raw: &'a [u8], c: &Cat<'_>, right: u8) -> Result<&'a [u8]> {
         object > 0
             && object as usize <= L::MAX_OBJECT_BYTES
             && bytes > 0
-            && bytes <= 4u64 * 1024 * 1024 * 1024
+            && bytes <= L::NAMESPACE_BYTES
             && objects > 0
-            && objects <= 4096
+            && objects <= L::NAMESPACE_OBJECTS
             && generation == c.generation,
     )?;
     Ok(raw)
@@ -539,7 +539,7 @@ fn config_base(base: &[u8], c: &Cat<'_>, puts: &[&[u8]], funded: &[&[u8]]) -> Re
             && r.id()? == c.namespace
             && r.id()? == c.key,
     )?;
-    need(r.u32()? == 4096 && r.u64()? == 4u64 * 1024 * 1024 * 1024 && r.byte()? == 4)?;
+    need(r.u32()? == L::NAMESPACE_OBJECTS && r.u64()? == L::NAMESPACE_BYTES && r.byte()? == 4)?;
     for expected in puts.iter().copied().chain(std::iter::once(c.read)) {
         need(r.take(226)? == expected)?;
         cap(expected, c, if expected == c.read { 2 } else { 1 })?;
@@ -901,7 +901,7 @@ mod tests {
         assert_eq!(p[3], 604900);
         assert_eq!(p[2] + p[4], p[3]);
         assert_eq!(p[9] * 2, p[12]);
-        assert_eq!(p[8], 2500);
+        assert_eq!(p[8], L::MAX_MEMBERS as u64);
         assert!(p[1] > 0);
         let next = policy_numbers(101).unwrap();
         assert_eq!(p[1], next[1]);
@@ -939,8 +939,8 @@ mod tests {
             }
             raw.push(right);
             raw.extend((L::MAX_OBJECT_BYTES as u32).to_be_bytes());
-            raw.extend((4u64 * 1024 * 1024 * 1024).to_be_bytes());
-            raw.extend(4096u32.to_be_bytes());
+            raw.extend(L::NAMESPACE_BYTES.to_be_bytes());
+            raw.extend(L::NAMESPACE_OBJECTS.to_be_bytes());
             raw.extend(1u64.to_be_bytes());
             signed(raw, b"CEC-PNDR-S09-AUTH\x01")
         };
@@ -954,8 +954,8 @@ mod tests {
         for id in [L::identity(), network, namespace, key] {
             ns.extend(id);
         }
-        ns.extend(4096u32.to_be_bytes());
-        ns.extend((4u64 * 1024 * 1024 * 1024).to_be_bytes());
+        ns.extend(L::NAMESPACE_OBJECTS.to_be_bytes());
+        ns.extend(L::NAMESPACE_BYTES.to_be_bytes());
         ns.push(4);
         for cap in puts.iter().chain(std::iter::once(&read)) {
             ns.extend(cap);

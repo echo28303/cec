@@ -965,8 +965,12 @@ mod capacity_tests {
                 .collect();
         }
         let raw = maximum.encode().unwrap();
+        assert_eq!(raw.len(), 1_714_747);
         assert!(raw.len() < capacity.max_statement());
         assert!(Statement::parse_for_capacity(&raw, capacity).unwrap() == maximum);
+        let intent = maximum.intent().unwrap().encode().unwrap();
+        assert!(intent.len() <= S28Local::CONTROL_PLAINTEXT_BYTES);
+        assert!(raw.len() + 5 * (247 + 4) + 5 <= capacity.max_body());
         assert!(Statement::parse_for_capacity(&raw, Capacity::S18LabV1).is_err());
         assert!(Statement::parse(&raw).is_err());
         assert!(
@@ -977,20 +981,77 @@ mod capacity_tests {
         let mut unknown = raw;
         unknown[9] ^= 1;
         assert!(Statement::parse_any(&unknown).is_err());
-        assert_eq!(S28Local::MAX_PUBLICATIONS * (36 + 2) + 4, 2436);
+        // The whole prospectively funded envelope fits its existing codecs;
+        // this arithmetic is not an executed maximum-size service campaign.
+        assert_eq!(S28Local::MAX_PRIVATE_GENERATIONS, 385);
+        assert!(9 * S28Local::MAX_SEND_GENERATIONS + 96 < S28Local::MAX_PRIVATE_GENERATIONS as u64);
+        assert_eq!(S28Local::MAX_PUBLICATIONS, 352);
+        assert_eq!(S28Local::MAX_MEMBERS, 5636);
+        assert_eq!(S28Local::MAX_SETS, 1058);
+        assert_eq!(S28Local::COMPLETION_RECORDS, 2116);
+        assert_eq!(S28Local::MAX_CATALOG_EVENTS, 8810);
+        assert_eq!(S28Local::NAMESPACE_OBJECTS, 6156);
+        assert_eq!(S28Local::PUT_OBJECTS, [2824, 4928, 353]);
+        assert!(S28Local::PUT_BYTES.iter().sum::<u64>() <= S28Local::PROTECTED_BYTES);
+        assert!(
+            S28Local::PUT_OBJECTS
+                .iter()
+                .all(|n| *n <= S28Local::NAMESPACE_OBJECTS)
+        );
+        assert_eq!(S28Local::MAX_EXPORT_MARKS, 213504);
+        assert_eq!(S28Local::ARCHIVE_CHUNK_BYTES, 8 * 1024 * 1024);
+        assert!(S28Local::ARCHIVE_CHUNK_BYTES <= S28Local::MAX_OBJECT_BYTES);
+        assert!(S28Local::MAX_OBJECT_BYTES < 65 * 1024 * 1024);
+        assert!(S28Local::MAX_MEMBERS < u16::MAX as usize);
+        let control_pieces = S28Local::CONTROL_PLAINTEXT_BYTES.div_ceil(7000);
+        assert_eq!(control_pieces, u8::MAX as usize);
+        assert!(
+            S28Local::CONTROL_PLAINTEXT_BYTES + control_pieces * 1239 + 17
+                <= S28Local::CONTROL_SEALED_BYTES
+        );
+        assert!(S28Local::CONTROL_SEALED_BYTES <= S28Local::MAX_OBJECT_BYTES);
+        let protected = S28Local::MAX_PUBLICATIONS as u64
+            * (S28Local::SEALED_ARCHIVE_BYTES + 5623 + S28Local::CONTROL_SEALED_BYTES as u64)
+            + 3 * S28Local::ARCHIVE_CHUNK_BYTES as u64
+            + S28Local::CONTROL_SEALED_BYTES as u64;
+        assert!(protected <= S28Local::PROTECTED_BYTES);
         assert_eq!(
-            S28Local::MAX_PUBLICATIONS * (37usize.div_ceil(8) + 1) + 2,
-            386
+            S28Local::NAMESPACE_BYTES,
+            S28Local::PROTECTED_BYTES
+                + S28Local::COMPLETION_BYTES
+                + 8 * S28Local::MAX_OBJECT_BYTES as u64
+        );
+        let catalog_metadata = S28Local::MAX_CATALOG_EVENTS * (1619 + 10) + 42 + 2 * 8192;
+        assert!(
+            catalog_metadata + S28Local::MAX_PUBLICATIONS * S28Local::MAX_BODY_BYTES
+                < S28Local::METADATA_BYTES
+        );
+        assert!(
+            2 * S28Local::PROTECTED_BYTES as usize + 2 * S28Local::MAX_MEMBERS * (140 + 4) + 14
+                <= S28Local::MAX_INVENTORY_BYTES
         );
         assert!(
             S28Local::INITIAL_CIPHERTEXT_BYTES
                 + S28Local::MAX_PRIVATE_GENERATIONS as u64 * S28Local::GENERATION_GROWTH_BYTES
                 <= S28Local::CIPHERTEXT_ANCESTRY_BYTES
         );
+        let export_metadata = b"CEC-WALLET-JOINT-EXPORT-v2\n".len() as u64
+            + 4
+            + 4096
+            + 4
+            + 3 * (32 + 4 + 1024 * 1024)
+            + 4
+            + 2048
+            + 36;
+        assert!(
+            S28Local::CIPHERTEXT_ANCESTRY_BYTES + export_metadata < S28Local::RAW_ARCHIVE_BYTES
+        );
         assert!(
             S28Local::RAW_ARCHIVE_BYTES.div_ceil(15173) * (16384 + 4) + 13
                 < S28Local::SEALED_ARCHIVE_BYTES
         );
+        assert_eq!(S28Local::MAX_NATIVE_HEIGHT, 128);
+        assert_eq!(S28Local::FUNDED_SECONDS, 604800);
     }
 
     #[test]

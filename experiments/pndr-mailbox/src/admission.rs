@@ -3087,8 +3087,8 @@ mod s28_local_policy_tests {
     fn seven_day_policy_is_finite_exact_and_does_not_reinterpret_old_profiles() {
         let p = Policy::s28_local([1; 32], [2; 32], 100).unwrap();
         let limits = Limits {
-            objects: 4096,
-            bytes: 4 * 1024 * 1024 * 1024,
+            objects: crate::publication::wire::S28Local::NAMESPACE_OBJECTS,
+            bytes: crate::publication::wire::S28Local::NAMESPACE_BYTES,
         };
         p.validate(limits).unwrap();
         assert_eq!(p.origin().unwrap(), 100);

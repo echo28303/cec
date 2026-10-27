@@ -120,12 +120,12 @@ impl Limits {
         let maximum = match capacity {
             Capacity::Legacy => 4 * 1024 * 1024,
             Capacity::S18LabV1 => 17 * 1024 * 1024,
-            Capacity::S28LocalV1 => 4u64 * 1024 * 1024 * 1024,
+            Capacity::S28LocalV1 => super::publication::wire::S28Local::NAMESPACE_BYTES,
         };
         if self.objects == 0
             || self.objects
                 > if capacity == Capacity::S28LocalV1 {
-                    4096
+                    super::publication::wire::S28Local::NAMESPACE_OBJECTS
                 } else {
                     256
                 }

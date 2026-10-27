@@ -11,7 +11,7 @@ pub(super) fn encode(
     first: u64,
     payment: &VerifiedPayment,
 ) -> Result<Vec<u8>> {
-    if payment.nam().is_none() {
+    if payment.nam_candidate().is_none() {
         return corrupt();
     }
     encode_parts(height, index, first, payment.tx_id(), payment.bytes())
@@ -57,7 +57,14 @@ fn encode_parts(height: u64, index: u32, first: u64, tx: &Id, payment: &[u8]) ->
 fn current_candidate(raw: &[u8]) -> Result<cec_nam::operation::Candidate> {
     let candidate =
         cec_nam::operation::Candidate::decode(raw).map_err(|_| LedgerError::PublicStateCorrupt)?;
-    if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer) {
+    if !matches!(
+        candidate.body.kind,
+        cec_nam::operation::Kind::Transfer
+            | cec_nam::operation::Kind::Register { .. }
+            | cec_nam::operation::Kind::Mint { .. }
+            | cec_nam::operation::Kind::Burn { .. }
+            | cec_nam::operation::Kind::Rotate { .. }
+    ) {
         return corrupt();
     }
     Ok(candidate)

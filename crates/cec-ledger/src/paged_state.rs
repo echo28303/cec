@@ -293,6 +293,7 @@ pub struct PagedStateDescriptor {
     context: Context,
     genesis: Id,
     nam_genesis: Vec<u8>,
+    registry: Vec<u8>,
     genesis_rights: Vec<u8>,
     summary: StateSummary,
     recovery_digest: Id,
@@ -372,7 +373,7 @@ impl PagedStateDescriptor {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         let s = self.summary;
-        let mut value = json!({"schema":"cec-paged-ledger-nam-v2","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),"nam_genesis":hex::encode(&self.nam_genesis),"genesis_rights":hex::encode(&self.genesis_rights),"genesis_rights_digest":hex::encode(s.genesis_rights_digest),
+        let mut value = json!({"schema":"cec-paged-ledger-nam-v3","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),"nam_genesis":hex::encode(&self.nam_genesis),"genesis_rights":hex::encode(&self.genesis_rights),"genesis_rights_digest":hex::encode(s.genesis_rights_digest),"registry":hex::encode(&self.registry),"registry_digest":hex::encode(s.registry_digest),
         "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"fees":s.fees.to_string(),"fee_digest":hex::encode(s.fee_digest),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
         value["block_context"] = serde_json::to_value(self.block_context)
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
@@ -388,7 +389,8 @@ impl PagedStateDescriptor {
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let v = decode(
             raw,
-            (MAX_GENESIS_BYTES + MAX_GENESIS_RIGHTS_BYTES) * 2 + 128 * 1024,
+            (MAX_GENESIS_BYTES + MAX_GENESIS_RIGHTS_BYTES + cec_nam::registry::MAX_STATE_BYTES) * 2
+                + 128 * 1024,
         )?;
         let mut names = vec![
             "schema",
@@ -397,6 +399,8 @@ impl PagedStateDescriptor {
             "nam_genesis",
             "genesis_rights",
             "genesis_rights_digest",
+            "registry",
+            "registry_digest",
             "height",
             "root",
             "tree_size",
@@ -418,7 +422,7 @@ impl PagedStateDescriptor {
             "indexes",
             "block_context",
         ];
-        if v["schema"] != "cec-paged-ledger-nam-v2" {
+        if v["schema"] != "cec-paged-ledger-nam-v3" {
             return corrupt();
         }
         let swaps = v.get("swap_root").is_some();
@@ -440,6 +444,7 @@ impl PagedStateDescriptor {
             state_hash: id(&v["state_hash"])?,
             issued: amount(&v["issued"])?,
             genesis_rights_digest: id(&v["genesis_rights_digest"])?,
+            registry_digest: id(&v["registry_digest"])?,
             fees: amount(&v["fees"])?,
             fee_digest: id(&v["fee_digest"])?,
             spent_count: number(&v["spent_count"])?,
@@ -468,6 +473,7 @@ impl PagedStateDescriptor {
             context,
             genesis: id(&v["genesis"])?,
             nam_genesis: bytes(&v["nam_genesis"], MAX_GENESIS_BYTES)?,
+            registry: bytes(&v["registry"], cec_nam::registry::MAX_STATE_BYTES)?,
             genesis_rights: bytes(&v["genesis_rights"], MAX_GENESIS_RIGHTS_BYTES)?,
             summary,
             recovery_digest: id(&v["recovery_digest"])?,
@@ -502,6 +508,15 @@ impl PagedStateDescriptor {
     }
     fn check_shape(&self) -> Result<()> {
         let s = self.summary;
+        let registry = cec_nam::registry::Registry::decode(&self.registry)
+            .map_err(|_| LedgerError::PublicStateCorrupt)?;
+        if registry
+            .digest()
+            .map_err(|_| LedgerError::PublicStateCorrupt)?
+            != s.registry_digest
+        {
+            return corrupt();
+        }
         if let Some(time) = self.block_context.time {
             time.validate()?;
         }
@@ -969,6 +984,7 @@ impl PagedLedger {
                 context: ledger.context(),
                 genesis: ledger.genesis_hash(),
                 nam_genesis: ledger.descriptor().nam_genesis().bytes().to_vec(),
+                registry: ledger.registry().encode().map_err(LedgerError::Nam)?,
                 genesis_rights: ledger.genesis_rights_bytes().to_vec(),
                 summary: MemoryView { ledger }.summary(),
                 recovery_digest: ledger.recovery_state_digest(),
@@ -1051,6 +1067,14 @@ impl PagedLedger {
             return corrupt();
         }
         let genesis = descriptor.nam_genesis();
+        let registry = cec_nam::registry::Registry::decode(&head.registry)
+            .map_err(|_| LedgerError::PublicStateCorrupt)?;
+        if registry.context() != genesis.registry().context()
+            || registry.admission_key() != genesis.registry().admission_key()
+            || registry.native() != genesis.registry().native()
+        {
+            return corrupt();
+        }
         if genesis.bytes() != head.nam_genesis
             || genesis.partition().state_bytes() != head.genesis_rights
             || genesis.partition().state_digest() != head.summary.genesis_rights_digest
@@ -1247,6 +1271,10 @@ impl PagedLedger {
     pub fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
         StateView::fee_holding(self, block)
     }
+    pub fn registry(&self) -> Result<cec_nam::registry::Registry> {
+        cec_nam::registry::Registry::decode(&self.head.registry)
+            .map_err(|_| LedgerError::PublicStateCorrupt)
+    }
     pub fn nam_genesis(&self) -> &cec_nam::genesis::Genesis {
         self.descriptor.nam_genesis()
     }
@@ -1325,6 +1353,13 @@ impl PagedLedger {
         let base = self.head.summary;
         let effects = evaluation.effects;
         let mut next = self.head.clone();
+        if let Some(registry) = &effects.registry {
+            next.registry = registry.encode().map_err(LedgerError::Nam)?;
+        }
+        let registry_digest = cec_nam::registry::Registry::decode(&next.registry)
+            .map_err(LedgerError::Nam)?
+            .digest()
+            .map_err(LedgerError::Nam)?;
         next.block_context = evaluation.block_context;
         let next_payment_count = base
             .applied_count
@@ -1587,6 +1622,7 @@ impl PagedLedger {
             root,
             history: evaluation.history,
             state_hash: [0; 32],
+            registry_digest,
             fees: effects.fees,
             fee_digest: effects.fee_digest,
             spent_count: next.roots[SPENDS].count(),
@@ -1604,7 +1640,10 @@ impl PagedLedger {
         next.recovery_digest = recovery;
         next.summary.state_hash = state_view::canonical_state_hash(
             self.context(),
-            base,
+            StateSummary {
+                registry_digest,
+                ..base
+            },
             evaluation.height,
             root,
             tree.len(),
@@ -1783,10 +1822,11 @@ impl PagedLedger {
         if row.height == 0
             || row.height > self.height()
             || row.first_position < self.head.summary.genesis_leaves
+            || row.first_position > self.tree_size()
             || row
                 .output_positions
                 .last()
-                .is_none_or(|last| *last >= self.tree_size())
+                .is_some_and(|last| *last >= self.tree_size())
             || self.applied(&row.tx)? != Some((row.height, row.index))
         {
             return corrupt();
@@ -1890,6 +1930,10 @@ impl PagedLedger {
     }
 }
 impl StateView for PagedLedger {
+    fn registry(&mut self) -> Result<cec_nam::registry::Registry> {
+        cec_nam::registry::Registry::decode(&self.head.registry)
+            .map_err(|_| LedgerError::PublicStateCorrupt)
+    }
     fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
         let holding = self
             .lookup(FEES, block)?

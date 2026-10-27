@@ -1121,11 +1121,7 @@ fn provision_domain(
                 65536
             },
             max_bytes: if current && !delivery_only {
-                match slot {
-                    0 => 384 * 1048576,
-                    1 => 3u64 * 1024 * 1048576,
-                    _ => 640 * 1048576,
-                }
+                v::wire::S28Local::PUT_BYTES[slot]
             } else if delivery_only {
                 u64::from(delivery_objects) * 65536
             } else if expanded {
@@ -1134,7 +1130,7 @@ fn provision_domain(
                 1048576
             },
             max_objects: if current && !delivery_only {
-                if slot == 2 { 128 } else { 4096 }
+                v::wire::S28Local::PUT_OBJECTS[slot]
             } else if delivery_only {
                 delivery_objects
             } else if expanded {
@@ -1158,7 +1154,7 @@ fn provision_domain(
         max_bytes: if current && delivery_only {
             u64::from(delivery_objects) * 65536
         } else if current {
-            4u64 * 1024 * 1024 * 1024
+            v::wire::S28Local::NAMESPACE_BYTES
         } else if expanded {
             17 * 1048576
         } else {
@@ -1167,7 +1163,7 @@ fn provision_domain(
         max_objects: if current && delivery_only {
             delivery_objects
         } else if current {
-            4096
+            v::wire::S28Local::NAMESPACE_OBJECTS
         } else if expanded {
             256
         } else {
@@ -1264,9 +1260,13 @@ fn provision_domain(
         network,
         namespace,
         Limits {
-            objects: if current { 4096 } else { 256 },
+            objects: if current {
+                v::wire::S28Local::NAMESPACE_OBJECTS
+            } else {
+                256
+            },
             bytes: if current {
-                4u64 * 1024 * 1024 * 1024
+                v::wire::S28Local::NAMESPACE_BYTES
             } else if expanded {
                 17 * 1048576
             } else {

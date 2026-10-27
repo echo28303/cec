@@ -2,13 +2,22 @@
 
 Current checkpoint operations use only CECCHK1 binary responses with original
 native files and mandatory committed replay metadata. Current payment rows use
-only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v2`, without a
+only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v3`, without a
 cutoff or layout policy. JSON checkpoint clients, JSON payment rows and paged
 pre-NAM descriptors are unsupported and never converted or reset. See the
 [current API/storage contract](../../docs/current-data-formats.md) for exact
 bounds, ingress checks and current-format reconstruction requirements.
-Current genesis uses `NAMI2`; guarded writer state uses `CEC-STORE-NAM-3`.
-Paged heads include authenticated protected-rights bytes/digest. See the
+Current genesis uses `NAMI2`; guarded writer state uses `CEC-STORE-NAM-4`.
+Paged heads include authenticated protected-rights bytes/digest and mandatory
+current `NAM-LIVE1` registry bytes/digest. Earlier NAM paged/store generations
+refuse without conversion or reset. Purpose-specific issuer/admission secrets
+and exact pending supply commands remain in the encrypted private index; public
+replay does not reconstruct signing permission. Durable workflow intent is
+explicitly Payment or Supply; send requests retain the exact supply approval
+without a predecessor default. Protection identities bind each real output
+index, scope and frame digest, including legitimate sender-only/zero-output
+operations. The prospectively selected local capacity identity and all signed
+grants must match the current compiled worker/provider set. See the
 [DPoS initialization contract](../../docs/dpos-initialization.md).
 
 Experimental replacements remove obsolete code and migrate current callers

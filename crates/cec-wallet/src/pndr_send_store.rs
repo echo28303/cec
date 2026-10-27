@@ -62,6 +62,7 @@ pub(crate) struct SendRequestData {
     pub command: Id,
     pub local_command: [u8; 16],
     pub legs: Vec<SendLegData>,
+    pub supply: Option<crate::pndr_api::SupplyApproval>,
     #[serde(with = "native_bytes")]
     pub sender_policy: Vec<u8>,
     #[serde(with = "native_bytes")]
@@ -88,6 +89,7 @@ impl SendRequestData {
             .iter()
             .map(|l| l.recipient.until)
             .min()
+            .or_else(|| self.supply.as_ref().map(|_| self.sender_until))
             .ok_or(WalletError::Artifact)
     }
     /// Generic reservation fields bind the ordered intent; they are never a
@@ -98,11 +100,36 @@ impl SendRequestData {
             .iter()
             .map(|leg| Ok((leg.asset, leg.amount, leg.recipient.owner()?)))
             .collect::<Result<Vec<_>>>()?;
-        Ok(crate::nam_payment_intent_commitment(legs, self.fee))
+        let payment = crate::nam_payment_intent_commitment(legs, self.fee);
+        if let Some(supply) = &self.supply {
+            let mut h = Sha256::new();
+            h.update(b"CEC-NAM-SUPPLY-INTENT-v1");
+            h.update(payment);
+            h.update(serde_json::to_vec(supply).map_err(|_| WalletError::Artifact)?);
+            Ok(h.finalize().into())
+        } else {
+            Ok(payment)
+        }
+    }
+    pub(crate) fn allows_no_inputs(&self) -> bool {
+        matches!(
+            self.kind(),
+            Ok(cec_nam::operation::Kind::Register { .. }
+                | cec_nam::operation::Kind::Mint { .. }
+                | cec_nam::operation::Kind::Rotate { .. })
+        )
+    }
+    pub(crate) fn kind(&self) -> Result<cec_nam::operation::Kind> {
+        match &self.supply {
+            Some(supply) => supply.request.kind(supply.nonce),
+            None => Ok(cec_nam::operation::Kind::Transfer),
+        }
     }
     pub(crate) fn matches_intent(&self, intent: &IntentData) -> Result<bool> {
-        Ok(intent.amount == self.legs.len() as u64
-            && intent.receiver.as_slice() == self.intent_commitment()?.as_slice())
+        Ok(
+            intent.amount == (self.legs.len() as u64).max(u64::from(self.supply.is_some()))
+                && intent.receiver.as_slice() == self.intent_commitment()?.as_slice(),
+        )
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,11 +219,12 @@ impl WalletStore {
         request: &SendRequestData,
         receipt_limit: u64,
     ) -> Result<IntentData> {
-        if intent.original.is_some()
+        if request.supply.as_ref().is_some_and(|s| !s.valid())
+            || intent.original.is_some()
             || request.command != intent.id
             || request.local_command == [0; 16]
             || !request.matches_intent(&intent)?
-            || request.legs.is_empty()
+            || (request.legs.is_empty() && request.supply.is_none())
             || intent.receiver.len() != 32
             || request.changes.len() + request.legs.len() > cec_nam::note::OUTPUTS
             || request.changes.iter().any(|(_, amount)| *amount == 0)
@@ -251,13 +279,22 @@ impl WalletStore {
         if !request.matches_intent(&intent)?
             || row.command != *command
             || parsed.identity().map_err(|_| WalletError::Artifact)? != row.tx
-            || !matches!(parsed.body.kind, cec_nam::operation::Kind::Transfer)
+            || parsed.body.kind != request.kind()?
             || parsed.body.context.proof != self.metadata.profile
             || parsed.body.fee != request.fee
             || row.outputs.len() != request.changes.len() + request.legs.len()
             || parsed.body.outputs.len() != row.outputs.len()
         {
             return Err(WalletError::Artifact);
+        }
+        if let Some(supply) = &request.supply {
+            let signer: Id = hex::decode(&supply.signer_hex)
+                .map_err(|_| WalletError::Artifact)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            parsed
+                .check_signature(&parsed.body.context, signer)
+                .map_err(|_| WalletError::Artifact)?;
         }
         let mut selected = intent.inputs.clone();
         selected.sort();
@@ -604,5 +641,87 @@ mod current_codec_tests {
         let mut old = encoded;
         old["payload"] = serde_json::json!([1, 2, 3]);
         assert!(serde_json::from_value::<RetainedOutput>(old).is_err());
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamAuthorityData {
+    purpose: crate::NamAuthorityPurpose,
+    public: Id,
+    secret: [u8; 32],
+}
+impl Drop for NamAuthorityData {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.secret.zeroize();
+    }
+}
+fn authority_key(purpose: crate::NamAuthorityPurpose, public: &Id) -> Vec<u8> {
+    let mut prefix = b"p/nam-authority/".to_vec();
+    prefix.push(match purpose {
+        crate::NamAuthorityPurpose::Admission => 1,
+        crate::NamAuthorityPurpose::Issuer => 2,
+    });
+    key(&prefix, public)
+}
+impl WalletStore {
+    pub(crate) fn nam_provision_authority(
+        &mut self,
+        purpose: crate::NamAuthorityPurpose,
+        seed: [u8; 32],
+    ) -> Result<Id> {
+        self.ensure_committed()?;
+        self.check_native_writable()?;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let public = signing.verifying_key().to_bytes();
+        let opposite = match purpose {
+            crate::NamAuthorityPurpose::Admission => crate::NamAuthorityPurpose::Issuer,
+            crate::NamAuthorityPurpose::Issuer => crate::NamAuthorityPurpose::Admission,
+        };
+        if self
+            .engine
+            .read(&authority_key(opposite, &public))?
+            .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let row = NamAuthorityData {
+            purpose,
+            public,
+            secret: seed,
+        };
+        let key = authority_key(purpose, &public);
+        if let Some(old) = self.optional::<NamAuthorityData>(&key)? {
+            if old.purpose != purpose || old.public != public || old.secret != row.secret {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(public);
+        }
+        let mut batch = self.batch();
+        batch.retained(key, &row)?;
+        self.commit(batch)?;
+        Ok(public)
+    }
+    pub(crate) fn nam_authority_seed(
+        &mut self,
+        purpose: crate::NamAuthorityPurpose,
+        public: Id,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        self.ensure_committed()?;
+        self.check_native_writable()?;
+        let row: NamAuthorityData = self
+            .optional(&authority_key(purpose, &public))?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if row.public != public
+            || row.purpose != purpose
+            || ed25519_dalek::SigningKey::from_bytes(&row.secret)
+                .verifying_key()
+                .to_bytes()
+                != public
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(Zeroizing::new(row.secret))
     }
 }

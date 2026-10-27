@@ -209,14 +209,14 @@ fn confirmations(run: &Run, alice: &mut Owner, config: &Value, command: Id) -> C
             .is_none(),
         "CHECK_FRESH_COMMAND_NOT_RETAINED",
     )?;
-    let expired_at = operation.quote.valid_until;
+    let expired_at = operation.delivery().valid_until;
     need(
         matches!(
             contact.confirm(
                 &mut alice.wallet,
                 &alice.view,
                 &hex::encode(fresh),
-                &operation.quote,
+                operation.delivery(),
                 expired_at
             ),
             Err(crate::WalletError::Request)
@@ -236,7 +236,7 @@ fn confirmations(run: &Run, alice: &mut Owner, config: &Value, command: Id) -> C
             &mut alice.wallet,
             &alice.view,
             &hex::encode(operation.command),
-            &operation.quote,
+            operation.delivery(),
             expired_at,
         ),
         "CHECK_EXPIRED_EXACT_ACCEPTED_CONTINUATION",
@@ -246,7 +246,7 @@ fn confirmations(run: &Run, alice: &mut Owner, config: &Value, command: Id) -> C
         "CHECK_ACCEPTED_EXACT_OPERATION_RETAINED",
     )?;
     for field in 0..7 {
-        let mut changed = operation.quote.clone();
+        let mut changed = operation.delivery().clone();
         match field {
             0 => {
                 let mut asset = id(&changed

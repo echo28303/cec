@@ -43,10 +43,19 @@ pub struct Dependency {
     pub ancestors: Vec<usize>,
 }
 #[derive(Clone)]
+pub struct OutputBinding {
+    /// Canonical output index in the retained operation. Per-route projections
+    /// preserve this index rather than renumbering the real output collection.
+    pub index: u16,
+    pub scope: Scope,
+    pub digest: Id,
+}
+#[derive(Clone)]
 pub struct Obligation {
     pub command: Id,
     pub candidate: Id,
     pub local_state: Id,
+    pub outputs: Vec<OutputBinding>,
     pub nodes: Vec<Dependency>,
 }
 impl Obligation {
@@ -82,17 +91,52 @@ impl Obligation {
         {
             return Err(Error::Incomplete);
         }
+        if self.outputs.len() > cec_nam::note::OUTPUTS
+            || self.outputs.windows(2).any(|p| p[0].index >= p[1].index)
+            || self.outputs.iter().any(|o| {
+                usize::from(o.index) >= cec_nam::note::OUTPUTS
+                    || o.digest == [0; 32]
+                    || self
+                        .nodes
+                        .iter()
+                        .filter(|n| {
+                            n.role == Role::Note && n.scope == o.scope && n.digest == o.digest
+                        })
+                        .count()
+                        != 1
+            })
+            || self.nodes.iter().filter(|n| n.role == Role::Note).count() != self.outputs.len()
+            || self
+                .outputs
+                .iter()
+                .enumerate()
+                .any(|(i, o)| self.outputs[..i].iter().any(|p| p.digest == o.digest))
+        {
+            return Err(Error::Incomplete);
+        }
         let mut roles = BTreeSet::new();
         let mut bytes = if capacity == Capacity::S28LocalV1 {
-            let mut bytes = b"PNDRS17-OBLIGATION\x03".to_vec();
+            let mut bytes = b"PNDRS17-OBLIGATION\x05".to_vec();
             bytes.extend(capacity.identity());
             bytes
         } else {
-            b"PNDRS17-OBLIGATION\x02".to_vec()
+            b"PNDRS17-OBLIGATION\x04".to_vec()
         };
         bytes.extend(self.command);
         bytes.extend(self.candidate);
         bytes.extend(self.local_state);
+        bytes.extend((self.outputs.len() as u16).to_be_bytes());
+        for output in &self.outputs {
+            bytes.extend(output.index.to_be_bytes());
+            match output.scope {
+                Scope::Recipient(route) => {
+                    bytes.push(0);
+                    bytes.extend(route);
+                }
+                Scope::Sender => bytes.push(1),
+            }
+            bytes.extend(output.digest);
+        }
         for (i, n) in self.nodes.iter().enumerate() {
             if n.digest == [0; 32]
                 || n.length == 0
@@ -146,7 +190,7 @@ impl Obligation {
                 Scope::Sender => None,
             })
             .collect::<BTreeSet<_>>();
-        if recipients.is_empty() || recipients.len() > cec_nam::note::OUTPUTS {
+        if recipients.len() > cec_nam::note::OUTPUTS {
             return Err(Error::Incomplete);
         }
         for route in recipients {
@@ -253,17 +297,18 @@ impl CheckedProtection {
                 Scope::Sender => None,
             })
             .collect::<BTreeSet<_>>();
-        if recipient_scopes.len() != 1 {
+        if recipient_scopes.len() > 1 {
             return Err(Error::Incomplete);
         }
-        let recipient_scope = *recipient_scopes.first().ok_or(Error::Incomplete)?;
-        let expected_scopes = BTreeSet::from([recipient_scope, Scope::Sender]);
+        let recipient_scope = recipient_scopes.first().copied();
+        let mut expected_scopes = recipient_scopes;
+        expected_scopes.insert(Scope::Sender);
         let mut domains = BTreeSet::new();
         let mut services = BTreeSet::new();
         let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
         coverage.extend(identity);
         for (i, p) in providers.iter().enumerate() {
-            if p.scopes.len() != 2 {
+            if p.scopes.len() != expected_scopes.len() {
                 return Err(Error::Incomplete);
             }
             let mut scopes = BTreeSet::new();
@@ -301,16 +346,17 @@ impl CheckedProtection {
                 return Err(Error::Domain);
             }
         }
+        let mut references = BTreeMap::from([(Scope::Sender, contact_references[1])]);
+        if let Some(scope) = recipient_scope {
+            references.insert(scope, contact_references[0]);
+        }
         Ok(Self {
             obligation,
             identity,
             coverage: hash(&coverage),
             until: required_until,
             pair,
-            contact_references: BTreeMap::from([
-                (recipient_scope, contact_references[0]),
-                (Scope::Sender, contact_references[1]),
-            ]),
+            contact_references: references,
         })
     }
     pub(crate) fn contact_references(&self, scope: Scope) -> Result<&EnrolledContactReferences> {
@@ -656,7 +702,10 @@ impl ProtectionSource for RecipientProtectionSource {
         use std::io::Read;
         let mut challenges = [[0; 32]; 4];
         let mut entropy = std::fs::File::open("/dev/urandom").map_err(|_| Error::Authority)?;
-        for challenge in &mut challenges {
+        for (index, challenge) in challenges.iter_mut().enumerate() {
+            if self.route == [0; 32] && index % 2 == 0 {
+                continue;
+            }
             entropy
                 .read_exact(challenge)
                 .map_err(|_| Error::Authority)?;
@@ -674,11 +723,17 @@ impl ProtectionSource for RecipientProtectionSource {
             #[cfg(test)]
             eprintln!("PNDR_PROTECTION_FAILURE stage=CHILD_TRANSPORT subop=21 class={_error:?}");
         })?;
-        let mut providers = decode_evidence(&raw, &self.pair, &self.enrollments, &challenges)
-            .inspect_err(|_error| {
-                #[cfg(test)]
-                eprintln!("PNDR_PROTECTION_FAILURE stage=BODY_DECODE class={_error:?}");
-            })?;
+        let mut providers = decode_evidence_scopes(
+            &raw,
+            &self.pair,
+            &self.enrollments,
+            &challenges,
+            self.route == [0; 32],
+        )
+        .inspect_err(|_error| {
+            #[cfg(test)]
+            eprintln!("PNDR_PROTECTION_FAILURE stage=BODY_DECODE class={_error:?}");
+        })?;
         let routes = self
             .obligation
             .nodes
@@ -688,21 +743,21 @@ impl ProtectionSource for RecipientProtectionSource {
                 Scope::Sender => None,
             })
             .collect::<BTreeSet<_>>();
-        if routes.len() != 1 {
+        if routes.len() > 1 || (self.route == [0; 32]) != routes.is_empty() {
             return Err(Error::Incomplete);
         }
-        let route = *routes.first().ok_or(Error::Incomplete)?;
+        let route = routes.first().copied();
         for provider in &mut providers {
             for scope in &mut provider.scopes {
                 if matches!(scope.scope, Scope::Recipient(_)) {
-                    scope.scope = Scope::Recipient(route);
+                    scope.scope = Scope::Recipient(route.ok_or(Error::Incomplete)?);
                 }
             }
         }
         let mut next = self.floors;
         for (domain, provider) in providers.iter().enumerate() {
-            for (scope, evidence) in provider.scopes.iter().enumerate() {
-                let i = domain * 2 + scope;
+            for evidence in &provider.scopes {
+                let i = domain * 2 + usize::from(evidence.scope == Scope::Sender);
                 if let Some((count, tail)) = self.floors[i] {
                     if evidence.events.len() < (count as usize) {
                         return Err(Error::Catalog);
@@ -768,16 +823,18 @@ impl SocketProtectionSource {
                 Scope::Sender => None,
             })
             .collect::<BTreeSet<_>>();
-        if expected.is_empty() || expected != routes.keys().copied().collect() {
+        let transport_routes = if expected.is_empty() {
+            BTreeSet::from([[0; 32]])
+        } else {
+            expected
+        };
+        if transport_routes != routes.keys().copied().collect() {
             return Err(Error::Incomplete);
         }
         let mut sources = Vec::new();
         let mut sender_pair = None;
         let mut sender_references = None;
         for (route, enrollment) in routes {
-            if *route == [0; 32] {
-                return Err(Error::Domain);
-            }
             let (pair, _, refs) = enrollment_context(enrollment)?;
             if sender_pair.as_ref().is_some_and(|p| p != &pair)
                 || sender_references.as_ref().is_some_and(|p| p != &refs)
@@ -802,6 +859,12 @@ impl SocketProtectionSource {
             }
             let projected = Obligation {
                 nodes,
+                outputs: obligation
+                    .outputs
+                    .iter()
+                    .filter(|o| o.scope == Scope::Sender || o.scope == Scope::Recipient(*route))
+                    .cloned()
+                    .collect(),
                 ..obligation.clone()
             };
             projected.identity_for_capacity(sender_pair.as_ref().ok_or(Error::Domain)?.capacity)?;
@@ -893,7 +956,7 @@ pub(crate) fn coordinator_route_request(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
-    if route == [0; 32] || !matches!(op, 21 | 34 | 35) {
+    if !matches!(op, 21 | 34 | 35) || (route == [0; 32] && capacity != Capacity::S28LocalV1) {
         return Err(Error::Authority);
     }
     let mut request = route.to_vec();
@@ -982,7 +1045,21 @@ fn decode_evidence(
     enrollments: &[CatalogEnrollment],
     challenges: &[Id; 4],
 ) -> Result<[ProviderEvidence; 2]> {
-    if enrollments.len() != 4 {
+    decode_evidence_scopes(raw, pair, enrollments, challenges, false)
+}
+fn decode_evidence_scopes(
+    raw: &[u8],
+    pair: &Pair,
+    enrollments: &[CatalogEnrollment],
+    challenges: &[Id; 4],
+    sender_only: bool,
+) -> Result<[ProviderEvidence; 2]> {
+    if enrollments.len() != 4
+        || (sender_only
+            && (pair.capacity != Capacity::S28LocalV1
+                || challenges[0] != [0; 32]
+                || challenges[2] != [0; 32]))
+    {
         return Err(Error::Domain);
     }
     if pair.capacity == Capacity::S28LocalV1 && raw.len() > S28Local::MAX_INVENTORY_BYTES {
@@ -1003,7 +1080,7 @@ fn decode_evidence(
     let mut providers = Vec::new();
     for domain in 0..2 {
         let mut scopes = Vec::new();
-        for scope in 0..2 {
+        for scope in if sender_only { 1..2 } else { 0..2 } {
             if r.byte()? != scope {
                 return Err(Error::Domain);
             }
@@ -1561,6 +1638,7 @@ pub(crate) fn check_enrollment_protection_at(
                 command: [0; 32],
                 candidate: [0; 32],
                 local_state: [0; 32],
+                outputs: Vec::new(),
                 nodes,
             };
             verify_scope(scope, &obligation, now, until, pair.capacity)?;
@@ -1601,6 +1679,14 @@ mod evidence_wire_tests {
         capacity: Capacity,
         object_counts: [usize; 2],
     ) -> (Vec<u8>, Pair, Vec<CatalogEnrollment>, [Id; 4]) {
+        packet_for_scopes(body_length, capacity, object_counts, false)
+    }
+    fn packet_for_scopes(
+        body_length: usize,
+        capacity: Capacity,
+        object_counts: [usize; 2],
+        sender_only: bool,
+    ) -> (Vec<u8>, Pair, Vec<CatalogEnrollment>, [Id; 4]) {
         let keys = [7u8, 8u8].map(|seed| {
             ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
                 .verifying_key()
@@ -1624,7 +1710,12 @@ mod evidence_wire_tests {
         };
         let encoded_pair = pair.encode().unwrap();
         assert!(Pair::parse_for_capacity(&encoded_pair, capacity).unwrap() == pair);
-        let challenges = [[81; 32], [82; 32], [83; 32], [84; 32]];
+        let challenges = [
+            if sender_only { [0; 32] } else { [81; 32] },
+            [82; 32],
+            if sender_only { [0; 32] } else { [83; 32] },
+            [84; 32],
+        ];
         let mut enrollments = Vec::new();
         let mut raw = if capacity == Capacity::S28LocalV1 {
             let mut raw = b"PNDRS17CV\x02".to_vec();
@@ -1660,6 +1751,10 @@ mod evidence_wire_tests {
                     config: [70; 32],
                     max_events: 256,
                 };
+                if sender_only && scope == 0 {
+                    enrollments.push(enrollment);
+                    continue;
+                }
                 raw.push(scope as u8);
                 for id in [
                     enrollment.network,
@@ -1725,6 +1820,89 @@ mod evidence_wire_tests {
     }
 
     #[test]
+    fn sender_only_evidence_has_exactly_two_real_sender_scopes() {
+        let (raw, pair, enrollments, challenges) =
+            packet_for_scopes(1501, Capacity::S28LocalV1, [0, 1], true);
+        let providers =
+            decode_evidence_scopes(&raw, &pair, &enrollments, &challenges, true).unwrap();
+        assert!(
+            providers
+                .iter()
+                .all(|p| p.scopes.len() == 1 && p.scopes[0].scope == Scope::Sender)
+        );
+        assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_err());
+        let mut changed = challenges;
+        changed[1][0] ^= 1;
+        assert!(decode_evidence_scopes(&raw, &pair, &enrollments, &changed, true).is_err());
+        let (four, _, _, _) = packet_for_capacity(1501, Capacity::S28LocalV1, [0, 1]);
+        assert!(decode_evidence_scopes(&four, &pair, &enrollments, &challenges, true).is_err());
+    }
+
+    #[test]
+    fn sender_only_and_empty_output_obligations_bind_exact_real_notes() {
+        let nodes = [
+            Role::RecoveryKey,
+            Role::FinancialArchive,
+            Role::OwnerCapsule,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, role)| Dependency {
+            scope: Scope::Sender,
+            role,
+            digest: [index as u8 + 1; 32],
+            length: 100,
+            generation: 1,
+            ancestors: vec![],
+        })
+        .collect::<Vec<_>>();
+        let empty = Obligation {
+            command: [8; 32],
+            candidate: [9; 32],
+            local_state: [7; 32],
+            outputs: vec![],
+            nodes,
+        };
+        let empty_id = empty.identity_for_capacity(Capacity::S28LocalV1).unwrap();
+        let mut one = empty.clone();
+        one.nodes.push(Dependency {
+            scope: Scope::Sender,
+            role: Role::Note,
+            digest: [6; 32],
+            length: 2048,
+            generation: 1,
+            ancestors: vec![0],
+        });
+        assert!(one.identity_for_capacity(Capacity::S28LocalV1).is_err());
+        one.outputs.push(OutputBinding {
+            index: 0,
+            scope: Scope::Sender,
+            digest: [6; 32],
+        });
+        let one_id = one.identity_for_capacity(Capacity::S28LocalV1).unwrap();
+        assert_ne!(empty_id, one_id);
+        let mut changed = one.clone();
+        changed.outputs[0].index = 1;
+        assert_ne!(
+            one_id,
+            changed.identity_for_capacity(Capacity::S28LocalV1).unwrap()
+        );
+        changed = one.clone();
+        changed.outputs[0].scope = Scope::Recipient([5; 32]);
+        assert!(changed.identity_for_capacity(Capacity::S28LocalV1).is_err());
+        changed = one.clone();
+        changed.outputs.push(changed.outputs[0].clone());
+        assert!(changed.identity_for_capacity(Capacity::S28LocalV1).is_err());
+        let mut missing_archive = empty;
+        missing_archive.nodes.remove(1);
+        assert!(
+            missing_archive
+                .identity_for_capacity(Capacity::S28LocalV1)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn all_recipient_scope_identities_bind_obligation_and_key_dependencies() {
         let recipient_a = Scope::Recipient([1; 32]);
         let recipient_b = Scope::Recipient([2; 32]);
@@ -1751,6 +1929,18 @@ mod evidence_wire_tests {
             command: [8; 32],
             candidate: [9; 32],
             local_state: [7; 32],
+            outputs: vec![
+                OutputBinding {
+                    index: 0,
+                    scope: recipient_a,
+                    digest: nodes[2].digest,
+                },
+                OutputBinding {
+                    index: 1,
+                    scope: recipient_b,
+                    digest: nodes[4].digest,
+                },
+            ],
             nodes,
         };
         let identity = original
@@ -1759,6 +1949,7 @@ mod evidence_wire_tests {
         let mut changed = original.clone();
         changed.nodes[3].scope = Scope::Recipient([3; 32]);
         changed.nodes[4].scope = Scope::Recipient([3; 32]);
+        changed.outputs[1].scope = Scope::Recipient([3; 32]);
         assert_ne!(
             identity,
             changed.identity_for_capacity(Capacity::S28LocalV1).unwrap()
@@ -1882,6 +2073,11 @@ mod evidence_wire_tests {
                     command: [1; 32],
                     candidate: [2; 32],
                     local_state: [3; 32],
+                    outputs: vec![OutputBinding {
+                        index: 0,
+                        scope: Scope::Recipient([0; 32]),
+                        digest: hash(b"note"),
+                    }],
                     nodes,
                 },
             )

@@ -73,6 +73,8 @@ pub(crate) struct PndrProofIntent {
     fee: u64,
     genesis: Id,
     signing_deadline: Option<std::time::Instant>,
+    supply: Option<crate::pndr_api::SupplyApproval>,
+    authority_seed: Option<Zeroizing<[u8; 32]>>,
 }
 pub(crate) struct PndrProofResult {
     row: SignedOutboxData,
@@ -106,7 +108,7 @@ impl PndrProofIntent {
     }
     fn prove(self, _crypto: &NativeCrypto) -> Result<PndrProofResult> {
         if self.request.original.is_some()
-            || self.outputs.is_empty()
+            || (self.outputs.is_empty() && self.supply.is_none())
             || self.outputs.len() > cec_nam::note::OUTPUTS
             || self.inputs.len() != self.request.inputs.len()
             || self
@@ -116,34 +118,118 @@ impl PndrProofIntent {
             return Err(WalletError::RecoveryGuarded);
         }
         let fee = self.fee;
-        let prover =
-            cec_nam::proof::Prover::new(self.artifacts.clone()).map_err(|_| WalletError::Crypto)?;
         let openings = self
             .outputs
             .iter()
             .map(|o| o.opening.clone())
             .collect::<Vec<_>>();
-        let bytes = prover
-            .build(
-                &self.context,
-                cec_nam::proof::TransferKind::Payment,
-                self.inputs,
-                &openings,
-                fee,
-            )
+        let bytes = if let Some(supply) = &self.supply {
+            use ed25519_dalek::Signer;
+            let kind = supply.request.kind(supply.nonce)?;
+            let mut candidate = match kind.clone() {
+                cec_nam::operation::Kind::Mint {
+                    asset,
+                    amount,
+                    nonce,
+                } => {
+                    let prover = cec_nam::proof::Prover::new(self.artifacts.clone())
+                        .map_err(|_| WalletError::Crypto)?;
+                    prover.mint(
+                        &self.context,
+                        cec_nam::note::FieldBytes::new(self.request.anchor)
+                            .map_err(|_| WalletError::History)?,
+                        asset,
+                        amount,
+                        nonce,
+                        &openings,
+                    )
+                }
+                cec_nam::operation::Kind::Burn {
+                    asset,
+                    amount,
+                    nonce,
+                } => {
+                    let prover = cec_nam::proof::Prover::new(self.artifacts.clone())
+                        .map_err(|_| WalletError::Crypto)?;
+                    prover.burn(
+                        &self.context,
+                        asset,
+                        amount,
+                        nonce,
+                        self.inputs,
+                        &openings,
+                        fee,
+                    )
+                }
+                cec_nam::operation::Kind::Register { .. }
+                | cec_nam::operation::Kind::Rotate { .. } => Ok(cec_nam::operation::Candidate {
+                    body: cec_nam::operation::Body {
+                        context: self.context.clone(),
+                        root: cec_nam::note::FieldBytes::new(self.request.anchor)
+                            .map_err(|_| WalletError::History)?,
+                        nullifiers: vec![],
+                        outputs: vec![],
+                        fee: 0,
+                        kind,
+                    },
+                    proof: vec![],
+                    signature: None,
+                }),
+                _ => return Err(WalletError::Request),
+            }
             .map_err(|_| WalletError::Crypto)?;
+            if self
+                .signing_deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let seed = self
+                .authority_seed
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let key = ed25519_dalek::SigningKey::from_bytes(seed);
+            if hex::encode(key.verifying_key().to_bytes()) != supply.signer_hex {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            candidate.signature = Some(
+                key.sign(
+                    &candidate
+                        .authorization_message()
+                        .map_err(|_| WalletError::Crypto)?,
+                )
+                .to_bytes(),
+            );
+            candidate.encode().map_err(|_| WalletError::Crypto)?
+        } else {
+            let prover = cec_nam::proof::Prover::new(self.artifacts.clone())
+                .map_err(|_| WalletError::Crypto)?;
+            prover
+                .build(
+                    &self.context,
+                    cec_nam::proof::TransferKind::Payment,
+                    self.inputs,
+                    &openings,
+                    fee,
+                )
+                .map_err(|_| WalletError::Crypto)?
+        };
         if self
             .signing_deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        // The completed proof already authorizes the exact canonical operation.
+        // Monetary proofs and issuer signatures bind the completed canonical operation.
         // Every final private payload can now bind its real transaction locator.
-        let checked = cec_nam::proof::Verifier::new(self.context.clone(), self.artifacts)
-            .and_then(|v| v.verify(&bytes))
-            .map_err(|_| WalletError::Crypto)?;
-        let tx = checked.identity();
+        let candidate =
+            cec_nam::operation::Candidate::decode(&bytes).map_err(|_| WalletError::Crypto)?;
+        if candidate.body.kind.needs_proof() {
+            cec_nam::proof::Verifier::new(self.context.clone(), self.artifacts)
+                .and_then(|v| v.verify(&bytes))
+                .map_err(|_| WalletError::Crypto)?;
+        }
+        let tx = candidate.identity().map_err(|_| WalletError::Crypto)?;
         let outputs = self
             .outputs
             .iter()
@@ -271,6 +357,214 @@ impl WalletV2 {
         }
         Ok(hex::encode(request.local_command))
     }
+    fn pndr_creation_data(
+        command: Id,
+        local_command: [u8; 16],
+        request: &crate::NamPaymentRequest,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
+        memo: &[u8],
+    ) -> SendRequestData {
+        SendRequestData {
+            command,
+            local_command,
+            supply: None,
+            legs: request
+                .legs
+                .iter()
+                .zip(recipients)
+                .map(|(leg, recipient)| SendLegData {
+                    asset: leg.asset,
+                    amount: leg.amount,
+                    recipient: RecipientData {
+                        policy: recipient.signed_bundle().to_vec(),
+                        key: recipient.delivery_key().to_vec(),
+                        recovery_key: recipient.recovery_key().to_vec(),
+                        context: recipient.context().encode().to_vec(),
+                        until: recipient.valid_until(),
+                        directory: recipient.directory_root(),
+                        arrangement: recipient.arrangement_root(),
+                        receiving_policy: recipient.policy_commitment(),
+                        recovery_locator: recipient.locator(),
+                    },
+                })
+                .collect(),
+            sender_policy: sender.signed_bundle().to_vec(),
+            sender_key: sender.delivery_key().to_vec(),
+            sender_recovery_key: sender.recovery_key().to_vec(),
+            change_context: sender.context().encode().to_vec(),
+            changes: Vec::new(),
+            memo: memo.to_vec(),
+            fee: request.fee,
+            checked_at: trusted_now,
+            sender_until: sender.valid_until(),
+            sender_directory: sender.directory_root(),
+            sender_arrangement: sender.arrangement_root(),
+            sender_receiving_policy: sender.policy_commitment(),
+            sender_recovery_locator: sender.locator(),
+            completion_reserve: 32768,
+        }
+    }
+    /// Private setup only. The caller retains the selected input securely before
+    /// genesis; only this encrypted retained record supplies later signing keys.
+    pub(crate) fn provision_nam_authority(
+        &mut self,
+        purpose: crate::NamAuthorityPurpose,
+        seed: [u8; 32],
+    ) -> Result<Id> {
+        self.store.nam_provision_authority(purpose, seed)
+    }
+    /// Refuse unfunded burns before accepting an authority-sequence obligation.
+    /// This runs the genuine eligible-note selector without reserving or signing;
+    /// reservation later repeats its freshness checks at the durable boundary.
+    pub(crate) fn pndr_preflight_supply_funding(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        request: &crate::pndr_api::SupplyRequest,
+    ) -> Result<()> {
+        if let crate::pndr_api::SupplyRequest::Burn {
+            asset_hex,
+            amount,
+            fee,
+        } = request
+        {
+            let asset: Id = hex::decode(asset_hex)
+                .map_err(|_| WalletError::Request)?
+                .try_into()
+                .map_err(|_| WalletError::Request)?;
+            let mut command = [0; 32];
+            OsRng
+                .try_fill_bytes(&mut command)
+                .map_err(|_| WalletError::Entropy)?;
+            let funding = crate::NamPaymentRequest {
+                network: view.context().network,
+                legs: vec![],
+                fee: *fee,
+            };
+            self.pndr_select_nam_debit(view, command, &funding, Some((asset, *amount)))?;
+        }
+        Ok(())
+    }
+    pub(crate) fn pndr_begin_supply(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
+    ) -> Result<PndrBegin> {
+        self.pndr_context(view)?;
+        let approval = operation.supply().ok_or(WalletError::Request)?.clone();
+        let command = operation.native_command;
+        let kind = approval.request.kind(approval.nonce)?;
+        if self.store.pndr_outbox(&command)?.is_some() {
+            return Ok(PndrBegin::Retained);
+        }
+        let request = crate::NamPaymentRequest {
+            network: view.context().network,
+            legs: approval
+                .delivery
+                .legs
+                .iter()
+                .zip(recipients)
+                .map(|(leg, policy)| {
+                    Ok(crate::NamPaymentLeg {
+                        asset: hex::decode(&leg.payment.asset_hex)
+                            .map_err(|_| WalletError::Request)?
+                            .try_into()
+                            .map_err(|_| WalletError::Request)?,
+                        amount: leg.payment.amount,
+                        receiver: cec_nam::note::FieldBytes::new(policy.destination())
+                            .map_err(|_| WalletError::Request)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            fee: approval.request.fee(),
+        };
+        if request.legs.len() != recipients.len()
+            || approval.delivery.legs.len() != recipients.len()
+        {
+            return Err(WalletError::Request);
+        }
+        let mut data = Self::pndr_creation_data(
+            command,
+            operation.command,
+            &request,
+            recipients,
+            sender,
+            trusted_now,
+            &[],
+        );
+        data.supply = Some(approval.clone());
+        if let Some(old) = self.store.pndr_send_request(&command)? {
+            data.checked_at = old.checked_at;
+            data.changes = old.changes.clone();
+            if old != data || self.pndr_owner_proof_dispatched(command)? {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            self.pndr_validate_saved_creation(&old, trusted_now)?;
+            self.refresh_view(view)?;
+            let intent = self.store.intent_data(&command)?;
+            let inputs = self.pndr_rebuild_nam_inputs(view, &intent)?;
+            return self
+                .pndr_nam_proof_intent(view, intent, inputs, &old, recipients, sender)
+                .map(PndrBegin::Proof);
+        }
+        self.pndr_validate_current_set(recipients, sender, trusted_now)?;
+        self.refresh_view(view)?;
+        let (mut draft, inputs, changes) = match kind {
+            cec_nam::operation::Kind::Burn { asset, amount, .. } => {
+                let funding = crate::NamPaymentRequest {
+                    network: request.network,
+                    legs: vec![],
+                    fee: request.fee,
+                };
+                self.pndr_select_nam_debit(view, command, &funding, Some((asset, amount)))?
+            }
+            cec_nam::operation::Kind::Register { .. }
+            | cec_nam::operation::Kind::Rotate { .. }
+            | cec_nam::operation::Kind::Mint { .. } => (
+                IntentData {
+                    id: command,
+                    original: None,
+                    snapshot: CursorData {
+                        height: view.height(),
+                        state_hash: view.state_hash(),
+                    },
+                    anchor: view.root(),
+                    inputs: vec![],
+                    receiver: vec![],
+                    amount: 1,
+                    change: 0,
+                    change_index: None,
+                    sequence: 0,
+                    witnesses: vec![],
+                    selection_hash: view.selection_hash(),
+                },
+                vec![],
+                vec![],
+            ),
+            _ => return Err(WalletError::Request),
+        };
+        data.changes = changes;
+        if !data.kind()?.needs_proof() {
+            draft.anchor = [0; 32];
+        }
+        draft.receiver = data.intent_commitment()?.to_vec();
+        draft.amount = (data.legs.len() as u64).max(1);
+        if self.nam_owner()?.bytes() != sender.destination() {
+            return Err(WalletError::Request);
+        }
+        self.store.check_joint_selection(draft.selection_hash)?;
+        let receipt_limit =
+            crate::wallet_store::receipt_parser_max(view.network_descriptor().roster())?;
+        let intent = self
+            .store
+            .pndr_reserve_send(draft, &data, receipt_limit as u64)?;
+        self.pndr_nam_proof_intent(view, intent, inputs, &data, recipients, sender)
+            .map(PndrBegin::Proof)
+    }
     pub(crate) fn pndr_begin_contact_send(
         &mut self,
         view: &mut VerifiedIncremental,
@@ -329,44 +623,15 @@ impl WalletV2 {
             }
             local
         };
-        let mut data = SendRequestData {
+        let mut data = Self::pndr_creation_data(
             command,
             local_command,
-            legs: request
-                .legs
-                .iter()
-                .zip(recipients)
-                .map(|(leg, recipient)| SendLegData {
-                    asset: leg.asset,
-                    amount: leg.amount,
-                    recipient: RecipientData {
-                        policy: recipient.signed_bundle().to_vec(),
-                        key: recipient.delivery_key().to_vec(),
-                        recovery_key: recipient.recovery_key().to_vec(),
-                        context: recipient.context().encode().to_vec(),
-                        until: recipient.valid_until(),
-                        directory: recipient.directory_root(),
-                        arrangement: recipient.arrangement_root(),
-                        receiving_policy: recipient.policy_commitment(),
-                        recovery_locator: recipient.locator(),
-                    },
-                })
-                .collect(),
-            sender_policy: sender.signed_bundle().to_vec(),
-            sender_key: sender.delivery_key().to_vec(),
-            sender_recovery_key: sender.recovery_key().to_vec(),
-            change_context: sender.context().encode().to_vec(),
-            changes: Vec::new(),
-            memo: memo.to_vec(),
-            fee: request.fee,
-            checked_at: trusted_now,
-            sender_until: sender.valid_until(),
-            sender_directory: sender.directory_root(),
-            sender_arrangement: sender.arrangement_root(),
-            sender_receiving_policy: sender.policy_commitment(),
-            sender_recovery_locator: sender.locator(),
-            completion_reserve: 32768,
-        };
+            request,
+            recipients,
+            sender,
+            trusted_now,
+            memo,
+        );
         if let Some(old) = retained {
             // Fresh authentication time is an observation, not a new command.
             // Keep the original durable observation while comparing all exact
@@ -442,9 +707,22 @@ impl WalletV2 {
         Vec<cec_nam::proof::SpendWitness>,
         Vec<(Id, u64)>,
     )> {
+        self.pndr_select_nam_debit(view, command, request, None)
+    }
+    fn pndr_select_nam_debit(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        request: &crate::NamPaymentRequest,
+        burn: Option<(Id, u128)>,
+    ) -> Result<(
+        IntentData,
+        Vec<cec_nam::proof::SpendWitness>,
+        Vec<(Id, u64)>,
+    )> {
         use cec_nam::note::{INPUTS, NATIVE};
         self.pndr_context(view)?;
-        if request.legs.is_empty()
+        if (request.legs.is_empty() && burn.is_none())
             || request.legs.len() > cec_nam::note::OUTPUTS
             || request
                 .legs
@@ -459,9 +737,8 @@ impl WalletV2 {
         for leg in &request.legs {
             if leg.asset != NATIVE
                 && !view
-                    .network_descriptor()
-                    .nam_genesis()
-                    .registry()
+                    .nam_registry()
+                    .map_err(history)?
                     .tokens()
                     .contains_key(&leg.asset)
             {
@@ -471,6 +748,19 @@ impl WalletV2 {
             *value = value
                 .checked_add(u128::from(leg.amount))
                 .ok_or(WalletError::Arithmetic)?;
+        }
+        if let Some((asset, amount)) = burn {
+            if asset == NATIVE
+                || amount == 0
+                || !view
+                    .nam_registry()
+                    .map_err(history)?
+                    .tokens()
+                    .contains_key(&asset)
+            {
+                return Err(WalletError::Request);
+            }
+            required.insert(asset, amount);
         }
         if request.fee > 0 {
             let value = required.entry(NATIVE).or_default();
@@ -578,7 +868,11 @@ impl WalletV2 {
         view: &mut VerifiedIncremental,
         intent: &IntentData,
     ) -> Result<Vec<cec_nam::proof::SpendWitness>> {
-        if !view.accepted_root(&intent.anchor).map_err(history)? {
+        let request = self
+            .store
+            .pndr_send_request(&intent.id)?
+            .ok_or(WalletError::Artifact)?;
+        if request.kind()?.needs_proof() && !view.accepted_root(&intent.anchor).map_err(history)? {
             return Err(WalletError::History);
         }
         let secret = self.nam_secret()?;
@@ -687,6 +981,8 @@ impl WalletV2 {
             fee: saved.fee,
             genesis: view.genesis_hash(),
             signing_deadline: None,
+            supply: saved.supply.clone(),
+            authority_seed: None,
         })
     }
 
@@ -716,6 +1012,35 @@ impl WalletV2 {
             .ok_or(WalletError::Limit)?;
         if std::time::Instant::now() >= deadline {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(supply) = &intent.supply {
+            let signer: Id = hex::decode(&supply.signer_hex)
+                .map_err(|_| WalletError::Request)?
+                .try_into()
+                .map_err(|_| WalletError::Request)?;
+            let registry = view.nam_registry().map_err(history)?;
+            let purpose = if matches!(
+                supply.request,
+                crate::pndr_api::SupplyRequest::Register { .. }
+            ) {
+                if registry.admission_key() != signer {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                crate::NamAuthorityPurpose::Admission
+            } else {
+                let asset: Id = hex::decode(supply.request.asset_hex())
+                    .map_err(|_| WalletError::Request)?
+                    .try_into()
+                    .map_err(|_| WalletError::Request)?;
+                let record = registry.tokens().get(&asset).ok_or(WalletError::Request)?;
+                if record.issuer != signer
+                    || record.authority_nonce.checked_add(1) != Some(supply.nonce)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                crate::NamAuthorityPurpose::Issuer
+            };
+            intent.authority_seed = Some(self.store.nam_authority_seed(purpose, signer)?);
         }
         intent.signing_deadline = Some(deadline.min(policy_deadline));
         Ok(())
@@ -779,6 +1104,10 @@ impl WalletV2 {
             return Err(WalletError::Artifact);
         }
         let checked = verify_nam(view, &result.row.bytes)?;
+        view.nam_registry()
+            .map_err(history)?
+            .check(&checked.candidate)
+            .map_err(|_| WalletError::Request)?;
         let root = checked.body().root.bytes();
         let request = self
             .store
@@ -787,9 +1116,9 @@ impl WalletV2 {
         let mut selected = intent.inputs.clone();
         selected.sort();
         if root != intent.anchor
-            || !view.accepted_root(&root).map_err(history)?
+            || (checked.body().kind.needs_proof() && !view.accepted_root(&root).map_err(history)?)
             || checked.identity() != result.row.tx
-            || !matches!(checked.body().kind, cec_nam::operation::Kind::Transfer)
+            || checked.body().kind != request.kind()?
             || checked.body().fee != request.fee
             || checked
                 .body()
@@ -1042,10 +1371,14 @@ impl WalletV2 {
             return Err(WalletError::TerminalOperation);
         }
         let payment = verify_nam(view, &row.bytes)?;
+        view.nam_registry()
+            .map_err(history)?
+            .check(&payment.candidate)
+            .map_err(|_| WalletError::Request)?;
         let root = payment.body().root.bytes();
-        if !view.accepted_root(&root).map_err(history)?
+        if payment.body().kind.needs_proof() && !view.accepted_root(&root).map_err(history)?
             || payment.identity() != row.tx
-            || !matches!(payment.body().kind, cec_nam::operation::Kind::Transfer)
+            || payment.body().kind != request.kind()?
         {
             return Err(WalletError::History);
         }
@@ -1139,6 +1472,20 @@ impl WalletV2 {
                 bytes.len() as u32,
                 c.generation(),
             ));
+        }
+        if obligation.outputs.len() != expected_frames.len()
+            || obligation
+                .outputs
+                .iter()
+                .zip(&expected_frames)
+                .enumerate()
+                .any(|(index, (binding, expected))| {
+                    usize::from(binding.index) != index
+                        || binding.scope != expected.0
+                        || binding.digest != expected.2
+                })
+        {
+            return Err(WalletError::RecoveryGuarded);
         }
         for (scope, role, digest, length, generation) in &expected_frames {
             if obligation
@@ -1287,9 +1634,10 @@ impl WalletV2 {
             return Err(WalletError::NotSynchronized);
         }
         let payment = verify_nam(view, &row.bytes)?;
-        if !view
-            .accepted_root(&payment.body().root.bytes())
-            .map_err(history)?
+        if (payment.body().kind.needs_proof()
+            && !view
+                .accepted_root(&payment.body().root.bytes())
+                .map_err(history)?)
             || payment.identity() != row.tx
             || payment
                 .body()
@@ -1318,14 +1666,40 @@ impl WalletV2 {
     }
 }
 
-fn verify_nam(
-    view: &VerifiedIncremental,
-    bytes: &[u8],
-) -> Result<cec_nam::proof::VerifiedOperation> {
-    cec_nam::proof::Verifier::new(
-        view.network_descriptor().nam_context().clone(),
-        view.network_descriptor().nam_artifacts(),
-    )
-    .and_then(|verifier| verifier.verify(bytes))
-    .map_err(|_| WalletError::Crypto)
+struct CheckedOwnerOperation {
+    candidate: cec_nam::operation::Candidate,
+    identity: Id,
+}
+impl CheckedOwnerOperation {
+    fn body(&self) -> &cec_nam::operation::Body {
+        &self.candidate.body
+    }
+    fn identity(&self) -> Id {
+        self.identity
+    }
+}
+fn verify_nam(view: &VerifiedIncremental, bytes: &[u8]) -> Result<CheckedOwnerOperation> {
+    let candidate =
+        cec_nam::operation::Candidate::decode(bytes).map_err(|_| WalletError::Crypto)?;
+    if candidate.body.context != *view.network_descriptor().nam_context() {
+        return Err(WalletError::Network);
+    }
+    if candidate.body.kind.needs_proof() {
+        cec_nam::proof::Verifier::new(
+            view.network_descriptor().nam_context().clone(),
+            view.network_descriptor().nam_artifacts(),
+        )
+        .and_then(|verifier| verifier.verify(bytes))
+        .map_err(|_| WalletError::Crypto)?;
+    } else if !matches!(
+        candidate.body.kind,
+        cec_nam::operation::Kind::Register { .. } | cec_nam::operation::Kind::Rotate { .. }
+    ) {
+        return Err(WalletError::Request);
+    }
+    let identity = candidate.identity().map_err(|_| WalletError::Crypto)?;
+    Ok(CheckedOwnerOperation {
+        candidate,
+        identity,
+    })
 }

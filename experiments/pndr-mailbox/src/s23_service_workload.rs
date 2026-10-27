@@ -1132,6 +1132,7 @@ struct RetainedRead {
 impl RetainedRead {
     fn scopes(&self) -> [ReadEvidenceScope<'_>; 4] {
         std::array::from_fn(|index| ReadEvidenceScope {
+            index,
             endpoint: &self.configs[index].listen_socket,
             catalog: &self.catalogs[index],
             metrics: &self.metrics,

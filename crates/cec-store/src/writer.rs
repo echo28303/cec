@@ -550,7 +550,9 @@ fn recovery_bounds(
     })
 }
 fn facts(p: &CheckedPayment) -> PaymentFacts {
+    let authority = cec_ledger::authority_claim(p);
     PaymentFacts {
+        authority,
         tx: *p.tx_id(),
         nullifiers: p.nullifiers().to_vec(),
         output_count: u8::try_from(p.commitments().len()).expect("verified output bound"),
@@ -643,6 +645,13 @@ fn ledger_records_reference_counted(
 ) -> Result<Vec<Record>, StoreError> {
     let l = &s.ledger;
     let mut out = ledger_head_records(l);
+    out.push(Record::new(
+        "tree_state",
+        b"nam/live-registry",
+        l.registry()
+            .encode()
+            .map_err(cec_ledger::LedgerError::Nam)?,
+    ));
     for (block, holding) in l.fee_holdings() {
         if previous.is_none_or(|p| p.fee_holding(block).is_none()) {
             out.push(fee_holding_record(holding));
@@ -806,7 +815,7 @@ fn swap_record(record: &cec_ledger::SwapRecord) -> Result<Record, StoreError> {
     Ok(Record::new("meta", key, record.encode()?))
 }
 fn ledger_head_records(l: &Ledger) -> Vec<Record> {
-    let mut head = vec![3];
+    let mut head = vec![4];
     head.extend(l.height().to_le_bytes());
     head.extend(l.state_hash());
     head.extend(l.root());
@@ -814,6 +823,7 @@ fn ledger_head_records(l: &Ledger) -> Vec<Record> {
     head.extend(l.history());
     head.extend(l.issued().to_le_bytes());
     head.extend(l.genesis_rights_digest());
+    head.extend(l.registry().digest().expect("validated current registry"));
     head.extend(l.collected_fees().to_le_bytes());
     head.extend(l.fee_digest());
     vec![
@@ -857,6 +867,13 @@ fn ledger_records(
     }
     let l = &s.ledger;
     let mut out = ledger_head_records(l);
+    out.push(Record::new(
+        "tree_state",
+        b"nam/live-registry",
+        l.registry()
+            .encode()
+            .map_err(cec_ledger::LedgerError::Nam)?,
+    ));
     if delta.is_some() {
         let block = l.block_context().engine_hash.ok_or(StoreError::Integrity)?;
         let holding = l.fee_holding(&block).ok_or(StoreError::Integrity)?;
@@ -1070,9 +1087,7 @@ impl State {
             || self.ledger.descriptor().recovery_v2_enabled()
     }
     fn vote_permitted(&self, phase: Phase, tx: Id) -> bool {
-        !self.integrity_halt
-            && !self.local.halted()
-            && (!self.recovery_enabled() || self.local.signing_permitted(phase, tx))
+        !self.integrity_halt && !self.local.halted() && self.local.signing_permitted(phase, tx)
     }
     fn retain_candidate(&mut self, payment: &CheckedPayment, rc: &[u8]) -> Result<(), StoreError> {
         if !self.ledger.descriptor().recovery_v2_enabled()
@@ -1189,9 +1204,6 @@ impl State {
     /// Only pending indexes are traversed: they are bounded by admission limits.
     /// Immutable intents, signatures and journal bytes remain untouched.
     fn retire_obsolete_pending(&mut self) {
-        if !self.recovery_enabled() {
-            return;
-        }
         let unsigned = self
             .unsigned_intents
             .iter()
@@ -1222,8 +1234,7 @@ impl State {
             .intents
             .iter()
             .filter(|key| {
-                !self.votes.contains_key(key)
-                    && (!self.recovery_enabled() || self.local.signing_permitted(key.0, key.1))
+                !self.votes.contains_key(key) && self.local.signing_permitted(key.0, key.1)
             })
             .copied()
             .collect::<OrdSet<_>>();
@@ -1231,9 +1242,7 @@ impl State {
             .outbox
             .iter()
             .filter(|(_, vote)| {
-                !vote.delivered
-                    && (!self.recovery_enabled()
-                        || self.local.signing_permitted(vote.vote.phase, vote.vote.tx))
+                !vote.delivered && self.local.signing_permitted(vote.vote.phase, vote.vote.tx)
             })
             .map(|(id, _)| *id)
             .collect::<OrdSet<_>>();
@@ -1242,7 +1251,7 @@ impl State {
             .iter()
             .filter(|key| {
                 self.votes.get(key).is_none_or(|vote| !vote.delivered)
-                    && (!self.recovery_enabled() || self.local.signing_permitted(key.0, key.1))
+                    && self.local.signing_permitted(key.0, key.1)
             })
             .count();
         assert_eq!(self.unsigned_intents, expected_unsigned);
@@ -1306,7 +1315,7 @@ impl State {
                     self.ledger.genesis_rights_bytes().to_vec(),
                 ));
                 records.extend([
-                    Record::new("meta", b"schema", b"CEC-STORE-NAM-3"),
+                    Record::new("meta", b"schema", b"CEC-STORE-NAM-4"),
                     Record::new("meta", b"network", self.ledger.context().network),
                     Record::new("meta", b"config", self.ledger.context().config),
                     Record::new("meta", b"profile", self.ledger.context().profile),
@@ -1456,8 +1465,7 @@ impl State {
                 if vote.signer != self.signer
                     || !self.intents.contains(&(vote.phase, vote.tx))
                     || self.votes.contains_key(&(vote.phase, vote.tx))
-                    || (self.recovery_enabled()
-                        && !self.local.signing_permitted(vote.phase, vote.tx))
+                    || !self.local.signing_permitted(vote.phase, vote.tx)
                 {
                     return Err(StoreError::Integrity);
                 }
@@ -1741,7 +1749,7 @@ impl State {
         }
         if matches!(
             event,
-            Event::Receipt(_) | Event::Activate { .. } | Event::Halt { .. }
+            Event::Publish { .. } | Event::Receipt(_) | Event::Activate { .. } | Event::Halt { .. }
         ) {
             self.retire_obsolete_pending();
         }
@@ -2211,7 +2219,7 @@ impl Inner {
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
             return Ok(VoteOutcome::SafetyHalt);
         }
-        if self.state.recovery_enabled() && !self.state.local.signing_permitted(phase, tx) {
+        if !self.state.local.signing_permitted(phase, tx) {
             return Err(StoreError::Core(cec_core::Error::CertifiedConflict));
         }
         if let Some(old) = self.state.votes.get(&(phase, tx)).cloned() {
@@ -3524,8 +3532,7 @@ impl DurableWriter {
                 });
             };
             if g.state.ledger.applied().contains_key(tx)
-                || (g.state.recovery_enabled()
-                    && !g.state.local.signing_permitted(Phase::Publish, *tx))
+                || !g.state.local.signing_permitted(Phase::Publish, *tx)
                 || !g.store.variants("receipts", tx, 1)?.is_empty()
             {
                 last = Some(*tx);
@@ -3593,6 +3600,7 @@ mod record_scaling_tests {
     fn synthetic_facts(index: u64) -> PaymentFacts {
         let index = index.to_le_bytes();
         PaymentFacts {
+            authority: None,
             tx: codec::digest(b"CEC-P1-SYNTHETIC-PRIVATE-TX", &[&index]),
             output_count: 2,
             nullifiers: vec![
@@ -3802,3 +3810,228 @@ mod recovery_v2_tests;
 #[cfg(test)]
 #[path = "swap_durability_tests.rs"]
 mod swap_durability_tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod authority_signing_tests {
+    use super::*;
+    use cec_core::{certificate::Certificate, cj};
+    use cec_nam::{
+        genesis::{self, Genesis, Trust},
+        note::FieldBytes,
+        operation::{Body, Candidate, Kind},
+        proof::Artifacts,
+        registry::GenesisConfig,
+        supply::{self, Allocation, Bootstrap, NativeSupply, SupplyPolicy},
+    };
+    use libp2p_identity::Keypair;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::DirBuilderExt, time::SystemTime};
+
+    #[test]
+    #[ignore = "genuine current artifacts, real authority certificates and durable signing/reopen"]
+    fn authority_supersession_retires_saved_unsigned_and_signed_votes() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-s08-authority-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let artifacts = Arc::new(Artifacts::derive().unwrap());
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[41; 32]);
+        let policy = cec_nam::fees::ResourcePolicy {
+            weights: cec_nam::fees::ResourceUsage {
+                public_bytes: 1,
+                decode_items: 1,
+                monetary_proofs: 1,
+                auth_signatures: 1,
+                state_queries: 1,
+                nullifier_writes: 1,
+                output_appends: 1,
+            },
+            max_public_bytes: 1048576,
+            max_work: 2000000,
+        };
+        let bootstrap = Bootstrap {
+            network: [9; 32],
+            native_precision: 0,
+            admission_key: issuer.verifying_key().to_bytes(),
+        }
+        .encode()
+        .unwrap();
+        let native = NativeSupply {
+            precision: 0,
+            genesis_issued: supply::GENESIS_CEC,
+            future_issued: 0,
+            burned: 0,
+            eligible_rewards: 0,
+        };
+        let registry = supply::encode_registry(&native, &[]).unwrap();
+        let mut one = [0; 32];
+        one[0] = 1;
+        let allocations = supply::encode_allocations(&[Allocation {
+            ordinal: 0,
+            asset: [0; 32],
+            owner: FieldBytes::new(one).unwrap(),
+            amount: supply::GENESIS_CEC as u64,
+        }])
+        .unwrap();
+        let bytes = genesis::build(
+            &GenesisConfig {
+                bootstrap: &bootstrap,
+                registry: &registry,
+                allocations: &allocations,
+            },
+            artifacts.identity(),
+            policy.id().unwrap(),
+        )
+        .unwrap();
+        let trust = Trust {
+            artifact: genesis::artifact_identity(&bytes),
+            proof: artifacts.identity(),
+            policy: policy.id().unwrap(),
+        };
+        let genesis = Genesis::authenticate(&bytes, &trust).unwrap();
+        let crypto = NativeCrypto::new();
+        for signed in [false, true] {
+            let config = WriterConfig {
+                database: root.join(format!("db-{signed}")),
+                identity: root.join(format!("identity-{signed}")),
+            };
+            let identity = ProvisionedIdentity::provision(&config.identity).unwrap();
+            let roster=(0..4u8).map(|i|json!({"cec_public_key_hex":hex::encode(if i==3 {identity.public_key()} else {ed25519_dalek::SigningKey::from_bytes(&[i+1;32]).verifying_key().to_bytes()}),"comet_public_key_hex":hex::encode(ed25519_dalek::SigningKey::from_bytes(&[i+5;32]).verifying_key().to_bytes()),"transport_peer_id":Keypair::ed25519_from_bytes([i+21;32]).unwrap().public().to_peer_id().to_string()})).collect::<Vec<_>>();
+            let descriptor=cj::encode(&json!({"schema_version":"cec-network-nam-v1","genesis_artifact":hex::encode(trust.artifact),"profile_id":hex::encode(artifacts.identity()),"roster":roster,"consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},"resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":1048576,"max_work":"2000000"}})).unwrap();
+            let mut initial = Ledger::initialize_nam(
+                &crypto,
+                artifacts.clone(),
+                &descriptor,
+                &bytes,
+                &cec_ledger::InitializationTrust {
+                    genesis: trust,
+                    descriptor: cec_ledger::descriptor_digest(&descriptor),
+                },
+            )
+            .unwrap();
+            let nodes=initial.descriptor().members().iter().enumerate().map(|(i,m)| { let port=20000+i*10;json!({"cec_public_key_hex":hex::encode(m.cec_public_key),"comet_public_key_hex":hex::encode(m.comet_public_key),"transport_peer_id":m.transport_peer_id.to_string(),"engine_node_id":hex::encode([i as u8+1;20]),"api_address":format!("127.0.0.1:{}",port),"abci_address":format!("127.0.0.1:{}",port+1),"engine_rpc":format!("127.0.0.1:{}",port+2),"engine_p2p_address":format!("127.0.0.1:{}",port+3),"transport_address":format!("/ip4/127.0.0.1/tcp/{}",port+4),"engine_config_path":root.join(format!("config-{i}")),"engine_config_sha256_hex":hex::encode([i as u8+1;32])}) }).collect::<Vec<_>>();
+            let permit=cj::encode(&json!({"schema_version":"cec-nam-local-network-authorization-v1","run_id":"00000000000000000000000000000008","network_id_hex":hex::encode(initial.context().network),"config_hash_hex":hex::encode(initial.context().config),"genesis_hash_hex":hex::encode(initial.genesis_hash()),"engine_genesis_sha256_hex":hex::encode([99;32]),"proof_profile_id_hex":hex::encode(artifacts.identity()),"genesis_artifact_hex":hex::encode(trust.artifact),"resource_policy_id_hex":hex::encode(policy.id().unwrap()),"descriptor_id_hex":hex::encode(cec_ledger::descriptor_digest(&descriptor)),"nodes":nodes})).unwrap();
+            initial.authorize_pndr_local(&permit, [99; 32]).unwrap();
+            assert!(initial.descriptor().network_admission_allowed());
+            let candidate = |new_issuer| {
+                let mut c = Candidate {
+                    body: Body {
+                        context: genesis.context().clone(),
+                        root: FieldBytes::new([0; 32]).unwrap(),
+                        nullifiers: vec![],
+                        outputs: vec![],
+                        fee: 0,
+                        kind: Kind::Register {
+                            asset: [8; 32],
+                            precision: 0,
+                            policy: SupplyPolicy::LifetimeCap(100),
+                            issuer: new_issuer,
+                            nonce: 0,
+                        },
+                    },
+                    proof: vec![],
+                    signature: None,
+                };
+                c.signature = Some(issuer.sign(&c.authorization_message().unwrap()).to_bytes());
+                c.encode().unwrap()
+            };
+            let a = candidate(issuer.verifying_key().to_bytes());
+            let b = candidate(
+                ed25519_dalek::SigningKey::from_bytes(&[42; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            );
+            let a_id = Candidate::decode(&a).unwrap().identity().unwrap();
+            let b_id = Candidate::decode(&b).unwrap().identity().unwrap();
+            let mut writer =
+                DurableWriter::create_nam(config.clone(), identity, initial.clone()).unwrap();
+            if signed {
+                assert!(matches!(writer.reserve(&a).unwrap(), VoteOutcome::Vote(_)));
+            } else {
+                writer.inject(crate::tests::Fault {
+                    point: crate::tests::Point::BeforeSign,
+                    action: crate::tests::Action::Error,
+                    occurrence: 1,
+                    seen: 0,
+                });
+                assert!(writer.reserve(&a).is_err());
+            }
+            let saved = writer
+                .lock()
+                .unwrap()
+                .store
+                .get("reserve_votes", &a_id)
+                .unwrap()
+                .unwrap();
+            drop(writer);
+            writer = DurableWriter::open_nam(config.clone(), initial.clone()).unwrap();
+            let votes = (0..3u8)
+                .map(|i| Vote {
+                    phase: Phase::Reserve,
+                    tx: b_id,
+                    signer: i as u32,
+                    signature: ed25519_dalek::SigningKey::from_bytes(&[i + 1; 32])
+                        .sign(&initial.context().statement(Phase::Reserve, b_id))
+                        .to_bytes(),
+                })
+                .collect::<Vec<_>>();
+            let rc = Certificate::collect(
+                &initial.context(),
+                initial.descriptor().roster(),
+                Phase::Reserve,
+                b_id,
+                &votes,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            assert!(matches!(
+                writer.publish(&b, &rc).unwrap(),
+                VoteOutcome::Vote(_)
+            ));
+            assert!(
+                writer
+                    .pending_votes()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p.vote.tx != a_id)
+            );
+            drop(writer);
+            writer = DurableWriter::open_nam(config, initial.clone()).unwrap();
+            let before = writer.status().unwrap().durable_sequence;
+            assert!(
+                writer
+                    .resume_pending_votes()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p.vote.tx != a_id)
+            );
+            assert_eq!(writer.status().unwrap().durable_sequence, before);
+            assert!(writer.reserve(&a).is_err());
+            let guard = writer.lock().unwrap();
+            assert_eq!(
+                guard.store.get("reserve_votes", &a_id).unwrap().unwrap(),
+                saved
+            );
+            assert_eq!(
+                guard.state.votes.contains_key(&(Phase::Reserve, a_id)),
+                signed
+            );
+            assert!(
+                !guard
+                    .state
+                    .unsigned_intents
+                    .contains(&(Phase::Reserve, a_id))
+            );
+            assert!(!guard.state.vote_permitted(Phase::Reserve, a_id));
+            drop(guard);
+            drop(writer);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

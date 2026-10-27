@@ -674,7 +674,7 @@ impl WalletV2 {
         sender: &CheckedReceivingPolicy,
         now: u64,
     ) -> Result<()> {
-        if recipients.is_empty() || recipients.len() > cec_nam::note::OUTPUTS {
+        if recipients.len() > cec_nam::note::OUTPUTS {
             return Err(WalletError::Request);
         }
         let mut unique = std::collections::BTreeMap::<Id, &CheckedReceivingPolicy>::new();

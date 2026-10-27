@@ -3404,8 +3404,29 @@ mod tests {
         // These bytes exercise descriptor framing/binding only; they do not
         // authenticate genesis or establish monetary rights.
         let genesis_rights = b"NAM-GENESIS-RIGHTS1-synthetic-structural-only";
+        let native = cec_nam::supply::NativeSupply {
+            precision: 0,
+            genesis_issued: cec_nam::supply::GENESIS_CEC,
+            future_issued: 0,
+            burned: 0,
+            eligible_rewards: 0,
+        };
+        // Structural current registry only, authenticated here by its exact
+        // codec/digest. No note or live authority is inferred from this fixture.
+        let mut registry_bytes = b"NAM-LIVE1".to_vec();
+        registry_bytes.extend([1; 128]);
+        // RFC8032 public test vector; no signer/dependency or secret is needed.
+        registry_bytes.extend(
+            hex::decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+                .unwrap(),
+        );
+        let records = cec_nam::supply::encode_registry(&native, &[]).unwrap();
+        registry_bytes.extend((records.len() as u32).to_le_bytes());
+        registry_bytes.extend(records);
+        registry_bytes.extend(0u16.to_le_bytes());
+        let registry = cec_nam::registry::Registry::decode(&registry_bytes).unwrap();
         record.paged_descriptor = cec_core::cj::encode(&serde_json::json!({
-            "schema":"cec-paged-ledger-nam-v2","nam_genesis":hex::encode(b"NAMI2-synthetic-structural-only"),
+            "schema":"cec-paged-ledger-nam-v3","registry":hex::encode(&registry_bytes),"registry_digest":hex::encode(registry.digest().unwrap()),"nam_genesis":hex::encode(b"NAMI2-synthetic-structural-only"),
             "genesis_rights":hex::encode(genesis_rights),
             "genesis_rights_digest":hex::encode(cec_nam::genesis_partition::state_digest(genesis_rights)),
             "context":{"network":hex::encode(record.context.network),"config":hex::encode(record.context.config),"profile":hex::encode(record.context.profile)},

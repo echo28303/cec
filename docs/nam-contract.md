@@ -1,6 +1,6 @@
 # Current NAM construction and contract
 
-This is the maintained S02–S04 boundary for subsequent NAM slices. Canonical
+This is the maintained current NAM monetary and runtime contract. Canonical
 types and encodings live in [`cec-nam`](../crates/cec-nam/src/lib.rs); this
 document states their meaning and enforcement owner. NAM admission remains disabled. Decoding,
 native hash computation, a signature check, proof verification and current
@@ -166,7 +166,10 @@ tokens and `None` for issuer-managed tokens; neither result authorizes minting.
 Rotation preserves policy, any cap, all counters and replay protection. There
 is no policy conversion on rotation or fallback. The canonical enum codec
 in `supply.rs` has only these two cases; this is not an issuer hook framework.
-Live registration/mint remains disabled pending production integration.
+Runtime registration, mint, issuer-held burn and rotation use the common current
+ledger and durable writer. Default network admission remains disabled; the
+selected isolated NAM development fixture requires its checked permit. DPoS
+partition admission remains disabled independently of that permit.
 
 For both token policies, the issuer can burn only issuer-held or returned
 notes whose spending authority it possesses. Ordinary holders have no direct
@@ -180,10 +183,10 @@ redemption, reserve backing or external collateral transfer.
 | Operation | Authority and positive-value source | Current-state obligation / owner |
 | --- | --- | --- |
 | Register | Development-team admission signature over exact candidate authorization, including the selected supply policy; token ID cannot be native | S03 reducer checks current context/key, uniqueness, policy/precision and canonical initial nonce zero; S05 joins common-ledger application; no mint implied |
-| Mint | Current registered token issuer signature; declared issuance is the only allowed extra output value | S08 resolves current key/nonce and checked policy-specific supply accounting; S08 must bind public mint asset/amount to committed notes |
-| Burn | Issuer-held/returned notes only, actual spending-secret knowledge and current issuer authorization; declared public burn delta plus outputs/fee exactly accounts for inputs | S08 must extend the owned-note relation with the selected deficit and issuer binding, then check finalized spend eligibility before atomic counter effects; no direct ordinary-holder burn, cap replenishment or seizure |
+| Mint | Current registered token issuer signature; declared issuance is the only allowed extra output value | Current reducer checks issuer/nonce and policy-specific counters; joined proof binds public asset/delta to the exact ordered committed notes |
+| Burn | Issuer-held/returned notes only, actual spending-secret knowledge and current issuer authorization; declared public burn delta plus outputs/fee exactly accounts for inputs | Joined proof enforces the exact deficit and real spending authority; current issuer/nonce and finalized spend checks join atomic counter/note/fee effects; no holder-only burn, cap replenishment or seizure |
 | Rotate | Current issuer signature covers new issuer and next nonce | S08 preserves supply policy, any cap and all counters, and rejects old-key/nonce replay after rotation |
-| Native reward | Reserved protocol authority and authenticated eligible-block context, never token issuer/admission authority | DPoS defines eligibility/distribution; S05/S08 validate exact amount/index and future cap |
+| Native reward | Reserved protocol authority and authenticated eligible-block context, never token issuer/admission authority | DPoS owns eligibility/distribution; current NAM receipt/dispatch refuses this unfinished path |
 | Ordinary / contribution | Each payer proves knowledge of their own consumed notes' spending secrets and the kind-specific relation; sponsorship needs no target-owner authority | S04 proves independent funding, CEC-only contribution/change and conservation; S05 enforces anchors, nullifiers and capacity; shared fee integration enforces fee conditions |
 
 Registration, issuer signing, note spending and native protocol issuance are
@@ -198,8 +201,8 @@ mint/native reward is admitted against its separate authenticated authority;
 ordinary and burn/change outputs can only carry a positive value inherited
 from admitted inputs through per-asset conservation. Conditional contributions
 spend admitted CEC only. Zero dummy slots are never notes. Thus every possible
-positive source has admission checked where value originates. S05/S08 must
-integrate all authorized value-entry branches before enabling them; conservation
+positive source has admission checked where value originates. Only implemented joined value-entry branches may be admitted; unfinished native
+reward/contribution paths remain refused. Conservation
 alone without the positive-source rules is insufficient. An arbitrary unbacked zero label
 cannot become a positive output.
 
@@ -249,21 +252,57 @@ resetting any issuer, policy, supply or nonce. A prior signature result conveys
 no reusable state bypass. Control shape requires zero fee and no note effects;
 registration neither funds/collects a fee nor implicitly mints money.
 
-`Registry::tokens()` exposes current issuer/policy/counters immutably for
-S05/S08. There is no mint, burn, rotation or native reward mutator. In particular,
-the existing `Kind::Burn` is only syntax and currently contains no issuer
-signature/ownership binding: S08 must implement that selected enforcement
-before enabling burns. Neither an issuer key alone nor ordinary note ownership
-establishes the required issuer-held/returned spending authority.
+`Registry::tokens()` exposes current issuer/policy/counters immutably.
+`Registry::check(candidate)` validates current admission/issuer authority, the
+shared per-asset next nonce, immutable policy and checked cap/outstanding value.
+`Registry::apply(candidate, proof)` repeats those checks and requires exact opaque
+monetary proof evidence for mint/burn; a public counter or unrelated proof is
+insufficient. Registration/rotation have no monetary proof or note effects.
+The common evaluator stages this same reducer with actual note/spend/fee/outcome
+changes. No native-reward or conditional-contribution mutation is enabled.
 
-`Registry::encode_records()` reuses the existing sorted native/token codec.
-It omits context and admission operation identities and is not a full checkpoint
-codec. Focused tests round-trip the existing declaration codecs and reconstruct
-the entire reducer with the same ordered signed admissions, checking equal
-continuation and refusals. Durable checkpoint replay/recovery remains S05/S09.
-S05 can stage this reducer on proposed state and commit it in its one common
-ledger transition, without a separate registry database/service/tree or an
-openly constructible verified-effect token.
+`Registry::encode_records()` retains its narrower declaration purpose. Complete
+current `NAM-LIVE1` bytes also bind context, admission key and runtime registration
+identities. Their digest is mandatory in application state, paged head and the
+existing guarded atomic writer batch. Missing/corrupt current state refuses;
+reopen never reconstructs it from immutable genesis. Historical replay applies
+operations in historical order, including the issuer then valid. Exact settled
+byte retries resolve the authenticated prior outcome before current-key checks;
+conflicting bytes cannot reset counters, notes, fees or signing obligations.
+
+## Current supply and authority sequencing
+
+The one joined trusted monetary relation proves, for each full asset identity,
+`inputs + mint = outputs + burn + (fee for CEC only)`. Mint and burn have explicit
+mutually exclusive public modes, positive u128 deltas and two bounded 128-bit
+asset limbs. Existing positive u64 notes, ownership, membership, stable
+nullifiers, ordered commitments, active prefixes and duplicate-effect refusal
+remain constrained. Mint has no inputs or fee; no native/unrelated asset can
+enter its outputs. Burn keeps real spend authorization and exact CEC funding;
+a zero-fee full burn may have no output. No dummy note or ciphertext is created.
+
+The issuer signs the completed canonical body plus final monetary proof. Burn
+now carries the same next nonce as mint and rotation and requires that issuer
+signature in addition to note spending knowledge. Issuer keys and shielded
+spending secrets remain separate purpose-specific types. Issuer rotation changes
+no policy, cap, cumulative counters or existing holder note ownership. A return
+by a holder is an ordinary transfer and does not retire supply.
+
+Typed admission/issuer-sequence claims accompany real nullifiers through the
+same reservation, publication and durable signing path. Registration claims an
+asset; mint/burn/rotation share `(asset, nonce)`. Conflicting claims cannot receive
+contradictory local promises. A valid competing certificate follows the existing
+certificate/safety-halt rules, never a preference for a newer key. Obsolete
+pending signatures are suppressed across restart while history remains retained.
+Timeout and proposal rejection do not release a binding obligation.
+
+Dependent controls must finalize before their successor is admitted: admission
+checks committed current state, so unsupported same-block dependencies refuse
+before any promise. The canonical proposal fold still uses evolving registry
+state and rejects same-nonce/cap/rotation races atomically. All supply, notes,
+spends, outcomes and CEC fee holding share one durable transition. Register,
+mint and rotate currently require fee0; their future atomic CEC-funding
+extension is an S10 dependency, not a permanent exemption. See nam-fees.md.
 
 S04 consumes `AllocationState::{bootstrap,native,tokens,allocations}` and the
 actual `Allocation` asset/ordinal/owner/amount records through
@@ -571,7 +610,7 @@ one atomic guarded commit. There is no debit or distribution API.
 
 The current depth-32 memory and persistent trees use the same NAM Poseidon
 relation as S04. `NAMTREE1`/`NAMTD001`, `CECPAY03`, current NAM state descriptors
-and `cec-paged-ledger-nam-v2` descriptors / `CEC-STORE-NAM-3` replay records refuse
+and `cec-paged-ledger-nam-v3` descriptors / `CEC-STORE-NAM-4` replay records refuse
 displaced formats. The canonical state hash, paged head and guarded writer
 commit the exact protected-rights state; reopen revalidates its equality to
 authenticated initialization. Ordinary transfers preserve those rights.

@@ -55,10 +55,11 @@ relation and one trusted verifier for transfer, contribution, mint and burn.
 Each such candidate therefore counts one instance of that same monetary proof
 class, including a no-input mint or no-output burn. A signature and canonical
 bytes still count on supply/control operations with fee0. This is finite
-development accounting, not calibration of the changed relation. Complete live
-registry/conflict-state work must be counted by the common evaluator when
-the S08 runtime join is implemented; cryptographic verification alone enables
-no supply admission. Contribution and native-reward dispatch remain refused.
+development accounting, not calibration of the changed relation. The common evaluator counts the shared current-registry read/write and digest
+work with its checkpoint state work, plus the candidate-local asset query and
+real note/outcome effects. This describes required public work; fresh checks at
+separate enforcing boundaries remain necessary. Cryptographic verification
+alone enables no supply admission. Contribution and native-reward dispatch remain refused.
 
 The owner explicitly selected: **"Anyone can add to the fee to increase the
 total transaction fee, making it more attractive to validators"**. Therefore
@@ -307,7 +308,8 @@ enforcement of contribution funding ownership, or native payment. Existing S01
 fee variants remain constraint-only evidence; no fee-variant real proof is
 inferred. S04 owns production relations/artifacts; S05 owns ledger/core/state
 transitions; S06-S09 own current owner/private/recovery paths; S10 owns the
-full conditional fee and economics join. No live NAM admission is enabled.
+full conditional fee and economics join. Default NAM network admission remains
+disabled; the isolated checked development fixture is separately authorized.
 
 Simplification: one immutable offer, one fee module, one existing outbox and
 one conserved holding path; no separate fee wallet, extra spending signature,

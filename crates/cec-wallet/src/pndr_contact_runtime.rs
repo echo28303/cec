@@ -274,13 +274,27 @@ impl ContactRuntime {
         request_id: Option<String>,
         now: u64,
     ) -> Result<(Quote, Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
-        if !(Command::Quote {
-            legs: legs.to_vec(),
-            fee,
-            memo: memo.into(),
-            request_id: request_id.clone(),
-        })
-        .valid()
+        self.delivery_with_policies(wallet, view, legs, fee, memo, request_id, now, false)
+    }
+    fn delivery_with_policies(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        legs: &[PaymentLeg],
+        fee: u64,
+        memo: &str,
+        request_id: Option<String>,
+        now: u64,
+        supply: bool,
+    ) -> Result<(Quote, Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
+        if !(supply && legs.is_empty() && memo.is_empty() && request_id.is_none())
+            && !(Command::Quote {
+                legs: legs.to_vec(),
+                fee,
+                memo: memo.into(),
+                request_id: request_id.clone(),
+            })
+            .valid()
         {
             return Err(WalletError::Request);
         }
@@ -303,9 +317,8 @@ impl ContactRuntime {
             let asset = id(&leg.asset_hex)?;
             if asset != cec_nam::note::NATIVE
                 && !view
-                    .network_descriptor()
-                    .nam_genesis()
-                    .registry()
+                    .nam_registry()
+                    .map_err(|_| WalletError::History)?
                     .tokens()
                     .contains_key(&asset)
             {
@@ -413,7 +426,7 @@ impl ContactRuntime {
         now: u64,
     ) -> Result<u64> {
         self.check_accepted_operation(wallet, operation)?;
-        let quote = &operation.quote;
+        let quote = operation.payment_quote()?;
         let leg = quote
             .legs
             .first()
@@ -448,7 +461,7 @@ impl ContactRuntime {
     ) -> Result<(WorkflowOperation, bool)> {
         let command = id(command_id)?;
         if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
-            if old.quote != *quote {
+            if old.payment_quote()? != quote {
                 return Err(WalletError::Request);
             }
             return Ok((old, false));
@@ -463,6 +476,119 @@ impl ContactRuntime {
         wallet
             .store
             .pndr_workflow_confirm(command, quote, hash.finalize().into())
+    }
+    pub(crate) fn supply_authority(
+        &self,
+        view: &VerifiedIncremental,
+        request: &SupplyRequest,
+    ) -> Result<(String, u64)> {
+        if !request.valid() {
+            return Err(WalletError::Request);
+        }
+        let registry = view.nam_registry().map_err(|_| WalletError::History)?;
+        let asset = id(request.asset_hex())?;
+        if matches!(request, SupplyRequest::Register { .. }) {
+            if registry.tokens().contains_key(&asset) {
+                return Err(WalletError::Request);
+            }
+            return Ok((hex::encode(registry.admission_key()), 0));
+        }
+        let record = registry.tokens().get(&asset).ok_or(WalletError::Request)?;
+        match request {
+            SupplyRequest::Mint { .. } => record
+                .check_mint_amount(request.amount().ok_or(WalletError::Arithmetic)?)
+                .map_err(|_| WalletError::Request)?,
+            SupplyRequest::Burn { amount, .. }
+                if *amount > record.outstanding().map_err(|_| WalletError::History)? =>
+            {
+                return Err(WalletError::Request);
+            }
+            _ => (),
+        }
+        Ok((
+            hex::encode(record.issuer),
+            record.next_nonce().map_err(|_| WalletError::Arithmetic)?,
+        ))
+    }
+    /// The command approves exact public terms. The actor separately requires its purpose-bound private key.
+    pub(crate) fn confirm_supply(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        command_id: &str,
+        request: &SupplyRequest,
+        now: u64,
+    ) -> Result<(WorkflowOperation, bool)> {
+        let command = id(command_id)?;
+        if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
+            if old.supply().is_none_or(|s| s.request != *request) {
+                return Err(WalletError::Request);
+            }
+            return Ok((old, false));
+        }
+        let (signer_hex, nonce) = self.supply_authority(view, request)?;
+        let (delivery, _, _) = self.delivery_with_policies(
+            wallet,
+            view,
+            &request.payments(),
+            request.fee(),
+            "",
+            None,
+            now,
+            true,
+        )?;
+        let approval = SupplyApproval {
+            request: request.clone(),
+            signer_hex,
+            nonce,
+            delivery,
+        };
+        if !approval.valid() {
+            return Err(WalletError::Artifact);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-PNDR-NAM-SUPPLY-COMMAND\x01");
+        hash.update(self.context.network);
+        hash.update(self.context.genesis);
+        hash.update(self.own_root);
+        hash.update(command);
+        wallet
+            .store
+            .pndr_workflow_confirm_supply(command, &approval, hash.finalize().into())
+    }
+    pub(crate) fn supply_policies(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        approval: &SupplyApproval,
+        now: u64,
+    ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
+        if !approval.valid() || digest_quote(&approval.delivery)? != approval.delivery.quote_id {
+            return Err(WalletError::Artifact);
+        }
+        let (signer, nonce) = self.supply_authority(view, &approval.request)?;
+        if signer != approval.signer_hex || nonce != approval.nonce {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (mut current, recipients, sender) = self.delivery_with_policies(
+            wallet,
+            view,
+            &approval.request.payments(),
+            approval.request.fee(),
+            "",
+            None,
+            now,
+            true,
+        )?;
+        if approval.delivery.valid_until > current.valid_until {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        current.valid_until = approval.delivery.valid_until;
+        current.quote_id = digest_quote(&current)?;
+        if current != approval.delivery {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok((recipients, sender))
     }
     pub(crate) fn begin_confirmed(
         &self,
@@ -490,7 +616,7 @@ impl ContactRuntime {
         // The quote's initial-admission expiry was checked before this exact
         // operation became durable. Current policy/request validity still runs.
         let (recipients, sender) = self
-            .revalidate_current_policy(wallet, view, &operation.quote, now)
+            .revalidate_current_policy(wallet, view, operation.payment_quote()?, now)
             .inspect_err(|_error| {
                 #[cfg(test)]
                 eprintln!("PNDR_PREPARE stage=CURRENT_APPROVAL_POLICIES class={_error}");
@@ -498,7 +624,7 @@ impl ContactRuntime {
         let request = crate::NamPaymentRequest {
             network: self.context.network,
             legs: operation
-                .quote
+                .payment_quote()?
                 .legs
                 .iter()
                 .zip(&recipients)
@@ -515,7 +641,7 @@ impl ContactRuntime {
                     #[cfg(test)]
                     eprintln!("PNDR_PREPARE stage=APPROVED_PAYMENT_LEGS class={_error}");
                 })?,
-            fee: operation.quote.fee,
+            fee: operation.payment_quote()?.fee,
         };
         if wallet
             .store
@@ -534,7 +660,7 @@ impl ContactRuntime {
                     &recipients,
                     &sender,
                     now,
-                    &payment_memo(&operation.quote)?,
+                    &payment_memo(operation.payment_quote()?)?,
                 )
                 .map(PndrBegin::Proof);
         }
@@ -545,7 +671,7 @@ impl ContactRuntime {
             &recipients,
             &sender,
             now,
-            &payment_memo(&operation.quote)?,
+            &payment_memo(operation.payment_quote()?)?,
         )
     }
     /// A continuation cannot admit a quote or create an operation. The selected
@@ -560,7 +686,7 @@ impl ContactRuntime {
             .store
             .pndr_workflow_operation(&id(command_id)?)?
             .ok_or(WalletError::UnknownOperation)?;
-        let quote = &operation.quote;
+        let quote = operation.delivery();
         if digest_quote(quote)? != quote.quote_id
             || quote.network_hex != hex::encode(self.context.network)
             || quote.config_hex != hex::encode(self.context.config)
@@ -619,9 +745,10 @@ impl ContactRuntime {
             command_id: Some(hex::encode(operation.command)),
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: outbox.map(|o| hex::encode(o.tx)),
-            legs: operation.quote.payments(),
-            fee: Some(operation.quote.fee),
-            request_id: operation.quote.request_id.clone(),
+            legs: operation.delivery().payments(),
+            supply: operation.supply().map(|s| s.request.clone()),
+            fee: Some(operation.delivery().fee),
+            request_id: operation.delivery().request_id.clone(),
             financial,
             delivery: if protected {
                 DeliveryState::Protected

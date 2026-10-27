@@ -440,7 +440,10 @@ fn catalog_capability(
     let (objects_limit, bytes_limit) = match capacity {
         Capacity::Legacy => (64, 1_048_576),
         Capacity::S18LabV1 => (256, 17 * 1_048_576),
-        Capacity::S28LocalV1 => (4096, 4u64 * 1024 * 1024 * 1024),
+        Capacity::S28LocalV1 => (
+            cec_core::pndr_publication::S28Local::NAMESPACE_OBJECTS,
+            cec_core::pndr_publication::S28Local::NAMESPACE_BYTES,
+        ),
     };
     if limits.object == 0
         || limits.object as usize > capacity.max_object()
@@ -1103,15 +1106,16 @@ mod tests {
     fn s28_discovery_authenticates_finite_read_grant_and_refuses_old_profile() {
         use cec_core::pndr_publication::{Capacity, S28Local};
         let object = S28Local::MAX_OBJECT_BYTES as u32;
-        let bytes = 4u64 * 1024 * 1024 * 1024;
-        let (raw, mut pair, contexts) = s28_discovery_fixture(object, bytes, 4096);
+        let bytes = S28Local::NAMESPACE_BYTES;
+        let objects = S28Local::NAMESPACE_OBJECTS;
+        let (raw, mut pair, contexts) = s28_discovery_fixture(object, bytes, objects);
         assert!(discovery_original(&raw, &pair, &contexts, 0).is_ok());
         pair.capacity = Capacity::S18LabV1;
         assert!(discovery_original(&raw, &pair, &contexts, 0).is_err());
         for (object, bytes, objects) in [
-            (object + 1, bytes, 4096),
-            (object, bytes + 1, 4096),
-            (object, bytes, 4097),
+            (object + 1, bytes, objects),
+            (object, bytes + 1, objects),
+            (object, bytes, objects + 1),
         ] {
             let (raw, pair, contexts) = s28_discovery_fixture(object, bytes, objects);
             assert!(discovery_original(&raw, &pair, &contexts, 0).is_err());

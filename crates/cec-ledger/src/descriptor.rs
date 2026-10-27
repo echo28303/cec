@@ -302,7 +302,14 @@ impl NetworkDescriptor {
     pub fn payment_id(&self, bytes: &[u8]) -> Result<Id> {
         let c = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
         if c.body.context != *self.nam_context()
-            || !matches!(c.body.kind, cec_nam::operation::Kind::Transfer)
+            || !matches!(
+                c.body.kind,
+                cec_nam::operation::Kind::Transfer
+                    | cec_nam::operation::Kind::Register { .. }
+                    | cec_nam::operation::Kind::Mint { .. }
+                    | cec_nam::operation::Kind::Burn { .. }
+                    | cec_nam::operation::Kind::Rotate { .. }
+            )
         {
             return Err(LedgerError::UnsupportedKind);
         }

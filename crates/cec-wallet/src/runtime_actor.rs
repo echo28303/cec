@@ -2374,6 +2374,7 @@ mod late_read_tests {
             command_id: Some(command.clone()),
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: Some("22".repeat(32)),
+            supply: None,
             legs: vec![PaymentLeg {
                 root_hex: "33".repeat(32),
                 asset_hex: "aa".repeat(32),

@@ -83,8 +83,8 @@ impl Fixture {
             [1; 32],
             namespace,
             Limits {
-                objects: 4096,
-                bytes: 4 * 1024 * 1024 * 1024,
+                objects: crate::publication::wire::S28Local::NAMESPACE_OBJECTS,
+                bytes: crate::publication::wire::S28Local::NAMESPACE_BYTES,
             },
             grants,
             policy.clone(),

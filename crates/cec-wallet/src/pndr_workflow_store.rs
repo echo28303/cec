@@ -2,7 +2,7 @@
 //! These rows retain trust events, exact confirmations and replay associations;
 //! they never establish monetary finality, recipient retrieval or spendability.
 use super::*;
-use crate::pndr_api::Quote;
+use crate::pndr_api::{Quote, SupplyApproval};
 use cec_crypto::pndr_contacts::{PaymentRequestBody, RequestContext, SignedPaymentRequest};
 
 const CONTACT: &[u8] = b"s25-contact/";
@@ -32,8 +32,45 @@ pub(crate) struct TrustedContact {
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkflowOperation {
     pub command: [u8; 16],
-    pub quote: Quote,
+    pub intent: WorkflowIntent,
     pub native_command: Id,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "approval",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(crate) enum WorkflowIntent {
+    Payment(Quote),
+    Supply(SupplyApproval),
+}
+impl WorkflowOperation {
+    pub(crate) fn delivery(&self) -> &Quote {
+        match &self.intent {
+            WorkflowIntent::Payment(q) => q,
+            WorkflowIntent::Supply(s) => &s.delivery,
+        }
+    }
+    pub(crate) fn payment_quote(&self) -> Result<&Quote> {
+        match &self.intent {
+            WorkflowIntent::Payment(q) => Ok(q),
+            _ => Err(WalletError::Request),
+        }
+    }
+    pub(crate) fn supply(&self) -> Option<&SupplyApproval> {
+        match &self.intent {
+            WorkflowIntent::Supply(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub(crate) fn valid(&self) -> bool {
+        match &self.intent {
+            WorkflowIntent::Payment(q) => q.valid(),
+            WorkflowIntent::Supply(s) => s.valid(),
+        }
+    }
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,6 +241,16 @@ fn request_matches_quote(request: &WorkflowRequest, quote: &Quote) -> Result<()>
     }
     Ok(())
 }
+fn supply_sequence_key(approval: &SupplyApproval) -> Result<Vec<u8>> {
+    let mut k = b"p/nam-authority-sequence/".to_vec();
+    let asset: Id = hex::decode(approval.request.asset_hex())
+        .map_err(|_| WalletError::Artifact)?
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
+    k.extend(asset);
+    k.extend(approval.nonce.to_le_bytes());
+    Ok(k)
+}
 impl WalletStore {
     fn workflow_context(&self) -> Result<RequestContext> {
         let binding = self
@@ -226,11 +273,11 @@ impl WalletStore {
         Ok(request)
     }
     fn check_workflow_operation(&self, operation: &WorkflowOperation) -> Result<()> {
-        if !operation.quote.valid() || operation.native_command == [0; 32] {
+        if !operation.valid() || operation.native_command == [0; 32] {
             return Err(WalletError::Artifact);
         }
         let context = self.workflow_context()?;
-        let q = &operation.quote;
+        let q = operation.delivery();
         if q.network_hex != hex::encode(context.network)
             || q.config_hex != hex::encode(context.config)
             || q.profile_hex != hex::encode(context.profile)
@@ -304,14 +351,20 @@ impl WalletStore {
             }
             self.check_workflow_operation(value)?;
             self.check_workflow_retained(value)?;
+            if let Some(approval) = value.supply() {
+                let selected: Id = self.required(&supply_sequence_key(approval)?)?;
+                if selected != value.native_command {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
             let selected: [u8; 16] =
                 self.required(current_key(NATIVE, &value.native_command)?.as_bytes())?;
             if selected != *command {
                 return Err(WalletError::Artifact);
             }
             self.check_workflow_retained(&selected)?;
-            if value.quote.request_id.is_some() {
-                let request = self.workflow_request_for_quote(&value.quote)?;
+            if value.delivery().request_id.is_some() {
+                let request = self.workflow_request_for_quote(value.payment_quote()?)?;
                 if request.disposition != (RequestDisposition::Approved { command: *command }) {
                     return Err(WalletError::Artifact);
                 }
@@ -383,7 +436,7 @@ impl WalletStore {
         self.ensure_committed()?;
         let value = WorkflowOperation {
             command,
-            quote: quote.clone(),
+            intent: WorkflowIntent::Payment(quote.clone()),
             native_command,
         };
         self.check_workflow_operation(&value)?;
@@ -426,6 +479,59 @@ impl WalletStore {
                 &request,
             )?;
         }
+        put(&mut batch, command_key(OPERATION, &command)?, &value)?;
+        put(&mut batch, current_key(NATIVE, &native_command)?, &command)?;
+        self.commit(batch)?;
+        Ok((value, true))
+    }
+    /// Supply uses the same command mapping, immutable retained audit and proof-dispatch history.
+    pub(crate) fn pndr_workflow_confirm_supply(
+        &mut self,
+        command: [u8; 16],
+        approval: &SupplyApproval,
+        native_command: Id,
+    ) -> Result<(WorkflowOperation, bool)> {
+        self.ensure_committed()?;
+        let value = WorkflowOperation {
+            command,
+            intent: WorkflowIntent::Supply(approval.clone()),
+            native_command,
+        };
+        self.check_workflow_operation(&value)?;
+        if let Some(old) = self.pndr_workflow_operation(&command)? {
+            if old != value {
+                return Err(WalletError::Request);
+            }
+            return Ok((old, false));
+        }
+        if self
+            .engine
+            .read(command_key(CREATION, &command)?.as_bytes())?
+            .is_some()
+            || self
+                .engine
+                .read(current_key(NATIVE, &native_command)?.as_bytes())?
+                .is_some()
+        {
+            return Err(WalletError::Request);
+        }
+        for leg in &approval.delivery.legs {
+            let root: Id = hex::decode(&leg.payment.root_hex)
+                .map_err(|_| WalletError::Request)?
+                .try_into()
+                .map_err(|_| WalletError::Request)?;
+            if self.pndr_workflow_contact(&root)?.is_none() {
+                return Err(WalletError::Request);
+            }
+        }
+        // A selected per-asset sequence never becomes available merely because
+        // this actor restarted or the earlier command has an uncertain reply.
+        let sequence_key = supply_sequence_key(approval)?;
+        if self.engine.read(&sequence_key)?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut batch = self.batch();
+        batch.retained(sequence_key, &native_command)?;
         put(&mut batch, command_key(OPERATION, &command)?, &value)?;
         put(&mut batch, current_key(NATIVE, &native_command)?, &command)?;
         self.commit(batch)?;
@@ -1241,7 +1347,7 @@ impl WalletStore {
                             let operation = self
                                 .pndr_workflow_operation(&command)?
                                 .ok_or(WalletError::Artifact)?;
-                            request_matches_quote(&value, &operation.quote)?;
+                            request_matches_quote(&value, operation.payment_quote()?)?;
                         }
                     } else if kind == REQUEST_IDS {
                         let value: RequestIndex = decode(&raw)?;

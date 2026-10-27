@@ -121,7 +121,16 @@ pub(super) fn native_inventory(
     statements: &[(u64, w::Statement)],
     objects: &[NativeObjectMap; 2],
 ) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
-    l::need(!statements.is_empty() && statements.len() <= 64 && pair.capacity == current.capacity)?;
+    l::need(
+        !statements.is_empty()
+            && statements.len()
+                <= if pair.capacity == w::Capacity::S28LocalV1 {
+                    w::S28Local::MAX_PUBLICATIONS
+                } else {
+                    64
+                }
+            && pair.capacity == current.capacity,
+    )?;
     let entries = statements
         .iter()
         .map(|(revision, statement)| NativeHistoryEntry {
@@ -480,15 +489,13 @@ pub(super) fn domain(
                             == if small {
                                 3 * 65536
                             } else {
-                                [384 * 1048576, 3u64 * 1024 * 1048576, 640 * 1048576][index]
+                                w::S28Local::PUT_BYTES[index]
                             }
                         && grant.max_objects
                             == if small {
                                 3
-                            } else if index == 2 {
-                                128
                             } else {
-                                4096
+                                w::S28Local::PUT_OBJECTS[index]
                             },
                 )?;
             }
@@ -508,9 +515,14 @@ pub(super) fn domain(
                         == if small {
                             3 * 65536
                         } else {
-                            4u64 * 1024 * 1024 * 1024
+                            w::S28Local::NAMESPACE_BYTES
                         }
-                    && read.max_objects == if small { 3 } else { 4096 },
+                    && read.max_objects
+                        == if small {
+                            3
+                        } else {
+                            w::S28Local::NAMESPACE_OBJECTS
+                        },
             )?;
             small
         } else {
@@ -527,16 +539,12 @@ pub(super) fn domain(
         l::need(
             *original.catalog.pin().public_key() == expected
                 && l::original_capacity(&original) == super::current_local::capacity(root)
-                && original.puts.iter().all(|put| {
+                && original.puts.iter().enumerate().all(|(index, put)| {
                     put.grant().max_objects
                         == if delivery {
                             l::delivery_object_allowance(root)
                         } else if l::is_s28_capacity_path(root) {
-                            if put.grant().max_objects == 128 {
-                                128
-                            } else {
-                                4096
-                            }
+                            w::S28Local::PUT_OBJECTS[index]
                         } else if put.grant().max_objects == 16 {
                             16
                         } else {

@@ -277,6 +277,7 @@ mod projection_tests {
         let mut item = api::ActivityItem {
             activity_id: format!("outgoing:{}", "11".repeat(16)),
             direction: api::ActivityDirection::Outgoing,
+            supply: None,
             command_id: Some("11".repeat(16)),
             sender_identity: api::SenderIdentity::Unverified,
             transaction_id_hex: Some("22".repeat(32)),
@@ -682,6 +683,7 @@ impl PndrOwnerBackend {
         let item = api::ActivityItem {
             activity_id: format!("incoming:{}", hex::encode(nf)),
             direction: api::ActivityDirection::Incoming,
+            supply: None,
             command_id: None,
             sender_identity: api::SenderIdentity::Unverified,
             transaction_id_hex: Some(hex::encode(note.origin)),
@@ -1019,6 +1021,52 @@ impl PndrOwnerBackend {
                         )?;
                         self.response(ResponseStatus::Observed, Response::Quote { quote }, None)
                     }
+                    Command::Supply {
+                        command_id,
+                        request,
+                    } => {
+                        let id = local(&command_id)?;
+                        self.check_payment_lane(id)?;
+                        if self.wallet.store.pndr_workflow_operation(&id)?.is_none() {
+                            let (signer, _) =
+                                self.contact.supply_authority(&self.view, &request)?;
+                            let purpose = if matches!(request, api::SupplyRequest::Register { .. })
+                            {
+                                crate::NamAuthorityPurpose::Admission
+                            } else {
+                                crate::NamAuthorityPurpose::Issuer
+                            };
+                            drop(
+                                self.wallet
+                                    .store
+                                    .nam_authority_seed(purpose, full_id(&signer)?)?,
+                            );
+                            self.wallet
+                                .pndr_preflight_supply_funding(&mut self.view, &request)?;
+                        }
+                        let (operation, _) = self.contact.confirm_supply(
+                            &mut self.wallet,
+                            &self.view,
+                            &command_id,
+                            &request,
+                            now,
+                        )?;
+                        let approval = operation.supply().ok_or(WalletError::Artifact)?;
+                        let signer = full_id(&approval.signer_hex)?;
+                        let purpose = if matches!(request, api::SupplyRequest::Register { .. }) {
+                            crate::NamAuthorityPurpose::Admission
+                        } else {
+                            crate::NamAuthorityPurpose::Issuer
+                        };
+                        drop(self.wallet.store.nam_authority_seed(purpose, signer)?);
+                        let status = self.queue_accepted_operation(&operation)?;
+                        let item = self.activity(&operation)?;
+                        self.response(
+                            status,
+                            Response::Operation { operation: item },
+                            Some(command_id),
+                        )
+                    }
                     Command::Confirm { command_id, quote } => {
                         let id = local(&command_id)?;
                         self.check_payment_lane(id)?;
@@ -1125,9 +1173,8 @@ impl PndrOwnerBackend {
                         if asset != cec_nam::note::NATIVE
                             && !self
                                 .view
-                                .network_descriptor()
-                                .nam_genesis()
-                                .registry()
+                                .nam_registry()
+                                .map_err(|_| WalletError::History)?
                                 .tokens()
                                 .contains_key(&asset)
                         {
@@ -1460,12 +1507,30 @@ impl Backend for PndrOwnerBackend {
                     return Err(WalletError::RecoveryGuarded);
                 }
                 if pending.phase == Phase::Begin {
-                    match self.contact.begin_confirmed(
-                        &mut self.wallet,
-                        &mut self.view,
-                        &pending.operation,
-                        self.services.trusted_now()?,
-                    )? {
+                    let now = self.services.trusted_now()?;
+                    let begun = if let Some(approval) = pending.operation.supply() {
+                        let (recipients, sender) = self.contact.supply_policies(
+                            &mut self.wallet,
+                            &self.view,
+                            approval,
+                            now,
+                        )?;
+                        self.wallet.pndr_begin_supply(
+                            &mut self.view,
+                            &pending.operation,
+                            &recipients,
+                            &sender,
+                            now,
+                        )?
+                    } else {
+                        self.contact.begin_confirmed(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &pending.operation,
+                            now,
+                        )?
+                    };
+                    match begun {
                         PndrBegin::Proof(intent) => {
                             pending.intent = Some(intent);
                             pending.phase = Phase::ProofReady;
@@ -1502,7 +1567,7 @@ impl Backend for PndrOwnerBackend {
                     .iter()
                     .map(|l| l.recipient.until)
                     .fold(creation.sender_until, u64::min);
-                if pending.operation.quote.request_id.is_some() {
+                if pending.operation.delivery().request_id.is_some() {
                     valid_until = valid_until.min(self.contact.accepted_request_expiry(
                         &mut self.wallet,
                         &pending.operation,

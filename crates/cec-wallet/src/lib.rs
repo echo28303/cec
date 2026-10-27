@@ -76,6 +76,14 @@ pub mod current_wallet;
 pub mod wallet_setup;
 pub use current_wallet::{CurrentWallet, EscrowPreparation, EscrowSubmission};
 
+/// Distinct private signing purposes; neither grants note spending authority.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamAuthorityPurpose {
+    Admission,
+    Issuer,
+}
+
 use cec_core::Id;
 pub use cec_core::recovery::OperationStatus;
 use orchard::{

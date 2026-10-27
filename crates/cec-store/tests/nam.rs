@@ -6,7 +6,7 @@ use cec_core::{
     cj,
     wire::{Phase, Reader, put_bytes},
 };
-use cec_crypto::{CheckedPayment, CryptoError, NativeCrypto};
+use cec_crypto::{CryptoError, NativeCrypto};
 use cec_ledger::{
     BlockContext, FeeHolding, InitializationTrust, Ledger,
     paged_state::{PagedLedger, PagedStateDescriptor},
@@ -290,6 +290,10 @@ fn assert_same(memory: &Ledger, paged: &mut PagedLedger) {
     assert_eq!(memory.tree_size(), paged.tree_size());
     assert_eq!(memory.collected_fees(), paged.collected_fees());
     assert_eq!(memory.context(), paged.context());
+    assert_eq!(
+        memory.registry().encode().unwrap(),
+        paged.registry().unwrap().encode().unwrap()
+    );
     assert_eq!(memory.genesis_rights_bytes(), paged.genesis_rights_bytes());
     assert_eq!(
         memory.genesis_rights_digest(),
@@ -1267,18 +1271,25 @@ fn genuine_genesis_many_note_fees_atomicity_reopen_and_replay() {
     memory.verify_payment(&crypto, &mixed_bytes).unwrap();
     assert_eq!(crypto.verification_stats().hits, cold.hits + 1);
     assert!(matches!(
-        crypto.verify_nam_payment(&mixed_bytes, f.genesis.context(), f.artifacts.clone(), &[]),
+        crypto.verify_nam_operation(
+            &mixed_bytes,
+            f.genesis.context(),
+            f.artifacts.clone(),
+            &[],
+            memory.registry()
+        ),
         Err(CryptoError::UnknownAnchor)
     ));
     let mut wrong_context = f.genesis.context().clone();
     wrong_context.policy[0] ^= 1;
     assert!(
         crypto
-            .verify_nam_payment(
+            .verify_nam_operation(
                 &mixed_bytes,
                 &wrong_context,
                 f.artifacts.clone(),
-                &[memory.root()]
+                &[memory.root()],
+                memory.registry(),
             )
             .is_err()
     );
@@ -1653,7 +1664,6 @@ fn genuine_genesis_many_note_fees_atomicity_reopen_and_replay() {
         .verify(&contribution)
         .unwrap();
     assert!(matches!(verified.body().kind, Kind::FeeContribution { .. }));
-    assert!(CheckedPayment::try_from(verified).is_err());
     assert!(memory.verify_payment(&crypto, &contribution).is_err());
     let contribution_status = writer.status().unwrap();
     let contribution_votes = writer.pending_votes().unwrap();
@@ -1761,4 +1771,412 @@ fn genuine_genesis_many_note_fees_atomicity_reopen_and_replay() {
     println!(
         "NAM S05 genuine core PASS: installed genesis -> 3-input/7-output mixed fee7 -> appended output4 token-only fee0; memory/paged/durable-writer/reopen/replay exact; native signing remains closed, certified receipt retention/restart collects0; durable stage/restart/activate/postcommit restart/retry exact; atomic rejection/publication refusal/stale retry/conditional refusal; distribution NOT_IMPLEMENTED"
     );
+}
+
+#[test]
+#[ignore = "genuine S08 supply proofs and common memory/paged/durable composition"]
+fn genuine_supply_registry_notes_fees_reopen_and_replay() {
+    if i1_stage_child() {
+        unreachable!();
+    }
+    let directory = Directory::new();
+    let config = WriterConfig {
+        database: directory.0.join("db"),
+        identity: directory.0.join("identity"),
+    };
+    let identity = ProvisionedIdentity::provision(&config.identity).unwrap();
+    let f = Fixture::new(identity.public_key());
+    let crypto = NativeCrypto::new();
+    let mut memory = f.ledger(&crypto);
+    let rights = memory.genesis_rights_bytes().to_vec();
+    let rights_digest = memory.genesis_rights_digest();
+    let mut paged = PagedLedger::import_genesis(&directory.0.join("pages"), &memory).unwrap();
+    let mut writer =
+        DurableWriter::create_nam(config.clone(), identity, f.ledger(&crypto)).unwrap();
+    let issuer = SigningKey::from_bytes(&[41; 32]);
+    let next_issuer = SigningKey::from_bytes(&[42; 32]);
+    let sign = |mut c: Candidate, key: &SigningKey| {
+        c.signature = Some(key.sign(&c.authorization_message().unwrap()).to_bytes());
+        c.encode().unwrap()
+    };
+    let control = |kind| Candidate {
+        body: cec_nam::operation::Body {
+            context: f.genesis.context().clone(),
+            root: field(0),
+            nullifiers: vec![],
+            outputs: vec![],
+            fee: 0,
+            kind,
+        },
+        proof: vec![],
+        signature: None,
+    };
+    let c = [3; 32];
+    let d = [4; 32];
+    let mut history = Vec::new();
+    let mut apply = |bytes: Vec<u8>,
+                     memory: &mut Ledger,
+                     paged: &mut PagedLedger,
+                     writer: &mut DurableWriter| {
+        let height = memory.height() + 1;
+        let framed = entry(memory, &bytes);
+        let prepared = memory
+            .prepare_with_context(&crypto, block(height), &[framed.clone()])
+            .unwrap();
+        let pp = paged
+            .prepare_with_context(&crypto, block(height), &[framed.clone()])
+            .unwrap();
+        assert_eq!(prepared.state_hash(), pp.state_hash());
+        let record = writer
+            .stage_checkpoint(prepared.clone(), block(height).engine_hash.unwrap())
+            .unwrap();
+        assert_eq!(writer.snapshot().unwrap().height(), height - 1);
+        writer.commit_checkpoint(height, record.input_hash).unwrap();
+        memory.activate(&prepared).unwrap();
+        paged.activate(&pp).unwrap();
+        assert_same(memory, paged);
+        assert_same(&writer.snapshot().unwrap(), paged);
+        assert_eq!(memory.genesis_rights_bytes(), rights);
+        assert_eq!(memory.genesis_rights_digest(), rights_digest);
+        assert_eq!(
+            memory.verify_payment(&crypto, &bytes).unwrap().bytes(),
+            bytes
+        ); // exact old-key/nonce retry
+        history.push(framed);
+    };
+    for (asset, policy) in [
+        (c, SupplyPolicy::LifetimeCap(100)),
+        (d, SupplyPolicy::IssuerManaged),
+    ] {
+        let registration = sign(
+            control(Kind::Register {
+                asset,
+                precision: 0,
+                policy,
+                issuer: issuer.verifying_key().to_bytes(),
+                nonce: 0,
+            }),
+            &issuer,
+        );
+        let conflict = sign(
+            control(Kind::Register {
+                asset,
+                precision: 0,
+                policy,
+                issuer: next_issuer.verifying_key().to_bytes(),
+                nonce: 0,
+            }),
+            &issuer,
+        );
+        let mut pair = vec![registration.clone(), conflict];
+        pair.sort_by_key(|b| Candidate::decode(b).unwrap().identity().unwrap());
+        let pair = pair.iter().map(|b| entry(&memory, b)).collect::<Vec<_>>();
+        assert!(
+            memory
+                .prepare_with_context(&crypto, block(memory.height() + 1), &pair)
+                .is_err()
+        );
+        assert!(
+            paged
+                .prepare_with_context(&crypto, block(memory.height() + 1), &pair)
+                .is_err()
+        );
+        apply(registration, &mut memory, &mut paged, &mut writer);
+    }
+    assert_eq!(memory.tree_size(), 8);
+    let c80 = output(c, 80, 11);
+    let mint_c = sign(
+        f.prover
+            .mint(
+                f.genesis.context(),
+                FieldBytes::new(memory.root()).unwrap(),
+                c,
+                80,
+                1,
+                &[c80.clone()],
+            )
+            .unwrap(),
+        &issuer,
+    );
+    let competing_mint = sign(
+        f.prover
+            .mint(
+                f.genesis.context(),
+                FieldBytes::new(memory.root()).unwrap(),
+                c,
+                80,
+                1,
+                &[output(c, 80, 77)],
+            )
+            .unwrap(),
+        &issuer,
+    );
+    let mut same_nonce = vec![mint_c.clone(), competing_mint];
+    same_nonce.sort_by_key(|b| Candidate::decode(b).unwrap().identity().unwrap());
+    let same_nonce = same_nonce
+        .iter()
+        .map(|b| entry(&memory, b))
+        .collect::<Vec<_>>();
+    let prior_hash = memory.state_hash();
+    assert!(
+        memory
+            .prepare_with_context(&crypto, block(3), &same_nonce)
+            .is_err()
+    );
+    assert!(
+        paged
+            .prepare_with_context(&crypto, block(3), &same_nonce)
+            .is_err()
+    );
+    assert!(
+        writer
+            .prepare_checkpoint_with_context(block(3), &same_nonce, block(3).engine_hash.unwrap())
+            .is_err()
+    );
+    assert_eq!(memory.state_hash(), prior_hash);
+    assert_eq!(writer.snapshot().unwrap().state_hash(), prior_hash);
+    let racing_rotation = sign(
+        control(Kind::Rotate {
+            asset: c,
+            new_issuer: next_issuer.verifying_key().to_bytes(),
+            nonce: 1,
+        }),
+        &issuer,
+    );
+    let mut race = vec![mint_c.clone(), racing_rotation];
+    race.sort_by_key(|b| Candidate::decode(b).unwrap().identity().unwrap());
+    let race = race.iter().map(|b| entry(&memory, b)).collect::<Vec<_>>();
+    assert!(
+        memory
+            .prepare_with_context(&crypto, block(3), &race)
+            .is_err()
+    );
+    assert!(
+        paged
+            .prepare_with_context(&crypto, block(3), &race)
+            .is_err()
+    );
+    apply(mint_c.clone(), &mut memory, &mut paged, &mut writer);
+    let d80 = output(d, 80, 11);
+    apply(
+        sign(
+            f.prover
+                .mint(
+                    f.genesis.context(),
+                    FieldBytes::new(memory.root()).unwrap(),
+                    d,
+                    80,
+                    1,
+                    &[d80.clone()],
+                )
+                .unwrap(),
+            &issuer,
+        ),
+        &mut memory,
+        &mut paged,
+        &mut writer,
+    );
+    let c60 = output(c, 60, 11);
+    let native_change = output(NATIVE, 993, 11);
+    let c_spend = SpendWitness::new(
+        c80,
+        field(11).field(),
+        memory.tree().nam_witness(8).unwrap(),
+    )
+    .unwrap();
+    let mut inputs = installed_spends(&memory, &f.genesis, &[0]);
+    inputs.push(c_spend);
+    let burn_c = sign(
+        f.prover
+            .burn(
+                f.genesis.context(),
+                c,
+                20,
+                2,
+                inputs,
+                &[c60.clone(), native_change],
+                7,
+            )
+            .unwrap(),
+        &issuer,
+    );
+    apply(burn_c, &mut memory, &mut paged, &mut writer);
+    let d60 = output(d, 60, 11);
+    let d_spend = SpendWitness::new(
+        d80,
+        field(11).field(),
+        memory.tree().nam_witness(9).unwrap(),
+    )
+    .unwrap();
+    apply(
+        sign(
+            f.prover
+                .burn(f.genesis.context(), d, 20, 2, vec![d_spend], &[d60], 0)
+                .unwrap(),
+            &issuer,
+        ),
+        &mut memory,
+        &mut paged,
+        &mut writer,
+    );
+    let token = &memory.registry().tokens()[&c];
+    assert_eq!(
+        (
+            token.lifetime_issued,
+            token.burned,
+            token.outstanding().unwrap(),
+            token.remaining().unwrap()
+        ),
+        (80, 20, 60, Some(20))
+    );
+    // Correct new issuer signature is not enough to appoint itself.
+    let rotate = control(Kind::Rotate {
+        asset: c,
+        new_issuer: next_issuer.verifying_key().to_bytes(),
+        nonce: 3,
+    });
+    assert!(
+        memory
+            .verify_payment(&crypto, &sign(rotate.clone(), &next_issuer))
+            .is_err()
+    );
+    apply(sign(rotate, &issuer), &mut memory, &mut paged, &mut writer);
+    let mut over_cap = Candidate::decode(&mint_c).unwrap();
+    over_cap.body.root = FieldBytes::new(memory.root()).unwrap();
+    over_cap.body.kind = Kind::Mint {
+        asset: c,
+        amount: 21,
+        nonce: 4,
+    };
+    over_cap.signature = Some(
+        next_issuer
+            .sign(&over_cap.authorization_message().unwrap())
+            .to_bytes(),
+    );
+    assert_eq!(
+        memory.registry().check(&over_cap),
+        Err(cec_nam::Reject::Bounds)
+    );
+    // This is a current-state cap refusal, not a proof-verifier claim.
+    let c20 = output(c, 20, 77);
+    let final_c = f
+        .prover
+        .mint(
+            f.genesis.context(),
+            FieldBytes::new(memory.root()).unwrap(),
+            c,
+            20,
+            4,
+            &[c20.clone()],
+        )
+        .unwrap();
+    assert!(
+        memory
+            .verify_payment(&crypto, &sign(final_c.clone(), &issuer))
+            .is_err()
+    );
+    apply(
+        sign(final_c, &next_issuer),
+        &mut memory,
+        &mut paged,
+        &mut writer,
+    );
+    apply(
+        sign(
+            f.prover
+                .mint(
+                    f.genesis.context(),
+                    FieldBytes::new(memory.root()).unwrap(),
+                    d,
+                    50,
+                    3,
+                    &[output(d, 50, 77)],
+                )
+                .unwrap(),
+            &issuer,
+        ),
+        &mut memory,
+        &mut paged,
+        &mut writer,
+    );
+    assert_eq!(
+        (
+            memory.registry().tokens()[&c].lifetime_issued,
+            memory.registry().tokens()[&c].burned
+        ),
+        (100, 20)
+    );
+    assert_eq!(
+        (
+            memory.registry().tokens()[&d].lifetime_issued,
+            memory.registry().tokens()[&d].burned,
+            memory.registry().tokens()[&d].outstanding().unwrap()
+        ),
+        (130, 20, 110)
+    );
+    let mut exhausted = over_cap;
+    exhausted.body.kind = Kind::Mint {
+        asset: c,
+        amount: 1,
+        nonce: 5,
+    };
+    exhausted.signature = Some(
+        next_issuer
+            .sign(&exhausted.authorization_message().unwrap())
+            .to_bytes(),
+    );
+    assert_eq!(
+        memory.registry().check(&exhausted),
+        Err(cec_nam::Reject::Bounds)
+    );
+    assert_eq!(memory.collected_fees(), 7);
+    // A genuine zero-output full burn passes both materializations, without a dummy note.
+    let witness = SpendWitness::new(
+        c20,
+        field(77).field(),
+        memory.tree().nam_witness(13).unwrap(),
+    )
+    .unwrap();
+    let full = sign(
+        f.prover
+            .burn(f.genesis.context(), c, 20, 5, vec![witness], &[], 0)
+            .unwrap(),
+        &next_issuer,
+    );
+    let tree_size = memory.tree_size();
+    apply(full, &mut memory, &mut paged, &mut writer);
+    assert_eq!(memory.tree_size(), tree_size);
+    assert_eq!(memory.registry().tokens()[&c].burned, 40);
+    // Missing or corrupted mandatory live registry is a current-state error.
+    let head = paged.descriptor();
+    let mut v: serde_json::Value = serde_json::from_slice(&head.encode().unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("registry");
+    assert!(PagedStateDescriptor::decode(&cj::encode(&v).unwrap()).is_err());
+    let mut v: serde_json::Value = serde_json::from_slice(&head.encode().unwrap()).unwrap();
+    v["registry"] = json!("00");
+    assert!(PagedStateDescriptor::decode(&cj::encode(&v).unwrap()).is_err());
+    drop(writer);
+    writer = DurableWriter::open_nam(config, f.ledger(&crypto)).unwrap();
+    drop(paged);
+    let mut paged = f.reopen(&directory, &head);
+    assert_same(&memory, &mut paged);
+    assert_same(&writer.snapshot().unwrap(), &mut paged);
+    // Historical old-key mint retry must survive reopen without a new signature.
+    assert_eq!(
+        writer
+            .snapshot()
+            .unwrap()
+            .verify_payment(&crypto, &mint_c)
+            .unwrap()
+            .bytes(),
+        mint_c
+    );
+    let mut replay = f.ledger(&crypto);
+    for (i, framed) in history.iter().enumerate() {
+        let p = replay
+            .prepare_with_context(&crypto, block(i as u64 + 1), &[framed.clone()])
+            .unwrap();
+        replay.activate(&p).unwrap();
+    }
+    assert_same(&replay, &mut paged);
 }

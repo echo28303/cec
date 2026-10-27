@@ -30,6 +30,10 @@ pub enum Command {
         command_id: String,
         quote: Quote,
     },
+    Supply {
+        command_id: String,
+        request: SupplyRequest,
+    },
     /// Explicitly continue an already authenticated, accepted payment.
     Continue {
         command_id: String,
@@ -98,6 +102,7 @@ impl Command {
     pub fn command_id(&self) -> Option<&str> {
         match self {
             Self::Confirm { command_id, .. }
+            | Self::Supply { command_id, .. }
             | Self::Continue { command_id }
             | Self::CreateRequest { command_id, .. }
             | Self::Query { command_id } => Some(command_id),
@@ -138,6 +143,10 @@ impl Command {
                     && (request_id.is_none() || legs.len() == 1)
             }
             Self::Confirm { command_id, quote } => hex_id(command_id, 32) && quote.valid(),
+            Self::Supply {
+                command_id,
+                request,
+            } => hex_id(command_id, 32) && request.valid(),
             Self::Query { command_id } | Self::Continue { command_id } => hex_id(command_id, 32),
             Self::Activity { after, limit } => {
                 *limit > 0
@@ -167,6 +176,174 @@ impl Command {
             }
             Self::Discover { limit } => *limit > 0 && *limit <= MAX_ACTIVITY,
         }
+    }
+}
+
+/// Public operation terms only. Signing keys remain purpose-bound private owner data.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SupplyPolicy {
+    LifetimeCap {
+        #[serde(with = "atomic_supply")]
+        cap: u128,
+    },
+    IssuerManaged,
+}
+impl SupplyPolicy {
+    pub fn to_native(&self) -> cec_nam::supply::SupplyPolicy {
+        match self {
+            Self::LifetimeCap { cap } => cec_nam::supply::SupplyPolicy::LifetimeCap(*cap),
+            Self::IssuerManaged => cec_nam::supply::SupplyPolicy::IssuerManaged,
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SupplyRequest {
+    Register {
+        asset_hex: String,
+        precision: u8,
+        policy: SupplyPolicy,
+        issuer_hex: String,
+    },
+    Mint {
+        asset_hex: String,
+        legs: Vec<PaymentLeg>,
+    },
+    Burn {
+        asset_hex: String,
+        #[serde(with = "atomic_supply")]
+        amount: u128,
+        #[serde(with = "atomic_fee")]
+        fee: u64,
+    },
+    Rotate {
+        asset_hex: String,
+        new_issuer_hex: String,
+    },
+}
+impl SupplyRequest {
+    pub fn asset_hex(&self) -> &str {
+        match self {
+            Self::Register { asset_hex, .. }
+            | Self::Mint { asset_hex, .. }
+            | Self::Burn { asset_hex, .. }
+            | Self::Rotate { asset_hex, .. } => asset_hex,
+        }
+    }
+    pub fn payments(&self) -> Vec<PaymentLeg> {
+        match self {
+            Self::Mint { legs, .. } => legs.clone(),
+            _ => Vec::new(),
+        }
+    }
+    pub fn fee(&self) -> u64 {
+        match self {
+            Self::Burn { fee, .. } => *fee,
+            _ => 0,
+        }
+    }
+    pub fn amount(&self) -> Option<u128> {
+        match self {
+            Self::Mint { legs, .. } => legs
+                .iter()
+                .try_fold(0u128, |n, l| n.checked_add(u128::from(l.amount))),
+            Self::Burn { amount, .. } => Some(*amount),
+            _ => Some(0),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        if !hex_id(self.asset_hex(), 64) || self.asset_hex() == "00".repeat(32) {
+            return false;
+        }
+        let key_valid = |v: &String| {
+            hex_id(v, 64)
+                && hex::decode(v)
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .is_some_and(|b| cec_nam::supply::key(b).is_ok())
+        };
+        match self {
+            Self::Register {
+                precision,
+                policy,
+                issuer_hex,
+                ..
+            } => {
+                *precision <= cec_nam::supply::MAX_PRECISION
+                    && policy.to_native().validate().is_ok()
+                    && key_valid(issuer_hex)
+            }
+            Self::Mint { asset_hex, legs } => {
+                legs_valid(legs)
+                    && legs.iter().all(|l| l.asset_hex == *asset_hex)
+                    && self.amount().is_some_and(|n| n > 0)
+            }
+            Self::Burn { amount, .. } => *amount > 0,
+            Self::Rotate { new_issuer_hex, .. } => key_valid(new_issuer_hex),
+        }
+    }
+    pub(crate) fn kind(&self, nonce: u64) -> crate::Result<cec_nam::operation::Kind> {
+        if !self.valid() {
+            return Err(crate::WalletError::Request);
+        }
+        let id = |v: &str| {
+            hex::decode(v)
+                .map_err(|_| crate::WalletError::Request)?
+                .try_into()
+                .map_err(|_| crate::WalletError::Request)
+        };
+        let asset = id(self.asset_hex())?;
+        Ok(match self {
+            Self::Register {
+                precision,
+                policy,
+                issuer_hex,
+                ..
+            } => cec_nam::operation::Kind::Register {
+                asset,
+                precision: *precision,
+                policy: policy.to_native(),
+                issuer: id(issuer_hex)?,
+                nonce,
+            },
+            Self::Mint { .. } => cec_nam::operation::Kind::Mint {
+                asset,
+                amount: self.amount().ok_or(crate::WalletError::Arithmetic)?,
+                nonce,
+            },
+            Self::Burn { amount, .. } => cec_nam::operation::Kind::Burn {
+                asset,
+                amount: *amount,
+                nonce,
+            },
+            Self::Rotate { new_issuer_hex, .. } => cec_nam::operation::Kind::Rotate {
+                asset,
+                new_issuer: id(new_issuer_hex)?,
+                nonce,
+            },
+        })
+    }
+}
+/// Exact durable approval, including authenticated authority sequence and contact policies.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SupplyApproval {
+    pub request: SupplyRequest,
+    pub signer_hex: String,
+    pub nonce: u64,
+    pub delivery: Quote,
+}
+impl SupplyApproval {
+    pub(crate) fn valid(&self) -> bool {
+        self.request.valid()
+            && hex_id(&self.signer_hex, 64)
+            && self.delivery.valid_context()
+            && self.delivery.payments() == self.request.payments()
+            && self.delivery.fee == self.request.fee()
+            && self.delivery.memo.is_empty()
+            && self.delivery.request_id.is_none()
+            && (matches!(self.request, SupplyRequest::Register { .. }) == (self.nonce == 0))
     }
 }
 
@@ -247,6 +424,9 @@ impl Quote {
         debit_totals(&self.payments(), self.fee)
     }
     pub fn valid(&self) -> bool {
+        self.valid_context() && legs_valid(&self.payments()) && self.debits().is_some()
+    }
+    pub(crate) fn valid_context(&self) -> bool {
         [
             &self.quote_id,
             &self.sender_bundle_id_hex,
@@ -259,8 +439,8 @@ impl Quote {
         .iter()
         .all(|v| hex_id(v, 64))
             && self.sender_bundle_generation > 0
-            && legs_valid(&self.payments())
-            && self.debits().is_some()
+            && self.legs.len() <= cec_nam::note::OUTPUTS
+            && (self.legs.is_empty() || legs_valid(&self.payments()))
             && self.legs.iter().all(|l| {
                 hex_id(&l.bundle_id_hex, 64)
                     && hex_id(&l.policy_commitment_hex, 64)
@@ -379,6 +559,7 @@ pub struct ActivityItem {
     pub sender_identity: SenderIdentity,
     pub transaction_id_hex: Option<String>,
     pub legs: Vec<PaymentLeg>,
+    pub supply: Option<SupplyRequest>,
     #[serde(with = "optional_fee")]
     pub fee: Option<u64>,
     pub request_id: Option<String>,
@@ -421,8 +602,16 @@ impl ActivityItem {
                             | FinancialState::ReceivedSpent
                     )
             }
-        }) && legs_valid(&self.legs)
-            && (self.direction != ActivityDirection::Incoming || self.legs.len() == 1)
+        }) && match &self.supply {
+            Some(request) => {
+                self.direction == ActivityDirection::Outgoing
+                    && request.valid()
+                    && self.legs == request.payments()
+                    && self.fee == Some(request.fee())
+                    && self.request_id.is_none()
+            }
+            None => legs_valid(&self.legs),
+        } && (self.direction != ActivityDirection::Incoming || self.legs.len() == 1)
             && self
                 .transaction_id_hex
                 .as_ref()
@@ -522,9 +711,20 @@ impl Response {
                 ) => operation.command_id.as_ref() == Some(command_id),
                 (Self::Operation { operation }, Command::Confirm { command_id, quote }) => {
                     operation.command_id.as_ref() == Some(command_id)
+                        && operation.supply.is_none()
                         && operation.legs == quote.payments()
                         && operation.fee == Some(quote.fee)
                         && operation.request_id == quote.request_id
+                }
+                (
+                    Self::Operation { operation },
+                    Command::Supply {
+                        command_id,
+                        request,
+                    },
+                ) => {
+                    operation.command_id.as_ref() == Some(command_id)
+                        && operation.supply.as_ref() == Some(request)
                 }
                 (Self::Activity { items, .. }, Command::Activity { limit, .. }) => {
                     items.len() <= usize::from(*limit)
@@ -649,6 +849,7 @@ mod tests {
         let item = ActivityItem {
             activity_id: format!("incoming:{}", "12".repeat(32)),
             direction: ActivityDirection::Incoming,
+            supply: None,
             command_id: None,
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: Some("34".repeat(32)),
@@ -981,6 +1182,10 @@ enum CommandWire {
         command_id: String,
         quote: Quote,
     },
+    Supply {
+        command_id: String,
+        request: SupplyRequest,
+    },
     Continue {
         command_id: String,
     },
@@ -1039,6 +1244,13 @@ impl<'de> Deserialize<'de> for Command {
                 fee,
             },
             CommandWire::Confirm { command_id, quote } => Self::Confirm { command_id, quote },
+            CommandWire::Supply {
+                command_id,
+                request,
+            } => Self::Supply {
+                command_id,
+                request,
+            },
             CommandWire::Continue { command_id } => Self::Continue { command_id },
             CommandWire::Query { command_id } => Self::Query { command_id },
             CommandWire::Activity { after, limit } => Self::Activity { after, limit },
@@ -1106,5 +1318,94 @@ mod optional_fee {
                     .map_err(|e| serde::de::Error::custom(format!("{e:?}")))
             })
             .transpose()
+    }
+}
+
+mod atomic_supply {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        cec_nam::amount::Atomic::parse(&value)
+            .map(|n| n.0)
+            .map_err(|e| serde::de::Error::custom(format!("{e:?}")))
+    }
+}
+
+#[cfg(test)]
+mod supply_tests {
+    use super::*;
+    #[test]
+    fn supply_amount_edges_and_cross_asset_legs_refuse() {
+        let valid = r#"{"operation":"supply","command_id":"11111111111111111111111111111111","request":{"kind":"burn","asset_hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":"340282366920938463463374607431768211455","fee":"7"}}"#;
+        let parsed: Command = serde_json::from_str(valid).unwrap();
+        assert!(parsed.valid());
+        for bad in [
+            valid.replace(
+                "\"340282366920938463463374607431768211455\"",
+                "340282366920938463463374607431768211455",
+            ),
+            valid.replace(
+                "340282366920938463463374607431768211455",
+                "340282366920938463463374607431768211456",
+            ),
+            valid.replace("\"7\"", "\"07\""),
+        ] {
+            assert!(serde_json::from_str::<Command>(&bad).is_err());
+        }
+        let mut mint = SupplyRequest::Mint {
+            asset_hex: "aa".repeat(32),
+            legs: vec![PaymentLeg {
+                root_hex: "11".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: 80,
+            }],
+        };
+        assert!(mint.valid());
+        if let SupplyRequest::Mint { legs, .. } = &mut mint {
+            legs[0].asset_hex = "bb".repeat(32);
+        }
+        assert!(!mint.valid());
+        let native = SupplyRequest::Burn {
+            asset_hex: "00".repeat(32),
+            amount: 1,
+            fee: 0,
+        };
+        assert!(!native.valid());
+    }
+    #[test]
+    fn zero_output_supply_does_not_enable_empty_ordinary_approval() {
+        let quote = Quote {
+            quote_id: "11".repeat(32),
+            legs: Vec::new(),
+            sender_bundle_id_hex: "22".repeat(32),
+            sender_policy_commitment_hex: "33".repeat(32),
+            sender_bundle_generation: 1,
+            network_hex: "44".repeat(32),
+            config_hex: "55".repeat(32),
+            profile_hex: "66".repeat(32),
+            genesis_hex: "77".repeat(32),
+            fee: 7,
+            memo: String::new(),
+            request_id: None,
+            valid_until: 100,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        assert!(!quote.valid());
+        let mut approval = SupplyApproval {
+            request: SupplyRequest::Burn {
+                asset_hex: "aa".repeat(32),
+                amount: 20,
+                fee: 7,
+            },
+            signer_hex: "88".repeat(32),
+            nonce: 1,
+            delivery: quote,
+        };
+        assert!(approval.valid());
+        approval.delivery.fee = 0;
+        assert!(!approval.valid());
     }
 }

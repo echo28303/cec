@@ -62,9 +62,13 @@ fn fixture(policy: Policy) -> Result<(Temp, Store, Arc<TestClock>, FundedProvisi
     .collect();
     let metrics = Arc::new(Metrics::default());
     let limits = Limits {
-        objects: if current { 4096 } else { 64 },
+        objects: if current {
+            crate::publication::wire::S28Local::NAMESPACE_OBJECTS
+        } else {
+            64
+        },
         bytes: if current {
-            4 * 1024 * 1024 * 1024
+            crate::publication::wire::S28Local::NAMESPACE_BYTES
         } else {
             1048576
         },

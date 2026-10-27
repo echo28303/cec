@@ -290,6 +290,63 @@ fn routed_native_uploads(driver: &Driver) -> Result<[Upload; 2]> {
     Ok(native)
 }
 
+/// The all-zero transport selector denotes Sender, never a receiving route.
+/// It selects only the command's real sender objects plus retained native history.
+fn with_sender<T>(
+    driver: &mut Driver,
+    command: Option<p::Id>,
+    action: impl FnOnce(&mut Driver) -> Result<T>,
+) -> Result<T> {
+    let native = routed_native_uploads(driver)?;
+    let mut selected = None;
+    if let Some(command) = command {
+        l::need(command != [0; 32])?;
+        let uploads = if let Some(upload) = driver.route_sender_uploads.remove(&command) {
+            upload
+        } else {
+            let key = driver.route_sender_key.ok_or(Error::Denied)?;
+            [0, 1]
+                .map(|domain| {
+                    let prefix = driver.sender.catalog(domain)?;
+                    selected_upload(
+                        &prefix,
+                        driver.sender.services[domain].catalog.pin(),
+                        &driver.sender.work,
+                        command,
+                        key,
+                        domain,
+                        driver.sender.now()?,
+                    )
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?
+                .try_into()
+                .map_err(|_| Error::Invalid)?
+        };
+        selected = Some([empty(), uploads[0].clone(), empty(), uploads[1].clone()]);
+    }
+    let previous_native = std::mem::replace(&mut driver.native_upload, native);
+    let previous = if command.is_some() {
+        std::mem::replace(&mut driver.upload, selected)
+    } else {
+        None
+    };
+    driver.active_route = Some([0; 32]);
+    driver.delivery_command = command;
+    let result = action(driver);
+    driver.native_upload = previous_native;
+    driver.active_route = None;
+    driver.delivery_command = None;
+    if let Some(command) = command {
+        if let Some(current) = std::mem::replace(&mut driver.upload, previous) {
+            driver
+                .route_sender_uploads
+                .insert(command, [current[1].clone(), current[3].clone()]);
+        }
+    }
+    result
+}
+
 fn with_route<T>(
     driver: &mut Driver,
     route_id: p::Id,
@@ -297,6 +354,9 @@ fn with_route<T>(
     action: impl FnOnce(&mut Driver) -> Result<T>,
 ) -> Result<T> {
     l::need(enabled(driver) && driver.active_route.is_none() && driver.delivery_command.is_none())?;
+    if route_id == [0; 32] {
+        return with_sender(driver, command, action);
+    }
     let mut route = driver.routes.remove(&route_id).ok_or(Error::Denied)?;
     let result = (|| {
         let mut selected = None;
@@ -423,7 +483,7 @@ fn parse_registration(body: &[u8]) -> Result<(p::Id, AggregateRegistration)> {
         let route = request.array()?;
         let child = request.array()?;
         l::need(
-            route != [0; 32]
+            (route != [0; 32] || count == 1)
                 && child != [0; 32]
                 && children
                     .last()
@@ -441,7 +501,7 @@ pub(super) fn register(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         registration
             .children
             .iter()
-            .all(|(route, _)| driver.routes.contains_key(route)),
+            .all(|(route, _)| *route == [0; 32] || driver.routes.contains_key(route)),
     )?;
     if let Some(previous) = driver.aggregate_routes.get(&global) {
         l::need(previous == &registration)?;
@@ -541,6 +601,9 @@ mod tests {
         };
         assert!(parse_registration(&body(&[([3; 32], [4; 32]), ([5; 32], [6; 32])])).is_ok());
         assert!(parse_registration(&body(&[])).is_err());
+        assert!(parse_registration(&body(&[([0; 32], [4; 32])])).is_ok());
+        assert!(parse_registration(&body(&[([0; 32], [4; 32]), ([5; 32], [6; 32])])).is_err());
+        assert!(parse_registration(&body(&[([0; 32], [0; 32])])).is_err());
         assert!(parse_registration(&body(&[([3; 32], [4; 32]), ([3; 32], [6; 32])])).is_err());
         assert!(parse_registration(&body(&[([5; 32], [4; 32]), ([3; 32], [6; 32])])).is_err());
         let mut changed = body(&[([3; 32], [4; 32])]);
@@ -665,6 +728,18 @@ mod tests {
         missing.receipts.remove(0);
         l::need(
             restored_native_upload(&missing, &native, &namespace, &pin, &metrics, 110).is_err(),
+        )?;
+        // Sender-only routes reuse this exact verifier for the complete real
+        // native archive closure: expired or mixed sets cannot supply it.
+        l::need(restored_native_upload(&base, &native, &namespace, &pin, &metrics, 1001).is_err())?;
+        let mixed = protected(namespace, vec![old.clone(), unrelated.clone()], 98)?;
+        let mixed_base = Upload {
+            members: vec![old.clone(), unrelated.clone()],
+            sets: vec![mixed.0],
+            receipts: vec![mixed.1],
+        };
+        l::need(
+            restored_native_upload(&mixed_base, &native, &namespace, &pin, &metrics, 110).is_err(),
         )?;
         let mut corrupt = base.clone();
         *corrupt.receipts[0].1.last_mut().ok_or(Error::Invalid)? ^= 1;
