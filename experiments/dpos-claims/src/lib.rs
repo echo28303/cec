@@ -2,6 +2,13 @@
 mod circuit;
 pub mod effective;
 mod gadget;
+pub mod i2;
+mod i2_proof;
+pub mod i2_value;
+#[cfg(test)]
+mod i2_fixture;
+#[cfg(test)]
+mod i2_tests;
 pub mod genesis_plan;
 pub mod owner_auth;
 pub mod registry;

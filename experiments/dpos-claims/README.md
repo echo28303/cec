@@ -1,5 +1,11 @@
 # DPoS S04 effective-authority and bounded claim components
 
+The separate [I2 finite-claim contract](I2-CONTRACT.md) describes the full-range
+authenticated I1 bridge, public exact accounting and private consuming relation.
+Its explicit finite reward-capacity counterexample leaves A01 **BLOCKED**; the
+candidate is not a production format or native admission path. S02 coverage below
+remains limited and independently labeled.
+
 This standalone workspace implements checked bootstrap DATA, an in-memory
 effective-authority component, and the retained bounded funding/continuation
 Halo2 construction. It has no production dispatch, persistent
