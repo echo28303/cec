@@ -1,9 +1,15 @@
 //! Isolated S02 proof component. No production admission, signing, storage or PNDR.
 mod circuit;
 mod gadget;
+pub mod genesis_plan;
+pub mod owner_auth;
+pub mod registry;
+#[cfg(test)]
+mod s03_tests;
 mod state;
 #[cfg(test)]
 mod tests;
+pub mod vesting;
 use cec_nam::{
     Id, digest,
     note::{self, FieldBytes, Opening},
@@ -163,6 +169,10 @@ impl Artifacts {
                 include_bytes!("gadget.rs"),
                 include_bytes!("lib.rs"),
                 include_bytes!("state.rs"),
+                include_bytes!("registry.rs"),
+                include_bytes!("owner_auth.rs"),
+                include_bytes!("genesis_plan.rs"),
+                include_bytes!("vesting.rs"),
                 include_bytes!("../Cargo.toml"),
                 include_bytes!("../Cargo.lock"),
                 include_bytes!("../../../crates/cec-nam/src/note.rs"),

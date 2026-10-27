@@ -2,7 +2,7 @@
 //! Sender statements never appoint roots, economic facts, registry mappings or keys.
 use super::*;
 use cec_nam::proof::NoteTree;
-use circuit::{Claim, Native, tagged};
+use circuit::{Claim, Native};
 use std::collections::BTreeSet;
 #[derive(Clone)]
 pub struct OwnedClaim {
@@ -15,6 +15,8 @@ pub struct FixtureState {
     binding: Binding,
     native_root: Fp,
     authority_root: Fp,
+    authority_mapping: Option<crate::registry::FinancialMapping>,
+    registry_snapshot: Option<Id>,
     claim_root: Option<Fp>,
     funded: Option<Fp>,
     self_bond: Option<bool>,
@@ -51,17 +53,22 @@ fn tree(commitments: &[Fp]) -> NoteTree {
     .unwrap()
 }
 fn authority(binding: &Binding, owner: Fp) -> (Fp, [Fp; 2], Fp) {
-    // Pool-specific randomized commitment, hidden leaf/index in a four-slot tree.
-    // Mapping owner is financial authority, independent of consensus-key possession.
-    let salt = Fp::from(79);
-    let pool = note::asset_limbs(binding.pool);
-    let leaf = tagged(AUTH_TAG, &[pool[0], pool[1], owner, salt]);
-    let sibling = note::hash([Fp::from(AUTH_TREE_TAG), Fp::from(99)]); // domain-distinct padding, not another financial authority
-    let other = note::hash([Fp::from(AUTH_TREE_TAG), Fp::ZERO, Fp::from(8), Fp::from(9)]);
-    let parent = note::hash([Fp::from(AUTH_TREE_TAG), Fp::ZERO, leaf, sibling]);
-    let root = note::hash([Fp::from(AUTH_TREE_TAG), Fp::ONE, parent, other]);
-    (root, [sibling, other], salt)
+    // Explicit synthetic fixture provisioning reuses the exact checked mapping
+    // encoder; only the registry constructor establishes administration provenance.
+    let mapping = crate::registry::FinancialMapping::new(
+        binding.pool,
+        FieldBytes::from_field(owner),
+        FieldBytes::from_field(Fp::from(79)),
+    )
+    .expect("nonzero synthetic authority");
+    let (salt, siblings) = mapping.witness();
+    (
+        mapping.root().field(),
+        siblings.map(FieldBytes::field),
+        salt.field(),
+    )
 }
+
 impl FixtureState {
     /// Caller supplies a synthetic NAM root obtained independently of sender proof.
     /// This constructor trusts its fixture context and registration authority. It is
@@ -72,6 +79,8 @@ impl FixtureState {
             binding,
             native_root: native_root.field(),
             authority_root,
+            authority_mapping: None,
+            registry_snapshot: None,
             claim_root: None,
             funded: None,
             self_bond: None,
@@ -84,6 +93,31 @@ impl FixtureState {
             reward_funding: 0,
             commission: 0,
         }
+    }
+    /// Component fixture with authority selected solely by a checked registry.
+    /// Native membership root is independently supplied by the NAM-state caller;
+    /// this is not native admission, finalized state, or a production ledger.
+    pub fn from_registry(
+        registry: &crate::registry::Registry,
+        binding: Binding,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        if binding.network != registry.network()
+            || binding.identity() != registry.context()
+            || binding.profile != Artifacts::profile()
+            || native_root.is_zero()
+        {
+            return Err(Reject::Context);
+        }
+        if !registry.get(&binding.pool)?.accepts_delegation() {
+            return Err(Reject::State);
+        }
+        let mapping = registry.financial_mapping(&binding.pool)?;
+        let mut state = Self::new(binding, native_root, mapping.owner());
+        state.authority_root = mapping.root().field();
+        state.authority_mapping = Some(mapping);
+        state.registry_snapshot = Some(registry.root());
+        Ok(state)
     }
     pub fn prepare_funding(
         &self,
@@ -104,6 +138,14 @@ impl FixtureState {
         }
         let owner = note::owner(secret).map_err(|_| Reject::Authorization)?;
         if opening.owner.field() != owner {
+            return Err(Reject::Authorization);
+        }
+        if self_bond
+            && self
+                .authority_mapping
+                .as_ref()
+                .is_some_and(|m| m.owner().field() != owner)
+        {
             return Err(Reject::Authorization);
         }
         let change_amount = opening
@@ -128,7 +170,16 @@ impl FixtureState {
             Fp::from(self_bond as u64),
             random(),
         ]);
-        let (_, authority_siblings, authority_salt) = authority(&self.binding, owner);
+        let (authority_salt, authority_siblings) = match &self.authority_mapping {
+            Some(mapping) => {
+                let (salt, siblings) = mapping.witness();
+                (salt.field(), siblings.map(FieldBytes::field))
+            }
+            None => {
+                let (_, siblings, salt) = authority(&self.binding, owner);
+                (salt, siblings)
+            }
+        };
         let nf = opening
             .nullifier(secret)
             .map_err(|_| Reject::Authorization)?
@@ -289,6 +340,29 @@ impl FixtureState {
         ))
     }
     pub fn admit(&mut self, a: &Artifacts, e: &Evidence) -> Result<()> {
+        if self.registry_snapshot.is_some() {
+            return Err(Reject::State);
+        }
+        a.verify(e)?;
+        self.admit_statement(&e.statement)
+    }
+    /// A registry-backed fixture cannot use synthetic admission. Recheck the
+    /// selected immutable snapshot and current new-funding status at admission,
+    /// including when a producer prepared its proof before retirement.
+    pub fn admit_from_registry(
+        &mut self,
+        registry: &crate::registry::Registry,
+        a: &Artifacts,
+        e: &Evidence,
+    ) -> Result<()> {
+        if self.registry_snapshot != Some(registry.root())
+            || registry.context() != self.binding.identity()
+            || registry.network() != self.binding.network
+            || (e.statement.action == Action::Fund
+                && !registry.get(&self.binding.pool)?.accepts_delegation())
+        {
+            return Err(Reject::Context);
+        }
         a.verify(e)?;
         self.admit_statement(&e.statement)
     }

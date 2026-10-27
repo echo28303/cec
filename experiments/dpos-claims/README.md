@@ -1,7 +1,7 @@
-# DPoS S02 bounded claim proof component
+# DPoS S03 bootstrap and bounded claim components
 
-This standalone workspace implements one synthetic component construction, with
-funding and continuation Halo2 profiles. It has no production dispatch, persistent
+This standalone workspace implements authenticated registry/preparation/vesting
+components and the retained bounded funding/continuation Halo2 construction. It has no production dispatch, persistent
 ledger, native services or PNDR integration. S01 economics remain **PROPOSED**:
 separate reward sources, post-net commission, deferred power, fixed historical
 principal and exact Fraction ownership are not approved production rules here.
@@ -11,10 +11,126 @@ Run from the retained DPoS source worktree (2 workers while NAM is active):
 ```sh
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --release --locked \
   --manifest-path experiments/dpos-claims/Cargo.toml \
-  --target-dir .local/dpos-s02-target -- --nocapture
+  --target-dir .local/dpos-s02-target -- --nocapture --test-threads=1
 ```
 
-## Source-local relation contract
+## S03 checked bootstrap interfaces
+
+`registry::Registry` owns one canonical bounded reducer, stable pool IDs derived
+from the network and initial operator key, strict NAM-pinned Ed25519 administration
+and separate consensus-key PoP domains. Public signed bytes bind every relevant
+field, including commission limits, nondecreasing declared self-bond minimum,
+metadata, sequence and the salted pool-specific financial-authority root. The
+financial mapping opening (NAM owner hash and salt, never a spending secret) stays
+private and has no Debug/public owner export. The single four-slot authority-tree
+encoder is shared with the retained synthetic S02 fixture; non-authority padding
+cannot nominate another owner. Financial nomination alone creates no stake.
+
+Consensus keys are globally unique across current/retired history; operator,
+consensus and independently selected lifecycle credentials have distinct roles.
+Metadata edits, unequivocal commission decreases, pause/unpause and permanent
+retirement preserve immutable economic/financial commitments. A valid lifecycle
+signature adds jail/tombstone state; operator pause/unpause cannot erase it. No
+unjailing/evidence-verifier or H+2 engine scheduler is implemented. Commission
+restoration after a decrease remains **NOT_SELECTED**. The positive protocol floor
+is independently selected and committed in the registry root; eligibility uses
+max(protocol floor, declared minimum). Registration itself requires no funded floor.
+Candidate limit4096, metadata256 bytes, sequence1024 and numerical test floors are
+explicit component bounds, **not selected mainnet parameters**.
+
+`FixtureState::from_registry` accepts only the actual checked registry mapping and
+matching complete binding. Its root cannot be selected by the proof producer.
+`admit_from_registry` rechecks the current selected registry root/context and
+new-funding status before admitting the genuine proof. Ordinary synthetic `admit`
+refuses registry-backed states, so it cannot bypass that gate. A snapshot created
+before retirement/tombstoning cannot admit new funding after the registry changes.
+This remains an in-memory component adapter; current ledger/finality, durable
+registry transitions and historical-claim lifecycle continuation need the native
+consumer. Retained claims/history are never erased by status changes.
+
+`genesis_plan::Preparation` receives independently selected configuration and
+canonical NAM allocation declarations. It reuses NAM's actual
+`check_genesis_declarations` at precision0 (including retained token supplies),
+without calling NAM `Genesis::build` or creating ordinary all-liquid notes.
+Network/campaign, allocation/token digests, compiled profile, rules, cutoff policy,
+finalizer, registry context, allocation classes and checked vesting schedule bind
+an acyclic preparation identity. This declaration-only bootstrap check grants no
+NAM admission authority. Owner instructions cannot appoint a finalizer or trusted
+artifact. Canonical typed serializers define one component encoding; this is not
+a complete external wire/file parser or a production genesis descriptor.
+
+`owner_auth::OwnerArtifacts` is a small K10 Halo2 knowledge proof of the existing
+NAM owner relation `owner = Poseidon(OWNER_TAG, nonzero secret)`. The verifier gets
+the allocation's existing owner and the **complete instruction digest recomputed
+by Preparation**, not an unchecked caller digest or an unrelated signing key.
+The full digest/profile limbs enter constraints and the transcript. Exact pool,
+role, amount, allocation, revision and preparation campaign are bound. Instructions
+replace the entire vector at the highest valid revision. Exact retries have one
+effect; every ordinary `Err` refusal leaves complete state unchanged. Valid owner
+equivocation is an explicit successful `EquivocationRecorded` evidence transition:
+it does not apply the conflicting instruction, and neither gossip arrival order
+can freeze that latest revision. A valid higher revision resolves it. Revision64,
+legs64 and at most two conflicting digests per revision bound retained input.
+
+The independently selected finalizer signs the complete deterministic closed-input
+manifest. The consumer separately selects `PlanTrust`'s exact preparation/artifact
+pins; `InitializationPlan::authenticate` checks those pins and the checked frozen
+reducer receipt. Unsupported/mutated plan bytes, including a self-hashed
+substitution under unchanged trust, refuse. There is no public unchecked plan
+constructor, automatic pin adoption, fallback or second authoritative ledger.
+Independent checking can replay the canonical inputs through the same checked
+reducer. A signature proves the selected closed set, **not receipt before a clock
+cutoff, absence of withheld revisions, or global completeness**. Owners/operators
+must review that frozen set before adopting a genesis hash.
+
+The full synthetic declaration fixture independently checks public recipients30T
+(27T liquid+3T bonded), inventory120T liquid, PeerLync50T (4T liquid+1T bonded+45T
+locked): **151T liquid+4T bonded+45T locked=200T issued**, future800T unissued,
+subsidy count/cumulative subsidy/fee holdings0. Each entitlement has one disposition;
+backing/owner claims are not additive issuance. Two selected pools have2T each.
+Token555 and its supply/allocation records remain byte-identical; tokens cannot
+fund native stake. Inventory's no-staking mandate is a separate custody-program
+check at manifest finalization: ordinary unlocked native inventory is not a
+consensus-invalid asset class. Registry arithmetic separately tests33 eligible
+candidates plus an underfloor candidate, positive exact power and stable-ID ties
+for top32. That vector launches no nodes and proves no operator independence.
+
+`vesting::Vesting::from_plan` receives its fixed financial owner and checked
+schedule only from authenticated plan DATA. Its45 tranches of1T are issued locked
+backing, separate from the initial5T. Eligibility at `origin+n*interval` is checked
+for n1..45, tracks monotonic observed height, and accounts for skipped observations.
+Cumulative release tracks consumed entitlement separately and returns only fixed-
+owner DATA; exact retries release zero again. There is no recipient override,
+admin/consensus spending authority, spendable-note list or mint capability.
+`FinalizedHeight::from_verified_application` is the explicit **future externally
+verified committed-application boundary**, not a finality verifier or proof that an
+RPC tip/local timer is finalized. Tests supply synthetic boundary values and show
+halts produce no additional eligibility. The reference interval172800 is tentative.
+Native redemption, actual owner-delivered private claims and durable installation
+are **NOT_RUN**. These locks do not protect today's ordinary production NAM notes.
+
+`InitializationPlan::install_native` unconditionally refuses. Required coordinated
+consumers remain **NOT_READY**: the single shared NAM genesis/descriptor and native
+precision0 configuration; complete current monetary claim representation and private
+delivery; ledger/store atomic installation, state hash/replay, nullifier/fee/pool
+updates and ordinary spending/vesting guards; initial engine powers and dynamic
+historical weighted CEC/CometBFT rosters. Relevant current surfaces include
+`crates/cec-nam/src/genesis.rs`, `crates/cec-ledger/src/lib.rs::initialize_nam`,
+`crates/cec-abci/src/genesis.rs::native_validators`,
+`crates/cec-core/src/certificate.rs` and `tools/engine-observer/main.go`.
+A static initial top32 is not dynamic DPoS integration. S04 has no automatic
+execution grant here and unmet native prerequisites remain **NOT_READY**.
+
+S03 simplification: consolidate authority-tree construction, reuse NAM's exact
+owner/declaration/amount primitives and strict signature checker, and share the
+existing bounded proof circuit/owned target. No hosted enrollment/cutoff service,
+new asset registry, monetary initializer, wallet, VM or general policy framework
+was added. Shared NAM/root manifests/lock, S01 economics, services and private
+runtime state remain unchanged. Test identities deliberately use reproducible
+synthetic secrets/keys; no real keys, raw proofs, openings or witness/runtime dumps
+are committed or printed.
+
+## Retained S02 source-local relation contract
 
 `Binding` contains the unchanged NAM `Context` (bootstrap, genesis, monetary-proof
 profile, policy), a separate compiled staking profile, and stable pool ID. The
@@ -43,13 +159,13 @@ exposure. It is bound to its context/profile/pool and birth. The valid vector is
 native1000 → pending600 + native393 + fee7 (also a zero-offer mock case).
 
 A pool-specific salted authority leaf commits pool limbs, hidden financial
-owner and salt. This fixture uses deterministic public synthetic salt79, not a
-production registration randomness service; padding uses a distinct domain and
+owner and salt. The retained explicitly synthetic constructor uses salt79; the S03 join uses
+its actual operator-authorized checked mapping and a distinct synthetic test salt; padding uses a distinct domain and
 cannot appoint a second authority. Its private two-level path reaches the accepted registration
 fixture root when self-bond is asserted. Knowing a consensus key or setting a flag
 does not appoint the financial owner. No owner hash, authority leaf, index or
-consumed claim commitment is in the public statement. Root trust is explicitly
-synthetic, and registration is not implemented.
+consumed claim commitment is in the public statement. The original fixture constructor remains explicitly synthetic; the S03 checked
+constructor and admission gate establish the registry join described above.
 
 The claim opening contains owner, class, exact rational numerator/denominator,
 historical basis, historical checkpoint height and time, liability deadline,
@@ -126,16 +242,69 @@ remain cryptographically valid but a second effect/conflicting input is refused.
 Ordinary native conflict insertion uses the same set and assumes an independently
 verified ordinary proof. This is not a second ordinary-spend verifier.
 
-Today root, configuration, registration mapping, activation, reward funding,
-commission and historical checkpoints are explicitly trusted synthetic fixture
-records. A later full node must authenticate those records against committed
+In the retained S02 path, root/configuration/registration mapping and economic
+records are explicitly synthetic. S03 authenticates the registry mapping and
+preparation plan; activation, reward funding, commission/history remain synthetic
+fixture records. A later full node must authenticate those records against committed
 history, verify current profile/context and eligibility, and atomically persist
 nullifiers, value/fee/pool changes and required private delivery. No real FeeHolding
 debit, pool credit, active validator, finality, mature redemption, durable recovery
 or public activation is claimed. Pending/activation timing here is a selected
 component fixture, not the complete S01 H/H+1/H+2 power scheduler.
 
-## Evidence and handoff
+## S03 executed evidence and limits
+
+**COMPONENT PASS: S03-A01–A04,4/4.** Final focused execution passed **10 tests,
+0 failed,0 ignored in27.77s** (16.05s incremental compilation). Exact command:
+
+```sh
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 timeout 600 cargo test --release --locked \
+  --offline --manifest-path experiments/dpos-claims/Cargo.toml \
+  --target-dir .local/dpos-s02-target -- --nocapture --test-threads=1
+```
+
+The final suite generated **9 genuine proofs**:6 actual canonical allocation-owner
+instruction proofs (including a valid replacement, equivocation and a separate
+inventory-program-policy check),1 checked registry-to-funded-claim proof and2
+retained S02 funding/continuation proofs. Admin, PoP, lifecycle and finalization
+use real strict Ed25519 signatures. Unauthorized private witnesses/padding and the
+other-owner permitted delegation are explicitly **MockProver constraint evidence**;
+mutated genuine public statements/proof encodings exercise actual verifier refusals.
+Complete state comparisons cover ordinary refused registry, preparation, funding
+and vesting mutations. Accepted authenticated equivocation evidence is explicitly
+reported as its own state transition. Typed plan/fixture refusals are in-memory
+component evidence, not a native consensus result.
+
+One independent read-only review covered authority/domain binding, key roles and
+history, financial padding/consent, revisions, pins, supply, locks and replay. It
+caught ordinary-Err equivocation mutation and retirement/stale-registry funding
+bypasses; those were corrected before genuine execution. Initial no-run compilation
+caught a test-local name shadow and a FieldBytes Debug assertion, both corrected.
+There was no genuine-proof failure. An earlier focused profile also passed10/10
+in27.79s; added complete-state and signed-manifest/proof-encoding refusals changed
+source-bound profile bytes, so the final suite was rederived/rerun. **18 genuine
+proofs were generated across both actual runs**,9 in the final profile. These are
+verification observations, not a benchmark or monetary/mainnet qualification.
+
+Final local-lock SHA256:
+`2ce5f37c5ea379287d8d01be956661ff77377c58ff37d7c7d7213e8da5b33d0c`.
+Source-derived claim profile:
+`45fd373591685376ed58061237221ab12f91c194fae34f11662106d0b0ccf0d1`;
+owner-authorization profile:
+`c4e82396dd54142fd20028d6e04f6ce9e9a401995c3ec0c06430d9cd2d9a95a5`.
+These IDs are recomputed from the exact framed compiled-source/dependency inputs;
+parameters/VKs were actually derived by the final test. Formatting and scoped
+whitespace checks pass. A retained non-test dead-code warning concerns the existing
+Native::cm test helper. Full private logs remain under the owned ignored
+`.local/dpos-s03-*` paths; no raw proofs/witnesses/keys were logged.
+
+No shared source/NAM state, root manifest/lock, S01 source, production artifacts or
+native services changed. No owned process/service remains running. Retain the
+owned `.local/dpos-s02-target` for reuse. Publication/commits belong to the parent
+handoff; production financial/engine/finality/durability/private-delivery joins
+remain **NOT_READY / NOT_RUN** as specified above.
+
+## Historical S02 evidence and handoff
 
 Focused tests distinguish malicious-witness constraint failures (MockProver),
 real proof/public-statement verifier failures, and state admission failures. Tests
@@ -152,14 +321,15 @@ Reusable interfaces are `Statement`/`Evidence`, compiled `Artifacts`, private
 `FundingWitness`/`OwnedClaim`/`ContinuationWitness`, and the fixture's separate
 admission boundary. Future NAM integration needs named ownership of note/proof
 API, ledger/store/exclusion, registration financial-authority mapping and wallet/
-PNDR interfaces; these remain read-only in S02. No S03 execution is authorized.
+PNDR interfaces. Shared native integration remains read-only in S03.
 
 Simplification: this reuses NAM public hashes/tree/openings and upstream Poseidon,
 with one small local arithmetic adapter; it does not fork the NAM monetary
 circuit or build a claim VM, economic interpreter, precision framework or evidence
 catalog. No production or S01 source files change.
 
-Successful focused release execution: **2 tests PASS,0 FAIL,0 ignored**,12.88s
+Historical S02 execution at source1a760f703be72079d75d38998a008d8f23d7e8bb:
+**2 tests PASS,0 FAIL,0 ignored**,12.88s
 (excluding12.79s incremental compilation). The Mock test covers the joined valid
 relations, zero offered fee,11 funding mutations,18 continuation mutations,
 other-owner self-bond theft versus permitted delegation, and padding-position
@@ -179,6 +349,10 @@ consumed canonical nullifier. This is not a third real proof claim.
 | Proof bytes |3232 |3232 |
 | Canonical public statement bytes |526 |846 |
 | Successful timing samples |1 |1 |
+
+These old measurements are historical; the S03 compiled profile includes the
+new dependency and component source bytes, and is honestly rederived. No old S02
+artifact identifier or timing is relabeled as current evidence.
 
 Both circuits use K14, Halo2_proofs0.4.0/Pasta0.6.0/Poseidon0.2.0 with
 halo2_gadgets0.6.0 and ff0.14.0, pinned in the local lock. One shared derived

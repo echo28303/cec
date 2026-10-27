@@ -76,6 +76,7 @@ name = "cec-dpos-claims"
 version = "0.1.0"
 dependencies = [
  "cec-nam",
+ "ed25519-dalek",
  "ff",
  "halo2_gadgets",
  "halo2_poseidon",
