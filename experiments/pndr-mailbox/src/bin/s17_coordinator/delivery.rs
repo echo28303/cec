@@ -535,7 +535,7 @@ fn authenticate_own_receive_original(
 ) -> Result<()> {
     let run = l::current_local_root(root).ok_or(Error::Denied)?;
     l::need(
-        l::is_nam_s07_root(&run)
+        l::is_current_nam_root(&run)
             && ["p", "q", "r"]
                 .iter()
                 .any(|role| root.as_os_str() == run.join(role).as_os_str())

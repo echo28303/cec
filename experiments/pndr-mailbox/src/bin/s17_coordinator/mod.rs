@@ -2817,7 +2817,7 @@ impl Driver {
             19 => self.draft(body, false),
             20 => self.commit(body),
             44 if l::current_local_root(&self.sender.work)
-                .is_some_and(|root| l::is_nam_s07_root(&root)) =>
+                .is_some_and(|root| l::is_current_nam_root(&root)) =>
             {
                 current_local::own_receive_evidence(self, body)
             }

@@ -333,6 +333,61 @@ def select_provider_daemon(runtime, build_id=None):
     return daemon
 
 
+def select_pre_enrollment_workers(runtime, roles, build_id=None):
+    """Select the exact repaired initial archive/provider pair, once before enrollment."""
+    path = ROOT/'pre-enrollment-worker-selection.json'
+    previous = None
+    if os.path.lexists(path):
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+             and info.st_mode & 0o777 == 0o600 and info.st_nlink == 1
+             and 0 < info.st_size <= 65536, 'BOUNDED_PRIVATE_INITIAL_WORKER_SELECTION')
+        previous = read(path)
+    if previous is not None:
+        need(isinstance(previous, dict) and previous.get('schema') == 'cec-nam-pre-enrollment-workers-v1',
+             'PRE_ENROLLMENT_SELECTION_SCHEMA')
+        if build_id is None:
+            build_id = previous.get('worker_build_id')
+        need(build_id == previous.get('worker_build_id'), 'RETAINED_INITIAL_WORKER_SELECTION_CHANGED')
+    if build_id is None:
+        return roles
+    need(ROOT == SUPPLY_ROOT and isinstance(build_id, str) and len(build_id) == 64
+         and all(c in '0123456789abcdef' for c in build_id), 'EXACT_INITIAL_WORKER_BUILD_REQUIRED')
+    artifact = module('nam_payments_initial_worker_artifacts', C/'scripts/cec_artifacts.py')
+    store = artifact.Store()
+    need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_INITIAL_WORKER_STORE_REQUIRED')
+    selected, build = store.select(build_id)
+    need(selected == build_id and set(build['roles']) == {'archive', 'provider'},
+         'EXACT_PRE_ENROLLMENT_ARCHIVE_PROVIDER_PAIR_REQUIRED')
+    bindings = {'original_runtime_sha256': sha(ROOT/'runtime.json'),
+                'native_manifest_sha256': sha(Path(runtime['native_directory'])/'manifest.json'),
+                'original_archive_sha256': runtime['roles']['archive']['sha256_hex'],
+                'original_provider_sha256': runtime['roles']['provider']['sha256_hex']}
+    need(isinstance(build['provenance'], dict)
+         and all(build['provenance'].get(name) == digest for name, digest in bindings.items()),
+         'INITIAL_WORKERS_ORIGINAL_CONTEXT_REQUIRED')
+    workers = {name: {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+               for name, row in build['roles'].items()}
+    record = {'schema': 'cec-nam-pre-enrollment-workers-v1', 'worker_build_id': build_id,
+              **bindings, 'original_archive': runtime['roles']['archive'],
+              'original_provider': runtime['roles']['provider'], 'roles': workers}
+    if previous is None:
+        # The owner helper separately authenticates encrypted wallet contents and
+        # the retained setup command before accepting the archive-pin transition.
+        absent = ['provider-plan', 'provider-setup-plan', 'setup-result.json',
+                  'supply-provisioned.json', 'contacts-result.json', 'p', 'q', 'r']
+        absent += [f'w/{name}/{item}' for name in ['p', 'q', 'r'] for item in
+                   ['recovery-backend', 'identity-ready', 'receive-key.cipher', 'change-key.cipher',
+                    'owner-authorities', 'receive-bundle', 'change-bundle', 'setup-archive-selection',
+                    'original-kit', 'saved-kit-exported', 'saved-kit-checked']]
+        need(all(not os.path.lexists(ROOT/item) for item in absent),
+             'INITIAL_WORKER_SELECTION_REQUIRES_NO_ENROLLMENT_OR_PROTECTION')
+    exact(path, encoded(record))
+    selected_roles = dict(roles)
+    selected_roles.update(workers)
+    return selected_roles
+
+
 def prepare(args):
     need(not ROOT.exists(), 'FRESH_ABSENT_SELECTED_RUN_REQUIRED')
     roles_input = read(args.roles)
@@ -424,10 +479,13 @@ def prepare(args):
 
 
 class Journey:
-    def __init__(self, owner_build=None, provider_daemon_build=None):
+    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None):
         self.runtime = read(ROOT/'runtime.json')
-        self.roles = select_owner(self.runtime, owner_build)
-        self.coordinator = select_provider_daemon(self.runtime, provider_daemon_build)
+        self.roles = select_pre_enrollment_workers(self.runtime, select_owner(self.runtime, owner_build), pre_enrollment_build)
+        effective_runtime = self.runtime
+        if (ROOT/'pre-enrollment-worker-selection.json').exists():
+            effective_runtime = {**self.runtime, 'coordinator': self.roles['provider']}
+        self.coordinator = select_provider_daemon(effective_runtime, provider_daemon_build)
         need(set(self.coordinator) == {'path', 'sha256_hex'}, 'COORDINATOR_PIN_REQUIRED')
         previous_repository = os.environ.get('CEC_LAB_REPOSITORY')
         os.environ['CEC_LAB_REPOSITORY'] = str(C)
@@ -895,6 +953,7 @@ def main():
     parser.add_argument('--phase', help='explicit retained phase; send refuses a retained operation')
     parser.add_argument('--height', type=int, default=1)
     parser.add_argument('--owner-build', help='exact one-role owner repair for this retained run, resume/phase only')
+    parser.add_argument('--pre-enrollment-build', help='exact archive/provider pair before initial enrollment; existing selection is immutable')
     parser.add_argument('--provider-daemon-build', help='exact one-role daemon server repair, resume only; enrolled client pins stay unchanged')
     args = parser.parse_args()
     need(args.root in (MIXED_ROOT, SUPPLY_ROOT) and args.root.is_absolute()
@@ -902,13 +961,17 @@ def main():
     ROOT = args.root
     need(args.owner_build is None or args.action in ('resume', 'phase'),
          'OWNER_REPAIR_REQUIRES_EXPLICIT_RETAINED_CONTINUATION')
+    need(args.pre_enrollment_build is None or args.action in ('resume', 'phase'),
+         'INITIAL_WORKER_REPAIR_REQUIRES_EXPLICIT_RETAINED_CONTINUATION')
+    need(args.pre_enrollment_build is None or args.provider_daemon_build is None,
+         'INITIAL_WORKER_SELECTION_CANNOT_COMBINE_SERVER_ONLY_REPAIR')
     need(args.provider_daemon_build is None or args.action == 'resume',
          'PROVIDER_DAEMON_REPAIR_REQUIRES_EXPLICIT_RESUME')
     if args.action == 'prepare':
         need(args.roles is not None, 'CURRENT_ROLES_REQUIRED')
         prepare(args)
     elif args.action in ('run', 'resume'):
-        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build)
+        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build)
         if ROOT == SUPPLY_ROOT:
             journey.execute_supply(resume=args.action == 'resume')
         else:
@@ -917,7 +980,8 @@ def main():
         need(args.phase is not None, 'EXPLICIT_PHASE_REQUIRED')
         capture = Capture(ROOT/'captures')
         try:
-            roles = select_owner(read(ROOT/'runtime.json'), args.owner_build)
+            runtime = read(ROOT/'runtime.json')
+            roles = select_pre_enrollment_workers(runtime, select_owner(runtime, args.owner_build), args.pre_enrollment_build)
             phase(capture, roles, args.phase, args.height)
         finally:
             capture.stop()

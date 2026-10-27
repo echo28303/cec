@@ -666,6 +666,23 @@ fn authority_key(purpose: crate::NamAuthorityPurpose, public: &Id) -> Vec<u8> {
     key(&prefix, public)
 }
 impl WalletStore {
+    pub(crate) fn nam_authority_state_present(&mut self) -> Result<bool> {
+        self.ensure_committed()?;
+        for prefix in [
+            b"p/nam-authority/".as_slice(),
+            b"p/nam-authority-sequence/".as_slice(),
+        ] {
+            if !self
+                .engine
+                .prefix(prefix, None, 1, indexed_store::MAX_PAGE_BYTES)?
+                .rows
+                .is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub(crate) fn nam_provision_authority(
         &mut self,
         purpose: crate::NamAuthorityPurpose,

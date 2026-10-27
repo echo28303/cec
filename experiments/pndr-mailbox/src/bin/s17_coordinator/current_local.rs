@@ -61,7 +61,7 @@ pub(super) fn chunk_bytes(cap: w::Capacity) -> usize {
 }
 pub(super) fn j5(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        if l::is_nam_s07_root(&root) {
+        if l::is_current_nam_root(&root) {
             return ["p/send", "q/send", "r/send"]
                 .iter()
                 .any(|name| work == root.join(name));
@@ -75,7 +75,7 @@ pub(super) fn j5(work: &Path) -> bool {
 }
 pub(super) fn j6(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        if l::is_nam_s07_root(&root) {
+        if l::is_current_nam_root(&root) {
             return false;
         }
         work == root.join("r/send")
@@ -132,7 +132,7 @@ pub(in super::super) fn expected_path(
 
 pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
     l::current_local_root(sender).is_some_and(|root| {
-        if l::is_nam_s07_root(&root) && multi_routes::route_work(sender, recipient, &root) {
+        if l::is_current_nam_root(&root) && multi_routes::route_work(sender, recipient, &root) {
             return true;
         }
         ["p", "q", "r"].iter().any(|name| {
@@ -499,7 +499,7 @@ fn provider(raw: &[u8]) -> Result<()> {
             && clock == root.join("clock")
             && domain < 2,
     )?;
-    let names: Vec<&str> = if l::is_nam_s07_root(&root) {
+    let names: Vec<&str> = if l::is_current_nam_root(&root) {
         if domain == 0 {
             vec!["p/sa", "p/ra", "q/sa", "q/ra", "r/sa", "r/ra"]
         } else {
@@ -1128,7 +1128,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
 }
 fn own_recipient(driver: &Driver) -> Result<RecipientDelivery> {
     let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
-    l::need(l::current_local_root(root).is_some_and(|run| l::is_nam_s07_root(&run)))?;
+    l::need(l::current_local_root(root).is_some_and(|run| l::is_current_nam_root(&run)))?;
     let a = l::reopen_s28_domain(&root.join("ra"), &driver.sender.clock)?;
     let b = l::reopen_s28_domain(&root.join("rb"), &driver.sender.clock)?;
     let pair = pair(driver.sender.pair.original, &a, &b, &driver.sender.m);
@@ -1443,7 +1443,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
         r_root.join("sa"),
         r_root.join("sb"),
     ];
-    let nam = l::is_nam_s07_root(&plan.root);
+    let nam = l::is_current_nam_root(&plan.root);
     if nam {
         roots.extend([r_root.join("ra"), r_root.join("rb")]);
     }
@@ -1608,7 +1608,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
             driver.own_receive = Some(own);
         }
     }
-    if l::is_nam_s07_root(&plan.root) {
+    if l::is_current_nam_root(&plan.root) {
         multi_routes::initialize(
             &plan.root,
             &std::array::from_fn(|index| plan.owners[index].receive.clone()),
@@ -1885,7 +1885,7 @@ mod tests {
         ));
         assert_eq!(STREAM_LIMIT, 851968);
         assert_eq!(PUBLICATION_LIMIT, 10);
-        for nam in [l::PRIVATE_NAM_S07] {
+        for nam in [l::PRIVATE_NAM_S07, l::PRIVATE_NAM_S08] {
             let nam = Path::new(nam);
             assert!(
                 j5(&nam.join("p/send"))
@@ -1894,12 +1894,33 @@ mod tests {
                     && !j6(&nam.join("r/send"))
             );
             assert_eq!(capacity(nam), w::Capacity::S28LocalV1);
-            assert!(l::is_nam_s07_root(nam));
+            assert!(l::is_current_nam_root(nam));
             assert!(!l::is_s28_path(&nam.join("../run-03/p/send")));
         }
+        let s08 = Path::new(l::PRIVATE_NAM_S08);
+        let s07 = Path::new(l::PRIVATE_NAM_S07);
+        let route = "ab".repeat(32);
+        assert!(upload_only(
+            &s08.join("p/send"),
+            &s08.join("p/routes").join(&route).join("recv")
+        ));
+        assert!(!upload_only(
+            &s08.join("p/send"),
+            &s07.join("p/routes").join(&route).join("recv")
+        ));
+        assert!(!upload_only(
+            &s07.join("p/send"),
+            &s08.join("p/routes").join(&route).join("recv")
+        ));
+        let foreign = s08.parent().unwrap().join("integration-run-02");
+        assert!(!j5(&foreign.join("p/send")));
+        assert!(!upload_only(
+            &foreign.join("p/send"),
+            &foreign.join("p/recv")
+        ));
         for run in ["run-01", "run-02", "run-04"] {
             let other = Path::new(l::PRIVATE_NAM_S07).parent().unwrap().join(run);
-            assert!(!l::is_nam_s07_root(&other));
+            assert!(!l::is_current_nam_root(&other));
             assert!(!l::is_s28_path(&other.join("p/send")));
             assert!(!upload_only(&other.join("p/send"), &other.join("p/recv")));
         }

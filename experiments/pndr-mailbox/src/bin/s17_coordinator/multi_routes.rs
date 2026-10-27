@@ -18,7 +18,8 @@ pub(super) struct AggregateRegistration {
 
 fn enabled(driver: &Driver) -> bool {
     driver.replacement.is_none()
-        && l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_nam_s07_root(&root))
+        && l::current_local_root(&driver.sender.work)
+            .is_some_and(|root| l::is_current_nam_root(&root))
         && driver.sender.pair.capacity == w::Capacity::S28LocalV1
 }
 fn empty() -> Upload {
@@ -60,7 +61,7 @@ pub(super) fn initialize(
     changes: &[PathBuf; 3],
     mut drivers: [&mut Driver; 3],
 ) -> Result<()> {
-    l::need(l::is_nam_s07_root(root))?;
+    l::need(l::is_current_nam_root(root))?;
     let peers = drivers
         .each_ref()
         .map(|driver| {
@@ -751,15 +752,17 @@ mod tests {
 
     #[test]
     fn delivery_route_work_requires_exact_enrolled_owner_root() {
-        let root = Path::new(l::PRIVATE_NAM_S07);
-        let sender = root.join("p/send");
-        let good = root.join("p/routes").join("ab".repeat(32)).join("recv");
-        assert!(route_work(&sender, &good, root));
-        assert!(!route_work(&root.join("q/send"), &good, root));
-        assert!(!route_work(
-            &sender,
-            &root.join("p/routes/arbitrary/recv"),
-            root
-        ));
+        for root in [l::PRIVATE_NAM_S07, l::PRIVATE_NAM_S08] {
+            let root = Path::new(root);
+            let sender = root.join("p/send");
+            let good = root.join("p/routes").join("ab".repeat(32)).join("recv");
+            assert!(route_work(&sender, &good, root));
+            assert!(!route_work(&root.join("q/send"), &good, root));
+            assert!(!route_work(
+                &sender,
+                &root.join("p/routes/arbitrary/recv"),
+                root
+            ));
+        }
     }
 }

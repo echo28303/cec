@@ -16,7 +16,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const NAM_S07_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
-const ROOTS: [&str; 19] = [
+const NAM_S08_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
+const ROOTS: [&str; 20] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -25,6 +26,7 @@ const ROOTS: [&str; 19] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline",
     NAM_S07_ROOT,
+    NAM_S08_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -75,6 +77,7 @@ fn j4_scope(paths: &[&Path]) -> Result<()> {
 fn s28_scope(paths: &[&Path]) -> Result<()> {
     let roots = [
         NAM_S07_ROOT,
+        NAM_S08_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -716,6 +719,7 @@ mod tests {
         assert!(selected_s28_intent_profile(&plain).is_err());
         for root in [
             NAM_S07_ROOT,
+            NAM_S08_ROOT,
             S28_THIRD_ROOT,
             S28_FOURTH_ROOT,
             S28_OFFLINE_ROOT,
@@ -792,6 +796,40 @@ mod tests {
         }
         assert!(s28_scope(&[&paths[0], &Path::new(S28_THIRD_ROOT).join("p/enrollment")]).is_err());
         assert!(s28_scope(&[&selected.join("alice/../original")]).is_err());
+    }
+
+    #[test]
+    fn current_nam_archive_scope_admits_exact_s08_run_without_mixing() {
+        let selected = Path::new(NAM_S08_ROOT);
+        let paths = [
+            selected.join("issuer/original"),
+            selected.join("issuer/recovery-backend"),
+            selected.join("p/enrollment"),
+        ];
+        assert!(s28_scope(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>()).is_ok());
+        for foreign in [
+            selected
+                .parent()
+                .unwrap()
+                .join("integration-run-02/issuer/original"),
+            selected.parent().unwrap().join("issuer/original"),
+            PathBuf::from(format!("{NAM_S08_ROOT}-other/issuer/original")),
+            PathBuf::from(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-run-01/issuer/original",
+            ),
+            selected.join("issuer/../original"),
+        ] {
+            assert!(inside(&foreign).is_err());
+            assert!(s28_scope(&[&foreign]).is_err());
+        }
+        for foreign in [
+            Path::new(NAM_S07_ROOT).join("alice/original"),
+            Path::new(S28_THIRD_ROOT).join("p/enrollment"),
+        ] {
+            assert!(s28_scope(&[&paths[0], &foreign]).is_err());
+            assert!(s28_scope(&[&foreign, &paths[0]]).is_err());
+        }
+        assert!(j4_scope(&[&paths[0]]).is_err());
     }
 
     #[test]

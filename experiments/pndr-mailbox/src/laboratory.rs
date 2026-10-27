@@ -25,20 +25,23 @@ pub const PRIVATE_S25: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
 pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 pub const PRIVATE_NAM_S07: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
+pub const PRIVATE_NAM_S08: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
 pub const PRIVATE_S30: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
 pub const PRIVATE_S29_SECOND: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
 
-pub fn is_nam_s07_root(path: &Path) -> bool {
-    path.as_os_str() == Path::new(PRIVATE_NAM_S07).as_os_str()
+pub fn is_current_nam_root(path: &Path) -> bool {
+    [PRIVATE_NAM_S07, PRIVATE_NAM_S08]
+        .into_iter()
+        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 
 /// Finite fresh-fixture delivery grant selection. Existing signed grants are
 /// never expanded or converted on reopen.
 pub fn delivery_object_allowance(path: &Path) -> u32 {
-    if current_local_root(path).is_some_and(|run| is_nam_s07_root(&run)) {
+    if current_local_root(path).is_some_and(|run| is_current_nam_root(&run)) {
         8
     } else {
         3
@@ -47,6 +50,16 @@ pub fn delivery_object_allowance(path: &Path) -> u32 {
 
 /// Current fresh local lifecycle allocation; no historical state is admitted.
 pub fn current_local_root(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || !path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
+    {
+        return None;
+    }
     let parent = Path::new(PRIVATE_S28).parent()?;
     [
         "run-01",
@@ -59,6 +72,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .map(|name| parent.join(name))
     .chain([
         PathBuf::from(PRIVATE_NAM_S07),
+        PathBuf::from(PRIVATE_NAM_S08),
         PathBuf::from(PRIVATE_S29),
         PathBuf::from(PRIVATE_S29_SECOND),
         PathBuf::from(PRIVATE_S30),
@@ -72,6 +86,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
     path.is_absolute()
         && [
             PathBuf::from(PRIVATE_NAM_S07),
+            PathBuf::from(PRIVATE_NAM_S08),
             parent.join("run-03"),
             parent.join("run-04"),
             parent.join("capacity-recovery-01/offline"),
@@ -2462,6 +2477,44 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn current_nam_exact_roots_select_capacity_and_eight_delivery_objects() {
+        for root in [PRIVATE_NAM_S07, PRIVATE_NAM_S08] {
+            let root = Path::new(root);
+            let provider = root.join("p/ra");
+            assert!(is_current_nam_root(root));
+            assert!(!is_current_nam_root(&provider));
+            assert_eq!(current_local_root(&provider).as_deref(), Some(root));
+            assert!(is_s28_capacity_path(&provider));
+            assert!(inside(&provider).is_ok());
+            assert_eq!(delivery_object_allowance(&provider), 8);
+        }
+        assert_ne!(
+            current_local_root(Path::new(PRIVATE_NAM_S07)),
+            current_local_root(Path::new(PRIVATE_NAM_S08))
+        );
+        let selected = Path::new(PRIVATE_NAM_S08);
+        for foreign in [
+            selected.parent().unwrap().join("integration-run-02/p/ra"),
+            selected.parent().unwrap().join("p/ra"),
+            PathBuf::from(format!("{PRIVATE_NAM_S08}-other/p/ra")),
+            PathBuf::from(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-run-01/p/ra",
+            ),
+            selected.join("../integration-run-02/p/ra"),
+        ] {
+            assert!(!is_current_nam_root(&foreign));
+            assert!(current_local_root(&foreign).is_none());
+            assert!(!is_s28_capacity_path(&foreign));
+            assert!(inside(&foreign).is_err());
+            assert_eq!(delivery_object_allowance(&foreign), 3);
+        }
+        assert_eq!(
+            delivery_object_allowance(&Path::new(PRIVATE_S29).join("p/ra")),
+            3
+        );
+    }
+
     #[test]
     fn s29_exact_roots_select_existing_prospective_capacity() {
         for root in [PRIVATE_S29, PRIVATE_S29_SECOND] {

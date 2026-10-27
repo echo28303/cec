@@ -178,6 +178,16 @@ wallet. A diagnosed setup failure before monetary admission may instead use a
 separately initialized fresh fixture while retaining the failed state. Monetary
 continuation always keeps its original state and exact accepted command.
 
+For a refused original setup before backend creation, authority provisioning,
+financial dispatch or receiving/protection work, explicitly call
+`pndr_owner_setup::select_pre_enrollment_archive_worker` with the original setup
+environment and one corrected immutable archive-worker pin. It verifies the
+actual old/new pinned executables and unchanged command/context, preserves the
+original `setup-command`, Original binding and wallet head, and atomically retains
+one immutable `setup-archive-selection`. Continue that same setup using the
+selected pin. A different second selection or progressed enrollment refuses;
+this API supplies no reenrollment, signing-history reset or recovery shortcut.
+
 For a diagnosed owner-code correction, the adapter's explicit
 `resume --owner-build BUILD_ID` selects one source-bound immutable owner
 executable. Its provenance must bind the original runtime and native manifest.

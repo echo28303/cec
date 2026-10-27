@@ -101,6 +101,103 @@ fn selected_root() -> Check<PathBuf> {
     ck(setup::private_directory(&root), "ROOT_PRIVATE")?;
     Ok(root)
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialWorkerSelection {
+    schema: String,
+    worker_build_id: String,
+    original_runtime_sha256: String,
+    native_manifest_sha256: String,
+    original_archive_sha256: String,
+    original_provider_sha256: String,
+    original_archive: PinnedFile,
+    original_provider: PinnedFile,
+    roles: std::collections::BTreeMap<String, PinnedFile>,
+}
+fn selected_initial_workers(root: &Path, native: &Path, input: &Value) -> Check<Value> {
+    let mut roles = input["roles"].clone();
+    let path = root.join("pre-enrollment-worker-selection.json");
+    if !path.exists() {
+        return Ok(roles);
+    }
+    need(
+        root == Path::new(SUPPLY_ROOT),
+        "INITIAL_WORKER_SELECTION_EXACT_SUPPLY_SCOPE",
+    )?;
+    let selection: InitialWorkerSelection = ck(
+        serde_json::from_slice(&read(&path, 65536)?),
+        "INITIAL_WORKER_SELECTION",
+    )?;
+    need(
+        selection.schema == "cec-nam-pre-enrollment-workers-v1"
+            && hash(&selection.worker_build_id).is_ok()
+            && selection
+                .roles
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                == ["archive", "provider"]
+            && selection.original_runtime_sha256
+                == hex::encode(Sha256::digest(read(&root.join("runtime.json"), 65536)?))
+            && selection.native_manifest_sha256
+                == hex::encode(Sha256::digest(read(
+                    &native.join("manifest.json"),
+                    4 * 1024 * 1024,
+                )?)),
+        "INITIAL_WORKER_SELECTION_ORIGINAL_CONTEXT",
+    )?;
+    for (name, original, digest) in [
+        (
+            "archive",
+            selection.original_archive,
+            selection.original_archive_sha256,
+        ),
+        (
+            "provider",
+            selection.original_provider,
+            selection.original_provider_sha256,
+        ),
+    ] {
+        let original_pin: PinnedFile = ck(
+            serde_json::from_value(input["roles"][name].clone()),
+            "INITIAL_WORKER_ORIGINAL_ROLE",
+        )?;
+        need(
+            original.path == original_pin.path
+                && original.sha256_hex == original_pin.sha256_hex
+                && digest == original_pin.sha256_hex,
+            "INITIAL_WORKER_ORIGINAL_PIN",
+        )?;
+        let corrected = selection
+            .roles
+            .get(name)
+            .ok_or("EXACT_INITIAL_WORKER_PAIR")?;
+        hash(&corrected.sha256_hex)?;
+        let expected =
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
+                .join(&corrected.sha256_hex);
+        need(
+            corrected.path == expected
+                && ck(
+                    std::fs::canonicalize(&expected),
+                    "INITIAL_WORKER_CANONICAL_OBJECT",
+                )? == expected
+                && ck(
+                    std::fs::symlink_metadata(&expected),
+                    "INITIAL_WORKER_OBJECT",
+                )?
+                .is_file()
+                && pin(&expected)?.sha256_hex == corrected.sha256_hex,
+            "INITIAL_WORKER_ACTUAL_IMMUTABLE_PIN",
+        )?;
+        roles[name] = ck(
+            serde_json::to_value(corrected),
+            "INITIAL_WORKER_EFFECTIVE_ROLE",
+        )?;
+    }
+    Ok(roles)
+}
+
 pub(super) struct Owner {
     pub(super) wallet: WalletV2,
     pub(super) view: VerifiedIncremental,
@@ -145,7 +242,7 @@ impl Run {
             )?),
             "MANIFEST",
         )?;
-        let roles = input["roles"].clone();
+        let roles = selected_initial_workers(&root, &native, &input)?;
         let helper: PinnedFile = ck(
             serde_json::from_value(roles["helper"].clone()),
             "HELPER_ROLE",
@@ -244,6 +341,42 @@ impl Run {
         };
         for n in 0..3 {
             let request = self.request(n);
+            if self
+                .root
+                .join("pre-enrollment-worker-selection.json")
+                .exists()
+                && request.directory.join("setup-command").exists()
+                && !request.directory.join("setup-archive-selection").exists()
+            {
+                let original: PinnedFile = ck(
+                    serde_json::from_value(self.input["roles"]["archive"].clone()),
+                    "ORIGINAL_SETUP_ARCHIVE_PIN",
+                )?;
+                let previous = SetupEnvironment {
+                    genesis: self.genesis.clone(),
+                    history_helper: &helper,
+                    engine_genesis: &self.engine,
+                    history_blocks: &history,
+                    original_height: 1,
+                    archive_worker: ArchiveWorkerPin {
+                        path: original.path,
+                        sha256: hash(&original.sha256_hex)?,
+                    },
+                };
+                // A fresh q/r command already written with the corrected pin
+                // continues directly; only the retained original p command
+                // may enter the strict one-time pre-enrollment transition.
+                if setup::query_status(&request, &previous).is_ok() {
+                    ck(
+                        setup::select_pre_enrollment_archive_worker(
+                            &request,
+                            &previous,
+                            &env.archive_worker,
+                        ),
+                        "SELECT_PRE_ENROLLMENT_ARCHIVE_WORKER",
+                    )?;
+                }
+            }
             let result = ck(setup::create_wallet(&request, &env), "CREATE_WALLET")?;
             need(
                 result.state == SetupState::AwaitingServiceProtection,
