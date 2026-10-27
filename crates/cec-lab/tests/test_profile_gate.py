@@ -4,6 +4,7 @@ The compiled identity subprocess is mocked; no generator, prover, native engine,
 wallet or signing identity is executed/created by this component suite. Synthetic
 VERIFIED_LOCAL strings exercise the parser and are not artifact qualification.
 """
+import ast
 import copy
 import hashlib
 import importlib.machinery
@@ -123,11 +124,11 @@ class ProfileGate(unittest.TestCase):
         run._context, run._runtime_binaries, run.runtime_selection = None, {}, None
         return run
 
-    def controller_fixture(self):
+    def controller_fixture(self, name="integration-run-01"):
         source = self.root/'scripts/cec-lab'
         source.parent.mkdir(mode=0o700)
         source.write_bytes(Path(lab.__file__).read_bytes())
-        path = self.root/'.local/CEC-NAM/S08/integration-run-01/native'
+        path = self.root/'.local/CEC-NAM/S08'/name/'native'
         path.parent.mkdir(parents=True,mode=0o700)
         run = self.make_run(path)
         driver = run.path/'bin/cec-lab-driver.py'
@@ -156,6 +157,34 @@ class ProfileGate(unittest.TestCase):
             current = patch.object(lab,name,value); current.start()
             self.addCleanup(current.stop)
         return run,build,identity,source,store.object(build['roles']['controller']['sha256'])
+
+    def test_initializer_handoff_reuses_actual_prekey_identity_without_query(self):
+        run = self.make_run()
+        tree = ast.parse(Path(lab.__file__).read_bytes())
+        initializer = next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='initialize')
+        handoff = next(node for node in ast.walk(initializer) if isinstance(node,ast.Assign)
+                       and any(isinstance(target,ast.Attribute) and target.attr=='_compiled_profile_identity'
+                               for target in node.targets))
+        generator = Path(run.binary('generator'))
+        before = snapshot(run.path)
+        # Execute the maintained initializer's actual handoff assignment, rather
+        # than reconstructing its cache tuple in a parallel test implementation.
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[handoff],type_ignores=[])),lab.__file__,'exec'),
+             {'verified_run':run,'frozen_generator':generator,'frozen_metadata':generator.stat(),
+              'profile_command':{'binary_sha256':lab.digest(generator)},'reference':self.identity})
+        with patch.object(lab.subprocess,'run',side_effect=AssertionError('pre-key identity must be reused')):
+            run.require_active_profile()
+        self.assertEqual(snapshot(run.path),before)
+
+    def test_supply_controller_exact_fresh02_scope_preserves_original_driver(self):
+        run,_build,identity,_source,_artifact = self.controller_fixture('integration-run-02')
+        with patch.object(lab.subprocess,'run',return_value=self.result(identity)) as query:
+            run.require_active_profile(); run.require_active_profile()
+            query.assert_called_once()
+        self.assertEqual(run.binary_sha256('driver'),identity['driver_sha256'])
+        run.path = run.path.parent.parent/'integration-run-03/native'
+        with self.assertRaisesRegex(lab.LabError,'CONTROLLER_SCOPE'):
+            run._check_nam_supply_controller()
 
     def test_supply_controller_double_binding_preserves_original_profile_and_queries_once(self):
         run,build,identity,source,artifact = self.controller_fixture()

@@ -1069,7 +1069,8 @@ class Run:
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""
         require(ROOT == NAM_SUPPLY_SOURCE_ROOT
-                and self.path == ROOT / ".local/CEC-NAM/S08/integration-run-01/native"
+                and self.path in (ROOT / ".local/CEC-NAM/S08/integration-run-01/native",
+                                  ROOT / ".local/CEC-NAM/S08/integration-run-02/native")
                 and getattr(self, "_context", None) is None and self.runtime_selection is None
                 and getattr(self, "_s28_node_selection", None) is None,
                 "NAM_SUPPLY_CONTROLLER_SCOPE")
@@ -2601,7 +2602,7 @@ def initialize(args) -> dict:
         frozen_generator = Path(verified_run.binary("generator"))
         frozen_metadata = frozen_generator.stat()
         verified_run._compiled_profile_identity = (
-            (str(frozen_generator.resolve(strict=True)), profile_command["binary_sha256"], None),
+            (str(frozen_generator.resolve(strict=True)), profile_command["binary_sha256"], None, None),
             (frozen_metadata.st_dev, frozen_metadata.st_ino, frozen_metadata.st_size, frozen_metadata.st_mtime_ns),
             reference,
         )

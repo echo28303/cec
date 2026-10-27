@@ -537,7 +537,7 @@ def select_current_discovery(runtime, roles, build_id=None):
 def select_controller(runtime, build_id):
     if build_id is None:
         return None, None, None
-    need(ROOT == SUPPLY_ROOT and len(build_id) == 64
+    need(ROOT in SUPPLY_ROOTS and len(build_id) == 64
          and all(c in '0123456789abcdef' for c in build_id), 'EXACT_CONTROLLER_BUILD_REQUIRED')
     artifact = module('nam_payments_controller_artifacts', C/'scripts/cec_artifacts.py')
     store = artifact.Store()
