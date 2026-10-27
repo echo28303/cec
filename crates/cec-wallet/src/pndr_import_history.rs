@@ -899,21 +899,36 @@ fn stage_public_effect_rows(
 ) -> Result<CompletedReplay> {
     check_completed_metadata(store, genesis, &completed)?;
     let start = store.metadata()?.public_scan_count;
-    let descriptor = completed.network_descriptor();
+    let descriptor = completed.network_descriptor().clone();
     let verifier = Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
         .map_err(|_| WalletError::Artifact)?;
     for index in start..completed.payment_count() {
         let row = completed.payment(index).map_err(|_| WalletError::History)?;
-        let payment = verifier
-            .verify(&row.payment)
+        // CompletedReplay already authenticated the operation's authority at
+        // its historical position. Bind the exact supported kind/context/ID
+        // here without checking an old issuer against the final registry.
+        let identity = descriptor
+            .payment_id(&row.payment)
             .map_err(|_| WalletError::Crypto)?;
-        if !completed
-            .accepted_root(&payment.body().root.bytes())
-            .map_err(|_| WalletError::History)?
-        {
-            return Err(WalletError::History);
+        let payment =
+            cec_nam::operation::Candidate::decode(&row.payment).map_err(|_| WalletError::Crypto)?;
+        if payment.body.kind.needs_proof() {
+            verifier
+                .verify(&row.payment)
+                .map_err(|_| WalletError::Crypto)?;
+            if !completed
+                .accepted_root(&payment.body.root.bytes())
+                .map_err(|_| WalletError::History)?
+            {
+                return Err(WalletError::History);
+            }
+        } else if !matches!(
+            payment.body.kind,
+            cec_nam::operation::Kind::Register { .. } | cec_nam::operation::Kind::Rotate { .. }
+        ) {
+            return Err(WalletError::Crypto);
         }
-        if payment.identity() != row.tx
+        if identity != row.tx
             || completed
                 .applied(&row.tx)
                 .map_err(|_| WalletError::History)?
@@ -921,7 +936,7 @@ fn stage_public_effect_rows(
         {
             return Err(WalletError::History);
         }
-        for (slot, cmx) in payment.body().outputs.iter().enumerate() {
+        for (slot, cmx) in payment.body.outputs.iter().enumerate() {
             let position = row
                 .first_position
                 .checked_add(slot as u64)
@@ -934,7 +949,7 @@ fn stage_public_effect_rows(
                 return Err(WalletError::History);
             }
         }
-        for nf in &payment.body().nullifiers {
+        for nf in &payment.body.nullifiers {
             let nf = nf.bytes();
             if completed.spend(&nf).map_err(|_| WalletError::History)? != Some(row.tx) {
                 return Err(WalletError::History);
@@ -959,7 +974,7 @@ fn stage_public_effect_rows(
             store.stage_scan_chunk(
                 &[],
                 &payment
-                    .body()
+                    .body
                     .nullifiers
                     .iter()
                     .map(|nf| nf.bytes())
