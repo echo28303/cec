@@ -951,24 +951,41 @@ impl Store {
         domain: usize,
         current: bool,
     ) -> Result<(u64, u64)> {
+        self.publication_validate_closure_checked(&s.closure[domain], current, None)
+    }
+    fn publication_validate_closure_checked(
+        &self,
+        closure: &wire::Closure,
+        current: bool,
+        checked: Option<(
+            &super::AuditedAssociations,
+            &super::admission::HistoricalProtectionAudit,
+        )>,
+    ) -> Result<(u64, u64)> {
         let e = self.enrollment12()?;
-        let closure = &s.closure[domain];
         let mut members = Vec::new();
         let mut total = 0u64;
         for raw in &closure.members {
             let a = Association::from_wire(raw)?;
-            if self
-                .read(
-                    &super::key(b'O', &[&e.namespace, &a.object]),
-                    super::super::protocol::MAX_OBJECT,
-                )?
-                .is_none()
-            {
-                return Err(Error::Denied);
-            }
-            let (r, bytes) = self.association(&a.object)?;
-            if Association::from_receipt(&r) != a || bytes.len() != a.length as usize {
-                return Err(Error::Denied);
+            if let Some((associations, _)) = checked {
+                let (receipt, length) = associations.get(&a.object).ok_or(Error::Denied)?;
+                if Association::from_receipt(receipt) != a || length != a.length as usize {
+                    return Err(Error::Denied);
+                }
+            } else {
+                if self
+                    .read(
+                        &super::key(b'O', &[&e.namespace, &a.object]),
+                        super::super::protocol::MAX_OBJECT,
+                    )?
+                    .is_none()
+                {
+                    return Err(Error::Denied);
+                }
+                let (r, bytes) = self.association(&a.object)?;
+                if Association::from_receipt(&r) != a || bytes.len() != a.length as usize {
+                    return Err(Error::Denied);
+                }
             }
             total = total
                 .checked_add(u64::from(a.length))
@@ -976,7 +993,7 @@ impl Store {
             members.push(a)
         }
         let mut covered = BTreeSet::new();
-        self.with_retained_protections(&closure.sets, current, |protection| {
+        let check = |protection: &super::admission::Protected| {
             let f = protection.fields();
             if f.namespace != e.namespace || f.account != e.account || f.policy != e.policy {
                 return Err(Error::Denied);
@@ -989,7 +1006,15 @@ impl Store {
                 covered.insert(index);
             }
             Ok(())
-        })?;
+        };
+        if let Some((_, audit)) = checked {
+            if !current {
+                return Err(Error::Invalid);
+            }
+            self.with_audited_current_protections(audit, &closure.sets, check)?;
+        } else {
+            self.with_retained_protections(&closure.sets, current, check)?;
+        }
         if covered.len() != members.len() {
             return Err(Error::Denied);
         }
@@ -1674,6 +1699,17 @@ impl Store {
         Ok(())
     }
     fn publication_ready(&self, state: &State, domain: usize) -> Result<bool> {
+        self.publication_ready_checked(state, domain, None)
+    }
+    fn publication_ready_checked(
+        &self,
+        state: &State,
+        domain: usize,
+        checked: Option<(
+            &super::AuditedAssociations,
+            &super::admission::HistoricalProtectionAudit,
+        )>,
+    ) -> Result<bool> {
         if self
             .migration_publication_context()?
             .is_some_and(|context| !context.ready)
@@ -1689,7 +1725,7 @@ impl Store {
             return Ok(false);
         }
         let s = self.publication_statement(&state.publication)?;
-        match self.publication_validate_closure(&s, domain, true) {
+        match self.publication_validate_closure_checked(&s.closure[domain], true, checked) {
             Ok(_) => Ok(true),
             Err(Error::Denied | Error::Invalid | Error::ImmutableConflict) => Ok(false),
             Err(e) => Err(e),
@@ -1704,8 +1740,7 @@ impl Store {
     ) -> Result<Observation> {
         self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])?;
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
-        self.guarded((|| {
-            self.audit_inner()?;
+        self.guarded(self.audit_inner_with(|_, associations, ledger| {
             self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])?;
             // A durable migration tombstone is an authenticated stale epoch,
             // distinct from ordinary expired protection's guarded snapshot.
@@ -1748,11 +1783,15 @@ impl Store {
                 revision: state.revision,
                 cut: state.cut,
                 pending: state.pending,
-                ready: self.publication_ready(&state, domain)?,
+                ready: self.publication_ready_checked(
+                    &state,
+                    domain,
+                    ledger.map(|ledger| (associations, ledger)),
+                )?,
                 domain: domain as u8,
             })?;
             Ok(Observation { snapshot, records })
-        })())
+        }))
     }
     /// Caller holds Store.write after authentication and the complete audit.
     /// A cursor from a genuinely retained different pair is a stale epoch, not
@@ -3439,7 +3478,15 @@ mod historical_audit_tests {
             .map_err(|_| Error::StorageUnavailable)?;
         let _temp = Temp(root.clone());
         let metrics = Arc::new(Metrics::default());
-        let (store, closures, payloads) = fixture(&root.join("namespace"), metrics.clone())?;
+        let (mut store, closures, payloads) = fixture(&root.join("namespace"), metrics.clone())?;
+        struct AdvanceClock(std::sync::atomic::AtomicU64);
+        impl a::Clock for AdvanceClock {
+            fn seconds(&self) -> Result<u64> {
+                Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }
+        let clock = Arc::new(AdvanceClock(std::sync::atomic::AtomicU64::new(100)));
+        store.clock = clock.clone();
         let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
         for _ in 0..2 {
             let before = metrics.snapshot();
@@ -3449,6 +3496,24 @@ mod historical_audit_tests {
             // A new audit repeats it once per physical object, never zero times.
             assert_eq!(
                 after[metric::READBACK] - before[metric::READBACK],
+                payloads.len() as u64
+            );
+        }
+        for _ in 0..2 {
+            let before = metrics.snapshot();
+            store.audit_inner_with(|_, associations, ledger| {
+                let ledger = ledger.ok_or(Error::IntegrityFailure)?;
+                for closure in &closures {
+                    store.publication_validate_closure_checked(
+                        closure,
+                        true,
+                        Some((associations, ledger)),
+                    )?;
+                }
+                Ok(())
+            })?;
+            assert_eq!(
+                metrics.snapshot()[metric::READBACK] - before[metric::READBACK],
                 payloads.len() as u64
             );
         }
@@ -3498,7 +3563,16 @@ mod historical_audit_tests {
                 .db
                 .write_opt(batch, &durability())
                 .map_err(|_| Error::PersistenceUncertain)?;
-            assert!(matches!(store.audit_inner(), Err(Error::IntegrityFailure)));
+            assert!(matches!(
+                store.audit_inner_with(|_, associations, ledger| {
+                    store.publication_validate_closure_checked(
+                        &closures[2],
+                        true,
+                        Some((associations, ledger.ok_or(Error::IntegrityFailure)?)),
+                    )
+                }),
+                Err(Error::IntegrityFailure)
+            ));
             let mut batch = WriteBatch::default();
             batch.put(&key, original);
             store
@@ -3513,6 +3587,26 @@ mod historical_audit_tests {
                 payloads.len() as u64
             );
         }
+        let expired_at = store
+            .fc()?
+            .policy
+            .max_funded_until
+            .checked_add(1)
+            .ok_or(Error::Invalid)?;
+        clock
+            .0
+            .store(expired_at, std::sync::atomic::Ordering::SeqCst);
+        let expired = store.audit_inner_with(|_, associations, ledger| {
+            store.publication_validate_closure_checked(
+                &closures[2],
+                true,
+                Some((associations, ledger.ok_or(Error::IntegrityFailure)?)),
+            )
+        });
+        assert!(
+            matches!(expired, Err(Error::Denied)),
+            "current protection result={expired:?}"
+        );
         Ok(())
     }
     #[test]

@@ -994,6 +994,19 @@ impl Store {
         self.guarded(self.audit_inner())
     }
     fn audit_inner(&self) -> Result<Counts> {
+        self.audit_inner_with(|counts, _, _| Ok(counts))
+    }
+    // A read-only consumer may reuse this audit's authenticated metadata while
+    // its caller still holds Store.write. Borrowed views cannot escape the
+    // callback; every later request runs all physical and metadata checks anew.
+    fn audit_inner_with<T>(
+        &self,
+        finish: impl FnOnce(
+            Counts,
+            &AuditedAssociations,
+            Option<&admission::HistoricalProtectionAudit>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         if self.required(N, journal::MAX_CONFIG12)? != *self.config.raw {
             return Err(Error::IntegrityFailure);
         }
@@ -1133,7 +1146,7 @@ impl Store {
         self.journal_audit()?;
         self.publication_audit(ledger.as_ref(), &associations)?;
         self.migration_audit()?;
-        Ok(total)
+        finish(total, &associations, ledger.as_ref())
     }
     #[cfg(test)]
     pub fn test_oracle(&self) -> Result<[u64; 6]> {

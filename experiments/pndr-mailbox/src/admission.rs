@@ -1674,6 +1674,19 @@ impl Store {
         }
         Ok(())
     }
+    /// Reuse only the completed audit in one write-locked read-only request.
+    /// Current time and the latest protection term remain live checks.
+    pub(super) fn with_audited_current_protections(
+        &self,
+        audit: &HistoricalProtectionAudit,
+        references: &[[u8; 64]],
+        mut check: impl FnMut(&Protected) -> Result<()>,
+    ) -> Result<()> {
+        audit.visit(references, |protected| {
+            protected.current_at(self.now(&audit.ledger)?)?;
+            check(protected)
+        })
+    }
     // The caller has just checked every physical O/I/R association in the
     // same immutable Store audit. Only that call may provide this metadata.
     pub(super) fn admission_audit(
