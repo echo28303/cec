@@ -5,7 +5,7 @@ use cec_nam::{
     note::{self, FieldBytes, NATIVE, Opening},
     operation::{Candidate, Context, Kind},
     proof::{
-        Artifacts, Effects, NoteTree, Prover, SpendWitness, TransferKind, VerifiedTransfer,
+        Artifacts, Effects, NoteTree, Prover, SpendWitness, TransferKind, VerifiedOperation,
         Verifier,
     },
     registry::{AllocationState, GenesisConfig},
@@ -147,7 +147,7 @@ fn run_case(
     outputs: &[Opening],
     fee: u64,
     dir: Option<&Path>,
-) -> VerifiedTransfer {
+) -> VerifiedOperation {
     let started = Instant::now();
     let bytes = prover.build(context, kind, inputs, outputs, fee).unwrap();
     let prove_ms = started.elapsed().as_secs_f64() * 1000.;
@@ -483,11 +483,13 @@ fn complete_transfer_forms() {
     issuance.body.kind = Kind::Burn {
         asset: A,
         amount: 1,
+        nonce: 1,
     };
+    issuance.signature = Some([0; 64]);
     reject(
         &verifier,
         &issuance.encode().unwrap(),
-        Reject::Shape,
+        Reject::Proof,
         "ordinary-issuance-bypass",
     );
     // Neither editing a producer object nor a cloned view edits checked evidence.
@@ -507,4 +509,285 @@ fn complete_transfer_forms() {
     println!(
         "immutable-evidence, exact retry verification, artifact corruption, output reconstruction and unchanged target PASS; current-state/cache guard NOT_IMPLEMENTED"
     );
+}
+
+#[test]
+#[ignore = "real monetary proof/key setup; run in release for S08 component evidence"]
+fn complete_supply_forms() {
+    use ed25519_dalek::Signer;
+    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    println!(
+        "monetary source={} artifacts={} layout={}",
+        hex(artifacts.source_identity()),
+        hex(artifacts.identity()),
+        String::from_utf8_lossy(cec_nam::proof::LAYOUT)
+    );
+    let prover = Prover::new(artifacts.clone()).unwrap();
+    let context = Context {
+        bootstrap: [10; 32],
+        genesis: [20; 32],
+        proof: artifacts.identity(),
+        policy: [40; 32],
+    };
+    let verifier = Verifier::new(context.clone(), artifacts.clone()).unwrap();
+    let issuer = SigningKey::from_bytes(&[71; 32]);
+    let wrong = SigningKey::from_bytes(&[72; 32]);
+    let asset = [0xff; 32];
+    let record = TokenRecord {
+        asset,
+        precision: 0,
+        issuer: issuer.verifying_key().to_bytes(),
+        policy: SupplyPolicy::IssuerManaged,
+        lifetime_issued: 100,
+        burned: 0,
+        authority_nonce: 0,
+    };
+    let sign = |mut candidate: Candidate| {
+        assert!(candidate.signature.is_none());
+        assert!(candidate.encode().is_err());
+        candidate.signature = Some(
+            issuer
+                .sign(&candidate.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        candidate
+    };
+    let funding = opening(NATIVE, 1000, 11);
+    let anchor = NoteTree::new(&[funding.commitment().unwrap()]).unwrap();
+    let minted = opening(asset, 80, 22);
+    let mint = sign(
+        prover
+            .mint(&context, anchor.root(), asset, 80, 1, &[minted.clone()])
+            .unwrap(),
+    );
+    mint.check_token_authority(&context, &record).unwrap();
+    let mint_bytes = mint.encode().unwrap();
+    let verified = verifier.verify(&mint_bytes).unwrap();
+    assert!(
+        matches!(verified.effects(), Effects::Mint { asset: a, amount: 80, nonce: 1, outputs } if a == asset && outputs.len() == 1)
+    );
+    assert!(mint.body.nullifiers.is_empty());
+    let minted_tree = NoteTree::new(&mint.body.outputs).unwrap();
+    let returned = opening(asset, 30, 11);
+    let holder_change = opening(asset, 50, 22);
+    let transfer_bytes = prover
+        .build(
+            &context,
+            TransferKind::Payment,
+            vec![
+                SpendWitness::new(
+                    minted.clone(),
+                    Fp::from(22),
+                    minted_tree.membership(0).unwrap(),
+                )
+                .unwrap(),
+            ],
+            &[returned.clone(), holder_change],
+            0,
+        )
+        .unwrap();
+    verifier.verify(&transfer_bytes).unwrap();
+    let returned_tree = NoteTree::new(&[
+        returned.commitment().unwrap(),
+        funding.commitment().unwrap(),
+    ])
+    .unwrap();
+    let token_change = opening(asset, 10, 11);
+    let native_change = opening(NATIVE, 993, 11);
+    let burn = sign(
+        prover
+            .burn(
+                &context,
+                asset,
+                20,
+                1,
+                vec![
+                    SpendWitness::new(
+                        returned.clone(),
+                        Fp::from(11),
+                        returned_tree.membership(0).unwrap(),
+                    )
+                    .unwrap(),
+                    SpendWitness::new(funding, Fp::from(11), returned_tree.membership(1).unwrap())
+                        .unwrap(),
+                ],
+                &[token_change.clone(), native_change],
+                7,
+            )
+            .unwrap(),
+    );
+    burn.check_token_authority(&context, &record).unwrap();
+    let burn_bytes = burn.encode().unwrap();
+    let verified = verifier.verify(&burn_bytes).unwrap();
+    assert!(
+        matches!(verified.effects(), Effects::Burn { asset: a, amount: 20, nonce: 1, nullifiers, outputs, fee: 7 } if a == asset && nullifiers.len() == 2 && outputs.len() == 2)
+    );
+    let change_tree = NoteTree::new(&burn.body.outputs).unwrap();
+    let full = sign(
+        prover
+            .burn(
+                &context,
+                asset,
+                10,
+                1,
+                vec![
+                    SpendWitness::new(
+                        token_change,
+                        Fp::from(11),
+                        change_tree.membership(0).unwrap(),
+                    )
+                    .unwrap(),
+                ],
+                &[],
+                0,
+            )
+            .unwrap(),
+    );
+    let full_bytes = full.encode().unwrap();
+    verifier.verify(&full_bytes).unwrap();
+    assert!(full.body.outputs.is_empty() && full.body.nullifiers.len() == 1 && full.body.fee == 0);
+    assert!(
+        mint.check_signature(&context, wrong.verifying_key().to_bytes())
+            .is_err()
+    );
+    assert!(
+        burn.check_signature(&context, wrong.verifying_key().to_bytes())
+            .is_err()
+    );
+    let mut holder_only = burn.clone();
+    holder_only.signature = None;
+    assert!(holder_only.encode().is_err());
+    for original in [&mint, &burn] {
+        for mutation in ["asset", "delta", "nonce", "effects", "proof", "root"] {
+            let mut changed = original.clone();
+            match mutation {
+                "asset" => match &mut changed.body.kind {
+                    Kind::Mint { asset, .. } | Kind::Burn { asset, .. } => asset[31] ^= 1,
+                    _ => unreachable!(),
+                },
+                "delta" => match &mut changed.body.kind {
+                    Kind::Mint { amount, .. } | Kind::Burn { amount, .. } => *amount += 1,
+                    _ => unreachable!(),
+                },
+                "nonce" => match &mut changed.body.kind {
+                    Kind::Mint { nonce, .. } | Kind::Burn { nonce, .. } => *nonce += 1,
+                    _ => unreachable!(),
+                },
+                "effects" => {
+                    changed.body.outputs[0] =
+                        FieldBytes::from_field(changed.body.outputs[0].field() + Fp::ONE)
+                }
+                "proof" => changed.proof[0] ^= 1,
+                "root" => {
+                    changed.body.root = FieldBytes::from_field(changed.body.root.field() + Fp::ONE)
+                }
+                _ => unreachable!(),
+            }
+            // A fresh valid current issuer signature eliminates stale outer
+            // authorization as an explanation for cryptographic proof rejection.
+            changed.signature = Some(
+                issuer
+                    .sign(&changed.authorization_message().unwrap())
+                    .to_bytes(),
+            );
+            changed.check_signature(&context, record.issuer).unwrap();
+            reject(
+                &verifier,
+                &changed.encode().unwrap(),
+                Reject::Proof,
+                mutation,
+            );
+        }
+    }
+    let mut changed_context = mint.clone();
+    changed_context.body.context.policy[0] ^= 1;
+    changed_context.signature = Some(
+        issuer
+            .sign(&changed_context.authorization_message().unwrap())
+            .to_bytes(),
+    );
+    changed_context
+        .check_signature(&changed_context.body.context, record.issuer)
+        .unwrap();
+    let changed_verifier =
+        Verifier::new(changed_context.body.context.clone(), artifacts.clone()).unwrap();
+    reject(
+        &changed_verifier,
+        &changed_context.encode().unwrap(),
+        Reject::Proof,
+        "mint-rebound-context",
+    );
+    let mut reordered = burn.clone();
+    reordered.body.outputs.swap(0, 1);
+    reordered.signature = Some(
+        issuer
+            .sign(&reordered.authorization_message().unwrap())
+            .to_bytes(),
+    );
+    reordered.check_signature(&context, record.issuer).unwrap();
+    reject(
+        &verifier,
+        &reordered.encode().unwrap(),
+        Reject::Proof,
+        "burn-ordered-output-association",
+    );
+    let mut relabeled = burn.clone();
+    relabeled.body.kind = Kind::Transfer;
+    relabeled.signature = None;
+    reject(
+        &verifier,
+        &relabeled.encode().unwrap(),
+        Reject::Proof,
+        "burn-as-transfer",
+    );
+    let mut signature_only = burn.clone();
+    signature_only.proof = mint.proof.clone();
+    signature_only.signature = Some(
+        issuer
+            .sign(&signature_only.authorization_message().unwrap())
+            .to_bytes(),
+    );
+    signature_only
+        .check_signature(&context, record.issuer)
+        .unwrap();
+    reject(
+        &verifier,
+        &signature_only.encode().unwrap(),
+        Reject::Proof,
+        "issuer-without-spend-proof",
+    );
+    for (name, expected) in [
+        ("mint", &mint_bytes),
+        ("return-transfer", &transfer_bytes),
+        ("burn", &burn_bytes),
+        ("full-burn", &full_bytes),
+    ] {
+        assert!(verifier.verify(expected).unwrap().bytes() == expected);
+        println!("production monetary proof {name}: PASS");
+    }
+    if let Some(dir) = std::env::var_os("CEC_NAM_EVIDENCE_DIR").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in [
+            ("mint.candidate", &mint_bytes),
+            ("return-transfer.candidate", &transfer_bytes),
+            ("burn.candidate", &burn_bytes),
+            ("full-burn.candidate", &full_bytes),
+        ] {
+            export(Some(&dir), name, bytes);
+        }
+        export(Some(&dir), "parameters.bin", artifacts.parameter_bytes());
+        export(Some(&dir), "verifier.txt", artifacts.verifier_bytes());
+        export(
+            Some(&dir),
+            "source-id.txt",
+            hex(artifacts.source_identity()).as_bytes(),
+        );
+        export(
+            Some(&dir),
+            "artifact-id.txt",
+            hex(artifacts.identity()).as_bytes(),
+        );
+    }
+    // Synthetic authenticated-state substitutes are not used: this test proves
+    // cryptographic composition only, and makes no native settlement claim.
 }

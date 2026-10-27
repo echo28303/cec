@@ -8,7 +8,7 @@ use crate::{
     note::{self, DEPTH, FieldBytes, INPUTS, OUTPUTS, Opening},
     operation::{Body, Candidate, Context, Kind},
 };
-use ff::Field;
+use ff::{Field, PrimeField};
 use halo2_proofs::{
     plonk::{
         ProvingKey, SingleVerifier, VerifyingKey, create_proof, keygen_pk, keygen_vk, verify_proof,
@@ -21,7 +21,7 @@ use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
 /// One fixed public-input interpretation; changes select a new compiled profile.
-pub const LAYOUT: &[u8] = b"NAM/transfer:depth32:in3:out7:u64:asset128x2;root,fee,nf3,cm7,intent128x2,contribution;prefix-zero;Blake2b-Challenge255";
+pub const LAYOUT: &[u8] = b"NAM/monetary:depth32:in3:out7:u64:asset128x2:delta128;root,fee,nf3,cm7,intent128x2,contribution,mint,burn,supply_asset128x2,supply_delta;prefix-zero:unique-effects;Blake2b-Challenge255";
 
 /// Deterministically derived public parameters and verifier for the compiled path.
 /// No external material can appoint a different relation. Share this object and
@@ -51,6 +51,8 @@ impl Artifacts {
                 include_bytes!("circuit.rs"),
                 include_bytes!("note.rs"),
                 include_bytes!("operation.rs"),
+                include_bytes!("lib.rs"),
+                include_bytes!("supply.rs"),
                 include_bytes!("proof.rs"),
                 include_bytes!("../Cargo.toml"),
                 include_bytes!("../../../Cargo.lock"),
@@ -185,8 +187,7 @@ impl SpendWitness {
     }
 }
 
-/// The only operations accepted by this monetary relation. Supply operations
-/// have no mint/burn/skip-membership mode in this verifier.
+/// Ordinary monetary operations accepted alongside the explicit supply methods.
 #[derive(Clone)]
 pub enum TransferKind {
     Payment,
@@ -229,6 +230,65 @@ impl Prover {
             return Err(Reject::Artifact);
         }
         let (body, payment) = prepare(context, kind, inputs, outputs, fee)?;
+        self.prove(body, payment)?.encode()
+    }
+    /// Build an unsigned proof-bearing mint. `root` is the current canonical
+    /// anchor, even though mint has no inputs. Caller must authorize the final
+    /// proof with the current issuer before Candidate::encode can succeed.
+    pub fn mint(
+        &self,
+        context: &Context,
+        root: FieldBytes,
+        asset: Id,
+        amount: u128,
+        nonce: u64,
+        outputs: &[Opening],
+    ) -> Result<Candidate> {
+        let (body, payment) = prepare_monetary(
+            context,
+            Kind::Mint {
+                asset,
+                amount,
+                nonce,
+            },
+            vec![],
+            outputs,
+            0,
+            Some(root),
+        )?;
+        self.prove(body, payment)
+    }
+    /// Build a burn with real note ownership/membership and optional CEC fee.
+    /// The unsigned result must receive current issuer authorization over
+    /// authorization_message(), which includes this final proof, before encoding.
+    pub fn burn(
+        &self,
+        context: &Context,
+        asset: Id,
+        amount: u128,
+        nonce: u64,
+        inputs: Vec<SpendWitness>,
+        outputs: &[Opening],
+        fee: u64,
+    ) -> Result<Candidate> {
+        let (body, payment) = prepare_monetary(
+            context,
+            Kind::Burn {
+                asset,
+                amount,
+                nonce,
+            },
+            inputs,
+            outputs,
+            fee,
+            None,
+        )?;
+        self.prove(body, payment)
+    }
+    fn prove(&self, body: Body, payment: Payment) -> Result<Candidate> {
+        if body.context.proof != self.artifacts.identity() {
+            return Err(Reject::Artifact);
+        }
         let public = statement(&body)?;
         debug_assert_eq!(payment.public(), public);
         let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
@@ -241,27 +301,39 @@ impl Prover {
             &mut transcript,
         )
         .map_err(|_| Reject::Proof)?;
-        Candidate {
+        Ok(Candidate {
             body,
             proof: transcript.finalize(),
             signature: None,
-        }
-        .encode()
+        })
     }
 }
 // Shared constructor mapping, also exercised by generated-output spending tests.
 fn prepare(
     context: &Context,
     kind: TransferKind,
-    mut inputs: Vec<SpendWitness>,
+    inputs: Vec<SpendWitness>,
     outputs: &[Opening],
     fee: u64,
 ) -> Result<(Body, Payment)> {
-    if inputs.is_empty() || inputs.len() > INPUTS || outputs.len() > OUTPUTS {
+    prepare_monetary(context, kind.kind(), inputs, outputs, fee, None)
+}
+fn prepare_monetary(
+    context: &Context,
+    kind: Kind,
+    mut inputs: Vec<SpendWitness>,
+    outputs: &[Opening],
+    fee: u64,
+    mint_root: Option<FieldBytes>,
+) -> Result<(Body, Payment)> {
+    if inputs.len() > INPUTS || outputs.len() > OUTPUTS {
         return Err(Reject::Shape);
     }
     inputs.sort_by_key(|s| s.nullifier().expect("validated witness").bytes());
-    let root = inputs[0].root()?;
+    let root = match mint_root {
+        Some(root) => root,
+        None => inputs.first().ok_or(Reject::Shape)?.root()?,
+    };
     let mut balances = BTreeMap::<Id, (u128, u128)>::new();
     for input in &inputs {
         if input.root()? != root {
@@ -280,8 +352,20 @@ fn prepare(
             .ok_or(Reject::Overflow)?;
     }
     balances.entry(note::NATIVE).or_default().1 += fee as u128;
+    match &kind {
+        Kind::Mint { asset, amount, .. } => {
+            let value = &mut balances.entry(*asset).or_default().0;
+            *value = value.checked_add(*amount).ok_or(Reject::Overflow)?;
+        }
+        Kind::Burn { asset, amount, .. } => {
+            let value = &mut balances.entry(*asset).or_default().1;
+            *value = value.checked_add(*amount).ok_or(Reject::Overflow)?;
+        }
+        Kind::Transfer | Kind::FeeContribution { .. } => {}
+        _ => return Err(Reject::Shape),
+    }
     if balances.iter().any(|(asset, (i, o))| {
-        i != o || (matches!(kind, TransferKind::Contribution { .. }) && *asset != note::NATIVE)
+        i != o || (matches!(kind, Kind::FeeContribution { .. }) && *asset != note::NATIVE)
     }) {
         return Err(Reject::Bounds);
     }
@@ -297,7 +381,7 @@ fn prepare(
             .map(Opening::commitment)
             .collect::<Result<_>>()?,
         fee,
-        kind: kind.kind(),
+        kind,
     };
     body.validate()?;
     let mut payment = empty();
@@ -318,7 +402,20 @@ fn prepare(
     payment.root = root.field();
     payment.fee = Fp::from(fee);
     payment.intent = note::asset_limbs(body.intent()?);
-    payment.contribution = Fp::from(u64::from(matches!(kind, TransferKind::Contribution { .. })));
+    payment.contribution = Fp::from(u64::from(matches!(body.kind, Kind::FeeContribution { .. })));
+    match body.kind {
+        Kind::Mint { asset, amount, .. } => {
+            payment.mint = Fp::ONE;
+            payment.supply_asset = note::asset_limbs(asset);
+            payment.supply_delta = Fp::from_u128(amount);
+        }
+        Kind::Burn { asset, amount, .. } => {
+            payment.burn = Fp::ONE;
+            payment.supply_asset = note::asset_limbs(asset);
+            payment.supply_delta = Fp::from_u128(amount);
+        }
+        _ => {}
+    }
     payment.refresh_effects();
     Ok((body, payment))
 }
@@ -342,6 +439,10 @@ fn empty() -> Payment {
         outputs: std::array::from_fn(|_| Note::default()),
         intent: [Fp::ZERO; 2],
         contribution: Fp::ZERO,
+        mint: Fp::ZERO,
+        burn: Fp::ZERO,
+        supply_asset: [Fp::ZERO; 2],
+        supply_delta: Fp::ZERO,
         fee: Fp::ZERO,
         root: Fp::ZERO,
         nullifiers: [Fp::ZERO; INPUTS],
@@ -352,30 +453,35 @@ fn empty() -> Payment {
 }
 fn statement(body: &Body) -> Result<Vec<Fp>> {
     body.validate()?;
-    let contribution = match body.kind {
-        Kind::Transfer => Fp::ZERO,
-        Kind::FeeContribution { .. } => Fp::ONE,
+    let (contribution, mint, burn, asset, delta) = match body.kind {
+        Kind::Transfer => (0, 0, 0, note::NATIVE, 0),
+        Kind::FeeContribution { .. } => (1, 0, 0, note::NATIVE, 0),
+        Kind::Mint { asset, amount, .. } => (0, 1, 0, asset, amount),
+        Kind::Burn { asset, amount, .. } => (0, 0, 1, asset, amount),
         _ => return Err(Reject::Shape),
     };
     let mut public = vec![body.root.field(), Fp::from(body.fee)];
     public.extend((0..INPUTS).map(|i| body.nullifiers.get(i).map_or(Fp::ZERO, |n| n.field())));
     public.extend((0..OUTPUTS).map(|i| body.outputs.get(i).map_or(Fp::ZERO, |n| n.field())));
     public.extend(note::asset_limbs(body.intent()?));
-    public.push(contribution);
+    public.extend([Fp::from(contribution), Fp::from(mint), Fp::from(burn)]);
+    public.extend(note::asset_limbs(asset));
+    public.push(Fp::from_u128(delta));
     Ok(public)
 }
 
 /// Immutable successful result, inseparable from its exact candidate/context/kind.
 /// There is no public constructor or mutable access. This is NOT finality,
-/// unspentness, an accepted anchor, exclusion eligibility, or spendability.
+/// unspentness, current issuer authorization, an accepted anchor, exclusion
+/// eligibility, or spendability. Supply signatures require authenticated state.
 #[derive(Clone)]
-pub struct VerifiedTransfer(Arc<VerifiedInner>);
+pub struct VerifiedOperation(Arc<VerifiedInner>);
 struct VerifiedInner {
     bytes: Arc<[u8]>,
     body: Body,
     identity: Id,
 }
-impl VerifiedTransfer {
+impl VerifiedOperation {
     pub fn bytes(&self) -> &[u8] {
         &self.0.bytes
     }
@@ -399,12 +505,48 @@ impl VerifiedTransfer {
                 target: *target,
                 exclusion: *exclusion,
             },
-            _ => unreachable!("only transfer kinds can be verified"),
+            Kind::Mint {
+                asset,
+                amount,
+                nonce,
+            } => Effects::Mint {
+                asset: *asset,
+                amount: *amount,
+                nonce: *nonce,
+                outputs: &self.0.body.outputs,
+            },
+            Kind::Burn {
+                asset,
+                amount,
+                nonce,
+            } => Effects::Burn {
+                asset: *asset,
+                amount: *amount,
+                nonce: *nonce,
+                nullifiers: &self.0.body.nullifiers,
+                outputs: &self.0.body.outputs,
+                fee: self.0.body.fee,
+            },
+            _ => unreachable!("only monetary kinds can be verified"),
         }
     }
 }
 /// A view of immutable evidence, not an independently applicable effect object.
 pub enum Effects<'a> {
+    Mint {
+        asset: Id,
+        amount: u128,
+        nonce: u64,
+        outputs: &'a [FieldBytes],
+    },
+    Burn {
+        asset: Id,
+        amount: u128,
+        nonce: u64,
+        nullifiers: &'a [FieldBytes],
+        outputs: &'a [FieldBytes],
+        fee: u64,
+    },
     Payment {
         nullifiers: &'a [FieldBytes],
         outputs: &'a [FieldBytes],
@@ -433,7 +575,7 @@ impl Verifier {
         }
         Ok(Self { context, artifacts })
     }
-    pub fn verify(&self, bytes: &[u8]) -> Result<VerifiedTransfer> {
+    pub fn verify(&self, bytes: &[u8]) -> Result<VerifiedOperation> {
         let candidate = Candidate::decode(bytes)?;
         if candidate.body.context != self.context {
             return Err(Reject::Context);
@@ -454,7 +596,7 @@ impl Verifier {
         if reader.position() as usize != candidate.proof.len() {
             return Err(Reject::Proof);
         }
-        Ok(VerifiedTransfer(Arc::new(VerifiedInner {
+        Ok(VerifiedOperation(Arc::new(VerifiedInner {
             identity: candidate.identity()?,
             body: candidate.body,
             bytes: Arc::from(bytes),

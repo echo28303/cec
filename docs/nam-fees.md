@@ -39,6 +39,27 @@ have their separately authorized supply effects. Native protocol subsidy is not
 an ordinary fee-paying operation and cannot become a fee component merely
 because it has deterministic validation costs.
 
+The S08 current wire shapes retain zero offered fee for registration, mint and
+rotation. These are bounded development shapes, not permanent fee exemptions.
+Positive offers on those kinds require an atomic CEC-funding extension to the
+shared operation/proof/runtime contract in S10; an unrelated CEC payment or a
+conditional contribution cannot supply it. Burn supports a positive CEC offer:
+its joined proof conserves CEC inputs against CEC outputs plus that offer,
+separately from the named token's public retirement. A full token burn with no
+fee may have no outputs. Burn now requires the same current issuer sequence
+and final proof-bound issuer signature as mint and rotation, in addition to
+the real note spending proof.
+
+The maintained cryptographic entry uses one joined, fixed 3-input/7-output
+relation and one trusted verifier for transfer, contribution, mint and burn.
+Each such candidate therefore counts one instance of that same monetary proof
+class, including a no-input mint or no-output burn. A signature and canonical
+bytes still count on supply/control operations with fee0. This is finite
+development accounting, not calibration of the changed relation. Complete live
+registry/conflict-state work must be counted by the common evaluator when
+the S08 runtime join is implemented; cryptographic verification alone enables
+no supply admission. Contribution and native-reward dispatch remain refused.
+
 The owner explicitly selected: **"Anyone can add to the fee to increase the
 total transaction fee, making it more attractive to validators"**. Therefore
 manual third-party contributions are unrestricted by any relationship to

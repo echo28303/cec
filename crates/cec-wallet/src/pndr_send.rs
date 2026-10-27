@@ -1321,7 +1321,7 @@ impl WalletV2 {
 fn verify_nam(
     view: &VerifiedIncremental,
     bytes: &[u8],
-) -> Result<cec_nam::proof::VerifiedTransfer> {
+) -> Result<cec_nam::proof::VerifiedOperation> {
     cec_nam::proof::Verifier::new(
         view.network_descriptor().nam_context().clone(),
         view.network_descriptor().nam_artifacts(),

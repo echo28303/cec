@@ -362,16 +362,16 @@ impl From<VerifiedPayment> for CheckedPayment {
 /// conditional contribution evidence cannot enter ordinary monetary dispatch.
 #[derive(Clone)]
 pub struct CheckedNamPayment {
-    verified: cec_nam::proof::VerifiedTransfer,
+    verified: cec_nam::proof::VerifiedOperation,
     tx_id: [u8; 32],
     nullifiers: Vec<[u8; 32]>,
     commitments: Vec<[u8; 32]>,
     anchor: [u8; 32],
 }
 
-impl TryFrom<cec_nam::proof::VerifiedTransfer> for CheckedPayment {
+impl TryFrom<cec_nam::proof::VerifiedOperation> for CheckedPayment {
     type Error = CryptoError;
-    fn try_from(verified: cec_nam::proof::VerifiedTransfer) -> Result<Self> {
+    fn try_from(verified: cec_nam::proof::VerifiedOperation) -> Result<Self> {
         let body = verified.body();
         if !matches!(body.kind, cec_nam::operation::Kind::Transfer) {
             return Err(CryptoError::WrongContext);
@@ -395,7 +395,7 @@ impl CheckedPayment {
             Self::PndrPublic(_) => None,
         }
     }
-    pub fn nam(&self) -> Option<&cec_nam::proof::VerifiedTransfer> {
+    pub fn nam(&self) -> Option<&cec_nam::proof::VerifiedOperation> {
         match self {
             Self::Nam(payment) => Some(&payment.verified),
             _ => None,
