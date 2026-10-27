@@ -2,39 +2,112 @@
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
 
+fn signed_control_receipt(association: &a::Association, sequence: u64) -> Result<p::Receipt> {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[73; 32]);
+    let metrics = Metrics::default();
+    let pin = p::Pin::new([74; 32], key.verifying_key().to_bytes(), &metrics)?;
+    let namespace = [75; 32];
+    let mut raw = b"PNDRS09A\x01\x01".to_vec();
+    raw.extend(pin.network());
+    raw.extend(pin.service());
+    raw.extend(namespace);
+    raw.extend(association.grant);
+    raw.extend(association.request);
+    raw.extend(association.object);
+    raw.extend(association.length.to_be_bytes());
+    raw.extend(association.digest);
+    raw.extend(sequence.to_be_bytes());
+    raw.extend(association.generation.to_be_bytes());
+    let mut message = b"CEC-PNDR-S09-AUTH\x01".to_vec();
+    message.push(2);
+    message.extend((raw.len() as u32).to_be_bytes());
+    message.extend(&raw);
+    raw.extend(key.sign(&message).to_bytes());
+    p::Receipt::verify(&raw, &pin, &namespace, &association.object, &metrics)
+}
+
 #[test]
-fn preupload_control_visibility_keeps_same_cipher_or_identity_on_strict_path() {
-    // Receipt signatures and bytes are verified by StartupSenderInventory;
-    // this exercises the selector after that boundary, with public DATA only.
+fn uncommitted_control_keeps_exact_partial_receipts_and_refuses_changed_or_lost_evidence()
+-> Result<()> {
+    // Genuine receipt signatures; synthetic public ciphertext DATA only. This
+    // grants no publication or history authority and starts no service/Store.
+    let control = b"original-sealed-control".to_vec();
     let expected = a::Association {
         object: [1; 32],
-        length: 128,
-        digest: [2; 32],
+        length: control.len() as u32,
+        digest: p::hash(&control, &Metrics::default()),
         grant: [3; 32],
         generation: 1,
         request: [1; 32],
     };
-    assert!(preupload_control_visible(&expected, &expected));
-    let absent = a::Association {
-        object: [4; 32],
-        length: 64,
-        digest: [5; 32],
-        grant: [6; 32],
-        generation: 2,
-        request: [7; 32],
+    let receipt = signed_control_receipt(&expected, 1)?;
+    let check = |receipts: &[p::Receipt], fetched: &[Vec<u8>], retained: Option<&[u8]>| {
+        check_uncommitted_control(&expected, &control, receipts, fetched, retained)
     };
-    assert!(!preupload_control_visible(&expected, &absent));
-    // The same ciphertext under another object and either retained identity
-    // with changed bytes must not look like a never-materialized control.
-    for field in 0..3 {
-        let mut observed = absent.clone();
+    assert!(!check(&[], &[], None)?);
+    assert!(check(
+        std::slice::from_ref(&receipt),
+        std::slice::from_ref(&control),
+        Some(receipt.bytes())
+    )?);
+    // A materialized receipt whose original reply was not retained is still
+    // present in the authenticated catalog; the DATA check does not recreate it.
+    assert!(check(
+        std::slice::from_ref(&receipt),
+        std::slice::from_ref(&control),
+        None
+    )?);
+    assert!(check(&[], &[], Some(receipt.bytes())).is_err());
+    let mut changed = receipt.bytes().to_vec();
+    *changed.last_mut().ok_or(Error::Invalid)? ^= 1;
+    assert!(
+        check(
+            std::slice::from_ref(&receipt),
+            std::slice::from_ref(&control),
+            Some(&changed)
+        )
+        .is_err()
+    );
+    let other_receipt = signed_control_receipt(&expected, 2)?;
+    assert!(
+        check(
+            std::slice::from_ref(&receipt),
+            std::slice::from_ref(&control),
+            Some(other_receipt.bytes())
+        )
+        .is_err()
+    );
+    for field in 0..6 {
+        let mut observed = expected.clone();
         match field {
-            0 => observed.digest = expected.digest,
-            1 => observed.object = expected.object,
-            _ => observed.request = expected.request,
+            0 => observed.object = [4; 32],
+            1 => observed.request = [5; 32],
+            2 => observed.grant = [6; 32],
+            3 => observed.digest = [7; 32],
+            4 => observed.length += 1,
+            _ => observed.generation += 1,
         }
-        assert!(preupload_control_visible(&expected, &observed));
+        let foreign = signed_control_receipt(&observed, 1)?;
+        assert!(check(&[foreign], std::slice::from_ref(&control), None).is_err());
     }
+    assert!(
+        check(
+            std::slice::from_ref(&receipt),
+            &[b"changed-ciphertext".to_vec()],
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            &[receipt.clone(), receipt],
+            &[control.clone(), control.clone()],
+            None
+        )
+        .is_err()
+    );
+    Ok(())
 }
 
 #[test]

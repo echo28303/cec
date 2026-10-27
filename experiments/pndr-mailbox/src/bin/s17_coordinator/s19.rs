@@ -547,27 +547,25 @@ impl StartupPendingNative {
         driver.native_copies = copies;
         result
     }
-    fn check_preupload_parent(
+    fn check_uncommitted_parent(
         &self,
         work: &Path,
         pair: &w::Pair,
-        completed_serial: u64,
         current: &v::Transaction,
     ) -> Result<()> {
         certificate(pair, current)?;
-        l::need(
-            completed_serial > 0
-                && completed_serial.checked_add(1) == Some(self.serial)
-                && nam_history_pending_parent_matches(
-                    work,
-                    self.statement.as_ref().ok_or(Error::Denied)?,
-                    &self.binding,
-                    &current.statement,
-                    checked(pair.identity())?,
-                ),
-        )
+        l::need(nam_history_pending_parent_matches(
+            work,
+            self.statement.as_ref().ok_or(Error::Denied)?,
+            &self.binding,
+            &current.statement,
+            checked(pair.identity())?,
+        ))
     }
-    fn authenticate_preupload_data(
+    fn check_uncommitted_serial(&self, completed_serial: u64) -> Result<()> {
+        l::need(completed_serial > 0 && completed_serial.checked_add(1) == Some(self.serial))
+    }
+    fn authenticate_uncommitted_data(
         &self,
         driver: &mut Driver,
         current: &v::Transaction,
@@ -612,18 +610,6 @@ impl StartupPendingNative {
             for batch in (0..blobs.len().div_ceil(8)).chain(std::iter::once(127)) {
                 let request = l::read(&dir.join(format!("set-{domain}-{batch}")), 32)?;
                 l::need(request.len() == 32 && request.as_slice() != [0; 32])?;
-            }
-            // A locally retained control receipt/protection with no catalog
-            // object is lost evidence, never a prospective-upload candidate.
-            for name in [
-                format!("receipt-{domain}-127"),
-                format!("protected-{domain}-127"),
-            ] {
-                l::need(
-                    !dir.join(name)
-                        .try_exists()
-                        .map_err(|_| Error::StorageUnavailable)?,
-                )?;
             }
             let raw_slot = l::read(&dir.join(format!("archive-slot-{domain}")), 1)?;
             let slot = usize::from(*raw_slot.first().ok_or(Error::Denied)?);
@@ -682,20 +668,52 @@ impl StartupPendingNative {
     }
 }
 
-fn preupload_control_visible(expected: &a::Association, actual: &a::Association) -> bool {
+fn pending_control_reference(expected: &a::Association, actual: &a::Association) -> bool {
     actual.digest == expected.digest
         || actual.object == expected.object
         || actual.request == expected.request
 }
 
-fn preupload_transaction_check(transaction: Result<v::Transaction>) -> Result<()> {
-    match transaction {
-        // GET absence is unsigned. It only permits retaining quarantined DATA;
-        // it supplies no permission to PREPARE, COMMIT, or replace an identity.
-        Err(Error::MissingObject) => Ok(()),
-        Ok(_) => Err(Error::Denied),
-        Err(error) => Err(error),
+fn no_retained_transaction(transactions: [Result<v::Transaction>; 2]) -> Result<bool> {
+    let mut absent = true;
+    for transaction in transactions {
+        match transaction {
+            // GET absence is unsigned. It only permits retaining quarantined
+            // DATA; it supplies no permission to PREPARE or COMMIT.
+            Err(Error::MissingObject) => (),
+            Ok(_) => absent = false,
+            Err(error) => return Err(error),
+        }
     }
+    Ok(absent)
+}
+
+fn check_uncommitted_control(
+    expected: &a::Association,
+    control: &[u8],
+    receipts: &[p::Receipt],
+    fetched: &[Vec<u8>],
+    retained_receipt: Option<&[u8]>,
+) -> Result<bool> {
+    l::need(
+        receipts.len() == fetched.len()
+            && expected.length as usize == control.len()
+            && expected.digest == p::hash(control, &Metrics::default()),
+    )?;
+    let mut observed = None;
+    for (receipt, bytes) in receipts.iter().zip(fetched) {
+        let actual = a::Association::from_receipt(receipt);
+        if pending_control_reference(expected, &actual) {
+            l::need(observed.is_none() && actual == *expected && bytes == control)?;
+            observed = Some(receipt);
+        }
+    }
+    if let Some(retained) = retained_receipt {
+        // Equality to the fresh verified receipt authenticates the original
+        // bytes too. A local receipt with no catalog object is evidence loss.
+        l::need(observed.is_some_and(|receipt| receipt.bytes() == retained))?;
+    }
+    Ok(observed.is_some())
 }
 fn pending_parent_matches(
     statement: &w::Statement,
@@ -1226,7 +1244,8 @@ mod startup_pending_tests {
     }
 
     #[test]
-    fn nam_preupload_data_requires_exact_signed_parent_and_no_retained_transaction() -> Result<()> {
+    fn nam_uncommitted_data_requires_exact_signed_parent_and_no_retained_transaction() -> Result<()>
+    {
         let (pair, current) = signed_terminal(0, false)?;
         let mut statement = current.statement.clone();
         statement.native.parent = current.statement.native.head;
@@ -1244,21 +1263,17 @@ mod startup_pending_tests {
             control: [64; 32],
         };
         let work = Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send");
-        pending.check_preupload_parent(&work, &pair, 54, &current)?;
+        pending.check_uncommitted_parent(&work, &pair, &current)?;
+        pending.check_uncommitted_serial(54)?;
         assert!(!pending.reconciled);
         for serial in [0, 53, 55, u64::MAX] {
-            assert!(
-                pending
-                    .check_preupload_parent(&work, &pair, serial, &current)
-                    .is_err()
-            );
+            assert!(pending.check_uncommitted_serial(serial).is_err());
         }
         assert!(
             pending
-                .check_preupload_parent(
+                .check_uncommitted_parent(
                     &Path::new(l::PRIVATE_S30).join("p/send"),
                     &pair,
-                    54,
                     &current,
                 )
                 .is_err()
@@ -1267,20 +1282,23 @@ mod startup_pending_tests {
         changed.statement.session = [65; 32];
         assert!(
             pending
-                .check_preupload_parent(&work, &pair, 54, &changed)
+                .check_uncommitted_parent(&work, &pair, &changed)
                 .is_err()
         );
         let (_, mut lost) = signed_terminal(0, false)?;
         lost.records.remove(0);
         assert!(
             pending
-                .check_preupload_parent(&work, &pair, 54, &lost)
+                .check_uncommitted_parent(&work, &pair, &lost)
                 .is_err()
         );
         // An unsigned absent reply passes only this negative-evidence check.
         // Any actually retained preparation or terminal decision closes the
-        // pre-upload branch; it cannot recreate a missing control obligation.
-        preupload_transaction_check(Err(Error::MissingObject))?;
+        // DATA-only branch; it cannot recreate a missing control obligation.
+        assert!(no_retained_transaction([
+            Err(Error::MissingObject),
+            Err(Error::MissingObject)
+        ])?);
         for error in [
             Error::Busy,
             Error::Denied,
@@ -1288,15 +1306,22 @@ mod startup_pending_tests {
             Error::Invalid,
         ] {
             assert!(
-                matches!(preupload_transaction_check(Err(error)), Err(actual) if actual == error)
+                matches!(no_retained_transaction([Err(error), Err(Error::MissingObject)]), Err(actual) if actual == error)
             );
         }
-        let (_, mut prepared) = signed_terminal(0, false)?;
-        prepared.records.truncate(1);
-        assert!(preupload_transaction_check(Ok(prepared)).is_err());
+        for domain in 0..2 {
+            let (_, mut prepared) = signed_terminal(0, false)?;
+            prepared.records.truncate(1);
+            let mut transactions = [Err(Error::MissingObject), Err(Error::MissingObject)];
+            transactions[domain] = Ok(prepared);
+            assert!(!no_retained_transaction(transactions)?);
+        }
         for abort in [false, true] {
             let (_, transaction) = signed_terminal(0, abort)?;
-            assert!(preupload_transaction_check(Ok(transaction)).is_err());
+            assert!(!no_retained_transaction([
+                Ok(transaction),
+                Err(Error::MissingObject)
+            ])?);
         }
         let mut request = pending.binding.encode().to_vec();
         l::blob(&mut request, &pending.descriptor)?;
@@ -1514,18 +1539,49 @@ impl StartupSenderInventory {
             .flatten()
             .any(|bytes| super::current_local::control_cipher(capacity, bytes))
     }
-    fn lacks_pending_control(&self, pending: &StartupPendingNative) -> Result<bool> {
+    fn check_pending_control(&self, driver: &Driver, pending: &StartupPendingNative) -> Result<()> {
         let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
+        l::need(self.pair == checked(driver.sender.pair.identity())?)?;
+        let dir = driver
+            .sender
+            .work
+            .join(format!("native-{}", pending.serial));
+        let control = l::read(
+            &dir.join("control"),
+            control_bytes(statement.capacity) as usize,
+        )?;
+        l::need(p::hash(&control, &driver.sender.m) == pending.control)?;
         for domain in 0..2 {
             let expected = decode_association(&statement.intents[domain])?;
-            l::need(expected.digest == pending.control)?;
-            if self.catalogs[domain].objects().iter().any(|receipt| {
-                preupload_control_visible(&expected, &a::Association::from_receipt(receipt))
-            }) {
-                return Ok(false);
+            let path = dir.join(format!("receipt-{domain}-127"));
+            let retained = if path.try_exists().map_err(|_| Error::StorageUnavailable)? {
+                Some(l::read(&path, p::RECEIPT_LEN)?)
+            } else {
+                None
+            };
+            let visible = check_uncommitted_control(
+                &expected,
+                &control,
+                self.catalogs[domain].objects(),
+                &self.fetched[domain],
+                retained.as_deref().map(Vec::as_slice),
+            )?;
+            let path = dir.join(format!("protected-{domain}-127"));
+            if path.try_exists().map_err(|_| Error::StorageUnavailable)? {
+                let retained = l::read(&path, a::MAX_PROTECTED)?;
+                let reference = statement.closure[domain].sets.last().ok_or(Error::Denied)?;
+                l::need(
+                    visible
+                        && self.catalogs[domain].retained_sets().iter().any(|set| {
+                            set.fields().original_grant.as_slice() == &reference[..32]
+                                && set.fields().original_request.as_slice() == &reference[32..]
+                                && set.fields().members == [expected.clone()]
+                                && set.bytes() == retained.as_slice()
+                        }),
+                )?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -1534,22 +1590,37 @@ pub(super) fn discover_current_startup(
     inventory: StartupSenderInventory,
 ) -> Result<()> {
     let pending = load_startup_pending(driver)?;
-    let preupload = match pending.as_ref() {
-        // load_startup_pending already confines kind 2 to the exact NAM sender
-        // and signed predecessor. A control visible on either side stays on
-        // the existing materialized-pending path, including its strict refusals.
+    let quarantined_parent = match pending.as_ref() {
+        // Every positive GET stays on the existing strict materialized path.
+        // Only an undecided NAM history candidate can be separated as DATA.
         Some(pending) if pending.binding.command_kind == 2 => {
-            inventory.lacks_pending_control(pending)?
+            let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
+            let id = checked(statement.identity())?;
+            if no_retained_transaction([driver.sender.get(0, id), driver.sender.get(1, id)])? {
+                let current = driver.sender.current()?;
+                pending.check_uncommitted_parent(
+                    &driver.sender.work,
+                    &driver.sender.pair,
+                    &current,
+                )?;
+                inventory.check_pending_control(driver, pending)?;
+                pending.authenticate_uncommitted_data(driver, &current)?;
+                Some(current)
+            } else {
+                None
+            }
         }
-        _ => false,
+        _ => None,
     };
+    let quarantined = pending.as_ref().filter(|_| quarantined_parent.is_some());
     let mut stage = 0;
     discover_at(
         driver,
         &mut stage,
-        pending.as_ref().filter(|_| !preupload),
+        pending.as_ref().filter(|_| quarantined.is_none()),
         true,
         Some(inventory),
+        quarantined,
     )
     .inspect_err(|error| {
         eprintln!(
@@ -1560,24 +1631,14 @@ pub(super) fn discover_current_startup(
     if let Some(pending) = pending {
         let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
         let current = driver.sender.current()?;
-        if preupload {
-            pending.check_preupload_parent(
-                &driver.sender.work,
-                &driver.sender.pair,
-                driver.publication_serial,
-                &current,
-            )?;
-            let id = checked(statement.identity())?;
-            for domain in 0..2 {
-                preupload_transaction_check(driver.sender.get(domain, id))?;
-            }
-            pending.authenticate_preupload_data(driver, &current)?;
-            // Owner reopening must not turn a changed current selection into
-            // startup permission. Normal op3 will perform its own fresh checks.
-            let selected = driver.sender.current()?;
-            certificate(&driver.sender.pair, &selected)?;
-            l::need(selected.encode()? == current.encode()?)?;
-            eprintln!("S28_STARTUP_DISCOVERY=EXACT_PREUPLOAD_DATA_QUARANTINED");
+        if let Some(parent) = quarantined_parent {
+            pending.check_uncommitted_parent(&driver.sender.work, &driver.sender.pair, &current)?;
+            pending.check_uncommitted_serial(driver.publication_serial)?;
+            // Discovery keeps every actual object/set in physical accounting,
+            // and its completed serial and fresh CURRENT must retain the exact
+            // parent selected before the candidate control was filtered.
+            l::need(current.encode()? == parent.encode()?)?;
+            eprintln!("S28_STARTUP_DISCOVERY=EXACT_UNCOMMITTED_DATA_QUARANTINED");
         } else {
             certificate(&driver.sender.pair, &current)?;
             l::need(
@@ -1655,7 +1716,7 @@ fn complete_terminal_retry(
 /// Every original decode/closure/ancestry/fresh-CURRENT check still executes.
 pub(super) fn discover_current_complete(driver: &mut Driver) -> Result<()> {
     let mut stage = 0;
-    discover_at(driver, &mut stage, None, true, None)
+    discover_at(driver, &mut stage, None, true, None, None)
         .inspect_err(|error| {
             eprintln!(
                 "S28_STRICT_DISCOVERY_FAIL stage={stage} class={}",
@@ -1763,7 +1824,7 @@ pub(super) fn discover_s30_original_pending(driver: &mut Driver) -> Result<()> {
 /// No current command/head/object list is supplied by the launching controller.
 pub(super) fn discover(d: &mut Driver) -> Result<Vec<u8>> {
     let mut stage = 0u8;
-    discover_at(d, &mut stage, None, false, None).inspect_err(|error| {
+    discover_at(d, &mut stage, None, false, None, None).inspect_err(|error| {
         let class = match error {
             Error::Invalid => "INVALID",
             Error::Denied => "DENIED",
@@ -1942,6 +2003,7 @@ fn discover_at(
     startup_pending: Option<&StartupPendingNative>,
     same_owner_complete_retry: bool,
     inventory: Option<StartupSenderInventory>,
+    quarantined_data: Option<&StartupPendingNative>,
 ) -> Result<Vec<u8>> {
     *stage = 1;
     l::need(
@@ -1955,6 +2017,9 @@ fn discover_at(
             || current_local_path(&d.sender.work),
     )?;
     l::need(inventory.is_none() || same_owner_complete_retry)?;
+    l::need(
+        quarantined_data.is_none() || (same_owner_complete_retry && startup_pending.is_none()),
+    )?;
     let inventory = match inventory {
         Some(inventory) => inventory,
         None => StartupSenderInventory::read(d)?,
@@ -1979,9 +2044,15 @@ fn discover_at(
     *stage = 3;
     for bytes in fetched.iter().flatten() {
         if super::current_local::control_cipher(d.sender.pair.capacity, bytes) {
-            controls
-                .entry(p::hash(bytes, &d.sender.m))
-                .or_insert_with(|| bytes.clone());
+            let digest = p::hash(bytes, &d.sender.m);
+            // The sole caller authenticated this exact undecided candidate's
+            // parent, sealed DATA and partial catalog associations above. Skip
+            // only its committed-history interpretation; catalogs, fetched
+            // bytes, maps and upload accounting remain complete.
+            if quarantined_data.is_some_and(|pending| pending.control == digest) {
+                continue;
+            }
+            controls.entry(digest).or_insert_with(|| bytes.clone());
         }
     }
     l::need(discovery_controls_allowed(
