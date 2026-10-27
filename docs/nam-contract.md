@@ -16,9 +16,9 @@ outstanding accounting and preserve their policy on key rotation. Manual fee
 sponsorship is open to anyone using their own independently authorized CEC
 funding. A contribution binds the exact unchanged target; no target-owner
 relationship is required. See [nam-fees.md](nam-fees.md).
-The native deployment precision remains unselected within the checked finite
-domain below. The wire and proof shape support every allowed choice, so this
-does not block S03/S04 contract readiness.
+The DPoS initializer selects native precision **0**: one CEC is one atom.
+Generic token precision remains independent within the checked finite domain
+below. This does not authorize a public deployment or convert existing state.
 
 ## Selected note relation and capacity
 
@@ -101,8 +101,9 @@ are far below the `Fp` modulus (greater than `2^254`), so the selected bounded
 relation cannot satisfy conservation by field wraparound. The maintained
 circuit preserves both range constraints and complete comparison rows.
 
-The current authenticated native/token precision domain is **0 through 9**.
-No public deployment value is chosen here. Higher precision is unsupported;
+The generic authenticated arithmetic/codec precision domain is **0 through 9**.
+The DPoS partition requires native precision0; ordinary NAM synthetic fixtures
+may exercise other supported values. Token precision is unchanged. Higher precision is unsupported;
 there is no automatic denomination conversion or alternate proof range.
 At precision `d`, native authorization is:
 
@@ -292,20 +293,27 @@ The dependency graph is acyclic:
    contains network identity, native precision and the development admission
    key. Artifact/policy IDs occur in the operation context below; duplicating
    them in bootstrap would create conflicting initial/current authorities.
-2. Asset IDs, owners, openings and commitments can be constructed now. The
+2. Asset IDs and owners can be constructed now. Ordinary note primitives can
+   also construct independent random-rho notes; deterministic genesis notes
+   wait for the adopted disposition plan. The
    selected S01 commitment does not include a final genesis/context hash;
    note domain separation comes from its fixed tag and authenticated current
    ledger. Membership/operation context prevents using another network's root.
-3. S03–S05 derive ordered admitted registry/allocation bytes and ordered
-   commitments/root. Final genesis identity is
+3. The initializer authenticates the complete adopted allocation disposition.
+   DPoS preparation follows the additional acyclic order in
+   [dpos-initialization.md](dpos-initialization.md): declarations, registered
+   authority/economics, registry-bound owner instructions, adopted plan, then
+   liquid notes. Final genesis identity is
    `digest("NAM/genesis", [bootstrap_id, canonical_registry_bytes,
-   canonical_allocation_manifest_bytes, canonical_commitments_and_root_bytes])`.
+   canonical_allocation_manifest_bytes, partition_plan_bytes, proof_id,
+   policy_id, canonical_commitments_and_root_bytes])`.
    Canonical registry/declaration bytes and stateless cross-declaration checks
    live in `supply.rs`; S03 supplies authenticated allocation records in
    `registry.rs`, S04 constructs real notes/proof artifacts, and S05 assembles
    commitments/root and complete initialization.
 4. The current authenticated descriptor binds the production proof artifact
-   identity and resource policy identity. They occur exclusively in operation
+   identity and resource policy identity. These independently selected IDs bind
+   genesis construction and the final genesis identity, then occur in operation
    `Context`, alongside bootstrap and final genesis IDs. The S04 verifier
    compares these with its independently supplied trusted `Context` and binds
    them to the proof statement. S05 authenticates descriptor provenance with an independent complete descriptor pin.
@@ -525,15 +533,21 @@ contributions remain refused before ordinary obligations or settlement.
 
 ## Maintained S05 initialization and settlement
 
-[`genesis.rs`](../crates/cec-nam/src/genesis.rs) constructs canonical `NAMI1`
-artifacts from the complete public S03 declarations. Genesis rho is deterministically
-rejection-sampled from the full configuration and ordered allocation position;
+[`genesis.rs`](../crates/cec-nam/src/genesis.rs) constructs the sole canonical
+`NAMI2` artifact from the complete public declarations and mandatory framed
+partition plan (empty for ordinary NAM). `NAMI1` refuses without conversion.
+Only liquid dispositions become ordinary leaves; bonded and locked backing is
+installed as authenticated protected state with owner rights and counters.
+Genesis rho is deterministically rejection-sampled from the complete
+configuration, partition plan, proof/policy identities and liquid leaf position;
 these genesis openings are public, while spending secrets remain private.
 Ordinary note rho remains random. The sole authenticated `Genesis` constructor
 checks an independently selected artifact/proof/policy anchor, reconstructs every
 allocation/opening/commitment/ordered position/root and closes the selected DAG.
 Future native issuance remains unissued and all fee/spent/applied indexes start
 empty. Replaying the same artifact cannot select new random genesis money.
+See [DPoS initialization](dpos-initialization.md) for the full-width200T
+partition, financial-owner visibility and deliberately absent runtime consumers.
 
 `Ledger::initialize_nam` additionally requires `InitializationTrust.descriptor`,
 an independent pin of `descriptor_digest(canonical_descriptor)`. The descriptor
@@ -557,7 +571,11 @@ one atomic guarded commit. There is no debit or distribution API.
 
 The current depth-32 memory and persistent trees use the same NAM Poseidon
 relation as S04. `NAMTREE1`/`NAMTD001`, `CECPAY03`, current NAM state descriptors
-and current replay records refuse displaced formats. `nam_witness` supplies the
+and `cec-paged-ledger-nam-v2` descriptors / `CEC-STORE-NAM-3` replay records refuse
+displaced formats. The canonical state hash, paged head and guarded writer
+commit the exact protected-rights state; reopen revalidates its equality to
+authenticated initialization. Ordinary transfers preserve those rights.
+`nam_witness` supplies the
 actual current membership path; old Orchard wrapper types are byte carriers
 only and their old root computation is not a NAM verifier. Current payment rows
 retain every nullifier and every output position, including indices beyond1.

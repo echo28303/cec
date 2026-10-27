@@ -4,6 +4,7 @@
 //! only an independently selected complete-artifact anchor authenticates it.
 use crate::{
     Id, Reader, Reject, Result, digest,
+    genesis_partition::{MAX_PLAN_BYTES, Partition},
     note::{FieldBytes, Opening},
     operation::Context,
     proof::NoteTree,
@@ -11,7 +12,7 @@ use crate::{
     supply,
 };
 
-const TAG: &[u8; 5] = b"NAMI1";
+const TAG: &[u8; 5] = b"NAMI2";
 const LEAVES_TAG: &[u8; 5] = b"NAML1";
 const MAX_BOOTSTRAP: usize = 70;
 const MAX_REGISTRY: usize = 5 + 62 + 2 + supply::MAX_TOKENS * 129;
@@ -22,6 +23,8 @@ pub const MAX_ARTIFACT_BYTES: usize = 5
     + MAX_REGISTRY
     + MAX_ALLOCATIONS
     + 64
+    + 4
+    + MAX_PLAN_BYTES
     + 5
     + 4
     + supply::MAX_ALLOCATIONS * 32
@@ -49,31 +52,48 @@ pub struct Genesis {
     commitments: Vec<FieldBytes>,
     root: FieldBytes,
     construction: Id,
+    partition: Partition,
 }
 
-/// Construct the canonical *untrusted* artifact. S03's whole declared allocation
-/// is mandatory; there is exactly one real note for every explicit bounded-note
-/// record, in canonical asset/ordinal order, and no appended dummy leaves.
+/// Construct ordinary NAM initialization using the same current format and an
+/// empty protected partition. This does not enable a DPoS deployment.
 pub fn build(config: &GenesisConfig<'_>, proof: Id, policy: Id) -> Result<Vec<u8>> {
+    build_partitioned(config, proof, policy, &[])
+}
+
+/// Construct the canonical *untrusted* artifact. The full declared allocation
+/// is mandatory, but only reconstructed liquid dispositions become note leaves.
+/// Construction never appoints the independently selected complete-artifact pin.
+pub fn build_partitioned(
+    config: &GenesisConfig<'_>,
+    proof: Id,
+    policy: Id,
+    plan: &[u8],
+) -> Result<Vec<u8>> {
     let state = AllocationState::initialize(config, config)?;
-    let construction = construction_identity(config);
-    let commitments = state
-        .allocations()
+    let partition = Partition::authenticate(plan, &state, proof, policy)?;
+    let construction = construction_identity(config, plan, proof, policy);
+    let commitments = partition
+        .liquid_allocations()
         .iter()
         .enumerate()
         .map(|(position, allocation)| opening(construction, position, allocation)?.commitment())
         .collect::<Result<Vec<_>>>()?;
     let root = NoteTree::new(&commitments)?.root();
     let leaves = encode_leaves(&commitments, root)?;
-    let genesis = genesis_identity(&state, config, &leaves)?;
+    let genesis = genesis_identity(&state, config, plan, proof, policy, &leaves)?;
     let mut bytes = TAG.to_vec();
     crate::put_bytes(&mut bytes, config.bootstrap)?;
     crate::put_bytes(&mut bytes, config.registry)?;
     crate::put_bytes(&mut bytes, config.allocations)?;
     bytes.extend(proof);
     bytes.extend(policy);
+    crate::put_bytes(&mut bytes, plan)?;
     bytes.extend(leaves);
     bytes.extend(genesis);
+    if bytes.len() > MAX_ARTIFACT_BYTES {
+        return Err(Reject::Bounds);
+    }
     Ok(bytes)
 }
 
@@ -104,6 +124,7 @@ impl Genesis {
         if proof != trusted.proof || policy != trusted.policy {
             return Err(Reject::Context);
         }
+        let plan = reader.bytes(MAX_PLAN_BYTES)?;
         if &reader.array::<5>()? != LEAVES_TAG {
             return Err(Reject::Encoding);
         }
@@ -123,12 +144,27 @@ impl Genesis {
             registry: &records,
             allocations: &allocations,
         };
-        // Rebuild independently; an unrelated leaf list cannot pass merely by
-        // being internally consistent or matching its own claimed root/hash.
-        if build(&config, proof, policy)? != bytes {
+        let allocation_state = AllocationState::initialize(&config, &config)?;
+        let partition = Partition::authenticate(&plan, &allocation_state, proof, policy)?;
+        let construction = construction_identity(&config, &plan, proof, policy);
+        let expected = partition
+            .liquid_allocations()
+            .iter()
+            .enumerate()
+            .map(|(position, allocation)| opening(construction, position, allocation)?.commitment())
+            .collect::<Result<Vec<_>>>()?;
+        let expected_root = NoteTree::new(&expected)?.root();
+        let leaves = encode_leaves(&expected, expected_root)?;
+        // Reconstruct every decoded field under the selected trust. One
+        // authentication of the plan owns its signatures and owner proofs;
+        // re-encoding must not derive the same verifier a second time.
+        if commitments != expected
+            || root != expected_root
+            || genesis
+                != genesis_identity(&allocation_state, &config, &plan, proof, policy, &leaves)?
+        {
             return Err(Reject::Context);
         }
-        let allocation_state = AllocationState::initialize(&config, &config)?;
         let context = Context {
             bootstrap: allocation_state.bootstrap().identity()?,
             genesis,
@@ -144,7 +180,8 @@ impl Genesis {
             registry,
             commitments,
             root,
-            construction: construction_identity(&config),
+            construction,
+            partition,
         })
     }
 
@@ -169,23 +206,33 @@ impl Genesis {
     pub fn root(&self) -> FieldBytes {
         self.root
     }
+    pub fn partition(&self) -> &Partition {
+        &self.partition
+    }
 
     /// Reconstruct public genesis note data only. Membership, secret knowledge
     /// and current-state eligibility remain required for an ordinary transfer.
     pub fn opening(&self, position: usize) -> Result<Opening> {
         let allocation = self
-            .allocations
-            .allocations()
+            .partition
+            .liquid_allocations()
             .get(position)
             .ok_or(Reject::Bounds)?;
         opening(self.construction, position, allocation)
     }
 }
 
-fn construction_identity(config: &GenesisConfig<'_>) -> Id {
+fn construction_identity(config: &GenesisConfig<'_>, plan: &[u8], proof: Id, policy: Id) -> Id {
     digest(
         b"NAM/genesis-construction",
-        &[config.bootstrap, config.registry, config.allocations],
+        &[
+            config.bootstrap,
+            config.registry,
+            config.allocations,
+            plan,
+            &proof,
+            &policy,
+        ],
     )
 }
 
@@ -235,6 +282,9 @@ fn encode_leaves(commitments: &[FieldBytes], root: FieldBytes) -> Result<Vec<u8>
 fn genesis_identity(
     state: &AllocationState,
     config: &GenesisConfig<'_>,
+    plan: &[u8],
+    proof: Id,
+    policy: Id,
     leaves: &[u8],
 ) -> Result<Id> {
     Ok(digest(
@@ -243,6 +293,9 @@ fn genesis_identity(
             &state.bootstrap().identity()?,
             config.registry,
             config.allocations,
+            plan,
+            &proof,
+            &policy,
             leaves,
         ],
     ))

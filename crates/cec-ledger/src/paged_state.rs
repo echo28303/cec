@@ -50,6 +50,7 @@ const UNRESOLVED: usize = 11;
 const FEES: usize = 12;
 const COMMITMENT_MEMBERSHIP: usize = 13;
 const MAX_GENESIS_BYTES: usize = cec_nam::genesis::MAX_ARTIFACT_BYTES;
+const MAX_GENESIS_RIGHTS_BYTES: usize = cec_nam::genesis_partition::MAX_STATE_BYTES;
 pub const MAX_UNRESOLVED_SEAL_ROWS: usize = 16;
 fn storage(error: page_store::Error) -> LedgerError {
     match error {
@@ -292,6 +293,7 @@ pub struct PagedStateDescriptor {
     context: Context,
     genesis: Id,
     nam_genesis: Vec<u8>,
+    genesis_rights: Vec<u8>,
     summary: StateSummary,
     recovery_digest: Id,
     tree: TreePageDescriptor,
@@ -311,6 +313,8 @@ impl PagedStateDescriptor {
             || self.swap_root.is_some() != target.swap_root.is_some()
             || self.height() >= target.height()
             || self.nam_genesis != target.nam_genesis
+            || self.genesis_rights != target.genesis_rights
+            || self.summary.genesis_rights_digest != target.summary.genesis_rights_digest
             || self.summary.fees > target.summary.fees
             || self.summary.applied_count > target.summary.applied_count
         {
@@ -320,6 +324,12 @@ impl PagedStateDescriptor {
     }
     pub fn nam_genesis_bytes(&self) -> &[u8] {
         &self.nam_genesis
+    }
+    pub fn genesis_rights_bytes(&self) -> &[u8] {
+        &self.genesis_rights
+    }
+    pub fn genesis_rights_digest(&self) -> Id {
+        self.summary.genesis_rights_digest
     }
     pub fn collected_fees(&self) -> u128 {
         self.summary.fees
@@ -362,7 +372,7 @@ impl PagedStateDescriptor {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         let s = self.summary;
-        let mut value = json!({"schema":"cec-paged-ledger-nam-v1","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),"nam_genesis":hex::encode(&self.nam_genesis),
+        let mut value = json!({"schema":"cec-paged-ledger-nam-v2","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),"nam_genesis":hex::encode(&self.nam_genesis),"genesis_rights":hex::encode(&self.genesis_rights),"genesis_rights_digest":hex::encode(s.genesis_rights_digest),
         "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"fees":s.fees.to_string(),"fee_digest":hex::encode(s.fee_digest),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
         value["block_context"] = serde_json::to_value(self.block_context)
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
@@ -376,12 +386,17 @@ impl PagedStateDescriptor {
         encode(&value)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let v = decode(raw, MAX_GENESIS_BYTES * 2 + 128 * 1024)?;
+        let v = decode(
+            raw,
+            (MAX_GENESIS_BYTES + MAX_GENESIS_RIGHTS_BYTES) * 2 + 128 * 1024,
+        )?;
         let mut names = vec![
             "schema",
             "context",
             "genesis",
             "nam_genesis",
+            "genesis_rights",
+            "genesis_rights_digest",
             "height",
             "root",
             "tree_size",
@@ -403,7 +418,7 @@ impl PagedStateDescriptor {
             "indexes",
             "block_context",
         ];
-        if v["schema"] != "cec-paged-ledger-nam-v1" {
+        if v["schema"] != "cec-paged-ledger-nam-v2" {
             return corrupt();
         }
         let swaps = v.get("swap_root").is_some();
@@ -424,6 +439,7 @@ impl PagedStateDescriptor {
             history: id(&v["history"])?,
             state_hash: id(&v["state_hash"])?,
             issued: amount(&v["issued"])?,
+            genesis_rights_digest: id(&v["genesis_rights_digest"])?,
             fees: amount(&v["fees"])?,
             fee_digest: id(&v["fee_digest"])?,
             spent_count: number(&v["spent_count"])?,
@@ -452,6 +468,7 @@ impl PagedStateDescriptor {
             context,
             genesis: id(&v["genesis"])?,
             nam_genesis: bytes(&v["nam_genesis"], MAX_GENESIS_BYTES)?,
+            genesis_rights: bytes(&v["genesis_rights"], MAX_GENESIS_RIGHTS_BYTES)?,
             summary,
             recovery_digest: id(&v["recovery_digest"])?,
             swap_release_count: if swaps {
@@ -496,6 +513,9 @@ impl PagedStateDescriptor {
             || s.genesis_leaves > s.tree_size
             || self.nam_genesis.is_empty()
             || self.nam_genesis.len() > MAX_GENESIS_BYTES
+            || self.genesis_rights.len() > MAX_GENESIS_RIGHTS_BYTES
+            || cec_nam::genesis_partition::state_digest(&self.genesis_rights)
+                != s.genesis_rights_digest
             || s.fees > s.issued
             || self.block_context.height != s.height
             || self.block_context.engine_hash == Some([0; 32])
@@ -949,6 +969,7 @@ impl PagedLedger {
                 context: ledger.context(),
                 genesis: ledger.genesis_hash(),
                 nam_genesis: ledger.descriptor().nam_genesis().bytes().to_vec(),
+                genesis_rights: ledger.genesis_rights_bytes().to_vec(),
                 summary: MemoryView { ledger }.summary(),
                 recovery_digest: ledger.recovery_state_digest(),
                 tree: tree.descriptor(),
@@ -1031,6 +1052,8 @@ impl PagedLedger {
         }
         let genesis = descriptor.nam_genesis();
         if genesis.bytes() != head.nam_genesis
+            || genesis.partition().state_bytes() != head.genesis_rights
+            || genesis.partition().state_digest() != head.summary.genesis_rights_digest
             || genesis.context().genesis != head.genesis
             || head.summary.issued != genesis.registry().native().genesis_issued
             || head.summary.genesis_leaves != genesis.commitments().len() as u64
@@ -1214,6 +1237,12 @@ impl PagedLedger {
     }
     pub fn collected_fees(&self) -> u128 {
         self.head.summary.fees
+    }
+    pub fn genesis_rights_bytes(&self) -> &[u8] {
+        &self.head.genesis_rights
+    }
+    pub fn genesis_rights_digest(&self) -> Id {
+        self.head.summary.genesis_rights_digest
     }
     pub fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
         StateView::fee_holding(self, block)

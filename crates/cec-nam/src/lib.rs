@@ -7,6 +7,7 @@ mod circuit;
 mod constraint_tests;
 pub mod fees;
 pub mod genesis;
+pub mod genesis_partition;
 pub mod note;
 pub mod operation;
 pub mod private;

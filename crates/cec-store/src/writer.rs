@@ -806,19 +806,21 @@ fn swap_record(record: &cec_ledger::SwapRecord) -> Result<Record, StoreError> {
     Ok(Record::new("meta", key, record.encode()?))
 }
 fn ledger_head_records(l: &Ledger) -> Vec<Record> {
-    let mut head = vec![2];
+    let mut head = vec![3];
     head.extend(l.height().to_le_bytes());
     head.extend(l.state_hash());
     head.extend(l.root());
     head.extend(l.tree_size().to_le_bytes());
     head.extend(l.history());
     head.extend(l.issued().to_le_bytes());
+    head.extend(l.genesis_rights_digest());
     head.extend(l.collected_fees().to_le_bytes());
     head.extend(l.fee_digest());
     vec![
         Record::new("tree_state", b"head", head),
         Record::new("meta", b"committed_height", l.height().to_le_bytes()),
         Record::new("meta", b"committed_hash", l.state_hash()),
+        Record::new("meta", b"genesis_rights_digest", l.genesis_rights_digest()),
         Record::new("meta", b"collected_fees", l.collected_fees().to_le_bytes()),
         Record::new("meta", b"fee_holdings_digest", l.fee_digest()),
     ]
@@ -1010,7 +1012,7 @@ fn assert_record_equivalence(records: &[Record], reference: &[Record], seq: u64,
     );
 }
 fn initialization(genesis: &Ledger, signer: u32, nonce: Id) -> Result<Vec<u8>, StoreError> {
-    let mut b = vec![2];
+    let mut b = vec![3];
     b.extend(signer.to_le_bytes());
     b.extend(nonce);
     b.extend(genesis.genesis_hash());
@@ -1295,8 +1297,16 @@ impl State {
                     return Err(StoreError::Integrity);
                 }
                 records.push(Record::new("meta", b"initialization", b.clone()));
+                // Initial entitlement, backing and vesting counter bytes are
+                // installed in this same guarded batch. They have no runtime
+                // mutator in I1; every later head still commits their digest.
+                records.push(Record::new(
+                    "tree_state",
+                    b"nam/genesis-rights",
+                    self.ledger.genesis_rights_bytes().to_vec(),
+                ));
                 records.extend([
-                    Record::new("meta", b"schema", b"CEC-STORE-NAM-2"),
+                    Record::new("meta", b"schema", b"CEC-STORE-NAM-3"),
                     Record::new("meta", b"network", self.ledger.context().network),
                     Record::new("meta", b"config", self.ledger.context().config),
                     Record::new("meta", b"profile", self.ledger.context().profile),
