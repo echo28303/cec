@@ -3107,6 +3107,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     [
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",
@@ -3252,7 +3253,8 @@ mod archive_reader_codec_tests {
             "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         );
         let s07 = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03");
-        for root in [selected, s07] {
+        let fresh = selected.parent().unwrap().join("integration-run-02");
+        for root in [selected, fresh.as_path(), s07] {
             assert_eq!(
                 s28_archive_run(&root.join("issuer/original")).unwrap(),
                 root
@@ -3262,7 +3264,7 @@ mod archive_reader_codec_tests {
             selected
                 .parent()
                 .unwrap()
-                .join("integration-run-02/issuer/original"),
+                .join("integration-run-03/issuer/original"),
             selected.parent().unwrap().join("issuer/original"),
             std::path::PathBuf::from(format!("{}-other/issuer/original", selected.display())),
             Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-run-01")

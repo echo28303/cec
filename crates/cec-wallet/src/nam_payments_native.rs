@@ -91,13 +91,19 @@ impl Drop for TestEnvironment {
 }
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 const SUPPLY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
+const FRESH_SUPPLY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
+fn supply_root(root: &Path) -> bool {
+    [SUPPLY_ROOT, FRESH_SUPPLY_ROOT]
+        .into_iter()
+        .any(|selected| root == Path::new(selected))
+}
 const NAMES: [&str; 3] = ["p", "q", "r"];
 fn selected_root() -> Check<PathBuf> {
     let root = std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(ROOT));
     need(
-        [ROOT, SUPPLY_ROOT]
+        [ROOT, SUPPLY_ROOT, FRESH_SUPPLY_ROOT]
             .into_iter()
             .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
         "EXPLICIT_CANONICAL_NAM_ROOT_REQUIRED",
@@ -317,7 +323,7 @@ pub(super) struct Run {
 }
 impl Run {
     fn supply_journey(&self) -> bool {
-        self.root == Path::new(SUPPLY_ROOT)
+        supply_root(&self.root)
     }
     fn load() -> Check<Self> {
         let root = selected_root()?;
@@ -616,13 +622,23 @@ impl Run {
     pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
         let owner = self.owner(n);
         let c = self.genesis.ledger().context();
+        let proof_timeout_seconds = if self.root == Path::new(FRESH_SUPPLY_ROOT) {
+            need(
+                self.input["proof_timeout_seconds"].as_u64() == Some(1800)
+                    && self.input["native_ready_parent_seconds"].as_u64() == Some(7200),
+                "FRESH_PROSPECTIVE_PROOF_TIMEOUT_REQUIRED",
+            )?;
+            1800
+        } else {
+            180
+        };
         Ok(
             json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),"socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][n]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"startup_timeout_seconds":180,"proof_timeout_seconds":180,"seal_timeout_ms":30000,"history_target":target}),
+            "requests":null,"startup_timeout_seconds":180,"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
         )
     }
     pub(super) fn services(&self, config: &Value) -> Check<PndrOwnerServices> {
@@ -3331,9 +3347,16 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         "NATIVE_READY_MONOTONIC_PARENT",
     )?;
     let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
+    let maximum_parent_ns = if std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
+        == Some(std::ffi::OsStr::new(FRESH_SUPPLY_ROOT))
+    {
+        7_200_000_000_000
+    } else {
+        1_800_000_000_000
+    };
     let remaining = end
         .checked_sub(now)
-        .filter(|left| *left > 0 && *left <= 1_800_000_000_000)
+        .filter(|left| *left > 0 && *left <= maximum_parent_ns)
         .ok_or("NATIVE_READY_PARENT_EXPIRED")?;
     let deadline =
         start + Duration::from_nanos(u64::try_from(remaining).map_err(|_| "NATIVE_READY_PARENT")?);
@@ -3377,8 +3400,23 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
 /// One prospective finite workload using the maintained per-command reserve.
 /// The setup allowance includes provisioning, contacts, incoming imports and
 /// history installations; it is not a fabricated count of actual generations.
-fn supply_fixture_preflight() -> Check<Value> {
+fn supply_fixture_preflight(root: &Path) -> Check<Value> {
     use cec_core::pndr_publication::S28Local as Limits;
+    need(supply_root(root), "EXACT_SUPPLY_PREFLIGHT_ROOT")?;
+    let proof_timeout_seconds = if root == Path::new(FRESH_SUPPLY_ROOT) {
+        let input: Value = ck(
+            serde_json::from_slice(&read(&root.join("runtime.json"), 65536)?),
+            "FRESH_RUNTIME_PREFLIGHT",
+        )?;
+        need(
+            input["proof_timeout_seconds"].as_u64() == Some(1800)
+                && input["native_ready_parent_seconds"].as_u64() == Some(7200),
+            "FRESH_PROSPECTIVE_PROOF_TIMEOUT_REQUIRED",
+        )?;
+        1800
+    } else {
+        180
+    };
     let mut owners = Vec::new();
     for (owner, commands, outputs, received) in
         [("p", 9u64, 7u64, 5u64), ("q", 1, 4, 6), ("r", 0, 0, 0)]
@@ -3439,7 +3477,7 @@ fn supply_fixture_preflight() -> Check<Value> {
         "PROSPECTIVE_SUPPLY_OBJECT_AND_NATIVE_BUDGET",
     )?;
     Ok(
-        json!({"stages":10,"monetary_operations":7,"real_outputs":11,"recipient_outputs":6,"change_outputs":5,"consumed_inputs":5,"final_unspent_new_notes":7,"native_checkpoint_budget":48,"max_native_height":Limits::MAX_NATIVE_HEIGHT,"funded_seconds":Limits::FUNDED_SECONDS,"pause_during_proof_and_receipts":true,"issuer_private_authorities":3,"ordinary_holder_authorities":0,"per_owner":owners,"selected_capacity_identity":hex::encode(Limits::identity()),"private_generation_capacity":Limits::MAX_PRIVATE_GENERATIONS,"publication_capacity":Limits::MAX_PUBLICATIONS,"raw_archive_bytes":Limits::RAW_ARCHIVE_BYTES,"sealed_archive_bytes":Limits::SEALED_ARCHIVE_BYTES,"archive_chunk_bytes":Limits::ARCHIVE_CHUNK_BYTES,"max_object_bytes":Limits::MAX_OBJECT_BYTES,"all_limits_selected_before_identities_and_native_initialization":true}),
+        json!({"stages":10,"proof_timeout_seconds":proof_timeout_seconds,"native_ready_parent_seconds":if root==Path::new(FRESH_SUPPLY_ROOT) {7200} else {1800},"parent_includes_startup_proof_protection_and_native_start":true,"monetary_operations":7,"real_outputs":11,"recipient_outputs":6,"change_outputs":5,"consumed_inputs":5,"final_unspent_new_notes":7,"native_checkpoint_budget":48,"max_native_height":Limits::MAX_NATIVE_HEIGHT,"funded_seconds":Limits::FUNDED_SECONDS,"pause_during_proof_and_receipts":true,"issuer_private_authorities":3,"ordinary_holder_authorities":0,"per_owner":owners,"selected_capacity_identity":hex::encode(Limits::identity()),"private_generation_capacity":Limits::MAX_PRIVATE_GENERATIONS,"publication_capacity":Limits::MAX_PUBLICATIONS,"raw_archive_bytes":Limits::RAW_ARCHIVE_BYTES,"sealed_archive_bytes":Limits::SEALED_ARCHIVE_BYTES,"archive_chunk_bytes":Limits::ARCHIVE_CHUNK_BYTES,"max_object_bytes":Limits::MAX_OBJECT_BYTES,"all_limits_selected_before_identities_and_native_initialization":true}),
     )
 }
 
@@ -3461,10 +3499,10 @@ fn supply_authority_seed(root: &Path, role: &str) -> Check<zeroize::Zeroizing<Id
 
 fn identities() -> Check {
     let root = selected_root()?;
-    if root == Path::new(SUPPLY_ROOT) {
+    if supply_root(&root) {
         save(
             &root.join("supply-preflight.json"),
-            &supply_fixture_preflight()?,
+            &supply_fixture_preflight(&root)?,
         )?;
     }
     new_dir(&root.join("w"))?;
@@ -3497,7 +3535,7 @@ fn identities() -> Check {
         )?)),
     );
     save(&root.join("owners.json"), &owners)?;
-    if root == Path::new(SUPPLY_ROOT) {
+    if supply_root(&root) {
         let mut authorities = serde_json::Map::new();
         for role in ["admission", "issuer_k0", "issuer_k1"] {
             let seed = supply_authority_seed(&root, role)?;

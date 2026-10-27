@@ -681,6 +681,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     for run in [
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",
@@ -792,9 +793,12 @@ mod tests {
         let s08 = std::path::Path::new(
             "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         );
-        for role in ["p", "q", "r"] {
-            let root = s08.join(role);
-            assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+        let fresh = s08.parent().unwrap().join("integration-run-02");
+        for run in [s08, fresh.as_path()] {
+            for role in ["p", "q", "r"] {
+                let root = run.join(role);
+                assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            }
         }
         for tail in [
             "s/c.sock",
@@ -809,7 +813,7 @@ mod tests {
             assert!(s28_endpoint_root(&s08.join(tail)).is_err());
         }
         for foreign in [
-            "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02/p/c.sock",
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-03/p/c.sock",
             "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01-extra/p/c.sock",
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-run-01/p/c.sock",
             "/media/echo/WD4TB1/privacy_coin/cec_subagents/foreign/.local/CEC-NAM/S08/integration-run-01/p/c.sock",

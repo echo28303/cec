@@ -1566,6 +1566,7 @@ impl PndrOwnerServices {
         let nam = [
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
             "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
         ]
         .iter()
         .any(|allowed| root == Path::new(allowed));
@@ -1652,6 +1653,7 @@ impl PndrOwnerServices {
             let nam = [
                 "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
+                "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
             ]
             .iter()
             .any(|allowed| root == Path::new(allowed));

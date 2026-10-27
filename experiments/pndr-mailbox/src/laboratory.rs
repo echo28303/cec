@@ -26,6 +26,7 @@ pub const PRIVATE_S25: &str =
 pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 pub const PRIVATE_NAM_S07: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 pub const PRIVATE_NAM_S08: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
+pub const PRIVATE_NAM_S08_SECOND: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
 pub const PRIVATE_S30: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
@@ -33,7 +34,7 @@ pub const PRIVATE_S29_SECOND: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
 
 pub fn is_current_nam_root(path: &Path) -> bool {
-    [PRIVATE_NAM_S07, PRIVATE_NAM_S08]
+    [PRIVATE_NAM_S07, PRIVATE_NAM_S08, PRIVATE_NAM_S08_SECOND]
         .into_iter()
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
@@ -73,6 +74,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .chain([
         PathBuf::from(PRIVATE_NAM_S07),
         PathBuf::from(PRIVATE_NAM_S08),
+        PathBuf::from(PRIVATE_NAM_S08_SECOND),
         PathBuf::from(PRIVATE_S29),
         PathBuf::from(PRIVATE_S29_SECOND),
         PathBuf::from(PRIVATE_S30),
@@ -87,6 +89,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
         && [
             PathBuf::from(PRIVATE_NAM_S07),
             PathBuf::from(PRIVATE_NAM_S08),
+            PathBuf::from(PRIVATE_NAM_S08_SECOND),
             parent.join("run-03"),
             parent.join("run-04"),
             parent.join("capacity-recovery-01/offline"),
@@ -2502,7 +2505,7 @@ mod current_local_policy_tests {
     use super::*;
     #[test]
     fn current_nam_exact_roots_select_capacity_and_eight_delivery_objects() {
-        for root in [PRIVATE_NAM_S07, PRIVATE_NAM_S08] {
+        for root in [PRIVATE_NAM_S07, PRIVATE_NAM_S08, PRIVATE_NAM_S08_SECOND] {
             let root = Path::new(root);
             let provider = root.join("p/ra");
             assert!(is_current_nam_root(root));
@@ -2516,15 +2519,19 @@ mod current_local_policy_tests {
             current_local_root(Path::new(PRIVATE_NAM_S07)),
             current_local_root(Path::new(PRIVATE_NAM_S08))
         );
-        let selected = Path::new(PRIVATE_NAM_S08);
+        assert_ne!(
+            current_local_root(Path::new(PRIVATE_NAM_S08)),
+            current_local_root(Path::new(PRIVATE_NAM_S08_SECOND))
+        );
+        let selected = Path::new(PRIVATE_NAM_S08_SECOND);
         for foreign in [
-            selected.parent().unwrap().join("integration-run-02/p/ra"),
+            selected.parent().unwrap().join("integration-run-03/p/ra"),
             selected.parent().unwrap().join("p/ra"),
             PathBuf::from(format!("{PRIVATE_NAM_S08}-other/p/ra")),
             PathBuf::from(
                 "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-run-01/p/ra",
             ),
-            selected.join("../integration-run-02/p/ra"),
+            selected.join("../integration-run-03/p/ra"),
         ] {
             assert!(!is_current_nam_root(&foreign));
             assert!(current_local_root(&foreign).is_none());

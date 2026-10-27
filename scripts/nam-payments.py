@@ -26,6 +26,8 @@ C = Path(__file__).resolve().parents[1]
 MAIN = Path('/media/echo/WD4TB1/privacy_coin/cec')
 MIXED_ROOT = MAIN / '.local/CEC-NAM/S07/run-03'
 SUPPLY_ROOT = C / '.local/CEC-NAM/S08/integration-run-01'
+FRESH_SUPPLY_ROOT = C / '.local/CEC-NAM/S08/integration-run-02'
+SUPPLY_ROOTS = (SUPPLY_ROOT, FRESH_SUPPLY_ROOT)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
 SELECTOR = 'nam_payments_native::native_two_payment_phase'
@@ -263,7 +265,8 @@ class Capture:
 
     def call(self, label, argv, env=None, timeout=300, native_ready=None):
         parent = child = None
-        deadline_ns = time.monotonic_ns()+min(timeout, 1800)*1_000_000_000 if native_ready else None
+        parent_seconds = 7200 if ROOT == FRESH_SUPPLY_ROOT else 1800
+        deadline_ns = time.monotonic_ns()+min(timeout, parent_seconds)*1_000_000_000 if native_ready else None
         deadline = deadline_ns/1_000_000_000 if deadline_ns is not None else None
         launch_env = dict(os.environ if env is None else env)
         for name in ['CEC_NAM_NATIVE_READY_FD', 'CEC_NAM_NATIVE_READY_DEADLINE_NS']:
@@ -357,7 +360,8 @@ def phase(capture, roles, name, height=1, current_discovery_selection=None, nati
     if name == 'contacts':
         env['CEC_NAM_PAYMENTS_CONTACT_TRACE'] = '1'
     folder = capture.call(name, [roles['wallet_test']['path'], SELECTOR, '--ignored',
-                                '--exact', '--nocapture', '--test-threads=1'], env, 2400, native_ready=native_ready)
+                                '--exact', '--nocapture', '--test-threads=1'], env,
+                          7200 if ROOT == FRESH_SUPPLY_ROOT else 2400, native_ready=native_ready)
     stdout = (folder / 'stdout').read_bytes()
     need(b'1 passed; 0 failed; 0 ignored' in stdout and b'NAM_S07_PHASE_PASS' in stdout,
          'NONZERO_CURRENT_PHASE_REQUIRED')
@@ -588,7 +592,7 @@ def prepare(args):
         need(path.is_file() and not path.is_symlink() and path.resolve() == path,
              'EXACT_CURRENT_NEW_SOURCE_REQUIRED')
         new_source_files[name] = {'sha256': sha(path), 'bytes': path.stat().st_size}
-    provenance = {'scope': 'NAM current isolated synthetic '+('supply' if ROOT == SUPPLY_ROOT else 'mixed payment')+' development journey',
+    provenance = {'scope': 'NAM current isolated synthetic '+('supply' if ROOT in SUPPLY_ROOTS else 'mixed payment')+' development journey',
                   'source_head': git(['rev-parse', 'HEAD']).decode().strip(),
                   'tracked_diff_sha256': hashlib.sha256(git(['diff', '--binary', 'HEAD'])).hexdigest(),
                   'new_source_files': new_source_files,
@@ -607,19 +611,23 @@ def prepare(args):
     helper = runtime['roles']['helper']
     roles['helper'] = {'path': str(store.object(helper['sha256'])),
                        'sha256_hex': helper['sha256']}
-    fixture_source = C if ROOT == SUPPLY_ROOT else MAIN
-    if ROOT == SUPPLY_ROOT:
+    fixture_source = C if ROOT in SUPPLY_ROOTS else MAIN
+    if ROOT in SUPPLY_ROOTS:
         private_dir(C/'.local')
     for path in [fixture_source/'.local/CEC-NAM', ROOT.parent, ROOT]:
         private_dir(path)
     for name in ['captures', 'history', 'surfaces']:
         private_dir(ROOT/name)
     native_directory = ROOT/'native'
-    save(ROOT/'runtime.json', {'schema': 'cec-nam-payments-runtime-v1', 'journey': 'supply' if ROOT == SUPPLY_ROOT else 'mixed', 'roles': roles,
+    runtime_input = {'schema': 'cec-nam-payments-runtime-v1', 'journey': 'supply' if ROOT in SUPPLY_ROOTS else 'mixed', 'roles': roles,
                               'native_directory': str(native_directory),
                               'coordinator': roles['provider'],
                               'token_hex': '01'*32, 'token_b_hex': '02'*32, 'token_c_hex': '03'*32, 'token_d_hex': '04'*32, 'runtime_build': runtime_build,
-                              'worker_build': worker_build})
+                              'worker_build': worker_build}
+    if ROOT == FRESH_SUPPLY_ROOT:
+        runtime_input['proof_timeout_seconds'] = 1800
+        runtime_input['native_ready_parent_seconds'] = 7200
+    save(ROOT/'runtime.json', runtime_input)
     save(ROOT/'artifact-bindings.json', {'runtime': runtime, 'workers': workers,
                                        'provenance': provenance})
     capture = Capture(ROOT/'captures')
@@ -628,7 +636,7 @@ def prepare(args):
         plan = read(C/'crates/cec-lab/examples/local-plan.json')
         plan.update(wallets=['alice', 'bob', 'carol'], validator_count=4,
                     nam_owners=read(ROOT/'owners.json'), pndr_local_authorization=True)
-        if ROOT == SUPPLY_ROOT:
+        if ROOT in SUPPLY_ROOTS:
             plan['nam_admission_key_hex'] = read(ROOT/'supply-authorities.json')['admission']
         plan['consensus_limits'].update(max_transaction_bytes=67000, max_frame_bytes=131072,
                                        max_checkpoint_bytes=1048576, max_checkpoint_transactions=64)
@@ -891,7 +899,7 @@ class Journey:
         return through
 
     def execute_supply(self, resume=False):
-        need(self.runtime.get('journey') == 'supply' and ROOT == SUPPLY_ROOT, 'EXACT_SUPPLY_JOURNEY')
+        need(self.runtime.get('journey') == 'supply' and ROOT in SUPPLY_ROOTS, 'EXACT_SUPPLY_JOURNEY')
         if resume:
             stopped_owned_handles(self.run)
         else:
@@ -1144,7 +1152,7 @@ def main():
     parser.add_argument('--current-discovery-build', help='exact immutable worker for the maintained read-only current-discovery seam')
     parser.add_argument('--provider-daemon-build', help='exact one-role daemon server repair, resume only; enrolled client pins stay unchanged')
     args = parser.parse_args()
-    need(args.root in (MIXED_ROOT, SUPPLY_ROOT) and args.root.is_absolute()
+    need(args.root in (MIXED_ROOT, *SUPPLY_ROOTS) and args.root.is_absolute()
          and not args.root.is_symlink(), 'EXPLICIT_CANONICAL_NAM_FIXTURE_ROOT_REQUIRED')
     ROOT = args.root
     need(args.owner_build is None or args.action in ('resume', 'phase'),
@@ -1164,7 +1172,7 @@ def main():
         prepare(args)
     elif args.action in ('run', 'resume'):
         journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build, current_discovery_build=args.current_discovery_build, controller_build=args.controller_build)
-        if ROOT == SUPPLY_ROOT:
+        if ROOT in SUPPLY_ROOTS:
             journey.execute_supply(resume=args.action == 'resume')
         else:
             journey.execute(resume=args.action == 'resume')
