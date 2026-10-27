@@ -255,7 +255,7 @@ impl SetupArchiveSelection {
             generation: d.u64()?,
         };
         d.end()?;
-        if row.prior == row.current || row.head == [0; 32] || row.generation == 0 {
+        if row.prior == row.current || row.head == [0; 32] {
             return Err(WalletError::Artifact);
         }
         Ok(row)
@@ -1538,13 +1538,21 @@ mod tests {
             current: Sha256::digest(current).into(),
             original,
             head: [9; 32],
-            generation: 3,
+            generation: 0,
         };
         check_pre_enrollment_files(&root).unwrap();
         retain_archive_selection(&root, &selection).unwrap();
         retain_archive_selection(&root, &selection).unwrap();
         let retained = read(&root.join("setup-archive-selection"), 512).unwrap();
         let decoded = SetupArchiveSelection::decode(&retained).unwrap();
+        assert_eq!(decoded.generation, 0);
+        assert_eq!(decoded.encode(), retained.as_slice());
+        let mut invalid_head = selection.clone();
+        invalid_head.head = [0; 32];
+        assert!(SetupArchiveSelection::decode(&invalid_head.encode()).is_err());
+        let mut same_requests = selection.clone();
+        same_requests.current = same_requests.prior;
+        assert!(SetupArchiveSelection::decode(&same_requests.encode()).is_err());
         check_selected_setup_request(&root, current, &decoded).unwrap();
         assert!(check_selected_setup_request(&root, prior, &decoded).is_err());
         assert!(
