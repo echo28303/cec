@@ -630,6 +630,9 @@ class Journey:
              and self.native_directory.resolve() == self.native_directory
              and self.native_directory.parent == ROOT, 'NATIVE_DIRECTORY_CANONICAL_SCOPE')
         self.run = self.lab.Run(self.native_directory)
+        # Confine this owned controller before provider/clock/actor descendants;
+        # later native starts verify that inherited envelope without narrowing.
+        self.run.enforce_workload_envelope()
         self.capture = Capture(ROOT/'captures')
         self.provider = None
         self.stop_clock = threading.Event()

@@ -1962,10 +1962,7 @@ class Run:
         require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         with self.lock():
             self.require_reference_signing()
-            require({"cpu-envelope.json", "resource-policy.json"}
-                    <= self.manifest["immutable_files_sha256"].keys(), "RESOURCE_ENVELOPE_REQUIRED")
-            apply_cpu_envelope(read_json(self.path / "cpu-envelope.json"),
-                               read_json(self.path / "resource-policy.json"))
+            self.enforce_workload_envelope()
             processes, created = self.processes(), []
             self._prepare_s28_node(processes)
             initial_ids = {r["pid"] for r in processes if self.check_process(r)}
