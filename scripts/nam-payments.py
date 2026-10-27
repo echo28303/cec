@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -227,7 +228,7 @@ class Capture:
         private_dir(self.parent)
         self.children = []
 
-    def spawn(self, label, argv, env=None):
+    def spawn(self, label, argv, env=None, pass_fds=()):
         folder = self.parent / label
         ordinal = 1
         while folder.exists():
@@ -239,7 +240,7 @@ class Capture:
         try:
             process = subprocess.Popen(list(map(str, argv)), cwd=C, env=env,
                                        stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                       start_new_session=True)
+                                       start_new_session=True, pass_fds=pass_fds)
         finally:
             out.close()
             err.close()
@@ -252,14 +253,57 @@ class Capture:
         self.children.append((process, folder, record))
         return process, folder
 
-    def call(self, label, argv, env=None, timeout=300):
-        process, folder = self.spawn(label, argv, env)
+    def call(self, label, argv, env=None, timeout=300, native_ready=None):
+        parent = child = None
+        deadline_ns = time.monotonic_ns()+min(timeout, 1800)*1_000_000_000 if native_ready else None
+        deadline = deadline_ns/1_000_000_000 if deadline_ns is not None else None
+        launch_env = dict(os.environ if env is None else env)
+        for name in ['CEC_NAM_NATIVE_READY_FD', 'CEC_NAM_NATIVE_READY_DEADLINE_NS']:
+            launch_env.pop(name, None)
+        if native_ready:
+            parent, child = socket.socketpair()
+            launch_env['CEC_NAM_NATIVE_READY_FD'] = str(child.fileno())
+            launch_env['CEC_NAM_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
         try:
-            code = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+            process, folder = self.spawn(label, argv, launch_env,
+                                         () if child is None else (child.fileno(),))
+        except BaseException:
+            if parent is not None:
+                parent.close()
+            raise
+        finally:
+            if child is not None:
+                child.close()
+        try:
+            if parent is not None:
+                while True:
+                    need(process.poll() is None, 'NATIVE_READY_OWNER_TERMINATED')
+                    remaining = deadline-time.monotonic()
+                    need(remaining > 0, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                    parent.settimeout(min(.25, remaining))
+                    try:
+                        ready = parent.recv(1)
+                    except socket.timeout:
+                        continue
+                    need(ready == b'R', 'NATIVE_READY_HANDOFF_REFUSED')
+                    break
+                native_ready(deadline)
+                need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                parent.settimeout(deadline-time.monotonic())
+                parent.sendall(b'G')
+            code = process.wait(timeout=timeout if deadline is None else max(.001, deadline-time.monotonic()))
+        except BaseException as error:
+            if parent is not None:
+                parent.close()  # EOF refuses before TCP if native startup failed.
             self.stop_one(process)
-            save(folder / 'wait.json', {'timed_out': True, 'actual_exit': process.returncode})
-            raise RuntimeError('OWNED_PHASE_TIMEOUT_QUERY_RETAINED_STATE_BEFORE_CONTINUATION')
+            save(folder/'wait.json', {'timed_out': isinstance(error, subprocess.TimeoutExpired),
+                 'actual_exit': process.returncode, 'native_ready_handoff': native_ready is not None})
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise RuntimeError('OWNED_PHASE_TIMEOUT_QUERY_RETAINED_STATE_BEFORE_CONTINUATION') from None
+            raise
+        finally:
+            if parent is not None:
+                parent.close()
         save(folder / 'wait.json', {'timed_out': False, 'actual_exit': code})
         need(code == 0, f'PHASE_FAILED_{label}')
         return folder
@@ -287,7 +331,7 @@ class Capture:
         return rows
 
 
-def phase(capture, roles, name, height=1, current_discovery_selection=None):
+def phase(capture, roles, name, height=1, current_discovery_selection=None, native_ready=None):
     env = {**os.environ, 'RAYON_NUM_THREADS': '4', 'RUST_TEST_THREADS': '1',
            'CEC_NAM_PAYMENTS_PHASE': name, 'CEC_NAM_PAYMENTS_HEIGHT': str(height),
            'CEC_NAM_PAYMENTS_ROOT': str(ROOT)}
@@ -297,7 +341,7 @@ def phase(capture, roles, name, height=1, current_discovery_selection=None):
     if name == 'contacts':
         env['CEC_NAM_PAYMENTS_CONTACT_TRACE'] = '1'
     folder = capture.call(name, [roles['wallet_test']['path'], SELECTOR, '--ignored',
-                                '--exact', '--nocapture', '--test-threads=1'], env, 2400)
+                                '--exact', '--nocapture', '--test-threads=1'], env, 2400, native_ready=native_ready)
     stdout = (folder / 'stdout').read_bytes()
     need(b'1 passed; 0 failed; 0 ignored' in stdout and b'NAM_S07_PHASE_PASS' in stdout,
          'NONZERO_CURRENT_PHASE_REQUIRED')
@@ -869,11 +913,25 @@ class Journey:
                 if captured.exists():
                     through = read(captured)['height']
                 else:
-                    # Proof, signatures and all required archives are completed
-                    # with checkpoint production stopped, under original deadlines.
-                    self.phase_unless_complete(f'supply-prepare-{stage}', f'supply-{stage}-prepared-retained.json', previous)
-                    start(f'supply-native-start-{stage}')
-                    phase(self.capture, self.roles, f'supply-submit-{stage}', previous, self.current_discovery_selection)
+                    if stage == 0 and (ROOT/f'supply-operation-{stage}.json').exists():
+                        # This retained first operation completed protection in
+                        # the original attempt. Verify that fact without dispatch.
+                        self.phase_unless_complete(f'supply-prepare-{stage}', f'supply-{stage}-prepared-retained.json', previous)
+                    if (ROOT/f'supply-{stage}-prepared-retained.json').exists():
+                        # Authenticated readback only; this never resumes signing,
+                        # protection or ESCAPE while native production is stopped.
+                        start(f'supply-native-start-{stage}')
+                        phase(self.capture, self.roles, f'supply-submit-{stage}', previous, self.current_discovery_selection)
+                    else:
+                        # The existing release hook signals only after protection
+                        # and the initial guard. Keep that actor/candidate alive
+                        # while the same validated native lifecycle is resumed.
+                        def ready(deadline):
+                            need(self.clock_error is None, self.clock_error or 'CLOCK_FAILURE')
+                            need(time.monotonic() < deadline, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
+                            start(f'supply-native-start-{stage}')
+                        phase(self.capture, self.roles, f'supply-submit-{stage}', previous,
+                              self.current_discovery_selection, native_ready=ready)
                     through = self.supply_settlement(stage)
                     stop(f'supply-native-pause-{stage}')
                 for owner in ['issuer', 'holder']:

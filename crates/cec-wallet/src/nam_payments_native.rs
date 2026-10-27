@@ -2,7 +2,9 @@
 //! expectations and lifecycle scheduling, never a balance or finality verdict.
 use crate::{
     pndr_api::{self as api, Command, Response},
-    pndr_owner_runtime::{OwnerRuntimeConfig, OwnerRuntimeHandle, PinnedFile, ServiceSettings},
+    pndr_owner_runtime::{
+        NativeReadyHook, OwnerRuntimeConfig, OwnerRuntimeHandle, PinnedFile, ServiceSettings,
+    },
     pndr_owner_services::{OwnerServiceConfig, PndrOwnerServices},
     pndr_owner_setup::{self as setup, CreateWallet, SetupEnvironment, SetupState},
     pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
@@ -21,8 +23,10 @@ use rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    io::{Read, Write},
+    os::{fd::FromRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -728,7 +732,7 @@ impl Run {
         label: &str,
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
-        self.actor_until(n, target, change, label, None, action)
+        self.actor_until(n, target, change, label, None, None, action)
     }
     fn actor_until<T>(
         &self,
@@ -737,6 +741,7 @@ impl Run {
         change: bool,
         label: &str,
         deadline: Option<Instant>,
+        native_ready: Option<NativeReadyHook>,
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
         let config = self.config(n, target, change)?;
@@ -746,9 +751,13 @@ impl Run {
             "ACTOR_CONFIG",
         )?;
         let actor = ck(
-            match deadline {
-                Some(deadline) => OwnerRuntimeHandle::start_until(config, deadline),
-                None => OwnerRuntimeHandle::start(config),
+            match (deadline, native_ready) {
+                (Some(deadline), Some(ready)) => {
+                    OwnerRuntimeHandle::start_until_with_native_ready(config, deadline, ready, None)
+                }
+                (Some(deadline), None) => OwnerRuntimeHandle::start_until(config, deadline),
+                (None, None) => OwnerRuntimeHandle::start(config),
+                (None, Some(_)) => return Err("NATIVE_READY_ORIGINAL_PARENT_REQUIRED".into()),
             },
             "ACTOR_START",
         )?;
@@ -1622,6 +1631,7 @@ impl Run {
             false,
             &self.unused_label(actor_label)?,
             Some(end),
+            None,
             |client, actor| {
                 let mut discovered = false;
                 loop {
@@ -2709,15 +2719,103 @@ impl Run {
     }
     /// Retain once while production is paused; submit/continue only that original
     /// command after the supervisor resumes the same native signing stores.
+    fn supply_prepared_readback(&self, stage: usize, target: u64, native_paused: bool) -> Check {
+        let record: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("supply-operation-{stage}.json")),
+                65536,
+            )?),
+            "ORIGINAL_PREPARED_OPERATION",
+        )?;
+        let command: [u8; 16] = ck(
+            ck(
+                hex::decode(record["command"].as_str().ok_or("PREPARED_COMMAND")?),
+                "PREPARED_COMMAND_HEX",
+            )?
+            .try_into(),
+            "PREPARED_COMMAND_LENGTH",
+        )?;
+        let sender = Self::supply_sender(stage);
+        let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command),
+            "PREPARED_ORIGINAL_INTENT",
+        )?
+        .ok_or("PREPARED_INTENT_MISSING")?;
+        need(
+            operation.supply().map(|s| s.request.clone()) == self.supply_request(stage)?,
+            "PREPARED_ORIGINAL_REQUEST",
+        )?;
+        need(
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_workflow_initial_protection(&operation.native_command),
+                "PREPARED_AUTHENTICATED_INITIAL_PROTECTION",
+            )?,
+            "ORIGINAL_FULL_INITIAL_PROTECTION_REQUIRED",
+        )?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&operation.native_command),
+            "PREPARED_EXACT_OUTBOX",
+        )?
+        .ok_or("PREPARED_OUTBOX_MISSING")?;
+        let tx = hex::encode(outbox.tx);
+        let dispatch = ck(
+            owner
+                .wallet
+                .pndr_owner_proof_dispatched(operation.native_command),
+            "PREPARED_ORIGINAL_DISPATCH",
+        )?;
+        need(dispatch, "ORIGINAL_DISPATCH_MARKER_REQUIRED")?;
+        let services = self.services(&self.config(sender, target, true)?)?;
+        let authority = ck(
+            services.connect(),
+            "PREPARED_ORIGINAL_PUBLICATION_AUTHORITY",
+        )?;
+        let exposure = ck(
+            owner
+                .wallet
+                .store
+                .pndr_recovered_exposure(&operation.native_command, &authority),
+            "PREPARED_EXISTING_ESCAPE_ASSOCIATION",
+        )?;
+        let exposure = match exposure {
+            crate::wallet_store::pndr_send_store::ExposureObservation::Unknown => {
+                json!({"state":"unknown","locks_and_possible_exposure_retained":true})
+            }
+            crate::wallet_store::pndr_send_store::ExposureObservation::AuthenticatedPossible {
+                decisions,
+            } => {
+                json!({"state":"authenticated_possible","decisions":decisions,"locks_and_possible_exposure_retained":true})
+            }
+        };
+        drop(owner);
+        save(
+            &self.root.join(format!("supply-prepared-{stage}.json")),
+            &json!({"command":hex::encode(command),"transaction":tx,"full_initial_protection":true,"proof_or_signing_dispatch_retained":dispatch,"existing_exposure":exposure,"native_paused":native_paused,"scope":if native_paused {"authenticated_retained_readback_no_actor_or_dispatch"} else {"immutable_candidate_readback_after_node_hint_before_authenticated_receipt"}}),
+        )?;
+        // Includes exact dispatch/intent/nullifiers/frames. Opening the original
+        // publication may reconcile it; no proof, signature, ESCAPE or release
+        // routine is called, and existing exposure is never cleared.
+        self.supply_capture(stage, target, "prepared")
+    }
     fn supply_stage(&self, stage: usize, target: u64, submit: bool) -> Check {
         need(self.supply_journey() && stage < 10, "SELECTED_SUPPLY_STAGE")?;
+        if !submit {
+            return self.supply_prepared_readback(stage, target, true);
+        }
+        let handoff = native_ready_handoff()?;
+        let gated = handoff.is_some();
+        let (deadline, ready) = match handoff {
+            Some((end, ready)) => (Some(end), Some(ready)),
+            None => (None, None),
+        };
         let sender = Self::supply_sender(stage);
         let request = self.supply_request(stage)?;
         let path = self.root.join(format!("supply-operation-{stage}.json"));
-        need(
-            !submit || path.exists(),
-            "SUPPLY_ORIGINAL_OPERATION_REQUIRED",
-        )?;
+        need(gated || path.exists(), "SUPPLY_ORIGINAL_OPERATION_REQUIRED")?;
         let label = self.unused_label(&format!(
             "supply-{}-{stage}",
             if submit { "submit" } else { "prepare" }
@@ -2725,7 +2823,7 @@ impl Run {
         let refusal_path = self
             .root
             .join("protection-later-supply-change-refusal.json");
-        let _withhold = if stage == 5 && !submit && !refusal_path.exists() {
+        let _withhold = if stage == 5 && gated && !refusal_path.exists() {
             Some(TestEnvironment::set(
                 "CEC_NAM_SUPPLY_WITHHOLD_LATER_OUTPUT",
                 &refusal_path,
@@ -2733,7 +2831,7 @@ impl Run {
         } else {
             None
         };
-        self.actor(sender,target,true,&label,|client,actor| {
+        self.actor_until(sender,target,true,&label,deadline,ready,|client,actor| {
             let (command, retained) = if path.exists() {
                 let previous: Value = ck(serde_json::from_slice(&read(&path,65536)?),"SUPPLY_RETAINED_OPERATION")?;
                 let retained = ck(client.load(previous["local_request_id"].as_str().ok_or("SUPPLY_LOCAL_REQUEST")?),"SUPPLY_RETAINED_CLIENT")?;
@@ -2767,17 +2865,14 @@ impl Run {
             } else if submit {
                 ck(client.continue_original_contact_payment(&retained),"SUPPLY_CONTINUE_ORIGINAL")?;
             }
-            let end=Instant::now()+Duration::from_secs(1800);
+            let end=deadline.unwrap_or_else(||Instant::now()+Duration::from_secs(1800));
             loop {
-                need(!actor.is_finished() && Instant::now()<end,"SUPPLY_ORIGINAL_OBSERVATION_DEADLINE")?;
+                need(!actor.is_finished(),"SUPPLY_OWNER_ACTOR_TERMINATED")?;
+                need(Instant::now()<end,"SUPPLY_ORIGINAL_OBSERVATION_DEADLINE")?;
                 if let Ok(reply)=client.query_original(&retained) {
                     if let Some(Response::Operation {operation})=reply.contact_payment {
                         need(operation.command_id.as_deref()==Some(command.as_str()) && operation.supply==request,"SUPPLY_WHOLE_ORIGINAL_OPERATION")?;
                         if let Some(tx)=operation.transaction_id_hex {
-                            if !submit && operation.initial_protection==api::InitialProtection::Established {
-                                save(&self.root.join(format!("supply-prepared-{stage}.json")),&json!({"command":command,"transaction":tx,"full_initial_protection":true,"native_paused":true}))?;
-                                return Ok(());
-                            }
                             if submit {
                                 let address=ck(self.manifest["validators"][sender]["api_address"].as_str().ok_or("SUPPLY_API")?.parse(),"SUPPLY_API")?;
                                 if let Ok(reply)=cec_api::http::post_blocking(address,&cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()},65536,Duration::from_secs(3)) {
@@ -2793,7 +2888,11 @@ impl Run {
                 std::thread::sleep(Duration::from_millis(200));
             }
         })?;
-        self.supply_capture(stage, target, if submit { "submitted" } else { "prepared" })
+        self.supply_capture(stage, target, "submitted")?;
+        if gated {
+            self.supply_prepared_readback(stage, target, false)?;
+        }
+        Ok(())
     }
     fn supply_query(&self, stage: usize, target: u64) -> Check {
         let original: Value = ck(
@@ -2908,6 +3007,12 @@ impl Run {
             owner.wallet.store.intent_data(&operation.native_command),
             "SUPPLY_MONETARY_INTENT",
         )?;
+        let dispatched = ck(
+            owner
+                .wallet
+                .pndr_owner_proof_dispatched(operation.native_command),
+            "SUPPLY_RETAINED_DISPATCH",
+        )?;
         let frames = ck(
             owner.wallet.store.pndr_frames(&operation.native_command),
             "SUPPLY_FRAMES",
@@ -2937,9 +3042,118 @@ impl Run {
             &self
                 .root
                 .join(format!("supply-{stage}-{suffix}-retained.json")),
-            &json!({"stage":stage,"command":hex::encode(command),"native_command":hex::encode(operation.native_command),"transaction":hex::encode(row.tx),"candidate_sha256":hex::encode(Sha256::digest(&row.bytes)),"kind":kind,"issuer_nonce":nonce,"monetary_proof":!candidate.proof.is_empty(),"inputs":intent.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"fee":request.fee.to_string(),"outputs":outputs,"frames_sha256":frames.iter().map(|f|hex::encode(Sha256::digest(&f.note))).collect::<Vec<_>>()}),
+            &json!({"stage":stage,"command":hex::encode(command),"native_command":hex::encode(operation.native_command),"transaction":hex::encode(row.tx),"candidate_sha256":hex::encode(Sha256::digest(&row.bytes)),"kind":kind,"issuer_nonce":nonce,"monetary_proof":!candidate.proof.is_empty(),"proof_or_signing_dispatch_retained":dispatched,"inputs":intent.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"fee":request.fee.to_string(),"outputs":outputs,"frames_sha256":frames.iter().map(|f|hex::encode(Sha256::digest(&f.note))).collect::<Vec<_>>()}),
         )
     }
+}
+
+// The inherited socket is an ephemeral scheduling channel from the owned
+// supervisor. It grants no signing/release authority; the maintained native
+// ready hook runs only after initial authorization and before fresh write guards.
+fn native_ready_fd_cloexec(fd: i32) -> Check {
+    need(fd >= 3, "NATIVE_READY_FD")?;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    need(
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0,
+        "NATIVE_READY_NO_WORKER_INHERITANCE",
+    )
+}
+
+fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
+    let fd = std::env::var("CEC_NAM_NATIVE_READY_FD").ok();
+    let end = std::env::var("CEC_NAM_NATIVE_READY_DEADLINE_NS").ok();
+    if fd.is_none() && end.is_none() {
+        return Ok(None);
+    }
+    let fd: i32 = fd
+        .ok_or("NATIVE_READY_FD")?
+        .parse()
+        .map_err(|_| "NATIVE_READY_FD")?;
+    let end: u128 = end
+        .ok_or("NATIVE_READY_PARENT")?
+        .parse()
+        .map_err(|_| "NATIVE_READY_PARENT")?;
+    need(fd >= 3, "NATIVE_READY_FD")?;
+    let mut kind: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&kind) as libc::socklen_t;
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut peer_size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    need(
+        unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut kind as *mut libc::c_int).cast(),
+                &mut size,
+            )
+        } == 0
+            && kind == libc::SOCK_STREAM
+            && unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut peer as *mut libc::ucred).cast(),
+                    &mut peer_size,
+                )
+            } == 0
+            && peer.uid == unsafe { libc::geteuid() }
+            && peer.pid == unsafe { libc::getppid() },
+        "NATIVE_READY_OWNED_SOCKETPAIR",
+    )?;
+    native_ready_fd_cloexec(fd)?;
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let start = Instant::now();
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+            && clock.tv_sec >= 0
+            && clock.tv_nsec >= 0,
+        "NATIVE_READY_MONOTONIC_PARENT",
+    )?;
+    let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
+    let remaining = end
+        .checked_sub(now)
+        .filter(|left| *left > 0 && *left <= 1_800_000_000_000)
+        .ok_or("NATIVE_READY_PARENT_EXPIRED")?;
+    let deadline =
+        start + Duration::from_nanos(u64::try_from(remaining).map_err(|_| "NATIVE_READY_PARENT")?);
+    let channel = Arc::new(Mutex::new((stream, false)));
+    let ready: NativeReadyHook = Arc::new(move || {
+        let mut state = channel.lock().map_err(|_| cec_api::Code::Unavailable)?;
+        let (stream, used) = &mut *state;
+        if *used {
+            return Err(cec_api::Code::Unavailable);
+        }
+        *used = true;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(cec_api::Code::Unavailable)?;
+        stream
+            .set_write_timeout(Some(left))
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        stream
+            .write_all(b"R")
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(cec_api::Code::Unavailable)?;
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        let mut go = [0; 1];
+        stream
+            .read_exact(&mut go)
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        if go != *b"G" || Instant::now() >= deadline {
+            return Err(cec_api::Code::Unavailable);
+        }
+        Ok(())
+    });
+    Ok(Some((deadline, ready)))
 }
 
 /// One prospective finite workload using the maintained per-command reserve.
@@ -3087,10 +3301,31 @@ fn identities() -> Check {
 }
 
 #[test]
+#[ignore = "parent-owned inherited socketpair component; no wallet or native state"]
+fn inherited_native_ready_socket_component() {
+    let (_, ready) = native_ready_handoff()
+        .expect("valid inherited scheduling channel")
+        .expect("parent scheduling channel required");
+    let expected = std::env::var("CEC_NAM_NATIVE_READY_EXPECT").expect("expected component result");
+    let succeeds = match expected.as_str() {
+        "go" => true,
+        "error" => false,
+        _ => panic!("unknown component expectation"),
+    };
+    assert_eq!(ready().is_ok(), succeeds, "first scheduling result");
+    assert!(ready().is_err(), "scheduling channel must be one-shot");
+}
+
+#[test]
 #[ignore = "authorized isolated current NAM owner/native fixture and pinned providers required"]
 fn native_two_payment_phase() {
     let result = (|| -> Check {
         let phase = std::env::var("CEC_NAM_PAYMENTS_PHASE").map_err(|_| "PHASE")?;
+        // pass_fds crosses only the phase exec. Restore CLOEXEC before profile
+        // or history loading can spawn any unrelated helper.
+        if let Ok(fd) = std::env::var("CEC_NAM_NATIVE_READY_FD") {
+            native_ready_fd_cloexec(fd.parse().map_err(|_| "NATIVE_READY_FD")?)?;
+        }
         if phase == "identity" {
             return identities();
         }
