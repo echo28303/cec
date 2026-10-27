@@ -55,7 +55,7 @@ at ordered index `i` is appended at `first_position + i`; proof padding creates
 no ledger note. Common verification checks candidate identity, genuine proof,
 context and current eligibility independently of row decoding.
 
-Only strict canonical `cec-paged-ledger-nam-v1` is accepted. It binds complete
+Only strict canonical `cec-paged-ledger-nam-v2` is accepted. It binds complete
 authenticated NAM genesis, common context, state/history, exact issued value and
 conserved fee total/digest, tree/index and recovery fields. Its fourteen index
 roots include exact commitment membership and fee holdings. `block_context` is
@@ -63,7 +63,10 @@ present independently of swaps; selected swap state additionally requires
 `swap_root`, `swap_digest` and `swap_release_count` together. Partial or stray
 fields refuse. Network configuration and descriptor bindings must agree. The
 PageStore outer encoding, namespace/object identity, hashes, budgets and limits
-are unchanged.
+are unchanged. The current genesis artifact is `NAMI2` and guarded writer state
+is `CEC-STORE-NAM-3`. The paged descriptor also requires exact protected-rights
+bytes and their digest; common initialization/reopen authenticate them against
+the selected genesis. See [DPoS initialization](dpos-initialization.md).
 
 Bootstrap, ordinary checkpoints and reconstruction use one writer. Protected
 head/open/prospective/archive/restore paths validate the supported descriptor

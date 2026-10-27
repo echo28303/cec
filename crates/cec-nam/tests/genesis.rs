@@ -147,7 +147,8 @@ fn complete_public_genesis_reconstructs_exact_notes_registry_root_and_identity()
     // separate notes; there is no recipient-based duplicate heuristic.
     assert!(genesis.commitments()[2] != genesis.commitments()[3]);
     assert!(genesis.opening(genesis.commitments().len()).is_err());
-    // Artifact/policy identities belong after the genesis identity in the DAG.
+    // Independently selected proof/policy identities bind construction before
+    // the final genesis identity; changing them selects different genesis notes.
     let other_bytes = genesis::build(&config.config(), [7; 32], [8; 32]).unwrap();
     let other = Genesis::authenticate(
         &other_bytes,
@@ -158,8 +159,8 @@ fn complete_public_genesis_reconstructs_exact_notes_registry_root_and_identity()
         },
     )
     .unwrap();
-    assert_eq!(genesis.context().genesis, other.context().genesis);
-    assert!(genesis.commitments() == other.commitments());
+    assert_ne!(genesis.context().genesis, other.context().genesis);
+    assert!(genesis.commitments() != other.commitments());
     assert_ne!(genesis.artifact_identity(), other.artifact_identity());
 }
 
@@ -193,7 +194,10 @@ fn external_trust_and_complete_association_refuse_substitution() {
         + config.registry.len()
         + 4
         + config.allocations.len()
-        + 64;
+        + 64
+        + 4; // Mandatory framed empty partition in the current NAMI2 fixture.
+    assert_eq!(&bytes[..5], b"NAMI2");
+    assert_eq!(&bytes[leaves - 4..leaves], &0u32.to_le_bytes());
     let commitment = leaves + 9;
     // Re-anchor intentionally malformed test data so refusal exercises exact
     // reconstruction rather than only the external artifact digest.
@@ -227,6 +231,9 @@ fn external_trust_and_complete_association_refuse_substitution() {
             &original.context().bootstrap,
             &config.registry,
             &config.allocations,
+            &[], // Empty ordinary-NAM partition, still part of the preimage.
+            &PROOF,
+            &POLICY,
             &detached[leaves..detached.len() - 32],
         ],
     );
@@ -275,6 +282,9 @@ fn strict_bounded_current_only_artifact() {
     let mut extra = bytes.clone();
     extra.push(0);
     assert!(Genesis::authenticate(&extra, &trust(&extra)).is_err());
+    let mut predecessor = bytes.clone();
+    predecessor[..5].copy_from_slice(b"NAMI1");
+    assert!(Genesis::authenticate(&predecessor, &trust(&predecessor)).is_err());
     let mut oversized = bytes.clone();
     oversized[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(

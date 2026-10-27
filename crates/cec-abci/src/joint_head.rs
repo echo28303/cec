@@ -41,9 +41,10 @@ const JOINT: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
 const NOFOLLOW: i32 = 0x20000; // Linux O_NOFOLLOW; other platforms fail closed.
 const DIRECTORY: i32 = 0x10000;
 const MAX_HEAD: usize = 4096;
-// The descriptor includes hex-encoded complete current genesis. A replay record
-// encodes that descriptor as a JSON byte array (at most four bytes per byte).
-const MAX_DESCRIPTOR: usize = 2 * cec_nam::genesis::MAX_ARTIFACT_BYTES + 128 * 1024;
+// A replay record encodes its complete descriptor as a JSON byte array
+// (at most four bytes per byte). Reserve the existing64KiB for metadata,
+// and refuse unsupported joint descriptors before publishing any objects.
+const MAX_DESCRIPTOR: usize = (MAX_OBJECT as usize - 64 * 1024) / 4;
 const MAX_RECORD: usize = 4 * MAX_DESCRIPTOR + 64 * 1024;
 const MAX_CLOSURE: usize = 256 * 1024;
 const MAX_OBJECT: u64 = 65 * 1024 * 1024;
@@ -3400,8 +3401,13 @@ mod tests {
                 indexes.push(hex::encode(root.encode()));
             }
         }
+        // These bytes exercise descriptor framing/binding only; they do not
+        // authenticate genesis or establish monetary rights.
+        let genesis_rights = b"NAM-GENESIS-RIGHTS1-synthetic-structural-only";
         record.paged_descriptor = cec_core::cj::encode(&serde_json::json!({
-            "schema":"cec-paged-ledger-nam-v1","nam_genesis":hex::encode(b"NAMI1-synthetic-structural-only"),
+            "schema":"cec-paged-ledger-nam-v2","nam_genesis":hex::encode(b"NAMI2-synthetic-structural-only"),
+            "genesis_rights":hex::encode(genesis_rights),
+            "genesis_rights_digest":hex::encode(cec_nam::genesis_partition::state_digest(genesis_rights)),
             "context":{"network":hex::encode(record.context.network),"config":hex::encode(record.context.config),"profile":hex::encode(record.context.profile)},
             "genesis":hex::encode(record.context.genesis),"height":3,"root":hex::encode(tree_root),
             "tree_size":0,"history":hex::encode([0;32]),"state_hash":hex::encode(record.app_hash),

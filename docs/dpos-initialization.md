@@ -87,6 +87,13 @@ I1 exposes no rights transition. Initialization uses the existing atomic batch;
 subsequent heads commit the rights digest. There is no sidecar ledger, second
 journal, arbitrary credit/release setter or second fee holding.
 
+Joint protected replay keeps its existing65MiB publication object ceiling.
+Its complete-descriptor budget reserves64KiB for bounded metadata and accounts
+for JSON byte-array expansion by a factor of4. Unsupported larger joint
+descriptors refuse before object publication; no field projection, fallback or
+publication-limit increase is introduced. This export boundary can be tighter
+than the common paged-state decoder's supported envelope.
+
 A later consumer must atomically consume each current entitlement identity once,
 commit its consumed marker/successor and historical exposure, and debit backing
 only against an authorized successor right or genuinely delivered note. No such
