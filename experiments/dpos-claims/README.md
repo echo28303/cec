@@ -1,10 +1,11 @@
 # DPoS S04 effective-authority and bounded claim components
 
-The separate [I2 finite-claim contract](I2-CONTRACT.md) describes the full-range
-authenticated I1 bridge, public exact accounting and private consuming relation.
-Its explicit finite reward-capacity counterexample leaves A01 **BLOCKED**; the
-candidate is not a production format or native admission path. S02 coverage below
-remains limited and independently labeled.
+The current [I2 bounded-unit contract](I2-CONTRACT.md) describes the full-range
+authenticated I1 bridge, Q4096 accounting, exact owned carry, approved liability
+resolution and private consuming relation under the owner's finite-precision
+continuation. The [original rational contract](history/I2-RATIONAL-CONTRACT.md)
+and its BLOCKED evidence remain historical. The candidate is not a native
+admission path; S02 coverage below remains limited and independently labeled.
 
 This standalone workspace implements checked bootstrap DATA, an in-memory
 effective-authority component, and the retained bounded funding/continuation

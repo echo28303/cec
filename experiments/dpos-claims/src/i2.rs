@@ -1,7 +1,9 @@
-//! I2 initialization-to-claim component. Public exact accounting and selected
-//! application DATA surround a small private owner/association relation.
-//! No rights mutator, ledger, native clock, delivery, or spend authority.
-use crate::{Reject, Result, i2_value::Rational};
+//! Finite ownership-unit experiment, never native admission or another ledger.
+pub use crate::i2_proof::Artifacts;
+use crate::{
+    Reject, Result,
+    i2_value::{MAX, Pool, Q, Units, exact_basis_split},
+};
 use cec_nam::{
     Id, digest,
     genesis::{Genesis, Trust},
@@ -12,30 +14,35 @@ use cec_nam::{
 use ff::Field;
 use pasta_curves::Fp;
 use std::collections::{BTreeMap, BTreeSet};
-
-pub use crate::i2_proof::Artifacts;
 pub const MAX_HISTORIES: usize = 2;
 pub const MAX_CLAIMS: usize = 4096;
-pub(crate) const CLAIM_TAG: u64 = 0x49324301;
-pub(crate) const NF_TAG: u64 = 0x49324302;
-
+pub const EXIT_SECONDS: u64 = 604800;
+pub(crate) const CLAIM_TAG: u64 = 0x49324311;
+pub(crate) const NF_TAG: u64 = 0x49324312;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     Pending = 1,
     Committed = 2,
     Active = 3,
     Exit = 4,
+    Mature = 5,
+    Resolved = 6,
 }
-
-/// Independently selected application history, NOT authenticated misconduct or
-/// native finality. Identity commits the complete record including time units.
+impl Class {
+    pub fn is_shares(self) -> bool {
+        matches!(self, Self::Pending | Self::Committed | Self::Active)
+    }
+}
+/// Selected immutable historical snapshot. Basis is in THAT snapshot's units;
+/// neither this record nor its digest authenticates misconduct/native finality.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct History {
     pub validator: Id,
     pub start_height: u64,
     pub end_height: u64,
     pub liability_end_seconds: u64,
-    pub total_basis: Rational,
+    pub backing: Units,
+    pub supply: Units,
 }
 impl History {
     pub fn identity(&self) -> Result<Id> {
@@ -43,119 +50,166 @@ impl History {
             || self.start_height == 0
             || self.end_height < self.start_height
             || self.liability_end_seconds == 0
-            || self.total_basis.is_zero()
+            || self.supply == Units::ZERO
         {
             return Err(Reject::Bounds);
         }
+        Pool::new(self.backing, self.supply)?;
         Ok(digest(
-            b"DPoS/I2/history/v1/seconds",
+            b"DPoS/I2/units-history/v2/seconds",
             &[
                 &self.validator,
                 &self.start_height.to_le_bytes(),
                 &self.end_height.to_le_bytes(),
                 &self.liability_end_seconds.to_le_bytes(),
-                &self.total_basis.encode(),
+                &self.backing.encode(),
+                &self.supply.encode(),
             ],
         ))
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exposure {
     pub history: Id,
-    pub basis: Rational,
+    pub basis: Units,
+    pub accounted: Units,
+    pub paid: Units,
+    pub debt: Units,
 }
-
-/// Public Option-B facts. Owner, origin, randomness and input index stay private
-/// in continuations. Exact public facts are hashed canonically, then bound by ZK.
+impl Exposure {
+    pub fn new(history: Id, basis: Units) -> Self {
+        Self {
+            history,
+            basis,
+            accounted: Units::ZERO,
+            paid: Units::ZERO,
+            debt: Units::ZERO,
+        }
+    }
+}
+/// Share classes use ownership units. Exit uses asset quanta. Mature contains
+/// only the same owner's freely mergeable carry strictly below one native atom.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Metadata {
     pub pool: Id,
     pub role: Role,
     pub class: Class,
-    pub value: Rational,
+    pub units: Units,
     pub effective_height: u64,
-    pub maturity_seconds: u64,
+    pub maturity_seconds: u128,
     pub exposures: Vec<Exposure>,
 }
 impl Metadata {
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.pool == [0; 32]
-            || self.value.is_zero()
             || self.effective_height == 0
             || self.exposures.len() > MAX_HISTORIES
-            || (self.class == Class::Exit) != (self.maturity_seconds != 0)
+            || (self.class.is_shares() && (self.units == Units::ZERO || self.maturity_seconds != 0))
+            || (matches!(self.class, Class::Exit | Class::Resolved) && self.maturity_seconds == 0)
+            || (self.class == Class::Mature
+                && (self.units.get() >= Q
+                    || self.maturity_seconds != 0
+                    || !self.exposures.is_empty()))
+            || self.maturity_seconds > u128::from(u64::MAX) + u128::from(EXIT_SECONDS)
         {
             return Err(Reject::Bounds);
         }
-        let mut bytes = b"DPI2M\x01".to_vec();
-        bytes.extend(self.pool);
-        bytes.push(match self.role {
+        let mut b = b"DPI2M\x02".to_vec();
+        b.extend(self.pool);
+        b.push(match self.role {
             Role::SelfBond => 1,
             Role::Delegation => 2,
         });
-        bytes.push(self.class as u8);
-        bytes.extend(self.value.encode());
-        bytes.extend(self.effective_height.to_le_bytes());
-        bytes.extend(self.maturity_seconds.to_le_bytes());
-        bytes.push(self.exposures.len() as u8);
-        let mut prior = None;
+        b.push(self.class as u8);
+        b.extend(self.units.encode());
+        b.extend(self.effective_height.to_le_bytes());
+        b.extend(self.maturity_seconds.to_le_bytes());
+        b.push(self.exposures.len() as u8);
+        let mut previous = None;
         for e in &self.exposures {
-            if e.history == [0; 32] || e.basis.is_zero() || prior.is_some_and(|p| p >= e.history) {
+            if e.history == [0; 32]
+                || e.basis == Units::ZERO
+                || previous.is_some_and(|p| p >= e.history)
+                || (self.class != Class::Resolved
+                    && (e.accounted != Units::ZERO
+                        || e.paid != Units::ZERO
+                        || e.debt != Units::ZERO))
+            {
                 return Err(Reject::Encoding);
             }
-            prior = Some(e.history);
-            bytes.extend(e.history);
-            bytes.extend(e.basis.encode());
+            previous = Some(e.history);
+            b.extend(e.history);
+            b.extend(e.basis.encode());
+            b.extend(e.accounted.encode());
+            b.extend(e.paid.encode());
+            b.extend(e.debt.encode());
         }
-        Ok(bytes)
+        Ok(b)
     }
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        const HEAD: usize = 6 + 32 + 2 + 24 + 16 + 1;
-        if bytes.len() < HEAD || &bytes[..6] != b"DPI2M\x01" {
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() < 73 || &b[..6] != b"DPI2M\x02" {
             return Err(Reject::Encoding);
         }
-        let n = bytes[HEAD - 1] as usize;
-        if n > MAX_HISTORIES || bytes.len() != HEAD + n * 56 {
+        let count = b[72] as usize;
+        if count > MAX_HISTORIES || b.len() != 73 + 64 * count {
             return Err(Reject::Encoding);
         }
-        let mut exposures = Vec::with_capacity(n);
-        for chunk in bytes[HEAD..].chunks_exact(56) {
-            exposures.push(Exposure {
-                history: chunk[..32].try_into().unwrap(),
-                basis: Rational::decode(&chunk[32..])?,
-            });
-        }
+        let exposures = b[73..]
+            .chunks_exact(64)
+            .map(|e| {
+                Ok(Exposure {
+                    history: e[..32].try_into().unwrap(),
+                    basis: Units::decode(&e[32..40])?,
+                    accounted: Units::decode(&e[40..48])?,
+                    paid: Units::decode(&e[48..56])?,
+                    debt: Units::decode(&e[56..64])?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let value = Self {
-            pool: bytes[6..38].try_into().unwrap(),
-            role: match bytes[38] {
+            pool: b[6..38].try_into().unwrap(),
+            role: match b[38] {
                 1 => Role::SelfBond,
                 2 => Role::Delegation,
                 _ => return Err(Reject::Encoding),
             },
-            class: match bytes[39] {
+            class: match b[39] {
                 1 => Class::Pending,
                 2 => Class::Committed,
                 3 => Class::Active,
                 4 => Class::Exit,
+                5 => Class::Mature,
+                6 => Class::Resolved,
                 _ => return Err(Reject::Encoding),
             },
-            value: Rational::decode(&bytes[40..64])?,
-            effective_height: u64::from_le_bytes(bytes[64..72].try_into().unwrap()),
-            maturity_seconds: u64::from_le_bytes(bytes[72..80].try_into().unwrap()),
+            units: Units::decode(&b[40..48])?,
+            effective_height: u64::from_le_bytes(b[48..56].try_into().unwrap()),
+            maturity_seconds: u128::from_le_bytes(b[56..72].try_into().unwrap()),
             exposures,
         };
-        if value.encode()? != bytes {
+        if value.encode()? != b {
             return Err(Reject::Encoding);
         }
         Ok(value)
     }
     pub fn identity(&self) -> Result<Id> {
-        Ok(digest(b"DPoS/I2/public-facts", &[&self.encode()?]))
+        Ok(digest(b"DPoS/I2/unit-public-facts/v2", &[&self.encode()?]))
+    }
+    /// Terminal append budget: each additional history, full exit, approved
+    /// liability resolution, redemption, and eventual mature-carry merge.
+    /// Mature merges free two/use one reserve.
+    pub fn reserved_slots(&self) -> u32 {
+        if self.class.is_shares() {
+            (MAX_HISTORIES - self.exposures.len()) as u32 + 4
+        } else if self.class == Class::Exit {
+            3
+        } else if self.class == Class::Resolved {
+            2
+        } else {
+            1
+        }
     }
 }
-
-/// Complete privately held claim opening. Never Debug or a public export.
 #[derive(Clone)]
 pub struct Claim {
     pub(crate) owner: FieldBytes,
@@ -176,10 +230,11 @@ impl Claim {
             vec![self.owner.field(), self.rho.field()],
         ]
         .concat();
-        let cm = values
-            .into_iter()
-            .fold(Fp::from(CLAIM_TAG), |h, x| note::hash([h, x]));
-        Ok(FieldBytes::from_field(cm))
+        Ok(FieldBytes::from_field(
+            values
+                .into_iter()
+                .fold(Fp::from(CLAIM_TAG), |h, x| note::hash([h, x])),
+        ))
     }
     pub fn nullifier(&self, binding: Id, profile: Id, secret: Fp) -> Result<FieldBytes> {
         Ok(FieldBytes::from_field(note::hash([
@@ -189,169 +244,210 @@ impl Claim {
         ])))
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Adopt = 1,
     Split = 2,
     AttachSelectedHistory = 3,
+    Exit = 4,
+    Redeem = 5,
+    Merge = 6,
+    Settle = 7,
 }
-
 #[derive(Clone, PartialEq, Eq)]
 pub struct Statement {
     pub binding: Id,
     pub profile: Id,
+    pub checkpoint: Id,
     pub action: Action,
-    /// Used only by adoption; zero in continuations. No runtime owner identifier.
     pub entitlement: Id,
     pub genesis_owner: FieldBytes,
     pub root: FieldBytes,
-    pub nullifier: FieldBytes,
-    pub input: Option<Metadata>,
+    pub nullifiers: Vec<FieldBytes>,
+    pub inputs: Vec<Metadata>,
     pub outputs: Vec<(FieldBytes, Metadata)>,
+    pub payout_atoms: u64,
 }
 impl Statement {
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        const HEAD: usize = 6 + 64 + 1 + 128;
-        if bytes.len() < HEAD || bytes.len() > 848 || &bytes[..6] != b"DPI2S\x01" {
-            return Err(Reject::Encoding);
-        }
-        let action = match bytes[70] {
-            1 => Action::Adopt,
-            2 => Action::Split,
-            3 => Action::AttachSelectedHistory,
-            _ => return Err(Reject::Encoding),
-        };
-        let mut offset = HEAD;
-        let mut metadata = vec![];
-        for _ in 0..if action == Action::Adopt { 1 } else { 3 } {
-            let len = u16::from_le_bytes(
-                bytes
-                    .get(offset..offset + 2)
-                    .ok_or(Reject::Encoding)?
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            offset += 2;
-            if len > 193 {
-                return Err(Reject::Bounds);
-            }
-            metadata.push(Metadata::decode(
-                bytes.get(offset..offset + len).ok_or(Reject::Encoding)?,
-            )?);
-            offset += len;
-        }
-        let input = if action == Action::Adopt {
-            None
-        } else {
-            Some(metadata.remove(0))
-        };
-        let mut outputs = vec![];
-        for m in metadata {
-            let cm = FieldBytes::new(
-                bytes
-                    .get(offset..offset + 32)
-                    .ok_or(Reject::Encoding)?
-                    .try_into()
-                    .unwrap(),
-            )
-            .map_err(|_| Reject::Encoding)?;
-            offset += 32;
-            outputs.push((cm, m));
-        }
-        if offset != bytes.len() {
-            return Err(Reject::Encoding);
-        }
-        let field = |start| {
-            FieldBytes::new(bytes[start..start + 32].try_into().unwrap())
-                .map_err(|_| Reject::Encoding)
-        };
-        let s = Self {
-            binding: bytes[6..38].try_into().unwrap(),
-            profile: bytes[38..70].try_into().unwrap(),
-            action,
-            entitlement: bytes[71..103].try_into().unwrap(),
-            genesis_owner: field(103)?,
-            root: field(135)?,
-            nullifier: field(167)?,
-            input,
-            outputs,
-        };
-        if s.encode()? != bytes {
-            return Err(Reject::Encoding);
-        }
-        Ok(s)
-    }
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        self.fields()?;
-        let mut b = b"DPI2S\x01".to_vec();
-        b.extend(self.binding);
-        b.extend(self.profile);
-        b.push(self.action as u8);
-        b.extend(self.entitlement);
-        b.extend(self.genesis_owner.bytes());
-        b.extend(self.root.bytes());
-        b.extend(self.nullifier.bytes());
-        for metadata in self.input.iter().chain(self.outputs.iter().map(|(_, m)| m)) {
-            let m = metadata.encode()?;
-            b.extend((m.len() as u16).to_le_bytes());
-            b.extend(m);
-        }
-        for (cm, _) in &self.outputs {
-            b.extend(cm.bytes());
-        }
-        Ok(b)
-    }
     pub(crate) fn fields(&self) -> Result<Vec<Fp>> {
-        if self.binding == [0; 32] || self.profile == [0; 32] {
+        if [self.binding, self.profile, self.checkpoint].contains(&[0; 32]) {
             return Err(Reject::Context);
         }
-        let mut f = [
+        let shape = (self.inputs.len(), self.outputs.len());
+        let valid = match self.action {
+            Action::Adopt => shape == (0, 1),
+            Action::Split => shape == (1, 2),
+            Action::AttachSelectedHistory => matches!(shape, (1, 1) | (1, 2)),
+            Action::Exit | Action::Redeem | Action::Settle => shape == (1, 1),
+            Action::Merge => shape == (2, 1),
+        };
+        if !valid
+            || self.nullifiers.len() != shape.0
+            || self.payout_atoms > cec_nam::supply::TOTAL_CEC as u64
+        {
+            return Err(Reject::Encoding);
+        }
+        let mut fields = [
             note::asset_limbs(self.binding).to_vec(),
             note::asset_limbs(self.profile).to_vec(),
+            note::asset_limbs(self.checkpoint).to_vec(),
+            vec![Fp::from(self.action as u64), Fp::from(self.payout_atoms)],
         ]
         .concat();
         if self.action == Action::Adopt {
             if self.entitlement == [0; 32]
                 || self.genesis_owner.is_zero()
                 || !self.root.is_zero()
-                || !self.nullifier.is_zero()
-                || self.input.is_some()
-                || self.outputs.len() != 1
+                || self.payout_atoms != 0
             {
                 return Err(Reject::Encoding);
             }
-            f.extend(note::asset_limbs(self.entitlement));
-            f.push(self.genesis_owner.field());
-            f.push(self.outputs[0].0.field());
-            f.extend(note::asset_limbs(self.outputs[0].1.identity()?));
+            fields.extend(note::asset_limbs(self.entitlement));
+            fields.push(self.genesis_owner.field());
         } else {
             if self.entitlement != [0; 32]
                 || !self.genesis_owner.is_zero()
                 || self.root.is_zero()
-                || self.nullifier.is_zero()
-                || self.outputs.len() != 2
+                || self.nullifiers.iter().any(|n| n.is_zero())
+                || self
+                    .nullifiers
+                    .iter()
+                    .map(|n| n.bytes())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != shape.0
             {
                 return Err(Reject::Encoding);
             }
-            f.push(self.root.field());
-            f.push(self.nullifier.field());
-            f.extend(note::asset_limbs(
-                self.input.as_ref().ok_or(Reject::Encoding)?.identity()?,
-            ));
-            for (cm, m) in &self.outputs {
-                f.push(cm.field());
-                f.extend(note::asset_limbs(m.identity()?));
+            fields.push(self.root.field());
+            for (n, m) in self.nullifiers.iter().zip(&self.inputs) {
+                fields.push(n.field());
+                fields.extend(note::asset_limbs(m.identity()?));
             }
-            f.push(Fp::from(self.action as u64));
         }
-        if self.outputs.iter().any(|(cm, _)| cm.is_zero()) {
-            return Err(Reject::Bounds);
+        for (cm, m) in &self.outputs {
+            if cm.is_zero() {
+                return Err(Reject::Bounds);
+            }
+            fields.push(cm.field());
+            fields.extend(note::asset_limbs(m.identity()?));
         }
-        Ok(f)
+        Ok(fields)
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.fields()?;
+        let mut b = b"DPI2S\x02".to_vec();
+        b.extend(self.binding);
+        b.extend(self.profile);
+        b.extend(self.checkpoint);
+        b.push(self.action as u8);
+        b.extend(self.payout_atoms.to_le_bytes());
+        b.extend(self.entitlement);
+        b.extend(self.genesis_owner.bytes());
+        b.extend(self.root.bytes());
+        b.push(self.outputs.len() as u8);
+        for n in &self.nullifiers {
+            b.extend(n.bytes());
+        }
+        for m in self
+            .inputs
+            .iter()
+            .chain(self.outputs.iter().map(|(_, m)| m))
+        {
+            let bytes = m.encode()?;
+            b.extend((bytes.len() as u16).to_le_bytes());
+            b.extend(bytes);
+        }
+        for (cm, _) in &self.outputs {
+            b.extend(cm.bytes());
+        }
+        Ok(b)
+    }
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() < 208 || b.len() > 1024 || &b[..6] != b"DPI2S\x02" {
+            return Err(Reject::Encoding);
+        }
+        let action = match b[102] {
+            1 => Action::Adopt,
+            2 => Action::Split,
+            3 => Action::AttachSelectedHistory,
+            4 => Action::Exit,
+            5 => Action::Redeem,
+            6 => Action::Merge,
+            7 => Action::Settle,
+            _ => return Err(Reject::Encoding),
+        };
+        let ni = if action == Action::Adopt {
+            0
+        } else if action == Action::Merge {
+            2
+        } else {
+            1
+        };
+        let no = b[207] as usize;
+        if no == 0 || no > 2 {
+            return Err(Reject::Encoding);
+        }
+        let mut offset = 208;
+        let mut nullifiers = vec![];
+        let field = |start: usize| {
+            FieldBytes::new(
+                b.get(start..start + 32)
+                    .ok_or(Reject::Encoding)?
+                    .try_into()
+                    .unwrap(),
+            )
+            .map_err(|_| Reject::Encoding)
+        };
+        for _ in 0..ni {
+            nullifiers.push(field(offset)?);
+            offset += 32;
+        }
+        let mut metadata = vec![];
+        for _ in 0..ni + no {
+            let len = u16::from_le_bytes(
+                b.get(offset..offset + 2)
+                    .ok_or(Reject::Encoding)?
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            offset += 2;
+            if len > 201 {
+                return Err(Reject::Bounds);
+            }
+            metadata.push(Metadata::decode(
+                b.get(offset..offset + len).ok_or(Reject::Encoding)?,
+            )?);
+            offset += len;
+        }
+        let outputs_meta = metadata.split_off(ni);
+        let mut outputs = vec![];
+        for m in outputs_meta {
+            outputs.push((field(offset)?, m));
+            offset += 32;
+        }
+        if offset != b.len() {
+            return Err(Reject::Encoding);
+        }
+        let statement = Self {
+            binding: b[6..38].try_into().unwrap(),
+            profile: b[38..70].try_into().unwrap(),
+            checkpoint: b[70..102].try_into().unwrap(),
+            action,
+            payout_atoms: u64::from_le_bytes(b[103..111].try_into().unwrap()),
+            entitlement: b[111..143].try_into().unwrap(),
+            genesis_owner: field(143)?,
+            root: field(175)?,
+            nullifiers,
+            inputs: metadata,
+            outputs,
+        };
+        if statement.encode()? != b {
+            return Err(Reject::Encoding);
+        }
+        Ok(statement)
     }
 }
-
 #[derive(Clone)]
 pub struct Evidence {
     pub statement: Statement,
@@ -360,25 +456,92 @@ pub struct Evidence {
 #[derive(Clone)]
 pub struct Witness {
     pub(crate) secret: Fp,
-    pub(crate) input: Option<Claim>,
-    pub(crate) membership: Option<Membership>,
+    pub(crate) inputs: Vec<Claim>,
+    pub(crate) memberships: Vec<Membership>,
     pub(crate) outputs: Vec<Claim>,
     pub statement: Statement,
 }
-
-/// A synthetic already-selected application checkpoint; this cannot establish
-/// native time, scheduling, or misconduct. Its exact history is fixed separately
-/// from the owner request. All references are checked, not merely hashed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SelectedHistory {
     pub height: u64,
     pub input_metadata: Id,
     pub records: Vec<History>,
     pub exposures: Vec<Exposure>,
+    pub settlement_sink: Id,
+}
+/// Already approved owner-attributed asset-quanta allocation. This does not
+/// select a rate/offense or authenticate a native penalty. The trusted caller
+/// supplies this separately from owner-produced Evidence.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiabilityAllocation {
+    pub history: Id,
+    pub assessed: Units,
+    pub due: Units,
+    pub paid: Units,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Settlement {
+    pub binding: Id,
+    pub claim_nullifier: FieldBytes,
+    pub input_metadata: Id,
+    pub allocations: Vec<LiabilityAllocation>,
+}
+/// Total arithmetic over a bounded already-approved allocation. Full available
+/// backing is used up to approved debt; insolvent remainder stays an obligation.
+/// There is no offense/rate selection here and no loss charged to other shares.
+pub fn resolve_allocations(
+    input: &Metadata,
+    allocations: &[LiabilityAllocation],
+) -> Result<(Metadata, Units)> {
+    input.encode()?;
+    if input.class != Class::Exit || allocations.len() != input.exposures.len() {
+        return Err(Reject::Encoding);
+    }
+    let (mut due, mut paid) = (0u128, 0u128);
+    let mut out = input.clone();
+    for ((old, new), a) in input
+        .exposures
+        .iter()
+        .zip(&mut out.exposures)
+        .zip(allocations)
+    {
+        if old.history != a.history
+            || a.paid > a.due
+            || (a.assessed == Units::ZERO && (a.due != Units::ZERO || a.paid != Units::ZERO))
+        {
+            return Err(Reject::Authorization);
+        }
+        due += u128::from(a.due.get());
+        paid += u128::from(a.paid.get());
+        new.accounted = a.assessed;
+        new.paid = a.paid;
+        new.debt = a.due.checked_sub(a.paid)?;
+    }
+    if paid != due.min(u128::from(input.units.get())) {
+        return Err(Reject::Bounds);
+    }
+    let paid = Units::new(u64::try_from(paid).map_err(|_| Reject::Bounds)?)?;
+    out.class = Class::Resolved;
+    out.units = input.units.checked_sub(paid)?;
+    out.encode()?;
+    Ok((out, paid))
+}
+/// Independently selected APPLICATION DATA for an ALREADY EFFECTIVE closed
+/// inactive/unscheduled exit epoch covering this pool's preexisting rights.
+/// This is not a fresh owner request; late proof preserves the original maturity.
+/// No later funding/assignment API exists here. Native roster verification is
+/// still the caller's boundary, and a second/new epoch is not supported.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExitContext {
+    pub height: u64,
+    pub finalized_seconds: u64,
+    pub effective_power: u64,
+    pub emitted_backing_commitment: bool,
 }
 impl SelectedHistory {
     fn validate(&self) -> Result<()> {
         if self.height == 0
+            || self.settlement_sink == [0; 32]
             || self.input_metadata == [0; 32]
             || self.records.len() != self.exposures.len()
             || self.records.is_empty()
@@ -398,9 +561,12 @@ impl SelectedHistory {
         for e in &self.exposures {
             let r = map.get(&e.history).ok_or(Reject::Context)?;
             if !seen.insert(e.history)
-                || e.basis.is_zero()
-                || e.basis > r.total_basis
+                || e.basis == Units::ZERO
+                || e.basis > r.supply
                 || r.end_height > self.height
+                || e.accounted != Units::ZERO
+                || e.paid != Units::ZERO
+                || e.debt != Units::ZERO
             {
                 return Err(Reject::Bounds);
             }
@@ -408,8 +574,8 @@ impl SelectedHistory {
         Ok(())
     }
 }
-
-/// Only the small exactly-once test adapter. Production rights remain immutable.
+/// In-memory proof consumer. Native rights stay immutable. Asset effects here
+/// are arithmetic DATA against initialized backing, never a delivered note.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Harness {
     pub(crate) binding: Id,
@@ -420,6 +586,14 @@ pub struct Harness {
     commitments: Vec<FieldBytes>,
     selected: Option<SelectedHistory>,
     effective_height: u64,
+    pools: BTreeMap<Id, Pool>,
+    held_assets: Units,
+    released_assets: Units,
+    penalty_assets: Units,
+    observed_seconds: u128,
+    reserved: u32,
+    liabilities: BTreeMap<Id, Units>,
+    exit_contexts: BTreeMap<Id, ExitContext>,
 }
 impl Harness {
     pub fn new(
@@ -439,7 +613,7 @@ impl Harness {
             s.validate()?;
         }
         let binding = digest(
-            b"DPoS/I2/authenticated-initialization",
+            b"DPoS/I2/authenticated-unit-initialization/v2",
             &[
                 &genesis.allocations().bootstrap().network,
                 &genesis.context().identity(),
@@ -447,6 +621,33 @@ impl Harness {
                 &gp::state_digest(genesis.partition().state_bytes()),
             ],
         );
+        let pools = genesis
+            .partition()
+            .pools()
+            .iter()
+            .map(|p| {
+                let atoms =
+                    u64::try_from(p.self_bond + p.delegation).map_err(|_| Reject::Bounds)?;
+                let q = Units::from_atoms(atoms)?;
+                Ok((p.registration.pool, Pool::new(q, q)?))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let reserved = u32::try_from(genesis.partition().entitlements().len())
+            .map_err(|_| Reject::Bounds)?
+            .checked_mul(7)
+            .ok_or(Reject::Bounds)?;
+        if reserved as usize > MAX_CLAIMS {
+            return Err(Reject::Bounds);
+        }
+        let liabilities = selected
+            .as_ref()
+            .map(|s| {
+                s.exposures
+                    .iter()
+                    .map(|e| (e.history, Units::ZERO))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             binding,
             profile: Artifacts::profile(),
@@ -456,10 +657,72 @@ impl Harness {
             commitments: vec![],
             selected,
             effective_height,
+            pools,
+            held_assets: Units::ZERO,
+            released_assets: Units::ZERO,
+            penalty_assets: Units::ZERO,
+            observed_seconds: 0,
+            reserved,
+            liabilities,
+            exit_contexts: BTreeMap::new(),
         })
     }
     pub fn binding(&self) -> Id {
         self.binding
+    }
+    /// Public aggregate accounting DATA: bonded backing, owner-held assets,
+    /// released native-amount DATA, and the selected liability sink balance.
+    pub fn asset_totals(&self) -> (u128, Units, Units, Units) {
+        (
+            self.pools
+                .values()
+                .map(|p| u128::from(p.backing.get()))
+                .sum(),
+            self.held_assets,
+            self.released_assets,
+            self.penalty_assets,
+        )
+    }
+    pub fn checkpoint(&self) -> Id {
+        let mut b = vec![];
+        b.extend((self.pools.len() as u32).to_le_bytes());
+        for (id, p) in &self.pools {
+            b.extend(id);
+            b.extend(p.backing.encode());
+            b.extend(p.supply.encode());
+        }
+        b.extend(self.held_assets.encode());
+        b.extend(self.released_assets.encode());
+        b.extend(self.penalty_assets.encode());
+        b.extend(self.observed_seconds.to_le_bytes());
+        b.push(u8::from(self.selected.is_some()));
+        if let Some(s) = &self.selected {
+            b.extend(s.height.to_le_bytes());
+            b.extend(s.input_metadata);
+            b.extend(s.settlement_sink);
+            b.push(s.records.len() as u8);
+            for r in &s.records {
+                b.extend(r.identity().expect("selected checked record"));
+            }
+            for e in &s.exposures {
+                b.extend(e.history);
+                b.extend(e.basis.encode());
+            }
+        }
+        b.extend((self.liabilities.len() as u32).to_le_bytes());
+        for (id, q) in &self.liabilities {
+            b.extend(id);
+            b.extend(q.encode());
+        }
+        b.extend((self.exit_contexts.len() as u32).to_le_bytes());
+        for (id, c) in &self.exit_contexts {
+            b.extend(id);
+            b.extend(c.height.to_le_bytes());
+            b.extend(c.finalized_seconds.to_le_bytes());
+            b.extend(c.effective_power.to_le_bytes());
+            b.push(u8::from(c.emitted_backing_commitment));
+        }
+        digest(b"DPoS/I2/selected-unit-checkpoint/v2", &[&self.binding, &b])
     }
     pub fn initial_metadata(&self, id: Id) -> Result<Metadata> {
         let e = self.entitlement(id)?;
@@ -467,7 +730,7 @@ impl Harness {
             pool: e.pool,
             role: e.role,
             class: Class::Pending,
-            value: Rational::integer(e.amount)?,
+            units: Units::from_atoms(e.amount)?,
             effective_height: self.effective_height,
             maturity_seconds: 0,
             exposures: vec![],
@@ -505,59 +768,98 @@ impl Harness {
         let statement = Statement {
             binding: self.binding,
             profile: self.profile,
+            checkpoint: self.checkpoint(),
             action: Action::Adopt,
             entitlement: id,
             genesis_owner: e.owner,
             root: FieldBytes::from_field(Fp::ZERO),
-            nullifier: FieldBytes::from_field(Fp::ZERO),
-            input: None,
+            nullifiers: vec![],
+            inputs: vec![],
             outputs: vec![(
                 out.commitment(self.binding, self.profile)?,
                 out.metadata.clone(),
             )],
+            payout_atoms: 0,
         };
         Ok(Witness {
             secret,
-            input: None,
-            membership: None,
+            inputs: vec![],
+            memberships: vec![],
             outputs: vec![out],
             statement,
         })
     }
     pub fn continuation(
         &self,
+        inputs: &[Claim],
+        secret: Fp,
+        outputs: Vec<Metadata>,
+        action: Action,
+        payout_atoms: u64,
+    ) -> Result<Witness> {
+        self.continuation_selected(inputs, secret, outputs, action, payout_atoms, None)
+    }
+    pub fn settlement_witness(
+        &self,
         input: &Claim,
         secret: Fp,
-        outputs: [Metadata; 2],
-        action: Action,
+        selected: &Settlement,
     ) -> Result<Witness> {
-        if action == Action::Adopt {
+        let nf = input.nullifier(self.binding, self.profile, secret)?;
+        let (out, _) = self.resolution_metadata(&input.metadata, nf, selected)?;
+        self.continuation_selected(
+            &[input.clone()],
+            secret,
+            vec![out],
+            Action::Settle,
+            0,
+            Some(selected),
+        )
+    }
+    fn continuation_selected(
+        &self,
+        inputs: &[Claim],
+        secret: Fp,
+        outputs: Vec<Metadata>,
+        action: Action,
+        payout_atoms: u64,
+        selected: Option<&Settlement>,
+    ) -> Result<Witness> {
+        if inputs.is_empty() || inputs.len() > 2 || action == Action::Adopt {
             return Err(Reject::Encoding);
         }
-        let cm = input.commitment(self.binding, self.profile)?;
-        let position = self
-            .commitments
-            .iter()
-            .position(|x| *x == cm)
-            .ok_or(Reject::State)?;
         let tree = NoteTree::new(&self.commitments).map_err(|_| Reject::State)?;
+        let mut memberships = vec![];
+        let mut nullifiers = vec![];
+        for input in inputs {
+            let cm = input.commitment(self.binding, self.profile)?;
+            let pos = self
+                .commitments
+                .iter()
+                .position(|x| *x == cm)
+                .ok_or(Reject::State)?;
+            memberships.push(tree.membership(pos as u32).map_err(|_| Reject::State)?);
+            nullifiers.push(input.nullifier(self.binding, self.profile, secret)?);
+        }
         let produced = outputs
+            .into_iter()
             .map(|metadata| Claim {
                 owner: FieldBytes::from_field(note::owner_hash(secret)),
-                origin: input.origin,
+                origin: inputs[0].origin,
                 rho: FieldBytes::from_field(crate::random()),
                 metadata,
             })
-            .to_vec();
+            .collect::<Vec<_>>();
         let statement = Statement {
             binding: self.binding,
             profile: self.profile,
+            checkpoint: self.checkpoint(),
             action,
             entitlement: [0; 32],
             genesis_owner: FieldBytes::from_field(Fp::ZERO),
             root: tree.root(),
-            nullifier: input.nullifier(self.binding, self.profile, secret)?,
-            input: Some(input.metadata.clone()),
+            nullifiers,
+            inputs: inputs.iter().map(|c| c.metadata.clone()).collect(),
             outputs: produced
                 .iter()
                 .map(|c| {
@@ -567,15 +869,13 @@ impl Harness {
                     ))
                 })
                 .collect::<Result<_>>()?,
+            payout_atoms,
         };
-        self.check_accounting(&statement)?;
+        self.check_accounting(&statement, selected)?;
         Ok(Witness {
             secret,
-            input: Some(input.clone()),
-            membership: Some(
-                tree.membership(position as u32)
-                    .map_err(|_| Reject::State)?,
-            ),
+            inputs: inputs.to_vec(),
+            memberships,
             outputs: produced,
             statement,
         })
@@ -583,145 +883,410 @@ impl Harness {
     pub fn claims(w: &Witness) -> Vec<Claim> {
         w.outputs.clone()
     }
-    fn check_accounting(&self, s: &Statement) -> Result<()> {
-        s.fields()?;
-        let input = s.input.as_ref().ok_or(Reject::Encoding)?;
-        let input_identity = input.identity()?;
-        let mut base = input.clone();
-        // An already-selected history is binding on consumption, regardless of
-        // the owner's action choice. Splitting must not evade its source windows.
-        if self.selected.as_ref().is_some_and(|selected| {
-            selected.input_metadata == input_identity
-                && selected.height >= input.effective_height
-                && matches!(input.class, Class::Pending | Class::Committed)
-        }) && s.action != Action::AttachSelectedHistory
+    pub fn split_metadata(input: &Metadata, left: Units) -> Result<Vec<Metadata>> {
+        if !input.class.is_shares() || left == Units::ZERO || left >= input.units {
+            return Err(Reject::Bounds);
+        }
+        let mut a = input.clone();
+        let mut b = input.clone();
+        a.units = left;
+        b.units = input.units.checked_sub(left)?;
+        for ((old, x), y) in input
+            .exposures
+            .iter()
+            .zip(&mut a.exposures)
+            .zip(&mut b.exposures)
+        {
+            x.basis = exact_basis_split(old.basis, left, input.units)?;
+            y.basis = old.basis.checked_sub(x.basis)?;
+        }
+        a.encode()?;
+        b.encode()?;
+        Ok(vec![a, b])
+    }
+    pub fn selected_metadata(&self, input: &Metadata) -> Result<Metadata> {
+        let s = self.selected.as_ref().ok_or(Reject::Authorization)?;
+        s.validate()?;
+        if input.identity()? != s.input_metadata
+            || !input.exposures.is_empty()
+            || !matches!(input.class, Class::Pending | Class::Committed)
+            || s.height < input.effective_height
+        {
+            return Err(Reject::State);
+        }
+        let mut out = input.clone();
+        out.class = Class::Active;
+        out.exposures = s.exposures.clone();
+        out.exposures.sort_by_key(|e| e.history);
+        out.encode()?;
+        Ok(out)
+    }
+    pub fn exit_metadata(&self, input: &Metadata) -> Result<Metadata> {
+        if !input.class.is_shares() {
+            return Err(Reject::State);
+        }
+        let context = self
+            .exit_contexts
+            .get(&input.pool)
+            .ok_or(Reject::Authorization)?;
+        if context.effective_power != 0 || context.emitted_backing_commitment {
+            return Err(Reject::Authorization);
+        }
+        if context.height < input.effective_height {
+            return Err(Reject::Context);
+        }
+        let pool = *self.pools.get(&input.pool).ok_or(Reject::Context)?;
+        let (_, assets) = pool.exit(input.units)?;
+        let mut out = input.clone();
+        out.class = Class::Exit;
+        out.units = assets;
+        out.maturity_seconds = u128::from(context.finalized_seconds) + u128::from(EXIT_SECONDS);
+        out.encode()?;
+        Ok(out)
+    }
+    pub fn redeem_metadata(&self, input: &Metadata) -> Result<(Metadata, u64)> {
+        if !matches!(input.class, Class::Exit | Class::Resolved)
+            || self.observed_seconds < input.maturity_seconds
+        {
+            return Err(Reject::State);
+        }
+        for e in &input.exposures {
+            let records = self.selected.as_ref().ok_or(Reject::Authorization)?;
+            let r = records
+                .records
+                .iter()
+                .find(|r| r.identity().ok() == Some(e.history))
+                .ok_or(Reject::Context)?;
+            if self.observed_seconds < u128::from(r.liability_end_seconds) {
+                return Err(Reject::State);
+            }
+            let assessed = *self.liabilities.get(&e.history).ok_or(Reject::Context)?;
+            if (input.class == Class::Exit && assessed != Units::ZERO)
+                || (input.class == Class::Resolved
+                    && (e.accounted != assessed || e.debt != Units::ZERO))
+            {
+                return Err(Reject::Authorization);
+            }
+        }
+        let (atoms, carry) = input.units.atoms_and_carry();
+        let mut out = input.clone();
+        out.class = Class::Mature;
+        out.units = carry;
+        out.maturity_seconds = 0;
+        out.exposures.clear();
+        Ok((out, atoms))
+    }
+    pub fn merge_metadata(a: &Metadata, b: &Metadata) -> Result<(Metadata, u64)> {
+        if a.class != Class::Mature || b.class != Class::Mature {
+            return Err(Reject::Context);
+        }
+        let sum = a.units.checked_add(b.units)?;
+        let (atoms, carry) = sum.atoms_and_carry();
+        let mut out = a.clone();
+        out.units = carry;
+        out.effective_height = a.effective_height.max(b.effective_height);
+        Ok((out, atoms))
+    }
+    /// Time is separately selected DATA; u128 comparison covers a complete
+    /// seven-day deadline following even the largest u64 native timestamp.
+    pub fn observe_time(&mut self, seconds: u128) -> Result<()> {
+        if seconds < self.observed_seconds
+            || seconds > u128::from(u64::MAX) + u128::from(EXIT_SECONDS)
+        {
+            return Err(Reject::Bounds);
+        }
+        self.observed_seconds = seconds;
+        Ok(())
+    }
+    pub fn select_exit_context(&mut self, pool: Id, context: ExitContext) -> Result<()> {
+        if !self.pools.contains_key(&pool)
+            || context.height < self.effective_height
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|s| context.height < s.height)
+            || context.effective_power != 0
+            || context.emitted_backing_commitment
         {
             return Err(Reject::Authorization);
         }
-        if s.action == Action::AttachSelectedHistory {
-            let selected = self.selected.as_ref().ok_or(Reject::Authorization)?;
-            selected.validate()?;
-            if input.identity()? != selected.input_metadata
-                || !input.exposures.is_empty()
-                || !matches!(input.class, Class::Pending | Class::Committed)
-                || selected.height < input.effective_height
-            {
-                return Err(Reject::State);
-            }
-            base.exposures = selected.exposures.clone();
-            base.exposures.sort_by_key(|e| e.history);
-            base.class = Class::Active;
+        if let Some(old) = self.exit_contexts.get(&pool) {
+            return if old == &context {
+                Ok(())
+            } else {
+                Err(Reject::Conflict)
+            };
         }
-        let a = &s.outputs[0].1;
-        let b = &s.outputs[1].1;
-        if a.value.checked_add(b.value)? != input.value {
+        self.exit_contexts.insert(pool, context);
+        self.observed_seconds = self
+            .observed_seconds
+            .max(u128::from(context.finalized_seconds));
+        Ok(())
+    }
+    /// Monotone bounded liability DATA in the original snapshot's units. This
+    /// never debits B: doing so would charge later entrants for an old offense.
+    pub fn record_liability(&mut self, history: Id, total: Units) -> Result<()> {
+        let s = self.selected.as_ref().ok_or(Reject::Authorization)?;
+        let r = s
+            .records
+            .iter()
+            .find(|r| r.identity().ok() == Some(history))
+            .ok_or(Reject::Context)?;
+        let old = *self.liabilities.get(&history).ok_or(Reject::Context)?;
+        if total < old || total > r.supply {
             return Err(Reject::Bounds);
         }
-        for out in [a, b] {
-            if out.pool != base.pool
-                || out.role != base.role
-                || out.class != base.class
-                || out.effective_height != base.effective_height
-                || out.maturity_seconds != base.maturity_seconds
-                || out.exposures.len() != base.exposures.len()
-            {
-                return Err(Reject::Context);
+        if total > old && self.observed_seconds >= u128::from(r.liability_end_seconds) {
+            return Err(Reject::Authorization);
+        }
+        self.liabilities.insert(history, total);
+        Ok(())
+    }
+    pub fn resolution_metadata(
+        &self,
+        input: &Metadata,
+        nf: FieldBytes,
+        selected: &Settlement,
+    ) -> Result<(Metadata, Units)> {
+        if selected.binding != self.binding
+            || selected.claim_nullifier != nf
+            || selected.input_metadata != input.identity()?
+            || nf.is_zero()
+        {
+            return Err(Reject::Context);
+        }
+        let records = self.selected.as_ref().ok_or(Reject::Authorization)?;
+        for (e, a) in input.exposures.iter().zip(&selected.allocations) {
+            let record = records
+                .records
+                .iter()
+                .find(|r| r.identity().ok() == Some(e.history))
+                .ok_or(Reject::Context)?;
+            if self.observed_seconds < u128::from(record.liability_end_seconds) {
+                return Err(Reject::State);
             }
-            for (old, new) in base.exposures.iter().zip(&out.exposures) {
-                if old.history != new.history
-                    || !proportional(new.basis, old.basis, out.value, input.value)
-                {
-                    return Err(Reject::Bounds);
-                }
+            let marker = *self.liabilities.get(&e.history).ok_or(Reject::Context)?;
+            if a.assessed != marker
+                || (marker == Units::ZERO && (a.due != Units::ZERO || a.paid != Units::ZERO))
+            {
+                return Err(Reject::Authorization);
             }
         }
-        for (i, e) in base.exposures.iter().enumerate() {
-            if a.exposures[i].basis.checked_add(b.exposures[i].basis)? != e.basis {
-                return Err(Reject::Bounds);
+        resolve_allocations(input, &selected.allocations)
+    }
+    fn check_accounting(&self, s: &Statement, settlement: Option<&Settlement>) -> Result<()> {
+        s.fields()?;
+        if s.action == Action::Adopt {
+            return Err(Reject::State);
+        }
+        for input in &s.inputs {
+            let id = input.identity()?;
+            if self.selected.as_ref().is_some_and(|h| {
+                h.input_metadata == id
+                    && h.height >= input.effective_height
+                    && matches!(input.class, Class::Pending | Class::Committed)
+            }) && s.action != Action::AttachSelectedHistory
+            {
+                return Err(Reject::Authorization);
             }
+        }
+        let input = &s.inputs[0];
+        let outputs = s.outputs.iter().map(|(_, m)| m).collect::<Vec<_>>();
+        match s.action {
+            Action::Split | Action::AttachSelectedHistory => {
+                if s.payout_atoms != 0 {
+                    return Err(Reject::Bounds);
+                }
+                let base = if s.action == Action::AttachSelectedHistory {
+                    self.selected_metadata(input)?
+                } else {
+                    input.clone()
+                };
+                if outputs.len() == 1 {
+                    if *outputs[0] != base {
+                        return Err(Reject::Context);
+                    }
+                } else {
+                    let expected = Self::split_metadata(&base, outputs[0].units)?;
+                    if outputs[0].units.checked_add(outputs[1].units)? != input.units {
+                        return Err(Reject::Bounds);
+                    }
+                    for (actual, expected) in outputs.iter().zip(expected) {
+                        if **actual != expected {
+                            return Err(Reject::Context);
+                        }
+                    }
+                }
+            }
+            Action::Exit => {
+                if s.payout_atoms != 0 {
+                    return Err(Reject::Bounds);
+                }
+                if *outputs[0] != self.exit_metadata(input)? {
+                    return Err(Reject::Context);
+                }
+            }
+            Action::Redeem => {
+                let (out, payout) = self.redeem_metadata(input)?;
+                if *outputs[0] != out || s.payout_atoms != payout {
+                    return Err(Reject::Context);
+                }
+            }
+            Action::Merge => {
+                let (out, payout) = Self::merge_metadata(input, &s.inputs[1])?;
+                if *outputs[0] != out || s.payout_atoms != payout {
+                    return Err(Reject::Context);
+                }
+            }
+            Action::Settle => {
+                if s.payout_atoms != 0 {
+                    return Err(Reject::Bounds);
+                }
+                let (out, _) = self.resolution_metadata(
+                    input,
+                    s.nullifiers[0],
+                    settlement.ok_or(Reject::Authorization)?,
+                )?;
+                if *outputs[0] != out {
+                    return Err(Reject::Context);
+                }
+            }
+            Action::Adopt => unreachable!(),
         }
         Ok(())
     }
     pub fn admit(&mut self, a: &Artifacts, e: &Evidence) -> Result<()> {
+        self.admit_selected(a, e, None)
+    }
+    /// `selected` must come from independently authenticated application
+    /// allocation/penalty authority, not from the owner transaction. This
+    /// experiment passes explicitly synthetic selected DATA at this boundary.
+    pub fn admit_settlement(
+        &mut self,
+        a: &Artifacts,
+        e: &Evidence,
+        selected: &Settlement,
+    ) -> Result<()> {
+        if e.statement.action != Action::Settle {
+            return Err(Reject::Encoding);
+        }
+        self.admit_selected(a, e, Some(selected))
+    }
+    fn admit_selected(
+        &mut self,
+        a: &Artifacts,
+        e: &Evidence,
+        settlement: Option<&Settlement>,
+    ) -> Result<()> {
         let s = &e.statement;
+        s.fields()?;
         if s.binding != self.binding || s.profile != self.profile {
             return Err(Reject::Context);
-        }
-        s.fields()?;
-        if self
-            .commitments
-            .len()
-            .checked_add(s.outputs.len())
-            .ok_or(Reject::Bounds)?
-            > MAX_CLAIMS
-        {
-            return Err(Reject::Bounds);
         }
         if s.action == Action::Adopt {
             if self.consumed_entitlements.contains(&s.entitlement) {
                 return Err(Reject::Conflict);
             }
-            let original = self.entitlement(s.entitlement)?;
-            if original.owner != s.genesis_owner
+        } else if s
+            .nullifiers
+            .iter()
+            .any(|nf| self.spent.contains(&nf.bytes()))
+        {
+            return Err(Reject::Conflict);
+        }
+        if s.checkpoint != self.checkpoint() {
+            return Err(Reject::Context);
+        }
+        if s.action == Action::Adopt {
+            let old = self.entitlement(s.entitlement)?;
+            if old.owner != s.genesis_owner
                 || self.initial_metadata(s.entitlement)? != s.outputs[0].1
             {
                 return Err(Reject::Context);
             }
         } else {
-            if self.spent.contains(&s.nullifier.bytes()) {
-                return Err(Reject::Conflict);
-            }
             let root = NoteTree::new(&self.commitments)
                 .map_err(|_| Reject::State)?
                 .root();
-            if root != s.root {
+            if s.root != root {
                 return Err(Reject::State);
             }
-            self.check_accounting(s)?;
+            self.check_accounting(s, settlement)?;
+        }
+        let freed = if s.action == Action::Adopt {
+            7
+        } else {
+            s.inputs.iter().map(Metadata::reserved_slots).sum()
+        };
+        let added: u32 = s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum();
+        let reserved = self
+            .reserved
+            .checked_sub(freed)
+            .and_then(|n| n.checked_add(added))
+            .ok_or(Reject::State)?;
+        let next_used = self
+            .commitments
+            .len()
+            .checked_add(s.outputs.len())
+            .ok_or(Reject::Bounds)?;
+        if next_used
+            .checked_add(reserved as usize)
+            .ok_or(Reject::Bounds)?
+            > MAX_CLAIMS
+        {
+            return Err(Reject::Bounds);
         }
         let mut next = self.commitments.clone();
         next.extend(s.outputs.iter().map(|(cm, _)| *cm));
         NoteTree::new(&next).map_err(|_| Reject::Conflict)?;
+        let mut pools = self.pools.clone();
+        let mut held = self.held_assets;
+        let mut released = self.released_assets;
+        let mut penalty = self.penalty_assets;
+        if s.action == Action::Exit {
+            let input = &s.inputs[0];
+            let (pool, assets) = pools[&input.pool].exit(input.units)?;
+            pools.insert(input.pool, pool);
+            held = held.checked_add(assets)?;
+        }
+        if matches!(s.action, Action::Redeem | Action::Merge) {
+            let paid = Units::from_atoms(s.payout_atoms)?;
+            held = held.checked_sub(paid)?;
+            released = released.checked_add(paid)?;
+        }
+        if s.action == Action::Settle {
+            let (_, paid) = self.resolution_metadata(
+                &s.inputs[0],
+                s.nullifiers[0],
+                settlement.ok_or(Reject::Authorization)?,
+            )?;
+            held = held.checked_sub(paid)?;
+            penalty = penalty.checked_add(paid)?;
+        }
+        let total: u128 = pools
+            .values()
+            .map(|p| u128::from(p.backing.get()))
+            .sum::<u128>()
+            + u128::from(held.get())
+            + u128::from(released.get())
+            + u128::from(penalty.get());
+        if total != self.genesis.partition().totals().bonded * u128::from(Q)
+            || total > u128::from(MAX)
+        {
+            return Err(Reject::Bounds);
+        }
         a.verify(e)?;
-        // No mutation precedes any fallible operation. Backing and the retained
-        // Genesis object, including every production consumed marker, never change.
         self.commitments = next;
+        self.reserved = reserved;
+        self.pools = pools;
+        self.held_assets = held;
+        self.released_assets = released;
+        self.penalty_assets = penalty;
         if s.action == Action::Adopt {
             self.consumed_entitlements.insert(s.entitlement);
         } else {
-            self.spent.insert(s.nullifier.bytes());
+            self.spent.extend(s.nullifiers.iter().map(|n| n.bytes()));
         }
         Ok(())
     }
-}
-
-// Exact proportion equality by cross-cancellation, with no large products or
-// field arithmetic. All four rationals are positive at this boundary.
-fn proportional(a: Rational, b: Rational, c: Rational, d: Rational) -> bool {
-    let mut left = [
-        a.numerator(),
-        u128::from(b.denominator()),
-        u128::from(c.denominator()),
-        d.numerator(),
-    ];
-    let mut right = [
-        u128::from(a.denominator()),
-        b.numerator(),
-        c.numerator(),
-        u128::from(d.denominator()),
-    ];
-    if left.contains(&0) || right.contains(&0) {
-        return false;
-    }
-    for l in &mut left {
-        for r in &mut right {
-            let (mut x, mut y) = (*l, *r);
-            while y != 0 {
-                (x, y) = (y, x % y);
-            }
-            *l /= x;
-            *r /= x;
-        }
-    }
-    left == [1; 4] && right == [1; 4]
 }

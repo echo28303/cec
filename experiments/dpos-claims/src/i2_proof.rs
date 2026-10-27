@@ -1,4 +1,4 @@
-//! Targeted private association. All public arithmetic is checked by Harness;
+//! Targeted private association. All public accounting is checked by Harness;
 //! public metadata digests are full 256-bit IDs, never reduced modulo Fp.
 use crate::{
     Reject, Result,
@@ -28,17 +28,56 @@ use std::{
 
 pub(crate) const ADOPTION_K: u32 = 12;
 pub(crate) const CONTINUATION_K: u32 = 14;
+pub(crate) const MERGE_K: u32 = 15;
+const MAX_PROOF_BYTES: usize = 65536;
+
+pub(crate) fn shape_k(inputs: usize, outputs: usize) -> Result<u32> {
+    match (inputs, outputs) {
+        (0, 1) => Ok(ADOPTION_K),
+        (1, 1 | 2) => Ok(CONTINUATION_K),
+        (2, 1) => Ok(MERGE_K),
+        _ => Err(Reject::Bounds),
+    }
+}
+
+// Call fields() first: it owns canonical public metadata and action-specific
+// shape rules. This dispatch additionally excludes adoption/merge key aliases.
+fn statement_shape(s: &Statement) -> Result<(usize, usize)> {
+    let shape = (s.inputs.len(), s.outputs.len());
+    match (s.action, shape) {
+        (Action::Adopt, (0, 1)) | (Action::Merge, (2, 1)) => Ok(shape),
+        (
+            Action::Split
+            | Action::AttachSelectedHistory
+            | Action::Exit
+            | Action::Redeem
+            | Action::Settle,
+            (1, 1 | 2),
+        ) => Ok(shape),
+        _ => Err(Reject::Encoding),
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct Relation<const ADOPT: bool> {
+pub(crate) struct Relation<const INPUTS: usize, const OUTPUTS: usize> {
     pub(crate) witness: Witness,
     pub(crate) public: Vec<Fp>,
     unknown: bool,
 }
-impl<const ADOPT: bool> Relation<ADOPT> {
+impl<const INPUTS: usize, const OUTPUTS: usize> Relation<INPUTS, OUTPUTS> {
     pub(crate) fn new(w: &Witness) -> Result<Self> {
+        let public = w.statement.fields()?;
+        shape_k(INPUTS, OUTPUTS)?;
+        if statement_shape(&w.statement)? != (INPUTS, OUTPUTS)
+            || w.inputs.len() != INPUTS
+            || w.memberships.len() != INPUTS
+            || w.outputs.len() != OUTPUTS
+        {
+            return Err(Reject::Encoding);
+        }
         Ok(Self {
             witness: w.clone(),
-            public: w.statement.fields()?,
+            public,
             unknown: false,
         })
     }
@@ -65,15 +104,13 @@ impl<const ADOPT: bool> Relation<ADOPT> {
         public: &[Cell],
         metadata: [Cell; 2],
         owner: &Cell,
-        origin: &[Cell; 2],
-    ) -> std::result::Result<(Cell, Cell), Error> {
+    ) -> std::result::Result<(Cell, Cell, [Cell; 2]), Error> {
         let private_owner = self.load(c, l, claim.owner.field())?;
         c.equal(l, &private_owner, owner)?;
         let limbs = note::asset_limbs(claim.origin);
-        for (v, expected) in limbs.iter().zip(origin) {
-            let x = self.load(c, l, *v)?;
-            c.range(l, &x, 128)?;
-            c.equal(l, &x, expected)?;
+        let origin = [self.load(c, l, limbs[0])?, self.load(c, l, limbs[1])?];
+        for limb in &origin {
+            c.range(l, limb, 128)?;
         }
         let rho = self.load(c, l, claim.rho.field())?;
         c.nonzero(l, &rho)?;
@@ -89,10 +126,10 @@ impl<const ADOPT: bool> Relation<ADOPT> {
             private_owner,
             rho.clone(),
         ];
-        Ok((c.tagged(l, i2::CLAIM_TAG, values)?, rho))
+        Ok((c.tagged(l, i2::CLAIM_TAG, values)?, rho, origin))
     }
 }
-impl<const ADOPT: bool> Circuit<Fp> for Relation<ADOPT> {
+impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS, OUTPUTS> {
     type Config = Config;
     type FloorPlanner = SimpleFloorPlanner;
     fn without_witnesses(&self) -> Self {
@@ -105,24 +142,34 @@ impl<const ADOPT: bool> Circuit<Fp> for Relation<ADOPT> {
         Config::configure(meta)
     }
     fn synthesize(&self, c: Config, mut l: impl Layouter<Fp>) -> std::result::Result<(), Error> {
-        let expected = if ADOPT { 10 } else { 15 };
-        if self.public.len() != expected || self.witness.outputs.len() != if ADOPT { 1 } else { 2 }
+        shape_k(INPUTS, OUTPUTS).map_err(|_| Error::Synthesis)?;
+        let expected = if INPUTS == 0 {
+            14
+        } else {
+            9 + 3 * INPUTS + 3 * OUTPUTS
+        };
+        if self.public.len() != expected
+            || self.witness.inputs.len() != INPUTS
+            || self.witness.memberships.len() != INPUTS
+            || self.witness.outputs.len() != OUTPUTS
         {
             return Err(Error::Synthesis);
         }
         let mut public = Vec::with_capacity(expected);
         for (i, v) in self.public.iter().enumerate() {
             let cell = self.load(&c, &mut l, *v)?;
-            let limb = if ADOPT {
-                matches!(i,0..=5|8..=9)
-            } else {
-                matches!(i,0..=3|6..=7|9..=10|12..=13)
-            };
+            let limb = i < 6
+                || if INPUTS == 0 {
+                    matches!(i, 8 | 9 | 12 | 13)
+                } else {
+                    i >= 9 && (i - 9) % 3 != 0
+                };
             if limb {
                 c.range(&mut l, &cell, 128)?;
-            }
-            if !ADOPT && i == 14 {
-                c.range(&mut l, &cell, 2)?;
+            } else if i == 6 {
+                c.range(&mut l, &cell, 3)?;
+            } else if i == 7 {
+                c.range(&mut l, &cell, 64)?;
             }
             l.constrain_instance(cell.cell(), c.instance, i)?;
             public.push(cell);
@@ -131,65 +178,65 @@ impl<const ADOPT: bool> Circuit<Fp> for Relation<ADOPT> {
         c.nonzero(&mut l, &secret)?;
         let tag = c.constant(&mut l, Fp::from(note::OWNER_TAG))?;
         let owner = c.hash(&mut l, [tag, secret.clone()])?;
-        let origin = if ADOPT {
-            [public[4].clone(), public[5].clone()]
-        } else {
-            let input = self.witness.input.as_ref().ok_or(Error::Synthesis)?;
-            let limbs = note::asset_limbs(input.origin);
-            let a = self.load(&c, &mut l, limbs[0])?;
-            let b = self.load(&c, &mut l, limbs[1])?;
-            c.range(&mut l, &a, 128)?;
-            c.range(&mut l, &b, 128)?;
-            [a, b]
-        };
-        if ADOPT {
-            c.equal(&mut l, &owner, &public[6])?;
-            let (cm, _) = self.opening(
+        if INPUTS == 0 {
+            c.equal(&mut l, &owner, &public[10])?;
+            let (cm, _, origin) = self.opening(
                 &c,
                 &mut l,
                 &self.witness.outputs[0],
                 &public,
-                [public[8].clone(), public[9].clone()],
+                [public[12].clone(), public[13].clone()],
                 &owner,
-                &origin,
             )?;
-            c.equal(&mut l, &cm, &public[7])?;
+            c.equal(&mut l, &origin[0], &public[8])?;
+            c.equal(&mut l, &origin[1], &public[9])?;
+            c.equal(&mut l, &cm, &public[11])?;
         } else {
-            let input = self.witness.input.as_ref().ok_or(Error::Synthesis)?;
-            let (cm, input_rho) = self.opening(
-                &c,
-                &mut l,
-                input,
-                &public,
-                [public[6].clone(), public[7].clone()],
-                &owner,
-                &origin,
-            )?;
-            let membership = self.witness.membership.as_ref().ok_or(Error::Synthesis)?;
-            let root = c.tree(
-                &mut l,
-                cm.clone(),
-                &membership.siblings.map(|s| s.field()),
-                membership.position,
-                self.unknown,
-                note::TREE_TAG,
-            )?;
-            c.equal(&mut l, &root, &public[4])?;
-            let tag = c.constant(&mut l, Fp::from(i2::NF_TAG))?;
-            let nf = c.hash(&mut l, [tag, secret, cm])?;
-            c.equal(&mut l, &nf, &public[5])?;
-            let mut rhos = vec![input_rho];
+            let mut rhos = Vec::with_capacity(INPUTS + OUTPUTS);
+            let mut first_origin = None;
+            for (j, input) in self.witness.inputs.iter().enumerate() {
+                let i = 9 + 3 * j;
+                let (cm, rho, origin) = self.opening(
+                    &c,
+                    &mut l,
+                    input,
+                    &public,
+                    [public[i + 1].clone(), public[i + 2].clone()],
+                    &owner,
+                )?;
+                let membership = &self.witness.memberships[j];
+                let root = c.tree(
+                    &mut l,
+                    cm.clone(),
+                    &membership.siblings.map(|s| s.field()),
+                    membership.position,
+                    self.unknown,
+                    note::TREE_TAG,
+                )?;
+                c.equal(&mut l, &root, &public[8])?;
+                let tag = c.constant(&mut l, Fp::from(i2::NF_TAG))?;
+                let nf = c.hash(&mut l, [tag, secret.clone(), cm])?;
+                c.equal(&mut l, &nf, &public[i])?;
+                rhos.push(rho);
+                if j == 0 {
+                    first_origin = Some(origin);
+                }
+            }
+            // A merge may consume distinct private genesis origins. Retaining
+            // the first is provenance, not a cap on the merged public units.
+            let origin = first_origin.ok_or(Error::Synthesis)?;
             for (j, out) in self.witness.outputs.iter().enumerate() {
-                let i = 8 + 3 * j;
-                let (cm, rho) = self.opening(
+                let i = 9 + 3 * INPUTS + 3 * j;
+                let (cm, rho, out_origin) = self.opening(
                     &c,
                     &mut l,
                     out,
                     &public,
                     [public[i + 1].clone(), public[i + 2].clone()],
                     &owner,
-                    &origin,
                 )?;
+                c.equal(&mut l, &out_origin[0], &origin[0])?;
+                c.equal(&mut l, &out_origin[1], &origin[1])?;
                 c.equal(&mut l, &cm, &public[i])?;
                 for old in &rhos {
                     let d = c.sub(&mut l, &rho, old)?;
@@ -202,151 +249,168 @@ impl<const ADOPT: bool> Circuit<Fp> for Relation<ADOPT> {
     }
 }
 
+struct Keys {
+    vk: VerifyingKey<vesta::Affine>,
+    pk: ProvingKey<vesta::Affine>,
+}
+impl Keys {
+    fn derive<const INPUTS: usize, const OUTPUTS: usize>(
+        params: &Params<vesta::Affine>,
+        witness: &Witness,
+    ) -> Result<Self> {
+        let circuit = Relation::<INPUTS, OUTPUTS>::new(witness)?;
+        let vk = keygen_vk(params, &circuit).map_err(|_| Reject::Artifact)?;
+        let pk = keygen_pk(params, vk.clone(), &circuit).map_err(|_| Reject::Artifact)?;
+        Ok(Self { vk, pk })
+    }
+    fn prove<const INPUTS: usize, const OUTPUTS: usize>(
+        &self,
+        params: &Params<vesta::Affine>,
+        witness: &Witness,
+        fields: &[Fp],
+    ) -> Result<Vec<u8>> {
+        let mut transcript = Blake2bWrite::<_, vesta::Affine, Challenge255<_>>::init(vec![]);
+        create_proof(
+            params,
+            &self.pk,
+            &[Relation::<INPUTS, OUTPUTS>::new(witness)?],
+            &[&[fields]],
+            UnwrapErr(SysRng),
+            &mut transcript,
+        )
+        .map_err(|_| Reject::Proof)?;
+        let proof = transcript.finalize();
+        if proof.is_empty() || proof.len() > MAX_PROOF_BYTES {
+            return Err(Reject::Encoding);
+        }
+        Ok(proof)
+    }
+}
+
 pub struct Artifacts {
+    profile: Id,
     adoption_params: Params<vesta::Affine>,
     continuation_params: Params<vesta::Affine>,
-    adoption_vk: VerifyingKey<vesta::Affine>,
-    adoption_pk: ProvingKey<vesta::Affine>,
-    continuation_vk: VerifyingKey<vesta::Affine>,
-    continuation_pk: ProvingKey<vesta::Affine>,
-    pub adoption_setup: Duration,
-    pub continuation_setup: Duration,
+    merge_params: Params<vesta::Affine>,
+    adoption: Keys,
+    single: Keys,
+    split: Keys,
+    merge: Keys,
+    /// One-time setup for (inputs, outputs); shared K14 parameters are charged
+    /// once, to (1, 1). No caller-supplied parameters or keys are accepted.
+    pub setup: Vec<(usize, usize, Duration)>,
 }
 impl Artifacts {
     pub fn profile() -> Id {
-        digest(b"DPoS/I2/compiled-private-association/v1",&[
-        b"adopt-K12/continue-K14:canonical-public-u128-u64:ctx256:profile256:origin256:meta256:private-owner:private-index32:action-independent-NF:Blake2b-Challenge255",
-        include_bytes!("i2.rs"),include_bytes!("i2_value.rs"),include_bytes!("i2_proof.rs"),include_bytes!("gadget.rs"),
-        include_bytes!("../Cargo.toml"),include_bytes!("../Cargo.lock"),include_bytes!("../../../Cargo.lock"),
-        include_bytes!("../../../crates/cec-nam/Cargo.toml"),include_bytes!("../../../crates/cec-nam/src/lib.rs"),
-        include_bytes!("../../../crates/cec-nam/src/registry.rs"),include_bytes!("../../../crates/cec-nam/src/supply.rs"),
-        include_bytes!("../../../crates/cec-nam/src/note.rs"),include_bytes!("../../../crates/cec-nam/src/genesis.rs"),
-        include_bytes!("../../../crates/cec-nam/src/genesis_partition.rs"),include_bytes!("../../../crates/cec-nam/src/proof.rs"),
-        include_bytes!("../../../crates/cec-nam/src/operation.rs"),
-    ])
+        digest(
+            b"DPoS/I2/compiled-private-association/v2",
+            &[
+                b"units-v2:0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:profile256:checkpoint256:action3:payout64:origin256:meta256:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
+                include_bytes!("i2.rs"),
+                include_bytes!("i2_value.rs"),
+                include_bytes!("i2_proof.rs"),
+                include_bytes!("gadget.rs"),
+                include_bytes!("../Cargo.toml"),
+                include_bytes!("../Cargo.lock"),
+                include_bytes!("../../../Cargo.toml"),
+                include_bytes!("../../../Cargo.lock"),
+                include_bytes!("../../../crates/cec-nam/Cargo.toml"),
+                include_bytes!("../../../crates/cec-nam/src/lib.rs"),
+                include_bytes!("../../../crates/cec-nam/src/registry.rs"),
+                include_bytes!("../../../crates/cec-nam/src/supply.rs"),
+                include_bytes!("../../../crates/cec-nam/src/note.rs"),
+                include_bytes!("../../../crates/cec-nam/src/genesis.rs"),
+                include_bytes!("../../../crates/cec-nam/src/genesis_partition.rs"),
+                include_bytes!("../../../crates/cec-nam/src/proof.rs"),
+                include_bytes!("../../../crates/cec-nam/src/operation.rs"),
+            ],
+        )
     }
     pub fn derive() -> Result<Self> {
-        // Fixed-shape non-authoritative keygen witness. Values do not create
-        // accepted rights; both VKs come only from the compiled circuits.
-        let dummy = crate::i2::Metadata {
-            pool: [1; 32],
-            role: cec_nam::genesis_partition::Role::Delegation,
-            class: crate::i2::Class::Pending,
-            value: crate::i2_value::Rational::integer(1)?,
-            effective_height: 1,
-            maturity_seconds: 0,
-            exposures: vec![],
-        };
-        let claim = Claim {
-            owner: FieldBytes::from_field(note::owner_hash(Fp::ONE)),
-            origin: [2; 32],
-            rho: FieldBytes::from_field(Fp::from(3)),
-            metadata: dummy.clone(),
-        };
-        let zero = FieldBytes::from_field(Fp::ZERO);
-        let cm = claim.commitment([4; 32], Self::profile())?;
-        let mut w = Witness {
-            secret: Fp::ONE,
-            input: None,
-            membership: None,
-            outputs: vec![claim.clone()],
-            statement: Statement {
-                binding: [4; 32],
-                profile: Self::profile(),
-                action: Action::Adopt,
-                entitlement: [2; 32],
-                genesis_owner: claim.owner,
-                root: zero,
-                nullifier: zero,
-                input: None,
-                outputs: vec![(cm, dummy.clone())],
-            },
-        };
+        let profile = Self::profile();
+        let mut setup = Vec::with_capacity(4);
         let started = Instant::now();
         let adoption_params = Params::new(ADOPTION_K);
-        let circuit = Relation::<true>::new(&w)?;
-        let adoption_vk = keygen_vk(&adoption_params, &circuit).map_err(|_| Reject::Artifact)?;
-        let adoption_pk = keygen_pk(&adoption_params, adoption_vk.clone(), &circuit)
-            .map_err(|_| Reject::Artifact)?;
-        let adoption_setup = started.elapsed();
-        let tree = cec_nam::proof::NoteTree::new(&[cm]).map_err(|_| Reject::Artifact)?;
-        w.input = Some(claim.clone());
-        w.membership = Some(tree.membership(0).map_err(|_| Reject::Artifact)?);
-        w.outputs.push(claim);
-        w.statement.action = Action::Split;
-        w.statement.entitlement = [0; 32];
-        w.statement.genesis_owner = zero;
-        w.statement.root = tree.root();
-        w.statement.nullifier = FieldBytes::from_field(Fp::ONE);
-        w.statement.input = Some(dummy.clone());
-        w.statement.outputs.push((cm, dummy));
+        let adoption = Keys::derive::<0, 1>(
+            &adoption_params,
+            &keygen_witness::<0, 1>(profile, Action::Adopt)?,
+        )?;
+        setup.push((0, 1, started.elapsed()));
         let started = Instant::now();
         let continuation_params = Params::new(CONTINUATION_K);
-        let circuit = Relation::<false>::new(&w)?;
-        let continuation_vk =
-            keygen_vk(&continuation_params, &circuit).map_err(|_| Reject::Artifact)?;
-        let continuation_pk = keygen_pk(&continuation_params, continuation_vk.clone(), &circuit)
-            .map_err(|_| Reject::Artifact)?;
+        let single = Keys::derive::<1, 1>(
+            &continuation_params,
+            &keygen_witness::<1, 1>(profile, Action::AttachSelectedHistory)?,
+        )?;
+        setup.push((1, 1, started.elapsed()));
+        let started = Instant::now();
+        let split = Keys::derive::<1, 2>(
+            &continuation_params,
+            &keygen_witness::<1, 2>(profile, Action::Split)?,
+        )?;
+        setup.push((1, 2, started.elapsed()));
+        let started = Instant::now();
+        let merge_params = Params::new(MERGE_K);
+        let merge = Keys::derive::<2, 1>(
+            &merge_params,
+            &keygen_witness::<2, 1>(profile, Action::Merge)?,
+        )?;
+        setup.push((2, 1, started.elapsed()));
         Ok(Self {
+            profile,
             adoption_params,
             continuation_params,
-            adoption_vk,
-            adoption_pk,
-            continuation_vk,
-            continuation_pk,
-            adoption_setup,
-            continuation_setup: started.elapsed(),
+            merge_params,
+            adoption,
+            single,
+            split,
+            merge,
+            setup,
         })
     }
     pub fn prove(&self, w: &Witness) -> Result<Evidence> {
-        if w.statement.profile != Self::profile() {
+        if w.statement.profile != self.profile {
             return Err(Reject::Context);
         }
         let fields = w.statement.fields()?;
-        let mut transcript = Blake2bWrite::<_, vesta::Affine, Challenge255<_>>::init(vec![]);
-        if w.statement.action == Action::Adopt {
-            create_proof(
-                &self.adoption_params,
-                &self.adoption_pk,
-                &[Relation::<true>::new(w)?],
-                &[&[fields.as_slice()]],
-                UnwrapErr(SysRng),
-                &mut transcript,
-            )
-        } else {
-            create_proof(
-                &self.continuation_params,
-                &self.continuation_pk,
-                &[Relation::<false>::new(w)?],
-                &[&[fields.as_slice()]],
-                UnwrapErr(SysRng),
-                &mut transcript,
-            )
-        }
-        .map_err(|_| Reject::Proof)?;
+        let proof = match statement_shape(&w.statement)? {
+            (0, 1) => self
+                .adoption
+                .prove::<0, 1>(&self.adoption_params, w, &fields),
+            (1, 1) => self
+                .single
+                .prove::<1, 1>(&self.continuation_params, w, &fields),
+            (1, 2) => self
+                .split
+                .prove::<1, 2>(&self.continuation_params, w, &fields),
+            (2, 1) => self.merge.prove::<2, 1>(&self.merge_params, w, &fields),
+            _ => Err(Reject::Encoding),
+        }?;
         Ok(Evidence {
             statement: w.statement.clone(),
-            proof: transcript.finalize(),
+            proof,
         })
     }
     pub fn verify(&self, e: &Evidence) -> Result<()> {
-        if e.statement.profile != Self::profile() {
+        if e.statement.profile != self.profile {
             return Err(Reject::Context);
         }
         let fields = e.statement.fields()?;
-        if e.proof.is_empty() || e.proof.len() > 65536 {
+        if e.proof.is_empty() || e.proof.len() > MAX_PROOF_BYTES {
             return Err(Reject::Encoding);
         }
-        let (params, vk) = if e.statement.action == Action::Adopt {
-            (&self.adoption_params, &self.adoption_vk)
-        } else {
-            (&self.continuation_params, &self.continuation_vk)
+        let (params, keys) = match statement_shape(&e.statement)? {
+            (0, 1) => (&self.adoption_params, &self.adoption),
+            (1, 1) => (&self.continuation_params, &self.single),
+            (1, 2) => (&self.continuation_params, &self.split),
+            (2, 1) => (&self.merge_params, &self.merge),
+            _ => return Err(Reject::Encoding),
         };
         let mut cursor = Cursor::new(e.proof.as_slice());
         let mut transcript = Blake2bRead::<_, vesta::Affine, Challenge255<_>>::init(&mut cursor);
         verify_proof(
             params,
-            vk,
+            &keys.vk,
             SingleVerifier::new(params),
             &[&[fields.as_slice()]],
             &mut transcript,
@@ -358,4 +422,79 @@ impl Artifacts {
         }
         Ok(())
     }
+}
+
+/// Fixed-shape non-authoritative openings for key generation only. They do not
+/// adopt an entitlement or run economic admission; all keys are compiled here.
+fn keygen_witness<const INPUTS: usize, const OUTPUTS: usize>(
+    profile: Id,
+    action: Action,
+) -> Result<Witness> {
+    let metadata = i2::Metadata {
+        pool: [1; 32],
+        role: cec_nam::genesis_partition::Role::Delegation,
+        class: i2::Class::Pending,
+        units: crate::i2_value::Units::from_atoms(1)?,
+        effective_height: 1,
+        maturity_seconds: 0,
+        exposures: vec![],
+    };
+    let binding = [4; 32];
+    let owner = FieldBytes::from_field(note::owner_hash(Fp::ONE));
+    let zero = FieldBytes::from_field(Fp::ZERO);
+    let mut inputs = Vec::with_capacity(INPUTS);
+    let mut commitments = Vec::with_capacity(INPUTS);
+    let mut nullifiers = Vec::with_capacity(INPUTS);
+    for j in 0..INPUTS {
+        let claim = Claim {
+            owner,
+            origin: [2 + j as u8; 32],
+            rho: FieldBytes::from_field(Fp::from(3 + j as u64)),
+            metadata: metadata.clone(),
+        };
+        commitments.push(claim.commitment(binding, profile)?);
+        nullifiers.push(claim.nullifier(binding, profile, Fp::ONE)?);
+        inputs.push(claim);
+    }
+    let mut memberships = Vec::with_capacity(INPUTS);
+    let root = if INPUTS == 0 {
+        zero
+    } else {
+        let tree = cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Artifact)?;
+        for j in 0..INPUTS {
+            memberships.push(tree.membership(j as u32).map_err(|_| Reject::Artifact)?);
+        }
+        tree.root()
+    };
+    let mut outputs = Vec::with_capacity(OUTPUTS);
+    let mut public_outputs = Vec::with_capacity(OUTPUTS);
+    for j in 0..OUTPUTS {
+        let claim = Claim {
+            owner,
+            origin: [2; 32],
+            rho: FieldBytes::from_field(Fp::from(10 + j as u64)),
+            metadata: metadata.clone(),
+        };
+        public_outputs.push((claim.commitment(binding, profile)?, metadata.clone()));
+        outputs.push(claim);
+    }
+    Ok(Witness {
+        secret: Fp::ONE,
+        inputs,
+        memberships,
+        outputs,
+        statement: Statement {
+            binding,
+            profile,
+            checkpoint: [5; 32],
+            action,
+            entitlement: if INPUTS == 0 { [2; 32] } else { [0; 32] },
+            genesis_owner: if INPUTS == 0 { owner } else { zero },
+            root,
+            nullifiers,
+            inputs: vec![metadata; INPUTS],
+            outputs: public_outputs,
+            payout_atoms: 0,
+        },
+    })
 }
