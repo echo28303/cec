@@ -7,14 +7,14 @@ The current ordinary payment setup uses direct authenticated NAM genesis and
 (`PNDRS08B`, format marker 4) binds purpose-separated delivery/recovery keys;
 payment requests use grammar 2 with the full asset ID. Predecessor receiving
 addresses, private note/reference pairs and old wallet state are unsupported.
-S06 ports the setup/protection/archive records required by ordinary payments;
+The maintained setup/protection/archive records support ordinary mixed payments;
 full device-loss/original-kit restoration and FENCE qualification remain S09.
 Historical restoration results below retain their original source/configuration
 scope and do not establish current NAM restoration.
 
 ## Before the user flow
 
-An operator adapter configures the authenticated local coordinator, two protected provider roles, finite sponsored service allowance, original service enrollment/recovery bootstrap, pinned workers and original public-history source. `create_wallet` does **not** provision service funding or accept provider grants from the user. Native CEC balance is unrelated to the allowance; a zero-balance recipient can proceed when the service is funded and available. Capacity, horizon and funding failures are service availability problems. The current isolated adapter is [`current_local`](../../experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs). S06 uses three owners and two provider copies, with a sender and an owned receiving namespace for each owner on each provider. `ServiceSettings.receive_enrollment` pins the owner's `own-receive-enrollment`; outgoing recipient enrollment is a separate association. This is a local carrier without a claim of independent physical providers.
+An operator adapter configures the authenticated local coordinator, two protected provider roles, finite sponsored service allowance, original service enrollment/recovery bootstrap, pinned workers and original public-history source. `create_wallet` does **not** provision service funding or accept provider grants from the user. Native CEC balance is unrelated to the allowance; a zero-balance recipient can proceed when the service is funded and available. Capacity, horizon and funding failures are service availability problems. The current isolated adapter is [`current_local`](../../experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs). The S07 fixture uses three owners and two provider copies, with a sender and an owned receiving namespace for each owner on each provider. `ServiceSettings.receive_enrollment` pins the owner's `own-receive-enrollment`; outgoing recipient enrollment is a separate association. This is a local carrier without a claim of independent physical providers.
 
 Pin `ServiceSettings.provider_worker` and the corresponding restore worker to the **`s17-coordinator` executable** that implements the `PNDRS17D` version-1, role-3 original-catalog retrieval request. [`PndrOwnerServices::discover`](src/pndr_owner_services.rs) sends that exact request and accepts only exit 0, empty stderr and `S17_MAILBOX_DRIVER PASS` on stdout. The older `s12h-provider` binary does not implement this role-3 contract; selecting it closes discovery before history import. Bind the actual executable hash, not a compatible-looking filename.
 
@@ -74,7 +74,9 @@ Login authenticates an account or service; local unlock accesses current-device 
 
 ## Handoff to the ordinary owner actor
 
-Setup closes its temporary wallet before `ProtectedEnrollment` is returned. An operator supplies the ordinary [`OwnerRuntimeConfig`](src/pndr_owner_runtime.rs) with schema `cec-pndr-owner-runtime-v2`, expected current NAM context, canonical `profile_directory` with independently selected
-initialization pins/current proof material, private wallet/keyring directories, original and recovery backend, signed contact roots, enrollment and writer-context pins, service endpoint, history source/pins, codec, release selection and owner socket. Call `OwnerRuntimeHandle::start` or `start_file` with an explicit `OpenMode`; startup authenticates the selected state and starts the existing sole actor. These are configuration DATA, never a replacement authority or a second financial database.
+Setup closes its temporary wallet before `ProtectedEnrollment` is returned. An operator supplies the ordinary [`OwnerRuntimeConfig`](src/pndr_owner_runtime.rs) with schema `cec-pndr-owner-runtime-v3`, expected current NAM context, canonical `profile_directory` with independently selected
+initialization pins/current proof material, private wallet/keyring directories, original and recovery backend, signed contact roots, enrollment and writer-context pins, service endpoint, separately pinned own-receive enrollment, a bounded
+`services.recipients` map of selected recovery locators to outgoing enrollment/key
+pins, history source/pins, codec, release selection and owner socket. Call `OwnerRuntimeHandle::start` or `start_file` with an explicit `OpenMode`; startup authenticates the selected state and starts the existing sole actor. These are configuration DATA, never a replacement authority or a second financial database.
 
 After restore, construct configuration from `OwnerRestoreReport` paths, using `restored_indexed_directory`, restored keyring, successor writer context, public pages and history cache, plus the original trusted context and service pins. Use `OpenMode::Published` for the publication-aware restored state. The runtime still checks the selected native head and writer; inserting report paths in configuration does not grant a lease. The operator must preserve private materialized inputs and required remote/history service availability. `OwnerRestoreReport` does not itself start the actor or produce a ready-to-spend assertion.

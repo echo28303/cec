@@ -266,11 +266,12 @@ pub(super) fn load_recipient(
     let put = p::Capability::parse_for_capacity(r.take(p::CAP_LEN)?, pin, m, pair.capacity)?;
     let stage = a::Permission::verify(r.take(a::PERMISSION_LEN)?, pin, m)?;
     let sponsor = a::Permission::verify(r.take(a::PERMISSION_LEN)?, pin, m)?;
+    let maximum = l::delivery_object_allowance(&endpoint);
     l::need(
         put.grant().namespace == *catalog.namespace()
             && put.grant().right == 1
-            && put.grant().max_objects == 3
-            && put.grant().max_bytes == 3 * 65536
+            && put.grant().max_objects == maximum
+            && put.grant().max_bytes == u64::from(maximum) * 65536
             && put.grant().generation == catalog.generation(),
     )?;
     for permission in [&stage, &sponsor] {
@@ -428,6 +429,12 @@ pub(super) fn load_original_bytes(
         sender,
         recipient,
         own_receive: None,
+        routes: Default::default(),
+        route_sender_uploads: Default::default(),
+        route_sender_key: None,
+        aggregate_routes: Default::default(),
+        active_route: None,
+        delivery_command: None,
         domains,
         children: vec![],
         child_receipt_root: root.to_path_buf(),

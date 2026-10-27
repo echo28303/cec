@@ -81,11 +81,15 @@ prepared head, metadata, publication binding and archive equality.
 
 ## Current owner-private payment formats
 
-The sole PNDR owner runtime uses `cec-pndr-owner-runtime-v2` with independently
+The sole PNDR owner runtime uses `cec-pndr-owner-runtime-v3` with independently
 selected current initialization trust and proof material. Its ordinary quote
-binds full `asset_hex`, exact positive amount and separately offered CEC fee;
-amount/fee JSON fields are canonical decimal atomic strings, never floating
-point or numeric coercions. There is no cross-asset scalar debit. Signed
+binds an ordered bounded `legs` collection of full recipient root, `asset_hex`
+and exact positive amount, all selected receiving policies/generations, sender
+change policy and one separately offered CEC fee. Exact duplicate recipient/asset
+legs refuse; one-leg payments use the same interface. Amount/fee JSON fields are
+canonical decimal atomic strings, never floating point or numeric coercions.
+Per-asset funding totals include the fee once in CEC. There is no cross-asset
+scalar debit or predecessor singular-quote decoder. Signed
 receiving bundle grammar 2 binds a canonical 32-byte NAM owner and separate
 X-Wing delivery/recovery keys. Signed payment-request grammar 2 includes the
 full asset ID.

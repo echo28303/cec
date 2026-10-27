@@ -38,7 +38,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub const SCHEMA: &str = "cec-pndr-owner-runtime-v2";
+pub const SCHEMA: &str = "cec-pndr-owner-runtime-v3";
 pub(crate) const RESTORE_INCOMPLETE_MARKER: &str = "pndr-restore-incomplete";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -337,6 +337,13 @@ impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RecipientServiceSettings {
+    pub enrollment: PinnedFile,
+    pub key_cipher: PinnedFile,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     #[serde(default)]
     pub archive_codec: ArchiveCodecSettings,
@@ -354,7 +361,7 @@ pub struct ServiceSettings {
     pub replacement_bootstrap: Option<PinnedFile>,
     pub recovery_backend: PinnedFile,
     pub clock: PathBuf,
-    pub recipient_key_cipher: PinnedFile,
+    pub recipients: BTreeMap<String, RecipientServiceSettings>,
     pub sender_key_cipher: PinnedFile,
     pub discovery_original: PinnedFile,
     pub discovery_key_cipher: PinnedFile,
@@ -815,7 +822,19 @@ impl OwnerRuntimeHandle {
                     receive_enrollment: service.receive_enrollment.path,
                     writer_context: service.writer_context.path,
                     clock: service.clock,
-                    recipient_key_cipher: service.recipient_key_cipher.private_path(65536)?,
+                    recipients: service
+                        .recipients
+                        .into_iter()
+                        .map(|(route, setting)| {
+                            Ok((
+                                id(&route)?,
+                                crate::pndr_owner_services::RecipientServiceConfig {
+                                    enrollment: setting.enrollment.private_path(16384)?,
+                                    key_cipher: setting.key_cipher.private_path(65536)?,
+                                },
+                            ))
+                        })
+                        .collect::<std::result::Result<_, Error>>()?,
                     sender_key_cipher: service.sender_key_cipher.private_path(65536)?,
                     discovery_original: service.discovery_original.private_path(16384)?,
                     discovery_key_cipher: service.discovery_key_cipher.private_path(65536)?,

@@ -3688,6 +3688,7 @@ impl WalletStore {
         } else {
             self.metadata.active_ordinary >= self.metadata.admission.ordinary_active
         } {
+            eprintln!("PNDR_PREPARE stage=ACTIVE_INTENT_CAPACITY class=limit");
             return Err(WalletError::Limit);
         }
         if self.engine.read(&key(b"p/intent/", &intent.id))?.is_some()
@@ -3697,9 +3698,16 @@ impl WalletStore {
         {
             return Err(WalletError::Artifact);
         }
-        let credit = self.admission_credit(intent.id, intent.original, receipt_limit)?;
+        let credit = self
+            .admission_credit(intent.id, intent.original, receipt_limit)
+            .inspect_err(|error| {
+                eprintln!("PNDR_PREPARE stage=COMPLETION_ADMISSION class={error}");
+            })?;
         let mut batch = self.batch();
-        self.install_credit(&mut batch, credit)?;
+        self.install_credit(&mut batch, credit)
+            .inspect_err(|error| {
+                eprintln!("PNDR_PREPARE stage=COMPLETION_CREDIT class={error}");
+            })?;
         intent.sequence = batch
             .metadata
             .intent_count
@@ -3794,7 +3802,9 @@ impl WalletStore {
             let (_, point) = self.intent_reservation_failure.take().unwrap();
             self.engine.fail_once(point);
         }
-        self.commit(batch)?;
+        self.commit(batch).inspect_err(|error| {
+            eprintln!("PNDR_PREPARE stage=RESERVATION_COMMIT class={error}");
+        })?;
         Ok(intent)
     }
     /// WalletV2 calls this only after genuine verification and current-snapshot
@@ -4704,7 +4714,7 @@ impl WalletStore {
     }
     fn commit(&mut self, batch: Batch) -> Result<()> {
         batch.metadata.validate()?;
-        self.publish_batch_space(&batch.metadata)?;
+        indexed_store::history_stage("BATCH_BACKING", self.publish_batch_space(&batch.metadata))?;
         let raw = encode(&batch.metadata)?;
         if raw.len() > indexed_store::MAX_METADATA {
             return Err(WalletError::Limit);
@@ -4727,10 +4737,13 @@ impl WalletStore {
             self.engine.transaction()?
         };
         for (key, value) in batch.retained {
-            transaction.put_retained(&key, &value)?;
+            indexed_store::history_stage(
+                "RETAINED_RECORD",
+                transaction.put_retained(&key, &value),
+            )?;
         }
         for (key, value) in batch.current {
-            transaction.put_current(&key, &value)?;
+            indexed_store::history_stage("CURRENT_RECORD", transaction.put_current(&key, &value))?;
         }
         for key in batch.removed {
             transaction.remove_current(&key)?;
@@ -4739,7 +4752,7 @@ impl WalletStore {
         if overlay {
             transaction.commit_history_overlay()?;
         } else {
-            select_private(transaction)?;
+            indexed_store::history_stage("PRIVATE_SELECTION", select_private(transaction))?;
         }
         self.metadata = batch.metadata;
         if !self.synchronizing() && !self.engine.coherent_update_pending() {

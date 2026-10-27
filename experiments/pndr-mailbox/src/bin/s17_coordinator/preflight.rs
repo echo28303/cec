@@ -352,6 +352,19 @@ pub(super) fn completed_outputs(
     }
     Ok(())
 }
+pub(super) fn fresh_recipient_with_history(
+    prefix: &c::VerifiedCatalogPrefix,
+    digest: p::Id,
+    length: u32,
+) -> Result<()> {
+    let matches = prefix
+        .objects()
+        .iter()
+        .filter(|receipt| receipt.fields().digest == digest)
+        .collect::<Vec<_>>();
+    l::need(matches.len() == 1 && matches[0].fields().length == length)
+}
+
 pub(super) fn fresh_current_recipient(
     prefix: &c::VerifiedCatalogPrefix,
     digest: p::Id,
@@ -1354,6 +1367,36 @@ mod codec_projection_tests {
         )?;
         stage.set("FRESH_MODE_REJECTS_COMPLETED_RECIPIENT");
         assert!(fresh_current_recipient(&complete, digests[0], bytes.len() as u32).is_err());
+        // A separately approved current operation may target this same funded
+        // receiving namespace. Existing notes neither replace its selected key
+        // nor require a new namespace or overwrite their earlier receipts.
+        stage.set("CURRENT_RECIPIENT_REUSES_AUTHENTICATED_HISTORY");
+        fresh_recipient_with_history(&complete, digests[0], bytes.len() as u32)?;
+        assert!(fresh_recipient_with_history(&complete, [99; 32], bytes.len() as u32).is_err());
+        assert!(
+            fresh_recipient_with_history(&complete, digests[0], bytes.len() as u32 + 1).is_err()
+        );
+        completed_outputs(
+            &complete,
+            &puts[0],
+            &digests[..2],
+            bytes.len() as u32,
+            100,
+            7300,
+            false,
+        )?;
+        assert!(
+            completed_outputs(
+                &complete,
+                &puts[0],
+                &digests[..2],
+                bytes.len() as u32,
+                100,
+                7300,
+                true
+            )
+            .is_err()
+        );
         stage.set("COMPLETED_TRIPLET_BINDING_AND_TERM_REFUSALS");
         let mut wrong = digests;
         wrong[1] = [99; 32];

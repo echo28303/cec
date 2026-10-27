@@ -3097,8 +3097,7 @@ mod joint_tests;
 fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path::PathBuf; 4]> {
     use cec_core::pndr_publication::Capacity;
     let run = [
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01",
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",

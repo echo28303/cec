@@ -1457,11 +1457,23 @@ impl IndexedStore {
             return Err(WalletError::Limit);
         }
         let added_objects = new_objects.difference(&old_objects).count() as u64;
-        check_s28_generation_growth(
+        let growth = check_s28_generation_growth(
             before.ciphertext_ancestry_bytes,
             after.ciphertext_ancestry_bytes,
             added_objects,
-        )
+        );
+        #[cfg(all(test, feature = "pndr-send-candidate"))]
+        if growth.is_err() {
+            eprintln!(
+                "PNDR_PREPARE stage=GENERATION_GROWTH before_bytes={} after_bytes={} added_objects={} byte_bound={} object_bound={}",
+                before.ciphertext_ancestry_bytes,
+                after.ciphertext_ancestry_bytes,
+                added_objects,
+                S28Local::GENERATION_GROWTH_BYTES,
+                S28Local::GENERATION_GROWTH_OBJECTS
+            );
+        }
+        history_stage("GENERATION_GROWTH", growth)
     }
     pub(crate) fn check_native_writable(&mut self) -> Result<()> {
         self.check_current()?;

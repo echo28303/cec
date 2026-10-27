@@ -1005,16 +1005,26 @@ mod tests {
         let fixture = Fixture::new();
         let client = fixture.client();
         let quote = Quote {
+            legs: vec![crate::pndr_api::QuoteLeg {
+                payment: crate::pndr_api::PaymentLeg {
+                    root_hex: "22".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 10,
+                },
+                bundle_id_hex: "33".repeat(32),
+                policy_commitment_hex: "44".repeat(32),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: "33".repeat(32),
+            sender_policy_commitment_hex: "44".repeat(32),
+            sender_bundle_generation: 1,
             quote_id: "11".repeat(32),
-            root_hex: "22".repeat(32),
-            bundle_id_hex: "33".repeat(32),
-            policy_commitment_hex: "44".repeat(32),
+
             network_hex: "55".repeat(32),
             config_hex: "66".repeat(32),
             profile_hex: "77".repeat(32),
             genesis_hex: "88".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 10,
+
             fee: 1,
             memo: "private".into(),
             request_id: Some("99".repeat(32)),
@@ -1052,27 +1062,47 @@ mod tests {
         use crate::pndr_api::{Command, Quote, ServiceAllowance};
         let fixture = Fixture::new();
         let client = fixture.client();
-        let quote = Quote {
+        let mut quote = Quote {
+            legs: vec![crate::pndr_api::QuoteLeg {
+                payment: crate::pndr_api::PaymentLeg {
+                    root_hex: "22".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 200,
+                },
+                bundle_id_hex: "33".repeat(32),
+                policy_commitment_hex: "44".repeat(32),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: "33".repeat(32),
+            sender_policy_commitment_hex: "44".repeat(32),
+            sender_bundle_generation: 1,
             quote_id: "11".repeat(32),
-            root_hex: "22".repeat(32),
-            bundle_id_hex: "33".repeat(32),
-            policy_commitment_hex: "44".repeat(32),
+
             network_hex: "55".repeat(32),
             config_hex: "66".repeat(32),
             profile_hex: "77".repeat(32),
             genesis_hex: "88".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 200,
+
             fee: 7,
             memo: "original approval".into(),
             request_id: None,
             valid_until: 1,
             service_allowance: ServiceAllowance::Covered,
         };
+        let mut later = quote.legs[0].clone();
+        later.payment.asset_hex = "bb".repeat(32);
+        later.payment.amount = 100;
+        quote.legs.push(later);
         let id = "ab".repeat(16);
         let retained = client
-            .retain_contact_confirmation(id.clone(), quote)
+            .retain_contact_confirmation(id.clone(), quote.clone())
             .unwrap();
+        let mut altered = quote;
+        altered.legs[1].payment.amount += 1;
+        assert!(matches!(
+            client.retain_contact_confirmation(id.clone(), altered),
+            Err(ClientError::Context)
+        ));
         assert!(client.continue_original_contact_payment(&retained).is_err());
         let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
         assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);

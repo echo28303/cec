@@ -15,9 +15,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const NAM_S06_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01";
-const NAM_S06_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02";
-const ROOTS: [&str; 20] = [
+const NAM_S07_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
+const ROOTS: [&str; 19] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -25,8 +24,7 @@ const ROOTS: [&str; 20] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline",
-    NAM_S06_ROOT,
-    NAM_S06_SECOND_ROOT,
+    NAM_S07_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -76,8 +74,7 @@ fn j4_scope(paths: &[&Path]) -> Result<()> {
 }
 fn s28_scope(paths: &[&Path]) -> Result<()> {
     let roots = [
-        NAM_S06_ROOT,
-        NAM_S06_SECOND_ROOT,
+        NAM_S07_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -718,6 +715,7 @@ mod tests {
         plain[8] = 2;
         assert!(selected_s28_intent_profile(&plain).is_err());
         for root in [
+            NAM_S07_ROOT,
             S28_THIRD_ROOT,
             S28_FOURTH_ROOT,
             S28_OFFLINE_ROOT,
@@ -735,7 +733,7 @@ mod tests {
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-05",
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-03",
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-02",
-            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-03",
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-02",
         ] {
             assert!(s28_scope(&[&PathBuf::from(root).join("private/input")]).is_err());
@@ -772,6 +770,30 @@ mod tests {
             assert!(matches!(run(&raw), Err(Error::Permission)));
         }
     }
+    #[test]
+    fn current_nam_archive_scope_admits_only_original_s07_run() {
+        let selected = Path::new(NAM_S07_ROOT);
+        let paths = [
+            selected.join("alice/original"),
+            selected.join("alice/recovery-backend"),
+            selected.join("p/enrollment"),
+        ];
+        assert!(s28_scope(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>()).is_ok());
+        for root in [
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-01",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-02",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-04",
+        ] {
+            let foreign = Path::new(root).join("alice/original");
+            assert!(inside(&foreign).is_err());
+            assert!(s28_scope(&[&foreign]).is_err());
+        }
+        assert!(s28_scope(&[&paths[0], &Path::new(S28_THIRD_ROOT).join("p/enrollment")]).is_err());
+        assert!(s28_scope(&[&selected.join("alice/../original")]).is_err());
+    }
+
     #[test]
     fn foreign_roles_and_paths_refuse_before_owner_access() {
         for tag in [S25_J4_TAG, S25_J5_TAG, S25_J6_TAG] {

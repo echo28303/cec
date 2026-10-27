@@ -903,7 +903,9 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
             endpoint_root,
             writer_context: writer_context.clone(),
             clock: request.clock.clone(),
-            recipient_key_cipher: inputs.join("receive-key-cipher"),
+            // Restore reconciles owned incoming notes. New outgoing payments
+            // require separately selected authenticated recipient routes.
+            recipients: std::collections::BTreeMap::new(),
             sender_key_cipher: inputs.join("change-key-cipher"),
             discovery_original: inputs.join("receive-discovery"),
             discovery_key_cipher: inputs.join("receive-key-cipher"),

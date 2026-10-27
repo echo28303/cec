@@ -61,6 +61,11 @@ pub(super) fn chunk_bytes(cap: w::Capacity) -> usize {
 }
 pub(super) fn j5(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
+        if l::is_nam_s07_root(&root) {
+            return ["p/send", "q/send", "r/send"]
+                .iter()
+                .any(|name| work == root.join(name));
+        }
         ["p/send", "q/send"].iter().any(|name| {
             work == root.join(name)
                 || (s30::is_root(&root) && work == root.join("recovery").join(name))
@@ -70,6 +75,9 @@ pub(super) fn j5(work: &Path) -> bool {
 }
 pub(super) fn j6(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
+        if l::is_nam_s07_root(&root) {
+            return false;
+        }
         work == root.join("r/send")
             || (s30::is_root(&root) && work == root.join("recovery/r/send"))
             || (root == Path::new(l::PRIVATE_S30)
@@ -124,6 +132,9 @@ pub(in super::super) fn expected_path(
 
 pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
     l::current_local_root(sender).is_some_and(|root| {
+        if l::is_nam_s07_root(&root) && multi_routes::route_work(sender, recipient, &root) {
+            return true;
+        }
         ["p", "q", "r"].iter().any(|name| {
             (sender == root.join(name).join("send") && recipient == root.join(name).join("recv"))
                 || (s30::is_root(&root)
@@ -488,7 +499,7 @@ fn provider(raw: &[u8]) -> Result<()> {
             && clock == root.join("clock")
             && domain < 2,
     )?;
-    let names: Vec<&str> = if l::is_nam_s06_root(&root) {
+    let names: Vec<&str> = if l::is_nam_s07_root(&root) {
         if domain == 0 {
             vec!["p/sa", "p/ra", "q/sa", "q/ra", "r/sa", "r/ra"]
         } else {
@@ -588,6 +599,10 @@ fn checked_stages(
                 .into_string()
                 .map_err(|_| Error::Invalid)?;
             pndr_mailbox::private_root(&entry.path())?;
+            if name == "admitted-delivery" && driver.active_route.is_some() {
+                multi_routes::check_command_directories(&entry.path())?;
+                continue;
+            }
             if name == "admitted-delivery" {
                 let mut leaves = 0;
                 for leaf in
@@ -848,12 +863,24 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         (receive, change, Some(origin))
     } else {
         let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
-        let owner = if driver.sender.work == run.join("p/send") {
-            0
+        let owner = ["p", "q", "r"]
+            .iter()
+            .position(|name| driver.sender.work == run.join(name).join("send"))
+            .ok_or(Error::Denied)?;
+        let target = if driver.active_route.is_some() {
+            plan.owners
+                .iter()
+                .position(|candidate| {
+                    l::read(&candidate.original, 160).is_ok_and(|raw| {
+                        raw.as_slice() == driver.recipient.pair.original.as_slice()
+                    })
+                })
+                .ok_or(Error::Denied)?
         } else {
-            1
+            owner + 1
         };
-        let receive = l::read(&plan.owners[owner + 1].receive, 65536)?.to_vec();
+        l::need(target < plan.owners.len())?;
+        let receive = l::read(&plan.owners[target].receive, 65536)?.to_vec();
         let change = l::read(&plan.owners[owner].change, 65536)?.to_vec();
         l::need(
             driver.sender.pair.original.as_slice()
@@ -862,7 +889,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         if completed.is_some() {
             l::need(
                 driver.recipient.pair.original.as_slice()
-                    == l::read(&plan.owners[owner + 1].original, 160)?.as_slice(),
+                    == l::read(&plan.owners[target].original, 160)?.as_slice(),
             )?;
         }
         let origin = if expanded {
@@ -923,7 +950,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 recipient_key,
                 now,
                 until,
-                true,
+                driver.active_route.is_none(),
             )?;
             preflight::completed_outputs(
                 &sender,
@@ -933,6 +960,12 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 now,
                 until,
                 false,
+            )?;
+        } else if driver.active_route.is_some() {
+            preflight::fresh_recipient_with_history(
+                &recipient,
+                p::hash(&receive, &driver.sender.m),
+                recipient_key,
             )?;
         } else {
             preflight::fresh_current_recipient(
@@ -1030,7 +1063,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
 }
 fn own_recipient(driver: &Driver) -> Result<RecipientDelivery> {
     let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
-    l::need(l::current_local_root(root).is_some_and(|run| l::is_nam_s06_root(&run)))?;
+    l::need(l::current_local_root(root).is_some_and(|run| l::is_nam_s07_root(&run)))?;
     let a = l::reopen_s28_domain(&root.join("ra"), &driver.sender.clock)?;
     let b = l::reopen_s28_domain(&root.join("rb"), &driver.sender.clock)?;
     let pair = pair(driver.sender.pair.original, &a, &b, &driver.sender.m);
@@ -1166,12 +1199,33 @@ pub(super) fn renewal_audit(root: &Path) -> Result<()> {
 // Closed stage names and error classes only: no paths, credentials, identifiers
 // or archived wallet DATA are formatted by startup diagnostics.
 fn startup<T>(stage: &'static str, action: impl FnOnce() -> Result<T>) -> Result<T> {
-    action().inspect_err(|error| {
-        eprintln!(
-            "CURRENT_LOCAL_STARTUP_FAIL stage={stage} class={}",
-            *error as u8
-        );
-    })
+    let start = Instant::now();
+    action()
+        .inspect(|_| {
+            if matches!(
+                stage,
+                "ASSEMBLE_P"
+                    | "ASSEMBLE_Q"
+                    | "ASSEMBLE_R"
+                    | "INVENTORY_P"
+                    | "INVENTORY_Q"
+                    | "INVENTORY_R"
+                    | "KEY_P"
+                    | "KEY_Q"
+                    | "KEY_R"
+            ) {
+                eprintln!(
+                    "CURRENT_LOCAL_STARTUP_OK stage={stage} elapsed_ms={}",
+                    start.elapsed().as_millis()
+                );
+            }
+        })
+        .inspect_err(|error| {
+            eprintln!(
+                "CURRENT_LOCAL_STARTUP_FAIL stage={stage} class={}",
+                *error as u8
+            );
+        })
 }
 pub(super) fn run(raw: &[u8]) -> Result<()> {
     startup("SETUP_OR_SERVE", || run_at(raw))
@@ -1323,7 +1377,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
         r_root.join("sa"),
         r_root.join("sb"),
     ];
-    let nam = l::is_nam_s06_root(&plan.root);
+    let nam = l::is_nam_s07_root(&plan.root);
     if nam {
         roots.extend([r_root.join("ra"), r_root.join("rb")]);
     }
@@ -1488,6 +1542,14 @@ fn run_at(raw: &[u8]) -> Result<()> {
             driver.own_receive = Some(own);
         }
     }
+    if l::is_nam_s07_root(&plan.root) {
+        multi_routes::initialize(
+            &plan.root,
+            &std::array::from_fn(|index| plan.owners[index].receive.clone()),
+            &std::array::from_fn(|index| plan.owners[index].change.clone()),
+            [&mut a, &mut b, &mut c],
+        )?;
+    }
     for (index, driver) in [&a, &b, &c].into_iter().enumerate() {
         let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
         let kit = startup(
@@ -1552,11 +1614,13 @@ fn run_at(raw: &[u8]) -> Result<()> {
     if nam {
         for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
             let target = (index + 1) % 3;
-            s26::protect_keys(
-                driver,
-                Some(&l::read(&plan.owners[target].receive, 65536)?),
-                Some(&l::read(&plan.owners[index].change, 65536)?),
-            )?;
+            startup(["KEY_P", "KEY_Q", "KEY_R"][index], || {
+                s26::protect_keys(
+                    driver,
+                    Some(&l::read(&plan.owners[target].receive, 65536)?),
+                    Some(&l::read(&plan.owners[index].change, 65536)?),
+                )
+            })?;
         }
     } else {
         // Ordinary owner setup challenges both original key records before its
@@ -1733,18 +1797,23 @@ mod tests {
         ));
         assert_eq!(STREAM_LIMIT, 851968);
         assert_eq!(PUBLICATION_LIMIT, 10);
-        for nam in [l::PRIVATE_NAM_S06, l::PRIVATE_NAM_S06_SECOND] {
+        for nam in [l::PRIVATE_NAM_S07] {
             let nam = Path::new(nam);
-            assert!(j5(&nam.join("p/send")) && j5(&nam.join("q/send")) && j6(&nam.join("r/send")));
+            assert!(
+                j5(&nam.join("p/send"))
+                    && j5(&nam.join("q/send"))
+                    && j5(&nam.join("r/send"))
+                    && !j6(&nam.join("r/send"))
+            );
             assert_eq!(capacity(nam), w::Capacity::S28LocalV1);
-            assert!(l::is_nam_s06_root(nam));
-            assert!(!l::is_s28_path(&nam.join("../run-02/p/send")));
+            assert!(l::is_nam_s07_root(nam));
+            assert!(!l::is_s28_path(&nam.join("../run-03/p/send")));
         }
-        assert!(!l::is_s28_path(
-            &Path::new(l::PRIVATE_NAM_S06)
-                .parent()
-                .unwrap()
-                .join("run-03/p/send")
-        ));
+        for run in ["run-01", "run-02", "run-04"] {
+            let other = Path::new(l::PRIVATE_NAM_S07).parent().unwrap().join(run);
+            assert!(!l::is_nam_s07_root(&other));
+            assert!(!l::is_s28_path(&other.join("p/send")));
+            assert!(!upload_only(&other.join("p/send"), &other.join("p/recv")));
+        }
     }
 }

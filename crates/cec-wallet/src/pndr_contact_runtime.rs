@@ -35,7 +35,7 @@ fn digest_quote(quote: &Quote) -> Result<String> {
     let mut canonical = quote.clone();
     canonical.quote_id.clear();
     let mut hash = Sha256::new();
-    hash.update(b"CEC-PNDR-NAM-QUOTE\x01");
+    hash.update(b"CEC-PNDR-NAM-QUOTE\x02");
     hash.update(serde_json::to_vec(&canonical).map_err(|_| WalletError::Artifact)?);
     Ok(hex::encode(hash.finalize()))
 }
@@ -49,39 +49,62 @@ mod tests {
     use super::*;
     #[test]
     fn quote_identity_binds_exact_asset_amount_fee_recipient_and_context() {
-        let quote = Quote {
+        let mut quote = Quote {
+            legs: vec![crate::pndr_api::QuoteLeg {
+                payment: crate::pndr_api::PaymentLeg {
+                    root_hex: "11".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 100,
+                },
+                bundle_id_hex: "22".repeat(32),
+                policy_commitment_hex: "33".repeat(32),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: "33".repeat(32),
+            sender_policy_commitment_hex: "44".repeat(32),
+            sender_bundle_generation: 1,
             quote_id: String::new(),
-            root_hex: "11".repeat(32),
-            bundle_id_hex: "22".repeat(32),
-            policy_commitment_hex: "33".repeat(32),
+
             network_hex: "44".repeat(32),
             config_hex: "55".repeat(32),
             profile_hex: "66".repeat(32),
             genesis_hex: "77".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 100,
+
             fee: 7,
             memo: "private".into(),
             request_id: Some("88".repeat(32)),
             valid_until: 200,
             service_allowance: ServiceAllowance::Covered,
         };
+        let mut later = quote.legs[0].clone();
+        later.payment.root_hex = "ab".repeat(32);
+        later.payment.amount = 200;
+        quote.legs.push(later);
+        quote.request_id = None;
         let identity = digest_quote(&quote).unwrap();
-        for field in 0..12 {
+        for field in 0..20 {
             let mut changed = quote.clone();
             match field {
-                0 => changed.asset_hex = "bb".repeat(32),
-                1 => changed.amount += 1,
+                0 => changed.legs[0].payment.asset_hex = "bb".repeat(32),
+                1 => changed.legs[0].payment.amount += 1,
                 2 => changed.fee += 1,
-                3 => changed.root_hex = "99".repeat(32),
-                4 => changed.bundle_id_hex = "99".repeat(32),
-                5 => changed.policy_commitment_hex = "99".repeat(32),
+                3 => changed.legs[0].payment.root_hex = "99".repeat(32),
+                4 => changed.legs[0].bundle_id_hex = "99".repeat(32),
+                5 => changed.legs[0].policy_commitment_hex = "99".repeat(32),
                 6 => changed.network_hex = "99".repeat(32),
                 7 => changed.config_hex = "99".repeat(32),
                 8 => changed.profile_hex = "99".repeat(32),
                 9 => changed.genesis_hex = "99".repeat(32),
                 10 => changed.memo.push('!'),
-                _ => changed.request_id = None,
+                11 => changed.request_id = Some("bb".repeat(32)),
+                12 => changed.legs[1].payment.amount += 1,
+                13 => changed.legs[1].payment.asset_hex = "bc".repeat(32),
+                14 => changed.legs[1].payment.root_hex = "cd".repeat(32),
+                15 => changed.legs[1].bundle_generation += 1,
+                16 => changed.legs[1].policy_commitment_hex = "de".repeat(32),
+                17 => changed.legs.swap(0, 1),
+                18 => changed.sender_bundle_generation += 1,
+                _ => changed.sender_policy_commitment_hex = "ef".repeat(32),
             }
             assert_ne!(digest_quote(&changed).unwrap(), identity);
         }
@@ -232,18 +255,27 @@ impl ContactRuntime {
         &self,
         wallet: &mut WalletV2,
         view: &VerifiedIncremental,
-        root_hex: &str,
-        asset: Id,
-        amount: u64,
+        legs: &[PaymentLeg],
         fee: u64,
         memo: &str,
         request_id: Option<String>,
         now: u64,
     ) -> Result<Quote> {
+        self.quote_with_policies(wallet, view, legs, fee, memo, request_id, now)
+            .map(|(quote, _, _)| quote)
+    }
+    fn quote_with_policies(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        legs: &[PaymentLeg],
+        fee: u64,
+        memo: &str,
+        request_id: Option<String>,
+        now: u64,
+    ) -> Result<(Quote, Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
         if !(Command::Quote {
-            root_hex: root_hex.into(),
-            asset_hex: hex::encode(asset),
-            amount,
+            legs: legs.to_vec(),
             fee,
             memo: memo.into(),
             request_id: request_id.clone(),
@@ -252,26 +284,6 @@ impl ContactRuntime {
         {
             return Err(WalletError::Request);
         }
-        if asset != cec_nam::note::NATIVE
-            && !view
-                .network_descriptor()
-                .nam_genesis()
-                .registry()
-                .tokens()
-                .contains_key(&asset)
-        {
-            return Err(WalletError::Request);
-        }
-        let policy = self.selected(wallet, id(root_hex)?, 1, now)?;
-        let mut until = now
-            .checked_add(300)
-            .ok_or(WalletError::Arithmetic)?
-            .min(policy.valid_until());
-        if let Some(request_id) = &request_id {
-            let request =
-                self.check_request(wallet, request_id, &policy, asset, amount, memo, now)?;
-            until = until.min(request.parsed()?.body().expires_at);
-        }
         if view.context().network != self.context.network
             || view.context().config != self.context.config
             || view.context().profile != self.context.profile
@@ -279,17 +291,55 @@ impl ContactRuntime {
         {
             return Err(WalletError::Network);
         }
+        let sender = self.selected(wallet, self.change_root, 2, now)?;
+        let mut until = now
+            .checked_add(300)
+            .ok_or(WalletError::Arithmetic)?
+            .min(sender.valid_until());
+        let mut selected = std::collections::BTreeMap::new();
+        let mut policies = Vec::with_capacity(legs.len());
+        let mut quoted = Vec::with_capacity(legs.len());
+        for leg in legs {
+            let asset = id(&leg.asset_hex)?;
+            if asset != cec_nam::note::NATIVE
+                && !view
+                    .network_descriptor()
+                    .nam_genesis()
+                    .registry()
+                    .tokens()
+                    .contains_key(&asset)
+            {
+                return Err(WalletError::Request);
+            }
+            let root = id(&leg.root_hex)?;
+            if !selected.contains_key(&root) {
+                selected.insert(root, self.selected(wallet, root, 1, now)?);
+            }
+            let policy = selected.get(&root).ok_or(WalletError::Artifact)?;
+            until = until.min(policy.valid_until());
+            if let Some(request_id) = &request_id {
+                let request =
+                    self.check_request(wallet, request_id, policy, asset, leg.amount, memo, now)?;
+                until = until.min(request.parsed()?.body().expires_at);
+            }
+            quoted.push(QuoteLeg {
+                payment: leg.clone(),
+                bundle_id_hex: hex::encode(policy.bundle_id()),
+                policy_commitment_hex: hex::encode(policy.policy_commitment()),
+                bundle_generation: policy.generation(),
+            });
+            policies.push(policy.clone());
+        }
         let mut quote = Quote {
             quote_id: String::new(),
-            root_hex: root_hex.into(),
-            bundle_id_hex: hex::encode(policy.bundle_id()),
-            policy_commitment_hex: hex::encode(policy.policy_commitment()),
+            legs: quoted,
+            sender_bundle_id_hex: hex::encode(sender.bundle_id()),
+            sender_policy_commitment_hex: hex::encode(sender.policy_commitment()),
+            sender_bundle_generation: sender.generation(),
             network_hex: hex::encode(self.context.network),
             config_hex: hex::encode(self.context.config),
             profile_hex: hex::encode(self.context.profile),
             genesis_hex: hex::encode(self.context.genesis),
-            asset_hex: hex::encode(asset),
-            amount,
             fee,
             memo: memo.into(),
             request_id,
@@ -297,7 +347,7 @@ impl ContactRuntime {
             service_allowance: ServiceAllowance::Covered,
         };
         quote.quote_id = digest_quote(&quote)?;
-        Ok(quote)
+        Ok((quote, policies, sender))
     }
     fn revalidate(
         &self,
@@ -305,7 +355,7 @@ impl ContactRuntime {
         view: &VerifiedIncremental,
         quote: &Quote,
         now: u64,
-    ) -> Result<CheckedReceivingPolicy> {
+    ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
         if now >= quote.valid_until {
             return Err(WalletError::Request);
         }
@@ -317,16 +367,14 @@ impl ContactRuntime {
         view: &VerifiedIncremental,
         quote: &Quote,
         now: u64,
-    ) -> Result<CheckedReceivingPolicy> {
+    ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
         if !quote.valid() || digest_quote(quote)? != quote.quote_id {
             return Err(WalletError::Request);
         }
-        let mut current = self.quote(
+        let (mut current, recipients, sender) = self.quote_with_policies(
             wallet,
             view,
-            &quote.root_hex,
-            id(&quote.asset_hex)?,
-            quote.amount,
+            &quote.payments(),
             quote.fee,
             &quote.memo,
             quote.request_id.clone(),
@@ -340,7 +388,7 @@ impl ContactRuntime {
         if &current != quote {
             return Err(WalletError::RecoveryGuarded);
         }
-        self.selected(wallet, id(&quote.root_hex)?, 1, now)
+        Ok((recipients, sender))
     }
     fn check_accepted_operation(
         &self,
@@ -366,13 +414,18 @@ impl ContactRuntime {
     ) -> Result<u64> {
         self.check_accepted_operation(wallet, operation)?;
         let quote = &operation.quote;
-        let recipient = self.selected(wallet, id(&quote.root_hex)?, 1, now)?;
+        let leg = quote
+            .legs
+            .first()
+            .filter(|_| quote.legs.len() == 1)
+            .ok_or(WalletError::Request)?;
+        let recipient = self.selected(wallet, id(&leg.payment.root_hex)?, 1, now)?;
         let request = self.check_request(
             wallet,
             quote.request_id.as_deref().ok_or(WalletError::Request)?,
             &recipient,
-            id(&quote.asset_hex)?,
-            quote.amount,
+            id(&leg.payment.asset_hex)?,
+            leg.payment.amount,
             &quote.memo,
             now,
         )?;
@@ -418,29 +471,59 @@ impl ContactRuntime {
         operation: &WorkflowOperation,
         now: u64,
     ) -> Result<PndrBegin> {
-        self.check_accepted_operation(wallet, operation)?;
+        self.check_accepted_operation(wallet, operation)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PREPARE stage=ACCEPTED_OPERATION class={_error}");
+            })?;
         if wallet
             .store
-            .pndr_outbox(&operation.native_command)?
+            .pndr_outbox(&operation.native_command)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PREPARE stage=EXISTING_OUTBOX class={_error}");
+            })?
             .is_some()
         {
             return Ok(PndrBegin::Retained);
         }
         // The quote's initial-admission expiry was checked before this exact
         // operation became durable. Current policy/request validity still runs.
-        let recipient = self.revalidate_current_policy(wallet, view, &operation.quote, now)?;
-        let sender = self.selected(wallet, self.change_root, 2, now)?;
+        let (recipients, sender) = self
+            .revalidate_current_policy(wallet, view, &operation.quote, now)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PREPARE stage=CURRENT_APPROVAL_POLICIES class={_error}");
+            })?;
         let request = crate::NamPaymentRequest {
             network: self.context.network,
-            asset: id(&operation.quote.asset_hex)?,
-            amount: operation.quote.amount,
+            legs: operation
+                .quote
+                .legs
+                .iter()
+                .zip(&recipients)
+                .map(|(leg, recipient)| {
+                    Ok(crate::NamPaymentLeg {
+                        asset: id(&leg.payment.asset_hex)?,
+                        amount: leg.payment.amount,
+                        receiver: cec_nam::note::FieldBytes::new(recipient.destination())
+                            .map_err(|_| WalletError::Address)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!("PNDR_PREPARE stage=APPROVED_PAYMENT_LEGS class={_error}");
+                })?,
             fee: operation.quote.fee,
-            receiver: cec_nam::note::FieldBytes::new(recipient.destination())
-                .map_err(|_| WalletError::Address)?,
         };
         if wallet
             .store
-            .pndr_send_request(&operation.native_command)?
+            .pndr_send_request(&operation.native_command)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PREPARE stage=EXISTING_SEND_REQUEST class={_error}");
+            })?
             .is_some()
         {
             return wallet
@@ -448,7 +531,7 @@ impl ContactRuntime {
                     view,
                     operation,
                     &request,
-                    &recipient,
+                    &recipients,
                     &sender,
                     now,
                     &payment_memo(&operation.quote)?,
@@ -459,7 +542,7 @@ impl ContactRuntime {
             view,
             operation.native_command,
             &request,
-            &recipient,
+            &recipients,
             &sender,
             now,
             &payment_memo(&operation.quote)?,
@@ -536,9 +619,7 @@ impl ContactRuntime {
             command_id: Some(hex::encode(operation.command)),
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: outbox.map(|o| hex::encode(o.tx)),
-            root_hex: operation.quote.root_hex.clone(),
-            asset_hex: operation.quote.asset_hex.clone(),
-            amount: operation.quote.amount,
+            legs: operation.quote.payments(),
             fee: Some(operation.quote.fee),
             request_id: operation.quote.request_id.clone(),
             financial,

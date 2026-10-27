@@ -530,7 +530,7 @@ pub(super) fn domain(
                 && original.puts.iter().all(|put| {
                     put.grant().max_objects
                         == if delivery {
-                            3
+                            l::delivery_object_allowance(root)
                         } else if l::is_s28_capacity_path(root) {
                             if put.grant().max_objects == 128 {
                                 128
@@ -700,6 +700,23 @@ fn restore_inventory_mode(
             )
         })
     }
+    let inventory = stage(
+        "SENDER_INVENTORY",
+        2,
+        s19::StartupSenderInventory::read(driver),
+    )?;
+    if inventory.has_controls(driver.sender.pair.capacity) {
+        // Discovery authenticates the complete history and constructs all four
+        // uploads itself. A preliminary recipient scan/upload would only be
+        // discarded; it supplies no authority to that discovery.
+        return if current_startup {
+            s19::discover_current_startup(driver, inventory)
+        } else if complete_retry {
+            s19::discover_current_complete(driver)
+        } else {
+            s19::discover(driver).map(|_| ())
+        };
+    }
     let mut uploads = std::array::from_fn(|_| Upload {
         members: vec![],
         sets: vec![],
@@ -707,12 +724,6 @@ fn restore_inventory_mode(
     });
     let now = driver.sender.now()?;
     let mut any = false;
-    let inventory = stage(
-        "SENDER_INVENTORY",
-        2,
-        s19::StartupSenderInventory::read(driver),
-    )?;
-    let controls = inventory.has_controls(driver.sender.pair.capacity);
     for domain in 0..2 {
         let sender = inventory.catalog(domain);
         let recipient = stage(
@@ -739,15 +750,7 @@ fn restore_inventory_mode(
     if any {
         driver.upload = Some(uploads);
     }
-    if controls {
-        if current_startup {
-            s19::discover_current_startup(driver, inventory)?;
-        } else if complete_retry {
-            s19::discover_current_complete(driver)?;
-        } else {
-            s19::discover(driver)?;
-        }
-    } else if current_startup {
+    if current_startup {
         // A local pending operation without its complete authenticated control
         // inventory cannot acquire a startup exception.
         stage(
@@ -864,6 +867,69 @@ pub(super) fn key_upload_body(
     }
     Ok(objects)
 }
+// Catalog authentication belongs to the caller. Keep set freshness even when
+// this scope has no requested key; key readiness needs only its exact readback.
+fn verify_key_readiness(
+    objects: &[p::Receipt],
+    sets: &[a::Protected],
+    expected: Option<&[u8]>,
+    mut now: impl FnMut() -> Result<u64>,
+    metrics: &Metrics,
+    fetch: impl FnOnce(&p::Receipt) -> Result<(p::Receipt, Vec<u8>)>,
+) -> Result<()> {
+    for set in sets {
+        set.current_at(now()?)?;
+    }
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let digest = p::hash(expected, metrics);
+    let mut matches = objects.iter().filter(|receipt| {
+        receipt.fields().length as usize == expected.len() && receipt.fields().digest == digest
+    });
+    let receipt = matches.next().ok_or(Error::MissingObject)?;
+    l::need(matches.next().is_none())?;
+    let member = a::Association::from_receipt(receipt);
+    l::need(
+        sets.iter()
+            .any(|set| set.fields().members.contains(&member)),
+    )?;
+    let (actual, bytes) = fetch(receipt)?;
+    l::need(actual.bytes() == receipt.bytes() && bytes == expected)?;
+    Ok(())
+}
+fn check_key_readiness(
+    endpoint: &Path,
+    enrollment: &c::Enrollment,
+    prefix: &c::VerifiedCatalogPrefix,
+    expected: Option<&[u8]>,
+    now: impl FnMut() -> Result<u64>,
+    metrics: &Metrics,
+) -> Result<()> {
+    verify_key_readiness(
+        prefix.objects(),
+        prefix.retained_sets(),
+        expected,
+        now,
+        metrics,
+        |receipt| {
+            let query = l::random()?;
+            let response = l::exchange(
+                endpoint,
+                &p::request(2, enrollment.read(), query, receipt.fields().object, &[])?,
+                p::MAX_RESPONSE + 4,
+            )?;
+            p::verify_get(
+                &response,
+                &query,
+                enrollment.namespace(),
+                &receipt.fields().object,
+                enrollment.pin(),
+                metrics,
+            )
+        },
+    )
+}
 pub(super) fn protect_keys(
     driver: &mut Driver,
     receive: Option<&[u8]>,
@@ -879,48 +945,31 @@ pub(super) fn protect_keys(
         let objects = key_upload_body(driver.sender.pair.capacity, receive, change)?;
         driver.upload_objects(&objects)?;
     }
-    let now = driver.sender.now()?;
     for domain in 0..2 {
-        if let Some(change) = change {
-            let prefix = driver.sender.catalog(domain)?;
-            let matches = prefix
-                .objects()
-                .iter()
-                .filter(|receipt| {
-                    receipt.fields().length as usize == change.len()
-                        && receipt.fields().digest == p::hash(change, &driver.sender.m)
-                })
-                .collect::<Vec<_>>();
-            l::need(matches.len() == 1 && !prefix.retained_sets().is_empty())?;
-            if quarantined {
-                let member = a::Association::from_receipt(matches[0]);
-                l::need(prefix.retained_sets().iter().any(|set| {
-                    set.current_at(now).is_ok() && set.fields().members.contains(&member)
-                }))?;
-            }
-        }
-        if let Some(receive) = receive {
-            let prefix = driver.recipient.catalog(domain)?;
-            let matches = prefix
-                .objects()
-                .iter()
-                .filter(|receipt| {
-                    receipt.fields().length as usize == receive.len()
-                        && receipt.fields().digest == p::hash(receive, &driver.sender.m)
-                })
-                .collect::<Vec<_>>();
-            l::need(matches.len() == 1 && !prefix.retained_sets().is_empty())?;
-            if quarantined {
-                let member = a::Association::from_receipt(matches[0]);
-                l::need(prefix.retained_sets().iter().any(|set| {
-                    set.current_at(now).is_ok() && set.fields().members.contains(&member)
-                }))?;
-            }
-        }
+        // Authenticate all four catalogs, including an unrequested scope.
+        // Archive/control readback and complete history remain owned by the
+        // preceding inventory restoration; this phase establishes key readiness.
+        let sender = driver.sender.catalog(domain)?;
+        let recipient = driver.recipient.catalog(domain)?;
+        let service = &driver.sender.services[domain];
+        check_key_readiness(
+            &service.endpoint,
+            &service.catalog,
+            &sender,
+            change,
+            || driver.sender.now(),
+            &driver.sender.m,
+        )?;
+        let service = &driver.recipient.services[domain];
+        check_key_readiness(
+            &service.endpoint,
+            &service.catalog,
+            &recipient,
+            receive,
+            || driver.sender.now(),
+            &driver.recipient.m,
+        )?;
     }
-    // Full authenticated catalog/protected-set verification uses the maintained
-    // evidence reader; no caller-supplied coverage flag can create readiness.
-    driver.evidence(None)?;
     Ok(())
 }
 pub(super) fn listener(root: &Path) -> Result<Listener> {
@@ -1314,6 +1363,161 @@ mod reopen_tests {
 #[cfg(test)]
 mod inventory_tests {
     use super::*;
+    #[test]
+    fn key_readiness_requires_exact_signed_current_coverage_and_fresh_readback() -> Result<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let metrics = Metrics::default();
+        let key = SigningKey::from_bytes(&[71; 32]);
+        let pin = p::Pin::new([72; 32], key.verifying_key().to_bytes(), &metrics)?;
+        let namespace = [73; 32];
+        let bytes = b"enrolled recovery key";
+        let receipt = |scope: p::Id, object: u8, sequence: u64| -> Result<p::Receipt> {
+            let mut raw = b"PNDRS09A\x01\x01".to_vec();
+            for id in [
+                *pin.network(),
+                *pin.service(),
+                scope,
+                [74; 32],
+                [object; 32],
+                [object; 32],
+            ] {
+                raw.extend(id);
+            }
+            raw.extend((bytes.len() as u32).to_be_bytes());
+            raw.extend(p::hash(bytes, &metrics));
+            raw.extend(sequence.to_be_bytes());
+            raw.extend(1u64.to_be_bytes());
+            let mut message = b"CEC-PNDR-S09-AUTH\x01".to_vec();
+            message.push(2);
+            message.extend((raw.len() as u32).to_be_bytes());
+            message.extend(&raw);
+            raw.extend(key.sign(&message).to_bytes());
+            p::Receipt::verify(&raw, &pin, &scope, &[object; 32], &metrics)
+        };
+        let original = receipt(namespace, 75, 1)?;
+        let members = vec![a::Association::from_receipt(&original)];
+        let units = a::set_units(&members)?;
+        let fields = a::ProtectedFields {
+            namespace,
+            account: [76; 32],
+            policy: [77; 32],
+            original_grant: [78; 32],
+            original_request: [79; 32],
+            operation_grant: [78; 32],
+            operation_request: [79; 32],
+            previous: [0; 32],
+            generation: 1,
+            admitted_at: 100,
+            recorded_at: 100,
+            until: 1000,
+            charge: a::cost(units, 100, 1000)?,
+            units,
+            step: 0,
+            members,
+        };
+        let protect = |fields: &a::ProtectedFields| {
+            let expected = fields.expected_body(&pin)?;
+            let mut message = b"CEC-PNDR-S10-AUTH\x01".to_vec();
+            message.push(3);
+            message.extend((expected.len() as u32).to_be_bytes());
+            message.extend(&expected);
+            let mut signed = expected.clone();
+            signed.extend(key.sign(&message).to_bytes());
+            a::Protected::verify_saved_body(&signed, &pin, &expected, &metrics)
+        };
+        let protected = protect(&fields)?;
+        let query = [80; 32];
+        let response = |receipt: &p::Receipt, payload: &[u8]| {
+            let mut raw = vec![0; 4];
+            raw.extend(b"PNDRS09R\x01");
+            raw.extend([2, 0]);
+            raw.extend(query);
+            raw.extend(receipt.bytes());
+            raw.extend(payload);
+            let length = (raw.len() - 4) as u32;
+            raw[..4].copy_from_slice(&length.to_be_bytes());
+            raw
+        };
+        let check = |objects: &[p::Receipt],
+                     sets: &[a::Protected],
+                     expected: Option<&[u8]>,
+                     now,
+                     raw: &[u8]| {
+            verify_key_readiness(
+                objects,
+                sets,
+                expected,
+                || Ok(now),
+                &metrics,
+                |selected| {
+                    p::verify_get(
+                        raw,
+                        &query,
+                        &namespace,
+                        &selected.fields().object,
+                        &pin,
+                        &metrics,
+                    )
+                },
+            )
+        };
+        let objects = std::slice::from_ref(&original);
+        let sets = std::slice::from_ref(&protected);
+        let good = response(&original, bytes);
+        check(objects, sets, Some(bytes), 110, &good)?;
+        // An omitted key scope still authenticates every retained set's time.
+        check(objects, sets, None, 110, &[])?;
+        assert!(check(objects, sets, None, 1000, &[]).is_err());
+        assert!(check(&[], sets, Some(bytes), 110, &good).is_err());
+        let alias = receipt(namespace, 81, 2)?;
+        assert!(
+            check(
+                &[original.clone(), alias.clone()],
+                sets,
+                Some(bytes),
+                110,
+                &good
+            )
+            .is_err()
+        );
+        assert!(check(objects, &[], Some(bytes), 110, &good).is_err());
+        assert!(check(objects, sets, Some(bytes), 1000, &good).is_err());
+        let mut other = fields.clone();
+        other.members = vec![a::Association::from_receipt(&alias)];
+        let uncovered = protect(&other)?;
+        assert!(check(objects, &[uncovered], Some(bytes), 110, &good).is_err());
+        other.until = 105;
+        other.charge = a::cost(other.units, other.admitted_at, other.until)?;
+        let stale = protect(&other)?;
+        assert!(
+            check(
+                objects,
+                &[protected.clone(), stale],
+                Some(bytes),
+                110,
+                &good
+            )
+            .is_err()
+        );
+        let foreign = receipt([82; 32], 75, 1)?;
+        assert!(check(objects, sets, Some(bytes), 110, &response(&foreign, bytes)).is_err());
+        assert!(
+            check(
+                objects,
+                sets,
+                Some(bytes),
+                110,
+                &response(&original, b"wrong key")
+            )
+            .is_err()
+        );
+        let changed = receipt(namespace, 75, 2)?;
+        assert!(check(objects, sets, Some(bytes), 110, &response(&changed, bytes)).is_err());
+        let mut corrupt = good;
+        corrupt[47 + p::RECEIPT_LEN - 1] ^= 1;
+        assert!(check(objects, sets, Some(bytes), 110, &corrupt).is_err());
+        Ok(())
+    }
     // Pure reconstruction DATA after the caller's certificate checks; these
     // cases grant no public-history, archive-decryption or monetary authority.
     fn fixture_pair() -> w::Pair {

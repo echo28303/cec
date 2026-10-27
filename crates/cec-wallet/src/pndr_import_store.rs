@@ -392,10 +392,11 @@ impl WalletStore {
         }
         // Native ownership, note identity and association were revalidated
         // above. An identical unspent import needs no new private head or remote
-        // publication; changed spent/history/progress data still commits below.
+        // publication. Revisiting a completed prefix must not rewind its
+        // cursor; changed spent/history data and new progress still commit.
         if state.disposition == ImportDisposition::Imported
             && *old == state
-            && progress.reconciled == sequence
+            && sequence <= progress.reconciled
             && batch.retained.is_empty()
             && batch.current.is_empty()
             && batch.removed.is_empty()
@@ -414,6 +415,66 @@ impl WalletStore {
         batch.current(state_key(sequence)?, &state)?;
         batch.current(CurrentIndexKey::new(PROGRESS)?, &progress)?;
         Ok(true)
+    }
+
+    /// Regression over actual already-imported native notes. No note, delivery,
+    /// association or financial authority is created for this check.
+    #[cfg(test)]
+    pub(crate) fn pndr_test_revisit_completed_imports(&mut self) -> Result<usize> {
+        self.ensure_committed()?;
+        let before_progress = encode(&self.pndr_progress()?)?;
+        let progress = self.pndr_progress()?;
+        if progress.reconciled > progress.delivered || progress.delivered > 128 {
+            return Err(WalletError::Artifact);
+        }
+        let before_generation = self.generation();
+        let before_head = self
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?;
+        let mut imports = Vec::new();
+        let mut notes = std::collections::BTreeSet::new();
+        for sequence in 1..=progress.reconciled {
+            let state = self.pndr_delivery_state(sequence)?;
+            if state.disposition != ImportDisposition::Imported {
+                continue;
+            }
+            let nf = state.nullifier.ok_or(WalletError::Artifact)?;
+            let note = self.nam_note(&nf)?.ok_or(WalletError::Artifact)?;
+            let association = self.pndr_association(&nf)?.ok_or(WalletError::Artifact)?;
+            if self.pndr_spent_association(&nf)?.is_some() {
+                continue;
+            }
+            notes.insert(nf);
+            imports.push((sequence, state, note, association));
+        }
+        if notes.len() < 2 || imports.len() < 2 {
+            return Err(WalletError::Request);
+        }
+        // Ordered earlier and later entries expose a cursor oscillation that
+        // a single-note rediscovery cannot detect. This is the actual guarded
+        // store commit boundary used after ordinary authenticated preparation.
+        for (sequence, state, note, association) in &imports {
+            self.pndr_publish_import(
+                *sequence,
+                state.clone(),
+                Some(note.clone()),
+                Some(association.clone()),
+                None,
+            )?;
+            if self.generation() != before_generation
+                || self
+                    .joint_head()?
+                    .selection_hash()
+                    .map_err(|_| WalletError::History)?
+                    != before_head
+                || encode(&self.pndr_progress()?)?.as_slice() != before_progress.as_slice()
+                || self.pndr_delivery_state(*sequence)? != *state
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
+        Ok(imports.len())
     }
 
     /// The entire authenticated sender change set and consumed input retirement

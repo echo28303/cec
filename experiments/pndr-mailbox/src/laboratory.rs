@@ -24,19 +24,25 @@ pub const PRIVATE_S23: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_S25: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
 pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
-pub const PRIVATE_NAM_S06: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01";
-pub const PRIVATE_NAM_S06_SECOND: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02";
+pub const PRIVATE_NAM_S07: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
 pub const PRIVATE_S30: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
 pub const PRIVATE_S29_SECOND: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
 
-pub fn is_nam_s06_root(path: &Path) -> bool {
-    [PRIVATE_NAM_S06, PRIVATE_NAM_S06_SECOND]
-        .iter()
-        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+pub fn is_nam_s07_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(PRIVATE_NAM_S07).as_os_str()
+}
+
+/// Finite fresh-fixture delivery grant selection. Existing signed grants are
+/// never expanded or converted on reopen.
+pub fn delivery_object_allowance(path: &Path) -> u32 {
+    if current_local_root(path).is_some_and(|run| is_nam_s07_root(&run)) {
+        8
+    } else {
+        3
+    }
 }
 
 /// Current fresh local lifecycle allocation; no historical state is admitted.
@@ -52,8 +58,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .into_iter()
     .map(|name| parent.join(name))
     .chain([
-        PathBuf::from(PRIVATE_NAM_S06),
-        PathBuf::from(PRIVATE_NAM_S06_SECOND),
+        PathBuf::from(PRIVATE_NAM_S07),
         PathBuf::from(PRIVATE_S29),
         PathBuf::from(PRIVATE_S29_SECOND),
         PathBuf::from(PRIVATE_S30),
@@ -66,8 +71,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
     path.is_absolute()
         && [
-            PathBuf::from(PRIVATE_NAM_S06),
-            PathBuf::from(PRIVATE_NAM_S06_SECOND),
+            PathBuf::from(PRIVATE_NAM_S07),
             parent.join("run-03"),
             parent.join("run-04"),
             parent.join("capacity-recovery-01/offline"),
@@ -1088,6 +1092,7 @@ fn provision_domain(
 ) -> Result<Original> {
     inside(root)?;
     let current = capacity == v::wire::Capacity::S28LocalV1;
+    let delivery_objects = delivery_object_allowance(root);
     let expanded = capacity != v::wire::Capacity::Legacy;
     need(
         !expanded
@@ -1122,7 +1127,7 @@ fn provision_domain(
                     _ => 640 * 1048576,
                 }
             } else if delivery_only {
-                3 * 65536
+                u64::from(delivery_objects) * 65536
             } else if expanded {
                 if slot == 2 { 1048576 } else { 8 * 1048576 }
             } else {
@@ -1131,7 +1136,7 @@ fn provision_domain(
             max_objects: if current && !delivery_only {
                 if slot == 2 { 128 } else { 4096 }
             } else if delivery_only {
-                3
+                delivery_objects
             } else if expanded {
                 if slot == 2 { 16 } else { 128 }
             } else {
@@ -1151,7 +1156,7 @@ fn provision_domain(
             65536
         },
         max_bytes: if current && delivery_only {
-            3 * 65536
+            u64::from(delivery_objects) * 65536
         } else if current {
             4u64 * 1024 * 1024 * 1024
         } else if expanded {
@@ -1160,7 +1165,7 @@ fn provision_domain(
             1048576
         },
         max_objects: if current && delivery_only {
-            3
+            delivery_objects
         } else if current {
             4096
         } else if expanded {

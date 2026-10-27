@@ -2,10 +2,11 @@
 //! byte conversion; only the fenced coordinator may expose retained bytes.
 use super::*;
 use crate::pndr_send_contact::CheckedReceivingPolicy;
-use crate::wallet_store::pndr_send_store::{RetainedOutput, SendRequestData, SignedOutboxData};
+use crate::wallet_store::pndr_send_store::{
+    RecipientData, RetainedOutput, SendLegData, SendRequestData, SignedOutboxData,
+};
 use cec_crypto::pndr_nd1 as nd1;
 use rand_core::{OsRng, RngCore};
-use sha2::{Digest, Sha256};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -60,6 +61,7 @@ pub(crate) enum PndrBegin {
 struct PlannedOutput {
     opening: cec_nam::note::Opening,
     role: u8,
+    leg: Option<usize>,
     association: cec_nam::private::Association,
 }
 pub(crate) struct PndrProofIntent {
@@ -160,6 +162,7 @@ impl PndrProofIntent {
                 Ok(RetainedOutput {
                     payload,
                     role: output.role,
+                    leg: output.leg,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -206,7 +209,7 @@ impl WalletV2 {
         view: &mut VerifiedIncremental,
         operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
         request: &crate::NamPaymentRequest,
-        recipient: &CheckedReceivingPolicy,
+        recipients: &[CheckedReceivingPolicy],
         sender: &CheckedReceivingPolicy,
         trusted_now: u64,
         memo: &[u8],
@@ -234,7 +237,7 @@ impl WalletV2 {
                 view,
                 command,
                 request,
-                recipient,
+                recipients,
                 sender,
                 trusted_now,
                 memo,
@@ -252,7 +255,7 @@ impl WalletV2 {
         self.pndr_context(view)?;
         let intent = self.store.intent_data(&command)?;
         let inputs = self.pndr_rebuild_nam_inputs(view, &intent)?;
-        self.pndr_nam_proof_intent(view, intent, inputs, &saved, recipient, sender)
+        self.pndr_nam_proof_intent(view, intent, inputs, &saved, recipients, sender)
     }
 
     /// The local IPC identifier is independently generated and durably joined
@@ -273,20 +276,27 @@ impl WalletV2 {
         view: &mut VerifiedIncremental,
         command: Id,
         request: &crate::NamPaymentRequest,
-        recipient: &CheckedReceivingPolicy,
+        recipients: &[CheckedReceivingPolicy],
         sender: &CheckedReceivingPolicy,
         trusted_now: u64,
         memo: &[u8],
     ) -> Result<PndrBegin> {
         let context = self.pndr_context(view)?;
-        if request.amount == 0
+        if request.legs.is_empty()
+            || request.legs.len() > cec_nam::note::OUTPUTS
+            || request.legs.len() != recipients.len()
             || memo.len() > 512
             || request.network != context.network_id
-            || request.receiver.bytes() != recipient.destination()
+            || request.legs.iter().zip(recipients).any(|(leg, recipient)| {
+                leg.amount == 0
+                    || leg.receiver.bytes() != recipient.destination()
+                    || recipient.context().role() != 1
+            })
+            || sender.context().role() != 2
         {
             return Err(WalletError::Request);
         }
-        for policy in [recipient, sender] {
+        for policy in recipients.iter().chain(std::iter::once(sender)) {
             let c = policy.context();
             if c.network() != context.network_id
                 || c.config() != context.config_hash
@@ -297,7 +307,13 @@ impl WalletV2 {
                 return Err(WalletError::Network);
             }
         }
-        if recipient.context().role() != 1 || sender.context().role() != 2 {
+        let mut associations = std::collections::BTreeSet::new();
+        if request
+            .legs
+            .iter()
+            .zip(recipients)
+            .any(|(leg, recipient)| !associations.insert((recipient.root(), leg.asset)))
+        {
             return Err(WalletError::Request);
         }
         let retained = self.store.pndr_send_request(&command)?;
@@ -316,29 +332,38 @@ impl WalletV2 {
         let mut data = SendRequestData {
             command,
             local_command,
-            recipient_policy: recipient.signed_bundle().to_vec(),
+            legs: request
+                .legs
+                .iter()
+                .zip(recipients)
+                .map(|(leg, recipient)| SendLegData {
+                    asset: leg.asset,
+                    amount: leg.amount,
+                    recipient: RecipientData {
+                        policy: recipient.signed_bundle().to_vec(),
+                        key: recipient.delivery_key().to_vec(),
+                        recovery_key: recipient.recovery_key().to_vec(),
+                        context: recipient.context().encode().to_vec(),
+                        until: recipient.valid_until(),
+                        directory: recipient.directory_root(),
+                        arrangement: recipient.arrangement_root(),
+                        receiving_policy: recipient.policy_commitment(),
+                        recovery_locator: recipient.locator(),
+                    },
+                })
+                .collect(),
             sender_policy: sender.signed_bundle().to_vec(),
-            recipient_key: recipient.delivery_key().to_vec(),
             sender_key: sender.delivery_key().to_vec(),
-            recipient_recovery_key: recipient.recovery_key().to_vec(),
             sender_recovery_key: sender.recovery_key().to_vec(),
-            recipient_context: recipient.context().encode().to_vec(),
             change_context: sender.context().encode().to_vec(),
-            asset: request.asset,
-            amount: request.amount,
             changes: Vec::new(),
             memo: memo.to_vec(),
             fee: request.fee,
             checked_at: trusted_now,
-            recipient_until: recipient.valid_until(),
             sender_until: sender.valid_until(),
-            recipient_directory: recipient.directory_root(),
-            recipient_arrangement: recipient.arrangement_root(),
-            recipient_receiving_policy: recipient.policy_commitment(),
             sender_directory: sender.directory_root(),
             sender_arrangement: sender.arrangement_root(),
             sender_receiving_policy: sender.policy_commitment(),
-            recipient_recovery_locator: recipient.locator(),
             sender_recovery_locator: sender.locator(),
             completion_reserve: 32768,
         };
@@ -355,20 +380,42 @@ impl WalletV2 {
         }
         // Exact retained retries above preserve their original signed policy and
         // frames. Fresh creation must re-read current protected floors and time.
-        self.pndr_validate_current_pair(recipient, sender, trusted_now)?;
-        self.refresh_view(view)?;
-        let (draft, inputs, changes) = self.pndr_select_nam(view, command, request)?;
+        self.pndr_validate_current_set(recipients, sender, trusted_now)
+            .inspect_err(|error| {
+                eprintln!("PNDR_PREPARE stage=CONTACT_FLOORS class={error}");
+            })?;
+        self.refresh_view(view).inspect_err(|error| {
+            eprintln!("PNDR_PREPARE stage=FLOOR_VIEW class={error}");
+        })?;
+        let (draft, inputs, changes) =
+            self.pndr_select_nam(view, command, request)
+                .inspect_err(|error| {
+                    eprintln!("PNDR_PREPARE stage=SELECT_ALL_ASSETS class={error}");
+                })?;
         data.changes = changes;
         if self.nam_owner()?.bytes() != sender.destination() {
             return Err(WalletError::Request);
         }
-        self.store.check_joint_selection(draft.selection_hash)?;
-        let intent = self.store.pndr_reserve_send(
-            draft,
-            &data,
-            crate::wallet_store::receipt_parser_max(view.network_descriptor().roster())? as u64,
-        )?;
-        self.pndr_nam_proof_intent(view, intent, inputs, &data, recipient, sender)
+        self.store
+            .check_joint_selection(draft.selection_hash)
+            .inspect_err(|error| {
+                eprintln!("PNDR_PREPARE stage=PRE_RESERVE_HEAD class={error}");
+            })?;
+        let receipt_limit =
+            crate::wallet_store::receipt_parser_max(view.network_descriptor().roster())
+                .inspect_err(|error| {
+                    eprintln!("PNDR_PREPARE stage=RECEIPT_BOUND class={error}");
+                })?;
+        let intent = self
+            .store
+            .pndr_reserve_send(draft, &data, receipt_limit as u64)
+            .inspect_err(|error| {
+                eprintln!("PNDR_PREPARE stage=RESERVE_ALL_INPUTS class={error}");
+            })?;
+        self.pndr_nam_proof_intent(view, intent, inputs, &data, recipients, sender)
+            .inspect_err(|error| {
+                eprintln!("PNDR_PREPARE stage=BUILD_PROOF_INTENT class={error}");
+            })
             .map(PndrBegin::Proof)
     }
 
@@ -397,14 +444,34 @@ impl WalletV2 {
     )> {
         use cec_nam::note::{INPUTS, NATIVE};
         self.pndr_context(view)?;
-        if request.amount == 0
+        if request.legs.is_empty()
+            || request.legs.len() > cec_nam::note::OUTPUTS
+            || request
+                .legs
+                .iter()
+                .any(|l| l.amount == 0 || l.receiver.is_zero())
             || request.network != view.context().network
             || self.store.intent_state(&command)?.is_some()
         {
             return Err(WalletError::Request);
         }
         let mut required = std::collections::BTreeMap::<Id, u128>::new();
-        required.insert(request.asset, u128::from(request.amount));
+        for leg in &request.legs {
+            if leg.asset != NATIVE
+                && !view
+                    .network_descriptor()
+                    .nam_genesis()
+                    .registry()
+                    .tokens()
+                    .contains_key(&leg.asset)
+            {
+                return Err(WalletError::Request);
+            }
+            let value = required.entry(leg.asset).or_default();
+            *value = value
+                .checked_add(u128::from(leg.amount))
+                .ok_or(WalletError::Arithmetic)?;
+        }
         if request.fee > 0 {
             let value = required.entry(NATIVE).or_default();
             *value = value
@@ -461,7 +528,7 @@ impl WalletV2 {
                 ));
             }
         }
-        if selected.len() > INPUTS {
+        if selected.len() > INPUTS || request.legs.len() + changes.len() > cec_nam::note::OUTPUTS {
             return Err(WalletError::Consolidation);
         }
         selected.sort();
@@ -486,8 +553,16 @@ impl WalletV2 {
                 },
                 anchor: view.root(),
                 inputs: selected,
-                receiver: request.receiver.bytes().to_vec(),
-                amount: request.amount,
+                // Reservation metadata commits every leg; no scalar monetary path.
+                receiver: crate::nam_payment_intent_commitment(
+                    request
+                        .legs
+                        .iter()
+                        .map(|l| (l.asset, l.amount, l.receiver.bytes())),
+                    request.fee,
+                )
+                .to_vec(),
+                amount: request.legs.len() as u64,
                 change: 0,
                 change_index: None,
                 sequence: 0,
@@ -555,29 +630,43 @@ impl WalletV2 {
         intent: IntentData,
         inputs: Vec<cec_nam::proof::SpendWitness>,
         saved: &SendRequestData,
-        recipient: &CheckedReceivingPolicy,
+        recipients: &[CheckedReceivingPolicy],
         sender: &CheckedReceivingPolicy,
     ) -> Result<PndrProofIntent> {
         let mut outputs = Vec::new();
         let sender_owner = self.nam_owner()?;
-        for (asset, amount, owner, policy, role) in std::iter::once((
-            saved.asset,
-            saved.amount,
-            cec_nam::note::FieldBytes::new(recipient.destination())
-                .map_err(|_| WalletError::Request)?,
-            recipient,
-            1u8,
-        ))
-        .chain(
-            saved
-                .changes
-                .iter()
-                .map(|(asset, amount)| (*asset, *amount, sender_owner, sender, 2)),
-        ) {
+        if saved.legs.len() != recipients.len() || !saved.matches_intent(&intent)? {
+            return Err(WalletError::Artifact);
+        }
+        for output in saved
+            .legs
+            .iter()
+            .zip(recipients)
+            .enumerate()
+            .map(|(index, (leg, recipient))| {
+                Ok::<_, WalletError>((
+                    leg.asset,
+                    leg.amount,
+                    cec_nam::note::FieldBytes::new(recipient.destination())
+                        .map_err(|_| WalletError::Request)?,
+                    recipient,
+                    1u8,
+                    Some(index),
+                ))
+            })
+            .chain(
+                saved
+                    .changes
+                    .iter()
+                    .map(|(asset, amount)| Ok((*asset, *amount, sender_owner, sender, 2, None))),
+            )
+        {
+            let (asset, amount, owner, policy, role, leg) = output?;
             outputs.push(PlannedOutput {
                 opening: cec_nam::note::Opening::new(asset, amount, owner)
                     .map_err(|_| WalletError::Note)?,
                 role,
+                leg,
                 association: cec_nam::private::Association {
                     recipient: owner.bytes(),
                     delivery_key: nd1::key_id(policy.delivery_key())
@@ -617,7 +706,7 @@ impl WalletV2 {
             .pndr_send_request(&intent.request.id)?
             .ok_or(WalletError::Artifact)?;
         let remaining = request
-            .recipient_until
+            .recipient_until()?
             .min(request.sender_until)
             .checked_sub(trusted_now)
             .filter(|n| *n > 0)
@@ -644,9 +733,30 @@ impl WalletV2 {
             .ok_or(WalletError::Artifact)?;
         if *view.network_descriptor().nam_context() != intent.context
             || intent.genesis != view.genesis_hash()
+            || !request.matches_intent(&intent.request)?
             || self.store.pndr_outbox(&intent.request.id)?.is_some()
         {
             return Err(WalletError::RecoveryGuarded);
+        }
+        let retained = self.store.intent_data(&intent.request.id)?;
+        if retained.inputs != intent.request.inputs
+            || retained.anchor != intent.request.anchor
+            || retained.snapshot != intent.request.snapshot
+            || retained.receiver != intent.request.receiver
+            || retained.amount != intent.request.amount
+            || retained.original != intent.request.original
+            || retained.change != intent.request.change
+            || retained.change_index != intent.request.change_index
+            || retained.sequence != intent.request.sequence
+            || retained.selection_hash != intent.request.selection_hash
+            || retained.witnesses.len() != intent.request.witnesses.len()
+            || retained
+                .witnesses
+                .iter()
+                .zip(&intent.request.witnesses)
+                .any(|(a, b)| a.position != b.position || a.siblings != b.siblings)
+        {
+            return Err(WalletError::Artifact);
         }
         self.pndr_validate_saved_creation(&request, trusted_now)?;
         self.refresh_view(view)?;
@@ -962,21 +1072,27 @@ impl WalletV2 {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        for (scope, directory, arrangement, policy) in [
-            (
-                ProtectedScope::Recipient,
-                request.recipient_directory,
-                request.recipient_arrangement,
-                request.recipient_receiving_policy,
-            ),
-            (
+        for (scope, directory, arrangement, policy) in request
+            .legs
+            .iter()
+            .map(|leg| {
+                (
+                    ProtectedScope::Recipient(leg.recipient.recovery_locator),
+                    leg.recipient.directory,
+                    leg.recipient.arrangement,
+                    leg.recipient.receiving_policy,
+                )
+            })
+            .chain(std::iter::once((
                 ProtectedScope::Sender,
                 request.sender_directory,
                 request.sender_arrangement,
                 request.sender_receiving_policy,
-            ),
-        ] {
-            let enrolled = protection.contact_references(scope);
+            )))
+        {
+            let enrolled = protection
+                .contact_references(scope)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
             if enrolled.directory != directory
                 || enrolled.arrangement != arrangement
                 || enrolled.policy != policy
@@ -996,17 +1112,24 @@ impl WalletV2 {
         }
         let mut expected_frames = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
-            let c = nd1::Context::decode(if row.outputs[i].role == 1 {
-                &request.recipient_context
-            } else {
-                &request.change_context
-            })
-            .map_err(|_| WalletError::Artifact)?;
-            let scope = if row.outputs[i].role == 1 {
-                ProtectedScope::Recipient
-            } else {
-                ProtectedScope::Sender
+            let (raw, scope) = match row.outputs[i].leg {
+                Some(leg) if row.outputs[i].role == 1 => {
+                    let recipient = &request
+                        .legs
+                        .get(leg)
+                        .ok_or(WalletError::Artifact)?
+                        .recipient;
+                    (
+                        &recipient.context,
+                        ProtectedScope::Recipient(recipient.recovery_locator),
+                    )
+                }
+                None if row.outputs[i].role == 2 => {
+                    (&request.change_context, ProtectedScope::Sender)
+                }
+                _ => return Err(WalletError::Artifact),
             };
+            let c = nd1::Context::decode(raw).map_err(|_| WalletError::Artifact)?;
             let bytes = &frame.note;
             let digest: Id = Sha256::digest(bytes).into();
             expected_frames.push((
@@ -1071,18 +1194,22 @@ impl WalletV2 {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
-        for (scope, locator, raw) in [
-            (
-                ProtectedScope::Recipient,
-                request.recipient_recovery_locator,
-                &request.recipient_context,
-            ),
-            (
+        for (scope, locator, raw) in request
+            .legs
+            .iter()
+            .map(|leg| {
+                (
+                    ProtectedScope::Recipient(leg.recipient.recovery_locator),
+                    leg.recipient.recovery_locator,
+                    &leg.recipient.context,
+                )
+            })
+            .chain(std::iter::once((
                 ProtectedScope::Sender,
                 request.sender_recovery_locator,
                 &request.change_context,
-            ),
-        ] {
+            )))
+        {
             let c = nd1::Context::decode(raw).map_err(|_| WalletError::Artifact)?;
             if obligation
                 .nodes
@@ -1115,7 +1242,7 @@ impl WalletV2 {
             .map_err(|_| WalletError::RecoveryGuarded)?;
         if decision.intent() != &escape
             || decision.recorded_at() < request.checked_at
-            || decision.recorded_at() >= request.recipient_until
+            || decision.recorded_at() >= request.recipient_until()?
             || decision.recorded_at() >= request.sender_until
         {
             return Err(WalletError::RecoveryGuarded);
@@ -1137,7 +1264,7 @@ impl WalletV2 {
             escape,
             decision: decision.bytes().to_vec(),
             checked_at: request.checked_at,
-            recipient_until: request.recipient_until,
+            recipient_until: request.recipient_until()?,
             sender_until: request.sender_until,
         })
     }

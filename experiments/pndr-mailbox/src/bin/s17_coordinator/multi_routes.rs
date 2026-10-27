@@ -1,0 +1,690 @@
+//! Multiple independently enrolled delivery routes under one owner writer.
+//!
+//! Requests select only immutable route identifiers installed before provider
+//! startup. Per-command upload journals retain exact associations across retry;
+//! an upload acknowledgement or registration never grants release authority.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) struct RecipientRoute {
+    recipient: RecipientDelivery,
+    uploads: BTreeMap<p::Id, [Upload; 2]>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AggregateRegistration {
+    command: p::Id,
+    children: Vec<(p::Id, p::Id)>,
+}
+
+fn enabled(driver: &Driver) -> bool {
+    driver.replacement.is_none()
+        && l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_nam_s07_root(&root))
+        && driver.sender.pair.capacity == w::Capacity::S28LocalV1
+}
+fn empty() -> Upload {
+    Upload {
+        members: vec![],
+        sets: vec![],
+        receipts: vec![],
+    }
+}
+pub(super) fn route_work(sender: &Path, recipient: &Path, root: &Path) -> bool {
+    let Some(owner) = sender.parent() else {
+        return false;
+    };
+    if !["p", "q", "r"].iter().any(|name| owner == root.join(name)) || sender != owner.join("send")
+    {
+        return false;
+    }
+    let Some(route) = recipient.parent() else {
+        return false;
+    };
+    route.parent() == Some(owner.join("routes").as_path())
+        && recipient == route.join("recv")
+        && route
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.len() == 64
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+}
+
+/// This runs before provider DB ownership begins; only scoped delivery
+/// credentials, never another owner's writer/recovery authority, are copied.
+pub(super) fn initialize(
+    root: &Path,
+    receives: &[PathBuf; 3],
+    changes: &[PathBuf; 3],
+    mut drivers: [&mut Driver; 3],
+) -> Result<()> {
+    l::need(l::is_nam_s07_root(root))?;
+    let peers = drivers
+        .each_ref()
+        .map(|driver| {
+            let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
+            Ok((
+                own.pair.clone(),
+                [own.services[0].clone(), own.services[1].clone()],
+            ))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    for (index, driver) in drivers.iter_mut().enumerate() {
+        let owner = driver.sender.work.parent().ok_or(Error::Denied)?.to_owned();
+        let route_root = owner.join("routes");
+        s26::directory(&route_root)?;
+        driver.route_sender_key =
+            Some(p::hash(&l::read(&changes[index], 65536)?, &driver.sender.m));
+        for (peer, (pair, services)) in peers.iter().enumerate() {
+            let key = l::read(&receives[peer], 65536)?;
+            let locator = p::hash(&key, &driver.sender.m);
+            let route_root = route_root.join(hex_id(&locator));
+            s26::directory(&route_root)?;
+            let work = route_root.join("recv");
+            s26::directory(&work)?;
+            let recipient = RecipientDelivery::from_recovery(
+                pair.clone(),
+                services.clone(),
+                work,
+                driver.sender.clock.clone(),
+                true,
+            )?;
+            let mut enrolled = b"PNDRS17EN\x01".to_vec();
+            l::blob(&mut enrolled, &checked(driver.sender.pair.encode())?)?;
+            l::blob(&mut enrolled, &checked(recipient.pair.encode())?)?;
+            for domain in 0..2 {
+                enrollment(
+                    &mut enrolled,
+                    &recipient.services[domain].catalog,
+                    driver.domains[domain],
+                )?;
+                enrollment(
+                    &mut enrolled,
+                    &driver.sender.services[domain].catalog,
+                    driver.domains[domain],
+                )?;
+            }
+            s26::stable(&route_root.join("enrollment"), &enrolled)?;
+            l::need(
+                driver
+                    .routes
+                    .insert(
+                        locator,
+                        RecipientRoute {
+                            recipient,
+                            uploads: BTreeMap::new(),
+                        },
+                    )
+                    .is_none(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Authenticate the operation's own retained physical associations, plus its
+/// pre-enrolled key. Other senders' notes remain outside this projection.
+fn selected_upload(
+    prefix: &c::VerifiedCatalogPrefix,
+    pin: &p::Pin,
+    work: &Path,
+    command: p::Id,
+    key: p::Id,
+    domain: usize,
+    now: u64,
+) -> Result<Upload> {
+    let mut upload = empty();
+    let keys = prefix
+        .objects()
+        .iter()
+        .filter(|receipt| receipt.fields().digest == key)
+        .collect::<Vec<_>>();
+    l::need(keys.len() == 1)?;
+    upload.members.push(a::Association::from_receipt(keys[0]));
+    let folder = work.join("admitted-delivery").join(hex_id(&command));
+    if folder.try_exists().map_err(|_| Error::StorageUnavailable)? {
+        pndr_mailbox::private_root(&folder)?;
+        let mut count = 0usize;
+        for leaf in std::fs::read_dir(&folder).map_err(|_| Error::StorageUnavailable)? {
+            count += 1;
+            l::need(count <= 2048)?;
+            let leaf = leaf.map_err(|_| Error::StorageUnavailable)?;
+            let name = leaf.file_name().into_string().map_err(|_| Error::Invalid)?;
+            if !name.starts_with(&format!("receipt-{domain}-")) {
+                continue;
+            }
+            let raw = l::read(&leaf.path(), p::RECEIPT_LEN)?;
+            let selected = prefix
+                .objects()
+                .iter()
+                .find(|receipt| receipt.bytes() == raw.as_slice())
+                .ok_or(Error::IntegrityFailure)?;
+            let member = a::Association::from_receipt(selected);
+            if !upload.members.contains(&member) {
+                upload.members.push(member);
+            }
+        }
+    }
+    let mut covered = BTreeSet::new();
+    for protected in prefix.retained_sets() {
+        let fields = protected.fields();
+        if fields
+            .members
+            .iter()
+            .all(|member| upload.members.contains(member))
+        {
+            protected.current_at(now)?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&fields.original_grant);
+            reference[32..].copy_from_slice(&fields.original_request);
+            upload.sets.push(reference);
+            upload
+                .receipts
+                .push((fields.expected_body(pin)?, protected.bytes().to_vec()));
+            for member in &fields.members {
+                covered.insert(member.object);
+            }
+        }
+    }
+    // A crash may leave a newly uploaded object before its protection set. It
+    // stays in the snapshot and must be completed by the exact upload retry.
+    l::need(covered.contains(&upload.members[0].object))?;
+    upload
+        .members
+        .retain(|member| covered.contains(&member.object));
+    Ok(upload)
+}
+
+/// Startup reconstructs native physical associations in the base sender
+/// snapshot, while native_upload holds publications made since that startup.
+/// Routed delivery replaces the base snapshot only for its own command journal;
+/// retain the independently authenticated historical native portion separately.
+fn restored_native_upload(
+    base: &Upload,
+    native: &BTreeSet<(p::Id, u32)>,
+    namespace: &p::Id,
+    pin: &p::Pin,
+    metrics: &Metrics,
+    now: u64,
+) -> Result<Upload> {
+    l::need(base.sets.len() == base.receipts.len())?;
+    let mut upload = empty();
+    for member in &base.members {
+        if native.contains(&(member.digest, member.length)) {
+            if let Some(old) = upload
+                .members
+                .iter()
+                .find(|old| old.object == member.object)
+            {
+                l::need(old == member)?;
+            } else {
+                upload.members.push(member.clone());
+            }
+        }
+    }
+    let mut covered = BTreeSet::new();
+    for (reference, (expected, receipt)) in base.sets.iter().zip(&base.receipts) {
+        let protected = a::Protected::verify_saved_body(receipt, pin, expected, metrics)?;
+        let fields = protected.fields();
+        l::need(fields.namespace == *namespace)?;
+        l::need(
+            reference[..32] == fields.original_grant && reference[32..] == fields.original_request,
+        )?;
+        if fields
+            .members
+            .iter()
+            .all(|member| upload.members.contains(member))
+        {
+            protected.current_at(now)?;
+            upload.sets.push(*reference);
+            upload.receipts.push((expected.clone(), receipt.clone()));
+            covered.extend(fields.members.iter().map(|member| member.object));
+        }
+    }
+    // A signed mixed/uncovered set cannot be truncated to manufacture native
+    // coverage. The ordinary evidence reader still authenticates every member.
+    l::need(
+        upload
+            .members
+            .iter()
+            .all(|member| covered.contains(&member.object)),
+    )?;
+    Ok(upload)
+}
+
+fn routed_native_uploads(driver: &Driver) -> Result<[Upload; 2]> {
+    let mut native = driver.native_upload.clone();
+    let Some(base) = driver.upload.as_ref() else {
+        return Ok(native);
+    };
+    let identities = driver
+        .native_copies
+        .iter()
+        .map(|(_, bytes)| {
+            Ok((
+                p::hash(bytes, &driver.sender.m),
+                u32::try_from(bytes.len()).map_err(|_| Error::Invalid)?,
+            ))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    let now = driver.sender.now()?;
+    let restored = [0, 1]
+        .map(|domain| {
+            restored_native_upload(
+                &base[domain * 2 + 1],
+                &identities,
+                driver.sender.services[domain].catalog.namespace(),
+                driver.sender.services[domain].catalog.pin(),
+                &driver.sender.m,
+                now,
+            )
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    merge_native_uploads(&mut native, &restored)?;
+    Ok(native)
+}
+
+fn with_route<T>(
+    driver: &mut Driver,
+    route_id: p::Id,
+    command: Option<p::Id>,
+    action: impl FnOnce(&mut Driver) -> Result<T>,
+) -> Result<T> {
+    l::need(enabled(driver) && driver.active_route.is_none() && driver.delivery_command.is_none())?;
+    let mut route = driver.routes.remove(&route_id).ok_or(Error::Denied)?;
+    let result = (|| {
+        let mut selected = None;
+        if let Some(command) = command {
+            l::need(command != [0; 32])?;
+            let mut recipient_upload = route.uploads.remove(&command);
+            if recipient_upload.is_none() {
+                recipient_upload = Some(
+                    [0, 1]
+                        .map(|domain| {
+                            let prefix = route.recipient.catalog(domain)?;
+                            selected_upload(
+                                &prefix,
+                                route.recipient.services[domain].catalog.pin(),
+                                &route.recipient.work,
+                                command,
+                                route_id,
+                                domain,
+                                driver.sender.now()?,
+                            )
+                        })
+                        .into_iter()
+                        .collect::<Result<Vec<_>>>()?
+                        .try_into()
+                        .map_err(|_| Error::Invalid)?,
+                );
+            }
+            let mut sender_upload = driver.route_sender_uploads.remove(&command);
+            if sender_upload.is_none() {
+                let key = driver.route_sender_key.ok_or(Error::Denied)?;
+                sender_upload = Some(
+                    [0, 1]
+                        .map(|domain| {
+                            let prefix = driver.sender.catalog(domain)?;
+                            selected_upload(
+                                &prefix,
+                                driver.sender.services[domain].catalog.pin(),
+                                &driver.sender.work,
+                                command,
+                                key,
+                                domain,
+                                driver.sender.now()?,
+                            )
+                        })
+                        .into_iter()
+                        .collect::<Result<Vec<_>>>()?
+                        .try_into()
+                        .map_err(|_| Error::Invalid)?,
+                );
+            }
+            let recipients = recipient_upload.ok_or(Error::Denied)?;
+            let senders = sender_upload.ok_or(Error::Denied)?;
+            selected = Some([
+                recipients[0].clone(),
+                senders[0].clone(),
+                recipients[1].clone(),
+                senders[1].clone(),
+            ]);
+        }
+        // Keep restored native associations out of the command upload journal:
+        // its stable protection-batch IDs must not depend on history length.
+        let routed_native = routed_native_uploads(driver)?;
+        std::mem::swap(&mut driver.recipient, &mut route.recipient);
+        let previous_native = std::mem::replace(&mut driver.native_upload, routed_native);
+        let previous = if command.is_some() {
+            std::mem::replace(&mut driver.upload, selected)
+        } else {
+            None
+        };
+        driver.active_route = Some(route_id);
+        driver.delivery_command = command;
+        let result = action(driver);
+        // Supported route actions upload delivery data, read evidence or check
+        // funding; none publishes native state. Retain the original global set.
+        driver.native_upload = previous_native;
+        driver.active_route = None;
+        driver.delivery_command = None;
+        if let Some(command) = command {
+            if let Some(current) = std::mem::replace(&mut driver.upload, previous) {
+                route
+                    .uploads
+                    .insert(command, [current[0].clone(), current[2].clone()]);
+                driver
+                    .route_sender_uploads
+                    .insert(command, [current[1].clone(), current[3].clone()]);
+            }
+        }
+        std::mem::swap(&mut driver.recipient, &mut route.recipient);
+        result
+    })();
+    driver.routes.insert(route_id, route);
+    result
+}
+
+pub(super) fn handle(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
+    l::need(enabled(driver))?;
+    let mut request = l::Cursor::new(body);
+    let route = request.array()?;
+    let operation = request.byte()?;
+    l::need(matches!(operation, 21 | 34 | 35))?;
+    let command = if matches!(operation, 21 | 34) {
+        Some(request.array()?)
+    } else {
+        None
+    };
+    let remaining = request.take(
+        body.len()
+            .checked_sub(33 + if command.is_some() { 32 } else { 0 })
+            .ok_or(Error::Invalid)?,
+    )?;
+    request.end()?;
+    with_route(driver, route, command, |driver| {
+        driver.handle_inner(operation, remaining)
+    })
+}
+fn parse_registration(body: &[u8]) -> Result<(p::Id, AggregateRegistration)> {
+    let mut request = l::Cursor::new(body);
+    let global = request.array()?;
+    let command = request.array()?;
+    let count = usize::from(u16::from_be_bytes(request.array()?));
+    l::need(global != [0; 32] && command != [0; 32] && (1..=7).contains(&count))?;
+    let mut children = Vec::with_capacity(count);
+    for _ in 0..count {
+        let route = request.array()?;
+        let child = request.array()?;
+        l::need(
+            route != [0; 32]
+                && child != [0; 32]
+                && children
+                    .last()
+                    .is_none_or(|(previous, _)| previous < &route),
+        )?;
+        children.push((route, child));
+    }
+    request.end()?;
+    Ok((global, AggregateRegistration { command, children }))
+}
+pub(super) fn register(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
+    l::need(enabled(driver))?;
+    let (global, registration) = parse_registration(body)?;
+    l::need(
+        registration
+            .children
+            .iter()
+            .all(|(route, _)| driver.routes.contains_key(route)),
+    )?;
+    if let Some(previous) = driver.aggregate_routes.get(&global) {
+        l::need(previous == &registration)?;
+    } else {
+        // The current selected proof bounds operation outputs; this is only an
+        // ephemeral exact-operation lookup, never a durable validation token.
+        l::need(driver.aggregate_routes.len() < w::S28Local::MAX_PUBLICATIONS)?;
+        driver.aggregate_routes.insert(global, registration);
+    }
+    Ok(b"PNDRNAMROUTES\x01".to_vec())
+}
+pub(super) fn coverage(
+    driver: &mut Driver,
+    global: p::Id,
+    command: p::Id,
+    until: u64,
+) -> Result<p::Id> {
+    if !enabled(driver) {
+        return driver.coverage_digest(global, until);
+    }
+    let registration = driver
+        .aggregate_routes
+        .get(&global)
+        .cloned()
+        .ok_or(Error::Denied)?;
+    l::need(registration.command == command)?;
+    let mut bytes = b"PNDR-NAM-MULTI-COVERAGE\x01".to_vec();
+    bytes.extend(global);
+    for (route, child) in registration.children {
+        let coverage = with_route(driver, route, Some(registration.command), |driver| {
+            driver.coverage_digest(child, until)
+        })?;
+        bytes.extend(route);
+        bytes.extend(child);
+        bytes.extend(coverage);
+    }
+    Ok(p::hash(&bytes, &driver.sender.m))
+}
+pub(super) fn check_command_directories(root: &Path) -> Result<()> {
+    let mut count = 0usize;
+    for command in std::fs::read_dir(root).map_err(|_| Error::StorageUnavailable)? {
+        count += 1;
+        l::need(count <= w::S28Local::MAX_PUBLICATIONS)?;
+        let command = command.map_err(|_| Error::StorageUnavailable)?;
+        let name = command
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::Invalid)?;
+        // The ordinary pre-enrolled key may retain root-level files from its
+        // original setup. Command records are strictly named private dirs.
+        if name.len() == 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            pndr_mailbox::private_root(&command.path())?;
+            let mut leaves = 0usize;
+            for leaf in std::fs::read_dir(command.path()).map_err(|_| Error::StorageUnavailable)? {
+                leaves += 1;
+                l::need(leaves <= 2048)?;
+                let leaf = leaf.map_err(|_| Error::StorageUnavailable)?;
+                let metadata = leaf.metadata().map_err(|_| Error::StorageUnavailable)?;
+                l::need(
+                    metadata.is_file()
+                        && !leaf
+                            .file_type()
+                            .map_err(|_| Error::StorageUnavailable)?
+                            .is_symlink(),
+                )?;
+            }
+        } else {
+            l::need(
+                command
+                    .file_type()
+                    .map_err(|_| Error::StorageUnavailable)?
+                    .is_file(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn aggregate_registration_is_strict_and_route_order_binds() -> Result<()> {
+        let body = |routes: &[(p::Id, p::Id)]| {
+            let mut bytes = [1; 32].to_vec();
+            bytes.extend([2; 32]);
+            bytes.extend((routes.len() as u16).to_be_bytes());
+            for (route, child) in routes {
+                bytes.extend(route);
+                bytes.extend(child);
+            }
+            bytes
+        };
+        assert!(parse_registration(&body(&[([3; 32], [4; 32]), ([5; 32], [6; 32])])).is_ok());
+        assert!(parse_registration(&body(&[])).is_err());
+        assert!(parse_registration(&body(&[([3; 32], [4; 32]), ([3; 32], [6; 32])])).is_err());
+        assert!(parse_registration(&body(&[([5; 32], [4; 32]), ([3; 32], [6; 32])])).is_err());
+        let mut changed = body(&[([3; 32], [4; 32])]);
+        changed.push(0);
+        assert!(parse_registration(&changed).is_err());
+        Ok(())
+    }
+    #[test]
+    fn restarted_sender_routes_preserve_native_history_without_cross_scope_or_duplicates()
+    -> Result<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let metrics = Metrics::default();
+        let key = SigningKey::from_bytes(&[81; 32]);
+        let pin = p::Pin::new([82; 32], key.verifying_key().to_bytes(), &metrics)?;
+        let namespace = [83; 32];
+        let member = |object: u8, bytes: &[u8]| a::Association {
+            object: [object; 32],
+            length: bytes.len() as u32,
+            digest: p::hash(bytes, &metrics),
+            grant: [84; 32],
+            generation: 1,
+            request: [object; 32],
+        };
+        let protected = |namespace: p::Id,
+                         mut members: Vec<a::Association>,
+                         marker: u8|
+         -> Result<([u8; 64], (Vec<u8>, Vec<u8>))> {
+            members.sort_by_key(|member| member.object);
+            let units = a::set_units(&members)?;
+            let fields = a::ProtectedFields {
+                namespace,
+                account: [85; 32],
+                policy: [86; 32],
+                original_grant: [marker; 32],
+                original_request: [marker + 1; 32],
+                operation_grant: [marker; 32],
+                operation_request: [marker + 1; 32],
+                previous: [0; 32],
+                generation: 1,
+                admitted_at: 100,
+                recorded_at: 100,
+                until: 1000,
+                charge: a::cost(units, 100, 1000)?,
+                units,
+                step: 0,
+                members,
+            };
+            let expected = fields.expected_body(&pin)?;
+            let mut message = b"CEC-PNDR-S10-AUTH\x01".to_vec();
+            message.push(3);
+            message.extend((expected.len() as u32).to_be_bytes());
+            message.extend(&expected);
+            let mut receipt = expected.clone();
+            receipt.extend(key.sign(&message).to_bytes());
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&fields.original_grant);
+            reference[32..].copy_from_slice(&fields.original_request);
+            Ok((reference, (expected, receipt)))
+        };
+        let old = member(1, b"restored native archive");
+        let alias = member(2, b"restored native archive");
+        let new = member(3, b"native archive since startup");
+        let unrelated = member(4, b"another sender command note");
+        let current_key = member(5, b"current sender recovery key");
+        let current_change = member(6, b"current command change");
+        let old_set = protected(namespace, vec![old.clone(), alias.clone()], 90)?;
+        let unrelated_set = protected(namespace, vec![unrelated.clone()], 92)?;
+        let new_set = protected(namespace, vec![new.clone()], 94)?;
+        let base = Upload {
+            members: vec![old.clone(), alias.clone(), unrelated.clone()],
+            sets: vec![old_set.0, unrelated_set.0],
+            receipts: vec![old_set.1.clone(), unrelated_set.1.clone()],
+        };
+        let native = BTreeSet::from([(old.digest, old.length), (new.digest, new.length)]);
+        let restored = restored_native_upload(&base, &native, &namespace, &pin, &metrics, 110)?;
+        l::need(
+            restored.members == vec![old.clone(), alias.clone()]
+                && restored.sets == vec![old_set.0],
+        )?;
+        // Existing in-process native associations may overlap the startup view.
+        // Merging keeps every physical alias exactly once and both set receipts.
+        let current = Upload {
+            members: vec![old.clone(), alias.clone(), new.clone()],
+            sets: vec![old_set.0, new_set.0],
+            receipts: vec![old_set.1.clone(), new_set.1.clone()],
+        };
+        let mut merged = [current.clone(), current];
+        merge_native_uploads(&mut merged, &[restored.clone(), restored])?;
+        for upload in &merged {
+            l::need(
+                upload.members == vec![old.clone(), alias.clone(), new.clone()]
+                    && upload.sets == vec![old_set.0, new_set.0],
+            )?;
+            let evidence = [current_key.clone(), current_change.clone()]
+                .into_iter()
+                .chain(upload.members.iter().cloned())
+                .collect::<Vec<_>>();
+            l::need(
+                evidence.len() == 5
+                    && evidence
+                        .iter()
+                        .map(|member| member.object)
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        == 5
+                    && !evidence.contains(&unrelated),
+            )?;
+        }
+        // A correctly signed foreign namespace cannot supply sender history.
+        let foreign = protected([99; 32], vec![old.clone(), alias.clone()], 96)?;
+        let foreign_base = Upload {
+            members: vec![old.clone(), alias.clone()],
+            sets: vec![foreign.0],
+            receipts: vec![foreign.1],
+        };
+        l::need(
+            restored_native_upload(&foreign_base, &native, &namespace, &pin, &metrics, 110)
+                .is_err(),
+        )?;
+        let mut missing = base.clone();
+        missing.sets.remove(0);
+        missing.receipts.remove(0);
+        l::need(
+            restored_native_upload(&missing, &native, &namespace, &pin, &metrics, 110).is_err(),
+        )?;
+        let mut corrupt = base.clone();
+        *corrupt.receipts[0].1.last_mut().ok_or(Error::Invalid)? ^= 1;
+        l::need(
+            restored_native_upload(&corrupt, &native, &namespace, &pin, &metrics, 110).is_err(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_route_work_requires_exact_enrolled_owner_root() {
+        let root = Path::new(l::PRIVATE_NAM_S07);
+        let sender = root.join("p/send");
+        let good = root.join("p/routes").join("ab".repeat(32)).join("recv");
+        assert!(route_work(&sender, &good, root));
+        assert!(!route_work(&root.join("q/send"), &good, root));
+        assert!(!route_work(
+            &sender,
+            &root.join("p/routes/arbitrary/recv"),
+            root
+        ));
+    }
+}

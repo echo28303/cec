@@ -12,6 +12,7 @@ mod closure_snapshot;
 mod controls;
 pub(super) mod current_local;
 mod delivery;
+mod multi_routes;
 #[cfg(test)]
 mod native_batch_tests;
 #[cfg(test)]
@@ -98,6 +99,12 @@ struct Driver {
     recipient: RecipientDelivery,
     // Scoped receiving credentials prepared before provider DB ownership begins.
     own_receive: Option<RecipientDelivery>,
+    routes: std::collections::BTreeMap<p::Id, multi_routes::RecipientRoute>,
+    route_sender_uploads: std::collections::BTreeMap<p::Id, [Upload; 2]>,
+    route_sender_key: Option<p::Id>,
+    aggregate_routes: std::collections::BTreeMap<p::Id, multi_routes::AggregateRegistration>,
+    active_route: Option<p::Id>,
+    delivery_command: Option<p::Id>,
     domains: [p::Id; 2],
     children: Vec<Child>,
     child_receipt_root: PathBuf,
@@ -480,7 +487,7 @@ fn parse_upload_objects(
         l::need(
             scope < 2
                 && slot
-                    < if scope == 0 {
+                    < if scope == 0 && !expanded {
                         3
                     } else {
                         capacity.max_members()
@@ -807,6 +814,12 @@ fn assemble_driver_with_endpoints(
         sender,
         recipient,
         own_receive: None,
+        routes: Default::default(),
+        route_sender_uploads: Default::default(),
+        route_sender_key: None,
+        aggregate_routes: Default::default(),
+        active_route: None,
+        delivery_command: None,
         domains,
         children: vec![],
         child_receipt_root: root.to_path_buf(),
@@ -2164,12 +2177,30 @@ impl Driver {
                 };
                 // Admission IDs are stable across partial repair and exact retry.
                 // Missing objects never shift the slots of existing objects.
-                let dir = work.join("admitted-delivery");
-                self.sender.private_dir(&dir)?;
+                let parent = work.join("admitted-delivery");
+                self.sender.private_dir(&parent)?;
+                let dir = if let Some(command) = self.delivery_command {
+                    let selected = parent.join(hex_id(&command));
+                    self.sender.private_dir(&selected)?;
+                    selected
+                } else {
+                    parent
+                };
                 let index = domain * 2 + scope;
                 let mut upload = self.upload.as_ref().ok_or(Error::MissingObject)?[index].clone();
                 let mut new = Vec::new();
                 for (slot, bytes) in &objects[scope] {
+                    // A command snapshot may reuse its exact pre-enrolled key or
+                    // already retained frame. Physical aliases outside this
+                    // authenticated snapshot remain separately checked.
+                    if self.delivery_command.is_some()
+                        && upload.members.iter().any(|member| {
+                            member.digest == p::hash(bytes, &self.sender.m)
+                                && member.length as usize == bytes.len()
+                        })
+                    {
+                        continue;
+                    }
                     if self.skip_upload.is_some_and(|(selected_scope, digest)| {
                         selected_scope as usize == scope && p::hash(bytes, &self.sender.m) == digest
                     }) {
@@ -2537,12 +2568,12 @@ impl Driver {
         // fresh coverage and the durable, writer-fenced ESCAPE decision; it adds
         // no object/receipt/publication obligation for this hook to retain.
         // Unknown operations retain by default.
-        let retention = if result.is_ok() && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37)
-        {
-            s30::retain_live_associations(self)
-        } else {
-            Ok(())
-        };
+        let retention =
+            if result.is_ok() && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37 | 45 | 46) {
+                s30::retain_live_associations(self)
+            } else {
+                Ok(())
+            };
         let hook_ms = started.elapsed().as_millis();
         let started = Instant::now();
         let inventory: Result<()> = (|| {
@@ -2616,6 +2647,8 @@ impl Driver {
             return Err(Error::Denied);
         }
         match op {
+            45 => multi_routes::handle(self, body),
+            46 => multi_routes::register(self, body),
             // The existing upload-only ACK is not protection evidence. S25
             // still independently challenges all scopes before release; other
             // callers retain their original dispatch and authorization gates.
@@ -2675,9 +2708,9 @@ impl Driver {
                     eprintln!("S17_ESCAPE_STAGE=1");
                     Error::Invalid
                 })?;
-                let coverage = self
-                    .coverage_digest(intent.obligation, intent.until)
-                    .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=2"))?;
+                let coverage =
+                    multi_routes::coverage(self, intent.obligation, intent.command, intent.until)
+                        .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=2"))?;
                 if coverage != intent.coverage {
                     eprintln!("S17_ESCAPE_STAGE=3");
                     return Err(Error::ImmutableConflict);
@@ -2736,7 +2769,7 @@ impl Driver {
             19 => self.draft(body, false),
             20 => self.commit(body),
             44 if l::current_local_root(&self.sender.work)
-                .is_some_and(|root| l::is_nam_s06_root(&root)) =>
+                .is_some_and(|root| l::is_nam_s07_root(&root)) =>
             {
                 current_local::own_receive_evidence(self, body)
             }

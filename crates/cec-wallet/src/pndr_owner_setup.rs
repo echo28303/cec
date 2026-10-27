@@ -362,7 +362,6 @@ fn protection_context(
         &settings.writer_context,
         &settings.original,
         &settings.recovery_backend,
-        &settings.recipient_key_cipher,
         &settings.sender_key_cipher,
         &settings.discovery_original,
         &settings.discovery_key_cipher,
@@ -372,6 +371,12 @@ fn protection_context(
         &settings.provider_worker,
     ] {
         put_pin(&mut raw, pin)?;
+    }
+    raw.extend((settings.recipients.len() as u16).to_be_bytes());
+    for (route, recipient) in &settings.recipients {
+        raw.extend(route.as_bytes());
+        put_pin(&mut raw, &recipient.enrollment)?;
+        put_pin(&mut raw, &recipient.key_cipher)?;
     }
     Ok(Sha256::digest(&raw).into())
 }
@@ -746,7 +751,7 @@ pub fn protect_wallet(
             .map_err(|_| WalletError::Artifact)?,
     );
     let enrollment = mapped(settings.enrollment.private_bytes(16384))?;
-    let (pair, _, change_refs) = mapped(protection::enrollment_context(&enrollment))?;
+    let (pair, outgoing_refs, change_refs) = mapped(protection::enrollment_context(&enrollment))?;
     let receive_enrollment = mapped(settings.receive_enrollment.private_bytes(16384))?;
     let (receive_sender, recv_refs, _) =
         mapped(protection::enrollment_context(&receive_enrollment))?;
@@ -778,7 +783,39 @@ pub fn protect_wallet(
         pndr_recovery::verify_s28_endpoint_authority(&settings.endpoint_root.join("c.sock"))?;
     }
     let receive = read(&root.join("receive-key.cipher"), 65536)?;
-    let outgoing_receive = mapped(settings.recipient_key_cipher.private_bytes(65536))?;
+    let mut outgoing_receive = None;
+    let mut recipients = std::collections::BTreeMap::new();
+    if settings.recipients.len() > cec_nam::note::OUTPUTS {
+        return Err(WalletError::Limit);
+    }
+    for (route, recipient) in &settings.recipients {
+        let locator: cec_core::Id = hex::decode(route)
+            .map_err(|_| WalletError::Artifact)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let key = mapped(recipient.key_cipher.private_bytes(65536))?;
+        let enrolled = mapped(recipient.enrollment.private_bytes(16384))?;
+        let (selected, refs, sender_refs) = mapped(protection::enrollment_context(&enrolled))?;
+        if locator == [0; 32]
+            || hex::encode(locator) != *route
+            || <cec_core::Id>::from(Sha256::digest(key.as_slice())) != locator
+            || selected != pair
+            || sender_refs != change_refs
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if refs == outgoing_refs {
+            outgoing_receive = Some(key);
+        }
+        recipients.insert(
+            locator,
+            crate::pndr_owner_services::RecipientServiceConfig {
+                enrollment: recipient.enrollment.path.clone(),
+                key_cipher: recipient.key_cipher.path.clone(),
+            },
+        );
+    }
+    let outgoing_receive = outgoing_receive.ok_or(WalletError::RecoveryGuarded)?;
     let change = mapped(settings.sender_key_cipher.private_bytes(65536))?;
     mapped(settings.writer_context.private_bytes(40))?;
     mapped(settings.recovery_backend.private_bytes(16384))?;
@@ -820,7 +857,7 @@ pub fn protect_wallet(
             endpoint_root: endpoint.clone(),
             writer_context: settings.writer_context.path,
             clock: settings.clock,
-            recipient_key_cipher: settings.recipient_key_cipher.path,
+            recipients,
             sender_key_cipher: settings.sender_key_cipher.path,
             discovery_original: settings.discovery_original.path,
             discovery_key_cipher: settings.discovery_key_cipher.path,

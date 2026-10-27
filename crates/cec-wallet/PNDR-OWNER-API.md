@@ -9,7 +9,7 @@ qualification results or network activation.
 ## Open an enrolled owner
 
 Use [`OwnerRuntimeHandle::start_file` or `start`](src/pndr_owner_runtime.rs) with
-`OwnerRuntimeConfig`, schema `cec-pndr-owner-runtime-v2`. Configuration selects an
+`OwnerRuntimeConfig`, schema `cec-pndr-owner-runtime-v3`. Configuration selects an
 already enrolled wallet/keyring, expected native network/configuration/profile/
 genesis identities, the canonical `profile_directory` with independently selected
 `initialization-trust.json`, current `nam-parameters.bin`, `nam-verifier.bin` and
@@ -19,9 +19,13 @@ transport selection. `own_contact_root_hex` identifies receiving/request
 authority; `own_change_root_hex` selects the separately enrolled internal change
 arrangement. `services.receive_enrollment` pins the distinct
 `endpoint_root/own-receive-enrollment`; incoming discovery uses its protected own
-receive original/key material. The onward enrollment and recipient key continue
-to select the next recipient. Neither can be substituted for the other.
-Payment commands do not accept provider configuration or keys.
+receive original/key material. `services.recipients` maps each selected recovery-locator hex to its independently
+pinned `{ enrollment, key_cipher }` outgoing route. The enrollment and key must
+match that recipient's authenticated receiving policy. Several legs can use the
+same route; distinct scopes retain their own protected memberships. Own receiving,
+internal change and outgoing routes have separate purposes. Payment commands do
+not accept provider configuration or keys. Removed scalar recipient configuration
+and predecessor schemas refuse without conversion.
 
 The internal [`OwnerHandoff`](src/pndr_owner_handoff.rs) composition consumes an
 already owned wallet and verified view before a service-pair transition. It
@@ -106,21 +110,38 @@ the callable DTOs.
    `Contact` reads the current checked receiving arrangement. A label or
    directory answer does not grant trust; a different root needs a new explicit
    trust decision. Monotonic authenticated history floors remain enforced.
-2. Call `contact_payment(Quote { root_hex, asset_hex, amount, fee, memo, request_id })`.
-   `asset_hex` is the complete authenticated 32-byte asset identity in lowercase
-   hex; native CEC is all zeroes. `amount` and `fee` are canonical decimal atomic
-   strings in JSON, positive-u64 amount and zero-or-positive-u64 CEC fee. Show
-   asset, recipient, amount, separately offered CEC fee, memo and expiry for
-   confirmation. There is no cross-asset `total_debit`. The quote binds the
-   current network/configuration/profile/genesis and exact receiving arrangement;
-   its normal validity is at most 300 seconds and may expire earlier with the
-   contact or request. Confirm authorizes that exact fee, with no escalation.
+2. Call `contact_payment(Quote { legs, fee, memo, request_id })`, where each
+   ordered `PaymentLeg` is `{ root_hex, asset_hex, amount }`. `asset_hex` is the
+   complete admitted 32-byte asset identity in lowercase hex; native CEC is all
+   zeroes. Amounts and the common fee use canonical decimal atomic strings in
+   JSON, positive-u64 note amounts and a zero-or-positive-u64 CEC fee. Exact
+   duplicate `(root_hex, asset_hex)` legs refuse before approval; order is retained.
+   Show every recipient/asset/amount, `Quote::debits()` per-asset totals, the one
+   CEC fee, memo and expiry. Totals add the fee only to CEC. The quote binds the
+   complete ordered list, each selected bundle/policy/generation, sender change
+   policy, and network/configuration/profile/genesis. Normal validity is at most
+   300 seconds and expires earlier with any applicable policy or signed request.
+   A signed request is supported only with one leg. Confirm authorizes the exact
+   list and fee. A one-recipient payment uses this same collection interface.
 3. Generate one stable ID using `new_contact_command_id`, then call
    `retain_contact_confirmation` with that ID and exact quote before delivery.
    Keep the returned `RetainedCommand` association across client restarts.
 4. Call `deliver_or_query_contact_payment`. `Accepted` means retained/queued
    work. Query the original retained command until an actual observation is
    available. Reusing an ID with changed quote/payload refuses.
+
+One proof and one transaction carry the ordered recipient outputs followed by
+per-asset sender changes. Retained output records include their approved leg
+association; indices and append positions become authoritative only through
+authenticated settlement. Every real output and required recovery dependency
+must have both selected provider copies before release. A missing later output
+holds the complete payment; continuation retains the original candidate and
+frames. Sender completion validates all changes before one private-state batch
+retires inputs and installs change. Recipient discovery/import remains independent:
+one recipient can stay offline while another imports after settlement. Incoming
+activity exposes one authorized owned leg, with no sibling private material or
+invented sender/request identity. Outgoing activity retains the sender's complete
+approved list; shared finality does not assert remote retrieval.
 
 The client keeps delivery-association DATA; encrypted wallet state remains the
 payment authority. Reopen the same client state and load the retained request
@@ -131,6 +152,49 @@ IPC dispatch: a local failure may leave an attempted command that never reached
 the actor. `Unknown` does not prove non-admission. Preserve that retained command
 for explicit reconciliation; the helper supplies no autonomous resend, new ID,
 replacement payment or refund.
+
+The maintained isolated native adapter is `scripts/nam-payments.py`. After
+building the affected current owner/worker targets, `prepare --roles PATH`
+publishes the exact executable selections and initializes fresh synthetic S07
+identities at `.local/CEC-NAM/S07/run-03`; `run` executes M and O through this
+owner API. Its explicit `resume` uses the same original operation and captured
+history, and skips native restart once final settlement/history are retained.
+After M's capture, it pauses native checkpoint production during receipt-only
+completion, then restarts the same retained native state before O.
+Receipt observation uses each owner's incoming namespace. Authenticated history
+advancement completes sender change from the retained outbox; it does not need
+to rediscover those change notes as incoming payments.
+The adapter passes its existing receipt-observer deadline through `start_until`,
+captured before startup and shared by import and duplicate discovery. The
+runtime's no-parent fallback and individual transport limits remain unchanged.
+`phase --phase NAME --height N` is a bounded diagnostic/receipt entry point;
+it does not replace a retained payment. Keep role metadata, captures and private
+state outside Git. This driver requires explicit isolated development admission
+and grants no public admission or successor-slice authority.
+
+An unfinished setup command retains its original worker and context pins.
+Changing a worker does not authorize rewriting that command or resetting its
+wallet. A diagnosed setup failure before monetary admission may instead use a
+separately initialized fresh fixture while retaining the failed state. Monetary
+continuation always keeps its original state and exact accepted command.
+
+For a diagnosed owner-code correction, the adapter's explicit
+`resume --owner-build BUILD_ID` selects one source-bound immutable owner
+executable. Its provenance must bind the original runtime and native manifest.
+All enrolled service and cryptographic worker pins remain unchanged. The
+controller verifies the selected build in memory before launch; a retained
+selection record is audit data, never financial or validation authority.
+An archive codec change also requires a matched verifier before enrollment:
+the verifier identity belongs to durable publication authority and cannot be
+substituted through owner selection or edited setup pins.
+
+A diagnosed coordinator-server repair can use the separate
+`resume --provider-daemon-build BUILD_ID` selection. It accepts one published
+provider role bound to the original runtime, native manifest and retained
+provider plan. It changes only the daemon launch; the original owner-side
+`provider_worker` client, enrolled verifier, archive worker, keys and grants stay
+pinned. The selected daemon runs the exact retained plan and stores. Its audit
+selection record grants no monetary or verification authority.
 
 After an authenticated query establishes that the original approval was accepted,
 an owner may explicitly call `continue_original_contact_payment(&retained)` once
@@ -149,9 +213,12 @@ Prepared inputs remain reserved and are reconstructed exactly. A recorded proof
 dispatch without a reconciled outbox refuses another proof. A retained outbox
 continues only its exact candidate bytes; a verified completed payment queues no
 new work. Querying alone never resumes a payment after an actor restart.
-At each signing or sealing validation boundary, the recipient and sender contact
-floors use the same captured time and commit together, with both retained
-observations. A refusal for either policy selects neither update.
+At each signing or sealing boundary, all distinct recipient and sender contact
+floors use one captured time. Every prospective row prepares before the existing
+atomic batch commits; a later invalid policy leaves the entire batch unchanged.
+Funding aggregates all legs by asset and reserves the complete eligible input
+set once. Input/output limits include fee inputs and every change; oversized or
+underfunded requests refuse without splitting or partial reservations.
 
 Native checks may finish after the bounded IPC wait. While the owner is idle,
 the next identical Status or outgoing Query can retrieve one completed,
@@ -168,7 +235,7 @@ waits, validation, or the restrictions on reusing a late observation.
 
 An identical Contact read or Quote request can also retrieve one previously
 undelivered result while the owner remains idle. Contact matches the exact root;
-Quote matches the root, asset, amount, offered fee, memo and request association and retains its
+Quote matches the complete ordered leg list, offered fee, memo and request association and retains its
 original quote bytes and expiry. These informational results do not establish
 freshness or spending authority; Confirm still checks current policy and the
 quote's expiry before admission. VerifyContact and Confirm are not cached or

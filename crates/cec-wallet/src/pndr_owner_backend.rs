@@ -280,9 +280,11 @@ mod projection_tests {
             command_id: Some("11".repeat(16)),
             sender_identity: api::SenderIdentity::Unverified,
             transaction_id_hex: Some("22".repeat(32)),
-            root_hex: "33".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 5,
+            legs: vec![api::PaymentLeg {
+                root_hex: "33".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: 5,
+            }],
             fee: Some(7),
             request_id: None,
             financial: api::FinancialState::VerifiedFinal,
@@ -683,9 +685,11 @@ impl PndrOwnerBackend {
             command_id: None,
             sender_identity: api::SenderIdentity::Unverified,
             transaction_id_hex: Some(hex::encode(note.origin)),
-            root_hex: hex::encode(self.contact.own_root),
-            asset_hex: hex::encode(opening.asset),
-            amount: opening.amount,
+            legs: vec![api::PaymentLeg {
+                root_hex: hex::encode(self.contact.own_root),
+                asset_hex: hex::encode(opening.asset),
+                amount: opening.amount,
+            }],
             fee: None,
             // The selected final NAM payload contains no request reference.
             // Equal value/asset never manufactures a paid-request association.
@@ -996,9 +1000,7 @@ impl PndrOwnerBackend {
                         )
                     }
                     Command::Quote {
-                        root_hex,
-                        asset_hex,
-                        amount,
+                        legs,
                         fee,
                         memo,
                         request_id,
@@ -1009,9 +1011,7 @@ impl PndrOwnerBackend {
                         let quote = self.contact.quote(
                             &mut self.wallet,
                             &self.view,
-                            &root_hex,
-                            full_id(&asset_hex)?,
-                            amount,
+                            &legs,
                             fee,
                             &memo,
                             request_id,
@@ -1232,7 +1232,13 @@ impl PndrOwnerBackend {
         let mut parts = Vec::new();
         for (output, retained) in outbox.outputs.iter().enumerate() {
             let (selected, key) = match retained.role {
-                1 => (&request.recipient_context, &request.recipient_key),
+                1 => {
+                    let leg = retained
+                        .leg
+                        .and_then(|index| request.legs.get(index))
+                        .ok_or(WalletError::Artifact)?;
+                    (&leg.recipient.context, &leg.recipient.key)
+                }
                 2 => (&request.change_context, &request.sender_key),
                 _ => return Err(WalletError::Artifact),
             };
@@ -1491,7 +1497,11 @@ impl Backend for PndrOwnerBackend {
                     .store
                     .pndr_send_request(&pending.operation.native_command)?
                     .ok_or(WalletError::Artifact)?;
-                let mut valid_until = creation.recipient_until.min(creation.sender_until);
+                let mut valid_until = creation
+                    .legs
+                    .iter()
+                    .map(|l| l.recipient.until)
+                    .fold(creation.sender_until, u64::min);
                 if pending.operation.quote.request_id.is_some() {
                     valid_until = valid_until.min(self.contact.accepted_request_expiry(
                         &mut self.wallet,

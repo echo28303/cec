@@ -181,16 +181,22 @@ fn request_identity(request: &SignedPaymentRequest) -> Id {
 fn request_matches_quote(request: &WorkflowRequest, quote: &Quote) -> Result<()> {
     let request = request.parsed()?;
     let b = request.body();
+    let leg = quote
+        .legs
+        .first()
+        .filter(|_| quote.legs.len() == 1)
+        .ok_or(WalletError::Request)?;
     if quote.request_id.as_deref() != Some(hex::encode(b.request_id).as_str())
-        || quote.root_hex != hex::encode(b.requester.contact_exchange_bytes())
-        || quote.bundle_id_hex != hex::encode(b.receiving_bundle_id)
-        || quote.policy_commitment_hex != hex::encode(b.receiving_policy_commitment)
+        || leg.payment.root_hex != hex::encode(b.requester.contact_exchange_bytes())
+        || leg.bundle_id_hex != hex::encode(b.receiving_bundle_id)
+        || leg.policy_commitment_hex != hex::encode(b.receiving_policy_commitment)
+        || leg.bundle_generation != b.receiving_bundle_generation
         || quote.network_hex != hex::encode(b.context.network)
         || quote.config_hex != hex::encode(b.context.config)
         || quote.profile_hex != hex::encode(b.context.profile)
         || quote.genesis_hex != hex::encode(b.context.genesis)
-        || quote.asset_hex != hex::encode(b.asset)
-        || quote.amount != b.amount
+        || leg.payment.asset_hex != hex::encode(b.asset)
+        || leg.payment.amount != b.amount
         || quote.memo.as_bytes() != b.memo
         || quote.valid_until > b.expires_at
     {
@@ -398,12 +404,14 @@ impl WalletStore {
         {
             return Err(WalletError::Request);
         }
-        let root: Id = hex::decode(&quote.root_hex)
-            .map_err(|_| WalletError::Request)?
-            .try_into()
-            .map_err(|_| WalletError::Request)?;
-        if self.pndr_workflow_contact(&root)?.is_none() {
-            return Err(WalletError::Request);
+        for leg in &quote.legs {
+            let root: Id = hex::decode(&leg.payment.root_hex)
+                .map_err(|_| WalletError::Request)?
+                .try_into()
+                .map_err(|_| WalletError::Request)?;
+            if self.pndr_workflow_contact(&root)?.is_none() {
+                return Err(WalletError::Request);
+            }
         }
         let mut batch = self.batch();
         if quote.request_id.is_some() {
@@ -486,7 +494,10 @@ impl WalletStore {
             if parsed.body().request_id != id {
                 return Err(WalletError::Artifact);
             }
-            if hex::encode(parsed.body().requester.contact_exchange_bytes()) == quote.root_hex {
+            if quote.legs.len() == 1
+                && hex::encode(parsed.body().requester.contact_exchange_bytes())
+                    == quote.legs[0].payment.root_hex
+            {
                 if found.is_some() {
                     return Err(WalletError::Request);
                 }
@@ -821,21 +832,28 @@ impl WalletStore {
             .pndr_send_request(native_command)?
             .ok_or(WalletError::Artifact)?;
         use crate::pndr_send_protection::{Role, Scope};
-        for (scope, directory, arrangement, policy) in [
-            (
-                Scope::Recipient,
-                request.recipient_directory,
-                request.recipient_arrangement,
-                request.recipient_receiving_policy,
-            ),
-            (
+        let expected_contacts = request
+            .legs
+            .iter()
+            .map(|leg| {
+                let recipient = &leg.recipient;
+                (
+                    Scope::Recipient(recipient.recovery_locator),
+                    recipient.directory,
+                    recipient.arrangement,
+                    recipient.receiving_policy,
+                )
+            })
+            .chain(std::iter::once((
                 Scope::Sender,
                 request.sender_directory,
                 request.sender_arrangement,
                 request.sender_receiving_policy,
-            ),
-        ] {
-            let enrolled = evidence.contact_references(scope);
+            )));
+        for (scope, directory, arrangement, policy) in expected_contacts {
+            let enrolled = evidence
+                .contact_references(scope)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
             if enrolled.directory != directory
                 || enrolled.arrangement != arrangement
                 || enrolled.policy != policy
@@ -863,7 +881,17 @@ impl WalletStore {
         }
         for (frame, output) in frames.iter().zip(&outbox.outputs) {
             let (scope, raw_context) = match output.role {
-                1 => (Scope::Recipient, &request.recipient_context),
+                1 => {
+                    let recipient = &output
+                        .leg
+                        .and_then(|index| request.legs.get(index))
+                        .ok_or(WalletError::Artifact)?
+                        .recipient;
+                    (
+                        Scope::Recipient(recipient.recovery_locator),
+                        &recipient.context,
+                    )
+                }
                 2 => (Scope::Sender, &request.change_context),
                 _ => return Err(WalletError::Artifact),
             };
@@ -1342,15 +1370,23 @@ mod tests {
         };
         let quote = Quote {
             quote_id: "aa".repeat(32),
-            root_hex: hex::encode(body.requester.contact_exchange_bytes()),
-            bundle_id_hex: hex::encode(body.receiving_bundle_id),
-            policy_commitment_hex: hex::encode(body.receiving_policy_commitment),
+            legs: vec![crate::pndr_api::QuoteLeg {
+                payment: crate::pndr_api::PaymentLeg {
+                    root_hex: hex::encode(body.requester.contact_exchange_bytes()),
+                    asset_hex: hex::encode(body.asset),
+                    amount: body.amount,
+                },
+                bundle_id_hex: hex::encode(body.receiving_bundle_id),
+                policy_commitment_hex: hex::encode(body.receiving_policy_commitment),
+                bundle_generation: body.receiving_bundle_generation,
+            }],
+            sender_bundle_id_hex: "11".repeat(32),
+            sender_policy_commitment_hex: "22".repeat(32),
+            sender_bundle_generation: 1,
             network_hex: hex::encode(body.context.network),
             config_hex: hex::encode(body.context.config),
             profile_hex: hex::encode(body.context.profile),
             genesis_hex: hex::encode(body.context.genesis),
-            asset_hex: hex::encode(body.asset),
-            amount: body.amount,
             fee: 7,
             memo: String::from_utf8(body.memo.clone()).unwrap(),
             request_id: Some(hex::encode(body.request_id)),
@@ -1359,16 +1395,16 @@ mod tests {
         };
         request_matches_quote(&row, &quote).unwrap();
         let mut altered = quote.clone();
-        altered.amount += 1;
+        altered.legs[0].payment.amount += 1;
         assert!(request_matches_quote(&row, &altered).is_err());
         altered = quote.clone();
-        altered.asset_hex = "ee".repeat(32);
+        altered.legs[0].payment.asset_hex = "ee".repeat(32);
         assert!(request_matches_quote(&row, &altered).is_err());
         altered = quote.clone();
         altered.memo.push('!');
         assert!(request_matches_quote(&row, &altered).is_err());
         altered = quote.clone();
-        altered.bundle_id_hex = "bb".repeat(32);
+        altered.legs[0].bundle_id_hex = "bb".repeat(32);
         assert!(request_matches_quote(&row, &altered).is_err());
         altered = quote;
         altered.valid_until += 1;

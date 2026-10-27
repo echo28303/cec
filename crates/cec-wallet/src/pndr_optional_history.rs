@@ -124,7 +124,7 @@ fn native_command(wallet: &mut WalletStore, command: &Id) -> Result<()> {
     let request = wallet
         .pndr_send_request(command)?
         .ok_or(WalletError::Artifact)?;
-    if intent.id != *command || request.command != *command || intent.amount != request.amount {
+    if intent.id != *command || request.command != *command || !request.matches_intent(&intent)? {
         return Err(WalletError::Artifact);
     }
     Ok(())

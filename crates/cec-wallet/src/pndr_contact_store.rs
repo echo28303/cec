@@ -28,11 +28,11 @@ impl WalletStore {
     pub(crate) fn pndr_save_contact(&mut self, value: &ContactData) -> Result<()> {
         self.pndr_save_contacts(std::slice::from_ref(value))
     }
-    /// At one creation boundary, both roots share one captured trusted time.
+    /// At one creation boundary, all roots share one captured trusted time.
     /// Validate every row before atomically selecting their unchanged formats.
     pub(crate) fn pndr_save_contacts(&mut self, values: &[ContactData]) -> Result<()> {
         self.ensure_committed()?;
-        if values.is_empty() || values.len() > 2 {
+        if values.is_empty() || values.len() > cec_nam::note::OUTPUTS + 1 {
             return Err(WalletError::Limit);
         }
         let mut batch = self.batch();

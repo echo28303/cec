@@ -766,27 +766,12 @@ fn reviewed_owner_fields(e: &Entry, raw: &[u8], network: &Id) -> Result<Zeroizin
             // are intended private owner data. No class-wide exception applies
             // to logs, arbitrary paths, keys, witnesses or unknown schemas.
             let (base, fields): (&str, &[&str]) = match operation {
-                OwnerCommand::Quote { .. } => (
-                    "/command/operation",
-                    &[
-                        "root_hex",
-                        "asset_hex",
-                        "amount",
-                        "fee",
-                        "memo",
-                        "request_id",
-                    ],
-                ),
+                OwnerCommand::Quote { .. } => {
+                    ("/command/operation", &["legs", "fee", "memo", "request_id"])
+                }
                 OwnerCommand::Confirm { .. } => (
                     "/command/operation/quote",
-                    &[
-                        "root_hex",
-                        "asset_hex",
-                        "amount",
-                        "fee",
-                        "memo",
-                        "request_id",
-                    ],
+                    &["legs", "fee", "memo", "request_id"],
                 ),
                 OwnerCommand::CreateRequest { .. } => (
                     "/command/operation",
@@ -1649,7 +1634,7 @@ fn actual_private_records_match_hex_base64_and_enclosing_alignments() {
 #[cfg(feature = "pndr-send-candidate")]
 #[test]
 fn owner_request_exclusion_is_exact_current_payment_fields_only() {
-    use crate::pndr_api::{Command as OwnerCommand, Quote, ServiceAllowance};
+    use crate::pndr_api::{Command as OwnerCommand, PaymentLeg, Quote, QuoteLeg, ServiceAllowance};
     use crate::runtime_ipc::{RuntimeRequest, TypedRuntimeCommand as Command};
     let network = [71; 32];
     let root = "11".repeat(32);
@@ -1673,12 +1658,20 @@ fn owner_request_exclusion_is_exact_current_payment_fields_only() {
         .unwrap_or_else(|_| panic!("MATCHER_SETUP"));
     let quote = Quote {
         quote_id: "22".repeat(32),
-        root_hex: root.clone(),
-        asset_hex: asset.clone(),
-        amount,
+        legs: vec![QuoteLeg {
+            payment: PaymentLeg {
+                root_hex: root.clone(),
+                asset_hex: asset.clone(),
+                amount,
+            },
+            bundle_id_hex: "33".repeat(32),
+            policy_commitment_hex: "44".repeat(32),
+            bundle_generation: 1,
+        }],
         fee,
-        bundle_id_hex: "33".repeat(32),
-        policy_commitment_hex: "44".repeat(32),
+        sender_bundle_id_hex: "88".repeat(32),
+        sender_policy_commitment_hex: "99".repeat(32),
+        sender_bundle_generation: 1,
         network_hex: hex::encode(network),
         config_hex: "55".repeat(32),
         profile_hex: "66".repeat(32),
@@ -1699,9 +1692,11 @@ fn owner_request_exclusion_is_exact_current_payment_fields_only() {
     };
     for operation in [
         OwnerCommand::Quote {
-            root_hex: root,
-            asset_hex: asset,
-            amount,
+            legs: vec![PaymentLeg {
+                root_hex: root,
+                asset_hex: asset,
+                amount,
+            }],
             fee,
             memo: memo.into(),
             request_id: None,

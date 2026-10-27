@@ -57,10 +57,21 @@ compiled `cec-nam` proof artifacts. Retained swap/recovery consumers of upstream
 `orchard` do not confer current ordinary-payment acceptance. Current signed
 receiving bundles use owner32/grammar2, payment requests bind asset32/grammar2,
 and one `PNDRNAME` padded final envelope replaces paired note/reference formats.
-The owner runtime configuration schema is `cec-pndr-owner-runtime-v2` and requires
-current initialization trust and proof material. Client note/fee values use
+The owner runtime configuration schema is `cec-pndr-owner-runtime-v3` and requires
+current initialization trust and proof material. Payment quotes, confirmations
+and activity use one bounded ordered leg collection; outgoing service routes are
+independently pinned by recovery locator in `services.recipients`. The singular
+payment DTO and scalar recipient service configuration are unsupported. Retained
+output records bind their exact approved leg, or explicit internal change role.
+Client note/fee values use
 canonical decimal atomic strings; the retained internal values remain checked
 integers. Unsupported predecessor inputs fail without conversion or reset.
+
+Retained send-request and outbox JSON encode opaque native byte fields directly
+as canonical base64 strings. Numeric-array predecessors refuse; native signed,
+proof and envelope bytes are unchanged. This avoids expanding the same bytes
+twice inside encrypted index records without increasing storage limits.
+Individual durable delivery-frame rows retain their existing representation.
 
 The explicitly selected local PNDR feature admits fresh four- and nine-member
 configurations through the same checked descriptor/genesis/authorization path.

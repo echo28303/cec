@@ -1,0 +1,754 @@
+#!/usr/bin/env python3
+"""Current isolated NAM owner journey using maintained lab, services and actors.
+
+The Rust phase adapter drives ordinary owner interfaces. This supervisor only
+owns local lifecycles, captured signed history and private fixture scheduling.
+"""
+from __future__ import annotations
+import argparse
+import base64
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+C = Path(__file__).resolve().parents[1]
+ROOT = C / '.local/CEC-NAM/S07/run-03'
+SELECTOR = 'nam_payments_native::native_two_payment_phase'
+os.umask(0o077)
+
+
+def need(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+
+
+def read(path):
+    return json.loads(Path(path).read_bytes())
+
+
+def put(path, raw):
+    path = Path(path)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def save(path, value):
+    put(path, encoded(value))
+
+
+def exact(path, raw):
+    path = Path(path)
+    if path.exists():
+        need(path.is_file() and not path.is_symlink() and path.read_bytes() == raw,
+             'RETAINED_BYTES_CHANGED')
+    else:
+        put(path, raw)
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    value = importlib.util.module_from_spec(spec)
+    loader.exec_module(value)
+    return value
+
+
+def private_dir(path):
+    path = Path(path)
+    if not path.exists():
+        path.mkdir(mode=0o700)
+    need(path.is_dir() and not path.is_symlink() and path.resolve() == path
+         and path.stat().st_uid == os.geteuid() and path.stat().st_mode & 0o777 == 0o700,
+         'CANONICAL_PRIVATE_DIRECTORY')
+
+
+def retained_handle_live(record):
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    if record.get('boot_id', boot) != boot:
+        return False
+    try:
+        fields = Path(f"/proc/{record['pid']}/stat").read_text().rsplit(')', 1)[1].split()
+    except FileNotFoundError:
+        return False
+    return fields[0] != 'Z' and fields[19] == str(record['start_ticks'])
+
+
+def require_pre_provider_enrollment(root):
+    """Missing funding custody is permissible only before provider enrollment.
+
+    This observation never creates a funding origin, clock or enrollment. Once
+    any provider setup evidence exists, missing funding custody must refuse.
+    """
+    root = Path(root)
+    markers = ['provider-plan', 'provider-setup-plan', 'provider-setup-inputs',
+               'setup-result.json', 'p', 'q', 'r', 'service-a', 'service-b',
+               'domain-a', 'domain-b', 'session-a', 'session-b', 'session-c']
+    need(not any(os.path.lexists(root/name) for name in markers)
+         and not any(root.glob('funding*')) and not any(root.glob('provider-*.plan')),
+         'MISSING_FUNDING_CUSTODY_AFTER_PROVIDER_ENROLLMENT')
+    for path in (root/'captures').glob('*/process.json'):
+        record = read(path)
+        need(record.get('label') != 'providers',
+             'MISSING_FUNDING_CUSTODY_AFTER_OWNED_PROVIDER_ATTEMPT')
+
+
+def validate_resume_clock(root):
+    """Read-only current applicability check before native startup and ticking."""
+    root = Path(root)
+    origin = read(root/'clock-origin.json')['unix_seconds']
+    raw = (root/'clock').read_bytes()
+    need(type(origin) is int and origin > 0 and len(raw) == 8, 'RETAINED_CLOCK_REQUIRED')
+    previous = int.from_bytes(raw, 'big')
+    if os.path.lexists(root/'funding-origin'):
+        funding = (root/'funding-origin').read_bytes()
+        need(len(funding) == 8, 'RETAINED_FUNDING_ORIGIN_REQUIRED')
+        funding_origin = int.from_bytes(funding, 'big')
+    else:
+        require_pre_provider_enrollment(root)
+        funding_origin = 100
+    now = 100+int(time.time()-origin)
+    need(now >= previous, 'CLOCK_REWIND')
+    need(now < funding_origin+read(root/'limits.json')['funded_seconds'], 'FINITE_SERVICE_HORIZON')
+    return origin, previous
+
+
+def coordinator_available(record):
+    # Availability only: current startup already authenticates provider HEADs
+    # and inventories. Wallet operations retain their own authority guards.
+    need('boot_id' in record, 'OWNED_COORDINATOR_BOOT_ID_REQUIRED')
+    if not retained_handle_live(record):
+        return False
+    owned_sockets = set()
+    for descriptor in (Path('/proc')/str(record['pid'])/'fd').iterdir():
+        try:
+            target = os.readlink(descriptor)
+        except FileNotFoundError:
+            continue
+        if target.startswith('socket:[') and target.endswith(']'):
+            owned_sockets.add(target[8:-1])
+    listening = {}
+    for line in Path('/proc/net/unix').read_text().splitlines()[1:]:
+        fields = line.split(maxsplit=7)
+        if (len(fields) == 8 and int(fields[3], 16) & 0x10000
+                and fields[4] == '0001' and fields[6] in owned_sockets):
+            listening[fields[7]] = fields[6]
+    for name in ['p', 'q', 'r']:
+        parent = ROOT/name
+        info = parent.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+             and info.st_mode & 0o7777 == 0o700 and parent.resolve() == parent,
+             'PRIVATE_COORDINATOR_SOCKET_PARENT_REQUIRED')
+        endpoint = parent/'c.sock'
+        try:
+            info = endpoint.lstat()
+        except FileNotFoundError:
+            return False
+        need(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
+             and info.st_mode & 0o7777 == 0o600, 'PRIVATE_COORDINATOR_SOCKET_REQUIRED')
+        if str(endpoint) not in listening:
+            return False
+    return retained_handle_live(record)
+
+
+def stopped_owned_handles(run):
+    need(not any(retained_handle_live(row) for row in run.processes()),
+         'RETAINED_NATIVE_HANDLE_STILL_LIVE')
+    captures = [read(path) for path in (ROOT/'captures').glob('*/process.json')]
+    need(not any(retained_handle_live(row) for row in captures), 'RETAINED_CAPTURE_HANDLE_STILL_LIVE')
+    groups = {int(row['pid']): int(row['start_ticks']) for row in captures}
+    for path in Path('/proc').glob('[0-9]*/stat'):
+        try:
+            fields = path.read_text().rsplit(')', 1)[1].split()
+        except FileNotFoundError:
+            continue
+        group = int(fields[2])
+        need(not (fields[0] != 'Z' and group in groups and int(fields[3]) == group
+                  and int(fields[19]) >= groups[group]), 'RETAINED_CHILD_GROUP_STILL_LIVE')
+
+
+class Capture:
+    def __init__(self, parent):
+        self.parent = Path(parent)
+        private_dir(self.parent)
+        self.children = []
+
+    def spawn(self, label, argv, env=None):
+        folder = self.parent / label
+        ordinal = 1
+        while folder.exists():
+            ordinal += 1
+            folder = self.parent / f'{label}-{ordinal:02}'
+        private_dir(folder)
+        out = (folder / 'stdout').open('xb')
+        err = (folder / 'stderr').open('xb')
+        try:
+            process = subprocess.Popen(list(map(str, argv)), cwd=C, env=env,
+                                       stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                       start_new_session=True)
+        finally:
+            out.close()
+            err.close()
+        ticks = Path(f'/proc/{process.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+        record = {'pid': process.pid, 'start_ticks': ticks,
+                  'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                  'label': label, 'capture': folder.name,
+                  'argv': list(map(str, argv))}
+        save(folder / 'process.json', record)
+        self.children.append((process, folder, record))
+        return process, folder
+
+    def call(self, label, argv, env=None, timeout=300):
+        process, folder = self.spawn(label, argv, env)
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.stop_one(process)
+            save(folder / 'wait.json', {'timed_out': True, 'actual_exit': process.returncode})
+            raise RuntimeError('OWNED_PHASE_TIMEOUT_QUERY_RETAINED_STATE_BEFORE_CONTINUATION')
+        save(folder / 'wait.json', {'timed_out': False, 'actual_exit': code})
+        need(code == 0, f'PHASE_FAILED_{label}')
+        return folder
+
+    def stop_one(self, process):
+        if process.poll() is not None:
+            return
+        record = next(row for child, _, row in self.children if child is process)
+        ticks = Path(f'/proc/{process.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+        need(ticks == record['start_ticks'], 'OWNED_PROCESS_IDENTITY_CHANGED')
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=10)
+
+    def stop(self):
+        rows = []
+        for process, _, record in reversed(self.children):
+            self.stop_one(process)
+            rows.append({'label': record['label'], 'pid': process.pid,
+                         'actual_exit': process.returncode if process.returncode >= 0 else None,
+                         'actual_signal': -process.returncode if process.returncode < 0 else None})
+        return rows
+
+
+def phase(capture, roles, name, height=1):
+    env = {**os.environ, 'RAYON_NUM_THREADS': '4', 'RUST_TEST_THREADS': '1',
+           'CEC_NAM_PAYMENTS_PHASE': name, 'CEC_NAM_PAYMENTS_HEIGHT': str(height),
+           'CEC_NAM_PAYMENTS_ROOT': str(ROOT)}
+    if name == 'contacts':
+        env['CEC_NAM_PAYMENTS_CONTACT_TRACE'] = '1'
+    folder = capture.call(name, [roles['wallet_test']['path'], SELECTOR, '--ignored',
+                                '--exact', '--nocapture', '--test-threads=1'], env, 2400)
+    stdout = (folder / 'stdout').read_bytes()
+    need(b'1 passed; 0 failed; 0 ignored' in stdout and b'NAM_S07_PHASE_PASS' in stdout,
+         'NONZERO_CURRENT_PHASE_REQUIRED')
+    return folder
+
+
+def select_owner(runtime, build_id=None):
+    """Select one corrected owner executable; all retained service pins stay exact."""
+    roles = dict(runtime['roles'])
+    if build_id is None:
+        return roles
+    need(len(build_id) == 64 and all(c in '0123456789abcdef' for c in build_id),
+         'EXACT_OWNER_BUILD_ID_REQUIRED')
+    artifact = module('nam_payments_owner_artifacts', C/'scripts/cec_artifacts.py')
+    store = artifact.Store()
+    need(store.root == C/'.local/artifact-store', 'CANONICAL_OWNER_ARTIFACT_STORE_REQUIRED')
+    selected, build = store.select(build_id)
+    need(selected == build_id and set(build['roles']) == {'wallet_test'},
+         'EXACT_SINGLE_OWNER_ROLE_REQUIRED')
+    original_runtime = sha(ROOT/'runtime.json')
+    native_manifest = sha(Path(runtime['native_directory'])/'manifest.json')
+    need(build['provenance'].get('original_runtime_sha256') == original_runtime
+         and build['provenance'].get('native_manifest_sha256') == native_manifest,
+         'OWNER_CORRECTION_ORIGINAL_CONTEXT_REQUIRED')
+    row = build['roles']['wallet_test']
+    # Store.select validated the real object in this controller startup. Child
+    # launch uses that exact immutable object, not an allow flag read from JSON.
+    owner = {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+    exact(ROOT/f'owner-selection-{build_id}.json', encoded({
+        'schema': 'cec-nam-owner-selection-v1', 'owner_build_id': build_id,
+        'original_runtime_sha256': original_runtime, 'native_manifest_sha256': native_manifest,
+        'wallet_test': owner}))
+    roles['wallet_test'] = owner
+    return roles
+
+
+def select_provider_daemon(runtime, build_id=None):
+    """Select only the local daemon server, preserving every enrolled client pin."""
+    if build_id is None:
+        return runtime['coordinator']
+    need(len(build_id) == 64 and all(c in '0123456789abcdef' for c in build_id),
+         'EXACT_PROVIDER_DAEMON_BUILD_ID_REQUIRED')
+    artifact = module('nam_payments_daemon_artifacts', C/'scripts/cec_artifacts.py')
+    store = artifact.Store()
+    need(store.root == C/'.local/artifact-store', 'CANONICAL_PROVIDER_DAEMON_STORE_REQUIRED')
+    selected, build = store.select(build_id)
+    need(selected == build_id and set(build['roles']) == {'provider'},
+         'EXACT_SINGLE_PROVIDER_DAEMON_ROLE_REQUIRED')
+    bindings = {'original_runtime_sha256': sha(ROOT/'runtime.json'),
+                'native_manifest_sha256': sha(Path(runtime['native_directory'])/'manifest.json'),
+                'provider_plan_sha256': sha(ROOT/'provider-plan')}
+    need(isinstance(build['provenance'], dict)
+         and all(build['provenance'].get(name) == digest for name, digest in bindings.items()),
+         'PROVIDER_DAEMON_ORIGINAL_CONTEXT_REQUIRED')
+    row = build['roles']['provider']
+    # Reuse this startup's actual Store.select result. start_providers retains
+    # its independent current executable-byte check immediately before launch.
+    daemon = {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+    exact(ROOT/f'provider-daemon-selection-{build_id}.json', encoded({
+        'schema': 'cec-nam-provider-daemon-selection-v1', 'provider_daemon_build_id': build_id,
+        'role': 'local_provider_daemon_server', **bindings, 'daemon': daemon,
+        'retained_provider_client': runtime['roles']['provider']}))
+    return daemon
+
+
+def prepare(args):
+    need(not ROOT.exists(), 'FRESH_ABSENT_SELECTED_RUN_REQUIRED')
+    roles_input = read(args.roles)
+    build_metadata = roles_input.pop('_build_metadata', None)
+    need(isinstance(build_metadata, dict) and build_metadata, 'CURRENT_BUILD_METADATA_REQUIRED')
+    paths = {name: Path(value['path'] if isinstance(value, dict) else value).resolve(strict=True)
+             for name, value in roles_input.items()}
+    runtime_names = {'engine', 'helper', 'node', 'wallet', 'generator', 'engine_guard',
+                     'driver', 'artifact_helper'}
+    worker_names = {'wallet_test', 'provider', 'archive', 'envelope', 'seal', 'contact', 'verifier'}
+    need(set(paths) == runtime_names | worker_names, 'EXACT_CURRENT_ROLE_SET')
+    need(paths['driver'] == C / 'scripts/cec-lab'
+         and paths['artifact_helper'] == C / 'scripts/cec_artifacts.py',
+         'MAINTAINED_INITIALIZER_REQUIRED')
+    artifact = module('nam_payments_artifacts', C / 'scripts/cec_artifacts.py')
+    store = artifact.Store()
+    git = lambda command: subprocess.check_output(['git', *command], cwd=C, timeout=30)
+    # These are this slice's new executable source files. Keep unrelated
+    # untracked owner work outside both content reads and this source snapshot.
+    owned_new_sources = {
+        'crates/cec-wallet/src/nam_payments_checks.rs',
+        'crates/cec-wallet/src/nam_payments_native.rs',
+        'experiments/pndr-mailbox/src/bin/s17_coordinator/multi_routes.rs',
+        'scripts/nam-payments.py',
+    }
+    untracked = {os.fsdecode(name) for name in
+                 git(['ls-files', '--others', '--exclude-standard', '-z']).split(b'\0') if name}
+    new_source_files = {}
+    for name in sorted(owned_new_sources & untracked):
+        path = C/name
+        need(path.is_file() and not path.is_symlink() and path.resolve() == path,
+             'EXACT_CURRENT_NEW_SOURCE_REQUIRED')
+        new_source_files[name] = {'sha256': sha(path), 'bytes': path.stat().st_size}
+    provenance = {'scope': 'NAM-S07 current isolated synthetic development journey',
+                  'source_head': git(['rev-parse', 'HEAD']).decode().strip(),
+                  'tracked_diff_sha256': hashlib.sha256(git(['diff', '--binary', 'HEAD'])).hexdigest(),
+                  'new_source_files': new_source_files,
+                  'cargo_locks': {str(path.relative_to(C)): sha(path) for path in
+                                  [C/'Cargo.lock', C/'experiments/pndr-private/Cargo.lock',
+                                   C/'experiments/pndr-mailbox/Cargo.lock']},
+                  'build_metadata': build_metadata}
+    runtime_build = store.publish_build({name: paths[name] for name in runtime_names}, provenance)
+    worker_build = store.publish_build({name: paths[name] for name in worker_names}, provenance)
+    _, runtime = store.select(runtime_build)
+    _, workers = store.select(worker_build)
+    # The two selections above verified their real immutable objects in this
+    # startup. Reuse those in-memory results when constructing launch paths.
+    roles = {name: {'path': str(store.object(row['sha256'])),
+                    'sha256_hex': row['sha256']} for name, row in workers['roles'].items()}
+    helper = runtime['roles']['helper']
+    roles['helper'] = {'path': str(store.object(helper['sha256'])),
+                       'sha256_hex': helper['sha256']}
+    for path in [C/'.local/CEC-NAM', C/'.local/CEC-NAM/S07', ROOT]:
+        private_dir(path)
+    for name in ['captures', 'history', 'surfaces']:
+        private_dir(ROOT/name)
+    native_directory = ROOT/'native'
+    save(ROOT/'runtime.json', {'schema': 'cec-nam-payments-runtime-v1', 'roles': roles,
+                              'native_directory': str(native_directory),
+                              'coordinator': roles['provider'],
+                              'token_hex': '01'*32, 'token_b_hex': '02'*32, 'runtime_build': runtime_build,
+                              'worker_build': worker_build})
+    save(ROOT/'artifact-bindings.json', {'runtime': runtime, 'workers': workers,
+                                       'provenance': provenance})
+    capture = Capture(ROOT/'captures')
+    try:
+        phase(capture, roles, 'identity')
+        plan = read(C/'crates/cec-lab/examples/local-plan.json')
+        plan.update(wallets=['alice', 'bob', 'carol'], validator_count=4,
+                    nam_owners=read(ROOT/'owners.json'), pndr_local_authorization=True)
+        plan['consensus_limits'].update(max_transaction_bytes=67000, max_frame_bytes=131072,
+                                       max_checkpoint_bytes=1048576, max_checkpoint_transactions=64)
+        plan['local'].update(initializer_proof_threads=4)
+        # Finite selected local timing, prospectively bound before validator identities.
+        plan['local']['checkpoint_interval_ms'] = 60000
+        save(ROOT/'plan.json', plan)
+        capture.call('initialize', [sys.executable, '-B', C/'scripts/cec-lab', 'init',
+                                   '--artifact-build', runtime_build, '--input', ROOT/'plan.json',
+                                   '--run', native_directory], {**os.environ, 'CEC_LAB_REPOSITORY': str(C)}, 300)
+    finally:
+        save(ROOT/'prepare-cleanup.json', capture.stop())
+    print('NAM_S07_PREPARED', flush=True)
+
+
+class Journey:
+    def __init__(self, owner_build=None, provider_daemon_build=None):
+        self.runtime = read(ROOT/'runtime.json')
+        self.roles = select_owner(self.runtime, owner_build)
+        self.coordinator = select_provider_daemon(self.runtime, provider_daemon_build)
+        need(set(self.coordinator) == {'path', 'sha256_hex'}, 'COORDINATOR_PIN_REQUIRED')
+        self.lab = module('nam_payments_lab', C/'scripts/cec-lab')
+        self.native_directory = Path(self.runtime['native_directory'])
+        need(self.native_directory.is_absolute() and self.native_directory.is_dir()
+             and not self.native_directory.is_symlink()
+             and self.native_directory.resolve() == self.native_directory
+             and self.native_directory.parent == ROOT, 'NATIVE_DIRECTORY_CANONICAL_SCOPE')
+        self.run = self.lab.Run(self.native_directory)
+        self.capture = Capture(ROOT/'captures')
+        self.provider = None
+        self.stop_clock = threading.Event()
+        self.clock_thread = None
+        self.clock_error = None
+
+    def api(self, index, operation, **data):
+        return self.run.public_request(self.run.manifest['validators'][index]['api_address'],
+                                       {'operation': operation, **data}, timeout=5)
+
+    def until(self, action, predicate, code, seconds=120):
+        end = time.monotonic()+seconds
+        while time.monotonic() < end:
+            need(self.clock_error is None, self.clock_error or 'CLOCK_FAILURE')
+            if self.provider is not None:
+                need(self.provider.poll() is None, 'OWNED_PROVIDER_TERMINAL')
+            try:
+                value = action()
+                if predicate(value):
+                    return value
+            except (OSError, self.lab.LabError):
+                pass
+            time.sleep(.25)
+        raise RuntimeError(code)
+
+    def clock(self, resume=False):
+        if resume:
+            origin, previous = validate_resume_clock(ROOT)
+        else:
+            need(not os.path.lexists(ROOT/'clock'), 'FRESH_CLOCK_REQUIRED')
+            origin = int(time.time())
+            save(ROOT/'clock-origin.json', {'unix_seconds': origin})
+            put(ROOT/'clock', (100).to_bytes(8, 'big'))
+            previous = 100
+        def advance():
+            nonlocal previous
+            now = 100+int(time.time()-origin)
+            need(now >= previous, 'CLOCK_REWIND')
+            funding_origin = int.from_bytes((ROOT/'funding-origin').read_bytes(), 'big') if (ROOT/'funding-origin').exists() else 100
+            need(now < funding_origin+read(ROOT/'limits.json')['funded_seconds'], 'FINITE_SERVICE_HORIZON')
+            temporary = ROOT/'clock-next'
+            with temporary.open('wb') as stream:
+                stream.write(now.to_bytes(8, 'big'))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, ROOT/'clock')
+            previous = now
+        # Resume advances using the original wall origin before any provider is
+        # opened. Paused controller time never extends the original service term.
+        advance()
+        def tick():
+            try:
+                while not self.stop_clock.wait(.25):
+                    advance()
+            except Exception as error:
+                self.clock_error = type(error).__name__
+        self.clock_thread = threading.Thread(target=tick, daemon=True)
+        self.clock_thread.start()
+
+    def history(self, through):
+        need(0 < through <= read(ROOT/'limits.json')['max_native_height'], 'SELECTED_FINITE_NATIVE_HISTORY')
+        for height in range(1, through+1):
+            retained = [(ROOT/'history'/f'block-{height}.json', self.lab.checkpoints.MAX_BLOCK),
+                        (ROOT/'history'/f'commit-{height}.json', self.lab.checkpoints.MAX_COMMIT)]
+            present = [os.path.lexists(path) for path, _ in retained]
+            need(all(present) or not any(present), 'PARTIAL_RETAINED_SIGNED_HISTORY')
+            if all(present):
+                for path, bound in retained:
+                    info = path.lstat()
+                    need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                         and info.st_mode & 0o777 == 0o600 and 0 < info.st_size <= bound,
+                         'BOUNDED_PRIVATE_RETAINED_HISTORY_REQUIRED')
+                # Native replay authenticates these exact retained bytes. Later
+                # RPC metadata or signature aggregation is not a freshness gate.
+                continue
+            checkpoint = self.api(0, 'get_checkpoint', height=height)
+            need(type(checkpoint) is self.lab.checkpoints.Checkpoint
+                 and checkpoint.height == height, 'CURRENT_CHECKPOINT_SEQUENCE')
+            for raw, stem, bound in [(checkpoint.block, 'block', self.lab.checkpoints.MAX_BLOCK),
+                                     (checkpoint.commit, 'commit', self.lab.checkpoints.MAX_COMMIT)]:
+                need(0 < len(raw) <= bound, 'SIGNED_HISTORY_CAPTURE_BOUND')
+                exact(ROOT/'history'/f'{stem}-{height}.json', raw)
+
+    def start_providers(self):
+        def blob(path):
+            raw = str(path).encode()
+            return len(raw).to_bytes(4, 'big')+raw
+        raw = b'PNDRCURRENTD\x01\x01'
+        for path in [ROOT, ROOT/'clock', Path(self.roles['archive']['path'])]:
+            raw += blob(path)
+        raw += bytes.fromhex(self.roles['archive']['sha256_hex'])
+        for name in ['p', 'q', 'r']:
+            owner = ROOT/'w'/name
+            for path in [owner/'original', owner/'recovery-backend', owner/'receive-key.cipher',
+                         owner/'change-key.cipher']:
+                raw += blob(path)
+        exact(ROOT/'provider-plan', raw)
+        coordinator = Path(self.coordinator['path'])
+        need(coordinator.is_file() and not coordinator.is_symlink()
+             and coordinator.resolve() == coordinator
+             and sha(coordinator) == self.coordinator['sha256_hex'], 'COORDINATOR_PIN')
+        self.provider, folder = self.capture.spawn('providers', [coordinator,
+                                                           '--local-current', ROOT/'provider-plan'],
+                                                {**os.environ, 'RAYON_NUM_THREADS': '4'})
+        record = read(folder/'process.json')
+        def ready():
+            return coordinator_available(record)
+        # Reopening retained signed history can include a pending publication.
+        # This is only the supervisor's availability window; protocol deadlines
+        # and the authenticated startup checks retain their own bounds.
+        self.until(ready, bool, 'PROVIDER_ENDPOINT_STARTUP', seconds=300)
+
+    def phase_unless_complete(self, name, marker, height=1):
+        if not (ROOT/marker).exists():
+            phase(self.capture, self.roles, name, height)
+
+    def leg(self, payment, previous_height):
+        submitted_path = ROOT/f'submitted-{payment}.json'
+        if not submitted_path.exists():
+            owner = ['alice', 'carol'][payment]
+            continuation = (ROOT/f'operation-{payment}.json').exists()
+            phase(self.capture, self.roles, owner+('-continue' if continuation else '-send'), previous_height)
+        self.inspect_retained(payment, previous_height)
+        submitted = read(submitted_path)
+        tx = submitted['transaction']
+        observations_path = ROOT/f'leg-{payment}-node-observations.json'
+        if observations_path.exists():
+            rows = read(observations_path)
+        else:
+            rows = self.until(lambda: [self.api(index, 'get_payment_status', tx_id_hex=tx)
+                                      for index in range(4)],
+                              lambda value: all(row.get('status') == 'CHECKPOINTED' for row in value),
+                              'NATIVE_FOUR_MEMBER_INCLUSION')
+            exact(observations_path, encoded(rows))
+        heights = {row['checkpoint_height'] for row in rows}
+        need(len(heights) == 1 and all(row.get('status') == 'CHECKPOINTED' for row in rows),
+             'COMMON_NATIVE_INCLUSION_HEIGHT')
+        through = next(iter(heights))+1
+        self.until(lambda: min(self.api(index, 'get_health')['height'] for index in range(4)),
+                   lambda height: height >= through, 'AUTHENTICATED_FOLLOW_ON_HEADER')
+        self.history(through)
+        for kind in ['payment', 'reservation_certificate', 'publish_vote', 'receipt']:
+            path = ROOT/'surfaces'/f'{kind}-{payment}.json'
+            binary = ROOT/'surfaces'/f'{kind}-{payment}.bin'
+            if path.exists():
+                response = read(path)
+            else:
+                response = self.api(0, 'get_artifact', tx_id_hex=tx, kind=kind)
+                exact(path, encoded(response))
+            exact(binary, base64.b64decode(response['artifact_b64'], validate=True))
+        return through
+
+    def inspect_retained(self, payment, previous_height):
+        if not all((ROOT/f'send-{payment}-{suffix}.json').exists()
+                   for suffix in ['retained', 'reopen-retained']):
+            phase(self.capture, self.roles, ['alice-inspect', 'carol-inspect'][payment], previous_height)
+
+    def receipt(self, name, height):
+        self.phase_unless_complete(name, name+'-snapshot.json', height)
+
+    def complete_first(self, height):
+        self.phase_unless_complete('checks-after-first', 'checks-after-first.json', height)
+        self.receipt('alice-finish', height)
+        # No Carol owner process is started by M or Bob's receipt. Her already
+        # protected receiving namespace/providers remain enrolled and online.
+        self.receipt('bob-receive', height)
+        exact(ROOT/'offline-recipient-observation.json', encoded({
+            'payment': 0, 'carol_owner_started_for_m_or_bob_receipt': False,
+            'carol_pre_enrolled_before_payment': (ROOT/'setup-result.json').exists(),
+            'bob_receipt_sha256': sha(ROOT/'bob-receive-snapshot.json'),
+            'alice_completion_sha256': sha(ROOT/'alice-finish-snapshot.json')}))
+        self.receipt('carol-receive', height)
+        self.phase_unless_complete('checks-after-receive', 'checks-after-receive.json', height)
+
+    def settled_height(self, payment):
+        path = ROOT/f'leg-{payment}-node-observations.json'
+        if not path.exists():
+            return None
+        rows = read(path)
+        need(len(rows) == 4 and all(row.get('status') == 'CHECKPOINTED' for row in rows),
+             'AUTHENTICATED_RECEIPT_ROUTE_NODE_HINT_SCOPE')
+        heights = {row['checkpoint_height'] for row in rows}
+        need(len(heights) == 1, 'COMMON_RETAINED_INCLUSION')
+        through = next(iter(heights))+1
+        need(all((ROOT/'history'/f'{kind}-{height}.json').is_file()
+                 for height in range(1, through+1) for kind in ['block', 'commit']),
+             'COMPLETE_ORIGINAL_SIGNED_HISTORY_FOR_SETTLED_RECEIPTS')
+        return through
+
+    def execute(self, resume=False):
+        if resume:
+            stopped_owned_handles(self.run)
+        else:
+            need(not any(ROOT.glob('execution-outcome*.json')), 'EXPLICIT_RETAINED_CONTINUATION_REQUIRED')
+        ordinal = 0
+        while (ROOT/('execution-outcome.json' if ordinal == 0 else f'execution-outcome-{ordinal}.json')).exists():
+            ordinal += 1
+        outcome_path = ROOT/('execution-outcome.json' if ordinal == 0 else f'execution-outcome-{ordinal}.json')
+        work, error, cleanup, native_stop, native_start = False, None, [], None, False
+        driver = self.run.binary('driver')
+        env = {**os.environ, 'CEC_LAB_REPOSITORY': str(C), 'RAYON_NUM_THREADS': '4'}
+        second = self.settled_height(1) if resume else None
+        first_capture = None
+        if resume and second is None and all((ROOT/'surfaces'/f'{kind}-0.{suffix}').is_file()
+                for kind in ['payment', 'reservation_certificate', 'publish_vote', 'receipt']
+                for suffix in ['json', 'bin']):
+            # Surface capture follows complete signed-history capture in leg().
+            # Recheck the full retained prefix; these files never grant finality
+            # or spend authority to the later ordinary owner/history checks.
+            first_capture = self.settled_height(0)
+        try:
+            if (ROOT/'clock').exists():
+                # Refuse lost funding/rewound/expired state before starting
+                # validators. This does not write or renew the retained clock.
+                validate_resume_clock(ROOT)
+            # A fully captured settled journey needs only original history and
+            # providers. No native restart, proof or replacement transfer.
+            if second is None and first_capture is None:
+                native_start = True
+                self.capture.call('native-start', [sys.executable, '-B', driver, 'start', '--run', self.native_directory], env, 900)
+                self.until(lambda: min(self.api(index, 'get_health')['height'] for index in range(4)),
+                           lambda height: height >= 2, 'NATIVE_INITIAL_HISTORY')
+                self.history(2)
+            self.clock(resume=(ROOT/'clock').exists())
+            self.phase_unless_complete('create', 'create-result.json')
+            self.start_providers()
+            self.phase_unless_complete('protect', 'setup-result.json')
+            self.phase_unless_complete('contacts', 'contacts-result.json')
+            self.phase_unless_complete('initial', 'initial-2-snapshot.json')
+            if second is None:
+                if first_capture is None:
+                    first = self.leg(0, 1)
+                    # M's original complete signed prefix now owns receipt and
+                    # change reconciliation. Preserve finite native heights while
+                    # the independently enrolled providers/clock remain running.
+                    self.capture.call('native-stop-after-first-capture', [sys.executable, '-B', driver, 'stop', '--run', self.native_directory], env, 90)
+                else:
+                    first = first_capture
+                    self.inspect_retained(0, 1)
+                native_stop = 'STOPPED'
+                self.complete_first(first)
+                # Resume the exact original signing stores and network only
+                # when O is ready. A failed/partial start is still owned by
+                # finally; no initialization or new permit is selected here.
+                native_stop = None
+                native_start = True
+                self.capture.call('native-restart-for-onward', [sys.executable, '-B', driver, 'start', '--run', self.native_directory], env, 900)
+                self.until(lambda: min(self.api(index, 'get_health')['height'] for index in range(4)),
+                           lambda height: height >= first, 'SAME_NATIVE_ONWARD_RESTART_READY')
+                second = self.leg(1, first)
+                # Captured final history is sufficient for every remaining task.
+                self.capture.call('native-stop-after-capture', [sys.executable, '-B', driver, 'stop', '--run', self.native_directory], env, 90)
+                native_stop = 'STOPPED'
+            else:
+                need((ROOT/'checks-after-receive.json').exists(), 'ONWARD_FUNDING_PRIOR_ACTUAL_RECEIPT_REQUIRED')
+                first = self.settled_height(0)
+                need(first is not None, 'ORIGINAL_FIRST_CAPTURE_REQUIRED')
+                self.inspect_retained(0, 1)
+                self.inspect_retained(1, first)
+            self.receipt('carol-finish', second)
+            self.receipt('bob-onward-receive', second)
+            self.receipt('alice-update', second)
+            self.phase_unless_complete('accounting', 'result.json', second)
+            self.capture.call('native-replay', [self.run.binary('generator'), '__replay_identity',
+                                               self.native_directory, ROOT/'history', str(second)], env, 180)
+            work = True
+        except Exception as problem:
+            error = str(problem)
+            raise
+        finally:
+            try:
+                if native_start and native_stop is None:
+                    self.capture.call('native-stop', [sys.executable, '-B', driver, 'stop', '--run', self.native_directory], env, 90)
+                native_stop = 'STOPPED'
+            except Exception as problem:
+                cleanup.append(str(problem))
+            try:
+                stopped = self.capture.stop()
+            except Exception as problem:
+                stopped = None
+                cleanup.append(str(problem))
+            self.stop_clock.set()
+            if self.clock_thread is not None:
+                self.clock_thread.join(3)
+            save(outcome_path, {'success': work and not cleanup and native_stop == 'STOPPED',
+                 'work_success': work, 'primary_error': error, 'native_stop': native_stop,
+                 'native_start_attempted': native_start, 'owned_stop': stopped, 'cleanup_errors': cleanup,
+                 'clock_thread_stopped': self.clock_thread is None or not self.clock_thread.is_alive(),
+                 'clock_failure': self.clock_error})
+
+
+def main():
+    global ROOT
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['prepare', 'run', 'resume', 'phase'])
+    parser.add_argument('--roles', type=Path)
+    parser.add_argument('--root', type=Path, default=ROOT)
+    parser.add_argument('--phase', help='explicit retained phase; send refuses a retained operation')
+    parser.add_argument('--height', type=int, default=1)
+    parser.add_argument('--owner-build', help='exact one-role owner repair for this retained run, resume/phase only')
+    parser.add_argument('--provider-daemon-build', help='exact one-role daemon server repair, resume only; enrolled client pins stay unchanged')
+    args = parser.parse_args()
+    need(args.root == C/'.local/CEC-NAM/S07/run-03' and args.root.is_absolute()
+         and not args.root.is_symlink(), 'EXPLICIT_CANONICAL_S07_FIXTURE_ROOT_REQUIRED')
+    ROOT = args.root
+    need(args.owner_build is None or args.action in ('resume', 'phase'),
+         'OWNER_REPAIR_REQUIRES_EXPLICIT_RETAINED_CONTINUATION')
+    need(args.provider_daemon_build is None or args.action == 'resume',
+         'PROVIDER_DAEMON_REPAIR_REQUIRES_EXPLICIT_RESUME')
+    if args.action == 'prepare':
+        need(args.roles is not None, 'CURRENT_ROLES_REQUIRED')
+        prepare(args)
+    elif args.action in ('run', 'resume'):
+        Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build).execute(resume=args.action == 'resume')
+    else:
+        need(args.phase is not None, 'EXPLICIT_PHASE_REQUIRED')
+        capture = Capture(ROOT/'captures')
+        try:
+            roles = select_owner(read(ROOT/'runtime.json'), args.owner_build)
+            phase(capture, roles, args.phase, args.height)
+        finally:
+            capture.stop()
+
+
+if __name__ == '__main__':
+    main()
