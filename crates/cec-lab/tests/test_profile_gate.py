@@ -73,8 +73,8 @@ class ProfileGate(unittest.TestCase):
     def query(self):
         return lab.reference_profile_identity(self.generator, lab.digest(self.generator))
 
-    def make_run(self):
-        path = self.root / ".local/run"
+    def make_run(self, path=None):
+        path = self.root / ".local/run" if path is None else path
         path.mkdir(mode=0o700)
         (path / "profile").mkdir(mode=0o700)
         (path / "bin").mkdir(mode=0o700)
@@ -122,6 +122,94 @@ class ProfileGate(unittest.TestCase):
         run.manifest_hash = lab.digest(path / "manifest.json")
         run._context, run._runtime_binaries, run.runtime_selection = None, {}, None
         return run
+
+    def controller_fixture(self):
+        source = self.root/'scripts/cec-lab'
+        source.parent.mkdir(mode=0o700)
+        source.write_bytes(Path(lab.__file__).read_bytes())
+        path = self.root/'.local/CEC-NAM/S08/integration-run-01/native'
+        path.parent.mkdir(parents=True,mode=0o700)
+        run = self.make_run(path)
+        driver = run.path/'bin/cec-lab-driver.py'
+        driver.write_bytes(b'public synthetic original frozen driver; never executed')
+        old_driver = lab.digest(driver)
+        run.manifest['driver_sha256'] = old_driver
+        run.manifest['binaries']['driver']['sha256'] = old_driver
+        run.manifest['immutable_files_sha256']['bin/cec-lab-driver.py'] = old_driver
+        self.put(run.path/'manifest.json',run.manifest)
+        run.manifest_hash = lab.digest(run.path/'manifest.json')
+        (run.path/'manifest.sha256').write_text(run.manifest_hash+'\n')
+        self.put(run.path.parent/'runtime.json',{'scope':'public synthetic controller binding only'})
+        loader = importlib.machinery.SourceFileLoader('controller_fixture_artifacts',str(REPOSITORY/'scripts/cec_artifacts.py'))
+        spec = importlib.util.spec_from_loader(loader.name,loader)
+        artifacts = importlib.util.module_from_spec(spec); loader.exec_module(artifacts)
+        store = artifacts.Store(self.root/'controller-store')
+        provenance = {'native_manifest_sha256':run.manifest_hash,'run_id':run.manifest['run_id'],
+            'original_generator_sha256':run.manifest['binaries']['generator']['sha256'],
+            'original_driver_sha256':old_driver,'original_runtime_sha256':lab.digest(run.path.parent/'runtime.json')}
+        build_id = store.publish_build({'controller':source},provenance)
+        _,build = store.select(build_id)
+        run._nam_supply_controller = (build_id,build)
+        identity = copy.deepcopy(self.identity); identity['driver_sha256'] = old_driver
+        for name,value in [('NAM_SUPPLY_SOURCE_ROOT',self.root),
+                           ('NAM_SUPPLY_ARTIFACT_STORE',store.root),('__file__',str(source))]:
+            current = patch.object(lab,name,value); current.start()
+            self.addCleanup(current.stop)
+        return run,build,identity,source,store.object(build['roles']['controller']['sha256'])
+
+    def test_supply_controller_double_binding_preserves_original_profile_and_queries_once(self):
+        run,build,identity,source,artifact = self.controller_fixture()
+        before = snapshot(run.path)
+        with patch.object(lab.subprocess,'run',return_value=self.result(identity)) as query:
+            run.require_active_profile(); run.require_active_profile()
+            query.assert_called_once()
+        self.assertEqual(run.binary_sha256('driver'),identity['driver_sha256'])
+        self.assertNotEqual(lab.digest(source),identity['driver_sha256'])
+        self.assertEqual(lab.digest(source),lab.digest(artifact))
+        self.assertEqual(snapshot(run.path),before)
+        run._nam_supply_controller = None; run._compiled_profile_identity = None
+        with patch.object(lab.subprocess,'run',return_value=self.result(identity)):
+            with self.assertRaisesRegex(lab.LabError,'REFERENCE_PROFILE_IDENTITY_MISMATCH'):
+                run.require_active_profile()
+
+    def test_supply_controller_refuses_malformed_foreign_and_changed_binding(self):
+        run,build,identity,source,artifact = self.controller_fixture()
+        original = copy.deepcopy(build)
+        for field in ['native_manifest_sha256','run_id','original_generator_sha256','original_driver_sha256','original_runtime_sha256']:
+            changed = copy.deepcopy(original); changed['provenance'][field] = '00'*32
+            key = sha((json.dumps(changed,sort_keys=True,separators=(',',':'))+'\n').encode())
+            run._nam_supply_controller = (key,changed)
+            with self.subTest(field=field), self.assertRaisesRegex(lab.LabError,'ORIGINAL_CONTEXT'):
+                run._check_nam_supply_controller()
+        run._nam_supply_controller = ('00'*32,original)
+        with self.assertRaisesRegex(lab.LabError,'CONTROLLER_BUILD'): run._check_nam_supply_controller()
+        run._nam_supply_controller = (sha((json.dumps(original,sort_keys=True,separators=(',',':'))+'\n').encode()),original)
+        exact = run.path; run.path = self.root/'.local/foreign-native'
+        with self.assertRaisesRegex(lab.LabError,'CONTROLLER_SCOPE'): run._check_nam_supply_controller()
+        run.path = exact
+        for name in ['_context','runtime_selection','_s28_node_selection']:
+            with patch.object(run,name,{'unrelated':'selection'},create=True):
+                with self.subTest(selection=name), self.assertRaisesRegex(lab.LabError,'CONTROLLER_SCOPE'):
+                    run._check_nam_supply_controller()
+        with patch.object(lab.subprocess,'run',return_value=self.result(identity)) as query:
+            run.require_active_profile()
+            source.write_bytes(source.read_bytes()+b'\n# changed controller')
+            with self.assertRaisesRegex(lab.LabError,'CONTROLLER_BYTES'): run.require_active_profile()
+            source.write_bytes(artifact.read_bytes())
+            artifact.chmod(0o700); artifact.write_bytes(b'changed immutable object'); artifact.chmod(0o500)
+            with self.assertRaisesRegex(lab.LabError,'CONTROLLER_BYTES'): run.require_active_profile()
+            query.assert_called_once()
+
+    def test_supply_controller_keeps_original_driver_and_profile_refusals(self):
+        run,_build,identity,_source,_artifact = self.controller_fixture()
+        driver = Path(run.binary('driver')); original = driver.read_bytes()
+        driver.write_bytes(original+b'changed')
+        with self.assertRaisesRegex(lab.LabError,'ORIGINAL_DRIVER_PIN'): run.require_active_profile()
+        driver.write_bytes(original)
+        verifier = run.path/'profile/nam-verifier.bin'
+        verifier.write_bytes(verifier.read_bytes()+b'changed')
+        with self.assertRaisesRegex(lab.LabError,'RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH'):
+            run.require_active_profile()
 
     def s23_selection_fixture(self):
         scope = self.root / '.local/CEC-PNDR/S23/attempt-01/rescue-01'

@@ -76,11 +76,19 @@ def sha(path):
     return digest.hexdigest()
 
 
-def module(name, path):
+def module(name, path, immutable=None):
     loader = importlib.machinery.SourceFileLoader(name, str(path))
     spec = importlib.util.spec_from_loader(name, loader)
     value = importlib.util.module_from_spec(spec)
-    loader.exec_module(value)
+    if immutable is None:
+        loader.exec_module(value)
+    else:
+        raw = immutable.read_bytes()
+        need(hashlib.sha256(raw).hexdigest() == sha(path) == immutable.name,
+             'EXECUTING_CONTROLLER_BYTES_CHANGED')
+        # Execute the verified immutable bytes. The maintained source filename
+        # supplies only the existing ROOT/checkpoint-helper location context.
+        exec(compile(raw, str(path), 'exec'), value.__dict__)
     return value
 
 
@@ -514,6 +522,30 @@ def select_current_discovery(runtime, roles, build_id=None):
     return path if path.name != 'current-discovery-selection.json' else None
 
 
+def select_controller(runtime, build_id):
+    if build_id is None:
+        return None, None, None
+    need(ROOT == SUPPLY_ROOT and len(build_id) == 64
+         and all(c in '0123456789abcdef' for c in build_id), 'EXACT_CONTROLLER_BUILD_REQUIRED')
+    artifact = module('nam_payments_controller_artifacts', C/'scripts/cec_artifacts.py')
+    store = artifact.Store()
+    need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_CONTROLLER_STORE_REQUIRED')
+    selected, build = validated_build_selection(store, build_id)
+    need(selected == build_id and set(build['roles']) == {'controller'}, 'EXACT_CONTROLLER_ROLE_REQUIRED')
+    native = Path(runtime['native_directory'])
+    manifest = read(native/'manifest.json')
+    expected = {'native_manifest_sha256': sha(native/'manifest.json'), 'run_id': manifest['run_id'],
+                'original_generator_sha256': manifest['binaries']['generator']['sha256'],
+                'original_driver_sha256': manifest['binaries']['driver']['sha256'],
+                'original_runtime_sha256': sha(ROOT/'runtime.json')}
+    need(isinstance(build['provenance'], dict)
+         and all(build['provenance'].get(key) == value for key, value in expected.items()),
+         'CONTROLLER_ORIGINAL_CONTEXT_REQUIRED')
+    row = build['roles']['controller']
+    need(sha(C/'scripts/cec-lab') == row['sha256'], 'REVIEWED_CURRENT_CONTROLLER_REQUIRED')
+    return build_id, build, store.object(row['sha256'])
+
+
 def prepare(args):
     need(not ROOT.exists(), 'FRESH_ABSENT_SELECTED_RUN_REQUIRED')
     roles_input = read(args.roles)
@@ -605,7 +637,7 @@ def prepare(args):
 
 
 class Journey:
-    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None):
+    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None, controller_build=None):
         self.runtime = read(ROOT/'runtime.json')
         initial_roles = select_pre_enrollment_workers(self.runtime, select_owner(self.runtime, owner_build), pre_enrollment_build)
         self.roles = initial_roles
@@ -615,10 +647,11 @@ class Journey:
             effective_runtime = {**self.runtime, 'coordinator': initial_roles['provider']}
         self.coordinator = select_provider_daemon(effective_runtime, provider_daemon_build)
         need(set(self.coordinator) == {'path', 'sha256_hex'}, 'COORDINATOR_PIN_REQUIRED')
+        controller_id, controller_metadata, controller_path = select_controller(self.runtime, controller_build)
         previous_repository = os.environ.get('CEC_LAB_REPOSITORY')
         os.environ['CEC_LAB_REPOSITORY'] = str(C)
         try:
-            self.lab = module('nam_payments_lab', C/'scripts/cec-lab')
+            self.lab = module('nam_payments_lab', C/'scripts/cec-lab', immutable=controller_path)
         finally:
             if previous_repository is None:
                 os.environ.pop('CEC_LAB_REPOSITORY', None)
@@ -629,7 +662,7 @@ class Journey:
              and not self.native_directory.is_symlink()
              and self.native_directory.resolve() == self.native_directory
              and self.native_directory.parent == ROOT, 'NATIVE_DIRECTORY_CANONICAL_SCOPE')
-        self.run = self.lab.Run(self.native_directory)
+        self.run = self.lab.Run(self.native_directory, controller_build_id=controller_id, controller_build=controller_metadata)
         # Confine this owned controller before provider/clock/actor descendants;
         # later native starts verify that inherited envelope without narrowing.
         self.run.enforce_workload_envelope()
@@ -1099,6 +1132,7 @@ def main():
     parser.add_argument('--height', type=int, default=1)
     parser.add_argument('--owner-build', help='exact one-role owner repair for this retained run, resume/phase only')
     parser.add_argument('--pre-enrollment-build', help='exact archive/provider pair before initial enrollment; existing selection is immutable')
+    parser.add_argument('--controller-build', help='exact reviewed current controller artifact; original native driver stays pinned')
     parser.add_argument('--current-discovery-build', help='exact immutable worker for the maintained read-only current-discovery seam')
     parser.add_argument('--provider-daemon-build', help='exact one-role daemon server repair, resume only; enrolled client pins stay unchanged')
     args = parser.parse_args()
@@ -1111,6 +1145,8 @@ def main():
          'INITIAL_WORKER_REPAIR_REQUIRES_EXPLICIT_RETAINED_CONTINUATION')
     need(args.pre_enrollment_build is None or args.provider_daemon_build is None,
          'INITIAL_WORKER_SELECTION_CANNOT_COMBINE_SERVER_ONLY_REPAIR')
+    need(args.controller_build is None or args.action in ('run', 'resume'),
+         'CONTROLLER_SELECTION_REQUIRES_RETAINED_EXECUTION')
     need(args.current_discovery_build is None or args.action in ('resume', 'phase'),
          'CURRENT_DISCOVERY_SELECTION_REQUIRES_RETAINED_CONTINUATION')
     need(args.provider_daemon_build is None or args.action == 'resume',
@@ -1119,7 +1155,7 @@ def main():
         need(args.roles is not None, 'CURRENT_ROLES_REQUIRED')
         prepare(args)
     elif args.action in ('run', 'resume'):
-        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build, current_discovery_build=args.current_discovery_build)
+        journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build, current_discovery_build=args.current_discovery_build, controller_build=args.controller_build)
         if ROOT == SUPPLY_ROOT:
             journey.execute_supply(resume=args.action == 'resume')
         else:
