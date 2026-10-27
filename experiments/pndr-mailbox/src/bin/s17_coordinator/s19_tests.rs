@@ -3,6 +3,41 @@ use super::*;
 use std::os::unix::fs::DirBuilderExt;
 
 #[test]
+fn preupload_control_visibility_keeps_same_cipher_or_identity_on_strict_path() {
+    // Receipt signatures and bytes are verified by StartupSenderInventory;
+    // this exercises the selector after that boundary, with public DATA only.
+    let expected = a::Association {
+        object: [1; 32],
+        length: 128,
+        digest: [2; 32],
+        grant: [3; 32],
+        generation: 1,
+        request: [1; 32],
+    };
+    assert!(preupload_control_visible(&expected, &expected));
+    let absent = a::Association {
+        object: [4; 32],
+        length: 64,
+        digest: [5; 32],
+        grant: [6; 32],
+        generation: 2,
+        request: [7; 32],
+    };
+    assert!(!preupload_control_visible(&expected, &absent));
+    // The same ciphertext under another object and either retained identity
+    // with changed bytes must not look like a never-materialized control.
+    for field in 0..3 {
+        let mut observed = absent.clone();
+        match field {
+            0 => observed.digest = expected.digest,
+            1 => observed.object = expected.object,
+            _ => observed.request = expected.request,
+        }
+        assert!(preupload_control_visible(&expected, &observed));
+    }
+}
+
+#[test]
 fn discovery_v3_uses_selected_capacity_and_u16_history_count() -> Result<()> {
     let capacity = w::Capacity::S28LocalV1;
     let maximum = capacity.max_transactions();

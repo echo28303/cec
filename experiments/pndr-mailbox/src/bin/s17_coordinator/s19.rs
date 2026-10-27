@@ -547,6 +547,155 @@ impl StartupPendingNative {
         driver.native_copies = copies;
         result
     }
+    fn check_preupload_parent(
+        &self,
+        work: &Path,
+        pair: &w::Pair,
+        completed_serial: u64,
+        current: &v::Transaction,
+    ) -> Result<()> {
+        certificate(pair, current)?;
+        l::need(
+            completed_serial > 0
+                && completed_serial.checked_add(1) == Some(self.serial)
+                && nam_history_pending_parent_matches(
+                    work,
+                    self.statement.as_ref().ok_or(Error::Denied)?,
+                    &self.binding,
+                    &current.statement,
+                    checked(pair.identity())?,
+                ),
+        )
+    }
+    fn authenticate_preupload_data(
+        &self,
+        driver: &mut Driver,
+        current: &v::Transaction,
+    ) -> Result<()> {
+        let statement = self.statement.as_ref().ok_or(Error::Denied)?;
+        let dir = driver.sender.work.join(format!("native-{}", self.serial));
+        l::need(
+            l::read(&dir.join("parent-committed"), statement.capacity.max_body())?.as_slice()
+                == current.encode()?,
+        )?;
+        let descriptor = l::read(&dir.join("descriptor"), 24576)?;
+        let archive = l::read(
+            &dir.join("archive"),
+            current_local::raw_limit(statement.capacity),
+        )?;
+        l::need(
+            descriptor.as_slice() == self.descriptor
+                && archive.len() as u64 == self.binding.archive_length
+                && p::hash(&archive, &driver.sender.m) == self.binding.archive_digest,
+        )?;
+        // Read all original sealed bytes and identities before helpers that can
+        // allocate them for a fresh request. Admission times/tickets need not
+        // exist before the first reserve and are not created during discovery.
+        let capsule = l::read(&dir.join("capsule"), 65536)?;
+        let stream = l::read(
+            &dir.join("stream"),
+            current_local::sealed_limit(statement.capacity),
+        )?;
+        let control = l::read(
+            &dir.join("control"),
+            control_bytes(statement.capacity) as usize,
+        )?;
+        l::need(p::hash(&control, &driver.sender.m) == self.control)?;
+        let mut blobs = vec![capsule.as_slice()];
+        blobs.extend(stream.chunks(current_local::chunk_bytes(statement.capacity)));
+        for domain in 0..2 {
+            l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+            for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                let request = l::read(&dir.join(format!("request-{domain}-{ordinal:02}")), 32)?;
+                l::need(request.len() == 32 && request.as_slice() != [0; 32])?;
+            }
+            for batch in (0..blobs.len().div_ceil(8)).chain(std::iter::once(127)) {
+                let request = l::read(&dir.join(format!("set-{domain}-{batch}")), 32)?;
+                l::need(request.len() == 32 && request.as_slice() != [0; 32])?;
+            }
+            // A locally retained control receipt/protection with no catalog
+            // object is lost evidence, never a prospective-upload candidate.
+            for name in [
+                format!("receipt-{domain}-127"),
+                format!("protected-{domain}-127"),
+            ] {
+                l::need(
+                    !dir.join(name)
+                        .try_exists()
+                        .map_err(|_| Error::StorageUnavailable)?,
+                )?;
+            }
+            let raw_slot = l::read(&dir.join(format!("archive-slot-{domain}")), 1)?;
+            let slot = usize::from(*raw_slot.first().ok_or(Error::Denied)?);
+            l::need(slot < 2 && driver.sender.services[domain].puts.len() == 3)?;
+            let mut members = current.statement.closure[domain].members.clone();
+            let mut sets = current.statement.closure[domain].sets.clone();
+            for (ordinal, bytes) in blobs.iter().enumerate() {
+                members.push(encode_association(
+                    &driver.planned_native_member(&dir, domain, ordinal, slot, bytes)?,
+                ));
+            }
+            let root = members[current.statement.closure[domain].members.len()];
+            let intent =
+                encode_association(&driver.planned_native_member(&dir, domain, 127, 2, &control)?);
+            members.push(intent);
+            for (batch, chunk) in blobs.chunks(8).enumerate().chain(std::iter::once((
+                127,
+                std::slice::from_ref(&control.as_slice()),
+            ))) {
+                let (grant, request, _) = driver.sender.proposed_set(
+                    &dir,
+                    domain,
+                    batch,
+                    if batch == 127 { 2 } else { slot },
+                    chunk.iter().map(|bytes| bytes.len() as u32).collect(),
+                )?;
+                let mut reference = [0; 64];
+                reference[..32].copy_from_slice(&grant);
+                reference[32..].copy_from_slice(&request);
+                sets.push(reference);
+            }
+            l::need(
+                statement.intents[domain] == intent
+                    && statement.closure[domain]
+                        == w::Closure {
+                            root,
+                            members,
+                            sets,
+                        },
+            )?;
+        }
+        driver.retain_native_writer(&dir)?;
+        for service in &driver.sender.services {
+            let writer = service.writer.as_ref().ok_or(Error::Denied)?.fields();
+            l::need(
+                writer.generation == statement.generation && writer.session == statement.session,
+            )?;
+        }
+        let intent = checked(w::Intent::parse_for_capacity(
+            &self.intent,
+            statement.capacity,
+        ))?;
+        l::need(checked(intent.finish(statement.intents))? == *statement)?;
+        driver.prepare_native_archive(&dir, &descriptor, &archive)?;
+        driver.prepare_native_control(&dir, &self.intent)
+    }
+}
+
+fn preupload_control_visible(expected: &a::Association, actual: &a::Association) -> bool {
+    actual.digest == expected.digest
+        || actual.object == expected.object
+        || actual.request == expected.request
+}
+
+fn preupload_transaction_check(transaction: Result<v::Transaction>) -> Result<()> {
+    match transaction {
+        // GET absence is unsigned. It only permits retaining quarantined DATA;
+        // it supplies no permission to PREPARE, COMMIT, or replace an identity.
+        Err(Error::MissingObject) => Ok(()),
+        Ok(_) => Err(Error::Denied),
+        Err(error) => Err(error),
+    }
 }
 fn pending_parent_matches(
     statement: &w::Statement,
@@ -1077,6 +1226,89 @@ mod startup_pending_tests {
     }
 
     #[test]
+    fn nam_preupload_data_requires_exact_signed_parent_and_no_retained_transaction() -> Result<()> {
+        let (pair, current) = signed_terminal(0, false)?;
+        let mut statement = current.statement.clone();
+        statement.native.parent = current.statement.native.head;
+        statement.native.head = [61; 32];
+        statement.native.private_manifest = [62; 32];
+        statement.native.public_record = [63; 32];
+        statement.native.command_kind = 2;
+        let pending = StartupPendingNative {
+            serial: 55,
+            reconciled: false,
+            binding: statement.native.clone(),
+            statement: Some(statement),
+            descriptor: b"retained-descriptor".to_vec(),
+            intent: Vec::new(),
+            control: [64; 32],
+        };
+        let work = Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send");
+        pending.check_preupload_parent(&work, &pair, 54, &current)?;
+        assert!(!pending.reconciled);
+        for serial in [0, 53, 55, u64::MAX] {
+            assert!(
+                pending
+                    .check_preupload_parent(&work, &pair, serial, &current)
+                    .is_err()
+            );
+        }
+        assert!(
+            pending
+                .check_preupload_parent(
+                    &Path::new(l::PRIVATE_S30).join("p/send"),
+                    &pair,
+                    54,
+                    &current,
+                )
+                .is_err()
+        );
+        let (_, mut changed) = signed_terminal(0, false)?;
+        changed.statement.session = [65; 32];
+        assert!(
+            pending
+                .check_preupload_parent(&work, &pair, 54, &changed)
+                .is_err()
+        );
+        let (_, mut lost) = signed_terminal(0, false)?;
+        lost.records.remove(0);
+        assert!(
+            pending
+                .check_preupload_parent(&work, &pair, 54, &lost)
+                .is_err()
+        );
+        // An unsigned absent reply passes only this negative-evidence check.
+        // Any actually retained preparation or terminal decision closes the
+        // pre-upload branch; it cannot recreate a missing control obligation.
+        preupload_transaction_check(Err(Error::MissingObject))?;
+        for error in [
+            Error::Busy,
+            Error::Denied,
+            Error::StorageUnavailable,
+            Error::Invalid,
+        ] {
+            assert!(
+                matches!(preupload_transaction_check(Err(error)), Err(actual) if actual == error)
+            );
+        }
+        let (_, mut prepared) = signed_terminal(0, false)?;
+        prepared.records.truncate(1);
+        assert!(preupload_transaction_check(Ok(prepared)).is_err());
+        for abort in [false, true] {
+            let (_, transaction) = signed_terminal(0, abort)?;
+            assert!(preupload_transaction_check(Ok(transaction)).is_err());
+        }
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend(16u64.to_be_bytes());
+        request.extend(b"retained-archive");
+        pending.check_request(&request)?;
+        *request.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(pending.check_request(&request).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn exact_startup_pending_request_parent_and_cold_scope_refuse_changes() -> Result<()> {
         // Public synthetic DATA tests matching only; no certificate/availability
         // or financial authority is claimed by this source-level fixture.
@@ -1282,6 +1514,19 @@ impl StartupSenderInventory {
             .flatten()
             .any(|bytes| super::current_local::control_cipher(capacity, bytes))
     }
+    fn lacks_pending_control(&self, pending: &StartupPendingNative) -> Result<bool> {
+        let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
+        for domain in 0..2 {
+            let expected = decode_association(&statement.intents[domain])?;
+            l::need(expected.digest == pending.control)?;
+            if self.catalogs[domain].objects().iter().any(|receipt| {
+                preupload_control_visible(&expected, &a::Association::from_receipt(receipt))
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub(super) fn discover_current_startup(
@@ -1289,27 +1534,61 @@ pub(super) fn discover_current_startup(
     inventory: StartupSenderInventory,
 ) -> Result<()> {
     let pending = load_startup_pending(driver)?;
+    let preupload = match pending.as_ref() {
+        // load_startup_pending already confines kind 2 to the exact NAM sender
+        // and signed predecessor. A control visible on either side stays on
+        // the existing materialized-pending path, including its strict refusals.
+        Some(pending) if pending.binding.command_kind == 2 => {
+            inventory.lacks_pending_control(pending)?
+        }
+        _ => false,
+    };
     let mut stage = 0;
-    discover_at(driver, &mut stage, pending.as_ref(), true, Some(inventory)).inspect_err(
-        |error| {
-            eprintln!(
-                "S28_STARTUP_DISCOVERY_FAIL stage={stage} class={}",
-                *error as u8
-            );
-        },
-    )?;
+    discover_at(
+        driver,
+        &mut stage,
+        pending.as_ref().filter(|_| !preupload),
+        true,
+        Some(inventory),
+    )
+    .inspect_err(|error| {
+        eprintln!(
+            "S28_STARTUP_DISCOVERY_FAIL stage={stage} class={}",
+            *error as u8
+        );
+    })?;
     if let Some(pending) = pending {
         let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
         let current = driver.sender.current()?;
-        certificate(&driver.sender.pair, &current)?;
-        l::need(
-            current.statement.generation == statement.generation
-                && current.statement.session == statement.session
-                && (current.statement.native.head == statement.native.parent
-                    || current.statement == *statement)
-                && (driver.publication_serial == pending.serial - 1
-                    || driver.publication_serial == pending.serial),
-        )?;
+        if preupload {
+            pending.check_preupload_parent(
+                &driver.sender.work,
+                &driver.sender.pair,
+                driver.publication_serial,
+                &current,
+            )?;
+            let id = checked(statement.identity())?;
+            for domain in 0..2 {
+                preupload_transaction_check(driver.sender.get(domain, id))?;
+            }
+            pending.authenticate_preupload_data(driver, &current)?;
+            // Owner reopening must not turn a changed current selection into
+            // startup permission. Normal op3 will perform its own fresh checks.
+            let selected = driver.sender.current()?;
+            certificate(&driver.sender.pair, &selected)?;
+            l::need(selected.encode()? == current.encode()?)?;
+            eprintln!("S28_STARTUP_DISCOVERY=EXACT_PREUPLOAD_DATA_QUARANTINED");
+        } else {
+            certificate(&driver.sender.pair, &current)?;
+            l::need(
+                current.statement.generation == statement.generation
+                    && current.statement.session == statement.session
+                    && (current.statement.native.head == statement.native.parent
+                        || current.statement == *statement)
+                    && (driver.publication_serial == pending.serial - 1
+                        || driver.publication_serial == pending.serial),
+            )?;
+        }
         driver.startup_pending = Some(pending);
     }
     Ok(())
