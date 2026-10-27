@@ -498,28 +498,63 @@ pub struct Observation {
     pub records: Vec<Record>,
 }
 impl Observation {
-    pub fn encode(&self) -> Result<Vec<u8>> {
+    /// The authenticated original pair selects this unsigned transport envelope.
+    /// Snapshot and record signatures retain their exact existing byte formats.
+    pub fn encode(&self, pair: &Pair) -> Result<Vec<u8>> {
+        let count = self.records.len();
+        if count > pair.capacity.max_transactions() * 3 {
+            return Err(Error::Invalid);
+        }
+        let pair_id = checked(pair.identity())?;
+        if self
+            .records
+            .iter()
+            .any(|record| record.fields().pair != pair_id)
+        {
+            return Err(Error::Invalid);
+        }
+        let maximum = if pair.capacity == Capacity::S28LocalV1 {
+            wire::S28Local::MAX_BODY_BYTES
+        } else {
+            MAX_BODY
+        };
         let mut v = Vec::new();
         blob(&mut v, &self.snapshot);
-        v.push(self.records.len() as u8);
+        if pair.capacity == Capacity::S28LocalV1 {
+            v.extend(
+                u16::try_from(count)
+                    .map_err(|_| Error::Invalid)?
+                    .to_be_bytes(),
+            );
+        } else {
+            v.push(u8::try_from(count).map_err(|_| Error::Invalid)?);
+        }
         for r in &self.records {
             blob(&mut v, r.bytes())
         }
-        if v.len()
-            > if self.snapshot.starts_with(b"PNDRPUBO\x03") {
-                wire::S28Local::MAX_BODY_BYTES
-            } else {
-                MAX_BODY
-            }
-        {
+        if v.len() > maximum {
             return Err(Error::Invalid);
         }
         Ok(v)
     }
     pub fn parse(raw: &[u8], pair: &Pair) -> Result<Self> {
+        let maximum = if pair.capacity == Capacity::S28LocalV1 {
+            wire::S28Local::MAX_BODY_BYTES
+        } else {
+            MAX_BODY
+        };
+        if raw.len() > maximum {
+            return Err(Error::Invalid);
+        }
         let mut c = Cursor::with_capacity(raw, pair.capacity);
         let snapshot = c.blob()?.to_vec();
-        let n = c.byte()? as usize;
+        let n = if pair.capacity == Capacity::S28LocalV1 {
+            usize::from(u16::from_be_bytes(
+                c.take(2)?.try_into().map_err(|_| Error::Invalid)?,
+            ))
+        } else {
+            usize::from(c.byte()?)
+        };
         if n > pair.capacity.max_transactions() * 3 {
             return Err(Error::Invalid);
         }
@@ -963,9 +998,9 @@ impl Store {
         )>,
     ) -> Result<(u64, u64)> {
         let e = self.enrollment12()?;
-        let mut members = Vec::new();
+        let mut members: BTreeMap<&[u8], usize> = BTreeMap::new();
         let mut total = 0u64;
-        for raw in &closure.members {
+        for (index, raw) in closure.members.iter().enumerate() {
             let a = Association::from_wire(raw)?;
             if let Some((associations, _)) = checked {
                 let (receipt, length) = associations.get(&a.object).ok_or(Error::Denied)?;
@@ -990,20 +1025,21 @@ impl Store {
             total = total
                 .checked_add(u64::from(a.length))
                 .ok_or(Error::Invalid)?;
-            members.push(a)
+            // Preserve position()'s first match, including duplicate DATA.
+            members.entry(raw.as_slice()).or_insert(index);
         }
         let mut covered = BTreeSet::new();
+        let mut encoded = Vec::with_capacity(wire::MEMBER_BYTES);
         let check = |protection: &super::admission::Protected| {
             let f = protection.fields();
             if f.namespace != e.namespace || f.account != e.account || f.policy != e.policy {
                 return Err(Error::Denied);
             }
             for member in &f.members {
-                let index = members
-                    .iter()
-                    .position(|m| m == member)
-                    .ok_or(Error::Denied)?;
-                covered.insert(index);
+                encoded.clear();
+                member.encode(&mut encoded);
+                let index = members.get(encoded.as_slice()).ok_or(Error::Denied)?;
+                covered.insert(*index);
             }
             Ok(())
         };
@@ -1015,10 +1051,10 @@ impl Store {
         } else {
             self.with_retained_protections(&closure.sets, current, check)?;
         }
-        if covered.len() != members.len() {
+        if covered.len() != closure.members.len() {
             return Err(Error::Denied);
         }
-        Ok((members.len() as u64, total))
+        Ok((closure.members.len() as u64, total))
     }
     fn publication_validate_historical_closure(
         &self,
@@ -1026,9 +1062,9 @@ impl Store {
         audit: &mut HistoricalClosureAudit<'_>,
     ) -> Result<(u64, u64)> {
         let e = self.enrollment12()?;
-        let mut members = Vec::new();
+        let mut members: BTreeMap<&[u8], usize> = BTreeMap::new();
         let mut total = 0u64;
-        for raw in &closure.members {
+        for (index, raw) in closure.members.iter().enumerate() {
             let association = Association::from_wire(raw)?;
             if let Some((checked, _)) = audit.checked {
                 let (receipt, length) = checked.get(&association.object).ok_or(Error::Denied)?;
@@ -1062,9 +1098,11 @@ impl Store {
             total = total
                 .checked_add(u64::from(association.length))
                 .ok_or(Error::Invalid)?;
-            members.push(association);
+            // Full canonical associations, never object identities alone.
+            members.entry(raw.as_slice()).or_insert(index);
         }
         let mut covered = BTreeSet::new();
+        let mut encoded = Vec::with_capacity(wire::MEMBER_BYTES);
         if !closure.sets.is_empty() {
             let protections = if let Some((_, ledger)) = audit.checked {
                 ledger
@@ -1085,19 +1123,18 @@ impl Store {
                     return Err(Error::Denied);
                 }
                 for member in &fields.members {
-                    let index = members
-                        .iter()
-                        .position(|known| known == member)
-                        .ok_or(Error::Denied)?;
-                    covered.insert(index);
+                    encoded.clear();
+                    member.encode(&mut encoded);
+                    let index = members.get(encoded.as_slice()).ok_or(Error::Denied)?;
+                    covered.insert(*index);
                 }
                 Ok(())
             })?;
         }
-        if covered.len() != members.len() {
+        if covered.len() != closure.members.len() {
             return Err(Error::Denied);
         }
-        Ok((members.len() as u64, total))
+        Ok((closure.members.len() as u64, total))
     }
     fn publication_charge(s: &Statement, domain: usize) -> Result<u64> {
         let mut n = 1u64
@@ -2871,7 +2908,7 @@ impl Store {
                 let cut = r.id()?;
                 r.end()?;
                 self.publication_observe(&h.capability, h.query, revision, cut)?
-                    .encode()?
+                    .encode(&pair)?
             }
             GET => {
                 let id = r.id()?;
@@ -3069,6 +3106,150 @@ impl Store {
             self.audit_inner()?;
             Ok(record)
         })())
+    }
+}
+
+#[cfg(test)]
+mod observation_capacity_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    // Genuine signatures over synthetic protocol records exercise only the
+    // observation transport; this fixture makes no monetary/native claim.
+    fn signed_observation(capacity: Capacity, count: usize) -> (Pair, Observation, Id) {
+        let keys = [
+            SigningKey::from_bytes(&[71; 32]),
+            SigningKey::from_bytes(&[72; 32]),
+        ];
+        let pair = Pair {
+            capacity,
+            original: [1; 160],
+            domains: std::array::from_fn(|domain| wire::Domain {
+                service: [2 + domain as u8; 32],
+                key: keys[domain].verifying_key().to_bytes(),
+                enrollment: [4 + domain as u8; 32],
+            }),
+        };
+        let pair_id = pair.identity().unwrap();
+        let mut cut = pair_id;
+        let mut records = Vec::new();
+        for index in 0..count {
+            let phase = [wire::PREPARED_A, wire::COMMIT, wire::SETTLED_COMMIT][index % 3];
+            let mut request = [6; 32];
+            request[..8].copy_from_slice(&((index / 3) as u64).to_be_bytes());
+            let fields = wire::RecordFields {
+                pair: pair_id,
+                request,
+                statement: request,
+                revision: index as u64 + 1,
+                previous: cut,
+                peer_record: if phase == wire::PREPARED_A {
+                    [0; 32]
+                } else {
+                    [7; 32]
+                },
+                phase,
+                domain: 0,
+            };
+            let mut raw = fields.body().unwrap();
+            raw.extend(keys[0].sign(&wire::signature_message(&raw)).to_bytes());
+            let record = Record::parse(&raw, &pair).unwrap();
+            cut = record.identity();
+            records.push(record);
+        }
+        let challenge = [8; 32];
+        let fields = wire::SnapshotFields {
+            pair: pair_id,
+            challenge,
+            generation: 1,
+            session: [9; 32],
+            head: [10; 32],
+            publication: [11; 32],
+            revision: count as u64,
+            cut,
+            pending: [0; 32],
+            ready: true,
+            domain: 0,
+        };
+        let mut snapshot = fields.body().unwrap();
+        snapshot.extend(keys[0].sign(&wire::signature_message(&snapshot)).to_bytes());
+        wire::Snapshot::verify(&snapshot, &pair, challenge, 0).unwrap();
+        (pair, Observation { snapshot, records }, challenge)
+    }
+
+    #[test]
+    fn s28_signed_observation_crosses_43_44_and_u8_boundaries_without_changing_signed_data() {
+        for count in [43 * 3, 44 * 3, 256, wire::S28Local::MAX_PUBLICATIONS * 3] {
+            let (pair, observation, challenge) = signed_observation(Capacity::S28LocalV1, count);
+            assert!(observation.snapshot.starts_with(b"PNDRPUBO\x01"));
+            assert_eq!(observation.snapshot.len(), 315);
+            let raw = observation.encode(&pair).unwrap();
+            assert_eq!(raw.len(), 4 + 315 + 2 + count * (4 + 243));
+            if count == 43 * 3 {
+                assert!(raw.len() < MAX_BODY);
+            }
+            if count == 44 * 3 {
+                assert!(raw.len() > MAX_BODY);
+            }
+            assert!(raw.len() <= pair.capacity.max_body());
+            let decoded = Observation::parse(&raw, &pair).unwrap();
+            assert_eq!(decoded.snapshot, observation.snapshot);
+            assert_eq!(decoded.records.len(), count);
+            wire::Snapshot::verify(&decoded.snapshot, &pair, challenge, 0).unwrap();
+            for (before, after) in observation.records.iter().zip(&decoded.records) {
+                assert_eq!(before.bytes(), after.bytes());
+            }
+            for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
+                let mut foreign = pair.clone();
+                foreign.capacity = capacity;
+                assert!(observation.encode(&foreign).is_err());
+                assert!(Observation::parse(&raw, &foreign).is_err());
+            }
+            // The displaced S28 u8 envelope is refused, never guessed/converted.
+            if count <= u8::MAX as usize {
+                let mut old = Vec::new();
+                blob(&mut old, &observation.snapshot);
+                old.push(count as u8);
+                for record in &observation.records {
+                    blob(&mut old, record.bytes());
+                }
+                assert!(Observation::parse(&old, &pair).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn observation_capacity_limits_refuse_truncation_oversize_and_preserve_other_profiles() {
+        let (pair, mut observation, _) = signed_observation(Capacity::S28LocalV1, 0);
+        observation.snapshot = vec![0; pair.capacity.max_body()];
+        assert!(observation.encode(&pair).is_err());
+        assert!(Observation::parse(&vec![0; pair.capacity.max_body() + 1], &pair).is_err());
+        let (pair, mut observation, _) =
+            signed_observation(Capacity::S28LocalV1, wire::S28Local::MAX_PUBLICATIONS * 3);
+        let raw = observation.encode(&pair).unwrap();
+        let mut excessive = raw.clone();
+        excessive[4 + 315..4 + 315 + 2]
+            .copy_from_slice(&((wire::S28Local::MAX_PUBLICATIONS * 3 + 1) as u16).to_be_bytes());
+        assert!(Observation::parse(&excessive, &pair).is_err());
+        observation.records.push(observation.records[0].clone());
+        assert!(observation.encode(&pair).is_err());
+        let mut truncated = raw.clone();
+        truncated.pop();
+        assert!(Observation::parse(&truncated, &pair).is_err());
+        let mut trailing = raw;
+        trailing.push(0);
+        assert!(Observation::parse(&trailing, &pair).is_err());
+        for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
+            let (pair, observation, challenge) = signed_observation(capacity, 48);
+            let raw = observation.encode(&pair).unwrap();
+            assert_eq!(raw[4 + 315], 48);
+            assert_eq!(raw.len(), 4 + 315 + 1 + 48 * (4 + 243));
+            let decoded = Observation::parse(&raw, &pair).unwrap();
+            wire::Snapshot::verify(&decoded.snapshot, &pair, challenge, 0).unwrap();
+            assert_eq!(decoded.records.len(), 48);
+            let (pair, observation, _) = signed_observation(capacity, 49);
+            assert!(observation.encode(&pair).is_err());
+        }
     }
 }
 
@@ -3608,6 +3789,127 @@ mod historical_audit_tests {
             "current protection result={expired:?}"
         );
         Ok(())
+    }
+    #[test]
+    fn protection_visit_rechecks_clock_for_every_set() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct VisitClock {
+            calls: AtomicUsize,
+            later: u64,
+        }
+        impl a::Clock for VisitClock {
+            fn seconds(&self) -> Result<u64> {
+                Ok(if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    100
+                } else {
+                    self.later
+                })
+            }
+        }
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = Temp(std::env::temp_dir().join(format!(
+            "cec-protection-clock-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix)
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let (mut store, closures, _) =
+            fixture(&root.0.join("namespace"), Arc::new(Metrics::default()))?;
+        let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        let audit = store.historical_protection_audit()?;
+        let until = store.fc()?.policy.max_funded_until;
+        for audited in [false, true] {
+            for (later, expected, visited, calls) in [
+                (100, Ok(()), 3, 3),
+                (until, Err(Error::Denied), 1, 2),
+                (99, Err(Error::Invalid), 1, 2),
+                (0, Err(Error::Invalid), 1, 2),
+            ] {
+                let clock = Arc::new(VisitClock {
+                    calls: AtomicUsize::new(0),
+                    later,
+                });
+                store.clock = clock.clone();
+                let mut accepted = 0;
+                let check = |_: &a::Protected| {
+                    accepted += 1;
+                    Ok(())
+                };
+                let result = if audited {
+                    store.with_audited_current_protections(&audit, &closures[2].sets, check)
+                } else {
+                    store.with_retained_protections(&closures[2].sets, true, check)
+                };
+                assert_eq!(result, expected);
+                assert_eq!(accepted, visited);
+                assert_eq!(clock.calls.load(Ordering::SeqCst), calls);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn closure_index_preserves_exact_associations_and_duplicate_coverage() -> Result<()> {
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = Temp(std::env::temp_dir().join(format!(
+            "cec-closure-index-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix)
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let (store, closures, _) =
+            fixture(&root.0.join("namespace"), Arc::new(Metrics::default()))?;
+        let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        store.audit_inner_with(|_, associations, ledger| {
+            let ledger = ledger.ok_or(Error::IntegrityFailure)?;
+            let check = |closure: &wire::Closure, expected| {
+                assert_eq!(
+                    store.publication_validate_closure_checked(
+                        closure,
+                        true,
+                        Some((associations, ledger)),
+                    ),
+                    expected
+                );
+                let mut audit = HistoricalClosureAudit {
+                    checked: Some((associations, ledger)),
+                    ..HistoricalClosureAudit::default()
+                };
+                assert_eq!(
+                    store.publication_validate_historical_closure(closure, &mut audit),
+                    expected
+                );
+            };
+            let original = &closures[2];
+            check(original, Ok((3, 192)));
+            let mut reordered = original.clone();
+            reordered.members.reverse();
+            check(&reordered, Ok((3, 192)));
+            // Change each field independently while retaining a valid wire
+            // encoding. An object match cannot replace association equality.
+            for offset in [0, 35, 36, 68, 107, 108] {
+                let mut changed = original.clone();
+                changed.members[0][offset] = changed.members[0][offset].wrapping_add(1);
+                check(&changed, Err(Error::Denied));
+            }
+            let mut duplicate = original.clone();
+            duplicate.members.push(original.members[0]);
+            check(&duplicate, Err(Error::Denied));
+            let mut uncovered = original.clone();
+            uncovered.sets.pop();
+            check(&uncovered, Err(Error::Denied));
+            let mut outside = original.clone();
+            outside.members.pop();
+            check(&outside, Err(Error::Denied));
+            Ok(())
+        })
     }
     #[test]
     fn cumulative_historical_closures_reuse_one_audit_and_fresh_corruption_refuses() -> Result<()> {

@@ -551,28 +551,12 @@ impl Transport for UnixTransport {
             Ok(v) => v,
             Err(e) => return [Err(e), Err(e)],
         };
-        let mut reader = Reader::new(&raw);
-        let result = (|| -> Result<[Result<Observation>; 2]> {
-            let mut one = || -> Result<Result<Observation>> {
-                let status = reader.byte()?;
-                let blob = reader.blob(MAX_RESPONSE)?;
-                if status != 0 {
-                    if !blob.is_empty() {
-                        return Err(Error::Protocol);
-                    }
-                    return Ok(Err(status_error(status)?));
-                }
-                Ok(Ok(observation(blob, self.capacity)?))
-            };
-            let outcomes = [one()?, one()?];
-            reader.end()?;
-            Ok(outcomes)
-        })();
-        match result {
+        match observations(&raw, self.capacity) {
             Ok(v) => v,
             Err(e) => [Err(e), Err(e)],
         }
     }
+
     fn current_publication(&self) -> Result<Publication> {
         publication(&self.request(2, &[])?, self.capacity)
     }
@@ -648,15 +632,40 @@ fn status_result(status: u8) -> Result<()> {
         Err(status_error(status)?)
     }
 }
+fn observations(raw: &[u8], capacity: Capacity) -> Result<[Result<Observation>; 2]> {
+    let mut reader = Reader::new(raw);
+    let mut one = || -> Result<Result<Observation>> {
+        let status = reader.byte()?;
+        // Each provider reply uses the authenticated original pair's envelope,
+        // including a complete current S28 suffix larger than the legacy 64KiB.
+        let blob = reader.blob(capacity.max_body())?;
+        if status != 0 {
+            if !blob.is_empty() {
+                return Err(Error::Protocol);
+            }
+            return Ok(Err(status_error(status)?));
+        }
+        Ok(Ok(observation(blob, capacity)?))
+    };
+    let outcomes = [one()?, one()?];
+    reader.end()?;
+    Ok(outcomes)
+}
+
 fn observation(raw: &[u8], capacity: Capacity) -> Result<Observation> {
+    if raw.len() > capacity.max_body() {
+        return Err(Error::Protocol);
+    }
     let mut r = Reader::new(raw);
     let snapshot = r.blob(1024)?.to_vec();
-    let n = r.byte()? as usize;
-    let maximum = if capacity == Capacity::S28LocalV1 {
-        capacity.max_transactions() * 3
+    let n = if capacity == Capacity::S28LocalV1 {
+        usize::from(u16::from_be_bytes(
+            r.take(2)?.try_into().map_err(|_| Error::Protocol)?,
+        ))
     } else {
-        48
+        usize::from(r.byte()?)
     };
+    let maximum = capacity.max_transactions() * 3;
     if n > maximum {
         return Err(Error::Protocol);
     }
@@ -673,11 +682,15 @@ mod observation_tests {
 
     // Framing DATA only. Authority separately verifies the challenged signed
     // snapshot and every contiguous record against authenticated enrollment.
-    fn suffix_frame(count: u8) -> Vec<u8> {
+    fn suffix_frame(count: u16, capacity: Capacity) -> Vec<u8> {
         let mut raw = Vec::new();
         raw.extend(1u32.to_be_bytes());
         raw.push(1);
-        raw.push(count);
+        if capacity == Capacity::S28LocalV1 {
+            raw.extend(count.to_be_bytes());
+        } else {
+            raw.push(u8::try_from(count).unwrap());
+        }
         for _ in 0..count {
             raw.extend(1u32.to_be_bytes());
             raw.push(2);
@@ -687,23 +700,74 @@ mod observation_tests {
 
     #[test]
     fn s28_complete_suffix_uses_authenticated_capacity_and_preserves_old_bound() {
-        let actual_prefix = suffix_frame(69);
-        assert_eq!(
-            observation(&actual_prefix, Capacity::S28LocalV1)
-                .unwrap()
-                .suffix
-                .len(),
-            69
-        );
-        for old in [Capacity::Legacy, Capacity::S18LabV1] {
-            assert!(observation(&suffix_frame(48), old).is_ok());
-            assert!(observation(&actual_prefix, old).is_err());
+        let current = Capacity::S28LocalV1;
+        for count in [69, 132, 256, (current.max_transactions() * 3) as u16] {
+            let frame = suffix_frame(count, current);
+            assert_eq!(
+                observation(&frame, current).unwrap().suffix.len(),
+                usize::from(count)
+            );
+            for old in [Capacity::Legacy, Capacity::S18LabV1] {
+                assert!(observation(&frame, old).is_err());
+            }
         }
-        assert!(observation(&suffix_frame(192), Capacity::S28LocalV1).is_ok());
-        assert!(observation(&suffix_frame(193), Capacity::S28LocalV1).is_err());
-        let mut trailing = actual_prefix;
+        for old in [Capacity::Legacy, Capacity::S18LabV1] {
+            let frame = suffix_frame(48, old);
+            assert!(observation(&frame, old).is_ok());
+            assert!(observation(&frame, current).is_err());
+            assert!(observation(&suffix_frame(49, old), old).is_err());
+        }
+        let excessive = u16::try_from(current.max_transactions() * 3 + 1).unwrap();
+        assert!(observation(&suffix_frame(excessive, current), current).is_err());
+        let mut trailing = suffix_frame(69, current);
         trailing.push(0);
-        assert!(observation(&trailing, Capacity::S28LocalV1).is_err());
+        assert!(observation(&trailing, current).is_err());
+        assert!(observation(&vec![0; current.max_body() + 1], current).is_err());
+    }
+
+    #[test]
+    fn s28_outer_observation_reply_accepts_authenticated_suffix_beyond_64kib() {
+        let capacity = Capacity::S28LocalV1;
+        let count = 270u16;
+        let mut provider = Vec::new();
+        provider.extend(315u32.to_be_bytes());
+        provider.extend([1; 315]);
+        provider.extend(count.to_be_bytes());
+        for _ in 0..count {
+            provider.extend(243u32.to_be_bytes());
+            provider.extend([2; 243]);
+        }
+        assert!(provider.len() > MAX_RESPONSE);
+        assert!(provider.len() <= capacity.max_body());
+        let mut outer = Vec::new();
+        for _ in 0..2 {
+            outer.push(0);
+            outer.extend(u32::try_from(provider.len()).unwrap().to_be_bytes());
+            outer.extend(&provider);
+        }
+        // This is the exact two-provider wrapper decoded by Transport::observe.
+        // Framing DATA only: Authority authenticates snapshot/record signatures.
+        let decoded = observations(&outer, capacity).unwrap();
+        for provider in decoded {
+            let provider = provider.unwrap();
+            assert_eq!(provider.snapshot, [1; 315]);
+            assert_eq!(provider.suffix.len(), usize::from(count));
+            assert!(provider.suffix.iter().all(|record| record == &[2; 243]));
+        }
+        for old in [Capacity::Legacy, Capacity::S18LabV1] {
+            assert!(observations(&outer, old).is_err());
+        }
+        let mut trailing = outer.clone();
+        trailing.push(0);
+        assert!(observations(&trailing, capacity).is_err());
+        assert!(observations(&outer[..outer.len() - 1], capacity).is_err());
+        let mut excessive = vec![0];
+        excessive.extend(
+            u32::try_from(capacity.max_body() + 1)
+                .unwrap()
+                .to_be_bytes(),
+        );
+        assert!(observations(&excessive, capacity).is_err());
     }
 }
 /// Decode bounded publication DATA; callers must authenticate all five records.

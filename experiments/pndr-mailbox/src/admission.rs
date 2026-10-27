@@ -1300,8 +1300,24 @@ impl Store {
         }
     }
     fn now(&self, l: &Ledger) -> Result<u64> {
+        self.now_with_floor(l, &mut None)
+    }
+    // The floor belongs to one immutable ledger visit. Only accounting is
+    // reused: each reference still reads the clock before checking its term.
+    fn now_with_floor(&self, l: &Ledger, floor: &mut Option<u64>) -> Result<u64> {
         let now = self.clock.seconds()?;
-        if now == 0 || now < l.counts()?[13] {
+        if now == 0 {
+            return Err(Error::Invalid);
+        }
+        let minimum = match *floor {
+            Some(value) => value,
+            None => {
+                let value = l.counts()?[13];
+                *floor = Some(value);
+                value
+            }
+        };
+        if now < minimum {
             return Err(Error::Invalid);
         }
         Ok(now)
@@ -1659,6 +1675,7 @@ impl Store {
             return Ok(());
         }
         let ledger = self.ledger()?;
+        let mut floor = None;
         for raw in references {
             let grant: Id = raw[..32].try_into().map_err(|_| Error::Invalid)?;
             let request: Id = raw[32..].try_into().map_err(|_| Error::Invalid)?;
@@ -1668,7 +1685,7 @@ impl Store {
                 .ok_or(Error::Denied)?;
             let latest = ledger.latest(original);
             if current {
-                latest.current_at(self.now(&ledger)?)?;
+                latest.current_at(self.now_with_floor(&ledger, &mut floor)?)?;
             }
             check(latest)?;
         }
@@ -1682,8 +1699,9 @@ impl Store {
         references: &[[u8; 64]],
         mut check: impl FnMut(&Protected) -> Result<()>,
     ) -> Result<()> {
+        let mut floor = None;
         audit.visit(references, |protected| {
-            protected.current_at(self.now(&audit.ledger)?)?;
+            protected.current_at(self.now_with_floor(&audit.ledger, &mut floor)?)?;
             check(protected)
         })
     }

@@ -20,6 +20,17 @@ operations. The prospectively selected local capacity identity and all signed
 grants must match the current compiled worker/provider set. See the
 [DPoS initialization contract](../../docs/dpos-initialization.md).
 
+Current S28-capacity provider observations use a checked big-endian u16 suffix
+count and the enrolled capacity's existing 2 MiB transport bound, including
+nested coordinator replies. The maximum is three signed records per admitted
+publication (1,056 records for the current 352-publication capacity). The
+snapshot and individual record signatures keep their existing exact bytes.
+Capacity comes from the authenticated original pair, never snapshot magic or
+wire negotiation; the displaced S28 u8 envelope is unsupported. This changes
+only unsigned in-flight framing, without converting retained provider stores,
+private wallet history, grants or signed publication records. Refresh both the
+provider/coordinator and wallet observation caller together.
+
 Experimental replacements remove obsolete code and migrate current callers
 together, without backward compatibility unless the user explicitly requests
 it. Earlier heights in the supported format still require genuine recovery,
