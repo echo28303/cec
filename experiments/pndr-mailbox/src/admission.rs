@@ -1797,23 +1797,13 @@ impl Store {
         self.handle10_inner_scoped(h, body, false)
     }
     fn handle10_inner_scoped(&self, h: &Header10, body: &[u8], migration: bool) -> Result<Vec<u8>> {
-        self.audit_inner()?;
-        let mut l = {
-            // Every caller holds Store.write. One object may occur in both its
-            // materialized ticket and a protected set; authenticate its exact
-            // O/I/R bytes once in this reconstruction. Drop these receipts
-            // before any mutation; later requests and the post-write audit
-            // still authenticate current storage independently.
-            let mut receipts: BTreeMap<Id, Receipt> = BTreeMap::new();
-            self.ledger_with_receipts(|object| {
-                if let Some(receipt) = receipts.get(object) {
-                    return Ok(receipt.clone());
-                }
-                let (receipt, _) = self.association(object)?;
-                receipts.insert(*object, receipt.clone());
-                Ok(receipt)
-            })?
-        };
+        // Every caller holds Store.write. The complete fresh audit already
+        // reconstructs this ledger after authenticating every physical O/I/R
+        // association. Copy only that ledger for this same locked request;
+        // drop all audit borrows before mutation. Current authorization/time
+        // checks below, later requests and the post-write audit remain fresh.
+        let mut l =
+            self.audit_inner_with(|_, _, audit| Ok(audit.ok_or(Error::Denied)?.ledger.clone()))?;
         let cap = &h.permission;
         let cf = &cap.fields;
         let policy = &self.fc()?.policy;
