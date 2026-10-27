@@ -275,6 +275,12 @@ impl NetworkDescriptor {
         false
     }
     pub fn network_admission_allowed(&self) -> bool {
+        // Installed genesis rights do not provide the missing staking, rewards,
+        // dynamic certificate or signing-obligation transitions. A NAM fixture
+        // permit cannot turn this incomplete DPoS bootstrap into a live network.
+        if self.genesis.partition().is_dpos() {
+            return false;
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         if self.local_authorization.is_some() {
             return true;

@@ -2,11 +2,14 @@
 
 Current checkpoint operations use only CECCHK1 binary responses with original
 native files and mandatory committed replay metadata. Current payment rows use
-only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v1`, without a
+only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v2`, without a
 cutoff or layout policy. JSON checkpoint clients, JSON payment rows and paged
 pre-NAM descriptors are unsupported and never converted or reset. See the
 [current API/storage contract](../../docs/current-data-formats.md) for exact
 bounds, ingress checks and current-format reconstruction requirements.
+Current genesis uses `NAMI2`; guarded writer state uses `CEC-STORE-NAM-3`.
+Paged heads include authenticated protected-rights bytes/digest. See the
+[DPoS initialization contract](../../docs/dpos-initialization.md).
 
 Experimental replacements remove obsolete code and migrate current callers
 together, without backward compatibility unless the user explicitly requests

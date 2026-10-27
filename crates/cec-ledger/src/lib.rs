@@ -332,6 +332,10 @@ struct State {
     history: Id,
     hash: Id,
     issued: u128,
+    // Canonical protected backing, owner entitlements and vesting counters.
+    // I1 installs these rights once; ordinary payment effects cannot mutate them.
+    genesis_rights: Arc<Vec<u8>>,
+    genesis_rights_digest: Id,
     fees: u128,
     fee_digest: Id,
     fee_holdings: OrdMap<Id, FeeHolding>,
@@ -566,6 +570,8 @@ impl Ledger {
             history: hash("NAM-HISTORY", &[&genesis_hash])?,
             hash: [0; 32],
             issued: genesis.registry().native().genesis_issued,
+            genesis_rights: Arc::new(genesis.partition().state_bytes().to_vec()),
+            genesis_rights_digest: genesis.partition().state_digest(),
             fees: 0,
             fee_digest: empty_fee_digest(),
             fee_holdings: OrdMap::new(),
@@ -581,6 +587,7 @@ impl Ledger {
             history: state.history,
             state_hash: [0; 32],
             issued: state.issued,
+            genesis_rights_digest: state.genesis_rights_digest,
             fees: 0,
             fee_digest: state.fee_digest,
             spent_count: 0,
@@ -672,6 +679,14 @@ impl Ledger {
     }
     pub fn issued(&self) -> u128 {
         self.state.issued
+    }
+    /// Persisted initial rights against protocol backing, never ordinary notes.
+    /// No consumer or setter is exposed until the separately scoped transition.
+    pub fn genesis_rights_bytes(&self) -> &[u8] {
+        self.state.genesis_rights.as_slice()
+    }
+    pub fn genesis_rights_digest(&self) -> Id {
+        self.state.genesis_rights_digest
     }
     pub fn fees(&self) -> u128 {
         self.state.fees

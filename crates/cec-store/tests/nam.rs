@@ -16,6 +16,7 @@ use cec_nam::{
     Id,
     fees::{ResourcePolicy, ResourceUsage},
     genesis::{self, Genesis, Trust},
+    genesis_partition::{self as gp, AllocationClass, AllocationKey, Role},
     note::{self, FieldBytes, NATIVE, Opening},
     operation::{Candidate, Kind},
     proof::{Artifacts, Prover, SpendWitness, TransferKind, Verifier},
@@ -166,6 +167,15 @@ impl Fixture {
             genesis_bytes,
             genesis::build(&config, artifacts.identity(), policy.id().unwrap()).unwrap()
         );
+        Self::complete(writer_key, artifacts, prover, genesis_bytes, policy)
+    }
+    fn complete(
+        writer_key: Id,
+        artifacts: Arc<Artifacts>,
+        prover: Prover,
+        genesis_bytes: Vec<u8>,
+        policy: ResourcePolicy,
+    ) -> Self {
         let trust = Trust {
             artifact: genesis::artifact_identity(&genesis_bytes),
             proof: artifacts.identity(),
@@ -280,6 +290,11 @@ fn assert_same(memory: &Ledger, paged: &mut PagedLedger) {
     assert_eq!(memory.tree_size(), paged.tree_size());
     assert_eq!(memory.collected_fees(), paged.collected_fees());
     assert_eq!(memory.context(), paged.context());
+    assert_eq!(memory.genesis_rights_bytes(), paged.genesis_rights_bytes());
+    assert_eq!(
+        memory.genesis_rights_digest(),
+        paged.genesis_rights_digest()
+    );
     let summary = StateView::summary(paged);
     assert_eq!(summary.spent_count, memory.spends().len() as u64);
     assert_eq!(summary.applied_count, memory.applied().len() as u64);
@@ -354,6 +369,735 @@ fn assert_same(memory: &Ledger, paged: &mut PagedLedger) {
             paged.fee_holding(&hash).unwrap()
         );
     }
+}
+
+/// The fixture appoints complete public initialization pins independently of the
+/// supplied decoder input. All keys and owners below are synthetic test data.
+fn dpos_fixture(
+    writer_key: Id,
+) -> (
+    Fixture,
+    gp::Plan,
+    cec_nam::registry::AllocationState,
+    gp::OwnerArtifacts,
+) {
+    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    let prover = Prover::new(artifacts.clone()).unwrap();
+    let policy = ResourcePolicy {
+        weights: ResourceUsage {
+            public_bytes: 1,
+            decode_items: 1,
+            monetary_proofs: 1,
+            auth_signatures: 1,
+            state_queries: 1,
+            nullifier_writes: 1,
+            output_appends: 1,
+        },
+        max_public_bytes: 1_048_576,
+        max_work: 2_000_000,
+    };
+    let finalizer = SigningKey::from_bytes(&[41; 32]);
+    let bootstrap = Bootstrap {
+        network: [9; 32],
+        native_precision: 0,
+        admission_key: finalizer.verifying_key().to_bytes(),
+    }
+    .encode()
+    .unwrap();
+    let native = NativeSupply {
+        precision: 0,
+        genesis_issued: supply::GENESIS_CEC,
+        future_issued: 0,
+        burned: 0,
+        eligible_rewards: 0,
+    };
+    let token = TokenRecord {
+        asset: A,
+        precision: 3,
+        issuer: finalizer.verifying_key().to_bytes(),
+        policy: SupplyPolicy::LifetimeCap(2000),
+        lifetime_issued: 555,
+        burned: 0,
+        authority_nonce: 0,
+    };
+    let t = gp::TRILLION;
+    let allocations = [
+        (NATIVE, 0, 1000, 11),
+        (NATIVE, 1, 30 * t - 1000, 77),
+        (NATIVE, 2, 120 * t, 88),
+        (NATIVE, 3, 50 * t, 44),
+        (A, 0, 555, 11),
+    ]
+    .into_iter()
+    .map(|(asset, ordinal, amount, secret)| Allocation {
+        asset,
+        ordinal,
+        amount,
+        owner: owner(secret),
+    })
+    .collect::<Vec<_>>();
+    let registry = supply::encode_registry(&native, &[token]).unwrap();
+    let allocation_bytes = supply::encode_allocations(&allocations).unwrap();
+    let config = GenesisConfig {
+        bootstrap: &bootstrap,
+        registry: &registry,
+        allocations: &allocation_bytes,
+    };
+    let state = cec_nam::registry::AllocationState::initialize(&config, &config).unwrap();
+    let mut plan = gp::Plan {
+        config: gp::Config {
+            network: [9; 32],
+            campaign: [51; 32],
+            rules: [52; 32],
+            cutoff_policy: [53; 32],
+            finalizer: finalizer.verifying_key().to_bytes(),
+            protocol_self_bond_minimum: 1,
+            schedule: gp::Schedule {
+                origin_height: 10,
+                interval_blocks: 172800,
+            },
+            classes: vec![
+                AllocationClass::PublicRecipient,
+                AllocationClass::PublicRecipient,
+                AllocationClass::PublicInventory,
+                AllocationClass::PeerLync,
+                AllocationClass::Token,
+            ],
+        },
+        registrations: vec![],
+        instructions: vec![],
+        finalizer_signature: [0; 64],
+    };
+    let registration_context = plan
+        .registration_context(&state, artifacts.identity(), policy.id().unwrap())
+        .unwrap();
+    let mut pool_ids = vec![];
+    for (admin_seed, consensus_seed, financial_secret) in [(61, 71, 77), (62, 72, 44)] {
+        let admin = SigningKey::from_bytes(&[admin_seed; 32]);
+        let consensus = SigningKey::from_bytes(&[consensus_seed; 32]);
+        let registration = gp::Registration {
+            pool: gp::stable_pool_id([9; 32], admin.verifying_key().to_bytes()),
+            operator: admin.verifying_key().to_bytes(),
+            consensus: consensus.verifying_key().to_bytes(),
+            financial_owner: owner(financial_secret),
+            initial_commission: 200000,
+            commission: 100000,
+            maximum_commission: 150000,
+            self_bond_minimum: 1,
+            metadata: "synthetic I1 pool".to_owned(),
+            sequence: 0,
+            paused: false,
+            retired: false,
+        };
+        pool_ids.push(registration.pool);
+        let admin_signature = admin
+            .sign(&registration.admin_message(registration_context).unwrap())
+            .to_bytes();
+        let consensus_pop = consensus
+            .sign(&registration.pop_message(registration_context).unwrap())
+            .to_bytes();
+        plan.registrations.push(gp::SignedRegistration {
+            registration,
+            admin_signature,
+            consensus_pop,
+        });
+    }
+    plan.registrations.sort_by_key(|s| s.registration.pool);
+    let context = plan
+        .instruction_context(&state, artifacts.identity(), policy.id().unwrap())
+        .unwrap();
+    let owner_artifacts = gp::OwnerArtifacts::derive().unwrap();
+    let mut final_legs = vec![
+        gp::Leg {
+            pool: pool_ids[0],
+            amount: t,
+            role: Role::SelfBond,
+        },
+        gp::Leg {
+            pool: pool_ids[1],
+            amount: 2 * t,
+            role: Role::Delegation,
+        },
+    ];
+    final_legs.sort_by_key(|leg| leg.pool);
+    for (ordinal, revision, secret, legs) in [
+        (
+            1,
+            1,
+            77,
+            vec![gp::Leg {
+                pool: pool_ids[0],
+                amount: t,
+                role: Role::SelfBond,
+            }],
+        ),
+        (1, 2, 77, final_legs),
+        (
+            3,
+            1,
+            44,
+            vec![gp::Leg {
+                pool: pool_ids[1],
+                amount: t,
+                role: Role::SelfBond,
+            }],
+        ),
+    ] {
+        let instruction = gp::Instruction {
+            allocation: AllocationKey {
+                asset: NATIVE,
+                ordinal,
+            },
+            revision,
+            legs,
+        };
+        let evidence = owner_artifacts
+            .prove(field(secret).field(), instruction.message(context).unwrap())
+            .unwrap();
+        plan.instructions.push(gp::SignedInstruction {
+            instruction,
+            evidence,
+        });
+    }
+    plan.finalizer_signature = finalizer
+        .sign(
+            &plan
+                .manifest_message(&state, artifacts.identity(), policy.id().unwrap())
+                .unwrap(),
+        )
+        .to_bytes();
+    let bytes = genesis::build_partitioned(
+        &config,
+        artifacts.identity(),
+        policy.id().unwrap(),
+        &plan.encode().unwrap(),
+    )
+    .unwrap();
+    (
+        Fixture::complete(writer_key, artifacts, prover, bytes, policy),
+        plan,
+        state,
+        owner_artifacts,
+    )
+}
+
+/// Run the same test executable in a fresh process, reopen the actual writer,
+/// stage the genuine payment and exit without running Rust destructors. The
+/// parent then validates the persisted Stage -> reopen -> Activate boundary.
+fn i1_stage_child() -> bool {
+    let Ok(root) = std::env::var("CEC_I1_STAGE_CHILD") else {
+        return false;
+    };
+    let root = PathBuf::from(root);
+    let pins = std::env::var("CEC_I1_PUBLIC_PINS")
+        .unwrap()
+        .split(',')
+        .map(|s| hex::decode(s).unwrap().try_into().unwrap())
+        .collect::<Vec<Id>>();
+    assert_eq!(pins.len(), 4);
+    let trust = InitializationTrust {
+        genesis: Trust {
+            artifact: pins[0],
+            proof: pins[1],
+            policy: pins[2],
+        },
+        descriptor: pins[3],
+    };
+    let crypto = NativeCrypto::new();
+    let ledger = Ledger::initialize_nam(
+        &crypto,
+        Arc::new(Artifacts::derive().unwrap()),
+        &std::fs::read(root.join("descriptor.json")).unwrap(),
+        &std::fs::read(root.join("genesis.bin")).unwrap(),
+        &trust,
+    )
+    .unwrap();
+    let writer = DurableWriter::open_nam(
+        WriterConfig {
+            database: root.join("db"),
+            identity: root.join("identity"),
+        },
+        ledger,
+    )
+    .unwrap();
+    let record = writer
+        .prepare_checkpoint_with_context(
+            block(1),
+            &[std::fs::read(root.join("entry.bin")).unwrap()],
+            block(1).engine_hash.unwrap(),
+        )
+        .unwrap();
+    assert!(!record.committed);
+    assert_eq!(writer.snapshot().unwrap().height(), 0);
+    std::process::exit(73);
+}
+
+#[test]
+#[ignore = "genuine DPoS initializer, owner authorization, ordinary proofs and durable process interruption"]
+fn genuine_dpos_genesis_partition_fee_and_durable_replay() {
+    if i1_stage_child() {
+        unreachable!();
+    }
+    let directory = Directory::new();
+    let writer_config = WriterConfig {
+        database: directory.0.join("db"),
+        identity: directory.0.join("identity"),
+    };
+    let identity = ProvisionedIdentity::provision(&writer_config.identity).unwrap();
+    let (f, plan, state, owner_artifacts) = dpos_fixture(identity.public_key());
+    let crypto = NativeCrypto::new();
+    let mut memory = f.ledger(&crypto);
+    let p = f.genesis.partition();
+    let t = u128::from(gp::TRILLION);
+    assert_eq!(
+        (
+            p.totals().liquid,
+            p.totals().bonded,
+            p.totals().locked,
+            p.totals().issued,
+            p.totals().future_unissued
+        ),
+        (151 * t, 4 * t, 45 * t, 200 * t, 800 * t)
+    );
+    assert_eq!(memory.tree_size(), 5);
+    assert_eq!(p.liquid_allocations()[0].amount, 1000);
+    assert_eq!(p.liquid_allocations()[3].amount, 4 * gp::TRILLION);
+    assert_eq!(p.entitlements().len(), 3);
+    assert!(p.entitlements().iter().all(|e| !e.consumed));
+    assert_eq!(
+        p.entitlements()
+            .iter()
+            .map(|e| u128::from(e.amount))
+            .sum::<u128>(),
+        4 * t
+    );
+    assert_eq!(
+        p.entitlements()
+            .iter()
+            .map(|e| e.identity)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
+    assert_eq!(p.pools().iter().map(|p| p.self_bond).sum::<u128>(), 2 * t);
+    assert_eq!(p.pools().iter().map(|p| p.delegation).sum::<u128>(), 2 * t);
+    assert!(p.pools().iter().all(|p| p.selected));
+    let lock = p.locked().unwrap();
+    assert!(lock.owner == owner(44));
+    assert_eq!(lock.amount, 45 * gp::TRILLION);
+    assert_eq!(
+        (
+            lock.eligible_tranches,
+            lock.released_tranches,
+            lock.redeemed_tranches,
+            lock.released_amount,
+            lock.redeemed_amount
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    assert_eq!(
+        (
+            lock.schedule.height(1).unwrap(),
+            lock.schedule.height(45).unwrap()
+        ),
+        (172810, 7776010)
+    );
+    assert_eq!(f.genesis.registry().tokens()[&A].precision, 3);
+    assert_eq!(f.genesis.registry().tokens()[&A].lifetime_issued, 555);
+    assert_eq!(f.genesis.opening(4).unwrap().amount, 555);
+    assert!(!memory.descriptor().network_admission_allowed());
+    let rights = memory.genesis_rights_bytes().to_vec();
+    let initial_hash = memory.state_hash();
+    let initial_root = memory.root();
+    let mut paged = PagedLedger::import_genesis(&directory.0.join("pages"), &memory).unwrap();
+    assert_same(&memory, &mut paged);
+    let initial_head = paged.descriptor();
+    let writer =
+        DurableWriter::create_nam(writer_config.clone(), identity, f.ledger(&crypto)).unwrap();
+
+    // Authenticated external input refusals. The test reselects only the complete
+    // artifact pin to reach each inner boundary; signatures/proofs stay genuine.
+    let replace_plan = |replacement: &[u8]| {
+        let mut bytes = f.genesis_bytes.clone();
+        let mut at = 5;
+        for _ in 0..3 {
+            let n = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            at += 4 + n;
+        }
+        at += 64;
+        let n = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        bytes.splice(at + 4..at + 4 + n, replacement.iter().copied());
+        bytes[at..at + 4].copy_from_slice(&u32::try_from(replacement.len()).unwrap().to_le_bytes());
+        bytes
+    };
+    let mut bad_plans = vec![];
+    let mut changed = plan.clone();
+    changed.config.schedule.interval_blocks += 1;
+    bad_plans.push(changed.encode().unwrap());
+    // Even a genuine owner-authorized instruction cannot stake locked backing.
+    let mut early_stake = plan.clone();
+    let context = early_stake
+        .instruction_context(&state, f.artifacts.identity(), f.trust.genesis.policy)
+        .unwrap();
+    let peer = early_stake.instructions.last_mut().unwrap();
+    peer.instruction.legs[0].amount = 6 * gp::TRILLION;
+    let message = peer.instruction.message(context).unwrap();
+    peer.evidence = owner_artifacts.prove(field(44).field(), message).unwrap();
+    owner_artifacts
+        .verify(owner(44), message, &peer.evidence)
+        .unwrap();
+    early_stake.finalizer_signature = SigningKey::from_bytes(&[41; 32])
+        .sign(
+            &early_stake
+                .manifest_message(&state, f.artifacts.identity(), f.trust.genesis.policy)
+                .unwrap(),
+        )
+        .to_bytes();
+    bad_plans.push(early_stake.encode().unwrap());
+    let mut changed = plan.clone();
+    changed.registrations[0].registration.financial_owner = owner(99);
+    bad_plans.push(changed.encode().unwrap());
+    let mut changed = plan.clone();
+    changed.config.finalizer = SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes();
+    bad_plans.push(changed.encode().unwrap());
+    let mut changed = plan.clone();
+    changed.instructions[1].instruction.revision = 3;
+    changed.finalizer_signature = SigningKey::from_bytes(&[41; 32])
+        .sign(
+            &changed
+                .manifest_message(&state, f.artifacts.identity(), f.trust.genesis.policy)
+                .unwrap(),
+        )
+        .to_bytes();
+    bad_plans.push(changed.encode().unwrap());
+    let mut trailing = plan.encode().unwrap();
+    trailing.push(0);
+    bad_plans.push(trailing);
+    for bytes in bad_plans {
+        let bytes = replace_plan(&bytes);
+        let mut trust = f.trust;
+        trust.genesis.artifact = genesis::artifact_identity(&bytes);
+        assert!(
+            Ledger::initialize_nam(&crypto, f.artifacts.clone(), &f.descriptor, &bytes, &trust)
+                .is_err()
+        );
+        assert_eq!(writer.snapshot().unwrap().state_hash(), initial_hash);
+        assert_eq!(
+            paged.descriptor().encode().unwrap(),
+            initial_head.encode().unwrap()
+        );
+    }
+    let mut bad_pins = f.trust;
+    bad_pins.genesis.proof[0] ^= 1;
+    assert!(
+        Ledger::initialize_nam(
+            &crypto,
+            f.artifacts.clone(),
+            &f.descriptor,
+            &f.genesis_bytes,
+            &bad_pins
+        )
+        .is_err()
+    );
+    let mut bad_pins = f.trust;
+    bad_pins.descriptor[0] ^= 1;
+    assert!(
+        Ledger::initialize_nam(
+            &crypto,
+            f.artifacts.clone(),
+            &f.descriptor,
+            &f.genesis_bytes,
+            &bad_pins
+        )
+        .is_err()
+    );
+    let bootstrap = state.bootstrap().encode().unwrap();
+    let registry = supply::encode_registry(state.native(), state.tokens()).unwrap();
+    let allocations = supply::encode_allocations(state.allocations()).unwrap();
+    let cfg = GenesisConfig {
+        bootstrap: &bootstrap,
+        registry: &registry,
+        allocations: &allocations,
+    };
+    let all_liquid = genesis::build(&cfg, f.artifacts.identity(), f.trust.genesis.policy).unwrap();
+    assert!(Genesis::authenticate(&all_liquid, &f.trust.genesis).is_err());
+    let hostile_genesis = Genesis::authenticate(
+        &all_liquid,
+        &Trust {
+            artifact: genesis::artifact_identity(&all_liquid),
+            ..f.trust.genesis
+        },
+    )
+    .unwrap();
+    assert!(
+        !memory
+            .accepted_roots()
+            .contains(&hostile_genesis.root().bytes())
+    );
+    let mut predecessor = f.genesis_bytes.clone();
+    predecessor[..5].copy_from_slice(b"NAMI1");
+    assert!(
+        Genesis::authenticate(
+            &predecessor,
+            &Trust {
+                artifact: genesis::artifact_identity(&predecessor),
+                ..f.trust.genesis
+            }
+        )
+        .is_err()
+    );
+
+    // Cryptographic validity and authoritative membership are separate. These
+    // full-size would-be backing notes exist only in a deliberately hostile tree.
+    let hostile_notes = [
+        output(NATIVE, 45 * gp::TRILLION, 44),
+        output(NATIVE, 3 * gp::TRILLION, 77),
+    ];
+    let hostile_tree = cec_nam::proof::NoteTree::new(
+        &hostile_notes
+            .iter()
+            .map(|n| n.commitment().unwrap())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let hostile_spends = hostile_notes
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, n)| {
+            SpendWitness::new(
+                n,
+                field([44, 77][i]).field(),
+                hostile_tree.membership(i as u32).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let hostile_bytes = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Payment,
+            hostile_spends,
+            &[output(NATIVE, 48 * gp::TRILLION, 22)],
+            0,
+        )
+        .unwrap();
+    let verifier = Verifier::new(f.genesis.context().clone(), f.artifacts.clone()).unwrap();
+    verifier.verify(&hostile_bytes).unwrap();
+    assert!(matches!(
+        memory.verify_payment(&crypto, &hostile_bytes),
+        Err(cec_ledger::LedgerError::Crypto(CryptoError::UnknownAnchor))
+    ));
+    let hostile_entry = entry(&memory, &hostile_bytes);
+    assert!(
+        memory
+            .prepare_with_context(&crypto, block(1), std::slice::from_ref(&hostile_entry))
+            .is_err()
+    );
+    assert!(
+        paged
+            .prepare_with_context(&crypto, block(1), std::slice::from_ref(&hostile_entry))
+            .is_err()
+    );
+    assert!(
+        writer
+            .prepare_checkpoint_with_context(
+                block(1),
+                &[hostile_entry],
+                block(1).engine_hash.unwrap()
+            )
+            .is_err()
+    );
+    assert_eq!(writer.snapshot().unwrap().state_hash(), initial_hash);
+
+    let bytes = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Payment,
+            installed_spends(&memory, &f.genesis, &[0]),
+            &[output(NATIVE, 100, 22), output(NATIVE, 893, 11)],
+            7,
+        )
+        .unwrap();
+    let valid = Candidate::decode(&bytes).unwrap();
+    verifier.verify(&bytes).unwrap();
+    let mut invalid = valid.clone();
+    invalid.proof[0] ^= 1;
+    assert!(verifier.verify(&invalid.encode().unwrap()).is_err());
+    let invalid_entry = entry(&memory, &invalid.encode().unwrap());
+    assert!(
+        memory
+            .prepare_with_context(&crypto, block(1), &[invalid_entry])
+            .is_err()
+    );
+    let payment_entry = entry(&memory, &bytes);
+    let entries = std::slice::from_ref(&payment_entry);
+    let prepared = memory
+        .prepare_with_context(&crypto, block(1), entries)
+        .unwrap();
+    let page_prepared = paged
+        .prepare_with_context(&crypto, block(1), entries)
+        .unwrap();
+    assert_eq!(prepared.state_hash(), page_prepared.state_hash());
+    assert_eq!(writer.snapshot().unwrap().collected_fees(), 0);
+    std::fs::write(directory.0.join("descriptor.json"), &f.descriptor).unwrap();
+    std::fs::write(directory.0.join("genesis.bin"), &f.genesis_bytes).unwrap();
+    std::fs::write(directory.0.join("entry.bin"), &payment_entry).unwrap();
+    let original_status = writer.status().unwrap();
+    drop(writer);
+    // A separately valid initialization still cannot replace this store's
+    // selected descriptor. Close the original handle so this is a binding
+    // refusal rather than an incidental database-lock failure.
+    let guard_path = writer_config.identity.join("cec-continuity.bin");
+    let guard_before = std::fs::read(&guard_path).unwrap();
+    let mut other_descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
+    other_descriptor["consensus_limits"]["max_checkpoint_transactions"] = json!(63);
+    let other_descriptor = cj::encode(&other_descriptor).unwrap();
+    let mut other_trust = f.trust;
+    other_trust.descriptor = cec_ledger::descriptor_digest(&other_descriptor);
+    let otherwise_valid = Ledger::initialize_nam(
+        &crypto,
+        f.artifacts.clone(),
+        &other_descriptor,
+        &f.genesis_bytes,
+        &other_trust,
+    )
+    .unwrap();
+    assert!(matches!(
+        DurableWriter::open_nam(writer_config.clone(), otherwise_valid),
+        Err(StoreError::HistoryUnavailable)
+    ));
+    assert_eq!(std::fs::read(&guard_path).unwrap(), guard_before);
+    assert!(
+        PagedLedger::open_nam(
+            &directory.0.join("pages"),
+            &other_descriptor,
+            &f.genesis_bytes,
+            &other_trust,
+            f.artifacts.clone(),
+            &initial_head
+        )
+        .is_err()
+    );
+    let original = DurableWriter::open_nam(writer_config.clone(), f.ledger(&crypto)).unwrap();
+    assert_eq!(original.status().unwrap(), original_status);
+    assert_eq!(original.snapshot().unwrap().state_hash(), initial_hash);
+    assert_eq!(original.snapshot().unwrap().genesis_rights_bytes(), rights);
+    drop(original);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "genuine_dpos_genesis_partition_fee_and_durable_replay",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CEC_I1_STAGE_CHILD", &directory.0)
+        .env(
+            "CEC_I1_PUBLIC_PINS",
+            [
+                f.trust.genesis.artifact,
+                f.trust.genesis.proof,
+                f.trust.genesis.policy,
+                f.trust.descriptor,
+            ]
+            .map(hex::encode)
+            .join(","),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(73),
+        "stage interruption child: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let writer = DurableWriter::open_nam(writer_config.clone(), f.ledger(&crypto)).unwrap();
+    assert_eq!(writer.snapshot().unwrap().state_hash(), initial_hash);
+    assert_eq!(writer.snapshot().unwrap().genesis_rights_bytes(), rights);
+    let staged = writer.checkpoint_record(1).unwrap().unwrap();
+    assert!(!staged.committed);
+    assert_eq!(
+        writer
+            .stage_checkpoint(prepared.clone(), block(1).engine_hash.unwrap())
+            .unwrap(),
+        staged
+    );
+    writer.commit_checkpoint(1, staged.input_hash).unwrap();
+    drop(writer);
+    let writer = DurableWriter::open_nam(writer_config.clone(), f.ledger(&crypto)).unwrap();
+    let committed = writer.committed_head().unwrap();
+    assert_eq!(
+        writer.commit_checkpoint(1, staged.input_hash).unwrap(),
+        committed
+    );
+    memory.activate(&prepared).unwrap();
+    paged.activate(&page_prepared).unwrap();
+    assert_same(&memory, &mut paged);
+    assert_same(&writer.snapshot().unwrap(), &mut paged);
+    assert_eq!(memory.genesis_rights_bytes(), rights);
+    assert_eq!(memory.height(), 1);
+    assert_eq!(memory.tree_size(), 7);
+    assert_eq!(memory.spends().len(), 1);
+    assert_eq!(memory.applied().len(), 1);
+    assert_eq!(memory.collected_fees(), 7);
+    assert_eq!(memory.issued(), 200 * t);
+    assert_eq!(
+        memory
+            .fee_holding(&block(1).engine_hash.unwrap())
+            .unwrap()
+            .amount,
+        7
+    );
+    assert_eq!(
+        (151 * t - 1000 + 100 + 893)
+            + memory.collected_fees()
+            + p.totals().bonded
+            + p.totals().locked,
+        200 * t
+    );
+    assert!(
+        !memory
+            .accepted_roots()
+            .contains(&hostile_tree.root().bytes())
+    );
+    assert!(
+        !memory
+            .accepted_roots()
+            .contains(&hostile_genesis.root().bytes())
+    );
+    let head = paged.descriptor();
+    drop(paged);
+    let mut reopened = f.reopen(&directory, &head);
+    assert_same(&memory, &mut reopened);
+    for field_name in ["genesis_rights", "genesis_rights_digest"] {
+        let mut changed: serde_json::Value =
+            serde_json::from_slice(&head.encode().unwrap()).unwrap();
+        let mut value = hex::decode(changed[field_name].as_str().unwrap()).unwrap();
+        value[0] ^= 1;
+        changed[field_name] = json!(hex::encode(value));
+        assert!(PagedStateDescriptor::decode(&cj::encode(&changed).unwrap()).is_err());
+    }
+    let mut replay = f.ledger(&crypto);
+    let replayed = replay
+        .prepare_with_context(&crypto, block(1), entries)
+        .unwrap();
+    replay.activate(&replayed).unwrap();
+    assert_eq!(replay.state_hash(), memory.state_hash());
+    assert_eq!(replay.genesis_rights_bytes(), rights);
+    assert_eq!(initial_root, f.genesis.root().bytes());
+    assert!(
+        replay
+            .prepare_with_context(&crypto, block(2), entries)
+            .is_err()
+    );
+    println!(
+        "S04-I1: full 200T partition; 4 owner proofs including locked-stake refusal; genuine liquid fee7; valid hostile-root proof refused; process exit73 after Stage, reopen/activate/retry and complete rights replay PASS; monetary_profile={} owner_profile={}",
+        hex::encode(f.artifacts.identity()),
+        hex::encode(gp::OwnerArtifacts::profile())
+    );
 }
 
 #[test]

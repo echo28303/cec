@@ -43,6 +43,7 @@ pub struct StateSummary {
     pub history: Id,
     pub state_hash: Id,
     pub issued: u128,
+    pub genesis_rights_digest: Id,
     pub fees: u128,
     pub fee_digest: Id,
     pub spent_count: u64,
@@ -118,6 +119,7 @@ impl StateView for MemoryView<'_> {
             history: l.history(),
             state_hash: l.state_hash(),
             issued: l.issued(),
+            genesis_rights_digest: l.genesis_rights_digest(),
             fees: l.fees(),
             fee_digest: l.fee_digest(),
             spent_count: l.spends().len() as u64,
@@ -1128,6 +1130,7 @@ pub(crate) fn canonical_state_hash(
         &tree_size,
         &spent_count,
         issued.as_bytes(),
+        &base.genesis_rights_digest,
         &history,
     ];
     if recovery_v2 {
