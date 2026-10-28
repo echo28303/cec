@@ -525,12 +525,16 @@ impl Node {
                         .peak(metric::WORKER_PEAK, self.metrics.snapshot()[metric::ACTIVE]);
                     let metrics = self.metrics.clone();
                     let store = self.store.clone();
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let started = Instant::now();
+                    let deadline = started + Duration::from_secs(2);
                     workers.push(thread::spawn(move || {
                         let _permit = WorkerPermit(metrics.clone());
+                        let current_s28 =
+                            allow_s28_batch && store.authorize_get_batch_profile().is_ok();
                         let mut op = 0;
                         let mut query = [0; 32];
                         let mut s28_batch = false;
+                        let mut s09 = false;
                         let mut s10 = false;
                         let mut s11 = false;
                         let mut s12e = false;
@@ -539,6 +543,7 @@ impl Node {
                         let mut authorized = false;
                         let mut s28_maintenance_work = false;
                         let mut s28_publication_work = false;
+                        let mut s28_read_work = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
@@ -552,6 +557,7 @@ impl Node {
                             let mut tag = [0; 9];
                             read_deadline(&mut stream, &mut tag, deadline, &metrics)?;
                             s28_batch = &tag[..8] == b"PNDRS28Q";
+                            s09 = &tag[..8] == b"PNDRS09Q";
                             s10 = &tag[..8] == b"PNDRS10Q";
                             s11 = &tag[..8] == b"PNDRS11Q";
                             s12e = &tag[..8] == b"PNDRJ12Q";
@@ -590,6 +596,8 @@ impl Node {
                                     requests.push(h);
                                 }
                                 authorized = true;
+                                op = 2;
+                                s28_read_work = current_s28;
                                 #[cfg(test)]
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
@@ -737,6 +745,13 @@ impl Node {
                                     deadline,
                                     &metrics,
                                 )?;
+                                s28_read_work = current_s28 && matches!(h.op, 1 | 2);
+                                #[cfg(test)]
+                                if s28_read_work {
+                                    if let Some(hook) = &store.hook {
+                                        hook(Stage::BeforeWork)?;
+                                    }
+                                }
                                 let data = store.handle11(&h, &body[..h.length])?;
                                 Ok(catalog::response(op, &query, Ok(data)).to_vec())
                             } else if s10 {
@@ -803,6 +818,7 @@ impl Node {
                                 }
                                 let mut bytes = Zeroizing::new(vec![0; h.length]);
                                 read_deadline(&mut stream, &mut bytes, deadline, &metrics)?;
+                                s28_read_work = current_s28 && h.op == 2;
                                 #[cfg(test)]
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
@@ -818,9 +834,27 @@ impl Node {
                             }
                         })();
                         let success = result.is_ok();
+                        let read_family = if current_s28 && s28_batch {
+                            Some("S28_GET_BATCH")
+                        } else if current_s28 && s11 && matches!(op, 1 | 2) {
+                            Some("S11")
+                        } else if current_s28 && s09 && op == 2 {
+                            Some("S09")
+                        } else {
+                            None
+                        };
+                        let read_failure = |phase: &str, error: Error| {
+                            if let Some(family) = read_family {
+                                eprintln!(
+                                    "S28_READ_FAIL family={family} op={op} phase={phase} elapsed_ms={} class={}",
+                                    started.elapsed().as_millis(), error as u8,
+                                );
+                            }
+                        };
                         let raw = match result {
                             Ok(v) => Zeroizing::new(v),
                             Err(e) => {
+                                read_failure(if s28_read_work { "HANDLER" } else { "INGRESS" }, e);
                                 if !authorized {
                                     // No capability authority: one fixed refusal, no
                                     // reflected query/operation or existence diagnostic.
@@ -846,11 +880,13 @@ impl Node {
                                 }
                             }
                         };
-                        // Current S28 maintenance/publication can finish durable work after
-                        // ingress expires. Keep its fully authenticated request
-                        // bounded by the original deadline, then bound only the
-                        // reply write separately; handler work was never cancelled.
-                        let reply_deadline = if s28_maintenance_work || s28_publication_work {
+                        // Fully admitted current S28 work may finish after ingress
+                        // expires. Keep header/body admission on its original bound,
+                        // then give only the reply write its separate finite bound.
+                        let reply_deadline = if s28_maintenance_work
+                            || s28_publication_work
+                            || s28_read_work
+                        {
                             Instant::now() + Duration::from_secs(2)
                         } else {
                             deadline
@@ -858,14 +894,20 @@ impl Node {
                         if !success && Instant::now() >= reply_deadline {
                             // The blocking budget is exhausted. Attempt the fixed refusal
                             // once without waiting; backpressure may still prevent delivery.
-                            if stream.set_nonblocking(true).is_ok() {
-                                let _ = stream.write(&raw);
+                            let written = stream
+                                .set_nonblocking(true)
+                                .ok()
+                                .and_then(|()| stream.write(&raw).ok());
+                            if written != Some(raw.len()) {
+                                read_failure("REPLY", Error::StorageUnavailable);
                             }
                             return;
                         }
-                        if write_deadline(&mut stream, &raw, reply_deadline, &metrics).is_ok()
-                            && success
-                        {
+                        let written = write_deadline(&mut stream, &raw, reply_deadline, &metrics);
+                        if let Err(error) = written {
+                            read_failure("REPLY", error);
+                        }
+                        if written.is_ok() && success {
                             #[cfg(test)]
                             if let Some(hook) = &store.hook {
                                 let _ = hook(if s10 && matches!(op, 3 | 4) {

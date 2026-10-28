@@ -224,6 +224,143 @@ fn exchange(socket: &Path, request: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 #[test]
+fn current_s28_signed_reads_reply_after_handler_work_without_widening_default() -> Result<()> {
+    let (f, store) = Fixture::new(&[64])?;
+    let catalog = crate::laboratory::catalog_from_config(
+        &f.root.join("namespace"),
+        &store.config.funded.as_ref().ok_or(Error::Invalid)?.policy,
+        f.pin.clone(),
+        f.read.clone(),
+        &f.metrics,
+    )?;
+    let oracle = store.test_oracle()?;
+    drop(store);
+    let (batch, queries) = f.wire()?;
+    let single = p::request(2, &f.read, queries[0], f.objects[0], &[])?;
+    for enabled in [false, true] {
+        let mut node = Node::open_with_clock(
+            &f.root.join("namespace"),
+            f.metrics.clone(),
+            Arc::new(Clock),
+        )?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(false));
+        let (hook_calls, hook_fail) = (calls.clone(), fail.clone());
+        node.set_hook(Arc::new(move |stage| {
+            if stage == crate::Stage::BeforeWork {
+                hook_calls.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(2100));
+                if hook_fail.load(Ordering::SeqCst) {
+                    return Err(Error::PersistenceUncertain);
+                }
+            }
+            Ok(())
+        }));
+        let test_store = node.test_store();
+        let socket = f.root.join("namespace/m.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let run = stop.clone();
+        let child = thread::spawn(move || {
+            if enabled {
+                node.serve_current_s28_batches(run)
+            } else {
+                node.serve(run)
+            }
+        });
+        let result = (|| -> Result<()> {
+            if !enabled {
+                let denied = exchange(&socket, &batch)?;
+                assert_eq!(
+                    denied.as_slice(),
+                    p::response(0, &[0; 32], Err(Error::Denied)).as_slice()
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                let deadlines = f.metrics.snapshot()[metric::DEADLINE];
+                assert_eq!(exchange(&socket, &single), Err(Error::StorageUnavailable));
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(f.metrics.snapshot()[metric::DEADLINE] > deadlines);
+                return Ok(());
+            }
+            let raw = exchange(&socket, &single)?;
+            let (_, payload) = p::verify_get(
+                &raw,
+                &queries[0],
+                &f.read.grant().namespace,
+                &f.objects[0],
+                &f.pin,
+                &f.metrics,
+            )?;
+            assert_eq!(payload, f.payloads[0]);
+            let raw = exchange(&socket, &batch)?;
+            let values = p::verify_get_batch(
+                &raw,
+                &queries,
+                &f.read.grant().namespace,
+                &f.objects,
+                &f.pin,
+                &f.metrics,
+            )?;
+            assert_eq!(values[0].1, f.payloads[0]);
+            let challenge = [81; 32];
+            let head_raw = exchange(&socket, &c::request(1, catalog.discover(), challenge, &[])?)?;
+            let head_body = c::response_body(&head_raw, 1, &challenge)?;
+            let head = c::Head::verify(head_body, &catalog, &challenge, &f.metrics)?;
+            let mut verifier =
+                c::Verifier::begin(catalog.clone(), head_body, challenge, None, &f.metrics)
+                    .map_err(|_| Error::Invalid)?;
+            let query = [82; 32];
+            let limit = catalog.discover().max_page();
+            let raw = exchange(
+                &socket,
+                &c::request(2, catalog.discover(), query, &c::page_body(&head, 0, limit))?,
+            )?;
+            verifier
+                .accept(c::response_body(&raw, 2, &query)?, query, limit, &f.metrics)
+                .map_err(|_| Error::Invalid)?;
+            let prefix = verifier.finish().map_err(|_| Error::Invalid)?;
+            assert_eq!(prefix.objects().len(), 1);
+            assert_eq!(prefix.retained_sets().len(), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            // A handler's class8 remains a complete protocol response, rather
+            // than becoming an indistinguishable EOF during the reply write.
+            fail.store(true, Ordering::SeqCst);
+            let raw = exchange(&socket, &single)?;
+            assert!(matches!(
+                p::verify_get(
+                    &raw,
+                    &queries[0],
+                    &f.read.grant().namespace,
+                    &f.objects[0],
+                    &f.pin,
+                    &f.metrics,
+                ),
+                Err(Error::PersistenceUncertain)
+            ));
+            fail.store(false, Ordering::SeqCst);
+            let mut foreign = f.read.grant().clone();
+            foreign.namespace = [223; 32];
+            let foreign = test_store.test_capability(foreign)?;
+            let lookups = f.metrics.snapshot()[metric::LOOKUP];
+            let raw = exchange(
+                &socket,
+                &p::request(2, &foreign, queries[0], f.objects[0], &[])?,
+            )?;
+            assert_eq!(
+                raw.as_slice(),
+                p::response(0, &[0; 32], Err(Error::Denied)).as_slice()
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+            assert_eq!(f.metrics.snapshot()[metric::LOOKUP], lookups);
+            assert_eq!(test_store.test_oracle()?, oracle);
+            Ok(())
+        })();
+        stop.store(true, Ordering::SeqCst);
+        child.join().map_err(|_| Error::Invalid)??;
+        result?;
+    }
+    Ok(())
+}
+#[test]
 fn get_batch_one_fresh_audit_equivalent_singles_and_preserves_accounting() -> Result<()> {
     let (f, store) = Fixture::new(&[64, 65, 66])?;
     let requests = f.requests()?;
@@ -328,6 +465,29 @@ fn get_batch_denied_missing_duplicate_and_aggregate_refuse_whole_response() -> R
         Err(Error::Denied)
     ));
     assert_eq!(f.metrics.snapshot()[metric::LOOKUP], lookups);
+    // Serving-mode opt-in alone cannot move a legacy signed GET onto the
+    // current-S28 reply boundary.
+    legacy_store.put(&legacy.capabilities[0], [71; 32], [72; 32], b"legacy")?;
+    drop(legacy_store);
+    let mut node = Node::open(&legacy_root, f.metrics.clone())?;
+    node.set_hook(Arc::new(|stage| {
+        if stage == crate::Stage::BeforeWork {
+            thread::sleep(Duration::from_millis(2100));
+        }
+        Ok(())
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let run = stop.clone();
+    let child = thread::spawn(move || node.serve_current_s28_batches(run));
+    let deadlines = f.metrics.snapshot()[metric::DEADLINE];
+    let result = exchange(
+        &legacy_root.join("m.sock"),
+        &p::request(2, &legacy.capabilities[1], [73; 32], [72; 32], &[])?,
+    );
+    stop.store(true, Ordering::SeqCst);
+    child.join().map_err(|_| Error::Invalid)??;
+    assert_eq!(result, Err(Error::StorageUnavailable));
+    assert!(f.metrics.snapshot()[metric::DEADLINE] > deadlines);
     assert!(p::get_batch_response_length(&[p::MAX_OBJECT as u32]).is_err());
     assert!(p::get_batch_response_length(&[1; 9]).is_err());
     let (large, large_store) = Fixture::new(&[4 * 1024 * 1024, 4 * 1024 * 1024])?;
