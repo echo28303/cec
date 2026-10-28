@@ -1197,13 +1197,17 @@ class Journey:
                                       self.native_directory, ROOT/'history', str(previous)], env, 180)
             replay = json.loads((folder/'stdout').read_bytes())
             result = read(ROOT/'result.json')
-            need(replay['status'] == 'VERIFIED_SIGNED_FULL_REPLAY'
-                 and replay['height'] == previous and replay['operation_count'] == 10
-                 and replay['state_hash_hex'] == result['state_hash']
-                 and replay['root_hex'] == result['tree_root']
-                 and replay['tree_size'] == result['tree_size'] and replay['spent_count'] == 5
-                 and replay['collected_fees_atomic'] == '7'
-                 and replay['registry_records_sha256_hex'] == result['supplies']['records_sha256'],
+            need(type(replay) is dict and replay.get('schema') == 'cec-authenticated-prefix-v1'
+                 and type(replay.get('summary')) is dict,
+                 'SUPPLY_SIGNED_FULL_REPLAY_IDENTITY_ENVELOPE')
+            summary = replay['summary']
+            need(summary['status'] == 'VERIFIED_SIGNED_FULL_REPLAY'
+                 and summary['height'] == previous and summary['operation_count'] == 10
+                 and summary['state_hash_hex'] == result['state_hash']
+                 and summary['root_hex'] == result['tree_root']
+                 and summary['tree_size'] == result['tree_size'] and summary['spent_count'] == 5
+                 and summary['collected_fees_atomic'] == '7'
+                 and summary['registry_records_sha256_hex'] == result['supplies']['records_sha256'],
                  'SUPPLY_SIGNED_FULL_REPLAY_EXACT_FINAL_RECONCILIATION')
             exact(ROOT/'supply-final-replay.json', encoded(replay))
             need(self.clock_error is None, self.clock_error or 'CLOCK_FAILURE')
