@@ -197,6 +197,10 @@ impl Report {
     }
 
     pub fn verify(&self, expected: &Context, roster: &Roster) -> Result<()> {
+        // I5's owner restore does not enable an untagged CEC report protocol.
+        if roster.authority_tag().is_some() {
+            return Err(Error::InvalidCertificate);
+        }
         check_context(&self.context, expected)?;
         let statement = self.statement()?;
         let key = roster
@@ -359,6 +363,9 @@ impl Control {
         max_payment_bytes: usize,
         max_entry_bytes: usize,
     ) -> Result<Self> {
+        if roster.authority_tag().is_some() {
+            return Err(Error::InvalidRoster);
+        }
         let mut outer = Reader::new(raw, max_entry_bytes)?;
         let body = outer.bytes(max_entry_bytes.checked_sub(4).ok_or(Error::LimitExceeded)?)?;
         outer.finish()?;

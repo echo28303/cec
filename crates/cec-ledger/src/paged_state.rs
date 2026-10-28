@@ -1,7 +1,7 @@
 //! Paged complete PUBLIC ledger state. Selected descriptors are DATA, not
 //! independently authenticated native history. Only the observer's protected
 //! joint head may supply this state to a wallet's verified replay capability.
-use crate::genesis_import_observation::{GenesisImportObservation, Stage, measure};
+use crate::genesis_import_observation::{measure, GenesisImportObservation, Stage};
 use crate::page_store::{self, Budget, Change, Coverage, Cursor, PageStore, Root};
 use crate::state_view::{
     self, Evaluation, Evaluator, MemoryView, SealData, StateSummary, StateView,
@@ -11,9 +11,9 @@ use crate::{
 };
 use cec_core::{cj, recovery_v2::Disposition};
 use cec_crypto::tree_pages::{
-    MAX_PAGED_APPEND, PagedCommitmentTree, TreePageDescriptor, TreePageWork,
+    PagedCommitmentTree, TreePageDescriptor, TreePageWork, MAX_PAGED_APPEND,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -294,6 +294,8 @@ pub struct PagedStateDescriptor {
     genesis: Id,
     nam_genesis: Vec<u8>,
     registry: Vec<u8>,
+    staking: Option<Vec<u8>>,
+    native_context: Option<Id>,
     genesis_rights: Vec<u8>,
     summary: StateSummary,
     recovery_digest: Id,
@@ -375,6 +377,11 @@ impl PagedStateDescriptor {
         let s = self.summary;
         let mut value = json!({"schema":"cec-paged-ledger-nam-v3","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),"nam_genesis":hex::encode(&self.nam_genesis),"genesis_rights":hex::encode(&self.genesis_rights),"genesis_rights_digest":hex::encode(s.genesis_rights_digest),"registry":hex::encode(&self.registry),"registry_digest":hex::encode(s.registry_digest),
         "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"fees":s.fees.to_string(),"fee_digest":hex::encode(s.fee_digest),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
+        if let Some(staking) = &self.staking {
+            value["schema"] = json!("cec-paged-ledger-dpos-i5-v1");
+            value["staking"] = json!(hex::encode(staking));
+            value["native_context"] = json!(hex::encode(self.native_context.unwrap_or([0; 32])));
+        }
         value["block_context"] = serde_json::to_value(self.block_context)
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
         if let Some(root) = &self.swap_root {
@@ -389,7 +396,11 @@ impl PagedStateDescriptor {
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let v = decode(
             raw,
-            (MAX_GENESIS_BYTES + MAX_GENESIS_RIGHTS_BYTES + cec_nam::registry::MAX_STATE_BYTES) * 2
+            (MAX_GENESIS_BYTES
+                + MAX_GENESIS_RIGHTS_BYTES
+                + cec_nam::registry::MAX_STATE_BYTES
+                + crate::staking::MAX_STATE_BYTES)
+                * 2
                 + 128 * 1024,
         )?;
         let mut names = vec![
@@ -422,8 +433,12 @@ impl PagedStateDescriptor {
             "indexes",
             "block_context",
         ];
-        if v["schema"] != "cec-paged-ledger-nam-v3" {
+        let dpos = v["schema"] == "cec-paged-ledger-dpos-i5-v1";
+        if !dpos && v["schema"] != "cec-paged-ledger-nam-v3" {
             return corrupt();
+        }
+        if dpos {
+            names.extend(["staking", "native_context"]);
         }
         let swaps = v.get("swap_root").is_some();
         if swaps {
@@ -474,6 +489,21 @@ impl PagedStateDescriptor {
             genesis: id(&v["genesis"])?,
             nam_genesis: bytes(&v["nam_genesis"], MAX_GENESIS_BYTES)?,
             registry: bytes(&v["registry"], cec_nam::registry::MAX_STATE_BYTES)?,
+            staking: if dpos {
+                Some(bytes(&v["staking"], crate::staking::MAX_STATE_BYTES)?)
+            } else {
+                None
+            },
+            native_context: if dpos {
+                let id = id(&v["native_context"])?;
+                if id == [0; 32] {
+                    None
+                } else {
+                    Some(id)
+                }
+            } else {
+                None
+            },
             genesis_rights: bytes(&v["genesis_rights"], MAX_GENESIS_RIGHTS_BYTES)?,
             summary,
             recovery_digest: id(&v["recovery_digest"])?,
@@ -510,6 +540,20 @@ impl PagedStateDescriptor {
         let s = self.summary;
         let registry = cec_nam::registry::Registry::decode(&self.registry)
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
+        if s.issued
+            != registry
+                .native()
+                .genesis_issued
+                .checked_add(registry.native().future_issued)
+                .ok_or(LedgerError::Arithmetic)?
+            || self
+                .staking
+                .as_ref()
+                .is_some_and(|b| b.len() > crate::staking::MAX_STATE_BYTES || b.is_empty())
+            || self.staking.is_none() && self.native_context.is_some()
+        {
+            return corrupt();
+        }
         if registry
             .digest()
             .map_err(|_| LedgerError::PublicStateCorrupt)?
@@ -579,9 +623,34 @@ pub struct PreparedPagedCheckpoint {
     entries: Arc<Vec<Vec<u8>>>,
     payments: Arc<Vec<VerifiedPayment>>,
     next: PagedStateDescriptor,
+    staking: Option<crate::staking::State>,
+    native_authenticated: bool,
+    validator_update: Option<crate::staking::Power>,
     commitments: Arc<Vec<Id>>,
 }
 impl PreparedPagedCheckpoint {
+    pub fn staking(&self) -> Option<&crate::staking::State> {
+        self.staking.as_ref()
+    }
+    pub fn native_authenticated(&self) -> bool {
+        self.native_authenticated
+    }
+    pub fn native_block_input(&self) -> Result<Option<crate::NativeBlockInput>> {
+        if !self.native_authenticated {
+            return Ok(None);
+        }
+        self.staking()
+            .map(|s| {
+                s.finalized_native_input(self.height())
+                    .map_err(LedgerError::Staking)
+            })
+            .transpose()
+    }
+
+    pub fn validator_update(&self) -> Option<crate::staking::Power> {
+        self.validator_update
+    }
+
     pub fn block_context(&self) -> crate::BlockContext {
         self.next.block_context
     }
@@ -627,6 +696,7 @@ pub struct PagedLedger {
     directory: PathBuf,
     descriptor: Arc<NetworkDescriptor>,
     head: PagedStateDescriptor,
+    staking: Option<crate::staking::State>,
     stores: Vec<PageStore>,
     swap_store: Option<PageStore>,
     work: PagedLedgerWork,
@@ -985,6 +1055,12 @@ impl PagedLedger {
                 genesis: ledger.genesis_hash(),
                 nam_genesis: ledger.descriptor().nam_genesis().bytes().to_vec(),
                 registry: ledger.registry().encode().map_err(LedgerError::Nam)?,
+                staking: ledger
+                    .staking()
+                    .map(crate::staking::State::encode)
+                    .transpose()
+                    .map_err(LedgerError::Staking)?,
+                native_context: ledger.state.native_context,
                 genesis_rights: ledger.genesis_rights_bytes().to_vec(),
                 summary: MemoryView { ledger }.summary(),
                 recovery_digest: ledger.recovery_state_digest(),
@@ -996,6 +1072,7 @@ impl PagedLedger {
                 directory: directory.to_path_buf(),
                 descriptor: Arc::new(ledger.descriptor().clone()),
                 head,
+                staking: ledger.staking().cloned(),
                 stores,
                 swap_store,
                 work: PagedLedgerWork::default(),
@@ -1071,7 +1148,15 @@ impl PagedLedger {
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
         if registry.context() != genesis.registry().context()
             || registry.admission_key() != genesis.registry().admission_key()
-            || registry.native() != genesis.registry().native()
+            || if descriptor.dpos_enabled() {
+                registry.native().precision != genesis.registry().native().precision
+                    || registry.native().genesis_issued
+                        != genesis.registry().native().genesis_issued
+                    || registry.native().eligible_rewards
+                        != head.height().min(cec_nam::supply::ELIGIBLE_BLOCKS)
+            } else {
+                registry.native() != genesis.registry().native()
+            }
         {
             return corrupt();
         }
@@ -1079,7 +1164,8 @@ impl PagedLedger {
             || genesis.partition().state_bytes() != head.genesis_rights
             || genesis.partition().state_digest() != head.summary.genesis_rights_digest
             || genesis.context().genesis != head.genesis
-            || head.summary.issued != genesis.registry().native().genesis_issued
+            || head.summary.issued
+                != registry.native().genesis_issued + registry.native().future_issued
             || head.summary.genesis_leaves != genesis.commitments().len() as u64
             || descriptor.configuration_id() != head.context.config
             || head.roots[FEES].count() != head.height()
@@ -1087,6 +1173,41 @@ impl PagedLedger {
         {
             return corrupt();
         }
+        if descriptor.dpos_enabled() != head.staking.is_some() {
+            return corrupt();
+        }
+        let staking = if let Some(bytes) = &head.staking {
+            let trust = cec_nam::genesis::Trust {
+                artifact: genesis.artifact_identity(),
+                proof: genesis.context().proof,
+                policy: genesis.context().policy,
+            };
+            let state = crate::staking::State::decode(
+                genesis,
+                &trust,
+                descriptor.staking_config().ok_or(LedgerError::Descriptor)?,
+                bytes,
+            )
+            .map_err(LedgerError::Staking)?;
+            if state.height() != head.height()
+                || state.funded_subsidy_atoms() != registry.native().future_issued
+                || head.height() > 0
+                    && (head.block_context.time.is_none_or(|t| {
+                        t.seconds as u64 != state.seconds() || t.nanos != state.nanos()
+                    }) || head.native_context
+                        != Some(
+                            state
+                                .finalized_native_input(head.height())
+                                .map_err(LedgerError::Staking)?
+                                .identity()?,
+                        ))
+            {
+                return corrupt();
+            }
+            Some(state)
+        } else {
+            None
+        };
         let mut canonical = state_view::canonical_state_hash(
             head.context,
             head.summary,
@@ -1119,6 +1240,12 @@ impl PagedLedger {
                 ],
             )?;
         }
+        canonical = crate::staking_hash(
+            canonical,
+            staking.as_ref(),
+            head.block_context,
+            head.native_context,
+        )?;
         if canonical != head.state_hash() {
             return corrupt();
         }
@@ -1145,6 +1272,7 @@ impl PagedLedger {
             directory: directory.to_path_buf(),
             descriptor: Arc::new(descriptor),
             head: head.clone(),
+            staking,
             stores,
             swap_store,
             work: PagedLedgerWork::default(),
@@ -1271,6 +1399,13 @@ impl PagedLedger {
     pub fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
         StateView::fee_holding(self, block)
     }
+    pub fn staking(&self) -> Option<&crate::staking::State> {
+        self.staking.as_ref()
+    }
+    pub fn cec_roster_at(&self, height: u64) -> Result<cec_core::certificate::Roster> {
+        crate::cec_roster(&self.descriptor, self.staking.as_ref(), height)
+    }
+
     pub fn registry(&self) -> Result<cec_nam::registry::Registry> {
         cec_nam::registry::Registry::decode(&self.head.registry)
             .map_err(|_| LedgerError::PublicStateCorrupt)
@@ -1345,6 +1480,22 @@ impl PagedLedger {
             .evaluate(crypto, height, entries)?;
         self.materialize(evaluation, entries)
     }
+    pub fn prepare_with_native_context(
+        &mut self,
+        crypto: &NativeCrypto,
+        block: crate::BlockContext,
+        entries: &[Vec<u8>],
+        native: &crate::NativeBlockInput,
+    ) -> Result<PreparedPagedCheckpoint> {
+        self.last_candidate_tree_work = Some(TreePageWork::default());
+        let descriptor = self.descriptor.clone();
+        let context = self.context();
+        let evaluation = Evaluator::new(self, &descriptor, context)
+            .with_block_context(block)
+            .with_native_context(native)
+            .evaluate(crypto, block.height, entries)?;
+        self.materialize(evaluation, entries)
+    }
     fn materialize(
         &mut self,
         evaluation: Evaluation,
@@ -1353,6 +1504,13 @@ impl PagedLedger {
         let base = self.head.summary;
         let effects = evaluation.effects;
         let mut next = self.head.clone();
+        let staking = effects.staking.clone().or_else(|| self.staking.clone());
+        next.staking = staking
+            .as_ref()
+            .map(crate::staking::State::encode)
+            .transpose()
+            .map_err(LedgerError::Staking)?;
+        next.native_context = evaluation.native_context.or(next.native_context);
         if let Some(registry) = &effects.registry {
             next.registry = registry.encode().map_err(LedgerError::Nam)?;
         }
@@ -1623,6 +1781,11 @@ impl PagedLedger {
             history: evaluation.history,
             state_hash: [0; 32],
             registry_digest,
+            issued: effects
+                .registry
+                .as_ref()
+                .map(|r| r.native().genesis_issued + r.native().future_issued)
+                .unwrap_or(base.issued),
             fees: effects.fees,
             fee_digest: effects.fee_digest,
             spent_count: next.roots[SPENDS].count(),
@@ -1642,6 +1805,7 @@ impl PagedLedger {
             self.context(),
             StateSummary {
                 registry_digest,
+                issued: next.summary.issued,
                 ..base
             },
             evaluation.height,
@@ -1668,6 +1832,14 @@ impl PagedLedger {
                 ],
             )?;
         }
+        if evaluation.native_authenticated || staking.is_none() {
+            next.summary.state_hash = crate::staking_hash(
+                next.summary.state_hash,
+                staking.as_ref(),
+                next.block_context,
+                next.native_context,
+            )?;
+        }
         next.check_shape()?;
         Ok(PreparedPagedCheckpoint {
             context: self.context(),
@@ -1676,10 +1848,16 @@ impl PagedLedger {
             entries: Arc::new(entries.to_vec()),
             payments: Arc::new(effects.payments),
             next,
+            staking,
+            native_authenticated: evaluation.native_authenticated,
+            validator_update: evaluation.validator_update,
             commitments: Arc::new(effects.commitments),
         })
     }
     pub fn activate(&mut self, prepared: &PreparedPagedCheckpoint) -> Result<()> {
+        if self.staking.is_some() && !prepared.native_authenticated {
+            return Err(LedgerError::Height);
+        }
         if prepared.context() != self.context()
             || prepared.previous_hash() != self.state_hash()
             || self.height().checked_add(1) != Some(prepared.height())
@@ -1729,6 +1907,7 @@ impl PagedLedger {
         self.previous_selected_tree_work = previous_work;
         self.tree = tree;
         self.head = prepared.next.clone();
+        self.staking = prepared.staking.clone();
         Ok(())
     }
     fn lookup(&mut self, index: usize, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -1930,6 +2109,10 @@ impl PagedLedger {
     }
 }
 impl StateView for PagedLedger {
+    fn staking(&self) -> Option<crate::staking::State> {
+        self.staking.clone()
+    }
+
     fn registry(&mut self) -> Result<cec_nam::registry::Registry> {
         cec_nam::registry::Registry::decode(&self.head.registry)
             .map_err(|_| LedgerError::PublicStateCorrupt)

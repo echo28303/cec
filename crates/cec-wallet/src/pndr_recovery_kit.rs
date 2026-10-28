@@ -407,6 +407,7 @@ fn catalog_capability(
         Capacity::Legacy => b"PNDRS09C\x01",
         Capacity::S18LabV1 => b"PNDRS09C\x02",
         Capacity::S28LocalV1 => b"PNDRS09C\x03",
+        Capacity::DposI5LocalV1 => b"PNDRS09C\x04",
     };
     if raw.len() != 226
         || &raw[..9] != prefix
@@ -440,7 +441,7 @@ fn catalog_capability(
     let (objects_limit, bytes_limit) = match capacity {
         Capacity::Legacy => (64, 1_048_576),
         Capacity::S18LabV1 => (256, 17 * 1_048_576),
-        Capacity::S28LocalV1 => (
+        Capacity::S28LocalV1 | Capacity::DposI5LocalV1 => (
             cec_core::pndr_publication::S28Local::NAMESPACE_OBJECTS,
             cec_core::pndr_publication::S28Local::NAMESPACE_BYTES,
         ),
@@ -607,6 +608,7 @@ fn service_recovery_structure(
         Capacity::Legacy => b"PNDRS09C\x01",
         Capacity::S18LabV1 => b"PNDRS09C\x02",
         Capacity::S28LocalV1 => b"PNDRS09C\x03",
+        Capacity::DposI5LocalV1 => b"PNDRS09C\x04",
     };
     for domain in 0..2 {
         if r.array::<32>()? != contexts[domain * 2].failure_domain {
@@ -635,7 +637,7 @@ fn service_recovery_structure(
             }
         }
         let count = r.take(1)?[0];
-        if if sender.capacity == Capacity::S28LocalV1 {
+        if if sender.capacity.is_extended_local() {
             !(3..=8).contains(&count)
         } else {
             count == 0 || count > 16
@@ -840,19 +842,28 @@ fn semantic_check(
     {
         return Err(WalletError::Network);
     }
-    let history: crate::pndr_owner_restore::OriginalHistorySource =
-        serde_json::from_slice(file(checked, KitFileRole::HistoryTrust)?)
-            .map_err(|_| WalletError::Artifact)?;
-    if history.schema != crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA
-        || !history.address.ip().is_loopback()
-        || history.address.port() == 0
-        || history.engine_genesis_sha256_hex.len() != 64
-        || history
-            .engine_genesis_sha256_hex
-            .bytes()
-            .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
-    {
-        return Err(WalletError::Artifact);
+    let history_bytes = file(checked, KitFileRole::HistoryTrust)?;
+    let history_schema: serde_json::Value =
+        serde_json::from_slice(history_bytes).map_err(|_| WalletError::Artifact)?;
+    if history_schema["schema"] == crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA {
+        crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
+    } else {
+        // Retained v1 kit inspection is not authority for current I5 restore;
+        // restore_mode requires complete original v2 pins before any FENCE.
+        let history: crate::pndr_owner_restore::OriginalHistorySource =
+            serde_json::from_slice(file(checked, KitFileRole::HistoryTrust)?)
+                .map_err(|_| WalletError::Artifact)?;
+        if history.schema != crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA
+            || !history.address.ip().is_loopback()
+            || history.address.port() == 0
+            || history.engine_genesis_sha256_hex.len() != 64
+            || history
+                .engine_genesis_sha256_hex
+                .bytes()
+                .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
+        {
+            return Err(WalletError::Artifact);
+        }
     }
     service_recovery_structure(
         file(checked, KitFileRole::ServiceRecovery)?,
@@ -1018,6 +1029,43 @@ impl SoftwareRecoveryKitV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn i5_catalog_capability_requires_its_signed_v4_profile() {
+        use cec_core::pndr_publication::Capacity;
+        use ed25519_dalek::{Signer, SigningKey};
+        let (_, _, contexts) = s28_discovery_fixture(65536, 8 * 65536, 8);
+        let expected = &contexts[0];
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let grant = |version: u8| {
+            let mut body = b"PNDRS09C".to_vec();
+            body.push(version);
+            for value in [
+                expected.network,
+                expected.service,
+                expected.namespace,
+                [111; 32],
+            ] {
+                body.extend(value);
+            }
+            body.push(2);
+            body.extend(65536u32.to_be_bytes());
+            body.extend((8u64 * 65536).to_be_bytes());
+            body.extend(8u32.to_be_bytes());
+            body.extend(1u64.to_be_bytes());
+            let mut message = b"CEC-PNDR-S09-AUTH\x01".to_vec();
+            message.push(1);
+            message.extend((body.len() as u32).to_be_bytes());
+            message.extend(&body);
+            body.extend(key.sign(&message).to_bytes());
+            body
+        };
+        let current = grant(4);
+        assert!(catalog_capability(&current, Capacity::DposI5LocalV1, expected, 1, 2).is_ok());
+        assert!(catalog_capability(&current, Capacity::S28LocalV1, expected, 1, 2).is_err());
+        assert!(catalog_capability(&grant(3), Capacity::DposI5LocalV1, expected, 1, 2).is_err());
+        assert!(catalog_capability(&current, Capacity::DposI5LocalV1, expected, 2, 2).is_err());
+    }
+
     fn s28_discovery_fixture(
         max_object: u32,
         max_bytes: u64,

@@ -39,6 +39,9 @@ func run(args []string) error {
 		return errors.New("command required: provision, bind, start")
 	}
 	command := args[0]
+	if command == "genesis-pop" {
+		return runGenesisPop(args[1:])
+	}
 	if command != "provision" && command != "bind" && command != "start" {
 		return errors.New("unsupported command")
 	}

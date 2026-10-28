@@ -126,3 +126,26 @@ current-format state. Preserve old histories with their source-bound old
 executables as evidence; swapping binaries does not upgrade them. Phase 4's
 fixed-base qualification and later integration with accepted S28 are distinct.
 See [Phase 4 evidence](efficiency-phase4.md) for executed scope and limitations.
+
+## Isolated native DPoS profile
+
+The selected I5 descriptor is `cec-network-dpos-i5-local-v1`; its exact additional
+`staking` object binds height, protocol minimum, trust/evidence/unbonding windows
+and local capacity identity. The ordinary NAM permit cannot authorize this
+schema. The separate `cec-dpos-i5-local-network-authorization-v1` permit binds the
+original guarded native genesis and loopback cohort. Monetary and claim state
+remain in the common authenticated ledger/writer; owner recovery retains the
+required private claim material. See the [native exit contract](dpos-native-exit.md).
+
+I5 uses the explicit paged schema `cec-paged-ledger-dpos-i5-v1` and guarded
+store schema `CEC-STORE-DPOS-I5-1`. Journal stage tag 14 retains the complete
+authenticated native input and the original validator update; proposal previews
+cannot produce an activatable record. Ordinary NAM stage formats remain unchanged.
+Claim statements bind the outer native root as well as the full NAM context.
+The canonical claim formats are `DPCM`, `DPCS`, `DPCC` and `DPCE`, version 1;
+there is no predecessor conversion or runtime experiment reader.
+
+Original I5 recovery kits protect HistoryTrust v2 with independent genesis,
+proof, policy and descriptor pins and the canonical original permit. Missing
+current trust refuses restoration before writer takeover or credit. Retained
+v1 trust remains inspectable as historical evidence only.

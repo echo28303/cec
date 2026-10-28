@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""One isolated I5 native journey; maintained components own money and authority."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import signal
+import subprocess
+import threading
+import time
+import base64
+import urllib.request
+import importlib.machinery
+from datetime import datetime
+import sys
+
+CHECKOUT = Path(__file__).resolve().parents[1]
+ROOT = CHECKOUT / '.local/CEC-DPoS/S04-I5/run-01'
+CANONICAL_CHECKOUT = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source')
+RUNTIME_ROLES = frozenset(('engine', 'helper', 'engine_guard', 'generator', 'node',
+                           'wallet', 'driver', 'artifact_helper'))
+MAX_JSON = 4 * 1024 * 1024
+HEX = re.compile(r'[0-9a-f]{64}')
+
+
+class Refused(ValueError):
+    """Fixed codes only; never print private input values."""
+
+
+def need(value, code):
+    if not value:
+        raise Refused(code)
+
+
+def encoded(value):
+    return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode()
+
+
+def read_json(path):
+    path = Path(path)
+    need(path.is_absolute() and path.resolve(strict=True) == path and not path.is_symlink(),
+         'CANONICAL_INPUT_REQUIRED')
+    info = path.stat()
+    need(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_JSON, 'INPUT_BOUND')
+    def pairs(rows):
+        value = {}
+        for key, item in rows:
+            need(key not in value, 'DUPLICATE_JSON_FIELD')
+            value[key] = item
+        return value
+    return json.loads(path.read_bytes(), object_pairs_hook=pairs)
+
+
+def windows(scale):
+    need(type(scale) is int and 1 <= scale <= 86400, 'WINDOW_SCALE')
+    return dict(trust_seconds=5*scale, evidence_seconds=6*scale, unbonding_seconds=7*scale)
+
+
+def journey_plan(scale=60):
+    """Public prospective parameters; no selected heights, times or settlements."""
+    return {
+        'schema': 'cec-dpos-i5-journey-plan-v1', 'root': str(ROOT),
+        'native': {'validator_count': 1, 'initial_height': 1, 'epoch_blocks': 240,
+                   'maximum_height': 4096, 'checkpoint_interval_ms': 2000,
+                   'loopback_only': True,
+                   'topology_scope': 'development; no Byzantine resilience assertion'},
+        'staking': {'protocol_minimum': 1_000_000, **windows(scale)},
+        'genesis_atoms': {'liquid': 151_000_000_000_000,
+                          'operator_self_bond': 3_000_000_000_000,
+                          'delegator_bond': 1_000_000_000_000,
+                          'locked': 45_000_000_000_000,
+                          'issued': 200_000_000_000_000,
+                          'future_unissued': 800_000_000_000_000},
+        'exit': {'requested_units': '2048000000000001', 'quantum_denominator': 4096,
+                 'selection': 'half of initial delegator units plus one ownership quantum'},
+        'reward_atoms_per_eligible_block': 4_000_000,
+        'onward': {'recipient_atoms': 100, 'fee_atoms': 7},
+        'authority': {'descriptor': 'cec-network-dpos-i5-local-v1',
+                      'permit': 'cec-dpos-i5-local-network-authorization-v1',
+                      'native_time': 'actual finalized block time',
+                      'restart': 'same guarded state after committed E reserve',
+                      'recovery': 'original saved kit; clean owner; authenticated PNDR and history'},
+    }
+
+
+def artifact_module():
+    source = CHECKOUT / 'scripts/cec_artifacts.py'
+    spec = importlib.util.spec_from_file_location('dpos_i5_artifacts', source)
+    need(spec is not None and spec.loader is not None, 'ARTIFACT_HELPER_REQUIRED')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def preflight(runtime_build, *, scale=60):
+    """Read-only. Select/hash immutable executables once; create no keys or run."""
+    need(CHECKOUT == CANONICAL_CHECKOUT and CHECKOUT.resolve() == CHECKOUT,
+         'EXACT_RETAINED_CHECKOUT_REQUIRED')
+    plan = journey_plan(scale)
+    need(not os.path.lexists(ROOT), 'ONE_FRESH_JOURNEY_ROOT_REQUIRED')
+    artifacts = artifact_module()
+    store = artifacts.Store(create=False)
+    expected_store = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store')
+    need(store.root == expected_store, 'CANONICAL_ARTIFACT_STORE_REQUIRED')
+    build_id, build = store.select(runtime_build)
+    need(set(build['roles']) == RUNTIME_ROLES, 'EXACT_RUNTIME_ROLE_SET')
+    for role, source in [('driver', CHECKOUT/'scripts/cec-lab'),
+                         ('artifact_helper', CHECKOUT/'scripts/cec_artifacts.py')]:
+        need(hashlib.sha256(source.read_bytes()).hexdigest() == build['roles'][role]['sha256'],
+             'MAINTAINED_RUNTIME_BINDING')
+    return {'schema': 'cec-dpos-i5-preflight-v1', 'status': 'PREFLIGHT_ONLY',
+            'runtime_build': build_id, 'plan': plan,
+            'native_started': False, 'proofs_generated': 0}, store, build
+
+
+
+def load_lab():
+    previous = os.environ.get('CEC_LAB_REPOSITORY')
+    os.environ['CEC_LAB_REPOSITORY'] = str(CHECKOUT)
+    try:
+        loader = importlib.machinery.SourceFileLoader('dpos_i5_lab', str(CHECKOUT/'scripts/cec-lab'))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[loader.name] = module
+        loader.exec_module(module)
+        return module
+    finally:
+        if previous is None:
+            os.environ.pop('CEC_LAB_REPOSITORY', None)
+        else:
+            os.environ['CEC_LAB_REPOSITORY'] = previous
+
+
+def private_dir(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    need(path.resolve() == path and stat.S_ISDIR(info.st_mode)
+         and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0, 'PRIVATE_JOURNEY_DIRECTORY')
+
+
+def put(path, raw):
+    fd = os.open(path, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    fd = os.open(path.parent, os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(path, value):
+    put(path, encoded(value))
+
+
+class Capture:
+    def __init__(self):
+        self.ordinal = 0
+        self.processes = []
+
+    def call(self, label, argv, timeout=1800):
+        self.ordinal += 1
+        folder = ROOT/'captures'/f'{self.ordinal:03}-{label}'
+        private_dir(folder)
+        with (folder/'stdout').open('xb') as stdout, (folder/'stderr').open('xb') as stderr:
+            for path in (folder/'stdout', folder/'stderr'):
+                path.chmod(0o600)
+            process = subprocess.Popen([str(x) for x in argv], cwd=CHECKOUT,
+                stdout=stdout, stderr=stderr, start_new_session=True,
+                env={**os.environ, 'CEC_LAB_REPOSITORY': str(CHECKOUT),
+                     'RAYON_NUM_THREADS': '2', 'GOMAXPROCS': '2'})
+            save(folder/'process.json', {'pid': process.pid, 'argv': [str(x) for x in argv]})
+            try:
+                code = process.wait(timeout=timeout)
+            except BaseException:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=10)
+                raise
+        save(folder/'result.json', {'exit_code': code})
+        need(code == 0, 'PHASE_FAILED_SEE_PRIVATE_CAPTURE')
+        need((folder/'stdout').stat().st_size <= MAX_JSON, 'PHASE_PUBLIC_RESULT_BOUND')
+        return json.loads((folder/'stdout').read_bytes())
+
+    def spawn(self, label, argv):
+        folder = ROOT/'captures'/label
+        private_dir(folder)
+        stdout = (folder/'stdout').open('xb'); stderr = (folder/'stderr').open('xb')
+        (folder/'stdout').chmod(0o600); (folder/'stderr').chmod(0o600)
+        process = subprocess.Popen([str(x) for x in argv], cwd=CHECKOUT,
+            stdout=stdout, stderr=stderr, start_new_session=True,
+            env={**os.environ, 'RAYON_NUM_THREADS': '2', 'GOMAXPROCS': '2'})
+        self.processes.append((process, stdout, stderr))
+        save(folder/'process.json', {'pid': process.pid, 'argv': [str(x) for x in argv]})
+        return process
+
+    def stop(self):
+        results = []
+        for process, stdout, stderr in reversed(self.processes):
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=10)
+            stdout.close(); stderr.close()
+            results.append({'pid': process.pid, 'exit_code': process.returncode})
+        return results
+
+
+class Journey:
+    def __init__(self, capture, lab, run, roles):
+        self.capture, self.lab, self.run, self.roles = capture, lab, run, roles
+        self.counter = 0
+        self.stop_clock = threading.Event()
+        self.clock_error = None
+        self.clock_thread = None
+        self.provider = None
+
+    def until(self, action, predicate, code, seconds=1800):
+        deadline = time.monotonic()+seconds
+        while time.monotonic() < deadline:
+            need(self.clock_error is None, 'REAL_CLOCK_FAILED')
+            need(self.provider is None or self.provider.poll() is None, 'OWNED_PROVIDER_STOPPED')
+            try:
+                value = action()
+            except (OSError, self.lab.LabError):
+                time.sleep(.25)
+                continue
+            if predicate(value):
+                return value
+            time.sleep(.25)
+        raise Refused(code)
+
+    def api(self, operation, **data):
+        return self.run.public_request(self.run.manifest['validators'][0]['api_address'],
+                                       {'operation': operation, **data}, timeout=5)
+
+    def height(self):
+        height = self.api('get_health')['height']
+        need(type(height) is int and 0 <= height <= 4096, 'FINITE_NATIVE_HEIGHT')
+        return height
+
+    def history(self, through):
+        need(type(through) is int and 0 < through <= 4096, 'FINITE_AUTHENTICATED_PREFIX')
+        for height in range(1, through+1):
+            block_path = ROOT/'history'/f'block-{height}.json'
+            commit_path = ROOT/'history'/f'commit-{height}.json'
+            need(block_path.exists() == commit_path.exists(), 'PARTIAL_RETAINED_NATIVE_PREFIX')
+            if block_path.exists():
+                continue
+            checkpoint = self.api('get_checkpoint', height=height)
+            need(type(checkpoint) is self.lab.checkpoints.Checkpoint
+                 and checkpoint.height == height, 'CURRENT_NATIVE_CHECKPOINT')
+            put(block_path, checkpoint.block); put(commit_path, checkpoint.commit)
+            block = json.loads(checkpoint.block)
+            if 'result' in block:
+                block = block['result']
+            header = block['block']['header']
+            if header['next_validators_hash'] != header['validators_hash']:
+                native = self.run.manifest['validators'][0]['engine_rpc']
+                request = urllib.request.Request(f'http://{native}/validators?height={height+1}')
+                with self.lab.OPENER.open(request, timeout=10) as response:
+                    raw = response.read(1024*1024+1)
+                need(0 < len(raw) <= 1024*1024, 'NATIVE_VALIDATOR_CAPTURE_BOUND')
+                put(ROOT/'history'/f'validators-{height+1}.json', raw)
+
+    def current(self):
+        height = self.height()
+        self.history(height)
+        return height
+
+    def time_hint(self):
+        # A wake-up hint only. The owner's signed replay and closure checks
+        # independently authenticate the actual maturity before any release.
+        height = self.height()
+        checkpoint = self.api('get_checkpoint', height=height)
+        block = json.loads(checkpoint.block)
+        if 'result' in block:
+            block = block['result']
+        stamp = block['block']['header']['time']
+        return int(datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp())
+
+    def phase(self, stage, *, owner=2, restored=False, height=None, request=None, payout=None, output=None, transaction=None):
+        self.counter += 1
+        height = self.current() if height is None else height
+        path = ROOT/'captures'/f'journey-input-{self.counter:03}.json'
+        target = output or ROOT/'captures'/f'journey-output-{self.counter:03}.json'
+        save(path, {'height': height, 'owner': owner, 'restored': restored,
+                    'request': request, 'payout_nullifier': payout, 'transaction': transaction,
+                    'receive': owner == 1 or stage == 'contacts'})
+        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target], 7200 if stage == 'restore' else 2400)
+        return read_json(target), target
+
+    def owner(self, config, command):
+        self.counter += 1
+        path = ROOT/'captures'/f'claim-input-{self.counter:03}.json'
+        save(path, command)
+        return self.capture.call('claim-'+command['op'], [self.roles['wallet']['path'], 'dpos-owner', config, path], 2400)
+
+    def operation(self, config, command, *, confirm=True):
+        planned = self.owner(config, command)
+        proof = self.owner(config, {'op': 'prove', 'plan': planned['plan']})
+        self.owner(config, {'op': 'submit', 'plan': planned['plan']})
+        transaction = proof['transaction']
+        observation = self.until(lambda: self.api('get_payment_status', tx_id_hex=transaction),
+            lambda row: row.get('status') == 'CHECKPOINTED', 'CLAIM_NATIVE_INCLUSION')
+        height = observation['checkpoint_height']
+        self.until(self.height, lambda tip: tip >= height+1, 'CLAIM_NATIVE_FOLLOW_ON')
+        current = self.current()
+        result = None
+        if confirm:
+            self.owner(config, {'op': 'sync', 'height': current})
+            result = self.owner(config, {'op': 'confirm', 'plan': planned['plan']})
+        return {'planned': planned, 'transaction': transaction, 'height': height, 'confirmed': result}
+
+    def clock(self):
+        origin = int(time.time())
+        save(ROOT/'service-origin.json', {'unix_seconds': origin, 'source': 'actual system UTC seconds'})
+        put(ROOT/'clock', origin.to_bytes(8, 'big'))
+        def tick():
+            previous = origin
+            try:
+                while not self.stop_clock.wait(.25):
+                    now = int(time.time())
+                    need(now >= previous, 'REAL_CLOCK_REWIND')
+                    previous = now
+                    temporary = ROOT/'clock-next'
+                    put(temporary, now.to_bytes(8, 'big'))
+                    os.replace(temporary, ROOT/'clock')
+            except BaseException:
+                self.clock_error = True
+        self.clock_thread = threading.Thread(target=tick, daemon=True)
+        self.clock_thread.start()
+
+    def providers(self):
+        def blob(path):
+            raw = os.fsencode(path)
+            return len(raw).to_bytes(4, 'big')+raw
+        raw = b'PNDRCURRENTD\x01\x01'
+        for path in [ROOT, ROOT/'clock', Path(self.roles['archive']['path'])]:
+            raw += blob(path)
+        raw += bytes.fromhex(self.roles['archive']['sha256_hex'])
+        for name in ('p', 'q', 'r'):
+            owner = ROOT/'w'/name
+            for path in [owner/'original', owner/'recovery-backend', owner/'receive-key.cipher', owner/'change-key.cipher']:
+                raw += blob(path)
+        put(ROOT/'provider-plan', raw)
+        self.provider = self.capture.spawn('providers', [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
+        self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
+                   bool, 'AUTHENTICATED_PROVIDER_STARTUP', 900)
+
+    def execute(self):
+        self.run.start()
+        self.until(self.height, lambda height: height >= 2, 'INITIAL_NATIVE_HISTORY')
+        self.clock()
+        self.phase('create')
+        self.providers()
+        self.phase('protect')
+        self.phase('contacts')
+        height = self.current()
+        _, config = self.phase('config', height=height)
+        generated = read_json(ROOT/'native/generated-public.json')
+        owners = read_json(ROOT/'identities.json')['owners']
+        entitlements = [row for row in generated['genesis_entitlements']
+                        if row['owner_hex'] == owners['carol'] and row['role'] == 'delegation']
+        need(len(entitlements) == 1, 'EXACT_GENESIS_DELEGATOR_ENTITLEMENT')
+        adoption = self.operation(config, {'op': 'adopt', 'entitlement': entitlements[0]['identity_hex']})
+        request = self.operation(config, {'op': 'request', 'claim': adoption['planned']['outputs'][0],
+                                         'units': 2048000000000001}, confirm=False)
+        # No owner command follows submission until original-kit restore. Native
+        # observation never opens the original owner or supplies private claims.
+        request_id = request['planned']['inputs'][0]
+        snapshot = ((request['height']+239)//240)*240
+        effective = snapshot+2
+        self.until(self.height, lambda height: height >= effective+1, 'ACTUAL_H_PLUS_TWO_EXIT')
+        before = self.current()
+        stop = self.run.stop()
+        save(ROOT/'guarded-interruption.json', {'after_height': before, 'request': request_id, 'owned_stop': stop})
+        self.run.start()
+        self.until(self.height, lambda height: height >= before+1, 'SAME_GUARDED_NATIVE_RESTART')
+        self.current()
+        self.phase('restore', output=ROOT/'restore-result.json')
+        _, restored_config = self.phase('config', restored=True)
+        self.owner(restored_config, {'op': 'sync', 'height': self.current()})
+        recovered_request = self.owner(restored_config, {'op': 'confirm', 'plan': request['planned']['plan']})
+        observed, _ = self.phase('status', restored=True, request=request_id)
+        result = observed['exit_result']
+        need(result is not None and result['effective_height'] == effective
+             and result['requested_units'] == 2048000000000001
+             and result['reserve_quanta'] % 4096 != 0, 'AUTHENTICATED_FRACTIONAL_EXIT')
+        realization = self.operation(restored_config, {'op': 'realize', 'claim': request['planned']['outputs'][-1]})
+        maturity = int(result['maturity_seconds'])
+        self.until(self.time_hint, lambda seconds: seconds >= maturity, 'NATIVE_MATURITY_OBSERVATION', 7200)
+        self.owner(restored_config, {'op': 'sync', 'height': self.current()})
+        mature, _ = self.phase('status', restored=True, request=request_id)
+        need(mature['native_seconds'] >= maturity and mature['exit_result'] == result,
+             'AUTHENTICATED_ORIGINAL_MATURITY_AND_RESULT')
+        closure = self.operation(restored_config, {'op': 'close', 'claim': realization['planned']['outputs'][0]})
+        redemption = self.operation(restored_config, {'op': 'redeem', 'claim': closure['planned']['outputs'][0]})
+        payout = redemption['confirmed']['payout_nullifier']
+        need(type(payout) is str and HEX.fullmatch(payout), 'EXACT_REDEEMED_NATIVE_NOTE')
+        onward, _ = self.phase('send', restored=True, payout=payout)
+        observation = self.until(lambda: self.api('get_payment_status', tx_id_hex=onward['transaction']),
+            lambda row: row.get('status') == 'CHECKPOINTED', 'ONWARD_NATIVE_INCLUSION')
+        self.until(self.height, lambda height: height >= observation['checkpoint_height']+1, 'ONWARD_NATIVE_FOLLOW_ON')
+        self.phase('receive', owner=1)
+        final_height = self.current()
+        sender, _ = self.phase('status', restored=True, height=final_height, request=request_id, transaction=onward['transaction'])
+        recipient, _ = self.phase('status', owner=1, height=final_height, transaction=onward['transaction'])
+        replay = self.capture.call('authenticated-replay', [self.run.binary('generator'), '__replay', ROOT/'native', ROOT/'history', final_height], 1800)
+        need(replay['status'] == 'VERIFIED_SIGNED_FULL_REPLAY', 'FINAL_SIGNED_REPLAY')
+        payment = sender['payment']
+        need(payment is not None and payment['ordinary_transfer'] is True and payment['fee'] == 7
+             and payment['nullifiers'] == [payout] and len(payment['outputs']) == 2,
+             'ACTUAL_REDEEMED_NOTE_ORDINARY_SPEND')
+        received = [n for n in recipient['notes'] if n['origin'] == onward['transaction']]
+        change = [n for n in sender['notes'] if n['origin'] == onward['transaction']]
+        payout_atoms = redemption['confirmed']['payout_atoms']
+        need(len(received) == len(change) == 1 and received[0]['amount'] == 100
+             and change[0]['amount'] == payout_atoms-107
+             and all(n['eligible'] and not n['spent'] for n in received+change),
+             'ACTUAL_RECIPIENT_AND_CHANGE_SPENDABILITY')
+        need(int(replay['collected_fees_atomic']) == 7
+             and int(replay['outstanding_fee_holdings_atomic']) == 0, 'EXACT_ONCE_FEE_DISPOSITION')
+        stake = replay['staking']
+        liquid_new = received[0]['amount']+change[0]['amount']
+        total_quanta = (151_000_000_000_000+45_000_000_000_000+liquid_new)*4096 + stake['backing_quanta']+stake['reserve_quanta']
+        need(total_quanta == int(replay['issued_atomic'])*4096 and stake['reserve_quanta'] % 4096 != 0,
+             'FULL_NATIVE_CONSERVATION_AND_OWNER_CARRY')
+        supply = sender['native_supply']
+        need(sender['height'] == final_height and int(supply['eligible_rewards']) == final_height
+             and int(supply['future_issued']) == final_height*4_000_000
+             and int(supply['burned']) == 0, 'ACTUAL_FINALIZED_SUBSIDY_COUNTERS')
+        empty = 0
+        for height in range(1, final_height+1):
+            block = read_json(ROOT/'history'/f'block-{height}.json')
+            if 'result' in block:
+                block = block['result']
+            empty += not bool(block['block']['data']['txs'])
+        need(0 < empty < final_height, 'ACTUAL_EMPTY_AND_NONEMPTY_REWARDED_BLOCKS')
+        return {'schema': 'cec-dpos-i5-native-journey-result-v1', 'status': 'NATIVE_JOURNEY_EXECUTED',
+                'request_height': request['height'], 'snapshot_height': snapshot, 'effective_height': effective,
+                'immutable_exit': result, 'adoption': adoption, 'request': request, 'recovered_request': recovered_request,
+                'realization': realization, 'closure': closure, 'redemption': redemption,
+                'onward': onward, 'sender': sender, 'recipient': recipient, 'replay': replay,
+                'empty_native_blocks': empty, 'nonempty_native_blocks': final_height-empty,
+                'conserved_quanta': str(total_quanta)}
+
+
+def execute(args):
+    result, store, runtime = preflight(args.artifact_build, scale=args.window_scale_seconds)
+    need(args.worker_build is not None and args.engine_guard_candidate is not None, 'COMPLETE_JOURNEY_ARTIFACTS_REQUIRED')
+    worker_id, workers = store.select(args.worker_build)
+    worker_roles = {'provider', 'archive', 'envelope', 'seal', 'contact', 'verifier', 'current_discovery'}
+    need(set(workers['roles']) == worker_roles, 'EXACT_CURRENT_WORKER_ROLE_SET')
+    lab = load_lab()
+    lab.reference_guard_candidate(args.engine_guard_candidate, dpos_i5=True)
+    # Complete all known configuration/artifact checks before this one fresh
+    # identity boundary. A retained root is never automatically retried.
+    ancestor = CHECKOUT/'.local'
+    info = ancestor.lstat()
+    need(ancestor.resolve() == ancestor and stat.S_ISDIR(info.st_mode)
+         and info.st_uid == os.getuid(), 'CANONICAL_OWNED_LOCAL_ANCESTOR')
+    for path in [CHECKOUT/'.local/CEC-DPoS', ROOT.parent, ROOT]:
+        private_dir(path)
+    for name in ('captures', 'history'):
+        private_dir(ROOT/name)
+    save(ROOT/'prospective-plan.json', result['plan'])
+    roles = {name: {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+             for name, row in {**runtime['roles'], **workers['roles']}.items()}
+    save(ROOT/'runtime.json', {'schema': 'cec-dpos-i5-runtime-v1', 'native_directory': str(ROOT/'native'),
+                              'runtime_build': result['runtime_build'], 'worker_build': worker_id, 'roles': roles})
+    save(ROOT/'identity-input.json', {'schema': 'cec-dpos-i5-identity-v1', 'root': str(ROOT)})
+    capture = Capture()
+    journey = None
+    success = False
+    error = None
+    try:
+        capture.call('identities', [roles['wallet']['path'], 'dpos-genesis', 'identity', ROOT/'identity-input.json', ROOT/'identities.json'], 300)
+        identities = read_json(ROOT/'identities.json')
+        profile = capture.call('compiled-profile', [roles['generator']['path'], '__profile_identity'], 300)
+        plan = read_json((CHECKOUT/'crates/cec-lab/examples/local-plan.json').resolve())
+        plan.update(validator_count=1, wallets=['alice', 'bob', 'carol'], nam_owners=identities['owners'],
+                    nam_admission_key_hex=identities['admission_key_hex'], pndr_local_authorization=True,
+                    dpos_i5={'initial_height': 1, **result['plan']['staking'],
+                             'local_profile_hex': profile['dpos_i5_local_profile_hex']})
+        plan['consensus_limits'].update(max_transaction_bytes=67000, max_frame_bytes=131072,
+                                       max_checkpoint_bytes=1048576, max_checkpoint_transactions=64)
+        plan['local'].update(checkpoint_interval_ms=result['plan']['native']['checkpoint_interval_ms'],
+                             initializer_proof_threads=2)
+        save(ROOT/'plan.json', plan)
+        capture.call('initialize', [sys.executable, '-B', CHECKOUT/'scripts/cec-lab', 'init',
+            '--artifact-build', result['runtime_build'], '--engine-guard-candidate', args.engine_guard_candidate,
+            '--input', ROOT/'plan.json', '--run', ROOT/'native'], 3600)
+        run = lab.Run(ROOT/'native')
+        run.enforce_workload_envelope()
+        journey = Journey(capture, lab, run, roles)
+        outcome = journey.execute()
+        save(ROOT/'result.json', outcome)
+        success = True
+        return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+    except BaseException as caught:
+        error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+        raise
+    finally:
+        stopped = None
+        cleanup_errors = []
+        if journey is not None:
+            try:
+                stopped = journey.run.stop()
+            except BaseException as cleanup_error:
+                cleanup_errors.append(type(cleanup_error).__name__)
+            finally:
+                journey.stop_clock.set()
+                if journey.clock_thread is not None:
+                    journey.clock_thread.join(timeout=5)
+        try:
+            processes = capture.stop()
+        except BaseException as cleanup_error:
+            processes = None
+            cleanup_errors.append(type(cleanup_error).__name__)
+        save(ROOT/'execution-outcome.json', {'success': success, 'error': error,
+            'native_stop': stopped, 'owned_children': processes,
+            'cleanup_errors': cleanup_errors,
+            'real_clock_error': None if journey is None else journey.clock_error,
+            'retained_same_journey': True, 'automatic_retry_authorized': False})
+        need(not cleanup_errors, 'OWNED_PROCESS_CLEANUP_INCOMPLETE')
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('plan', 'preflight', 'run'))
+    parser.add_argument('--artifact-build')
+    parser.add_argument('--worker-build')
+    parser.add_argument('--engine-guard-candidate', type=Path)
+    parser.add_argument('--window-scale-seconds', type=int, default=60,
+                        help='prospective exact 5:6:7 ratio; default 300/360/420 actual seconds')
+    args = parser.parse_args()
+    if args.action == 'plan':
+        result = journey_plan(args.window_scale_seconds)
+    else:
+        need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
+        if args.action == 'run':
+            result = execute(args)
+        else:
+            result, _, _ = preflight(args.artifact_build, scale=args.window_scale_seconds)
+    print(encoded(result).decode(), end='')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Refused, OSError, ValueError) as error:
+        code = str(error) if isinstance(error, Refused) else type(error).__name__
+        print('DPOS_I5_REFUSED '+code, file=sys.stderr)
+        raise SystemExit(1)

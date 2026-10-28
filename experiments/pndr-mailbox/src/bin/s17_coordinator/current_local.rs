@@ -11,7 +11,11 @@ fn base() -> &'static Path {
     Path::new(l::PRIVATE_S28)
 }
 pub(super) fn capacity(work: &Path) -> w::Capacity {
-    if l::is_s28_capacity_path(work) {
+    // Desired configuration DATA only. Startup must compare this with the
+    // independently authenticated original enrollment and native permit.
+    if l::current_local_root(work).is_some_and(|root| l::is_dpos_i5_root(&root)) {
+        w::Capacity::DposI5LocalV1
+    } else if l::is_s28_capacity_path(work) {
         w::Capacity::S28LocalV1
     } else {
         w::Capacity::S18LabV1
@@ -32,28 +36,28 @@ pub(super) fn publication_limit(work: &Path) -> u64 {
     }
 }
 pub(super) fn raw_limit(cap: w::Capacity) -> usize {
-    if cap == w::Capacity::S28LocalV1 {
+    if cap.is_extended_local() {
         w::S28Local::RAW_ARCHIVE_BYTES as usize
     } else {
         4 * 1024 * 1024
     }
 }
 pub(super) fn sealed_limit(cap: w::Capacity) -> usize {
-    if cap == w::Capacity::S28LocalV1 {
+    if cap.is_extended_local() {
         w::S28Local::SEALED_ARCHIVE_BYTES as usize
     } else {
         4 * 1024 * 1024
     }
 }
 pub(super) fn control_cipher(cap: w::Capacity, bytes: &[u8]) -> bool {
-    bytes.starts_with(if cap == w::Capacity::S28LocalV1 {
+    bytes.starts_with(if cap.is_extended_local() {
         b"PNDRS12V\x28"
     } else {
         b"PNDRS12V\x03"
     })
 }
 pub(super) fn chunk_bytes(cap: w::Capacity) -> usize {
-    if cap == w::Capacity::S28LocalV1 {
+    if cap.is_extended_local() {
         w::S28Local::ARCHIVE_CHUNK_BYTES
     } else {
         65536
@@ -61,7 +65,7 @@ pub(super) fn chunk_bytes(cap: w::Capacity) -> usize {
 }
 pub(super) fn j5(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        if l::is_current_nam_root(&root) {
+        if l::is_current_local_owner_root(&root) {
             return ["p/send", "q/send", "r/send"]
                 .iter()
                 .any(|name| work == root.join(name));
@@ -75,7 +79,7 @@ pub(super) fn j5(work: &Path) -> bool {
 }
 pub(super) fn j6(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        if l::is_current_nam_root(&root) {
+        if l::is_current_local_owner_root(&root) {
             return false;
         }
         work == root.join("r/send")
@@ -132,7 +136,7 @@ pub(in super::super) fn expected_path(
 
 pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
     l::current_local_root(sender).is_some_and(|root| {
-        if l::is_current_nam_root(&root) && multi_routes::route_work(sender, recipient, &root) {
+        if l::is_current_local_owner_root(&root) && multi_routes::route_work(sender, recipient, &root) {
             return true;
         }
         ["p", "q", "r"].iter().any(|name| {
@@ -499,7 +503,7 @@ fn provider(raw: &[u8]) -> Result<()> {
             && clock == root.join("clock")
             && domain < 2,
     )?;
-    let names: Vec<&str> = if l::is_current_nam_root(&root) {
+    let names: Vec<&str> = if l::is_current_local_owner_root(&root) {
         if domain == 0 {
             vec!["p/sa", "p/ra", "q/sa", "q/ra", "r/sa", "r/ra"]
         } else {
@@ -586,7 +590,7 @@ fn checked_stages(
             count += 1;
             l::need(
                 count
-                    <= if driver.sender.pair.capacity == w::Capacity::S28LocalV1 {
+                    <= if driver.sender.pair.capacity.is_extended_local() {
                         2 * w::S28Local::MAX_PUBLICATIONS + 8
                     } else {
                         64
@@ -745,7 +749,7 @@ fn workflow_header(
     capacity: w::Capacity,
     sender_only: bool,
 ) -> Result<WorkflowStage> {
-    let expanded = capacity == w::Capacity::S28LocalV1;
+    let expanded = capacity.is_extended_local();
     let stage = if body.starts_with(b"PNDRCURRENTCAP\x03") {
         WorkflowStage::Checkpointed
     } else if body.starts_with(b"PNDRCURRENTCAP\x04") {
@@ -826,7 +830,7 @@ fn recipient_funding_root<'a>(
 pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     l::need(j5(&driver.sender.work) && upload_only(&driver.sender.work, &driver.recipient.work))?;
     let mut request = l::Cursor::new(body);
-    let expanded = driver.sender.pair.capacity == w::Capacity::S28LocalV1;
+    let expanded = driver.sender.pair.capacity.is_extended_local();
     let sender_only = driver.active_route == Some([0; 32]);
     let stage = workflow_header(&mut request, body, driver.sender.pair.capacity, sender_only)?;
     let remaining = usize::from(request.byte()?);
@@ -868,7 +872,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     };
     request.end()?;
     l::need(
-        (1..=if driver.sender.pair.capacity == w::Capacity::S28LocalV1 {
+        (1..=if driver.sender.pair.capacity.is_extended_local() {
             w::S28Local::MAX_SEND_PUBLICATIONS
         } else {
             6
@@ -1128,7 +1132,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
 }
 fn own_recipient(driver: &Driver) -> Result<RecipientDelivery> {
     let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
-    l::need(l::current_local_root(root).is_some_and(|run| l::is_current_nam_root(&run)))?;
+    l::need(l::current_local_root(root).is_some_and(|run| l::is_current_local_owner_root(&run)))?;
     let a = l::reopen_s28_domain(&root.join("ra"), &driver.sender.clock)?;
     let b = l::reopen_s28_domain(&root.join("rb"), &driver.sender.clock)?;
     let pair = pair(driver.sender.pair.original, &a, &b, &driver.sender.m);
@@ -1443,7 +1447,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
         r_root.join("sa"),
         r_root.join("sb"),
     ];
-    let nam = l::is_current_nam_root(&plan.root);
+    let nam = l::is_current_local_owner_root(&plan.root);
     if nam {
         roots.extend([r_root.join("ra"), r_root.join("rb")]);
     }
@@ -1608,7 +1612,11 @@ fn run_at(raw: &[u8]) -> Result<()> {
             driver.own_receive = Some(own);
         }
     }
-    if l::is_current_nam_root(&plan.root) {
+    if l::is_current_local_owner_root(&plan.root) {
+        l::need([&a, &b, &c].into_iter().all(|driver| {
+            driver.sender.pair.capacity == capacity(&plan.root)
+                && driver.recipient.pair.capacity == capacity(&plan.root)
+        }))?;
         multi_routes::initialize(
             &plan.root,
             &std::array::from_fn(|index| plan.owners[index].receive.clone()),
@@ -1663,7 +1671,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
             s30::install_original_admission(driver)
         })?;
         startup(["INVENTORY_P", "INVENTORY_Q", "INVENTORY_R"][index], || {
-            if driver.sender.pair.capacity == w::Capacity::S28LocalV1 {
+            if driver.sender.pair.capacity.is_extended_local() {
                 s26::restore_current_startup_inventory(driver)
             } else {
                 s26::restore_inventory(driver)
@@ -1862,6 +1870,16 @@ mod tests {
     }
     #[test]
     fn current_graph_selects_only_its_exact_roles_and_codecs() {
+        let i5 = Path::new(l::PRIVATE_DPOS_I5);
+        assert_eq!(capacity(i5), w::Capacity::DposI5LocalV1);
+        assert_eq!(capacity(&i5.join("p/send")), w::Capacity::DposI5LocalV1);
+        for owner in ["p", "q", "r"] {
+            assert!(j5(&i5.join(owner).join("send")));
+            assert!(!j6(&i5.join(owner).join("send")));
+            assert!(upload_only(&i5.join(owner).join("send"), &i5.join(owner).join("recv")));
+        }
+        assert!(!l::is_current_nam_root(i5));
+        assert!(!l::is_s28_path(&i5.parent().unwrap().join("run-02/p/send")));
         assert!(j5(&base().join("p/send")) && j5(&base().join("q/send")));
         assert!(j6(&base().join("r/send")));
         assert!(!j6(&base().join("q/send")) && !j5(&base().join("r/send")));
@@ -1912,7 +1930,7 @@ mod tests {
             &s07.join("p/send"),
             &s08.join("p/routes").join(&route).join("recv")
         ));
-        let foreign = s08.parent().unwrap().join("integration-run-02");
+        let foreign = s08.parent().unwrap().join("integration-run-03");
         assert!(!j5(&foreign.join("p/send")));
         assert!(!upload_only(
             &foreign.join("p/send"),

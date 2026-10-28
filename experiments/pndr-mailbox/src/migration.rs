@@ -98,6 +98,8 @@ pub fn native_quiescent_import_maximum_for_capacity(
 }
 pub const fn migration_metadata_bytes(capacity: publication::wire::Capacity) -> u64 {
     match capacity {
+        // I5 has no migration allocation or activation authority.
+        publication::wire::Capacity::DposI5LocalV1 => 0,
         publication::wire::Capacity::S28LocalV1 => {
             publication::wire::S28Local::METADATA_BYTES as u64
         }

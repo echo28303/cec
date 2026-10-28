@@ -565,7 +565,7 @@ impl Node {
                                 let mut fixed = [0; protocol::GET_BATCH_FIXED];
                                 fixed[..9].copy_from_slice(&tag);
                                 read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
-                                let count = protocol::parse_get_batch_header(declared, &fixed)?;
+                                let (capacity, count) = protocol::parse_get_batch_header(declared, &fixed)?;
                                 let mut requests = Vec::with_capacity(count);
                                 for _ in 0..count {
                                     let mut inner = [0; REQUEST_FIXED];
@@ -579,7 +579,7 @@ impl Node {
                                     if h.op != 2
                                         || h.length != 0
                                         || h.capability.grant().capacity
-                                            != protocol::Capacity::S28LocalV1
+                                            != capacity
                                     {
                                         return Err(Error::Denied);
                                     }

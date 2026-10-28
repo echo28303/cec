@@ -113,6 +113,8 @@ fn core(bytes: &[u8], e: &Enrollment) -> Result<Core> {
     )?;
     let mut r = Reader::new(bytes);
     let capacity = match r.take(9)? {
+        // I5 does not authorize an S13/S30 arrangement or migration codec.
+        b"PNDRS13E\x04" => return Err(Error::Context),
         b"PNDRS13E\x01" if bytes.len() == CORE_BYTES => 0,
         b"PNDRS13E\x02" if bytes.len() == S21_CORE_BYTES => 1,
         b"PNDRS13E\x03" if bytes.len() == S30_CORE_BYTES => 2,

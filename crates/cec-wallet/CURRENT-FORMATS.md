@@ -123,3 +123,10 @@ NAM wallet or recovery acceptance. Retained S28–S30 runs remain paired with
 their original executables and private signing history; no conversion or restart
 is authorized by this format change. Their reports retain their original scope.
 Public/mainnet activation remains disabled.
+
+The isolated native I5 profile uses the separate DPoS descriptor/permit and an
+explicit capacity identity with a 4096-height native replay bound. Its original
+PNDR recovery kit and protected private archive retain claim lineage and payout
+openings; public replay alone cannot restore them. Redemption imports an ordinary
+native note only from the exact verified operation and appended position. See
+the [native exit contract](../../docs/dpos-native-exit.md).

@@ -3173,7 +3173,7 @@ impl Coordinator {
         op: u8,
         action: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        if self.pair.capacity != w::Capacity::S28LocalV1 {
+        if !self.pair.capacity.is_extended_local() {
             return action();
         }
         let started = Instant::now();

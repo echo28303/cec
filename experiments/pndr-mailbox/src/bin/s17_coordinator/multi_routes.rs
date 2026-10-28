@@ -19,8 +19,11 @@ pub(super) struct AggregateRegistration {
 fn enabled(driver: &Driver) -> bool {
     driver.replacement.is_none()
         && l::current_local_root(&driver.sender.work)
-            .is_some_and(|root| l::is_current_nam_root(&root))
-        && driver.sender.pair.capacity == w::Capacity::S28LocalV1
+            .is_some_and(|root| {
+                l::is_current_local_owner_root(&root)
+                    && driver.sender.pair.capacity == current_local::capacity(&root)
+            })
+        && driver.sender.pair.capacity.is_extended_local()
 }
 fn empty() -> Upload {
     Upload {
@@ -61,7 +64,8 @@ pub(super) fn initialize(
     changes: &[PathBuf; 3],
     mut drivers: [&mut Driver; 3],
 ) -> Result<()> {
-    l::need(l::is_current_nam_root(root))?;
+    l::need(l::is_current_local_owner_root(root))?;
+    l::need(drivers.iter().all(|driver| driver.sender.pair.capacity == current_local::capacity(root)))?;
     let peers = drivers
         .each_ref()
         .map(|driver| {

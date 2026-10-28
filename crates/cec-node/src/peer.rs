@@ -3,7 +3,7 @@ use crate::{Node, error};
 use cec_api::{Code, Result};
 use cec_core::{
     Id,
-    certificate::{Certificate, Receipt},
+    certificate::Certificate,
     wire::{Frame, Phase, Reader, put_bytes},
 };
 use cec_store::{ArtifactKind, VoteOutcome};
@@ -99,6 +99,9 @@ fn vote(node: &Node, raw: &[u8], rc: Option<&[u8]>) -> Result<(u8, Vec<u8>)> {
     .map_err(error::store)?;
     match outcome {
         VoteOutcome::Vote(pending) => {
+            node.current_roster()?
+                .verify_vote(&node.context, &pending.vote)
+                .map_err(error::core)?;
             // The outbox remains durable until a later exact retry/status read;
             // a queued transport response alone is not proof of remote receipt.
             Ok((if rc.is_some() { 4 } else { 2 }, pending.vote.encode()))
@@ -131,7 +134,7 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
             }
             let payment = r.bytes(limits.max_transaction_bytes).map_err(error::core)?;
             let rc = r
-                .bytes(Certificate::max_size(node.descriptor.roster()).map_err(error::core)?)
+                .bytes(Certificate::max_size(&node.current_roster()?).map_err(error::core)?)
                 .map_err(error::core)?;
             r.finish().map_err(error::core)?;
             vote(&node, payment, Some(rc))
@@ -209,7 +212,7 @@ pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
             let payment = reader.bytes(limits.max_transaction_bytes).ok()?;
             if frame.message_type == 3 {
                 reader
-                    .bytes(Certificate::max_size(node.descriptor.roster()).ok()?)
+                    .bytes(Certificate::max_size(&node.current_roster().ok()?).ok()?)
                     .ok()?;
             }
             reader.finish().ok()?;
@@ -219,15 +222,7 @@ pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
             let receipt = crate::receipt_relay::receipt(frame.body)
                 .ok()?
                 .unwrap_or(frame.body);
-            Receipt::decode_selected(
-                receipt,
-                &node.context,
-                node.descriptor.roster(),
-                limits.max_transaction_bytes,
-                node.descriptor.receipt_profile(),
-            )
-            .ok()?
-            .payment
+            node.decode_receipt(receipt).ok()?.payment
         }
         _ => return None,
     };
@@ -250,7 +245,25 @@ pub fn parse_vote(
 ) -> Result<cec_core::certificate::Vote> {
     parse_vote_context(
         &node.context,
-        node.descriptor.roster(),
+        &node.current_roster()?,
+        node.descriptor.limits().max_frame_bytes,
+        bytes,
+        expected_signer,
+        phase,
+        tx,
+    )
+}
+pub(crate) fn parse_vote_with_roster(
+    node: &Node,
+    roster: &cec_core::certificate::Roster,
+    bytes: &[u8],
+    expected_signer: u32,
+    phase: Phase,
+    tx: Id,
+) -> Result<cec_core::certificate::Vote> {
+    parse_vote_context(
+        &node.context,
+        roster,
         node.descriptor.limits().max_frame_bytes,
         bytes,
         expected_signer,

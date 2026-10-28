@@ -8,7 +8,7 @@ use cec_core::{
     Id,
     block_context::{BlockContext, ConsensusTime},
 };
-use cec_ledger::Ledger;
+use cec_ledger::{Ledger, NativeBlockInput, NativePower, staking::ObservedEvidence};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -222,6 +222,9 @@ pub(crate) struct NativePrefix {
     genesis_sha256: String,
     chain_id: String,
     validators_hash_hex: String,
+    current_powers: Vec<u64>,
+    next_powers: Vec<u64>,
+    next_validators_hash_hex: String,
     consensus_hash_hex: String,
     block_version: u64,
     app_version: u64,
@@ -240,7 +243,7 @@ impl NativePrefix {
         }
     }
     fn validate(&self, genesis: &ApplicationGenesis) -> Result<(), ReplayError> {
-        if self.schema != "cec-native-prefix-v1"
+        if self.schema != "cec-native-prefix-v2"
             || self.height > i64::MAX as u64
             || self.genesis_sha256 != hex::encode(genesis.engine_sha256())
             || self.chain_id != genesis.ledger().chain_id()
@@ -249,6 +252,21 @@ impl NativePrefix {
         {
             return Err(ReplayError::Evidence);
         }
+        if self.current_powers.len() != genesis.ledger().descriptor().members().len()
+            || self.next_powers.len() != self.current_powers.len()
+            || [&self.current_powers, &self.next_powers]
+                .iter()
+                .any(|powers| {
+                    powers.iter().any(|power| *power == 0)
+                        || powers
+                            .iter()
+                            .try_fold(0u64, |total, power| total.checked_add(*power))
+                            .is_none_or(|total| total > i64::MAX as u64 / 8)
+                })
+        {
+            return Err(ReplayError::Evidence);
+        }
+        id(&self.next_validators_hash_hex)?;
         id(&self.validators_hash_hex)?;
         id(&self.consensus_hash_hex)?;
         id(&self.results_hash_hex)?;
@@ -272,7 +290,6 @@ impl NativePrefix {
         self.schema == other.schema
             && self.genesis_sha256 == other.genesis_sha256
             && self.chain_id == other.chain_id
-            && self.validators_hash_hex == other.validators_hash_hex
             && self.consensus_hash_hex == other.consensus_hash_hex
             && self.block_version == other.block_version
             && self.app_version == other.app_version
@@ -389,6 +406,15 @@ impl NativePrefix {
     pub(crate) fn validators_hash(&self) -> Result<Id, ReplayError> {
         id(&self.validators_hash_hex)
     }
+    pub(crate) fn current_powers(&self) -> &[u64] {
+        &self.current_powers
+    }
+    pub(crate) fn next_powers(&self) -> &[u64] {
+        &self.next_powers
+    }
+    pub(crate) fn next_validators_hash(&self) -> Result<Id, ReplayError> {
+        id(&self.next_validators_hash_hex)
+    }
     pub(crate) fn consensus_hash(&self) -> Result<Id, ReplayError> {
         id(&self.consensus_hash_hex)
     }
@@ -412,7 +438,10 @@ impl NativePrefix {
         genesis: &ApplicationGenesis,
     ) -> Result<Self, ReplayError> {
         let prefix = Self {
-            schema: "cec-native-prefix-v1".into(),
+            schema: "cec-native-prefix-v2".into(),
+            current_powers: data.current_powers.clone(),
+            next_powers: data.next_powers.clone(),
+            next_validators_hash_hex: hex::encode(data.next_validators_hash),
             height: data.height,
             genesis_sha256: hex::encode(data.engine_genesis_sha),
             chain_id: data.chain_id.clone(),
@@ -446,7 +475,7 @@ struct Start {
     genesis_sha256: String,
     chain_id: String,
     engine_public_keys_hex: Vec<String>,
-    equal_power: i64,
+    equal_power: u64,
     end_height: u64,
     prefix: NativePrefix,
     genesis_bytes: u64,
@@ -463,10 +492,96 @@ struct Block {
     native_data_hash_hex: String,
     native_validators_hash_hex: String,
     native_post_results_hash_hex: String,
+    native_evidence_hash_hex: String,
+    native_evidence: Vec<NativeEvidence>,
+    validator_bytes: u64,
     prefix: NativePrefix,
     block_bytes: u64,
     commit_bytes: u64,
     commits_verified: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeEvidence {
+    identity_hex: String,
+    validator_hex: Option<String>,
+    offense_height: u64,
+    offense_seconds: u64,
+    offense_nanos: u32,
+    finalized_height: u64,
+    finalized_seconds: u64,
+    finalized_nanos: u32,
+    kind: u32,
+}
+impl NativeEvidence {
+    fn checked(self, context: BlockContext) -> Result<ObservedEvidence, ReplayError> {
+        let seconds = u64::try_from(context.time.ok_or(ReplayError::Evidence)?.seconds)
+            .map_err(|_| ReplayError::Evidence)?;
+        if self.finalized_height != context.height
+            || self.finalized_seconds != seconds
+            || self.offense_height == 0
+            || self.offense_height > context.height
+            || self.finalized_nanos != context.time.ok_or(ReplayError::Evidence)?.nanos
+            || self.offense_nanos >= 1_000_000_000
+            || (self.offense_seconds, self.offense_nanos) > (seconds, self.finalized_nanos)
+            || self.kind != 0
+            || self.validator_hex.is_some()
+        {
+            return Err(ReplayError::Evidence);
+        }
+        Ok(ObservedEvidence {
+            identity: id(&self.identity_hex)?,
+            validator: None,
+            offense_height: self.offense_height,
+            offense_seconds: self.offense_seconds,
+            offense_nanos: self.offense_nanos,
+            finalized_height: self.finalized_height,
+            finalized_seconds: self.finalized_seconds,
+            finalized_nanos: self.finalized_nanos,
+            kind: self.kind,
+        })
+    }
+}
+fn native_powers(keys: &BTreeSet<Id>, powers: &[u64]) -> Result<Vec<NativePower>, ReplayError> {
+    if keys.len() != powers.len() {
+        return Err(ReplayError::Evidence);
+    }
+    Ok(keys
+        .iter()
+        .zip(powers)
+        .map(|(consensus, power)| NativePower {
+            consensus: *consensus,
+            power: *power,
+        })
+        .collect())
+}
+// Economic authority comes from the authenticated staking scheduler, never an
+// otherwise correctly signed RPC-supplied voting-power vector.
+pub(crate) fn check_staking_authority(
+    staking: Option<&cec_ledger::staking::State>,
+    height: u64,
+    native: &NativeBlockInput,
+) -> Result<(), ReplayError> {
+    if let Some(staking) = staking {
+        for (at, observed) in [
+            (height, &native.current),
+            (
+                height.checked_add(1).ok_or(ReplayError::Evidence)?,
+                &native.next,
+            ),
+        ] {
+            let expected = staking
+                .authority_at(at)
+                .map_err(|_| ReplayError::Evidence)?;
+            if observed.len() != 1
+                || observed[0].consensus != expected.consensus
+                || observed[0].power != expected.power
+            {
+                return Err(ReplayError::Evidence);
+            }
+        }
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -479,6 +594,106 @@ fn id(encoded: &str) -> Result<Id, ReplayError> {
         .map_err(|_| ReplayError::Evidence)?
         .try_into()
         .map_err(|_| ReplayError::Evidence)
+}
+
+/// Native RPC transports bytes; only an actual ABCI finalization hash/time/height
+/// grants this bounded inspection authority. No snapshot or RPC height does so.
+pub(crate) fn inspect_finalized_native(
+    genesis: &ApplicationGenesis,
+    helper: &crate::native::NativeExecutable,
+    engine_genesis: &Path,
+    rpc: &str,
+    context: BlockContext,
+    previous_app_hash: Id,
+    entries: &[Vec<u8>],
+    staking: &cec_ledger::staking::State,
+) -> Result<NativeBlockInput, ReplayError> {
+    let time = context.time.ok_or(ReplayError::Evidence)?;
+    let current = staking
+        .authority_at(context.height)
+        .map_err(|_| ReplayError::Evidence)?;
+    let next = staking
+        .authority_at(context.height.checked_add(1).ok_or(ReplayError::Evidence)?)
+        .map_err(|_| ReplayError::Evidence)?;
+    let input = serde_json::to_vec(&serde_json::json!({"current_powers":[current.power],"next_powers":[next.power],"app_hash_hex":hex::encode(previous_app_hash)}))
+        .map_err(|_|ReplayError::Evidence)?;
+    let sha = hex::encode(genesis.engine_sha256());
+    let block_hash = hex::encode(context.engine_hash.ok_or(ReplayError::Evidence)?);
+    let height = context.height.to_string();
+    let seconds = time.seconds.to_string();
+    let nanos = time.nanos.to_string();
+    let mut child = NativeProcess::spawn_pinned(
+        helper,
+        &[
+            OsStr::new("--inspect-finalized-block"),
+            OsStr::new("--genesis"),
+            engine_genesis.as_os_str(),
+            OsStr::new("--genesis-sha256"),
+            OsStr::new(&sha),
+            OsStr::new("--rpc-url"),
+            OsStr::new(rpc),
+            OsStr::new("--expected-block-hash"),
+            OsStr::new(&block_hash),
+            OsStr::new("--height"),
+            OsStr::new(&height),
+            OsStr::new("--time-seconds"),
+            OsStr::new(&seconds),
+            OsStr::new("--time-nanos"),
+            OsStr::new(&nanos),
+        ],
+        Some(&input),
+        Arc::new(AtomicBool::new(false)),
+        Instant::now() + std::time::Duration::from_secs(5),
+    )?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Inspection {
+        schema: String,
+        height: u64,
+        block_hash_hex: String,
+        time_seconds: i64,
+        time_nanos: u32,
+        native_evidence_hash_hex: String,
+        native_evidence: Vec<NativeEvidence>,
+    }
+    let mut frame = child.frame(2)?;
+    let inspected: Inspection = frame.metadata()?;
+    if inspected.schema != "cec-native-finalized-block-v1"
+        || inspected.height != context.height
+        || inspected.block_hash_hex != block_hash
+        || inspected.time_seconds != time.seconds
+        || inspected.time_nanos != time.nanos
+        || inspected.native_evidence.len() > cec_ledger::staking::MAX_CLAIMS
+    {
+        return Err(ReplayError::Evidence);
+    }
+    let limits = genesis.ledger().descriptor().limits();
+    let (actual, _) = frame.entries(
+        limits.max_checkpoint_transactions,
+        limits.max_checkpoint_bytes,
+    )?;
+    if actual != entries {
+        return Err(ReplayError::Evidence);
+    }
+    child.finish()?;
+    let input = NativeBlockInput {
+        current: vec![NativePower {
+            consensus: current.consensus,
+            power: current.power,
+        }],
+        next: vec![NativePower {
+            consensus: next.consensus,
+            power: next.power,
+        }],
+        evidence_hash: id(&inspected.native_evidence_hash_hex)?,
+        evidence: inspected
+            .native_evidence
+            .into_iter()
+            .map(|item| item.checked(context))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    check_staking_authority(Some(staking), context.height, &input)?;
+    Ok(input)
 }
 
 /// Created only after the native child's completion record, EOF and zero exit.
@@ -500,7 +715,7 @@ pub(crate) fn replay_batch_controlled(
     end_height: u64,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
-    mut apply: impl FnMut(BlockContext, Id, &[Vec<u8>]) -> Result<Id, ReplayError>,
+    mut apply: impl FnMut(BlockContext, Id, &[Vec<u8>], &NativeBlockInput) -> Result<Id, ReplayError>,
 ) -> Result<CompletedBatch, ReplayError> {
     let mut work = ReplayWork::default();
     let result = (|| {
@@ -562,7 +777,7 @@ pub(crate) fn replay_batch_controlled(
             || start.genesis_sha256 != sha
             || start.chain_id != genesis.ledger().chain_id()
             || start.end_height != end_height
-            || start.equal_power <= 0
+            || start.equal_power == 0
             || supplied != wanted
             || supplied.len() != start.engine_public_keys_hex.len()
             || start.prefix.height != initial_height
@@ -591,6 +806,17 @@ pub(crate) fn replay_batch_controlled(
                 || block.prefix.block_hash_hex != block.block_hash_hex
                 || block.prefix.results_hash_hex != block.native_post_results_hash_hex
                 || block.prefix.validators_hash_hex != block.native_validators_hash_hex
+                || block.prefix.current_powers != prefix.next_powers
+                || block.prefix.validators_hash_hex != prefix.next_validators_hash_hex
+                || block.validator_bytes > 64 * 1024 * 1024
+                || block.native_evidence.len() > cec_ledger::staking::MAX_CLAIMS
+                || (genesis.ledger().staking().is_none()
+                    && (block
+                        .prefix
+                        .current_powers
+                        .iter()
+                        .chain(&block.prefix.next_powers)
+                        .any(|power| *power != start.equal_power)))
                 || block.block_bytes == 0
                 || block.block_bytes > 64 * 1024 * 1024
                 || block.commit_bytes == 0
@@ -610,7 +836,9 @@ pub(crate) fn replay_batch_controlled(
                     other => ReplayError::from(other),
                 })?;
             last_header_app_hash = id(&block.header_app_hash_hex)?;
-            let consensus_time = if genesis.ledger().descriptor().swaps_enabled() {
+            let consensus_time = if genesis.ledger().descriptor().swaps_enabled()
+                || genesis.ledger().staking().is_some()
+            {
                 if block.prefix.time_seconds < 0 {
                     return Err(ReplayError::Evidence);
                 }
@@ -626,7 +854,23 @@ pub(crate) fn replay_batch_controlled(
                 height,
                 time: consensus_time,
             };
-            let state_hash = apply(context, last_header_app_hash, &entries)?;
+            // Evidence is explicit at every height. The helper recomputes the
+            // block's EvidenceHash before emitting this authenticated summary.
+            let native = NativeBlockInput {
+                current: native_powers(&wanted, &block.prefix.current_powers)?,
+                next: native_powers(&wanted, &block.prefix.next_powers)?,
+                evidence_hash: id(&block.native_evidence_hash_hex)?,
+                evidence: if genesis.ledger().staking().is_some() {
+                    block
+                        .native_evidence
+                        .into_iter()
+                        .map(|item| item.checked(context))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    Vec::new()
+                },
+            };
+            let state_hash = apply(context, last_header_app_hash, &entries, &native)?;
             let item = BlockEvidence {
                 height,
                 consensus_time,
@@ -639,10 +883,11 @@ pub(crate) fn replay_batch_controlled(
                 state_hash,
             };
             work.add(&ReplayWork {
-                native_files: 2,
+                native_files: 2 + u64::from(block.validator_bytes > 0),
                 native_bytes: block
                     .block_bytes
                     .checked_add(block.commit_bytes)
+                    .and_then(|bytes| bytes.checked_add(block.validator_bytes))
                     .ok_or(ReplayError::Evidence)?,
                 native_commits: block.commits_verified,
                 checkpoints: 1,
@@ -741,11 +986,16 @@ impl VerifiedReplay {
                 target,
                 cancel.clone(),
                 deadline,
-                |context, app_hash, entries| {
+                |context, app_hash, entries, native| {
                     if app_hash != ledger.state_hash() {
                         return Err(ReplayError::Evidence);
                     }
-                    let prepared = ledger.prepare_with_context(&crypto, context, entries)?;
+                    check_staking_authority(ledger.staking(), context.height, native)?;
+                    let prepared = if ledger.staking().is_some() {
+                        ledger.prepare_with_native_context(&crypto, context, entries, native)?
+                    } else {
+                        ledger.prepare_with_context(&crypto, context, entries)?
+                    };
                     ledger.activate(&prepared)?;
                     Ok(ledger.state_hash())
                 },
@@ -827,11 +1077,16 @@ impl VerifiedReplay {
                 target,
                 cancel.clone(),
                 deadline,
-                |context, app_hash, entries| {
+                |context, app_hash, entries, native| {
                     if app_hash != ledger.state_hash() {
                         return Err(ReplayError::Evidence);
                     }
-                    let prepared = ledger.prepare_with_context(&crypto, context, entries)?;
+                    check_staking_authority(ledger.staking(), context.height, native)?;
+                    let prepared = if ledger.staking().is_some() {
+                        ledger.prepare_with_native_context(&crypto, context, entries, native)?
+                    } else {
+                        ledger.prepare_with_context(&crypto, context, entries)?
+                    };
                     ledger.activate(&prepared)?;
                     Ok(ledger.state_hash())
                 },
@@ -865,9 +1120,7 @@ impl VerifiedReplay {
     /// Timestamp from the independently signed native header. Legacy histories
     /// retain their existing evaluator semantics and expose no swap time.
     pub fn consensus_time(&self) -> Option<ConsensusTime> {
-        self.ledger
-            .descriptor()
-            .swaps_enabled()
+        (self.ledger.descriptor().swaps_enabled() || self.ledger.staking().is_some())
             .then(|| self.prefix.consensus_time())
     }
     pub fn native_tip(&self) -> Id {
@@ -1005,5 +1258,57 @@ mod accounting_tests {
         );
         work.add(&ReplayWork::default()).unwrap();
         assert!(!work.history_counters_complete);
+    }
+}
+
+#[cfg(test)]
+mod dpos_native_input_tests {
+    use super::*;
+
+    fn opaque() -> NativeEvidence {
+        NativeEvidence {
+            identity_hex: hex::encode([1; 32]),
+            validator_hex: None,
+            offense_height: 2,
+            offense_seconds: 99,
+            offense_nanos: 1,
+            finalized_height: 3,
+            finalized_seconds: 100,
+            finalized_nanos: 1,
+            kind: 0,
+        }
+    }
+    #[test]
+    fn opaque_native_evidence_preserves_hold_and_refuses_substituted_finality() {
+        let context = BlockContext {
+            height: 3,
+            engine_hash: Some([2; 32]),
+            time: Some(ConsensusTime {
+                seconds: 100,
+                nanos: 1,
+            }),
+        };
+        let checked = opaque().checked(context).unwrap();
+        assert_eq!(checked.identity, [1; 32]);
+        assert_eq!(checked.validator, None);
+        assert_eq!((checked.offense_height, checked.finalized_height), (2, 3));
+        for changed in [0, 1, 2, 3] {
+            let mut evidence = opaque();
+            match changed {
+                0 => evidence.finalized_height += 1,
+                1 => evidence.finalized_seconds += 1,
+                2 => evidence.offense_height = 4,
+                _ => evidence.validator_hex = Some(hex::encode([3; 32])),
+            }
+            assert!(evidence.checked(context).is_err());
+        }
+        assert!(
+            opaque()
+                .checked(BlockContext {
+                    time: None,
+                    ..context
+                })
+                .is_err()
+        );
     }
 }

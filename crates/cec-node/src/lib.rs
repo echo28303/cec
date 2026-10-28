@@ -70,6 +70,73 @@ pub struct Node {
     anchor_sync: Arc<anchor_sync::Shared>,
 }
 impl Node {
+    pub(crate) fn current_roster(&self) -> Result<cec_core::certificate::Roster> {
+        let ledger = self.writer.snapshot().map_err(error::store)?;
+        ledger
+            .cec_roster_at(ledger.height().checked_add(1).ok_or(Code::SafetyHalt)?)
+            .map_err(error::ledger)
+    }
+    pub(crate) fn certificate_roster(&self, raw: &[u8]) -> Result<cec_core::certificate::Roster> {
+        let ledger = self.writer.snapshot().map_err(error::store)?;
+        let current = ledger
+            .cec_roster_at(ledger.height().checked_add(1).ok_or(Code::SafetyHalt)?)
+            .map_err(error::ledger)?;
+        match cec_core::certificate::Certificate::authority_tag_from_bytes(raw)
+            .map_err(error::core)?
+        {
+            Some(tag) => {
+                if current.authority_tag().is_none() || tag.effective_height > ledger.height() + 1 {
+                    return Err(Code::InvalidCertificate);
+                }
+                let roster = ledger
+                    .cec_roster_at(tag.effective_height)
+                    .map_err(error::ledger)?;
+                if roster.authority_tag() != Some(tag) {
+                    return Err(Code::InvalidCertificate);
+                }
+                Ok(roster)
+            }
+            None if current.authority_tag().is_none() => Ok(current),
+            None => Err(Code::InvalidCertificate),
+        }
+    }
+    pub(crate) fn decode_certificate(
+        &self,
+        raw: &[u8],
+    ) -> Result<cec_core::certificate::VerifiedCertificate> {
+        let roster = self.certificate_roster(raw)?;
+        cec_core::certificate::Certificate::decode(raw, &roster)
+            .and_then(|certificate| certificate.verify(&self.context, &roster))
+            .map_err(error::core)
+    }
+    pub(crate) fn decode_receipt<'a>(
+        &self,
+        raw: &'a [u8],
+    ) -> Result<cec_core::certificate::Receipt<'a>> {
+        let ledger = self.writer.snapshot().map_err(error::store)?;
+        let through = ledger.height().checked_add(1).ok_or(Code::SafetyHalt)?;
+        let roster = ledger.cec_roster_at(through).map_err(error::ledger)?;
+        cec_core::certificate::Receipt::decode_selected_resolved(
+            raw,
+            &self.context,
+            &roster,
+            self.descriptor.limits().max_transaction_bytes,
+            self.descriptor.receipt_profile(),
+            |tag| {
+                if roster.authority_tag().is_none() || tag.effective_height > through {
+                    return Err(cec_core::Error::InvalidCertificate);
+                }
+                let original = ledger
+                    .cec_roster_at(tag.effective_height)
+                    .map_err(|_| cec_core::Error::InvalidCertificate)?;
+                if original.authority_tag() != Some(tag) {
+                    return Err(cec_core::Error::InvalidCertificate);
+                }
+                Ok(original)
+            },
+        )
+        .map_err(error::core)
+    }
     /// Candidate evaluation never authorizes a node API, queue or network path.
     pub(crate) fn payment_id(&self, payment: &[u8]) -> Result<Id> {
         self.descriptor.payment_id(payment).map_err(error::ledger)

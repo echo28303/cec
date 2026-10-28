@@ -89,6 +89,9 @@ pub fn candidate_resources(candidate: &Candidate) -> Result<ResourceUsage> {
     let kind_queries = match &candidate.body.kind {
         Kind::Transfer => 0,
         Kind::FeeContribution { .. } => 3,
+        // Live staking checkpoint, entitlement/claim membership and immutable
+        // cohort are checked in addition to the common monetary lookups.
+        Kind::DposClaim { .. } => 3,
         Kind::Register { .. }
         | Kind::Mint { .. }
         | Kind::Burn { .. }

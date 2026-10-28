@@ -2,10 +2,10 @@
 //! metadata and decoded seals are DATA; only genuine native/certificate checks
 //! produce monetary effects. Every lookup is against the same prior snapshot.
 use crate::{
-    Context, Id, Ledger, LedgerError, Mode, NativeCrypto, NetworkDescriptor, PaymentContext,
-    Reader, Receipt, Result, SealRecord, VerifiedPayment, ensure_capacity, hash,
+    ensure_capacity, hash, Context, Id, Ledger, LedgerError, Mode, NativeCrypto, NetworkDescriptor,
+    PaymentContext, Reader, Receipt, Result, SealRecord, VerifiedPayment,
 };
-use cec_core::recovery_v2::{Candidate, Control, Disposition, ENTRY_PREFIX, Resolve};
+use cec_core::recovery_v2::{Candidate, Control, Disposition, Resolve, ENTRY_PREFIX};
 use cec_crypto::{PaymentKind, RootMembership};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +59,10 @@ pub struct StateSummary {
 /// Absence is authenticated by the selected complete index. Missing/corrupt
 /// pages return errors; implementations must never turn them into absent rows.
 pub trait StateView {
+    fn staking(&self) -> Option<crate::staking::State> {
+        None
+    }
+
     fn registry(&mut self) -> Result<cec_nam::registry::Registry> {
         Err(LedgerError::PublicStateCorrupt)
     }
@@ -93,12 +97,16 @@ pub trait StateView {
     fn visit_sealed(&mut self, visit: &mut dyn FnMut(Id, Id) -> Result<()>) -> Result<()>;
     fn visit_seals(&mut self, visit: &mut dyn FnMut(SealData) -> Result<()>) -> Result<()>;
     fn visit_controls(&mut self, visit: &mut dyn FnMut(Id, (u64, u32)) -> Result<()>)
-    -> Result<()>;
+        -> Result<()>;
 }
 pub(crate) struct MemoryView<'a> {
     pub ledger: &'a Ledger,
 }
 impl StateView for MemoryView<'_> {
+    fn staking(&self) -> Option<crate::staking::State> {
+        self.ledger.staking().cloned()
+    }
+
     fn registry(&mut self) -> Result<cec_nam::registry::Registry> {
         Ok(self.ledger.registry().clone())
     }
@@ -236,6 +244,7 @@ impl CheckedEntry {
 #[derive(Default)]
 pub struct Overlay {
     pub(crate) registry: Option<cec_nam::registry::Registry>,
+    pub(crate) staking: Option<crate::staking::State>,
     pub(crate) swaps: BTreeMap<Id, crate::SwapRecord>,
     pub(crate) commitments: Vec<Id>,
     pub(crate) payments: Vec<VerifiedPayment>,
@@ -258,6 +267,9 @@ pub struct Evaluation {
     pub(crate) input_hash: Id,
     pub(crate) history: Id,
     pub(crate) effects: Overlay,
+    pub(crate) native_authenticated: bool,
+    pub(crate) native_context: Option<Id>,
+    pub(crate) validator_update: Option<crate::staking::Power>,
 }
 /// This is the common executable evaluator. Memory and paged backends differ
 /// only in lookup/materialization; neither implements another payment predicate.
@@ -266,6 +278,7 @@ pub struct Evaluator<'a, V: StateView> {
     pub(crate) descriptor: &'a NetworkDescriptor,
     context: Context,
     pub(crate) block_context: crate::BlockContext,
+    native: Option<crate::NativeBlockInput>,
 }
 impl<'a, V: StateView> Evaluator<'a, V> {
     pub fn new(view: &'a mut V, descriptor: &'a NetworkDescriptor, context: Context) -> Self {
@@ -274,10 +287,15 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             descriptor,
             context,
             block_context: crate::BlockContext::legacy(0),
+            native: None,
         }
     }
     pub fn with_block_context(mut self, block: crate::BlockContext) -> Self {
         self.block_context = block;
+        self
+    }
+    pub fn with_native_context(mut self, native: &crate::NativeBlockInput) -> Self {
+        self.native = Some(native.clone());
         self
     }
     pub fn payment_context(&self) -> PaymentContext {
@@ -287,6 +305,36 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             profile_id: self.context.profile,
             fee: self.descriptor.fee(),
         }
+    }
+    fn decode_receipt<'b>(&self, framed: &'b [u8]) -> Result<Receipt<'b>> {
+        let state = self.view.staking();
+        let height = self
+            .view
+            .summary()
+            .height
+            .checked_add(1)
+            .ok_or(LedgerError::Arithmetic)?;
+        let baseline = crate::cec_roster(self.descriptor, state.as_ref(), height)?;
+        let receipt = Receipt::decode_selected_resolved(
+            framed,
+            &self.context,
+            &baseline,
+            self.descriptor.limits().max_transaction_bytes,
+            self.descriptor.receipt_profile(),
+            |tag| {
+                if !self.descriptor.dpos_enabled() || tag.effective_height > height {
+                    return Err(cec_core::Error::InvalidCertificate);
+                }
+                let state = state.as_ref().ok_or(cec_core::Error::InvalidCertificate)?;
+                let roster = crate::cec_roster(self.descriptor, Some(state), tag.effective_height)
+                    .map_err(|_| cec_core::Error::InvalidCertificate)?;
+                if roster.authority_tag() != Some(tag) {
+                    return Err(cec_core::Error::InvalidCertificate);
+                }
+                Ok(roster)
+            },
+        )?;
+        Ok(receipt)
     }
     pub fn entry_payment<'b>(&self, raw: &'b [u8]) -> Result<&'b [u8]> {
         let mut reader = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
@@ -299,14 +347,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return Err(cec_core::Error::InvalidState.into());
         }
         match self.descriptor.mode() {
-            Mode::Cec => Ok(Receipt::decode_selected(
-                framed,
-                &self.context,
-                self.descriptor.roster(),
-                self.descriptor.limits().max_transaction_bytes,
-                self.descriptor.receipt_profile(),
-            )?
-            .payment),
+            Mode::Cec => Ok(self.decode_receipt(framed)?.payment),
             Mode::BftControl => {
                 if framed.len() > self.descriptor.limits().max_transaction_bytes {
                     return Err(cec_core::Error::LimitExceeded.into());
@@ -342,7 +383,15 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 | cec_nam::operation::Kind::Mint { .. }
                 | cec_nam::operation::Kind::Burn { .. }
                 | cec_nam::operation::Kind::Rotate { .. }
+                | cec_nam::operation::Kind::DposClaim { .. }
         ) {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::DposClaim { .. }
+        ) && !self.descriptor.dpos_enabled()
+        {
             return Err(LedgerError::UnsupportedKind);
         }
         let root = candidate.body.root.bytes();
@@ -378,6 +427,16 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             && (!self.descriptor.recovery_enabled() || self.descriptor.mode() != Mode::Cec)
         {
             return Err(cec_core::Error::InvalidState.into());
+        }
+        if let Some(claim) = payment
+            .nam()
+            .and_then(|p| p.dpos_claim())
+            .filter(|_| self.native.is_none())
+        {
+            let staking = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
+            staking
+                .check(claim.statement())
+                .map_err(LedgerError::Staking)?;
         }
         if self.view.control_position(payment.tx_id())?.is_some() || !self.unspent(&payment)? {
             return Err(LedgerError::Spent);
@@ -644,7 +703,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         if base.height.checked_add(1) != Some(height) {
             return Err(LedgerError::Height);
         }
-        if self.descriptor.swaps_enabled() {
+        if self.descriptor.swaps_enabled() || self.descriptor.dpos_enabled() {
             if self.block_context.height != height {
                 return Err(LedgerError::Height);
             }
@@ -654,6 +713,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .ok_or(cec_core::Error::InvalidState)?
                 .validate()?;
             if self.view.block_context().time.is_some_and(|old| time < old) {
+                return Err(LedgerError::Height);
+            }
+        }
+        if let Some(native) = &self.native {
+            if !self.descriptor.dpos_enabled()
+                || self.block_context.engine_hash.is_none_or(|h| h == [0; 32])
+                || native.evidence_hash == [0; 32]
+            {
                 return Err(LedgerError::Height);
             }
         }
@@ -703,6 +770,49 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             fee_digest: base.fee_digest,
             ..Overlay::default()
         };
+        effects.staking = self.view.staking();
+        let native_authenticated = self.native.is_some();
+        if self.descriptor.dpos_enabled() != effects.staking.is_some() {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        if let Some(native) = &self.native {
+            let staking = effects
+                .staking
+                .as_mut()
+                .ok_or(LedgerError::UnsupportedKind)?;
+            let expected = |power: crate::staking::Power| {
+                vec![crate::NativePower {
+                    consensus: power.consensus,
+                    power: power.power,
+                }]
+            };
+            if native.current
+                != expected(staking.authority_at(height).map_err(LedgerError::Staking)?)
+                || native.next
+                    != expected(
+                        staking
+                            .authority_at(height.checked_add(1).ok_or(LedgerError::Arithmetic)?)
+                            .map_err(LedgerError::Staking)?,
+                    )
+            {
+                return Err(LedgerError::Height);
+            }
+            let time = self
+                .block_context
+                .time
+                .ok_or(LedgerError::Height)?
+                .validate()?;
+            staking
+                .begin_finalized(
+                    height,
+                    time.seconds as u64,
+                    time.nanos,
+                    self.block_context.engine_hash.ok_or(LedgerError::Height)?,
+                    native.evidence_hash,
+                    &native.evidence,
+                )
+                .map_err(LedgerError::Staking)?;
+        }
         let mut ids = (entries.len() as u32).to_le_bytes().to_vec();
         let mut previous = None;
         let mut work = BTreeSet::new();
@@ -723,13 +833,16 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         input.update(height.to_le_bytes());
         input.update(base.state_hash);
         input.update(self.block_context.engine_hash.unwrap_or([0; 32]));
-        if self.descriptor.swaps_enabled() {
+        if self.descriptor.swaps_enabled() || self.descriptor.dpos_enabled() {
             input.update(
                 self.block_context
                     .time
                     .ok_or(cec_core::Error::InvalidState)?
                     .encode()?,
             );
+        }
+        if let Some(native) = &self.native {
+            input.update(native.identity()?);
         }
         input.update((entries.len() as u32).to_le_bytes());
         for (i, entry) in entries.iter().enumerate() {
@@ -744,7 +857,10 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     cec_nam::operation::Kind::Register { .. }
                         | cec_nam::operation::Kind::Rotate { .. }
                 );
-                if (!control && !self.view.accepted_root(p.anchor())?) || !self.unspent(p)? {
+                let claim = p.nam().and_then(|p| p.dpos_claim());
+                if (!control && claim.is_none() && !self.view.accepted_root(p.anchor())?)
+                    || !self.unspent(p)?
+                {
                     return Err(LedgerError::Spent);
                 }
                 if effects.registry.is_none() {
@@ -757,6 +873,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 registry
                     .apply(candidate, p.nam())
                     .map_err(LedgerError::Nam)?;
+                if let Some(claim) = claim {
+                    let staking = effects
+                        .staking
+                        .as_mut()
+                        .ok_or(LedgerError::UnsupportedKind)?;
+                    staking.apply_checked(claim).map_err(LedgerError::Staking)?;
+                }
+
                 for nf in p.nullifiers() {
                     if self.view.sealed_by(nf)?.is_some() || effects.sealed.contains_key(nf) {
                         return Err(LedgerError::Spent);
@@ -778,13 +902,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 let mut r = Reader::new(entry, self.descriptor.limits().max_checkpoint_bytes)?;
                 let framed = r.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
                 r.finish()?;
-                let receipt = Receipt::decode_selected(
-                    framed,
-                    &self.context,
-                    self.descriptor.roster(),
-                    self.descriptor.limits().max_transaction_bytes,
-                    self.descriptor.receipt_profile(),
-                )?;
+                let receipt = self.decode_receipt(framed)?;
                 usage.state_queries = usage
                     .state_queries
                     .checked_add(1 + 2 * p.commitments().len() as u64)
@@ -937,6 +1055,46 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 amount: offered,
             });
         }
+        let mut validator_update = None;
+        if native_authenticated {
+            if base.fees != 0 {
+                return Err(LedgerError::PublicStateCorrupt);
+            }
+            let staking = effects
+                .staking
+                .as_mut()
+                .ok_or(LedgerError::UnsupportedKind)?;
+            if effects.registry.is_none() {
+                effects.registry = Some(self.view.registry()?);
+            }
+            let subsidy = effects
+                .registry
+                .as_mut()
+                .ok_or(LedgerError::PublicStateCorrupt)?
+                .finalize_native_subsidy()
+                .map_err(LedgerError::Nam)?;
+            let holding = effects.fee_holding.as_mut().ok_or(LedgerError::Height)?;
+            let fee_atoms = u64::try_from(holding.amount).map_err(|_| LedgerError::Arithmetic)?;
+            validator_update = staking
+                .finish_finalized(subsidy, fee_atoms)
+                .map_err(LedgerError::Staking)?
+                .validator_update;
+            // Debit THIS block's exact real holding in the same common prepared state.
+            effects.fees = effects
+                .fees
+                .checked_sub(holding.amount)
+                .ok_or(LedgerError::Arithmetic)?;
+            effects.fee_digest = cec_nam::digest(
+                b"NAM/fee-holding-consumed-by-staking/v1",
+                &[
+                    &effects.fee_digest,
+                    &holding.height.to_le_bytes(),
+                    &holding.block,
+                    &holding.amount.to_le_bytes(),
+                ],
+            );
+            holding.amount = 0;
+        }
         let history = hash("HISTORY", &[&base.history, &height.to_le_bytes(), &ids])?;
         Ok(Evaluation {
             block_context: if self.descriptor.swaps_enabled() || self.block_context.height == height
@@ -949,6 +1107,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input_hash: input.finalize().into(),
             history,
             effects,
+            native_authenticated,
+            native_context: self
+                .native
+                .as_ref()
+                .map(crate::NativeBlockInput::identity)
+                .transpose()?,
+            validator_update,
         })
     }
     pub fn validate_report(

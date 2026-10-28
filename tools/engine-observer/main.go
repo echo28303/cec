@@ -1,5 +1,6 @@
 // cec-engine-observer verifies public native CometBFT blocks and every commit
-// signature. It never reads a node database, signer key, wallet or network URL.
+// signature. It never reads a node database, signer key or wallet. The separate
+// live ABCI inspection mode fetches only an explicitly selected loopback RPC.
 // Build this exact file inside the pinned, dependency-repaired engine module.
 // The Rust parent verifies CEC genesis and independently replays these entries.
 package main
@@ -14,8 +15,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -28,7 +34,7 @@ import (
 
 const maxFileBytes int64 = 64 * 1024 * 1024
 const maxReplayBatch int64 = 2048
-const maxPrefixBytes int64 = 16384
+const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
 
 func readBounded(path string) ([]byte, error) {
@@ -90,14 +96,12 @@ func loadGenesis(raw []byte) (*types.GenesisDoc, *types.ValidatorSet, error) {
 	}
 	validators := make([]*types.Validator, len(genesis.Validators))
 	seen := make(map[string]bool)
-	power := genesis.Validators[0].Power
-	if power < 1 || power > types.MaxTotalVotingPower/int64(len(validators)) {
-		return nil, nil, errors.New("invalid equal voting power")
-	}
+	var total int64
 	for i, validator := range genesis.Validators {
-		if validator.PubKey == nil || validator.PubKey.Type() != "ed25519" || len(validator.PubKey.Bytes()) != 32 || validator.Power != power {
+		if validator.PubKey == nil || validator.PubKey.Type() != "ed25519" || len(validator.PubKey.Bytes()) != 32 || validator.Power < 1 || validator.Power > types.MaxTotalVotingPower-total {
 			return nil, nil, errors.New("invalid native validator key/power")
 		}
+		total += validator.Power
 		address := string(validator.PubKey.Address())
 		if seen[address] {
 			return nil, nil, errors.New("duplicate native validator")
@@ -142,15 +146,18 @@ func inspectGenesis(genesisFile, expectedSHA string, out io.Writer) error {
 }
 
 type verifiedBlock struct {
-	Schema               string `json:"schema"`
-	Height               int64  `json:"height"`
-	BlockHashHex         string `json:"block_hash_hex"`
-	HeaderAppHashHex     string `json:"header_app_hash_hex"`
-	BlockFileSHA256      string `json:"block_file_sha256"`
-	CommitFileSHA256     string `json:"commit_file_sha256"`
-	NativeDataHashHex    string `json:"native_data_hash_hex"`
-	NativeValidatorsHex  string `json:"native_validators_hash_hex"`
-	NativePostResultsHex string `json:"native_post_results_hash_hex"`
+	NativeEvidenceHash   string             `json:"native_evidence_hash_hex"`
+	NativeEvidence       []observedEvidence `json:"native_evidence"`
+	ValidatorBytes       uint64             `json:"validator_bytes"`
+	Schema               string             `json:"schema"`
+	Height               int64              `json:"height"`
+	BlockHashHex         string             `json:"block_hash_hex"`
+	HeaderAppHashHex     string             `json:"header_app_hash_hex"`
+	BlockFileSHA256      string             `json:"block_file_sha256"`
+	CommitFileSHA256     string             `json:"commit_file_sha256"`
+	NativeDataHashHex    string             `json:"native_data_hash_hex"`
+	NativeValidatorsHex  string             `json:"native_validators_hash_hex"`
+	NativePostResultsHex string             `json:"native_post_results_hash_hex"`
 }
 
 // Continuation is untrusted input to this helper. Only the Rust observer may
@@ -158,24 +165,31 @@ type verifiedBlock struct {
 // Reloaded genesis binds every static native parameter; signatures authenticate
 // only the suffix and do not independently authenticate a caller's prefix.
 type nativePrefix struct {
-	Schema         string `json:"schema"`
-	Height         int64  `json:"height"`
-	GenesisSHA     string `json:"genesis_sha256"`
-	ChainID        string `json:"chain_id"`
-	ValidatorsHash string `json:"validators_hash_hex"`
-	ConsensusHash  string `json:"consensus_hash_hex"`
-	BlockVersion   uint64 `json:"block_version"`
-	AppVersion     uint64 `json:"app_version"`
-	BlockHash      string `json:"block_hash_hex"`
-	PartSetTotal   uint32 `json:"part_set_total"`
-	PartSetHash    string `json:"part_set_hash_hex"`
-	TimeSeconds    int64  `json:"time_seconds"`
-	TimeNanos      int32  `json:"time_nanos"`
-	ResultsHash    string `json:"results_hash_hex"`
+	CurrentPowers      []uint64 `json:"current_powers"`
+	NextPowers         []uint64 `json:"next_powers"`
+	NextValidatorsHash string   `json:"next_validators_hash_hex"`
+	Schema             string   `json:"schema"`
+	Height             int64    `json:"height"`
+	GenesisSHA         string   `json:"genesis_sha256"`
+	ChainID            string   `json:"chain_id"`
+	ValidatorsHash     string   `json:"validators_hash_hex"`
+	ConsensusHash      string   `json:"consensus_hash_hex"`
+	BlockVersion       uint64   `json:"block_version"`
+	AppVersion         uint64   `json:"app_version"`
+	BlockHash          string   `json:"block_hash_hex"`
+	PartSetTotal       uint32   `json:"part_set_total"`
+	PartSetHash        string   `json:"part_set_hash_hex"`
+	TimeSeconds        int64    `json:"time_seconds"`
+	TimeNanos          int32    `json:"time_nanos"`
+	ResultsHash        string   `json:"results_hash_hex"`
 }
 
 func prefixFor(genesis *types.GenesisDoc, validators *types.ValidatorSet, sha string, height int64, id types.BlockID, timestamp time.Time, results []byte) nativePrefix {
-	return nativePrefix{Schema: "cec-native-prefix-v1", Height: height, GenesisSHA: sha, ChainID: genesis.ChainID,
+	return prefixForSets(genesis, validators, validators, sha, height, id, timestamp, results)
+}
+
+func prefixForSets(genesis *types.GenesisDoc, validators, next *types.ValidatorSet, sha string, height int64, id types.BlockID, timestamp time.Time, results []byte) nativePrefix {
+	return nativePrefix{Schema: "cec-native-prefix-v2", CurrentPowers: powersFor(genesis, validators), NextPowers: powersFor(genesis, next), NextValidatorsHash: hex.EncodeToString(next.Hash()), Height: height, GenesisSHA: sha, ChainID: genesis.ChainID,
 		ValidatorsHash: hex.EncodeToString(validators.Hash()), ConsensusHash: hex.EncodeToString(genesis.ConsensusParams.Hash()),
 		BlockVersion: version.BlockProtocol, AppVersion: genesis.ConsensusParams.Version.App,
 		BlockHash: hex.EncodeToString(id.Hash), PartSetTotal: id.PartSetHeader.Total, PartSetHash: hex.EncodeToString(id.PartSetHeader.Hash),
@@ -186,6 +200,29 @@ func decodePrefix(in io.Reader) (*nativePrefix, error) {
 	raw, err := io.ReadAll(io.LimitReader(in, maxPrefixBytes+1))
 	if err != nil || int64(len(raw)) > maxPrefixBytes {
 		return nil, errors.New("invalid bounded prefix input")
+	}
+	// The bounded prefix has one exact object schema. Reject duplicate keys
+	// rather than allowing a later value to reinterpret a protected record.
+	fields := json.NewDecoder(bytes.NewReader(raw))
+	opening, err := fields.Token()
+	if err != nil || opening != json.Delim('{') {
+		return nil, errors.New("invalid prefix object")
+	}
+	seen := make(map[string]bool)
+	for fields.More() {
+		token, err := fields.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || seen[key] {
+			return nil, errors.New("duplicate or invalid prefix field")
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if fields.Decode(&value) != nil {
+			return nil, errors.New("invalid prefix value")
+		}
+	}
+	if _, err = fields.Token(); err != nil {
+		return nil, errors.New("invalid prefix object")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -202,11 +239,19 @@ func decodePrefix(in io.Reader) (*nativePrefix, error) {
 
 func prefixState(prefix nativePrefix, genesis *types.GenesisDoc, validators *types.ValidatorSet, sha string) (types.BlockID, time.Time, []byte, error) {
 	empty := types.BlockID{}
-	if prefix.Schema != "cec-native-prefix-v1" || prefix.Height < 1 || prefix.GenesisSHA != sha || prefix.ChainID != genesis.ChainID ||
-		prefix.ValidatorsHash != hex.EncodeToString(validators.Hash()) || prefix.ConsensusHash != hex.EncodeToString(genesis.ConsensusParams.Hash()) ||
+	if prefix.Schema != "cec-native-prefix-v2" || prefix.Height < 1 || prefix.GenesisSHA != sha || prefix.ChainID != genesis.ChainID ||
+		prefix.ConsensusHash != hex.EncodeToString(genesis.ConsensusParams.Hash()) ||
 		prefix.BlockVersion != version.BlockProtocol || prefix.AppVersion != genesis.ConsensusParams.Version.App || prefix.PartSetTotal == 0 ||
 		prefix.TimeNanos < 0 || prefix.TimeNanos >= 1000000000 || prefix.TimeSeconds < -62135596800 || prefix.TimeSeconds > 253402300799 {
 		return empty, time.Time{}, nil, errors.New("prefix context mismatch")
+	}
+	current, err := setForPowers(genesis, prefix.CurrentPowers)
+	if err != nil || prefix.ValidatorsHash != hex.EncodeToString(current.Hash()) {
+		return empty, time.Time{}, nil, errors.New("invalid prefix current authority")
+	}
+	next, err := setForPowers(genesis, prefix.NextPowers)
+	if err != nil || prefix.NextValidatorsHash != hex.EncodeToString(next.Hash()) {
+		return empty, time.Time{}, nil, errors.New("invalid prefix next authority")
 	}
 	hash, e1 := hex.DecodeString(prefix.BlockHash)
 	parts, e2 := hex.DecodeString(prefix.PartSetHash)
@@ -219,6 +264,103 @@ func prefixState(prefix nativePrefix, genesis *types.GenesisDoc, validators *typ
 		return empty, time.Time{}, nil, errors.New("prefix time precedes genesis")
 	}
 	return types.BlockID{Hash: hash, PartSetHeader: types.PartSetHeader{Total: prefix.PartSetTotal, Hash: parts}}, timestamp, results, nil
+}
+
+// Canonical vectors bind powers to the immutable genesis key cohort. A power
+// update can reorder CometBFT's voting-power-sorted internal validator array.
+func genesisKeys(genesis *types.GenesisDoc) []types.GenesisValidator {
+	keys := append([]types.GenesisValidator(nil), genesis.Validators...)
+	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i].PubKey.Bytes(), keys[j].PubKey.Bytes()) < 0 })
+	return keys
+}
+func powersFor(genesis *types.GenesisDoc, set *types.ValidatorSet) []uint64 {
+	powers := make([]uint64, len(genesis.Validators))
+	for i, key := range genesisKeys(genesis) {
+		_, v := set.GetByAddress(key.PubKey.Address())
+		if v != nil {
+			powers[i] = uint64(v.VotingPower)
+		}
+	}
+	return powers
+}
+func setForPowers(genesis *types.GenesisDoc, powers []uint64) (*types.ValidatorSet, error) {
+	if len(powers) != len(genesis.Validators) {
+		return nil, errors.New("incomplete authority vector")
+	}
+	vals := make([]*types.Validator, len(powers))
+	var total uint64
+	for i, key := range genesisKeys(genesis) {
+		power := powers[i]
+		if power == 0 || power > uint64(types.MaxTotalVotingPower)-total {
+			return nil, errors.New("invalid native voting power")
+		}
+		total += power
+		vals[i] = types.NewValidator(key.PubKey, int64(power))
+	}
+	return types.NewValidatorSet(vals), nil
+}
+func loadNextValidators(directory string, height int64, genesis *types.GenesisDoc, hash []byte) (*types.ValidatorSet, uint64, error) {
+	raw, err := readBounded(filepath.Join(directory, fmt.Sprintf("validators-%d.json", height)))
+	if err != nil {
+		return nil, 0, err
+	}
+	var result rpctypes.ResultValidators
+	if err = decodeResult(raw, &result); err != nil {
+		return nil, 0, err
+	}
+	if result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || result.Count != len(genesis.Validators) || result.Count > maxValidators {
+		return nil, 0, errors.New("incomplete exact-height native validators export")
+	}
+	byKey := make(map[string]uint64)
+	var total uint64
+	for _, v := range result.Validators {
+		if v == nil || v.PubKey == nil || v.PubKey.Type() != "ed25519" || len(v.PubKey.Bytes()) != 32 || !bytes.Equal(v.Address, v.PubKey.Address()) || v.VotingPower <= 0 || uint64(v.VotingPower) > uint64(types.MaxTotalVotingPower)-total {
+			return nil, 0, errors.New("invalid native validator export")
+		}
+		key := string(v.PubKey.Bytes())
+		if _, exists := byKey[key]; exists {
+			return nil, 0, errors.New("duplicate native validator export")
+		}
+		byKey[key] = uint64(v.VotingPower)
+		total += uint64(v.VotingPower)
+	}
+	powers := make([]uint64, len(genesis.Validators))
+	for i, key := range genesisKeys(genesis) {
+		powers[i] = byKey[string(key.PubKey.Bytes())]
+	}
+	set, err := setForPowers(genesis, powers)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !bytes.Equal(set.Hash(), hash) {
+		return nil, 0, errors.New("native validator export does not match signed header")
+	}
+	return set, uint64(len(raw)), nil
+}
+
+type observedEvidence struct {
+	Identity         string  `json:"identity_hex"`
+	Validator        *string `json:"validator_hex"`
+	OffenseHeight    int64   `json:"offense_height"`
+	OffenseSeconds   int64   `json:"offense_seconds"`
+	OffenseNanos     uint32  `json:"offense_nanos"`
+	FinalizedHeight  int64   `json:"finalized_height"`
+	FinalizedSeconds int64   `json:"finalized_seconds"`
+	FinalizedNanos   uint32  `json:"finalized_nanos"`
+	Kind             uint32  `json:"kind"`
+}
+
+func evidenceFor(block *types.Block) ([]observedEvidence, error) {
+	evidence := make([]observedEvidence, 0, len(block.Evidence.Evidence))
+	for _, e := range block.Evidence.Evidence {
+		// Basic validity and the signed EvidenceHash authenticate inclusion, not a
+		// complete misconduct verdict. Retain conservative opaque unresolved holds.
+		if e.Height() < 1 || e.Height() > block.Height || e.Time().Unix() < 0 || e.Time().After(block.Time) {
+			return nil, errors.New("invalid native evidence context")
+		}
+		evidence = append(evidence, observedEvidence{Identity: digest(e.Bytes()), OffenseHeight: e.Height(), OffenseSeconds: e.Time().Unix(), OffenseNanos: uint32(e.Time().Nanosecond()), FinalizedHeight: block.Height, FinalizedSeconds: block.Time.Unix(), FinalizedNanos: uint32(block.Time.Nanosecond()), Kind: 0})
+	}
+	return evidence, nil
 }
 
 func run(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, out io.Writer) error {
@@ -249,6 +391,8 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 	for i, validator := range genesis.Validators {
 		publicKeys[i] = hex.EncodeToString(validator.PubKey.Bytes())
 	}
+	previousValidators := validators
+	nextValidators := validators
 	var previousID types.BlockID
 	previousTime := genesis.GenesisTime
 	previousResults := types.NewResults(nil).Hash()
@@ -257,10 +401,19 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 		if err != nil {
 			return err
 		}
+		previousValidators, err = setForPowers(genesis, prefix.CurrentPowers)
+		if err != nil {
+			return err
+		}
+		nextValidators, err = setForPowers(genesis, prefix.NextPowers)
+		if err != nil {
+			return err
+		}
 	}
+	startPrefix := prefixForSets(genesis, previousValidators, nextValidators, expectedGenesisSHA, startHeight, previousID, previousTime, previousResults)
 	start := map[string]interface{}{"schema": "cec-native-observer-start-v2", "genesis_sha256": digest(rawGenesis), "chain_id": genesis.ChainID,
 		"engine_public_keys_hex": publicKeys, "equal_power": genesis.Validators[0].Power, "end_height": endHeight,
-		"prefix": prefixFor(genesis, validators, expectedGenesisSHA, startHeight, previousID, previousTime, previousResults), "genesis_bytes": uint64(len(rawGenesis))}
+		"prefix": startPrefix, "genesis_bytes": uint64(len(rawGenesis))}
 	if err := writeMetadataFrame(out, 1, start); err != nil {
 		return err
 	}
@@ -295,7 +448,15 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 		if block.ChainID != genesis.ChainID || block.Height != height || block.Version.Block != version.BlockProtocol || block.Version.App != genesis.ConsensusParams.Version.App {
 			return errors.New("chain, height or native version mismatch")
 		}
-		if !block.LastBlockID.Equals(previousID) || !bytes.Equal(block.ValidatorsHash, validators.Hash()) || !bytes.Equal(block.NextValidatorsHash, validators.Hash()) || !bytes.Equal(block.ConsensusHash, genesis.ConsensusParams.Hash()) || !bytes.Equal(block.LastResultsHash, previousResults) || !validators.HasAddress(block.ProposerAddress) {
+		validators = nextValidators
+		var validatorBytes uint64
+		if !bytes.Equal(block.NextValidatorsHash, validators.Hash()) {
+			nextValidators, validatorBytes, err = loadNextValidators(blockDirectory, height+1, genesis, block.NextValidatorsHash)
+			if err != nil {
+				return err
+			}
+		}
+		if !block.LastBlockID.Equals(previousID) || !bytes.Equal(block.ValidatorsHash, validators.Hash()) || !bytes.Equal(block.NextValidatorsHash, nextValidators.Hash()) || !bytes.Equal(block.ConsensusHash, genesis.ConsensusParams.Hash()) || !bytes.Equal(block.LastResultsHash, previousResults) || !validators.HasAddress(block.ProposerAddress) {
 			return errors.New("native continuity, roster, parameters or result hash mismatch")
 		}
 		if block.Evidence.ByteSize() > genesis.ConsensusParams.Evidence.MaxBytes {
@@ -306,10 +467,10 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 				return errors.New("invalid initial native commit/time")
 			}
 		} else {
-			if err := validators.VerifyCommit(genesis.ChainID, previousID, height-1, block.LastCommit); err != nil {
+			if err := previousValidators.VerifyCommit(genesis.ChainID, previousID, height-1, block.LastCommit); err != nil {
 				return fmt.Errorf("height %d previous commit: %w", height, err)
 			}
-			median, err := state.MedianTime(block.LastCommit, validators)
+			median, err := state.MedianTime(block.LastCommit, previousValidators)
 			if err != nil || !block.Time.Equal(median) || !block.Time.After(previousTime) {
 				return errors.New("invalid native median timestamp")
 			}
@@ -333,8 +494,13 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 			results[i] = &abci.ExecTxResult{} // CEC FinalizeBlock emits exactly this.
 		}
 		previousResults = types.NewResults(results).Hash()
+		evidence, err := evidenceFor(block)
+		if err != nil {
+			return err
+		}
 		verified := verifiedBlock{
 			Schema: "cec-native-observer-block-v2", Height: height,
+			NativeEvidenceHash: digest(block.EvidenceHash), NativeEvidence: evidence, ValidatorBytes: validatorBytes,
 			BlockHashHex: hex.EncodeToString(block.Hash()), HeaderAppHashHex: hex.EncodeToString(block.AppHash),
 			BlockFileSHA256: digest(blockBytes), CommitFileSHA256: digest(commitBytes),
 			NativeDataHashHex: hex.EncodeToString(block.DataHash), NativeValidatorsHex: hex.EncodeToString(block.ValidatorsHash),
@@ -346,7 +512,7 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 			BlockBytes      uint64       `json:"block_bytes"`
 			CommitBytes     uint64       `json:"commit_bytes"`
 			CommitsVerified uint64       `json:"commits_verified"`
-		}{verified, prefixFor(genesis, validators, expectedGenesisSHA, height, blockID, block.Time, previousResults), uint64(len(blockBytes)), uint64(len(commitBytes)), func() uint64 {
+		}{verified, prefixForSets(genesis, validators, nextValidators, expectedGenesisSHA, height, blockID, block.Time, previousResults), uint64(len(blockBytes)), uint64(len(commitBytes)), func() uint64 {
 			if height == 1 {
 				return 1
 			}
@@ -357,6 +523,7 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 		}
 
 		previousID, previousTime = blockID, block.Time
+		previousValidators = validators
 		if height == endHeight {
 			break
 		}
@@ -478,6 +645,102 @@ func inspectPrefix(genesisFile, expectedSHA string, out io.Writer) error {
 	}{"cec-native-prefix-inspection-v1", prefixFor(genesis, validators, expectedSHA, 0, types.BlockID{}, genesis.GenesisTime, types.NewResults(nil).Hash()), uint64(len(raw))})
 }
 
+// FinalizeBlock is reached after the pinned engine saves the complete block.
+// RPC supplies bytes only; the ABCI request hash/time/height and the application
+// scheduler's key powers are independent trust anchors for this inspection.
+func inspectFinalizedBlock(genesisFile, sha, rpc, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer) error {
+	raw, err := readBounded(genesisFile)
+	if err != nil || digest(raw) != sha {
+		return errors.New("engine genesis digest mismatch")
+	}
+	genesis, _, err := loadGenesis(raw)
+	if err != nil {
+		return err
+	}
+	endpoint, err := url.Parse(rpc)
+	if err != nil || endpoint.Scheme != "http" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Path != "" && endpoint.Path != "/" || endpoint.Port() == "" {
+		return errors.New("exact loopback engine RPC required")
+	}
+	ip := net.ParseIP(endpoint.Hostname())
+	if ip == nil || !ip.IsLoopback() {
+		return errors.New("loopback engine RPC required")
+	}
+	if height < 1 || nanos < 0 || nanos >= 1000000000 || len(expectedHash) != 64 {
+		return errors.New("invalid finalized context")
+	}
+	var authority struct {
+		Current []uint64 `json:"current_powers"`
+		Next    []uint64 `json:"next_powers"`
+		AppHash string   `json:"app_hash_hex"`
+	}
+	bounded := io.LimitReader(input, maxPrefixBytes+1)
+	authorityRaw, err := io.ReadAll(bounded)
+	if err != nil || int64(len(authorityRaw)) > maxPrefixBytes {
+		return errors.New("invalid bounded finalized authority")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(authorityRaw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&authority) != nil || decoder.Decode(new(interface{})) != io.EOF {
+		return errors.New("invalid finalized authority")
+	}
+	current, err := setForPowers(genesis, authority.Current)
+	if err != nil {
+		return err
+	}
+	next, err := setForPowers(genesis, authority.Next)
+	if err != nil {
+		return err
+	}
+	endpoint.Path = "/block"
+	endpoint.RawQuery = "height=" + strconv.FormatInt(height, 10)
+	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return errors.New("RPC redirect refused") }}
+	response, err := client.Get(endpoint.String())
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.ContentLength > maxFileBytes {
+		return errors.New("invalid bounded native block response")
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
+	if err != nil || int64(len(body)) > maxFileBytes {
+		return errors.New("native block response exceeds bound")
+	}
+	var result rpctypes.ResultBlock
+	if err = decodeResult(body, &result); err != nil {
+		return err
+	}
+	block := result.Block
+	if block == nil {
+		return errors.New("missing finalized native block")
+	}
+	if err = block.ValidateBasic(); err != nil {
+		return err
+	}
+	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+	if err != nil {
+		return err
+	}
+	id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
+	if block.Height != height || hex.EncodeToString(block.AppHash) != authority.AppHash || block.ChainID != genesis.ChainID || block.Time.Unix() != seconds || block.Time.Nanosecond() != nanos || hex.EncodeToString(block.Hash()) != expectedHash || !id.Equals(result.BlockID) || !bytes.Equal(block.ValidatorsHash, current.Hash()) || !bytes.Equal(block.NextValidatorsHash, next.Hash()) || !bytes.Equal(block.ConsensusHash, genesis.ConsensusParams.Hash()) || block.Version.Block != version.BlockProtocol || block.Version.App != genesis.ConsensusParams.Version.App || int64(block.Size()) > genesis.ConsensusParams.Block.MaxBytes || block.Evidence.ByteSize() > genesis.ConsensusParams.Evidence.MaxBytes {
+		return errors.New("finalized native block context mismatch")
+	}
+	evidence, err := evidenceFor(block)
+	if err != nil {
+		return err
+	}
+	metadata := struct {
+		Schema       string             `json:"schema"`
+		Height       int64              `json:"height"`
+		Hash         string             `json:"block_hash_hex"`
+		Seconds      int64              `json:"time_seconds"`
+		Nanos        int                `json:"time_nanos"`
+		EvidenceHash string             `json:"native_evidence_hash_hex"`
+		Evidence     []observedEvidence `json:"native_evidence"`
+	}{"cec-native-finalized-block-v1", height, expectedHash, seconds, nanos, digest(block.EvidenceHash), evidence}
+	return writeBlockFrame(out, metadata, block.Txs)
+}
+
 func observerCommand(arguments []string, input io.Reader, output io.Writer) error {
 	flags := flag.NewFlagSet("observer", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -488,6 +751,11 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	suffix := flags.Bool("suffix", false, "read bounded retained-prefix JSON from stdin")
 	streamV2 := flags.Bool("stream-v2", false, "emit bounded native replay frames v2")
 	inspectPrefixOnly := flags.Bool("inspect-prefix", false, "emit verified native genesis continuation only")
+	finalized := flags.Bool("inspect-finalized-block", false, "inspect actual full block bound to live ABCI finalization")
+	rpc := flags.String("rpc-url", "", "exact loopback engine RPC")
+	blockHash := flags.String("expected-block-hash", "", "ABCI finalized block hash")
+	seconds := flags.Int64("time-seconds", 0, "ABCI finalized seconds")
+	nanos := flags.Int("time-nanos", 0, "ABCI finalized nanos")
 	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
 	if flags.Parse(arguments) != nil || flags.NArg() != 0 {
 		return errors.New("invalid observer arguments")
@@ -501,6 +769,22 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	})
 	if (*inspect || *inspectPrefixOnly) && replayArgument {
 		return errors.New("inspection does not accept replay arguments")
+	}
+	if *finalized {
+		if *inspect || *inspectPrefixOnly || *suffix || *streamV2 || *blocks != "" {
+			return errors.New("invalid finalized inspection mode")
+		}
+		return inspectFinalizedBlock(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output)
+	}
+	suppliedFinalizedArgument := false
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "rpc-url", "expected-block-hash", "time-seconds", "time-nanos":
+			suppliedFinalizedArgument = true
+		}
+	})
+	if suppliedFinalizedArgument {
+		return errors.New("finalized arguments require finalized inspection")
 	}
 	var err error
 	if *inspectPrefixOnly {

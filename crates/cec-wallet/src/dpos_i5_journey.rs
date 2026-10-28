@@ -1,0 +1,666 @@
+//! Thin composition for the one isolated I5 journey. Existing setup, published
+//! owner, original-kit restore and ordinary payment APIs own every state change.
+use crate::{
+    dpos_i5_native,
+    pndr_api::{Command, PaymentLeg, Response},
+    pndr_owner_runtime::{
+        self as runtime, OwnerRuntimeConfig, OwnerRuntimeHandle, PinnedFile, ServiceSettings,
+    },
+    pndr_owner_setup::{self as setup, CreateWallet, SetupEnvironment, SetupState},
+    pndr_recovery_kit::{
+        ArchiveWorkerPin, KitCheckRequest, KitTrust, RecoveryFactor, TransportMode,
+    },
+    runtime_client::{ClientError, RuntimeClient},
+};
+use cec_abci::genesis::ApplicationGenesis;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+const ROOT: &str = crate::dpos_owner::RUN_ROOT;
+const OWNERS: [&str; 3] = ["p", "q", "r"];
+type Check<T> = Result<T, String>;
+fn ck<T, E>(value: Result<T, E>, code: &str) -> Check<T> {
+    value.map_err(|_| code.to_owned())
+}
+fn need(value: bool, code: &str) -> Check<()> {
+    if value { Ok(()) } else { Err(code.to_owned()) }
+}
+fn id(value: &str) -> Check<[u8; 32]> {
+    ck(cec_api::id(value), "I5_ID")
+}
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Check<T> {
+    ck(
+        serde_json::from_slice(&ck(setup::read(path, 1024 * 1024), "I5_READ")?),
+        "I5_JSON",
+    )
+}
+fn save(path: &Path, value: &impl Serialize) -> Check<()> {
+    ck(
+        setup::write_new(path, &ck(serde_json::to_vec(value), "I5_JSON")?),
+        "I5_WRITE",
+    )
+}
+fn dir(path: &Path) -> Check<()> {
+    if path.exists() {
+        ck(setup::private_directory(path), "I5_PRIVATE_DIR")
+    } else {
+        ck(setup::new_directory(path), "I5_NEW_DIR")
+    }
+}
+fn pin(path: &Path) -> Check<PinnedFile> {
+    Ok(PinnedFile {
+        path: path.into(),
+        sha256_hex: hex::encode(Sha256::digest(ck(std::fs::read(path), "I5_PIN")?)),
+    })
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    height: u64,
+    owner: usize,
+    #[serde(default)]
+    restored: bool,
+    #[serde(default)]
+    payout_nullifier: Option<String>,
+    #[serde(default)]
+    request: Option<String>,
+    #[serde(default)]
+    transaction: Option<String>,
+    #[serde(default)]
+    receive: bool,
+}
+struct Journey {
+    root: PathBuf,
+    native: PathBuf,
+    manifest: Value,
+    roles: Value,
+    genesis: Arc<ApplicationGenesis>,
+}
+impl Journey {
+    fn load() -> Check<Self> {
+        let root = PathBuf::from(ROOT);
+        ck(setup::private_directory(&root), "I5_ROOT")?;
+        let native = root.join("native");
+        let manifest: Value = read(&native.join("manifest.json"))?;
+        let runtime: Value = read(&root.join("runtime.json"))?;
+        need(
+            runtime["schema"] == "cec-dpos-i5-runtime-v1"
+                && runtime["native_directory"].as_str() == native.to_str(),
+            "I5_RUNTIME",
+        )?;
+        let roles = runtime["roles"].clone();
+        let helper: PinnedFile = ck(serde_json::from_value(roles["helper"].clone()), "I5_HELPER")?;
+        ck(helper.worker(), "I5_HELPER_PIN")?;
+        let profile = ck(
+            cec_abci::cli::NamProfileFiles::load(&native.join("profile")),
+            "I5_PROFILE",
+        )?;
+        let genesis = ck(
+            ApplicationGenesis::load_dpos_i5_local(
+                &helper.path,
+                &native.join("engine-genesis.json"),
+                id(manifest["engine_genesis_sha256"]
+                    .as_str()
+                    .ok_or("I5_MANIFEST")?)?,
+                id(manifest["config_hash_hex"].as_str().ok_or("I5_MANIFEST")?)?,
+                profile.artifacts(),
+                profile.trust(),
+                &ck(
+                    setup::read(&native.join("pndr-local-authorization.json"), 262144),
+                    "I5_PERMIT",
+                )?,
+            ),
+            "I5_GENESIS",
+        )?;
+        need(
+            genesis.ledger().descriptor().dpos_enabled()
+                && genesis.ledger().descriptor().members().len() == 1,
+            "I5_DPOS_PROFILE",
+        )?;
+        Ok(Self {
+            root,
+            native,
+            manifest,
+            roles,
+            genesis: Arc::new(genesis),
+        })
+    }
+    fn role(&self, name: &str) -> Check<PinnedFile> {
+        let p: PinnedFile = ck(serde_json::from_value(self.roles[name].clone()), "I5_ROLE")?;
+        ck(p.worker(), "I5_ROLE_PIN")?;
+        Ok(p)
+    }
+    fn owner(&self, n: usize) -> PathBuf {
+        self.root.join("w").join(OWNERS[n])
+    }
+    fn request(&self, n: usize) -> CreateWallet {
+        CreateWallet {
+            command_id: [n as u8 + 1; 16],
+            directory: self.owner(n),
+            transport: TransportMode::Off,
+        }
+    }
+    fn create(&self) -> Check<Value> {
+        let helper = self.role("helper")?;
+        let archive = self.role("archive")?;
+        let archive = ArchiveWorkerPin {
+            sha256: id(&archive.sha256_hex)?,
+            path: archive.path,
+        };
+        let engine = self.native.join("engine-genesis.json");
+        let history = self.root.join("history");
+        let env = SetupEnvironment {
+            genesis: self.genesis.clone(),
+            history_helper: &helper.path,
+            engine_genesis: &engine,
+            history_blocks: &history,
+            original_height: 1,
+            archive_worker: archive,
+        };
+        for n in 0..3 {
+            let status = ck(setup::create_wallet(&self.request(n), &env), "I5_CREATE")?;
+            need(
+                status.state == SetupState::AwaitingServiceProtection,
+                "I5_CREATE_STATE",
+            )?;
+        }
+        Ok(json!({"status":"OWNERS_AWAITING_REAL_PROTECTION","owners":3}))
+    }
+    fn card(&self, n: usize, change: bool) -> Check<(String, Vec<u8>)> {
+        let raw = ck(
+            setup::read(
+                &self.root.join("public-cards").join(format!(
+                    "{}-{}",
+                    OWNERS[n],
+                    if change { "change" } else { "receive" }
+                )),
+                16384,
+            ),
+            "I5_CARD",
+        )?;
+        need(
+            raw.starts_with(b"PNDRS08B\x02") && raw.len() >= 43,
+            "I5_CARD_FORMAT",
+        )?;
+        Ok((hex::encode(&raw[11..43]), raw.to_vec()))
+    }
+    fn settings(&self, n: usize, change: bool, restored: bool, setup_mode: bool) -> Check<Value> {
+        let owner = self.owner(n);
+        let endpoint = self.root.join(OWNERS[n]);
+        let material = if restored {
+            self.root.join("recovery/r/original-inputs")
+        } else {
+            owner.clone()
+        };
+        let mut recipients = serde_json::Map::new();
+        for other in 0..3 {
+            if other != n {
+                let key = self.owner(other).join("receive-key.cipher");
+                let locator =
+                    hex::encode(Sha256::digest(ck(std::fs::read(&key), "I5_RECIPIENT_KEY")?));
+                recipients.insert(locator.clone(),json!({"enrollment":pin(&endpoint.join("routes").join(&locator).join("enrollment"))?,"key_cipher":pin(&key)?}));
+            }
+        }
+        let funding: Value = read(&self.root.join("service-origin.json"))?;
+        let required = funding["unix_seconds"]
+            .as_u64()
+            .ok_or("I5_SERVICE_ORIGIN")?
+            .checked_add(cec_core::pndr_publication::S28Local::FUNDED_SECONDS - 1)
+            .ok_or("I5_SERVICE_HORIZON")?;
+        let mut result = json!({"archive_codec":"dpos_i5_local_v1","current_local_plan":if restored {None} else {Some(pin(&self.root.join("provider-setup-plan"))?)},
+            "endpoint_root":endpoint,"enrollment":pin(&endpoint.join("enrollment"))?,"receive_enrollment":pin(&if restored {material.join("enrollment")} else {endpoint.join("own-receive-enrollment")})?,
+            "writer_context":pin(&if restored {self.root.join("recovery/r/writer-context")} else {endpoint.join("writer-context")})?,
+            "original":pin(&material.join("original"))?,"recovery_backend":pin(&material.join(if restored {"software-backend"} else {"recovery-backend"}))?,
+            "clock":self.root.join("clock"),"recipients":recipients,
+            "sender_key_cipher":pin(&material.join(if restored {"change-key-cipher"} else {"change-key.cipher"}))?,
+            "discovery_original":pin(&if restored {material.join(if change {"change-discovery"} else {"receive-discovery"})} else {endpoint.join(if change {"sender-original"} else {"own-receive-original"})})?,
+            "discovery_key_cipher":pin(&material.join(if restored {if change {"change-key-cipher"} else {"receive-key-cipher"}} else {if change {"change-key.cipher"} else {"receive-key.cipher"}}))?,
+            "archive_worker":self.role("archive")?,"archive_verifier":self.role("verifier")?,"envelope_worker":self.role("envelope")?,"provider_worker":self.role("provider")?,"required_until":required});
+        if !setup_mode && !change {
+            result["current_discovery_worker"] = ck(
+                serde_json::to_value(self.role("current_discovery")?),
+                "I5_CURRENT_DISCOVERY",
+            )?;
+        }
+        if restored && material.join("replacement-bootstrap").exists() {
+            return Err("I5_CHANGED_PROVIDER_REPLACEMENT_UNSUPPORTED".into());
+        }
+        Ok(result)
+    }
+    fn protect(&self) -> Check<Value> {
+        dir(&self.root.join("saved-recovery"))?;
+        dir(&self.root.join("public-cards"))?;
+        let helper = self.role("helper")?;
+        let archive = self.role("archive")?;
+        let engine = self.native.join("engine-genesis.json");
+        let history = self.root.join("history");
+        let env = SetupEnvironment {
+            genesis: self.genesis.clone(),
+            history_helper: &helper.path,
+            engine_genesis: &engine,
+            history_blocks: &history,
+            original_height: 1,
+            archive_worker: ArchiveWorkerPin {
+                path: archive.path,
+                sha256: id(&archive.sha256_hex)?,
+            },
+        };
+        for n in 0..3 {
+            let owner = self.owner(n);
+            let source = crate::pndr_owner_restore::OriginalHistorySource {
+                schema: crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA.into(),
+                engine_genesis_sha256_hex: hex::encode(self.genesis.engine_sha256()),
+                address: ck(
+                    self.manifest["validators"][0]["api_address"]
+                        .as_str()
+                        .ok_or("I5_API")?
+                        .parse(),
+                    "I5_API",
+                )?,
+            };
+            let trust = self.genesis.initialization_trust();
+            let source = crate::pndr_owner_restore::CurrentHistorySourceV2 {
+                schema: crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA.into(),
+                profile: "dpos-i5-local-v1".into(),
+                source,
+                genesis_artifact_hex: hex::encode(trust.genesis.artifact),
+                proof_hex: hex::encode(trust.genesis.proof),
+                policy_hex: hex::encode(trust.genesis.policy),
+                descriptor_hex: hex::encode(trust.descriptor),
+                local_authorization_b64: cec_api::encode(&ck(
+                    setup::read(&self.native.join("pndr-local-authorization.json"), 262144),
+                    "I5_ORIGINAL_PERMIT",
+                )?),
+            };
+            let trust = owner.join("history-trust");
+            save(&trust, &source)?;
+            let services: ServiceSettings = ck(
+                serde_json::from_value(self.settings(n, false, false, true)?),
+                "I5_SETUP_SERVICES",
+            )?;
+            let protected = ck(
+                setup::protect_wallet(&self.request(n), &env, services, trust),
+                "I5_PROTECT",
+            )?;
+            need(
+                protected.status().state == SetupState::SaveRecoveryKit,
+                "I5_FRESH_KIT_STATE",
+            )?;
+            let kit = self
+                .root
+                .join("saved-recovery")
+                .join(format!("{}-original-kit", OWNERS[n]));
+            ck(protected.save_recovery_kit(kit.clone()), "I5_SAVE_KIT")?;
+            ck(protected.check_saved_kit(kit), "I5_CHECK_KIT")?;
+            need(
+                protected.status().state == SetupState::ReadyToReceive
+                    && protected.status().service_protection_verified,
+                "I5_REAL_PROTECTION",
+            )?;
+            let card = protected.recovery_card();
+            save(
+                &self
+                    .root
+                    .join("saved-recovery")
+                    .join(format!("{}-trust.json", OWNERS[n])),
+                &json!({"original":hex::encode(card.original),"receive_root":hex::encode(card.receive_root),"change_root":hex::encode(card.change_root),"required_until":card.required_until}),
+            )?;
+            for (name, source) in [("receive", "receive-bundle"), ("change", "change-bundle")] {
+                ck(
+                    setup::write_new(
+                        &self
+                            .root
+                            .join("public-cards")
+                            .join(format!("{}-{name}", OWNERS[n])),
+                        &ck(setup::read(&owner.join(source), 16384), "I5_PUBLIC_CARD")?,
+                    ),
+                    "I5_PUBLIC_CARD_SAVE",
+                )?;
+            }
+        }
+        Ok(json!({"status":"ORIGINAL_KITS_CHECKED","actual_two_copy_protection":true}))
+    }
+    fn config(&self, input: &Input) -> Check<Value> {
+        let n = input.owner;
+        let restored = input.restored;
+        need(!restored || n == 2, "I5_RESTORE_OWNER")?;
+        let owner = self.owner(n);
+        let c = self.genesis.ledger().context();
+        let mut value = json!({"schema":runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),
+            "socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
+            "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
+            "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
+            "engine_genesis":pin(&self.native.join("engine-genesis.json"))?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,
+            "history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
+            "services":self.settings(n,!input.receive,restored,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][0]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
+            "requests":null,"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":input.height});
+        if restored {
+            let result: Value = read(&self.root.join("restore-result.json"))?;
+            value["wallet_directory"] = result["indexed_wallet"].clone();
+            value["restored_indexed_directory"] = result["indexed_wallet"].clone();
+            value["keyring_directory"] = result["keyring"].clone();
+            value["public_pages"] = result["public_pages"].clone();
+            value["history_blocks"] = result["history_cache"].clone();
+        }
+        Ok(value)
+    }
+    fn actor<T>(
+        &self,
+        input: &Input,
+        action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
+    ) -> Check<T> {
+        let config: OwnerRuntimeConfig = ck(
+            serde_json::from_value(self.config(input)?),
+            "I5_OWNER_CONFIG",
+        )?;
+        let actor = ck(OwnerRuntimeHandle::start(config), "I5_OWNER_START")?;
+        let clientdir = if input.restored {
+            self.root.join("recovery/r/client")
+        } else {
+            self.owner(input.owner).join("client")
+        };
+        let result = (|| {
+            dir(&clientdir)?;
+            let client = ck(
+                RuntimeClient::open(
+                    &self.root.join(format!("owner-{}.sock", input.owner)),
+                    &clientdir,
+                ),
+                "I5_OWNER_CLIENT",
+            )?;
+            action(&client, &actor)
+        })();
+        let report = ck(actor.stop(), "I5_OWNER_STOP")?;
+        need(report.terminal_error.is_none(), "I5_OWNER_TERMINAL")?;
+        result
+    }
+    fn contacts(&self, input: &Input) -> Check<Value> {
+        self.actor(input, |client, _| {
+            let contacts = [(input.owner, false), (input.owner, true), (1, false)]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            for (n, change) in contacts {
+                let (root, raw) = self.card(n, change)?;
+                let command = Command::VerifyContact {
+                    root_hex: root.clone(),
+                    label: "I5 independently enrolled owner".into(),
+                    history_b64: vec![cec_api::encode(&raw)],
+                };
+                let result = client.contact_payment(command.clone());
+                let deadline = Instant::now() + Duration::from_secs(180);
+                let mut result = result;
+                while matches!(result, Err(ClientError::UnknownQueryOriginal))
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                    result = client.contact_payment(Command::Contact {
+                        root_hex: root.clone(),
+                    });
+                }
+                let response = ck(result, "I5_CONTACT")?;
+                need(response.valid_for(&command), "I5_CONTACT_BINDING")?;
+            }
+            Ok(json!({"status":"CURRENT_CONTACTS_CHECKED"}))
+        })
+    }
+    fn restore(&self) -> Check<Value> {
+        let trust: Value = read(&self.root.join("saved-recovery/r-trust.json"))?;
+        let original: [u8; 160] = ck(
+            ck(
+                hex::decode(trust["original"].as_str().ok_or("I5_ORIGINAL")?),
+                "I5_ORIGINAL",
+            )?
+            .try_into(),
+            "I5_ORIGINAL",
+        )?;
+        let pin_role = |name: &str| -> Check<ArchiveWorkerPin> {
+            let p = self.role(name)?;
+            Ok(ArchiveWorkerPin {
+                sha256: id(&p.sha256_hex)?,
+                path: p.path,
+            })
+        };
+        dir(&self.root.join("recovery"))?;
+        let request = crate::pndr_owner_restore::OwnerRestoreRequest {
+            kit: KitCheckRequest {
+                trust: KitTrust {
+                    original,
+                    receive_root: id(trust["receive_root"].as_str().ok_or("I5_ROOT")?)?,
+                    change_root: id(trust["change_root"].as_str().ok_or("I5_ROOT")?)?,
+                    required_until: trust["required_until"].as_u64().ok_or("I5_UNTIL")?,
+                    transport: TransportMode::Off,
+                },
+                factor: RecoveryFactor::SoftwareRecoveryKitV1,
+                kit: self.root.join("saved-recovery/r-original-kit"),
+                worker: pin_role("archive")?,
+                workspace: self.root.join("recovery/kit-check"),
+            },
+            destination: self.root.join("recovery/r"),
+            coordinator: self.root.join("r/c.sock"),
+            archive_verifier: pin_role("verifier")?,
+            envelope_worker: pin_role("envelope")?,
+            provider_worker: pin_role("provider")?,
+            history_helper: pin_role("helper")?,
+            engine_genesis: self.native.join("engine-genesis.json"),
+            clock: self.root.join("clock"),
+            archive_codec: runtime::ArchiveCodecSettings::DposI5LocalV1,
+            timeout_seconds: 7200,
+        };
+        // Exercise the same required-kit check used before restore can obtain
+        // writer authority. No working-wallet data or substitute kit is offered.
+        let missing = KitCheckRequest {
+            trust: request.kit.trust.clone(),
+            factor: RecoveryFactor::SoftwareRecoveryKitV1,
+            kit: self.root.join("saved-recovery/required-kit-unavailable"),
+            worker: ArchiveWorkerPin {
+                path: request.kit.worker.path.clone(),
+                sha256: request.kit.worker.sha256,
+            },
+            workspace: self.root.join("recovery/missing-kit-check"),
+        };
+        need(!missing.kit.exists(), "I5_MISSING_KIT_FIXTURE")?;
+        let refusal = crate::pndr_recovery_kit::SoftwareRecoveryKitV1::self_check(&missing);
+        need(
+            matches!(refusal, Err(crate::WalletError::Permissions))
+                && !missing.workspace.exists()
+                && !request.destination.exists(),
+            "I5_MISSING_KIT_MUST_REFUSE_BEFORE_WRITER_OR_CREDIT",
+        )?;
+        save(
+            &self.root.join("missing-kit-refusal.json"),
+            &json!({"status":"EXPECTED_REFUSAL","scope":"required original-kit preflight","writer_created":false,"credit_created":false,"original_saved_kit_retained":true}),
+        )?;
+        let report = ck(
+            crate::pndr_owner_restore::restore(request),
+            "I5_ORIGINAL_KIT_RESTORE",
+        )?;
+        need(report.disk_reopened, "I5_RESTORE_REOPEN")?;
+        Ok(
+            json!({"status":"ORIGINAL_KIT_RESTORED","verified_height":report.verified_height,"writer_generation":report.writer_generation,
+            "indexed_wallet":report.indexed_wallet,"keyring":report.keyring,"public_pages":report.public_pages,"history_cache":report.history_cache,
+            "original_inputs":report.original_inputs,"writer_context":report.writer_context,"available_received":report.available_received}),
+        )
+    }
+    fn snapshot(&self, input: &Input) -> Check<Value> {
+        let config = self.config(input)?;
+        let path = self.root.join(format!(
+            "inspect-{}-{}-{}.json",
+            input.owner,
+            input.height,
+            if input.restored {
+                "restored"
+            } else {
+                "original"
+            }
+        ));
+        if path.exists() {
+            need(
+                read::<Value>(&path)? == config,
+                "I5_INSPECTION_CONFIGURATION_CHANGED",
+            )?;
+        } else {
+            save(&path, &config)?;
+        }
+        let mut owner = ck(dpos_i5_native::open(&path), "I5_OPEN_PUBLISHED")?;
+        ck(
+            owner.dpos_command(crate::dpos_owner::Command::Sync {
+                height: input.height,
+            }),
+            "I5_SYNC",
+        )?;
+        let mut rows = Vec::new();
+        for note in ck(owner.wallet.store.nam_notes(None, 32), "I5_NOTES")? {
+            let opening = ck(note.opening(), "I5_OPENING")?;
+            let eligible = owner
+                .wallet
+                .pndr_eligible(&mut owner.view, note.nullifier)
+                .is_ok();
+            rows.push(json!({"nullifier":hex::encode(note.nullifier),"commitment":hex::encode(note.commitment),"origin":hex::encode(note.origin),"position":note.position,
+                "asset":hex::encode(opening.asset),"amount":opening.amount,"eligible":eligible,"spent":ck(owner.view.spend(&note.nullifier),"I5_SPEND")?.is_some()}));
+        }
+        let state = ck(owner.view.staking(), "I5_STAKING")?.ok_or("I5_STAKING")?;
+        let d = state.diagnostics();
+        let result = if let Some(request) = &input.request {
+            state.result(id(request)?).map(|r|json!({"request":hex::encode(r.request),"result_id":r.identity().map(hex::encode).ok(),
+                "effective_height":r.effective_height,"effective_seconds":r.effective_seconds,"effective_nanos":r.effective_nanos,
+                "block":hex::encode(r.block),"reserve_quanta":r.metadata.units.get(),"requested_units":r.requested_units.get(),
+                "quote_backing_quanta":r.quote_backing.get(),"quote_supply":r.quote_supply.get(),
+                "maturity_seconds":r.metadata.maturity_seconds.to_string(),"liability_deadline":r.liability_deadline}))
+        } else {
+            None
+        };
+        let registry = ck(owner.view.nam_registry(), "I5_REGISTRY")?;
+        let native = registry.native();
+        let mut payment = None;
+        if let Some(tx) = &input.transaction {
+            let tx = id(tx)?;
+            for index in 0..owner.view.payment_count() {
+                let row = ck(owner.view.payment(index), "I5_PAYMENT")?;
+                if row.tx == tx {
+                    let candidate = ck(
+                        cec_nam::operation::Candidate::decode(&row.payment),
+                        "I5_PAYMENT_BYTES",
+                    )?;
+                    payment = Some(
+                        json!({"transaction":hex::encode(tx),"height":row.height,"fee":candidate.body.fee,
+                        "ordinary_transfer":matches!(candidate.body.kind,cec_nam::operation::Kind::Transfer),
+                        "nullifiers":candidate.body.nullifiers.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>(),
+                        "outputs":candidate.body.outputs.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>()}),
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(
+            json!({"height":owner.view.height(),"state_hash":hex::encode(owner.view.state_hash()),"native_seconds":state.seconds(),"native_nanos":state.nanos(),
+            "notes":rows,"claims":ck(owner.dpos_command(crate::dpos_owner::Command::Status),"I5_CLAIMS")?,"exit_result":result,
+            "staking":{"backing_quanta":d.backing.get(),"reserve_quanta":d.held_reserve.get(),"paid_native_quanta":d.paid_native.to_string(),
+                "funded_rewards_quanta":d.funded_rewards.to_string(),"operator_units":d.operator_units.get(),"delegator_units":d.delegator_units.get(),
+                "supply_units":state.pool().supply.get(),"claim_count":d.claim_count,"reserved_slots":d.reserved_slots,"evidence_complete":matches!(d.evidence,cec_ledger::staking::EvidenceStatus::Complete)},
+            "native_supply":{"genesis_issued":native.genesis_issued.to_string(),"future_issued":native.future_issued.to_string(),"burned":native.burned.to_string(),"eligible_rewards":native.eligible_rewards.to_string()},
+            "payment":payment,"collected_fees_atomic":ck(owner.view.collected_fees(),"I5_FEES")?.to_string()}),
+        )
+    }
+    fn send(&self, input: &Input) -> Check<Value> {
+        need(
+            input.owner == 2 && input.restored,
+            "I5_ONWARD_RESTORED_OWNER",
+        )?;
+        let nf = id(input
+            .payout_nullifier
+            .as_deref()
+            .ok_or("I5_REDEEMED_NOTE_REQUIRED")?)?;
+        let before = self.snapshot(input)?;
+        let eligible = before["notes"]
+            .as_array()
+            .ok_or("I5_NOTES")?
+            .iter()
+            .filter(|n| {
+                n["asset"] == hex::encode(cec_nam::note::NATIVE)
+                    && n["eligible"] == true
+                    && n["spent"] == false
+            })
+            .collect::<Vec<_>>();
+        need(
+            eligible.len() == 1 && eligible[0]["nullifier"] == hex::encode(nf),
+            "I5_EXACT_REDEEMED_FUNDING",
+        )?;
+        self.actor(input,|client,actor| {
+            let legs=vec![PaymentLeg {root_hex:self.card(1,false)?.0,asset_hex:hex::encode(cec_nam::note::NATIVE),amount:100}];
+            let command=Command::Quote {legs:legs.clone(),fee:7,memo:"I5 exact redeemed native note".into(),request_id:None};
+            let response=ck(client.contact_payment(command.clone()),"I5_ONWARD_QUOTE")?;need(response.valid_for(&command),"I5_ONWARD_QUOTE_BINDING")?;
+            let Response::Quote {quote}=response else {return Err("I5_ONWARD_QUOTE_KIND".into())};
+            let command_id=ck(client.new_contact_command_id(),"I5_ONWARD_COMMAND")?;
+            let retained=ck(client.retain_contact_confirmation(command_id.clone(),quote),"I5_ONWARD_INTENT")?;
+            save(&self.root.join("onward-intent.json"),&json!({"command":command_id,"local_request_id":retained.local_request_id(),"request_sha256":retained.request_sha256_hex(),"exact_input_nullifier":hex::encode(nf),"fee":7,"recipient_amount":100}))?;
+            ck(client.deliver_once(&retained),"I5_ONWARD_RELEASE")?;
+            let end=Instant::now()+Duration::from_secs(1800);
+            loop {need(!actor.is_finished() && Instant::now()<end,"I5_ONWARD_OBSERVATION_DEADLINE")?;
+                if let Ok(reply)=client.query_original(&retained) {if let Some(Response::Operation {operation})=reply.contact_payment {
+                    need(operation.legs==legs && operation.fee==Some(7),"I5_ONWARD_OPERATION_BINDING")?;
+                    if let Some(tx)=operation.transaction_id_hex {
+                        let address=ck(self.manifest["validators"][0]["api_address"].as_str().ok_or("I5_API")?.parse(),"I5_API")?;
+                        // A retained candidate already has a transaction ID. Keep
+                        // its actor alive through protection and actual dispatch.
+                        // This node response is a wake-up hint; the following
+                        // signed replay establishes financial inclusion.
+                        if let Ok(reply)=cec_api::http::post_blocking(address,&cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()},65536,Duration::from_secs(3)) {
+                            if reply.into_result().is_ok_and(|data|data["status"]=="CHECKPOINTED") {
+                                return Ok(json!({"transaction":tx,"command":command_id,"exact_input_nullifier":hex::encode(nf),"scope":"node_hint_authenticated_receipt_follows"}));
+                            }
+                        }
+                    }}}
+                std::thread::sleep(Duration::from_millis(250));}
+        })
+    }
+    fn receive(&self, input: &Input) -> Check<Value> {
+        self.actor(input, |client, actor| {
+            let end = Instant::now() + Duration::from_secs(1800);
+            loop {
+                need(
+                    !actor.is_finished() && Instant::now() < end,
+                    "I5_RECIPIENT_IMPORT_DEADLINE",
+                )?;
+                if let Ok(Response::Discovery { new_payments, .. }) =
+                    client.contact_payment(Command::Discover { limit: 8 })
+                {
+                    if new_payments > 0 {
+                        return Ok(json!({"new_payments":new_payments}));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        })?;
+        self.snapshot(input)
+    }
+}
+pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
+    need(
+        input.is_absolute() && output.is_absolute() && output.starts_with(ROOT),
+        "I5_PHASE_PATH",
+    )?;
+    let input: Input = read(input)?;
+    need(
+        input.owner < 3 && input.height > 0 && input.height <= 4096,
+        "I5_PHASE_CONTEXT",
+    )?;
+    let run = Journey::load()?;
+    let result = match stage {
+        "create" => run.create(),
+        "protect" => run.protect(),
+        "config" => run.config(&input),
+        "contacts" => run.contacts(&input),
+        "restore" => run.restore(),
+        "status" => run.snapshot(&input),
+        "send" => run.send(&input),
+        "receive" => run.receive(&input),
+        _ => Err("I5_PHASE_STAGE".into()),
+    }?;
+    save(output, &result)?;
+    Ok(result)
+}

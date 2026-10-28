@@ -360,11 +360,7 @@ pub(super) fn load_original_bytes(
     r.tag(KIT)?;
     let pair = checked(w::Pair::parse_for_capacity(
         r.blob(4096)?,
-        if l::is_s28_capacity_path(root) {
-            w::Capacity::S28LocalV1
-        } else {
-            w::Capacity::S18LabV1
-        },
+        current_local::capacity(root),
     ))?;
     let recipient_pair = checked(w::Pair::parse_for_capacity(r.blob(4096)?, pair.capacity))?;
     l::need(
@@ -747,11 +743,12 @@ fn nam_history_pending_parent_matches(
     pair: p::Id,
 ) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        l::is_current_nam_root(&root)
+        l::is_current_local_owner_root(&root)
+            && statement.capacity == current_local::capacity(&root)
             && ["p", "q", "r"]
                 .iter()
                 .any(|owner| work == root.join(owner).join("send"))
-    }) && statement.capacity == w::Capacity::S28LocalV1
+    }) && statement.capacity.is_extended_local()
         && parent.capacity == statement.capacity
         && statement.kind == w::PUBLISH
         && parent.kind == w::PUBLISH
@@ -806,7 +803,8 @@ fn load_startup_pending_at(
             }),
     )?;
     l::need(
-        driver.sender.pair.capacity == w::Capacity::S28LocalV1
+        driver.sender.pair.capacity.is_extended_local()
+            && driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
             && l::is_s28_capacity_path(&driver.sender.work),
     )?;
     let mut operations = Vec::new();
@@ -1475,7 +1473,7 @@ impl StartupSenderInventory {
                 let end = evidence_member_batch_end(
                     &members,
                     first,
-                    driver.sender.pair.capacity == w::Capacity::S28LocalV1
+                    driver.sender.pair.capacity.is_extended_local()
                         && l::is_s28_path(&service.endpoint),
                 );
                 if end == first + 1 {
@@ -1664,7 +1662,7 @@ fn complete_terminal_retry(
     peer: &v::Transaction,
 ) -> Result<bool> {
     l::need(
-        pair.capacity == w::Capacity::S28LocalV1
+        pair.capacity.is_extended_local()
             && first.statement == *expected
             && peer.statement == *expected,
     )?;
@@ -1963,7 +1961,7 @@ fn existing_discovery_bound(
 fn discovery_controls_allowed(capacity: w::Capacity, count: usize) -> bool {
     count > 0
         && count
-            <= if capacity == w::Capacity::S28LocalV1 {
+            <= if capacity.is_extended_local() {
                 capacity.max_transactions()
             } else {
                 64
@@ -1976,7 +1974,7 @@ pub(super) fn discovery_response_prefix(
     transactions: usize,
 ) -> Result<Vec<u8>> {
     l::need(transactions > 0 && transactions <= capacity.max_transactions())?;
-    let expanded = capacity == w::Capacity::S28LocalV1;
+    let expanded = capacity.is_extended_local();
     let mut out = if expanded {
         let mut out = b"PNDRS19RD\x03".to_vec();
         out.extend(capacity.identity());
@@ -2008,7 +2006,7 @@ fn discover_at(
     *stage = 1;
     l::need(
         !same_owner_complete_retry
-            || (d.sender.pair.capacity == w::Capacity::S28LocalV1
+            || (d.sender.pair.capacity.is_extended_local()
                 && l::is_s28_capacity_path(&d.sender.work)),
     )?;
     l::need(
@@ -2322,7 +2320,7 @@ fn discover_at(
     d.native_upload = std::array::from_fn(|_| empty_upload());
     d.native_copies = copies;
     d.publication_serial = serial;
-    let expanded = d.sender.pair.capacity == w::Capacity::S28LocalV1;
+    let expanded = d.sender.pair.capacity.is_extended_local();
     *stage = 11;
     let mut out = zeroize::Zeroizing::new(discovery_response_prefix(
         d.sender.pair.capacity,

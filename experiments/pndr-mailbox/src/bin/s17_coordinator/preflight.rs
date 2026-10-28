@@ -316,7 +316,7 @@ pub(super) fn completed_outputs(
     recipient_only: bool,
 ) -> Result<()> {
     quota(
-        put.grant().capacity == w::Capacity::S28LocalV1
+        put.grant().capacity.is_extended_local()
             && put.grant().right == 1
             && key_length > 0
             && key_length <= 65536
@@ -512,16 +512,16 @@ fn project_mode_inner(
     quota(note_count <= 7)?;
     quota(
         !completion
-            || (current_local && !retained && !s26 && policy.capacity == w::Capacity::S28LocalV1),
+            || (current_local && !retained && !s26 && policy.capacity.is_extended_local()),
     )?;
     quota(
         (policy.capacity == w::Capacity::S18LabV1
-            || (current_local && policy.capacity == w::Capacity::S28LocalV1))
+            || (current_local && policy.capacity.is_extended_local()))
             && policy.account == *enrollment.account()
             && policy.id == *enrollment.policy()
             && now > 0
             && now < policy.new_admission_until
-            && (policy.capacity != w::Capacity::S28LocalV1
+            && (!policy.capacity.is_extended_local()
                 || now < policy.monetary_admission_until()?)
             && until > now
             && until <= policy.max_funded_until
@@ -542,12 +542,12 @@ fn project_mode_inner(
             || (!retained
                 && !s26
                 && sealed_stream_limit
-                    == if policy.capacity == w::Capacity::S28LocalV1 {
+                    == if policy.capacity.is_extended_local() {
                         w::S28Local::SEALED_ARCHIVE_BYTES as u32
                     } else {
                         super::current_local::STREAM_LIMIT
                     }
-                && (1..=if policy.capacity == w::Capacity::S28LocalV1 {
+                && (1..=if policy.capacity.is_extended_local() {
                     w::S28Local::MAX_PUBLICATIONS
                 } else {
                     6
@@ -869,7 +869,7 @@ fn mixed_j6_bounds() -> Result<(u64, u64, u64)> {
 // also the grouping used by actual native-publication preflight, before the
 // separate encrypted control object/set is appended.
 fn archive_lengths_for_capacity(limit: u32, capacity: w::Capacity) -> Result<Vec<u32>> {
-    if capacity != w::Capacity::S28LocalV1 {
+    if !capacity.is_extended_local() {
         return archive_lengths(limit);
     }
     quota(u64::from(limit) == w::S28Local::SEALED_ARCHIVE_BYTES)?;

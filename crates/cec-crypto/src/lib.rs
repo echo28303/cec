@@ -778,6 +778,7 @@ impl NativeCrypto {
                 | Kind::Mint { .. }
                 | Kind::Burn { .. }
                 | Kind::Rotate { .. }
+                | Kind::DposClaim { .. }
         ) {
             return Err(CryptoError::WrongContext);
         }
@@ -788,7 +789,14 @@ impl NativeCrypto {
             if !accepted_roots.contains_root(&anchor) {
                 return Err(CryptoError::UnknownAnchor);
             }
-            let artifact_id = artifacts.identity();
+            let artifact_id = if matches!(candidate.body.kind, Kind::DposClaim { .. }) {
+                cec_nam::digest(
+                    b"CEC/checked-DPoS-artifact-binding/v1",
+                    &[&artifacts.identity(), &cec_nam::dpos::Artifacts::profile()],
+                )
+            } else {
+                artifacts.identity()
+            };
             let verifier = cec_nam::proof::Verifier::new(context.clone(), artifacts)
                 .map_err(CryptoError::Nam)?;
             Some(

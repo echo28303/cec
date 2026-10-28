@@ -431,6 +431,8 @@ fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
     store.audit_pndr_contacts()?;
     #[cfg(feature = "pndr-send-candidate")]
     store.audit_pndr_workflow()?;
+    #[cfg(feature = "pndr-send-candidate")]
+    store.audit_dpos_owner()?;
     Ok(())
 }
 /// Validate the retained S16 domains with the normal archive import. This is a
@@ -1987,6 +1989,9 @@ impl PinnedArchiveWorker {
             cec_core::pndr_publication::Capacity::S28LocalV1 if matches!(role, 4 | 5) => {
                 b"PNDRS17A\x06".to_vec()
             }
+            cec_core::pndr_publication::Capacity::DposI5LocalV1 if matches!(role, 4 | 5) => {
+                b"PNDRS17A\x07".to_vec()
+            }
             cec_core::pndr_publication::Capacity::S18LabV1 if matches!(role, 4 | 5) => {
                 b"PNDRS17A\x02".to_vec()
             }
@@ -2006,12 +2011,20 @@ impl PinnedArchiveWorker {
         };
         let authority;
         let mut selected_paths = Vec::new();
-        if tag == b"PNDRS17A\x06" {
+        if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07") {
             if !matches!(role, 2..=5) || paths.len() < 2 {
                 return Err(WalletError::Artifact);
             }
             let raw = crate::secret_store::read_private(paths[0], 160)?;
             let original = Original(raw.try_into().map_err(|_| WalletError::Artifact)?);
+            let expected = if tag == b"PNDRS17A\x07" {
+                cec_core::pndr_publication::Capacity::DposI5LocalV1
+            } else {
+                cec_core::pndr_publication::Capacity::S28LocalV1
+            };
+            if local_archive_capacity(root)? != expected {
+                return Err(WalletError::Artifact);
+            }
             authority = s28_archive_authority(root, &original)?;
             selected_paths.extend_from_slice(&paths[..2]);
             selected_paths.extend(authority.iter().map(|p| p.as_path()));
@@ -2057,7 +2070,7 @@ impl PinnedArchiveWorker {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        let output_limit = if tag == b"PNDRS17A\x06" {
+        let output_limit = if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07") {
             cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES
         } else {
             2 * 1024 * 1024
@@ -2197,7 +2210,11 @@ impl PinnedArchiveWorker {
         let limit = match capacity {
             cec_core::pndr_publication::Capacity::Legacy => 32768,
             cec_core::pndr_publication::Capacity::S18LabV1 => capacity.max_statement(),
-            cec_core::pndr_publication::Capacity::S28LocalV1 => {
+            cec_core::pndr_publication::Capacity::S28LocalV1
+            | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
+                if local_archive_capacity(private_root)? != capacity {
+                    return Err(WalletError::Artifact);
+                }
                 s28_archive_authority(private_root, original)?;
                 cec_core::pndr_publication::S28Local::CONTROL_PLAINTEXT_BYTES
             }
@@ -2253,7 +2270,10 @@ impl PinnedArchiveWorker {
         private_root: &Path,
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+        if capacity.is_extended_local() {
+            if local_archive_capacity(private_root)? != capacity {
+                return Err(WalletError::Artifact);
+            }
             s28_archive_authority(private_root, original)?;
         }
         if cipher.is_empty() || cipher.len() > capacity.max_object() {
@@ -2274,7 +2294,8 @@ impl PinnedArchiveWorker {
         let limit = match capacity {
             cec_core::pndr_publication::Capacity::Legacy => 32768,
             cec_core::pndr_publication::Capacity::S18LabV1 => capacity.max_statement(),
-            cec_core::pndr_publication::Capacity::S28LocalV1 => {
+            cec_core::pndr_publication::Capacity::S28LocalV1
+            | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
                 cec_core::pndr_publication::S28Local::CONTROL_PLAINTEXT_BYTES
             }
         };
@@ -2662,7 +2683,10 @@ impl PinnedArchiveWorker {
             usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
-        if capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+        if capacity.is_extended_local() {
+            if local_archive_capacity(private_root)? != capacity {
+                return Err(WalletError::Artifact);
+            }
             s28_archive_authority(private_root, original)?;
         }
         if selected.is_some_and(|native| {
@@ -2817,7 +2841,10 @@ impl PinnedArchiveWorker {
             usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
-        if capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+        if capacity.is_extended_local() {
+            if local_archive_capacity(private_root)? != capacity {
+                return Err(WalletError::Artifact);
+            }
             s28_archive_authority(private_root, original)?;
         }
         if capsule.is_empty()
@@ -3010,7 +3037,8 @@ impl PinnedArchiveWorker {
             let control_tag: &[u8] = match pair.capacity {
                 cec_core::pndr_publication::Capacity::Legacy => b"PNDRS12V\x02",
                 cec_core::pndr_publication::Capacity::S18LabV1 => b"PNDRS12V\x03",
-                cec_core::pndr_publication::Capacity::S28LocalV1 => S28_CONTROL_TAG,
+                cec_core::pndr_publication::Capacity::S28LocalV1
+                | cec_core::pndr_publication::Capacity::DposI5LocalV1 => S28_CONTROL_TAG,
             };
             if !cipher.starts_with(control_tag) {
                 continue;
@@ -3071,7 +3099,9 @@ impl PinnedArchiveWorker {
             &objects[1..],
             private_root,
             pair.capacity,
-            if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+            if pair.capacity == cec_core::pndr_publication::Capacity::DposI5LocalV1 {
+                cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+            } else if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
                 cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
             } else {
                 cec_abci::pndr_transport::ArchiveCodec::J3
@@ -3107,6 +3137,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         return Err(WalletError::Permissions);
     }
     [
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -3126,17 +3157,37 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
 }
 
 #[cfg(feature = "pndr-send-candidate")]
-fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path::PathBuf; 4]> {
-    use cec_core::pndr_publication::Capacity;
+fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Capacity> {
     let run = s28_archive_run(path)?;
+    Ok(
+        if run
+            == Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+            )
+        {
+            cec_core::pndr_publication::Capacity::DposI5LocalV1
+        } else {
+            cec_core::pndr_publication::Capacity::S28LocalV1
+        },
+    )
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn replacement_archive_projection(run: &Path) -> bool {
+    run.parent().is_some_and(|parent| parent.ends_with("S30"))
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path::PathBuf; 4]> {
+    let run = s28_archive_run(path)?;
+    let expected_capacity = local_archive_capacity(path)?;
     if path.canonicalize().map_err(|_| WalletError::Permissions)? != path {
         return Err(WalletError::Permissions);
     }
     let recovery = run.join("recovery");
-    // Once this isolated deployment enters recovery, only the original-kit
-    // projections in its replacement helper are admissible. Never fall back
-    // to the unavailable providers' or old helpers' config/data paths.
-    let recovering = run.parent().is_some_and(|p| p.ends_with("S30"))
+    // S30 replaces unavailable provider helpers. I5 keeps its original pair:
+    // recovery of an owner does not move the enrolled provider grants/configs.
+    let recovering = replacement_archive_projection(&run)
         && match std::fs::symlink_metadata(&recovery) {
             Ok(m) if m.is_dir() && !m.file_type().is_symlink() => true,
             Ok(_) => return Err(WalletError::Permissions),
@@ -3162,7 +3213,7 @@ fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path:
         if pair.original != original.0 {
             continue;
         }
-        if pair.capacity != Capacity::S28LocalV1 || selected.is_some() {
+        if pair.capacity != expected_capacity || selected.is_some() {
             return Err(WalletError::Artifact);
         }
         let paths = [
@@ -3174,8 +3225,14 @@ fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path:
         let kit = s28_read_authority(&paths[1])?;
         let a = s28_read_authority(&paths[2])?;
         let b = s28_read_authority(&paths[3])?;
-        cec_core::pndr_s28_grant::verify_s28_archive_authority(&original.0, &raw, &kit, [&a, &b])
-            .map_err(|_| WalletError::RecoveryGuarded)?;
+        cec_core::pndr_s28_grant::verify_local_archive_authority(
+            &original.0,
+            &raw,
+            &kit,
+            [&a, &b],
+            expected_capacity.identity(),
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
         selected = Some(paths);
     }
     selected.ok_or(WalletError::RecoveryGuarded)
@@ -3187,7 +3244,7 @@ pub(crate) fn verify_s28_endpoint_authority(endpoint: &Path) -> Result<()> {
     let enrollment = s28_read_authority(&root.join("enrollment"))?;
     let (pair, _, _) = crate::pndr_send_protection::enrollment_context(&enrollment)
         .map_err(|_| WalletError::Artifact)?;
-    if pair.capacity != cec_core::pndr_publication::Capacity::S28LocalV1 {
+    if pair.capacity != local_archive_capacity(root)? {
         return Err(WalletError::Artifact);
     }
     let selected = s28_archive_authority(root, &Original(pair.original))?;
@@ -3223,7 +3280,8 @@ fn s28_read_authority(path: &Path) -> Result<Vec<u8>> {
 
 fn archive_chunk_bytes(capacity: cec_core::pndr_publication::Capacity) -> usize {
     match capacity {
-        cec_core::pndr_publication::Capacity::S28LocalV1 => {
+        cec_core::pndr_publication::Capacity::S28LocalV1
+        | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
             cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
         }
         _ => 65536,
@@ -3238,6 +3296,7 @@ fn archive_reader_tag(
     use cec_core::pndr_publication::Capacity;
     match (capacity, codec) {
         (Capacity::S28LocalV1, ArchiveCodec::S28LocalV1) => Ok(b"PNDRS17A\x06"),
+        (Capacity::DposI5LocalV1, ArchiveCodec::DposI5LocalV1) => Ok(b"PNDRS17A\x07"),
         (Capacity::Legacy | Capacity::S18LabV1, ArchiveCodec::J3) => Ok(b"PNDRS17A\x01"),
         (Capacity::S18LabV1, ArchiveCodec::J4) => Ok(b"PNDRS17A\x03"),
         (Capacity::S18LabV1, ArchiveCodec::J5) => Ok(b"PNDRS17A\x04"),
@@ -3332,4 +3391,55 @@ mod archive_reader_codec_tests {
         assert_eq!(ArchiveCodec::J6.sealed_stream_limit(), 1_638_400);
         assert_eq!(ArchiveCodec::J6.sealed_stream_limit().div_ceil(65536), 25);
     }
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod dpos_i5_archive_scope_tests {
+    use super::*;
+    use cec_abci::pndr_transport::ArchiveCodec;
+    use cec_core::pndr_publication::Capacity;
+    #[test]
+    fn i5_archive_capacity_is_exact_root_and_strict_codec() {
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+        );
+        for child in ["p/archive-work/input", "recovery/q/archive-work/input"] {
+            assert_eq!(
+                local_archive_capacity(&root.join(child)).unwrap(),
+                Capacity::DposI5LocalV1
+            );
+        }
+        for invalid in [
+            root.parent().unwrap().join("run-02/p/archive"),
+            std::path::PathBuf::from(format!("{}-other/p/archive", root.display())),
+            root.join("../run-01/p/archive"),
+        ] {
+            assert!(local_archive_capacity(&invalid).is_err());
+        }
+        assert_eq!(
+            archive_reader_tag(Capacity::DposI5LocalV1, ArchiveCodec::DposI5LocalV1).unwrap(),
+            b"PNDRS17A\x07"
+        );
+        assert!(archive_reader_tag(Capacity::DposI5LocalV1, ArchiveCodec::S28LocalV1).is_err());
+        assert!(archive_reader_tag(Capacity::S28LocalV1, ArchiveCodec::DposI5LocalV1).is_err());
+        assert_eq!(
+            archive_chunk_bytes(Capacity::DposI5LocalV1),
+            cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
+        );
+    }
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+#[test]
+fn same_pair_i5_archive_keeps_original_provider_authority() {
+    let i5 = Path::new(
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+    );
+    assert!(!replacement_archive_projection(i5));
+    assert!(replacement_archive_projection(Path::new(
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01"
+    )));
+    assert!(!replacement_archive_projection(Path::new(
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03"
+    )));
 }

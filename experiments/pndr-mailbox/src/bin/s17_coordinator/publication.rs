@@ -1305,6 +1305,9 @@ fn checked_committed_replay(
 }
 
 fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
+    if capacity == w::Capacity::DposI5LocalV1 {
+        return false;
+    }
     s26::j6(work)
         || (capacity == w::Capacity::S28LocalV1
             && l::current_local_root(work).is_some_and(|root| {

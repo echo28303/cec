@@ -397,6 +397,37 @@ fn finish_timed_run(result: Result<Outcome>, timings: &mut CommandTimings) -> Re
 }
 
 fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Result<Outcome> {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if args.first().is_some_and(|a| a == "dpos-genesis") {
+        if args.len() != 4
+            || !Path::new(&args[2]).is_absolute()
+            || !Path::new(&args[3]).is_absolute()
+        {
+            return Err(CliError::Command);
+        }
+        return crate::dpos_genesis::run(&args[1], Path::new(&args[2]), Path::new(&args[3]))
+            .map(success)
+            .map_err(|_| CliError::Evidence);
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if args.first().is_some_and(|a| a == "dpos-journey") {
+        if args.len() != 4
+            || !Path::new(&args[2]).is_absolute()
+            || !Path::new(&args[3]).is_absolute()
+        {
+            return Err(CliError::Command);
+        }
+        return crate::dpos_i5_journey::run(&args[1], Path::new(&args[2]), Path::new(&args[3]))
+            .map(success)
+            .map_err(|_| CliError::Evidence);
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if args.first().is_some_and(|a| a == "dpos-owner") {
+        if args.len() != 3 {
+            return Err(CliError::Command);
+        }
+        return crate::dpos_i5_native::run(Path::new(&args[1]), Path::new(&args[2]));
+    }
     if args.first().is_some_and(|a| a == "swap") {
         return crate::swap_cli::run(&args[1..]);
     }

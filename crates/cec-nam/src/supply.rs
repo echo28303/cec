@@ -361,6 +361,28 @@ pub struct NativeSupply {
     pub eligible_rewards: u64,
 }
 impl NativeSupply {
+    /// One common finalized eligible block, including an empty block. This is
+    /// arithmetic only; the caller owns authenticated native height/idempotence.
+    pub(crate) fn finalize_subsidy(&mut self) -> Result<u64> {
+        self.validate()?;
+        if self.eligible_rewards == ELIGIBLE_BLOCKS {
+            return Ok(0);
+        }
+        let reward = atoms(REWARD_CEC, self.precision)?;
+        let payout = u64::try_from(reward).map_err(|_| Reject::Overflow)?;
+        let mut next = self.clone();
+        next.eligible_rewards = next
+            .eligible_rewards
+            .checked_add(1)
+            .ok_or(Reject::Overflow)?;
+        next.future_issued = next
+            .future_issued
+            .checked_add(reward)
+            .ok_or(Reject::Overflow)?;
+        next.validate()?;
+        *self = next;
+        Ok(payout)
+    }
     pub fn validate(&self) -> Result<()> {
         let expected_genesis = atoms(GENESIS_CEC, self.precision)?;
         let reward = atoms(REWARD_CEC, self.precision)?;
@@ -686,5 +708,56 @@ mod selected_policy_tests {
             assert!(decode_registry(&bytes[..cut]).is_err());
         }
         assert!(encode_registry(&n, &[t.clone(), t]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod finalized_subsidy_tests {
+    use super::*;
+    fn initial(precision: u8) -> NativeSupply {
+        NativeSupply {
+            precision,
+            genesis_issued: atoms(GENESIS_CEC, precision).unwrap(),
+            future_issued: 0,
+            burned: 0,
+            eligible_rewards: 0,
+        }
+    }
+    #[test]
+    fn exact_finalized_subsidy_precision_cap_and_exhaustion() {
+        for precision in 0..=MAX_PRECISION {
+            let mut supply = initial(precision);
+            let reward = atoms(REWARD_CEC, precision).unwrap();
+            assert_eq!(supply.finalize_subsidy(), Ok(reward as u64));
+            assert_eq!(supply.eligible_rewards, 1);
+            assert_eq!(supply.future_issued, reward);
+            supply.eligible_rewards = ELIGIBLE_BLOCKS - 1;
+            supply.future_issued = reward * u128::from(ELIGIBLE_BLOCKS - 1);
+            assert_eq!(supply.finalize_subsidy(), Ok(reward as u64));
+            assert_eq!(supply.future_issued, atoms(FUTURE_CEC, precision).unwrap());
+            let exhausted = supply.clone();
+            assert_eq!(supply.finalize_subsidy(), Ok(0));
+            assert_eq!(supply, exhausted);
+            supply.burned = reward;
+            let exhausted = supply.clone();
+            assert_eq!(supply.finalize_subsidy(), Ok(0));
+            assert_eq!(supply, exhausted);
+        }
+    }
+    #[test]
+    fn malformed_or_overflowing_history_refuses_without_mutation() {
+        for corruption in 0..5 {
+            let mut supply = initial(0);
+            match corruption {
+                0 => supply.eligible_rewards = u64::MAX,
+                1 => supply.future_issued = u128::MAX,
+                2 => supply.genesis_issued = u128::MAX,
+                3 => supply.burned = supply.genesis_issued + 1,
+                _ => supply.precision = MAX_PRECISION + 1,
+            }
+            let before = supply.clone();
+            assert!(supply.finalize_subsidy().is_err());
+            assert_eq!(supply, before);
+        }
     }
 }

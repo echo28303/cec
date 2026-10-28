@@ -1,6 +1,9 @@
 //! Inactive wallet-private domain storage. These DTOs retain data; none is a
 //! verified replay, authenticated finality or note-spendability capability.
 //! The owning Wallet must validate genuine payments/receipts/notes before use.
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "dpos_owner_store.rs"]
+pub(crate) mod dpos_owner_store;
 #[cfg(feature = "pndr-recovery-candidate")]
 #[path = "pndr_recovery.rs"]
 pub(crate) mod pndr_recovery;
@@ -996,6 +999,8 @@ impl WalletStore {
         #[cfg(feature = "pndr-send-candidate")]
         store.audit_pndr_workflow_data(expected, wallet)?;
         crate::runtime_backend::audit_pndr_runtime_data(&mut store, wallet)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        store.audit_dpos_owner()?;
         Ok(store.engine)
     }
     pub(crate) fn set_native_publication_budget(
@@ -1049,6 +1054,15 @@ impl WalletStore {
         // selected head, original owner/writer identity, and current fencing.
         self.engine.activate_pndr_publication(authority)?;
         self.engine.check_native_writable()
+    }
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn install_local_capacity(
+        &mut self,
+        authority: &cec_abci::pndr_publication::Authority,
+        expected: cec_core::pndr_publication::Capacity,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        self.engine.install_local_capacity(authority, expected)
     }
     #[cfg(feature = "pndr-recovery-candidate")]
     pub(crate) fn install_s28_capacity(

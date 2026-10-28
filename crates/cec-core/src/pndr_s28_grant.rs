@@ -1,7 +1,7 @@
 //! Authentication of the maintained current local enrollment/original kit and
 //! signed provider configuration before selecting S28's larger DATA parser.
 //! This returns static enrollment DATA, never live funding or release authority.
-use crate::pndr_s28_capacity::S28Local as L;
+use crate::pndr_s28_capacity::{DposI5Local, S28Local as L};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
@@ -112,10 +112,11 @@ struct Pair {
     original: [u8; 160],
     domains: [Domain; 2],
 }
-fn pair(raw: &[u8]) -> Result<Pair> {
+fn pair(raw: &[u8], expected_capacity: Id) -> Result<Pair> {
+    need(expected_capacity == L::identity() || expected_capacity == DposI5Local::identity())?;
     let mut r = R::new(raw);
-    r.tag(b"PNDRPUBP\x03")?;
-    need(r.id()? == L::identity())?;
+    r.tag(if expected_capacity == DposI5Local::identity() { b"PNDRPUBP\x04" } else { b"PNDRPUBP\x03" })?;
+    need(r.id()? == expected_capacity)?;
     let original = r.take(160)?.try_into().map_err(|_| Error::Encoding)?;
     let mut domain = || -> Result<Domain> {
         Ok(Domain {
@@ -133,6 +134,7 @@ fn pair(raw: &[u8]) -> Result<Pair> {
     Ok(Pair { original, domains })
 }
 struct Cat<'a> {
+    capacity: Id,
     network: Id,
     key: Id,
     namespace: Id,
@@ -146,7 +148,8 @@ struct Cat<'a> {
     read: &'a [u8],
 }
 fn cap<'a>(raw: &'a [u8], c: &Cat<'_>, right: u8) -> Result<&'a [u8]> {
-    need(raw.len() == 226 && raw.starts_with(b"PNDRS09C\x03"))?;
+    let tag: &[u8] = if c.capacity == DposI5Local::identity() { b"PNDRS09C\x04" } else { b"PNDRS09C\x03" };
+    need(raw.len() == 226 && raw.starts_with(tag))?;
     sig(c.key, b"CEC-PNDR-S09-AUTH\x01", 1, raw, 162)?;
     let mut r = R::new(&raw[9..162]);
     need(r.id()? == c.network && r.id()? == service(c.key) && r.id()? == c.namespace)?;
@@ -168,8 +171,9 @@ fn cap<'a>(raw: &'a [u8], c: &Cat<'_>, right: u8) -> Result<&'a [u8]> {
     )?;
     Ok(raw)
 }
-fn catalog<'a>(r: &mut R<'a>, d: Domain, network: Id) -> Result<Cat<'a>> {
+fn catalog<'a>(r: &mut R<'a>, d: Domain, network: Id, capacity: Id) -> Result<Cat<'a>> {
     let c = Cat {
+        capacity,
         network: r.id()?,
         key: r.id()?,
         namespace: r.id()?,
@@ -332,6 +336,7 @@ fn enrollment_context<'a>(enrolled: &'a [u8]) -> Result<Cat<'a>> {
     let key = r.id()?;
     need(actual_service == service(key))?;
     Ok(Cat {
+        capacity: L::identity(),
         network,
         key,
         namespace: r.id()?,
@@ -357,8 +362,12 @@ fn config_enrollment(base: &[u8], enrolled: &[u8], c: &Cat<'_>) -> Result<()> {
             && er.id()? == c.policy,
     )?;
     let lane = er.id()?;
-    let mut binding = b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec();
-    binding.extend(L::identity());
+    let mut binding = if c.capacity == DposI5Local::identity() {
+        b"CEC-PNDR-DPOS-I5-LOCAL-SERVICE-CONFIG-v1\0".to_vec()
+    } else {
+        b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec()
+    };
+    binding.extend(c.capacity);
     for id in [c.namespace, c.account, c.policy, lane] {
         binding.extend(id);
     }
@@ -497,6 +506,7 @@ fn config(
 ) -> Result<[u64; 16]> {
     need(raw.len() <= 16384)?;
     let base = if raw.starts_with(b"PNDRS30CF1") {
+        need(c.capacity == L::identity())?;
         let projected = parse_s30_archive_config(raw)?;
         need(projected.enrollment == enrolled)?;
         config_enrollment(projected.base, enrolled, c)?;
@@ -525,6 +535,7 @@ fn config(
     config_base(base, c, puts, funded)
 }
 fn config_base(base: &[u8], c: &Cat<'_>, puts: &[&[u8]], funded: &[&[u8]]) -> Result<[u64; 16]> {
+    need(c.capacity == L::identity() || c.capacity == DposI5Local::identity())?;
     let mut r = R::new(base);
     r.tag(b"PNDRS11N\x01")?;
     let namespace = r.blob(8192)?;
@@ -532,9 +543,9 @@ fn config_base(base: &[u8], c: &Cat<'_>, puts: &[&[u8]], funded: &[&[u8]]) -> Re
     let cat = r.blob(8192)?;
     r.end()?;
     let mut r = R::new(namespace);
-    r.tag(b"PNDRS09N\x03")?;
+    r.tag(if c.capacity == DposI5Local::identity() { b"PNDRS09N\x04" } else { b"PNDRS09N\x03" })?;
     need(
-        r.id()? == L::identity()
+        r.id()? == c.capacity
             && r.id()? == c.network
             && r.id()? == c.namespace
             && r.id()? == c.key,
@@ -546,8 +557,8 @@ fn config_base(base: &[u8], c: &Cat<'_>, puts: &[&[u8]], funded: &[&[u8]]) -> Re
     }
     r.end()?;
     let mut r = R::new(funding);
-    r.tag(b"PNDRS10F\x04")?;
-    need(r.id()? == L::identity() && r.id()? == c.account && r.id()? == c.policy)?;
+    r.tag(if c.capacity == DposI5Local::identity() { b"PNDRS10F\x05" } else { b"PNDRS10F\x04" })?;
+    need(r.id()? == c.capacity && r.id()? == c.account && r.id()? == c.policy)?;
     let mut n = [0; 16];
     for number in &mut n {
         *number = r.u64()?;
@@ -581,6 +592,20 @@ pub fn verify_s28_archive_authority(
     original_kit: &[u8],
     configs: [&[u8]; 2],
 ) -> Result<AuthoritySummary> {
+    verify_local_archive_authority(original, current_enrollment, original_kit, configs, L::identity())
+}
+
+/// The expected identity comes from the independently verified native profile.
+/// Only the two explicit finite profiles are supported; neither can substitute
+/// its signed grants, original pair or service configuration for the other.
+pub fn verify_local_archive_authority(
+    original: &[u8; 160],
+    current_enrollment: &[u8],
+    original_kit: &[u8],
+    configs: [&[u8]; 2],
+    expected_capacity: Id,
+) -> Result<AuthoritySummary> {
+    need(expected_capacity == L::identity() || expected_capacity == DposI5Local::identity())?;
     need(current_enrollment.len() <= 16384 && original_kit.len() <= 16384)?;
     let mut intended = R::new(current_enrollment);
     intended.tag(b"PNDRS17EN\x01")?;
@@ -589,8 +614,8 @@ pub fn verify_s28_archive_authority(
     let a = kit.blob(4096)?;
     let b = kit.blob(4096)?;
     need(intended.blob(4096)? == a && intended.blob(4096)? == b)?;
-    let sender = pair(a)?;
-    let recipient = pair(b)?;
+    let sender = pair(a, expected_capacity)?;
+    let recipient = pair(b, expected_capacity)?;
     need(&sender.original == original && sender.original[..128] == recipient.original[..128])?;
     let mut enrollment_ids = std::collections::BTreeSet::new();
     for domain in 0..2 {
@@ -609,7 +634,7 @@ pub fn verify_s28_archive_authority(
         let failure = kit.id()?;
         need(failure != [0; 32] && failures.insert(failure))?;
         kit.blob(1000)?;
-        let s = catalog(&mut kit, sender.domains[domain], network)?;
+        let s = catalog(&mut kit, sender.domains[domain], network, expected_capacity)?;
         need(namespaces.insert(s.namespace))?;
         let enrolled = kit.take(444)?;
         need(
@@ -632,7 +657,7 @@ pub fn verify_s28_archive_authority(
         }
         policies[domain] = config(configs[domain], &s, enrolled, &puts, &funded)?;
         kit.blob(1000)?;
-        let recipient = catalog(&mut kit, recipient.domains[domain], network)?;
+        let recipient = catalog(&mut kit, recipient.domains[domain], network, expected_capacity)?;
         need(namespaces.insert(recipient.namespace))?;
         cap(kit.take(226)?, &recipient, 1)?;
         permission(kit.take(338)?, &recipient)?;
@@ -655,15 +680,23 @@ pub fn verify_s28_archive_authority(
 /// This performs bounded file reads only; it proves neither current funding nor
 /// a live endpoint, and never opens a provider database.
 pub fn verify_s28_endpoint_files(endpoint: &std::path::Path) -> Result<AuthoritySummary> {
+    verify_local_endpoint_files(endpoint, L::identity())
+}
+
+pub fn verify_local_endpoint_files(endpoint: &std::path::Path, expected_capacity: Id) -> Result<AuthoritySummary> {
+    need(expected_capacity == L::identity() || expected_capacity == DposI5Local::identity())?;
     let root = s28_endpoint_root(endpoint)?;
+    let i5_root = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01");
+    let i5 = root.parent().is_some_and(|parent| parent.as_os_str() == i5_root.as_os_str());
+    need(i5 == (expected_capacity == DposI5Local::identity()))?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
     let mut current = R::new(&enrollment);
     current.tag(b"PNDRS17EN\x01")?;
-    let original = pair(current.blob(4096)?)?.original;
+    let original = pair(current.blob(4096)?, expected_capacity)?.original;
     let kit = read_endpoint_authority(&root.join("original-recovery-kit"))?;
     let a = read_endpoint_authority(&root.join("sa/config"))?;
     let b = read_endpoint_authority(&root.join("sb/config"))?;
-    verify_s28_archive_authority(&original, &enrollment, &kit, [&a, &b])
+    verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     for run in ["run-01", "check-b-absent-02", "check-r2-01"] {
@@ -679,6 +712,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         }
     }
     for run in [
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -771,6 +805,27 @@ fn read_endpoint_authority(_: &std::path::Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_pair_profile_requires_the_exact_tag_and_identity() {
+        for (identity, version) in [(L::identity(), 3u8), (DposI5Local::identity(), 4)] {
+            let mut raw = b"PNDRPUBP\x01".to_vec();
+            raw[8] = version;
+            raw.extend(identity);
+            raw.extend([1; 160]);
+            for seed in [91u8, 92] {
+                let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes();
+                raw.extend(service(key));
+                raw.extend(key);
+                raw.extend([seed; 32]);
+            }
+            assert!(pair(&raw, identity).is_ok());
+            let foreign = if version == 3 { DposI5Local::identity() } else { L::identity() };
+            assert!(pair(&raw, foreign).is_err());
+            raw[8] = if version == 3 { 4 } else { 3 };
+            assert!(pair(&raw, identity).is_err());
+        }
+    }
+
     #[test]
     fn endpoint_selection_accepts_only_exact_current_role_socket_names() {
         let base = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28");

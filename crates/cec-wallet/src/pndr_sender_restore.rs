@@ -82,7 +82,7 @@ fn owner_controls<'a>(pair: &Pair, providers: [&'a CatalogObjects; 2]) -> Result
     let tag: &[u8] = match pair.capacity {
         Capacity::Legacy => b"PNDRS12V\x02",
         Capacity::S18LabV1 => b"PNDRS12V\x03",
-        Capacity::S28LocalV1 => S28_CONTROL_TAG,
+        Capacity::S28LocalV1 | Capacity::DposI5LocalV1 => S28_CONTROL_TAG,
     };
     let mut seen = BTreeSet::new();
     let mut controls = Vec::new();
@@ -192,10 +192,13 @@ fn archive_objects(
             ArchiveCodec::J4 => 4,
             ArchiveCodec::J5 => 5,
             ArchiveCodec::J6 => 6,
-            ArchiveCodec::S28LocalV1 => 0x28,
+            ArchiveCodec::S28LocalV1 | ArchiveCodec::DposI5LocalV1 => 0x28,
         };
         if root.get(8).is_none_or(|version| {
-            if archive_codec == ArchiveCodec::S28LocalV1 {
+            if matches!(
+                archive_codec,
+                ArchiveCodec::S28LocalV1 | ArchiveCodec::DposI5LocalV1
+            ) {
                 !root.starts_with(S28_CAPSULE_TAG)
             } else {
                 !(3..=maximum_version).contains(version)
@@ -336,7 +339,7 @@ impl PinnedArchiveWorker {
             return Err(WalletError::Network);
         }
         archive_reader_tag(pair.capacity, archive_codec)?;
-        if pair.capacity == Capacity::S28LocalV1 {
+        if pair.capacity.is_extended_local() {
             s28_archive_authority(private_root, original)?;
         }
         let maps = catalog_maps(pair, providers)?;

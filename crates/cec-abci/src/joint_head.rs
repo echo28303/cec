@@ -152,6 +152,9 @@ struct ReplayRecord {
     engine_genesis_sha: Hash,
     chain_id: String,
     validators_hash: Hash,
+    current_powers: Vec<u64>,
+    next_powers: Vec<u64>,
+    next_validators_hash: Hash,
     consensus_hash: Hash,
     block_version: u64,
     app_version: u64,
@@ -173,7 +176,21 @@ struct ReplayRecord {
 }
 impl ReplayRecord {
     fn validate(&self) -> Result<()> {
-        if self.version != 3
+        if self.version != 4
+            || self.current_powers.is_empty()
+            || self.current_powers.len() > 1024
+            || self.current_powers.len() != self.next_powers.len()
+            || self.validators_hash == [0; 32]
+            || self.next_validators_hash == [0; 32]
+            || [&self.current_powers, &self.next_powers]
+                .iter()
+                .any(|powers| {
+                    powers.iter().any(|power| *power == 0)
+                        || powers
+                            .iter()
+                            .try_fold(0u64, |sum, power| sum.checked_add(*power))
+                            .is_none_or(|sum| sum > i64::MAX as u64 / 8)
+                })
             || self.height > i64::MAX as u64
             || self.chain_id.is_empty()
             || self.chain_id.len() > 128
@@ -225,7 +242,7 @@ impl ReplayRecord {
             if descriptor.block_context().engine_hash != expected_block {
                 return Err(Error::Codec);
             }
-            if descriptor.swap_root().is_some() && self.height > 0 {
+            if descriptor.block_context().time.is_some() && self.height > 0 {
                 let time = descriptor.block_context().time.ok_or(Error::Codec)?;
                 if time.seconds != self.header_time_seconds || time.nanos != self.header_time_nanos
                 {
@@ -427,6 +444,9 @@ pub(crate) struct ProtectedReplayData {
     pub(crate) engine_genesis_sha: Hash,
     pub(crate) chain_id: String,
     pub(crate) validators_hash: Hash,
+    pub(crate) current_powers: Vec<u64>,
+    pub(crate) next_powers: Vec<u64>,
+    pub(crate) next_validators_hash: Hash,
     pub(crate) consensus_hash: Hash,
     pub(crate) block_version: u64,
     pub(crate) app_version: u64,
@@ -883,9 +903,7 @@ impl OpenedJointHead {
         self.activate_publication(authority)
     }
     fn check_publication_height(&self, height: u64) -> Result<()> {
-        if self.publication_capacity() == cec_core::pndr_publication::Capacity::S28LocalV1
-            && height > cec_core::pndr_publication::S28Local::MAX_NATIVE_HEIGHT
-        {
+        if height > self.publication_capacity().max_native_height() {
             return Err(Error::Limit);
         }
         Ok(())
@@ -1207,6 +1225,9 @@ impl OpenedJointHead {
             engine_genesis_sha: r.engine_genesis_sha,
             chain_id: r.chain_id.clone(),
             validators_hash: r.validators_hash,
+            current_powers: r.current_powers.clone(),
+            next_powers: r.next_powers.clone(),
+            next_validators_hash: r.next_validators_hash,
             consensus_hash: r.consensus_hash,
             block_version: r.block_version,
             app_version: r.app_version,
@@ -1356,8 +1377,11 @@ impl OpenedJointHead {
         private: &RootedPrivateSelection,
         generation: u64,
     ) -> Result<()> {
-        if self.publication_capacity() == cec_core::pndr_publication::Capacity::S28LocalV1
-            && generation >= cec_core::pndr_publication::S28Local::MAX_PRIVATE_GENERATIONS as u64
+        if matches!(
+            self.publication_capacity(),
+            cec_core::pndr_publication::Capacity::S28LocalV1
+                | cec_core::pndr_publication::Capacity::DposI5LocalV1
+        ) && generation >= cec_core::pndr_publication::S28Local::MAX_PRIVATE_GENERATIONS as u64
         {
             return Err(Error::Limit);
         }
@@ -1546,13 +1570,16 @@ impl OpenedJointHead {
             count: evidence.count(),
         });
         let record = ReplayRecord {
-            version: 3,
+            version: 4,
             context,
             wallet: self.expected_wallet,
             height: prefix.height(),
             engine_genesis_sha: prefix.engine_genesis_sha().map_err(|_| Error::Corrupt)?,
             chain_id: prefix.chain_id().to_string(),
             validators_hash: prefix.validators_hash().map_err(|_| Error::Corrupt)?,
+            current_powers: prefix.current_powers().to_vec(),
+            next_powers: prefix.next_powers().to_vec(),
+            next_validators_hash: prefix.next_validators_hash().map_err(|_| Error::Corrupt)?,
             consensus_hash: prefix.consensus_hash().map_err(|_| Error::Corrupt)?,
             block_version: prefix.block_version(),
             app_version: prefix.app_version(),
@@ -1619,7 +1646,6 @@ impl OpenedJointHead {
                 }
                 if replay.record.engine_genesis_sha != old.engine_genesis_sha
                     || replay.record.chain_id != old.chain_id
-                    || replay.record.validators_hash != old.validators_hash
                     || replay.record.consensus_hash != old.consensus_hash
                     || replay.record.block_version != old.block_version
                     || replay.record.app_version != old.app_version
@@ -1704,7 +1730,6 @@ impl OpenedJointHead {
             Selected::Joint(h, old) => {
                 if replay.record.engine_genesis_sha != old.engine_genesis_sha
                     || replay.record.chain_id != old.chain_id
-                    || replay.record.validators_hash != old.validators_hash
                     || replay.record.consensus_hash != old.consensus_hash
                     || replay.record.block_version != old.block_version
                     || replay.record.app_version != old.app_version
@@ -2393,13 +2418,16 @@ fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Sel
     }
     // Record loaded and validated from its exact immutable hash by open().
     let placeholder = ReplayRecord {
-        version: 3,
+        version: 4,
         context: context.clone(),
         wallet,
         height: 0,
         engine_genesis_sha: [0; 32],
         chain_id: String::new(),
         validators_hash: [0; 32],
+        current_powers: Vec::new(),
+        next_powers: Vec::new(),
+        next_validators_hash: [0; 32],
         consensus_hash: [0; 32],
         block_version: 0,
         app_version: 0,
@@ -2826,13 +2854,16 @@ mod tests {
         let objects = vec![format!("fixture-only-public-state-{height}").into_bytes()];
         let closure = closure(opened, &objects);
         let record = ReplayRecord {
-            version: 3,
+            version: 4,
             context: opened.expected_context.clone(),
             wallet: opened.expected_wallet,
             height,
             engine_genesis_sha: [6; 32],
             chain_id: "fixture-chain".into(),
             validators_hash: [7; 32],
+            current_powers: vec![10],
+            next_powers: vec![10],
+            next_validators_hash: [7; 32],
             consensus_hash: [8; 32],
             block_version: 11,
             app_version: 1,
@@ -3025,6 +3056,9 @@ mod tests {
         assert_eq!(prefix.engine_genesis_sha, [6; 32]);
         assert_eq!(prefix.chain_id, "fixture-chain");
         assert_eq!(prefix.validators_hash, [7; 32]);
+        assert_eq!(prefix.current_powers, vec![10]);
+        assert_eq!(prefix.next_powers, vec![10]);
+        assert_eq!(prefix.next_validators_hash, [7; 32]);
         assert_eq!(prefix.consensus_hash, [8; 32]);
         assert_eq!(prefix.block_version, 11);
         assert_eq!(prefix.app_version, 1);
@@ -3067,6 +3101,29 @@ mod tests {
             ),
             Err(Error::Codec)
         ));
+    }
+    #[test]
+    fn native_authority_vectors_are_current_bounded_and_not_legacy_data() {
+        let fixture = Fixture::new();
+        let opened = fixture.open().unwrap();
+        let record = replay(&opened, 3).record;
+        record.validate().unwrap();
+        for change in 0..5 {
+            let mut invalid = record.clone();
+            match change {
+                0 => invalid.version = 3,
+                1 => invalid.current_powers.clear(),
+                2 => invalid.next_powers.push(1),
+                3 => invalid.next_powers[0] = 0,
+                _ => invalid.current_powers[0] = u64::MAX,
+            }
+            assert_eq!(invalid.validate(), Err(Error::Codec));
+        }
+        let encoded = canonical(&record, MAX_RECORD).unwrap();
+        assert_eq!(
+            decode::<ReplayRecord>(&encoded, MAX_RECORD).unwrap(),
+            record
+        );
     }
     #[test]
     fn symlink_permissions_and_missing_established_identity_refused() {

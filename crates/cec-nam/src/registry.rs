@@ -116,7 +116,7 @@ impl Registry {
                     self.tokens.get(&asset).ok_or(Reject::Authorization)?,
                 )?;
             }
-            Kind::Transfer => {}
+            Kind::Transfer | Kind::DposClaim { .. } => {}
             _ => return Err(Reject::Authorization),
         }
         Ok(())
@@ -133,9 +133,16 @@ impl Registry {
         }
         self.check(candidate)?;
         let id = candidate.identity()?;
-        if matches!(candidate.body.kind, Kind::Mint { .. } | Kind::Burn { .. }) {
+        if matches!(
+            candidate.body.kind,
+            Kind::Mint { .. } | Kind::Burn { .. } | Kind::DposClaim { .. }
+        ) {
             let bytes = candidate.encode()?;
-            if proof.is_none_or(|p| p.bytes() != bytes) {
+            if proof.is_none_or(|p| {
+                p.bytes() != bytes
+                    || (matches!(candidate.body.kind, Kind::DposClaim { .. })
+                        && p.dpos_claim().is_none())
+            }) {
                 return Err(Reject::Proof);
             }
         }
@@ -177,7 +184,7 @@ impl Registry {
                 self.tokens.insert(asset, token);
                 Ok(id)
             }
-            Kind::Transfer => Ok(id),
+            Kind::Transfer | Kind::DposClaim { .. } => Ok(id),
             _ => Err(Reject::Authorization),
         }
     }
@@ -257,6 +264,12 @@ impl Registry {
     }
     pub fn native(&self) -> &NativeSupply {
         &self.native
+    }
+    /// Fixed protocol subsidy arithmetic. Only the common finalized-block reducer
+    /// supplies authority/idempotence and atomically allocates this issued value.
+    /// Transactions, including NativeReward, cannot invoke this through apply().
+    pub fn finalize_native_subsidy(&mut self) -> Result<u64> {
+        self.native.finalize_subsidy()
     }
     /// Current issuer/policy/counters. Both token policies require genuine note
     /// spending evidence plus current issuer authorization for burns. Issuer
@@ -453,5 +466,59 @@ mod live_tests {
             },
         );
         assert_eq!(registry.check(&overflow), Err(Reject::Overflow));
+    }
+}
+
+#[cfg(test)]
+mod native_subsidy_tests {
+    use super::*;
+    use crate::{note::FieldBytes, operation::Body};
+    use ed25519_dalek::SigningKey;
+    #[test]
+    fn finalized_subsidy_is_separate_from_owner_native_reward_admission() {
+        let mut registry = Registry {
+            context: Context {
+                bootstrap: [1; 32],
+                genesis: [2; 32],
+                proof: [3; 32],
+                policy: [4; 32],
+            },
+            admission_key: SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+            native: NativeSupply {
+                precision: 0,
+                genesis_issued: supply::GENESIS_CEC,
+                future_issued: 0,
+                burned: 0,
+                eligible_rewards: 0,
+            },
+            tokens: BTreeMap::new(),
+            registrations: BTreeMap::new(),
+        };
+        let before = registry.encode().unwrap();
+        let candidate = Candidate {
+            body: Body {
+                context: registry.context.clone(),
+                root: FieldBytes::from_field(pasta_curves::Fp::from(1)),
+                nullifiers: vec![],
+                outputs: vec![FieldBytes::from_field(pasta_curves::Fp::from(2))],
+                fee: 0,
+                kind: Kind::NativeReward {
+                    eligible_index: 0,
+                    amount: supply::REWARD_CEC,
+                },
+            },
+            proof: vec![1],
+            signature: None,
+        };
+        assert_eq!(registry.apply(&candidate, None), Err(Reject::Authorization));
+        assert_eq!(registry.encode().unwrap(), before);
+        assert_eq!(
+            registry.finalize_native_subsidy(),
+            Ok(supply::REWARD_CEC as u64)
+        );
+        assert_eq!(registry.native().eligible_rewards, 1);
+        assert_eq!(registry.native().future_issued, supply::REWARD_CEC);
+        assert!(registry.tokens().is_empty());
+        assert_eq!(registry.native().genesis_issued, supply::GENESIS_CEC);
     }
 }

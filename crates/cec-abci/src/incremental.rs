@@ -301,6 +301,13 @@ impl VerifiedIncremental {
         self.check_current()?;
         Ok(registry)
     }
+    /// Current checked staking state under the same protected selection lease.
+    pub fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>, ReplayError> {
+        self.check_current()?;
+        let state = self.ledger.staking().cloned();
+        self.check_current()?;
+        Ok(state)
+    }
     pub fn context(&self) -> Context {
         self.ledger.context()
     }
@@ -309,9 +316,7 @@ impl VerifiedIncremental {
     }
     /// Swap time is read from the authenticated selected native prefix.
     pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
-        self.ledger
-            .network_descriptor()
-            .swaps_enabled()
+        (self.ledger.network_descriptor().swaps_enabled() || self.ledger.staking().is_some())
             .then(|| self.prefix.consensus_time())
     }
     pub fn height(&self) -> u64 {
@@ -414,11 +419,9 @@ fn restore_public(
             != (cec_core::block_context::BlockContext {
                 engine_hash: Some(data.block_hash),
                 height: data.height,
-                time: genesis
-                    .ledger()
-                    .descriptor()
-                    .swaps_enabled()
-                    .then(|| prefix.consensus_time()),
+                time: (genesis.ledger().descriptor().swaps_enabled()
+                    || genesis.ledger().staking().is_some())
+                .then(|| prefix.consensus_time()),
             })
     {
         return Err(ReplayError::ProtectedState);
@@ -441,11 +444,9 @@ fn restore_public(
             || last.result_hash != data.result_hash
             || last.validator_hash != data.validators_hash
             || last.consensus_time
-                != genesis
-                    .ledger()
-                    .descriptor()
-                    .swaps_enabled()
-                    .then(|| prefix.consensus_time())
+                != (genesis.ledger().descriptor().swaps_enabled()
+                    || genesis.ledger().staking().is_some())
+                .then(|| prefix.consensus_time())
         {
             return Err(ReplayError::ProtectedState);
         }
@@ -695,9 +696,7 @@ impl CompletedReplay {
     }
     /// Swap time is read from the authenticated selected native prefix.
     pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
-        self.ledger
-            .network_descriptor()
-            .swaps_enabled()
+        (self.ledger.network_descriptor().swaps_enabled() || self.ledger.staking().is_some())
             .then(|| self.prefix.consensus_time())
     }
     pub fn height(&self) -> u64 {
@@ -846,12 +845,17 @@ fn complete(
             end_height,
             cancel.clone(),
             deadline,
-            |context, app_hash, entries| {
+            |context, app_hash, entries, native| {
                 crate::native::check_control(&cancel, deadline)?;
                 if app_hash != ledger.state_hash() {
                     return Err(ReplayError::Evidence);
                 }
-                let prepared = ledger.prepare_with_context(&crypto, context, entries);
+                observer::check_staking_authority(ledger.staking(), context.height, native)?;
+                let prepared = if ledger.staking().is_some() {
+                    ledger.prepare_with_native_context(&crypto, context, entries, native)
+                } else {
+                    ledger.prepare_with_context(&crypto, context, entries)
+                };
                 candidate_tree_work.record(ledger.last_candidate_tree_work())?;
                 let prepared = prepared.map_err(|source| ReplayError::PagedAttempt {
                     source,

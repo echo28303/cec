@@ -18,7 +18,8 @@ use zeroize::Zeroizing;
 const NAM_S07_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 const NAM_S08_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 const NAM_S08_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
-const ROOTS: [&str; 21] = [
+const DPOS_I5_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01";
+const ROOTS: [&str; 22] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -29,6 +30,7 @@ const ROOTS: [&str; 21] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
+    DPOS_I5_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -56,6 +58,7 @@ const S30_OPPOSITE_ROOT: &str =
 const S30_MISSING_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01";
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
+const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
 const TAG: &[u8] = b"PNDRS17A\x01";
 const S18_TAG: &[u8] = b"PNDRS17A\x02";
 // Explicit approved S25 codec selection, never an automatic retry/fallback.
@@ -81,6 +84,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         NAM_S07_ROOT,
         NAM_S08_ROOT,
         NAM_S08_SECOND_ROOT,
+        DPOS_I5_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -101,10 +105,14 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
     Ok(())
 }
 fn selected_s28_intent_profile(plain: &[u8]) -> Result<()> {
+    selected_local_intent_profile(plain, pndr_private::s28_capacity::S28Local::identity())
+}
+fn selected_local_intent_profile(plain: &[u8], expected: [u8; 32]) -> Result<()> {
+    let i5 = expected == pndr_private::s28_capacity::DposI5Local::identity();
+    need(i5 || expected == pndr_private::s28_capacity::S28Local::identity(), Error::Context)?;
+    let tag: &[u8] = if i5 { b"PNDRPUBI\x04" } else { b"PNDRPUBI\x03" };
     need(
-        plain.starts_with(b"PNDRPUBI\x03")
-            && plain.get(9..41)
-                == Some(pndr_private::s28_capacity::S28Local::identity().as_slice()),
+        plain.starts_with(tag) && plain.get(9..41) == Some(expected.as_slice()),
         Error::Context,
     )
 }
@@ -293,10 +301,17 @@ fn run(raw: &[u8]) -> Result<u8> {
             || tag == S25_J4_TAG
             || tag == S25_J5_TAG
             || tag == S25_J6_TAG
-            || tag == S28_LOCAL_TAG,
+            || tag == S28_LOCAL_TAG
+            || tag == DPOS_I5_TAG,
         Error::Encoding,
     )?;
-    let local = tag == S28_LOCAL_TAG;
+    let i5 = tag == DPOS_I5_TAG;
+    let local = tag == S28_LOCAL_TAG || i5;
+    let capacity = if i5 {
+        pndr_private::s28_capacity::DposI5Local::identity()
+    } else {
+        pndr_private::s28_capacity::S28Local::identity()
+    };
     let j4 = tag == S25_J4_TAG;
     let j5 = tag == S25_J5_TAG;
     let j6 = tag == S25_J6_TAG;
@@ -310,6 +325,9 @@ fn run(raw: &[u8]) -> Result<u8> {
     )?;
     let original_path = r.path()?;
     let backend_path = r.path()?;
+    if local {
+        need(i5 == original_path.starts_with(DPOS_I5_ROOT), Error::Context)?;
+    }
     if j4 || j5 || j6 {
         j4_scope(&[&original_path, &backend_path])?;
     }
@@ -359,11 +377,12 @@ fn run(raw: &[u8]) -> Result<u8> {
         }
         // Static signed profile/config authority only. Actual provider admission
         // independently enforces current time, funding and remaining capacity.
-        pndr_private::s28_grant::verify_s28_archive_authority(
+        pndr_private::s28_grant::verify_local_archive_authority(
             &original_bytes,
             &current_enrollment,
             &kit,
             [&config_a, &config_b],
+            capacity,
         )
         .map_err(|_| Error::Context)?;
     }
@@ -411,7 +430,11 @@ fn run(raw: &[u8]) -> Result<u8> {
                 },
             )?;
             if local {
-                selected_s28_intent_profile(&plain)?;
+                if i5 {
+                    selected_local_intent_profile(&plain, capacity)?;
+                } else {
+                    selected_s28_intent_profile(&plain)?;
+                }
             } else if s18 {
                 selected_intent_profile(&plain)?;
             }
@@ -440,7 +463,11 @@ fn run(raw: &[u8]) -> Result<u8> {
                 backend.open_owner_coordinator_packet(0, &cipher)?
             };
             if local {
-                selected_s28_intent_profile(&plain)?;
+                if i5 {
+                    selected_local_intent_profile(&plain, capacity)?;
+                } else {
+                    selected_s28_intent_profile(&plain)?;
+                }
             } else if s18 {
                 selected_intent_profile(&plain)?;
             }
@@ -699,6 +726,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn i5_shared_control_primitive_requires_distinct_plaintext_profile() {
+        let selected = pndr_private::s28_capacity::DposI5Local::identity();
+        let old = pndr_private::s28_capacity::S28Local::identity();
+        let mut plain = b"PNDRPUBI\x04".to_vec();
+        plain.extend(selected);
+        assert!(selected_local_intent_profile(&plain, selected).is_ok());
+        assert!(selected_s28_intent_profile(&plain).is_err());
+        assert!(selected_local_intent_profile(&plain, old).is_err());
+        plain[8] = 3;
+        assert!(selected_local_intent_profile(&plain, selected).is_err());
+        plain[9..41].copy_from_slice(&old);
+        assert!(selected_s28_intent_profile(&plain).is_ok());
+        assert!(selected_local_intent_profile(&plain, selected).is_err());
+    }
+
     #[test]
     fn s18_selected_intent_rejects_legacy_unknown_and_truncated_profiles() {
         let mut plain = b"PNDRPUBI\x02".to_vec();

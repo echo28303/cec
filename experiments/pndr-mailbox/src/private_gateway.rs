@@ -170,7 +170,7 @@ impl Config {
         out.push(match self.capacity {
             v::wire::Capacity::Legacy => 0,
             v::wire::Capacity::S18LabV1 => 1,
-            v::wire::Capacity::S28LocalV1 => return Err(Error::Configuration),
+            v::wire::Capacity::S28LocalV1 | v::wire::Capacity::DposI5LocalV1 => return Err(Error::Configuration),
         });
         for duration in [
             self.handshake_timeout,
@@ -284,7 +284,7 @@ impl Config {
         Ok((checked.not_before, checked.expires_at))
     }
     fn checked(&self) -> Result<Checked> {
-        if self.capacity == v::wire::Capacity::S28LocalV1
+        if self.capacity.is_extended_local()
             || self.policy != routes::Policy::PrivateTorV1
             || !path_syntax(&self.socks_socket)
             || !path_syntax(&self.listen_socket)

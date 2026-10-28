@@ -124,7 +124,7 @@ pub(super) fn native_inventory(
     l::need(
         !statements.is_empty()
             && statements.len()
-                <= if pair.capacity == w::Capacity::S28LocalV1 {
+                <= if pair.capacity.is_extended_local() {
                     w::S28Local::MAX_PUBLICATIONS
                 } else {
                     64
@@ -225,7 +225,7 @@ fn native_inventory_entries(
         let mut archive = [false; 2];
         for domain in 0..2 {
             let closure = &statement.closure[domain];
-            let capsule = if current.capacity == w::Capacity::S28LocalV1 {
+            let capsule = if current.capacity.is_extended_local() {
                 object(domain, &closure.root)?.starts_with(b"PNDRS12R\x28")
             } else {
                 native_capsule(object(domain, &closure.root)?, version)?
@@ -696,14 +696,16 @@ pub(super) fn restore_inventory(driver: &mut Driver) -> Result<()> {
 }
 pub(super) fn restore_current_startup_inventory(driver: &mut Driver) -> Result<()> {
     l::need(
-        driver.sender.pair.capacity == w::Capacity::S28LocalV1
+        driver.sender.pair.capacity.is_extended_local()
+            && driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
             && l::is_s28_capacity_path(&driver.sender.work),
     )?;
     restore_inventory_mode(driver, true, true)
 }
 pub(super) fn restore_current_complete_inventory(driver: &mut Driver) -> Result<()> {
     l::need(
-        driver.sender.pair.capacity == w::Capacity::S28LocalV1
+        driver.sender.pair.capacity.is_extended_local()
+            && driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
             && l::is_s28_capacity_path(&driver.sender.work),
     )?;
     restore_inventory_mode(driver, false, true)
@@ -864,7 +866,7 @@ pub(super) fn key_upload_body(
     receive: Option<&[u8]>,
     change: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let expanded = capacity == w::Capacity::S28LocalV1;
+    let expanded = capacity.is_extended_local();
     let count = u8::from(receive.is_some()) + u8::from(change.is_some());
     let mut objects = if expanded {
         let mut bytes = b"PNDRS28UP\x01".to_vec();
@@ -959,7 +961,7 @@ pub(super) fn protect_keys(
     let quarantined = driver.startup_pending.is_some();
     if quarantined {
         l::need(
-            driver.sender.pair.capacity == w::Capacity::S28LocalV1
+            driver.sender.pair.capacity.is_extended_local()
                 && l::is_s28_capacity_path(&driver.sender.work),
         )?;
     } else {

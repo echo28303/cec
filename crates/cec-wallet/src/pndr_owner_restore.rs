@@ -285,7 +285,7 @@ fn discover(endpoint: &Path, pair: &Pair) -> Result<Discovery> {
 }
 fn decode_discovery(raw: &[u8], pair: &Pair) -> Result<Discovery> {
     let mut r = Reader { raw, at: 0 };
-    if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+    if pair.capacity.is_extended_local() {
         if r.take(10)? != b"PNDRS19RD\x03" || r.take(32)? != pair.capacity.identity() {
             return Err(WalletError::Artifact);
         }
@@ -293,7 +293,7 @@ fn decode_discovery(raw: &[u8], pair: &Pair) -> Result<Discovery> {
         return Err(WalletError::Artifact);
     }
     let current = committed(r.blob(pair.capacity.max_body())?, pair)?;
-    let n = if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+    let n = if pair.capacity.is_extended_local() {
         usize::from(u16::from_be_bytes(
             r.take(2)?.try_into().map_err(|_| WalletError::Artifact)?,
         ))
@@ -309,7 +309,7 @@ fn decode_discovery(raw: &[u8], pair: &Pair) -> Result<Discovery> {
     }
     let mut providers: [Objects; 2] = [Vec::new(), Vec::new()];
     for objects in &mut providers {
-        let n = if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+        let n = if pair.capacity.is_extended_local() {
             usize::from(u16::from_be_bytes(
                 r.take(2)?.try_into().map_err(|_| WalletError::Artifact)?,
             ))
@@ -437,6 +437,19 @@ pub fn resume(request: OwnerRestoreRequest) -> Result<OwnerRestoreReport> {
 fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<OwnerRestoreReport> {
     // Finite invocation watchdog only; signed service horizons and original
     // financial clocks remain independently checked throughout restoration.
+    if matches!(request.archive_codec, ArchiveCodecSettings::DposI5LocalV1) {
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+        );
+        if !request.destination.starts_with(root)
+            || request.destination == root
+            || !["p", "q", "r"]
+                .iter()
+                .any(|role| request.coordinator == root.join(role).join("c.sock"))
+        {
+            return Err(WalletError::Network);
+        }
+    }
     if request.timeout_seconds == 0 || request.timeout_seconds > 7200 {
         return Err(WalletError::Limit);
     }
@@ -487,15 +500,17 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
         // a caller cannot substitute a current keyring or a replacement factor.
         same_original_inputs(&imported.path, &inputs)?;
     }
-    let history_source: OriginalHistorySource =
-        serde_json::from_slice(&read(&imported.path.join("history-trust"), 4096)?)
-            .map_err(|_| WalletError::Artifact)?;
-    if history_source.schema != HISTORY_SOURCE_SCHEMA
-        || !history_source.address.ip().is_loopback()
-        || history_source.address.port() == 0
-    {
-        return Err(WalletError::RecoveryGuarded);
+    let current_history = CurrentHistorySourceV2::decode(
+        &read(
+            &imported.path.join("history-trust"),
+            MAX_HISTORY_SOURCE_BYTES,
+        )?,
+        &original.0,
+    )?;
+    if !matches!(request.archive_codec, ArchiveCodecSettings::DposI5LocalV1) {
+        return Err(WalletError::Network);
     }
+    let history_source = &current_history.source;
     let engine_hash: [u8; 32] = hex::decode(&history_source.engine_genesis_sha256_hex)
         .map_err(|_| WalletError::Artifact)?
         .try_into()
@@ -516,38 +531,29 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
         "HISTORY_HELPER_PIN",
         PinnedArchiveWorker::pin(&request.history_helper.path, request.history_helper.sha256),
     )?;
+    // Original protected pins alone appoint initialization trust. Freshly
+    // deriving compiled material does not authorize a changed proof profile.
+    let artifacts =
+        Arc::new(cec_nam::proof::Artifacts::derive().map_err(|_| WalletError::Artifact)?);
+    let trust = current_history.initialization_trust()?;
+    if artifacts.identity() != trust.genesis.proof {
+        return Err(WalletError::Network);
+    }
+    let authorization = current_history.authorization()?;
     let genesis = Arc::new(guarded(
-        ApplicationGenesis::load_pndr_evaluation_with_cancel(
+        ApplicationGenesis::load_dpos_i5_local_with_cancel(
             &request.history_helper.path,
             &engine_path,
             engine_hash,
             original.0[32..64]
                 .try_into()
                 .map_err(|_| WalletError::Artifact)?,
-            cec_crypto::ProfileArtifacts::embedded(),
+            artifacts,
+            &trust,
+            &authorization,
             Arc::new(AtomicBool::new(false)),
             deadline,
-        )
-        .inspect_err(|error| {
-            use cec_abci::genesis::BootstrapError;
-            match error {
-                BootstrapError::Native(class) => {
-                    eprintln!("PNDR_OWNER_RESTORE stage=GENESIS class={class}");
-                }
-                BootstrapError::Wrapper(_) => {
-                    eprintln!("PNDR_OWNER_RESTORE stage=GENESIS class=WRAPPER");
-                }
-                BootstrapError::Ledger(_) => {
-                    eprintln!("PNDR_OWNER_RESTORE stage=GENESIS class=LEDGER");
-                }
-                BootstrapError::Crypto(_) => {
-                    eprintln!("PNDR_OWNER_RESTORE stage=GENESIS class=CRYPTO");
-                }
-                BootstrapError::Contract => {
-                    eprintln!("PNDR_OWNER_RESTORE stage=GENESIS class=CONTRACT");
-                }
-            }
-        }),
+        ),
     )?);
     let context = genesis.ledger().context();
     if original.0[..32] != context.network
@@ -743,6 +749,20 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
         {
             return Err(WalletError::JournalRollback);
         }
+        if pair.capacity == cec_core::pndr_publication::Capacity::DposI5LocalV1
+            && selected.is_none()
+        {
+            let saved = committed(
+                &read(
+                    &request.destination.join("same-pair-fence"),
+                    pair.capacity.max_body(),
+                )?,
+                &pair,
+            )?;
+            if saved.statement() != current {
+                return Err(WalletError::JournalRollback);
+            }
+        }
         let native = authority(
             &request,
             selected_pair.clone(),
@@ -867,6 +887,11 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
             {
                 return Err(WalletError::JournalRollback);
             }
+        }
+        if pair.capacity == cec_core::pndr_publication::Capacity::DposI5LocalV1
+            && selected.is_none()
+        {
+            retain_exact(&request.destination.join("same-pair-fence"), &raw)?;
         }
         let native = authority(
             &request,
@@ -1107,7 +1132,7 @@ mod tests {
             history.push(transaction);
             parent = head;
         }
-        let expanded = capacity == w::Capacity::S28LocalV1;
+        let expanded = capacity.is_extended_local();
         let mut out = if expanded {
             let mut out = b"PNDRS19RD\x03".to_vec();
             out.extend(capacity.identity());
@@ -1167,6 +1192,25 @@ mod tests {
         let mut corrupt_signature = raw;
         corrupt_signature[count_offset - 1] ^= 1;
         assert!(decode_discovery(&corrupt_signature, &pair).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn i5_discovery_requires_its_independent_signed_capacity_identity() -> Result<()> {
+        use cec_core::pndr_publication::Capacity;
+        let (pair, raw, offset) = signed_discovery(Capacity::DposI5LocalV1, 2)?;
+        assert_eq!(decode_discovery(&raw, &pair)?.history.len(), 2);
+        let mut mixed = raw.clone();
+        mixed[10..42].copy_from_slice(&Capacity::S28LocalV1.identity());
+        assert!(decode_discovery(&mixed, &pair).is_err());
+        let mut missing = raw.clone();
+        missing.drain(10..42);
+        assert!(decode_discovery(&missing, &pair).is_err());
+        let mut excessive = raw.clone();
+        excessive[offset..offset + 2]
+            .copy_from_slice(&((pair.capacity.max_transactions() + 1) as u16).to_be_bytes());
+        assert!(decode_discovery(&excessive, &pair).is_err());
+        assert!(decode_discovery(&raw[..raw.len() - 1], &pair).is_err());
         Ok(())
     }
 
@@ -1252,5 +1296,181 @@ mod tests {
             at: 0,
         };
         assert!(r.blob(65536).is_err());
+    }
+}
+
+/// Independently selected current I5 initialization trust saved BEFORE the first
+/// original kit export. Public bytes appoint no authority unless authenticated
+/// as that original kit's HistoryTrust file and checked against its original card.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentHistorySourceV2 {
+    pub schema: String,
+    pub profile: String,
+    pub source: OriginalHistorySource,
+    pub genesis_artifact_hex: String,
+    pub proof_hex: String,
+    pub policy_hex: String,
+    pub descriptor_hex: String,
+    pub local_authorization_b64: String,
+}
+pub const CURRENT_HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-current-history-source-v2";
+pub const MAX_HISTORY_SOURCE_BYTES: usize = 262144;
+fn original_pin(value: &str) -> Result<[u8; 32]> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(WalletError::Artifact);
+    }
+    let pin: [u8; 32] = hex::decode(value)
+        .map_err(|_| WalletError::Artifact)?
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
+    if pin == [0; 32] {
+        return Err(WalletError::Artifact);
+    }
+    Ok(pin)
+}
+impl CurrentHistorySourceV2 {
+    pub fn decode(raw: &[u8], original: &[u8; 160]) -> Result<Self> {
+        if raw.len() > MAX_HISTORY_SOURCE_BYTES {
+            return Err(WalletError::Limit);
+        }
+        let value: Self = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        value.validate(original)?;
+        Ok(value)
+    }
+    pub fn initialization_trust(&self) -> Result<cec_ledger::InitializationTrust> {
+        Ok(cec_ledger::InitializationTrust {
+            genesis: cec_nam::genesis::Trust {
+                artifact: original_pin(&self.genesis_artifact_hex)?,
+                proof: original_pin(&self.proof_hex)?,
+                policy: original_pin(&self.policy_hex)?,
+            },
+            descriptor: original_pin(&self.descriptor_hex)?,
+        })
+    }
+    pub fn authorization(&self) -> Result<Vec<u8>> {
+        let bytes = cec_api::decode(&self.local_authorization_b64, MAX_HISTORY_SOURCE_BYTES)
+            .map_err(|_| WalletError::Artifact)?;
+        if cec_api::encode(&bytes) != self.local_authorization_b64 {
+            return Err(WalletError::Artifact);
+        }
+        cec_core::cj::parse(&bytes, MAX_HISTORY_SOURCE_BYTES).map_err(|_| WalletError::Artifact)?;
+        Ok(bytes)
+    }
+    fn validate(&self, original: &[u8; 160]) -> Result<()> {
+        if self.schema != CURRENT_HISTORY_SOURCE_SCHEMA
+            || self.profile != "dpos-i5-local-v1"
+            || self.source.schema != HISTORY_SOURCE_SCHEMA
+            || !self.source.address.ip().is_loopback()
+            || self.source.address.port() == 0
+        {
+            return Err(WalletError::Network);
+        }
+        let trust = self.initialization_trust()?;
+        let engine = original_pin(&self.source.engine_genesis_sha256_hex)?;
+        if trust.genesis.proof.as_slice() != &original[64..96] {
+            return Err(WalletError::Network);
+        }
+        let authorization = self.authorization()?;
+        let permit = cec_core::cj::parse(&authorization, MAX_HISTORY_SOURCE_BYTES)
+            .map_err(|_| WalletError::Artifact)?;
+        if permit["schema_version"] != "cec-dpos-i5-local-network-authorization-v1"
+            || permit["nodes"]
+                .as_array()
+                .is_none_or(|nodes| nodes.len() != 1)
+        {
+            return Err(WalletError::Network);
+        }
+        for (field, expected) in [
+            ("network_id_hex", original[..32].try_into().unwrap()),
+            ("config_hash_hex", original[32..64].try_into().unwrap()),
+            ("genesis_hash_hex", original[96..128].try_into().unwrap()),
+            ("engine_genesis_sha256_hex", engine),
+            ("proof_profile_id_hex", trust.genesis.proof),
+            ("genesis_artifact_hex", trust.genesis.artifact),
+            ("resource_policy_id_hex", trust.genesis.policy),
+            ("descriptor_id_hex", trust.descriptor),
+        ] {
+            if original_pin(permit[field].as_str().ok_or(WalletError::Artifact)?)? != expected {
+                return Err(WalletError::Network);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod original_i5_history_tests {
+    use super::*;
+    fn fixture() -> (CurrentHistorySourceV2, [u8; 160]) {
+        let mut original = [0; 160];
+        for (index, part) in original.chunks_mut(32).enumerate() {
+            part.fill(index as u8 + 1);
+        }
+        let permit = serde_json::json!({"schema_version":"cec-dpos-i5-local-network-authorization-v1","nodes":[{}],"network_id_hex":hex::encode([1;32]),"config_hash_hex":hex::encode([2;32]),"genesis_hash_hex":hex::encode([4;32]),"engine_genesis_sha256_hex":hex::encode([6;32]),"proof_profile_id_hex":hex::encode([3;32]),"genesis_artifact_hex":hex::encode([7;32]),"resource_policy_id_hex":hex::encode([8;32]),"descriptor_id_hex":hex::encode([9;32])});
+        (
+            CurrentHistorySourceV2 {
+                schema: CURRENT_HISTORY_SOURCE_SCHEMA.into(),
+                profile: "dpos-i5-local-v1".into(),
+                source: OriginalHistorySource {
+                    schema: HISTORY_SOURCE_SCHEMA.into(),
+                    engine_genesis_sha256_hex: hex::encode([6; 32]),
+                    address: "127.0.0.1:1234".parse().unwrap(),
+                },
+                genesis_artifact_hex: hex::encode([7; 32]),
+                proof_hex: hex::encode([3; 32]),
+                policy_hex: hex::encode([8; 32]),
+                descriptor_hex: hex::encode([9; 32]),
+                local_authorization_b64: cec_api::encode(&cec_core::cj::encode(&permit).unwrap()),
+            },
+            original,
+        )
+    }
+    #[test]
+    fn original_current_trust_requires_all_independent_pins_and_exact_permit() {
+        let (value, original) = fixture();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(CurrentHistorySourceV2::decode(&bytes, &original).is_ok());
+        for field in [
+            "genesis_artifact_hex",
+            "proof_hex",
+            "policy_hex",
+            "descriptor_hex",
+            "local_authorization_b64",
+        ] {
+            let mut bad: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(
+                CurrentHistorySourceV2::decode(&serde_json::to_vec(&bad).unwrap(), &original)
+                    .is_err()
+            );
+        }
+        for field in [
+            "genesis_artifact_hex",
+            "proof_hex",
+            "policy_hex",
+            "descriptor_hex",
+        ] {
+            let mut bad: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            bad[field] = hex::encode([99; 32]).into();
+            assert!(
+                CurrentHistorySourceV2::decode(&serde_json::to_vec(&bad).unwrap(), &original)
+                    .is_err()
+            );
+        }
+        let mut wrong = original;
+        wrong[0] ^= 1;
+        assert!(CurrentHistorySourceV2::decode(&bytes, &wrong).is_err());
+        let mut bad = value;
+        bad.profile = "nam-v1".into();
+        assert!(
+            CurrentHistorySourceV2::decode(&serde_json::to_vec(&bad).unwrap(), &original).is_err()
+        );
+        let old = serde_json::to_vec(&bad.source).unwrap();
+        assert!(CurrentHistorySourceV2::decode(&old, &original).is_err());
     }
 }

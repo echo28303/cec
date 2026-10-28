@@ -1,8 +1,8 @@
 //! Explicit isolated local-network authority. Never part of descriptor bytes,
 //! consensus hashes or public replay state; reconstructed against verified
 //! genesis at each startup. Compilation and caller assertions grant no permit.
-use crate::{Ledger, LedgerError, Result, descriptor};
-use cec_core::{Id, cj};
+use crate::{descriptor, Ledger, LedgerError, Result};
+use cec_core::{cj, Id};
 use serde_json::Value;
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, sync::Arc};
 
@@ -28,10 +28,30 @@ fn endpoint(value: &Value) -> Result<SocketAddr> {
 }
 
 impl Ledger {
+    /// Separate owner-bound I5 local authority. An ordinary NAM permit cannot enter here.
+    pub fn authorize_dpos_i5_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
+        if !self.descriptor().dpos_enabled() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Install a checked, non-serializable permit on a freshly verified genesis
     /// ledger. Reopened writers receive this genesis ledger and replay their
     /// complete original signing history; they never reset history to opt in.
     pub fn authorize_pndr_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
+        if self.descriptor().dpos_enabled() {
+            return Err(LedgerError::Descriptor);
+        }
         let authorization = LocalPndrAuthorization::verify(
             raw,
             self.descriptor(),
@@ -72,13 +92,22 @@ impl LocalPndrAuthorization {
             ],
         )?;
         let run_id = descriptor::text(&m["run_id"])?;
-        if m["schema_version"] != "cec-nam-local-network-authorization-v1"
+        let correct_schema = if descriptor.dpos_enabled() {
+            m["schema_version"] == "cec-dpos-i5-local-network-authorization-v1"
+        } else {
+            m["schema_version"] == "cec-nam-local-network-authorization-v1"
+        };
+        if !correct_schema
             || run_id.len() != 32
             || !run_id
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || height != 0
-            || !matches!(descriptor.members().len(), 4 | 9)
+            || if descriptor.dpos_enabled() {
+                descriptor.members().len() != 1 || !descriptor.nam_genesis().partition().is_dpos()
+            } else {
+                !matches!(descriptor.members().len(), 4 | 9)
+            }
             || descriptor.recovery_enabled()
             || descriptor.recovery_v2_enabled()
             || descriptor.swaps_enabled()
@@ -386,16 +415,14 @@ mod binding_tests {
             assert!(descriptor.network_admission_allowed());
             // Neither the bytes nor an unrelated parser acquire the in-memory permit.
             assert_eq!(descriptor.bytes(), bytes);
-            assert!(
-                !crate::NetworkDescriptor::parse_nam(
-                    &bytes,
-                    descriptor.nam_genesis(),
-                    descriptor.nam_artifacts(),
-                    crate::descriptor_digest(&bytes)
-                )
-                .unwrap()
-                .network_admission_allowed()
-            );
+            assert!(!crate::NetworkDescriptor::parse_nam(
+                &bytes,
+                descriptor.nam_genesis(),
+                descriptor.nam_artifacts(),
+                crate::descriptor_digest(&bytes)
+            )
+            .unwrap()
+            .network_admission_allowed());
             assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
         }
     }

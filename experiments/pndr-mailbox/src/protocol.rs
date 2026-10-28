@@ -91,6 +91,7 @@ impl ServiceSigner {
             Capacity::Legacy => b"PNDRS09C\x01".to_vec(),
             Capacity::S18LabV1 => b"PNDRS09C\x02".to_vec(),
             Capacity::S28LocalV1 => b"PNDRS09C\x03".to_vec(),
+            Capacity::DposI5LocalV1 => b"PNDRS09C\x04".to_vec(),
         });
         raw.extend_from_slice(&self.pin.network);
         raw.extend_from_slice(&self.pin.service);
@@ -141,7 +142,7 @@ impl Grant {
             (Capacity::Legacy, _) => (64, 1048576),
             (Capacity::S18LabV1, 1) => (128, 8 * 1048576),
             (Capacity::S18LabV1, 2) => (256, 17 * 1048576),
-            (Capacity::S28LocalV1, 1 | 2) => (
+            (Capacity::S28LocalV1 | Capacity::DposI5LocalV1, 1 | 2) => (
                 super::publication::wire::S28Local::NAMESPACE_OBJECTS,
                 super::publication::wire::S28Local::NAMESPACE_BYTES,
             ),
@@ -192,6 +193,7 @@ impl Capability {
             b"PNDRS09C\x01" => Capacity::Legacy,
             b"PNDRS09C\x02" => Capacity::S18LabV1,
             b"PNDRS09C\x03" => Capacity::S28LocalV1,
+            b"PNDRS09C\x04" => Capacity::DposI5LocalV1,
             _ => return Err(Error::Denied),
         };
         if raw[9..41] != pin.network || raw[41..73] != pin.service {
@@ -773,6 +775,27 @@ mod capacity_tests {
     }
 
     #[test]
+    fn i5_signed_capability_cannot_be_used_as_s28_or_mixed_in_a_batch() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
+        let mut selected = grant(Capacity::DposI5LocalV1);
+        selected.right = 2;
+        let cap = signer.capability(selected.clone()).unwrap();
+        assert_eq!(&cap.bytes()[..9], b"PNDRS09C\x04");
+        assert!(Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::DposI5LocalV1).is_ok());
+        assert!(Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::S28LocalV1).is_err());
+        let first = request(2, &cap, [1; 32], [2; 32], &[]).unwrap();
+        let wire = get_batch_request(&[first.clone()]).unwrap();
+        let header: [u8; GET_BATCH_FIXED] = wire[4..4 + GET_BATCH_FIXED].try_into().unwrap();
+        assert_eq!(parse_get_batch_header(wire.len() - 4, &header).unwrap(), (Capacity::DposI5LocalV1, 1));
+        let mut old = selected;
+        old.capacity = Capacity::S28LocalV1;
+        let old = signer.capability(old).unwrap();
+        let foreign = request(2, &old, [3; 32], [4; 32], &[]).unwrap();
+        assert!(get_batch_request(&[first, foreign]).is_err());
+    }
+
+    #[test]
     fn signed_s28_namespace_envelope_uses_current_shared_limits() {
         use super::super::{publication::wire::S28Local, store::Limits};
         let metrics = Arc::new(Metrics::default());
@@ -908,6 +931,12 @@ pub fn get_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<Ve
     if requests.is_empty() || requests.len() > GET_BATCH_MAX_COUNT {
         return Err(Error::Invalid);
     }
+    let capability_tag = requests[0].get(14..23).ok_or(Error::Invalid)?;
+    let capacity = match capability_tag {
+        b"PNDRS09C\x03" => Capacity::S28LocalV1,
+        b"PNDRS09C\x04" => Capacity::DposI5LocalV1,
+        _ => return Err(Error::Invalid),
+    };
     let length = GET_BATCH_FIXED
         .checked_add(
             requests
@@ -916,7 +945,7 @@ pub fn get_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<Ve
                 .ok_or(Error::Invalid)?,
         )
         .ok_or(Error::Invalid)?;
-    if length > Capacity::S28LocalV1.max_body() {
+    if length > capacity.max_body() {
         return Err(Error::Invalid);
     }
     let mut objects = std::collections::BTreeSet::new();
@@ -926,7 +955,7 @@ pub fn get_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<Ve
                 != REQUEST_FIXED
             || &request[4..13] != b"PNDRS09Q\x01"
             || request[13] != 2
-            || &request[14..23] != b"PNDRS09C\x03"
+            || &request[14..23] != capability_tag
             || request[304..308] != [0; 4]
             || !objects.insert(request[272..304].to_vec())
         {
@@ -936,7 +965,7 @@ pub fn get_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<Ve
     let mut out = Zeroizing::new(Vec::with_capacity(length + 4));
     out.extend((length as u32).to_be_bytes());
     out.extend(b"PNDRS28Q\x01");
-    out.extend(Capacity::S28LocalV1.identity());
+    out.extend(capacity.identity());
     out.extend((requests.len() as u16).to_be_bytes());
     for request in requests {
         out.extend_from_slice(&request[4..]);
@@ -946,18 +975,21 @@ pub fn get_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<Ve
 pub(crate) fn parse_get_batch_header(
     declared: usize,
     raw: &[u8; GET_BATCH_FIXED],
-) -> Result<usize> {
+) -> Result<(Capacity, usize)> {
+    let capacity = [Capacity::S28LocalV1, Capacity::DposI5LocalV1]
+        .into_iter()
+        .find(|capacity| raw[9..41] == capacity.identity())
+        .ok_or(Error::Invalid)?;
     let count = u16::from_be_bytes(raw[41..43].try_into().map_err(|_| Error::Invalid)?) as usize;
     if &raw[..9] != b"PNDRS28Q\x01"
-        || raw[9..41] != Capacity::S28LocalV1.identity()
         || !(1..=GET_BATCH_MAX_COUNT).contains(&count)
-        || declared > Capacity::S28LocalV1.max_body()
+        || declared > capacity.max_body()
         || GET_BATCH_FIXED.checked_add(count.checked_mul(REQUEST_FIXED).ok_or(Error::Invalid)?)
             != Some(declared)
     {
         return Err(Error::Invalid);
     }
-    Ok(count)
+    Ok((capacity, count))
 }
 pub(crate) fn get_batch_response(
     requests: &[Header],

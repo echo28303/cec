@@ -534,8 +534,9 @@ fn authenticate_own_receive_original(
     own_enrollment: &[u8],
 ) -> Result<()> {
     let run = l::current_local_root(root).ok_or(Error::Denied)?;
+    let capacity = current_local::capacity(&run);
     l::need(
-        l::is_current_nam_root(&run)
+        l::is_current_local_owner_root(&run)
             && ["p", "q", "r"]
                 .iter()
                 .any(|role| root.as_os_str() == run.join(role).as_os_str())
@@ -543,7 +544,7 @@ fn authenticate_own_receive_original(
     )?;
     // Independent original archive authority anchors this owner's sender Pair,
     // both provider identities, original context and failure-domain references.
-    pndr_mailbox::pndr_s28_grant::verify_s28_endpoint_files(&root.join("c.sock"))
+    pndr_mailbox::pndr_s28_grant::verify_local_endpoint_files(&root.join("c.sock"), capacity.identity())
         .map_err(|_| Error::Denied)?;
     let anchored = l::read(&root.join("enrollment"), 16384)?;
     let mut original = l::Cursor::new(&anchored);
@@ -551,11 +552,11 @@ fn authenticate_own_receive_original(
     let sender_bytes = original.blob(4096)?;
     let sender = checked(w::Pair::parse_for_capacity(
         sender_bytes,
-        w::Capacity::S28LocalV1,
+        capacity,
     ))?;
     checked(w::Pair::parse_for_capacity(
         original.blob(4096)?,
-        w::Capacity::S28LocalV1,
+        capacity,
     ))?;
     let mut sender_references = Vec::new();
     for _ in 0..2 {
@@ -569,7 +570,7 @@ fn authenticate_own_receive_original(
     l::need(own.blob(4096)? == sender_bytes)?;
     let receiving = checked(w::Pair::parse_for_capacity(
         own.blob(4096)?,
-        w::Capacity::S28LocalV1,
+        capacity,
     ))?;
     l::need(receiving.original == sender.original)?;
     let metrics = Metrics::default();
@@ -591,7 +592,7 @@ fn authenticate_own_receive_original(
                 && *e.pin().network() == sender.original[..32]
                 && *e.pin().service() == provider.service
                 && *e.pin().public_key() == provider.key
-                && e.read().grant().capacity == w::Capacity::S28LocalV1
+                && e.read().grant().capacity == capacity
                 && e.generation() == 1
                 && receive_reference.0[3] == sender_reference.0[3]
                 && namespaces.insert(*e.namespace())
@@ -624,6 +625,7 @@ fn authenticate_own_receive_original(
 // after the maintained endpoint's complete original grant/configuration proof.
 fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
     let root = kit.parent().ok_or(Error::Denied)?;
+    let capacity = current_local::capacity(root);
     if kit.file_name().is_some_and(|n| n == "own-receive-original") {
         let own = l::read(&root.join("own-receive-enrollment"), 16384)?;
         return authenticate_own_receive_original(root, scopes, &own);
@@ -635,7 +637,7 @@ fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Re
     } else {
         return Err(Error::Denied);
     };
-    pndr_mailbox::pndr_s28_grant::verify_s28_endpoint_files(&root.join("c.sock"))
+    pndr_mailbox::pndr_s28_grant::verify_local_endpoint_files(&root.join("c.sock"), capacity.identity())
         .map_err(|_| Error::Denied)?;
     let raw = l::read(&root.join("enrollment"), 16384)?;
     let mut r = l::Cursor::new(&raw);
@@ -643,7 +645,7 @@ fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Re
     for _ in 0..2 {
         checked(w::Pair::parse_for_capacity(
             r.blob(4096)?,
-            w::Capacity::S28LocalV1,
+            capacity,
         ))?;
     }
     l::need(scopes.len() == 2)?;
@@ -672,7 +674,7 @@ fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Re
 }
 fn original_domain_count(capacity: w::Capacity, count: usize) -> Result<Vec<u8>> {
     l::need(count <= capacity.max_members())?;
-    if capacity == w::Capacity::S28LocalV1 {
+    if capacity.is_extended_local() {
         Ok(u16::try_from(count)
             .map_err(|_| Error::Invalid)?
             .to_be_bytes()
@@ -682,7 +684,7 @@ fn original_domain_count(capacity: w::Capacity, count: usize) -> Result<Vec<u8>>
     }
 }
 fn original_response_tag(capacity: w::Capacity) -> &'static [u8] {
-    if capacity == w::Capacity::S28LocalV1 {
+    if capacity.is_extended_local() {
         b"PNDRS17RD\x02"
     } else {
         b"PNDRS17RD\x01"
@@ -700,7 +702,7 @@ fn retrieve_original_domain(
         None => catalog(&scope.endpoint, e, &m)?,
     };
     l::need(prefix.objects().len() <= selected.max_members())?;
-    let expanded = selected == w::Capacity::S28LocalV1;
+    let expanded = selected.is_extended_local();
     if expanded {
         let grant = e.read().grant();
         let bytes = prefix.objects().iter().try_fold(0u64, |sum, r| {
@@ -760,7 +762,7 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     r.end()?;
     let raw = l::read(&kit, 4096)?;
     let (capacity, scopes) = parse_original_scopes(&raw)?;
-    if capacity == w::Capacity::S28LocalV1 {
+    if capacity.is_extended_local() {
         authenticate_current_original(&kit, &scopes)?;
     }
     let deadline =
@@ -768,7 +770,7 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     let domains = original_domains(deadline, |domain| {
         retrieve_original_domain(&scopes[domain], deadline)
     })?;
-    let limit = if capacity == w::Capacity::S28LocalV1 {
+    let limit = if capacity.is_extended_local() {
         w::S28Local::MAX_INVENTORY_BYTES
     } else {
         10 + 2 * (1 + capacity.max_members() * (140 + 4 + 65536))

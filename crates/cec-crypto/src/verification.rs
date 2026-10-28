@@ -35,7 +35,10 @@ impl<const N: usize> RootMembership for [[u8; 32]; N] {
 }
 
 /// Observations count actual calls separately from cached evidence reuse.
-const ACTIVE_ENTRY_BYTES: usize = 2 * cec_nam::operation::MAX_CANDIDATE + 1024;
+// Includes canonical claim statement storage in both Body and opaque checked
+// evidence, bounded metadata/exposure vectors and existing key bookkeeping.
+const ENTRY_OVERHEAD_BYTES: usize = 4096;
+const ACTIVE_ENTRY_BYTES: usize = 2 * cec_nam::operation::MAX_CANDIDATE + ENTRY_OVERHEAD_BYTES;
 // A conservative reservation includes a completed shared flight result even
 // if its cache entry is evicted before the follower wakes. It is a charge, not
 // a claim that every waiter owns a separate payment allocation.
@@ -148,7 +151,7 @@ enum EvidenceBinding {
     },
 }
 // Preserve the existing inline legacy token and its cheap Arc-backed clones.
-// The shared entry charge already reserves 1024 bytes for keys/bookkeeping;
+// The shared entry charge already reserves 4096 bytes for statement metadata/keys/bookkeeping;
 // boxing would add a separate allocation without changing that finite bound.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
@@ -237,7 +240,10 @@ impl Key {
     // Account for retained encoded bytes, native bundle/proof/action storage, key
     // and bookkeeping. Encoded bytes are shared with the VerifiedPayment token.
     fn retained_bytes(&self) -> usize {
-        self.bytes.len().saturating_mul(2).saturating_add(1024)
+        self.bytes
+            .len()
+            .saturating_mul(2)
+            .saturating_add(ENTRY_OVERHEAD_BYTES)
     }
 }
 impl PartialEq for Key {
@@ -536,7 +542,12 @@ impl VerificationService {
         >,
     ) -> std::result::Result<super::pndr_public::NativeEvidence, super::pndr_public::Reject> {
         use super::pndr_public::Reject;
-        if bytes.len().saturating_mul(2).saturating_add(1024) > ACTIVE_ENTRY_BYTES {
+        if bytes
+            .len()
+            .saturating_mul(2)
+            .saturating_add(ENTRY_OVERHEAD_BYTES)
+            > ACTIVE_ENTRY_BYTES
+        {
             return Err(Reject::Execution);
         }
         match self.uncached(bytes, lane, |owned| {
@@ -559,7 +570,10 @@ impl VerificationService {
         job: impl FnOnce(Arc<[u8]>) -> EvidenceResult,
     ) -> EvidenceResult {
         let (index, encoded_context) = Key::identity(bytes, context, binding)?;
-        let retained = bytes.len().saturating_mul(2).saturating_add(1024);
+        let retained = bytes
+            .len()
+            .saturating_mul(2)
+            .saturating_add(ENTRY_OVERHEAD_BYTES);
         // Production payment parsing fixes the input length. Keep even internal
         // callers from allocating an oversized uncached buffer.
         if retained > ACTIVE_ENTRY_BYTES {
@@ -694,7 +708,10 @@ impl VerificationService {
         // Queueing retains only the caller-owned borrowed input. Every owned
         // fallback buffer is covered by one active CPU permit and byte charge.
         let _permit = self.permit(lane)?;
-        let charge = bytes.len().saturating_mul(2).saturating_add(1024);
+        let charge = bytes
+            .len()
+            .saturating_mul(2)
+            .saturating_add(ENTRY_OVERHEAD_BYTES);
         lock(&self.cache).fallback_bytes += charge;
         let _buffer = FallbackBuffer {
             service: self,
@@ -858,3 +875,7 @@ mod tests;
 #[cfg(all(test, feature = "pndr-public-candidate"))]
 #[path = "verification_pndr_tests.rs"]
 mod pndr_tests;
+
+#[cfg(test)]
+#[path = "verification_dpos_tests.rs"]
+mod dpos_tests;

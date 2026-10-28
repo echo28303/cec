@@ -595,6 +595,7 @@ fn protection_context(
         ArchiveCodecSettings::J5 => 5,
         ArchiveCodecSettings::J6 => 6,
         ArchiveCodecSettings::S28LocalV1 => 0x28,
+        ArchiveCodecSettings::DposI5LocalV1 => 7,
     });
     for path in [
         &settings.endpoint_root,
@@ -1049,18 +1050,19 @@ pub fn protect_wallet(
     if own_recipient.original != original.0 {
         return Err(WalletError::Network);
     }
-    let expected_capacity = if matches!(
-        settings.archive_codec,
-        crate::pndr_owner_runtime::ArchiveCodecSettings::S28LocalV1
-    ) {
-        cec_core::pndr_publication::Capacity::S28LocalV1
-    } else {
-        cec_core::pndr_publication::Capacity::S18LabV1
+    let expected_capacity = match settings.archive_codec {
+        crate::pndr_owner_runtime::ArchiveCodecSettings::DposI5LocalV1 => {
+            cec_core::pndr_publication::Capacity::DposI5LocalV1
+        }
+        crate::pndr_owner_runtime::ArchiveCodecSettings::S28LocalV1 => {
+            cec_core::pndr_publication::Capacity::S28LocalV1
+        }
+        _ => cec_core::pndr_publication::Capacity::S18LabV1,
     };
     if pair.original != original.0 || pair.capacity != expected_capacity {
         return Err(WalletError::Network);
     }
-    if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+    if pair.capacity.is_extended_local() {
         pndr_recovery::verify_s28_endpoint_authority(&settings.endpoint_root.join("c.sock"))?;
     }
     let receive = read(&root.join("receive-key.cipher"), 65536)?;

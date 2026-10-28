@@ -1,0 +1,98 @@
+# Maintained native DPoS exit contract
+
+The I5 integration selects one isolated development network explicitly. Public
+and default admission remain disabled. A NAM development permit does not admit
+DPoS: `cec-network-dpos-i5-local-v1` requires the separate
+`cec-dpos-i5-local-network-authorization-v1` permit. Both bind the same exact
+network, complete genesis, proof profile, resource policy, configuration,
+roster, guarded native genesis and loopback endpoints.
+
+The supported cohort has one retained operator/pool, zero commission and one
+finite set of genesis entitlements. One-validator execution demonstrates native
+engine integration; it supplies no Byzantine-resilience or disjoint-roster
+handover evidence. Arbitrary deposits, redelegation, general commission and
+negative-slash policy remain outside this profile.
+
+The descriptor's `staking` object binds `initial_height`, `protocol_minimum`,
+`trust_seconds`, `evidence_seconds`, `unbonding_seconds` and `local_profile_hex`.
+Initial height is one; the epoch remains 240 blocks. Accelerated elapsed-time
+windows must retain the exact 5:6:7 trust/evidence/unbonding ratio and use real
+finalized native timestamps. The I5 capacity identity retains the S28 storage,
+funding, transport and command bounds and changes only the native replay horizon
+to 4096. Merely possessing that identity does not authorize admission.
+
+Authenticated `NAMI2` initialization partitions 200T already-issued native CEC:
+151T liquid, 3T operator self bond, 1T delegation and 45T locked; 800T remains
+unissued authorization. Bonded entitlements and locked allocations are not
+ordinary spendable notes. Token issuance retains its own precision and policy.
+The finalizer signs the closed adopted input set. Each registration has real
+administration and native consensus possession signatures, and each ownership
+instruction has its genuine owner proof. Local construction supplies no finality
+or authority to bypass these checks.
+
+Owner claim operations pass the current compiled relation, common evaluator and
+guarded writer. They reserve and consume actual entitlement/claim lineage.
+Requests enter through ordinary native dispatch. At H the scheduler fixes the
+H+2 update; H+1 rewards cannot rewrite it. At E the exit settles before E's
+reward, fixes its protected reserve, residual ownership and original maturity,
+and leaves the operator and a nonempty roster. Each eligible finalized block,
+including an empty one, creates exactly 4M CEC subject to the confirmed supply
+counters and caps. Existing issued fees are distributed once, without minting.
+
+Native history authenticates current and next validator powers and the delayed
+last-commit interpretation. Finalization obtains complete native evidence bound
+to the actual block; an empty ABCI misbehavior list alone cannot establish that
+history is complete. Realized assets and maturity come from the immutable E
+result. Maturity and absence of unresolved timely liabilities come from the
+supported finalized evidence history, never a caller-created cleared token.
+Unknown or unsupported unresolved misconduct refuses closure.
+
+Recovery in this fixed-key fixture verifies the complete signed history from
+the independently pinned original genesis. The descriptor's trust duration is
+not a saved-kit expiry rule in this path. Skipping light-client verification,
+weak-subjectivity refresh and changed-key recovery are not qualified by I5.
+
+The CEC liability deadline is offense to finalized evidence inclusion, independently
+of native evidence retention. Comet's native expiry requires both its block-age
+and time limits to expire; the local 4096-block retention does not extend CEC's
+configured finalization deadline. Observed unsupported evidence retains a hold.
+This profile does not qualify general slashing or recovery from a halted chain.
+
+A restart reopens the same guarded node, monetary state, original identities,
+scheduled/history state and private signing history. Restoring the offline
+owner uses its original saved recovery material, authenticated PNDR services and
+verified native history in a clean environment. It does not copy the original
+working wallet or a runner's claim openings. Missing protected data or
+unverified history must refuse realization/redemption.
+
+Before the first kit export, I5 protects HistoryTrust v2 containing the original
+genesis, compiled proof, policy and descriptor pins, plus the canonical original
+local permit. Clean restore uses those protected independent pins. A v1 kit may
+be inspected as retained evidence; missing current trust cannot be filled from
+the current device or RPC response.
+
+Same-key power changes retain every existing signing intent and obligation.
+Incomplete prior-authority delivery remains held and is not emitted as a current
+vote; cross-epoch completion of that unfinished delivery is not qualified here.
+
+Redemption atomically consumes the actual exit lineage, debits its reserve,
+appends the proof-bound ordinary native note and preserves any owner-controlled
+carry. Required private outputs must be protected before financial release.
+An onward ordinary payment must spend that exact redeemed note and independently
+establish native inclusion, recipient import/spendability, change and exact fee
+disposition. A released integer, manually imported opening or genesis-funded
+replacement is insufficient evidence.
+
+The maintained entry point is `python3 scripts/dpos-i5.py`. It owns one selected
+root, `.local/CEC-DPoS/S04-I5/run-01`, and coordinates maintained native, owner,
+provider, replay and immutable-artifact interfaces. It does not implement a
+second accountant, scheduler, writer, clock or wallet. Retained failures and
+uncertain submissions stay attached to that original journey; a restart does
+not grant another financial attempt. Functional acceptance and exact observed
+height/time/accounting results belong in the single support summary. Production
+activation and any successor slice require separate authority.
+
+The maintained claim relation and Q4096 arithmetic live in `cec-nam::dpos` and
+the funded state machine in `cec-ledger::staking`. The historical experiment
+reuses the promoted arithmetic; its retained I2/I3/I4 fixture models are not
+imported by the native admission, owner or ledger paths.

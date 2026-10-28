@@ -145,18 +145,11 @@ async fn retained(node: Arc<Node>, tx: Id, kind: u8) -> Option<Vec<u8>> {
         };
         // Wrong artifacts never poison a cache or preclude a later valid variant.
         let valid = if kind == 2 {
-            Certificate::decode(&raw, node.descriptor.roster())
-                .and_then(|c| c.verify(&node.context, node.descriptor.roster()))
+            node.decode_certificate(&raw)
                 .is_ok_and(|c| c.tx_id() == tx && c.phase() == Phase::Reserve)
         } else {
-            Receipt::decode_selected(
-                &raw,
-                &node.context,
-                node.descriptor.roster(),
-                node.descriptor.limits().max_transaction_bytes,
-                node.descriptor.receipt_profile(),
-            )
-            .is_ok_and(|r| node.payment_id(r.payment) == Ok(tx))
+            node.decode_receipt(&raw)
+                .is_ok_and(|r| node.payment_id(r.payment) == Ok(tx))
         };
         diagnostic.outcome = if valid {
             Outcome::Success
@@ -186,6 +179,7 @@ async fn phase(
 ) -> Result<Certificate> {
     let started = Instant::now();
     let tx = node.payment_id(&payment)?;
+    let roster = Arc::new(node.current_roster()?);
     let stage = match phase {
         Phase::Reserve => Stage::Reserve,
         Phase::Publish => Stage::Publish,
@@ -198,7 +192,7 @@ async fn phase(
     let mut summary = Diagnostic::new(Some(tx), stage, Origin::Collector, Outcome::Started);
     summary.attempt = Some(attempt);
     summary.verified_votes = Some(0);
-    summary.quorum = Some(node.descriptor.roster().quorum() as u32);
+    summary.quorum = Some(roster.quorum() as u32);
     node.metrics.diagnostic(summary);
     let mut body = Vec::new();
     put_bytes(&mut body, &payment).map_err(error::core)?;
@@ -208,7 +202,11 @@ async fn phase(
     let body = Arc::new(body);
     let mut jobs = FuturesUnordered::new();
     for (index, member) in node.descriptor.members().iter().enumerate() {
+        if roster.power(index as u32) == 0 {
+            continue;
+        }
         let target = member.transport_peer_id;
+        let roster = roster.clone();
         let node = node.clone();
         let body = body.clone();
         let payment = payment.clone();
@@ -252,8 +250,7 @@ async fn phase(
                             {
                                 return Err(Code::SafetyHalt);
                             }
-                            node.descriptor
-                                .roster()
+                            roster
                                 .verify_vote(&node.context, &pending.vote)
                                 .map_err(error::core)?;
                             let writer = node.writer.clone();
@@ -313,7 +310,14 @@ async fn phase(
                         }
                         return Err(failure.code());
                     }
-                    let vote = peer::parse_vote(&node, &response.bytes, index as u32, phase, tx)?;
+                    let vote = peer::parse_vote_with_roster(
+                        &node,
+                        &roster,
+                        &response.bytes,
+                        index as u32,
+                        phase,
+                        tx,
+                    )?;
                     if phase == Phase::Reserve {
                         // The verified vote binds the complete submitted
                         // payment's selected transaction ID; support belongs
@@ -343,11 +347,13 @@ async fn phase(
         summary.verified_votes = Some(votes.len() as u32);
         diagnostic.verified_votes = summary.verified_votes;
         node.metrics.diagnostic(diagnostic);
-        if votes.len() >= node.descriptor.roster().quorum() {
+        if roster.has_quorum(votes.iter().map(|vote| vote.signer)) {
+            if node.current_roster()?.authority_tag() != roster.authority_tag() {
+                return Err(Code::NotReady);
+            }
             node.metrics.phase(phase, started.elapsed());
-            let result =
-                Certificate::collect(&node.context, node.descriptor.roster(), phase, tx, &votes)
-                    .map_err(error::core);
+            let result = Certificate::collect(&node.context, &roster, phase, tx, &votes)
+                .map_err(error::core);
             node.metrics.diagnostic(summary.result(&result));
             #[cfg(test)]
             if crate::low_disk_tests::readiness_handoff_tests::joins_phase_jobs(&node, tx) {
@@ -398,19 +404,14 @@ async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()
             // here before worker completion, anchor handling, relay or engine IO.
             admission.metrics.bench_event(retention.result(&result));
             let hint = if matches!(&result, Err(Code::UnknownAnchor)) {
-                Receipt::decode_selected(
-                    &retained,
-                    &admission.context,
-                    admission.descriptor.roster(),
-                    admission.descriptor.limits().max_transaction_bytes,
-                    admission.descriptor.receipt_profile(),
-                )
-                .ok()
-                .and_then(|receipt| {
-                    admission
-                        .anchor_result(receipt.payment, Err::<(), _>(Code::UnknownAnchor))
-                        .1
-                })
+                admission
+                    .decode_receipt(&retained)
+                    .ok()
+                    .and_then(|receipt| {
+                        admission
+                            .anchor_result(receipt.payment, Err::<(), _>(Code::UnknownAnchor))
+                            .1
+                    })
             } else {
                 None
             };
@@ -589,8 +590,8 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                     )
                     .await;
                     if let Ok(pc) = publication {
-                        let rc = Certificate::decode(rc, node.descriptor.roster())
-                            .map_err(error::core)?;
+                        let original_roster = node.certificate_roster(rc)?;
+                        let rc = Certificate::decode(rc, &original_roster).map_err(error::core)?;
                         receipt = Some(
                             Receipt::encode_selected(
                                 &payment,

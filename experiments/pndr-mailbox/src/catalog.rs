@@ -1097,7 +1097,7 @@ impl Store {
         self.authorize_catalog_access(cap.bytes(), Access::Discover)
     }
     pub(super) fn catalog_row_limit(&self) -> Result<usize> {
-        let original = if self.config.capacity == super::publication::wire::Capacity::S28LocalV1 {
+        let original = if self.config.capacity.is_extended_local() {
             // Every lifetime reservation, protected member/set, catalog event,
             // completion record and publication journal row has a finite slot.
             let l = super::publication::wire::S28Local::MAX_MEMBERS;

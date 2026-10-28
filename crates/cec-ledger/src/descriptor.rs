@@ -2,9 +2,8 @@
 //! authenticated by the caller before this data can select a ledger context.
 use crate::{LedgerError, Result};
 use cec_core::{
-    Id,
     certificate::{Certificate, Roster},
-    cj,
+    cj, Id,
 };
 use cec_nam::{
     fees::{ResourcePolicy, ResourceUsage},
@@ -48,6 +47,7 @@ pub struct NetworkDescriptor {
     limits: Limits,
     roster: Roster,
     members: Vec<RosterMember>,
+    staking: Option<crate::staking::Config>,
     #[cfg(feature = "pndr-local-network-candidate")]
     pub(crate) local_authorization: Option<Arc<crate::local_authorization::LocalPndrAuthorization>>,
 }
@@ -104,24 +104,58 @@ impl NetworkDescriptor {
             return Err(LedgerError::Descriptor);
         }
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
-        let m = cj::exact_fields(
-            &v,
-            &[
-                "schema_version",
-                "genesis_artifact",
-                "profile_id",
-                "roster",
-                "consensus_limits",
-                "resource_policy",
-            ],
-        )?;
-        if m["schema_version"] != "cec-network-nam-v1"
+        let dpos = v["schema_version"] == "cec-network-dpos-i5-local-v1";
+        let mut names = vec![
+            "schema_version",
+            "genesis_artifact",
+            "profile_id",
+            "roster",
+            "consensus_limits",
+            "resource_policy",
+        ];
+        if dpos {
+            names.push("staking");
+        }
+        let m = cj::exact_fields(&v, &names)?;
+        if (!dpos && m["schema_version"] != "cec-network-nam-v1")
             || hex_id(&m["genesis_artifact"])? != genesis.artifact_identity()
             || hex_id(&m["profile_id"])? != artifacts.identity()
             || artifacts.identity() != genesis.context().proof
         {
             return Err(LedgerError::Descriptor);
         }
+        let staking = if dpos {
+            let c = cj::exact_fields(
+                &m["staking"],
+                &[
+                    "initial_height",
+                    "protocol_minimum",
+                    "trust_seconds",
+                    "evidence_seconds",
+                    "unbonding_seconds",
+                    "local_profile_hex",
+                ],
+            )?;
+            let number = |name: &str| c[name].as_u64().ok_or(LedgerError::Descriptor);
+            let config = crate::staking::Config {
+                initial_height: number("initial_height")?,
+                protocol_minimum: number("protocol_minimum")?,
+                trust_seconds: number("trust_seconds")?,
+                evidence_seconds: number("evidence_seconds")?,
+                unbonding_seconds: number("unbonding_seconds")?,
+                local_profile: hex_id(&c["local_profile_hex"])?,
+            };
+            if !genesis.partition().is_dpos()
+                || config.initial_height != 1
+                || config.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+            {
+                return Err(LedgerError::Descriptor);
+            }
+            config.validate().map_err(LedgerError::Staking)?;
+            Some(config)
+        } else {
+            None
+        };
         let l = cj::exact_fields(
             &m["consensus_limits"],
             &[
@@ -201,6 +235,14 @@ impl NetworkDescriptor {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if dpos
+            && (members.len() != 1
+                || genesis.partition().pools().len() != 1
+                || members[0].comet_public_key
+                    != genesis.partition().pools()[0].registration.consensus)
+        {
+            return Err(LedgerError::Descriptor);
+        }
         let roster =
             Roster::from_keys(&members.iter().map(|m| m.cec_public_key).collect::<Vec<_>>())?;
         Roster::from_keys(
@@ -234,9 +276,16 @@ impl NetworkDescriptor {
             limits,
             roster,
             members,
+            staking,
             #[cfg(feature = "pndr-local-network-candidate")]
             local_authorization: None,
         })
+    }
+    pub fn staking_config(&self) -> Option<crate::staking::Config> {
+        self.staking
+    }
+    pub fn dpos_enabled(&self) -> bool {
+        self.staking.is_some()
     }
     pub fn bytes(&self) -> &[u8] {
         &self.raw
@@ -278,7 +327,7 @@ impl NetworkDescriptor {
         // Installed genesis rights do not provide the missing staking, rewards,
         // dynamic certificate or signing-obligation transitions. A NAM fixture
         // permit cannot turn this incomplete DPoS bootstrap into a live network.
-        if self.genesis.partition().is_dpos() {
+        if self.genesis.partition().is_dpos() && !self.dpos_enabled() {
             return false;
         }
         #[cfg(feature = "pndr-local-network-candidate")]
@@ -309,7 +358,12 @@ impl NetworkDescriptor {
                     | cec_nam::operation::Kind::Mint { .. }
                     | cec_nam::operation::Kind::Burn { .. }
                     | cec_nam::operation::Kind::Rotate { .. }
+                    | cec_nam::operation::Kind::DposClaim { .. }
             )
+        {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        if matches!(c.body.kind, cec_nam::operation::Kind::DposClaim { .. }) && !self.dpos_enabled()
         {
             return Err(LedgerError::UnsupportedKind);
         }

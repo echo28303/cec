@@ -329,6 +329,7 @@ pub enum ArchiveCodec {
     J5,
     J6,
     S28LocalV1,
+    DposI5LocalV1,
 }
 impl ArchiveCodec {
     /// Exact plaintext ceiling of the explicitly selected owner codec.
@@ -338,7 +339,9 @@ impl ArchiveCodec {
             Self::J4 => 1_304_372,
             Self::J5 => 1_367_352,
             Self::J6 => 1_516_887,
-            Self::S28LocalV1 => cec_core::pndr_publication::S28Local::RAW_ARCHIVE_BYTES,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => {
+                cec_core::pndr_publication::S28Local::RAW_ARCHIVE_BYTES
+            }
         }
     }
     /// Conservative sealed-stream bound used by complete workflow admission.
@@ -348,7 +351,9 @@ impl ArchiveCodec {
             Self::J3 | Self::J4 => 1_500_000,
             Self::J5 => 1_572_864,
             Self::J6 => 1_638_400,
-            Self::S28LocalV1 => cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => {
+                cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES
+            }
         }
     }
     fn check_archive_admission(self, archive_length: u64, descriptor_length: usize) -> Result<()> {
@@ -391,11 +396,16 @@ impl UnixTransport {
         {
             return Err(Error::Guarded);
         }
-        if (archive_codec == ArchiveCodec::S28LocalV1) != (capacity == Capacity::S28LocalV1) {
+        let expected_local = match archive_codec {
+            ArchiveCodec::S28LocalV1 => Some(Capacity::S28LocalV1),
+            ArchiveCodec::DposI5LocalV1 => Some(Capacity::DposI5LocalV1),
+            _ => None,
+        };
+        if expected_local != capacity.is_extended_local().then_some(capacity) {
             return Err(Error::Guarded);
         }
-        if capacity == Capacity::S28LocalV1 {
-            cec_core::pndr_s28_grant::verify_s28_endpoint_files(endpoint)
+        if capacity.is_extended_local() {
+            cec_core::pndr_s28_grant::verify_local_endpoint_files(endpoint, capacity.identity())
                 .map_err(|_| Error::Guarded)?;
         }
         Ok(Self {
@@ -409,9 +419,12 @@ impl UnixTransport {
         if body.len() > MAX_REQUEST {
             return Err(Error::Protocol);
         }
-        if self.capacity == Capacity::S28LocalV1 {
-            cec_core::pndr_s28_grant::verify_s28_endpoint_files(&self.endpoint)
-                .map_err(|_| Error::Guarded)?;
+        if self.capacity.is_extended_local() {
+            cec_core::pndr_s28_grant::verify_local_endpoint_files(
+                &self.endpoint,
+                self.capacity.identity(),
+            )
+            .map_err(|_| Error::Guarded)?;
             let maximum = if op == 24 {
                 cec_core::pndr_publication::S28Local::MAX_INVENTORY_BYTES
             } else {
@@ -657,7 +670,7 @@ fn observation(raw: &[u8], capacity: Capacity) -> Result<Observation> {
     }
     let mut r = Reader::new(raw);
     let snapshot = r.blob(1024)?.to_vec();
-    let n = if capacity == Capacity::S28LocalV1 {
+    let n = if capacity.is_extended_local() {
         usize::from(u16::from_be_bytes(
             r.take(2)?.try_into().map_err(|_| Error::Protocol)?,
         ))

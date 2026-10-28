@@ -46,6 +46,7 @@ pub(crate) async fn relay_one(
     peer_cursor: usize,
 ) -> Result<usize> {
     node.require_ready()?;
+    let roster = Arc::new(node.current_roster()?);
     // A recovery payment never enters the ordinary Publish relay. Durable
     // store selection additionally excludes fenced old publication history.
     peer::cheap_payment(&node, &artifact.payment)?;
@@ -58,7 +59,9 @@ pub(crate) async fn relay_one(
         .members()
         .iter()
         .enumerate()
-        .filter(|(_, member)| member.transport_peer_id != node.own_peer)
+        .filter(|(index, member)| {
+            member.transport_peer_id != node.own_peer && roster.power(*index as u32) > 0
+        })
         .map(|(index, member)| (index as u32, member.transport_peer_id))
         .collect::<Vec<_>>();
     rotate_peers(&mut peers, peer_cursor);
@@ -67,6 +70,7 @@ pub(crate) async fn relay_one(
         .map(|(index, target)| {
             let node = node.clone();
             let body = body.clone();
+            let roster = roster.clone();
             async move {
                 let mut origin = Origin::Local;
                 let result = async {
@@ -86,7 +90,17 @@ pub(crate) async fn relay_one(
                         .await
                         .map_err(error::network)?;
                     origin = Origin::Remote;
-                    peer::parse_vote(&node, &reply, index, Phase::Publish, tx)?;
+                    peer::parse_vote_with_roster(
+                        &node,
+                        &roster,
+                        &reply,
+                        index,
+                        Phase::Publish,
+                        tx,
+                    )?;
+                    if node.current_roster()?.authority_tag() != roster.authority_tag() {
+                        return Err(cec_api::Code::NotReady);
+                    }
                     Ok::<(), cec_api::Code>(())
                 }
                 .await;
@@ -107,7 +121,7 @@ pub(crate) async fn relay_one(
                 .result(&reply);
         diagnostic.peer_index = Some(index);
         diagnostic.verified_votes = Some(accepted as u32);
-        diagnostic.quorum = Some(node.descriptor.roster().quorum() as u32);
+        diagnostic.quorum = Some(roster.quorum() as u32);
         node.metrics.diagnostic(diagnostic);
     }
     Ok(accepted)
@@ -209,7 +223,10 @@ async fn run_loop(node: LoopSource) {
                             diagnostic.verified_votes =
                                 result.as_ref().ok().map(|count| *count as u32);
                         }
-                        diagnostic.quorum = Some(node.descriptor.roster().quorum() as u32);
+                        diagnostic.quorum = node
+                            .current_roster()
+                            .ok()
+                            .map(|roster| roster.quorum() as u32);
                         node.metrics.diagnostic(diagnostic);
                     },
                     |_script| {

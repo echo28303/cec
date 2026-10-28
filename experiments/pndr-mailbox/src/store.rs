@@ -46,6 +46,11 @@ pub(crate) fn namespace_config_capacity(raw: &[u8]) -> Result<(Capacity, usize)>
         {
             Ok((Capacity::S28LocalV1, 41))
         }
+        Some(b"PNDRS09N\x04" | b"PNDRS10N\x04")
+            if raw.get(9..41) == Some(Capacity::DposI5LocalV1.identity().as_slice()) =>
+        {
+            Ok((Capacity::DposI5LocalV1, 41))
+        }
         _ => Err(Error::IntegrityFailure),
     }
 }
@@ -120,11 +125,11 @@ impl Limits {
         let maximum = match capacity {
             Capacity::Legacy => 4 * 1024 * 1024,
             Capacity::S18LabV1 => 17 * 1024 * 1024,
-            Capacity::S28LocalV1 => super::publication::wire::S28Local::NAMESPACE_BYTES,
+            Capacity::S28LocalV1 | Capacity::DposI5LocalV1 => super::publication::wire::S28Local::NAMESPACE_BYTES,
         };
         if self.objects == 0
             || self.objects
-                > if capacity == Capacity::S28LocalV1 {
+                > if capacity.is_extended_local() {
                     super::publication::wire::S28Local::NAMESPACE_OBJECTS
                 } else {
                     256
@@ -441,7 +446,9 @@ impl Store {
             .to_vec(),
         );
         if capacity != Capacity::Legacy {
-            raw[8] = if capacity == Capacity::S28LocalV1 {
+            raw[8] = if capacity == Capacity::DposI5LocalV1 {
+                4
+            } else if capacity == Capacity::S28LocalV1 {
                 3
             } else {
                 2
@@ -912,7 +919,7 @@ impl Store {
     /// Only the explicitly enabled current-local wire path calls this helper.
     /// No checked state survives this fresh lock/audit or the returned response.
     pub(crate) fn authorize_get_batch_profile(&self) -> Result<()> {
-        if self.config.capacity != Capacity::S28LocalV1 {
+        if !self.config.capacity.is_extended_local() {
             return Err(Error::Denied);
         }
         Ok(())
@@ -929,7 +936,7 @@ impl Store {
         for request in requests {
             if request.op != 2
                 || request.length != 0
-                || request.capability.grant().capacity != Capacity::S28LocalV1
+                || request.capability.grant().capacity != self.config.capacity
                 || !objects.insert(request.object)
             {
                 return Err(Error::Invalid);
