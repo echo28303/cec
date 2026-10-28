@@ -133,8 +133,14 @@ fn validate_topology_routes(
     sources: &[crate::anchor_sync::peer_hint::Source],
     nodes: &[Value],
     own: usize,
+    authenticated_dpos: bool,
 ) -> Result<()> {
-    if !matches!(nodes.len(), 4 | 9) || own >= nodes.len() {
+    let supported_count = if authenticated_dpos {
+        nodes.len() == 1
+    } else {
+        matches!(nodes.len(), 4 | 9)
+    };
+    if !supported_count || own >= nodes.len() {
         return Err(Code::WrongNetwork);
     }
     let configured_routes = routes
@@ -201,7 +207,13 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
     {
         return Err(Code::WrongNetwork);
     }
-    validate_topology_routes(&config.routes, &config.anchor_sync.sources, nodes, own)?;
+    validate_topology_routes(
+        &config.routes,
+        &config.anchor_sync.sources,
+        nodes,
+        own,
+        descriptor.dpos_enabled(),
+    )?;
     let key = identity::Keypair::from_protobuf_encoding(&super::runtime::private(
         &config.transport_key,
         4096,
@@ -283,7 +295,7 @@ mod tests {
                 let check =
                     |routes: &[crate::runtime::Route],
                      sources: &[crate::anchor_sync::peer_hint::Source]| {
-                        validate_topology_routes(routes, sources, &nodes, own)
+                        validate_topology_routes(routes, sources, &nodes, own, false)
                     };
                 assert_eq!(check(&routes, &sources), Ok(()));
                 assert_eq!(
@@ -317,6 +329,52 @@ mod tests {
                 assert_eq!(check(&routes, &wrong), Err(Code::WrongNetwork));
             }
         }
+    }
+    #[test]
+    fn dpos_topology_requires_authenticated_single_member_and_exact_route() {
+        let nodes = vec![serde_json::json!({
+            "transport_peer_id": identity::Keypair::generate_ed25519().public().to_peer_id().to_string(),
+            "transport_address": "/ip4/127.0.0.1/tcp/42000",
+            "engine_node_id": "0000000000000000000000000000000000000001",
+            "engine_rpc": "127.0.0.1:43000",
+        })];
+        let routes = vec![crate::runtime::Route {
+            peer_id: text(&nodes[0]["transport_peer_id"]).unwrap().into(),
+            address: text(&nodes[0]["transport_address"]).unwrap().into(),
+        }];
+        assert_eq!(validate_topology_routes(&routes, &[], &nodes, 0, true), Ok(()));
+        for (routes, nodes, own, dpos) in [
+            (&routes[..], &nodes[..], 0, false),
+            (&routes[..], &nodes[..], 1, true),
+            (&routes[..0], &nodes[..], 0, true),
+            (&routes[..0], &nodes[..0], 0, true),
+        ] {
+            assert_eq!(
+                validate_topology_routes(routes, &[], nodes, own, dpos),
+                Err(Code::WrongNetwork)
+            );
+        }
+        let mut wrong = routes.clone();
+        wrong[0].address = "/ip4/192.0.2.1/tcp/42000".into();
+        assert_eq!(
+            validate_topology_routes(&wrong, &[], &nodes, 0, true),
+            Err(Code::WrongNetwork)
+        );
+        for count in [2, 4, 9] {
+            let wrong_count = vec![nodes[0].clone(); count];
+            assert_eq!(
+                validate_topology_routes(&routes, &[], &wrong_count, 0, true),
+                Err(Code::WrongNetwork)
+            );
+        }
+        let sources = [crate::anchor_sync::peer_hint::Source {
+            node_id: text(&nodes[0]["engine_node_id"]).unwrap().into(),
+            rpc: text(&nodes[0]["engine_rpc"]).unwrap().parse().unwrap(),
+        }];
+        assert_eq!(
+            validate_topology_routes(&routes, &sources, &nodes, 0, true),
+            Err(Code::WrongNetwork)
+        );
     }
     #[test]
     fn explicit_engine_preflight_positive_and_external_transport_negatives() {

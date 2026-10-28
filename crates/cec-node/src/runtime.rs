@@ -310,8 +310,23 @@ fn load_admitted_genesis(
         #[cfg(feature = "pndr-local-network-candidate")]
         {
             let authorization = private(path, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64)?;
+            // The canonical schema selects a parser, never authority. Each
+            // loader independently verifies the original genesis/profile pins
+            // and requires its distinct descriptor-bound local permit.
+            let permit = cec_core::cj::parse(
+                &authorization,
+                cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES,
+            )
+            .map_err(|_| Code::SafetyHalt)?;
+            let load = match permit.get("schema_version").and_then(|value| value.as_str()) {
+                Some("cec-dpos-i5-local-network-authorization-v1") => {
+                    ApplicationGenesis::load_dpos_i5_local
+                }
+                Some("cec-nam-local-network-authorization-v1") => ApplicationGenesis::load_nam_local,
+                _ => return Err(Code::SafetyHalt),
+            };
             let genesis = Arc::new(
-                ApplicationGenesis::load_nam_local(
+                load(
                     &config.native_observer,
                     &config.engine_genesis,
                     cec_api::id(&config.engine_genesis_sha256_hex)?,
@@ -950,6 +965,40 @@ fn nam_runtime_startup_requires_exact_local_permit_before_state_or_listener() {
     let profile = NamProfileFiles::load(&config.profile_dir).unwrap();
     let selected = load_admitted_genesis(&config, &profile).unwrap();
     assert!(selected.ledger().descriptor().network_admission_allowed());
+    config.pndr_local_authorization = None;
+    assert!(matches!(
+        load_admitted_genesis(&config, &profile),
+        Err(Code::FastPathDisabled)
+    ));
+}
+
+/// The actual retained I5 genesis must reach the production admission seam;
+/// an ordinary NAM loader or absent permit cannot admit that same context.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+#[ignore = "requires selected original I5 native configuration; read-only"]
+fn dpos_i5_runtime_startup_requires_distinct_original_permit() {
+    let path = PathBuf::from(std::env::var_os("CEC_DPOS_I5_NODE_CONFIG").expect("DPOS_NODE_CONFIG"));
+    let mut config = read_config(&path).unwrap();
+    let profile = NamProfileFiles::load(&config.profile_dir).unwrap();
+    let selected = load_admitted_genesis(&config, &profile).unwrap();
+    assert!(selected.ledger().descriptor().dpos_enabled());
+    assert!(selected.ledger().descriptor().network_admission_allowed());
+    let authorization = private(
+        config.pndr_local_authorization.as_ref().unwrap(),
+        cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64,
+    )
+    .unwrap();
+    assert!(ApplicationGenesis::load_nam_local(
+        &config.native_observer,
+        &config.engine_genesis,
+        cec_api::id(&config.engine_genesis_sha256_hex).unwrap(),
+        cec_api::id(&config.config_hash_hex).unwrap(),
+        profile.artifacts(),
+        profile.trust(),
+        &authorization,
+    )
+    .is_err());
     config.pndr_local_authorization = None;
     assert!(matches!(
         load_admitted_genesis(&config, &profile),

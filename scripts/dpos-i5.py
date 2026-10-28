@@ -571,8 +571,8 @@ def stop_owned_journey(capture, journey, success, error, outcome_path):
 
 
 
-def continue_bound_initialization(args):
-    """One diagnosed prelaunch tail; never reenter the financial initializer."""
+def retained_runtime_roles(args):
+    """Original immutable role bindings shared by diagnosed continuations."""
     runtime_id = '326215e1cce04d2f62cb3dc2f229f89da94de2c0a6e539c378891f0c49506f3d'
     worker_id = '27598a481e24924876dd5feaf0cecd3d54b0589a601171dd59cfbc184c1bc3cb'
     need(CHECKOUT == CANONICAL_CHECKOUT and CHECKOUT.resolve() == CHECKOUT
@@ -580,6 +580,26 @@ def continue_bound_initialization(args):
          and args.window_scale_seconds == 60, 'EXACT_ORIGINAL_INITIALIZATION_CONTINUATION')
     private_dir(ROOT)
     need(read_json(ROOT/'prospective-plan.json') == journey_plan(60), 'ORIGINAL_PROSPECTIVE_PLAN')
+    artifacts = artifact_module()
+    store = artifacts.Store(create=False)
+    need(store.root == Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store'),
+         'CANONICAL_ARTIFACT_STORE_REQUIRED')
+    _, runtime = store.select(runtime_id)
+    _, workers = store.select(worker_id)
+    need(set(runtime['roles']) == RUNTIME_ROLES
+         and set(workers['roles']) == {'provider', 'archive', 'envelope', 'seal', 'contact', 'verifier', 'current_discovery'},
+         'EXACT_ORIGINAL_ARTIFACT_ROLES')
+    roles = {name: {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+             for name, row in {**runtime['roles'], **workers['roles']}.items()}
+    need(read_json(ROOT/'runtime.json') == {'schema': 'cec-dpos-i5-runtime-v1',
+         'native_directory': str(ROOT/'native'), 'runtime_build': runtime_id,
+         'worker_build': worker_id, 'roles': roles}, 'ORIGINAL_RUNTIME_BINDING')
+    return roles
+
+
+def continue_bound_initialization(args):
+    """One diagnosed prelaunch tail; never reenter the financial initializer."""
+    roles = retained_runtime_roles(args)
     original = read_json(ROOT/'execution-outcome.json')
     need(original == {'success': False, 'error': 'PHASE_FAILED_SEE_PRIVATE_CAPTURE',
          'native_stop': None, 'owned_children': [], 'cleanup_errors': [],
@@ -605,20 +625,6 @@ def continue_bound_initialization(args):
     for role in ('p', 'q', 'r'):
         need(not os.path.lexists(ROOT/'w'/role/'setup-command')
              and not os.path.lexists(ROOT/'w'/role/'identity-ready'), 'OWNER_NOT_YET_ENROLLED')
-    artifacts = artifact_module()
-    store = artifacts.Store(create=False)
-    need(store.root == Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store'),
-         'CANONICAL_ARTIFACT_STORE_REQUIRED')
-    _, runtime = store.select(runtime_id)
-    _, workers = store.select(worker_id)
-    need(set(runtime['roles']) == RUNTIME_ROLES
-         and set(workers['roles']) == {'provider', 'archive', 'envelope', 'seal', 'contact', 'verifier', 'current_discovery'},
-         'EXACT_ORIGINAL_ARTIFACT_ROLES')
-    roles = {name: {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
-             for name, row in {**runtime['roles'], **workers['roles']}.items()}
-    need(read_json(ROOT/'runtime.json') == {'schema': 'cec-dpos-i5-runtime-v1',
-         'native_directory': str(ROOT/'native'), 'runtime_build': runtime_id,
-         'worker_build': worker_id, 'roles': roles}, 'ORIGINAL_RUNTIME_BINDING')
     capture = Capture()
     capture.ordinal = 3
     journey = None
@@ -643,9 +649,72 @@ def continue_bound_initialization(args):
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-continuation-01.json')
 
 
+def continue_repaired_node(args):
+    """Exact stopped admission failure; same initialized network and journey."""
+    roles = retained_runtime_roles(args)
+    run_id = 'f707c04f21984727b7eaf12f6a2c321f'
+    need(read_json(ROOT/'execution-outcome-continuation-01.json') == {
+        'success': False, 'error': 'LabError', 'cleanup_errors': [],
+        'native_stop': {'status': 'STOPPED', 'history_preserved': True,
+                        'process_records': 1, 'run_id': run_id},
+        'owned_children': [], 'real_clock_error': None,
+        'retained_same_journey': True, 'automatic_retry_authorized': False},
+        'EXACT_STOPPED_NODE_ADMISSION_FAILURE')
+    labels = {'001-identities', '002-compiled-profile', '003-initialize', '004-initializer-tail'}
+    need({p.name for p in (ROOT/'captures').iterdir() if p.is_dir()} == labels,
+         'NO_LATER_OR_UNCERTAIN_JOURNEY_PHASE')
+    completed = read_json(ROOT/'captures/004-initializer-tail/result.json')
+    need(completed['exit_code'] == 0 and completed['completion']['status'] == 'INITIALIZED'
+         and completed['completion']['run_id'] == run_id, 'ORIGINAL_TAIL_COMPLETED')
+    records = read_json(ROOT/'native/processes.json')
+    need(records['run_id'] == run_id and len(records['processes']) == 1,
+         'EXACT_SINGLE_FAILED_NODE_PROCESS')
+    node = records['processes'][0]
+    expected_node = str(ROOT/'native/bin/cec-node')
+    expected_config = str(ROOT/'native/validators/v000/node.json')
+    need(node['kind'] == 'node' and node['operator'] == 'v000'
+         and node['executable'] == expected_node
+         and node['argv'] == [expected_node, '--config', expected_config]
+         and node['terminal'] == 'NOT_RUNNING_EXIT_UNOBSERVED'
+         and node['log'] == 'logs/v000-node-5bf8d51e249d448e83dcec573a687826.log'
+         and (ROOT/'native'/node['log']).read_bytes() == b'SAFETY_HALT\n',
+         'ORIGINAL_NODE_ADMISSION_REFUSAL')
+    for name in ('service-origin.json', 'clock', 'provider-plan', 'saved-recovery', 'recovery',
+                 'result.json', 'execution-outcome-node-repair-01.json'):
+        need(not os.path.lexists(ROOT/name), 'NODE_REPAIR_BEFORE_OWNER_PHASES_ONLY')
+    for role in ('p', 'q', 'r'):
+        need(not os.path.lexists(ROOT/'w'/role/'setup-command')
+             and not os.path.lexists(ROOT/'w'/role/'identity-ready'), 'OWNER_NOT_YET_ENROLLED')
+    need({p.name for p in (ROOT/'native/validators/v000/comet-home/data').iterdir()}
+         == {'priv_validator_state.json'}, 'NO_NATIVE_ENGINE_HISTORY_YET')
+    selection = read_json(CHECKOUT/'.local/dpos-i5-node-selection-01.json')
+    capture = Capture()
+    capture.ordinal = 4
+    journey = None
+    success = False
+    error = None
+    try:
+        original_lab, run = load_lab().select_dpos_i5_repaired_node(ROOT/'native', selection)
+        folder = ROOT/'captures/005-node-admission'
+        private_dir(folder)
+        save(folder/'result.json', {'exit_code': 0, 'node_build': selection['node_build_id'],
+                                   'node_sha256': selection['node_sha256']})
+        capture.ordinal = 5
+        journey = Journey(capture, original_lab, run, roles)
+        outcome = journey.execute()
+        save(ROOT/'result.json', outcome)
+        success = True
+        return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+    except BaseException as caught:
+        error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+        raise
+    finally:
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-node-repair-01.json')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
@@ -660,6 +729,8 @@ def main():
             result = execute(args)
         elif args.action == 'resume-initialization':
             result = continue_bound_initialization(args)
+        elif args.action == 'resume-node-admission':
+            result = continue_repaired_node(args)
         else:
             result, _, _ = preflight(args.artifact_build, scale=args.window_scale_seconds)
     print(encoded(result).decode(), end='')
