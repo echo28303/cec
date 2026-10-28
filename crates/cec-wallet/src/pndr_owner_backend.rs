@@ -26,7 +26,9 @@ use crate::{
     },
 };
 use cec_abci::incremental::VerifiedIncremental;
-use cec_abci::pndr_publication::Authority;
+use cec_abci::pndr_publication::{
+    Authority, DiagnosticPosition, Error as PublicationError, FailureStage,
+};
 use cec_crypto::{
     NativeCrypto,
     pndr_nd1::{self as nd1, Context, EnvelopePolicy, Purpose},
@@ -170,6 +172,28 @@ enum Phase {
     ReleaseReady,
     ReleaseFlight,
     Deferred,
+}
+fn protection_inflight(phase: Phase, command: Id, inflight: Option<(JobTicket, Pool)>) -> bool {
+    matches!(phase, Phase::ProtectionFlight | Phase::ReleaseFlight)
+        && inflight.is_some_and(|(ticket, pool)| pool == Pool::Network && ticket.id == command)
+}
+fn unavailable_current_refresh(
+    authority: &Authority,
+    before: DiagnosticPosition<'_>,
+    selection: Id,
+    error: &WalletError,
+) -> bool {
+    matches!(error, WalletError::History)
+        && authority
+            .diagnostic_failure_since(before)
+            .ok()
+            .flatten()
+            .is_some_and(|failure| {
+                failure.stage() == FailureStage::Current
+                    && failure.error() == PublicationError::Unavailable
+                    && failure.head() == selection
+                    && failure.candidate().is_none()
+            })
 }
 struct Pending {
     operation: WorkflowOperation,
@@ -383,7 +407,18 @@ mod protection_responsiveness_tests {
     use super::*;
     use crate::runtime_actor::RuntimeActor;
     use crate::runtime_ipc::ActorMessage;
-    use std::{fs, os::unix::fs::DirBuilderExt, sync::mpsc};
+    use cec_abci::pndr_publication::{
+        Floor, Observation, Publication, Result as PublicationResult, Transport,
+    };
+    use cec_core::pndr_publication::{
+        self as publication_wire, Capacity, Domain, NativeBinding, Pair, SnapshotFields,
+    };
+    use ed25519_dalek::Signer;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        sync::mpsc,
+    };
 
     struct Model {
         job: Option<ProtectionJob>,
@@ -445,6 +480,291 @@ mod protection_responsiveness_tests {
     impl Drop for Directory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct RefusingTransport(PublicationError);
+    impl Transport for RefusingTransport {
+        fn observe(&self, _: Id, _: [Floor; 2]) -> [PublicationResult<Observation>; 2] {
+            [Err(self.0), Err(self.0)]
+        }
+        fn current_publication(&self) -> PublicationResult<Publication> {
+            Err(self.0)
+        }
+        fn publish(&self, _: &NativeBinding, _: &[u8], _: &[u8]) -> PublicationResult<Publication> {
+            Err(self.0)
+        }
+    }
+    fn test_authority(
+        transport: impl FnOnce(&Pair) -> Arc<dyn Transport>,
+    ) -> (Directory, Authority) {
+        use rand_core::RngCore;
+        let mut name = [0u8; 8];
+        rand_core::OsRng.fill_bytes(&mut name);
+        let directory = Directory(
+            std::env::temp_dir().join(format!("cec-owner-current-{}", hex::encode(name))),
+        );
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory.0)
+            .unwrap();
+        // Only Authority's actual diagnostic receipt path is exercised. The
+        // pinned archive helper is never run; no archive or publication is made.
+        let executable = directory.0.join("unused-verifier");
+        let bytes = b"not an archive verifier";
+        fs::write(&executable, bytes).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
+        let verifier = cec_abci::pndr_archive::Verifier::pin(
+            &executable,
+            Sha256::digest(bytes).into(),
+            &directory.0,
+            1,
+        )
+        .unwrap();
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [4; 160],
+            domains: [0u8, 1].map(|domain| Domain {
+                service: [domain + 1; 32],
+                key: ed25519_dalek::SigningKey::from_bytes(&[domain + 11; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                enrollment: [domain + 21; 32],
+            }),
+        };
+        let floor = Floor::genesis(&pair).unwrap();
+        let transport = transport(&pair);
+        let authority =
+            Authority::connect(pair, 1, [7; 32], [floor; 2], transport, Arc::new(verifier))
+                .unwrap();
+        (directory, authority)
+    }
+    fn refusing_authority(error: PublicationError) -> (Directory, Authority) {
+        test_authority(|_| Arc::new(RefusingTransport(error)))
+    }
+
+    #[derive(Clone, Copy)]
+    enum SnapshotCase {
+        Current,
+        Stale,
+        Guarded,
+        Fork,
+        Malformed,
+    }
+    struct SignedPeerTransport {
+        pair: Pair,
+        unavailable: usize,
+        case: SnapshotCase,
+    }
+    impl Transport for SignedPeerTransport {
+        fn observe(&self, challenge: Id, _: [Floor; 2]) -> [PublicationResult<Observation>; 2] {
+            [0usize, 1].map(|domain| {
+                if domain == self.unavailable {
+                    return Err(PublicationError::Unavailable);
+                }
+                let mut fields = SnapshotFields {
+                    pair: self.pair.identity().unwrap(),
+                    challenge,
+                    generation: 1,
+                    session: [7; 32],
+                    head: [17; 32],
+                    publication: [31; 32],
+                    revision: 0,
+                    cut: self.pair.identity().unwrap(),
+                    pending: [0; 32],
+                    ready: true,
+                    domain: domain as u8,
+                };
+                match self.case {
+                    SnapshotCase::Current | SnapshotCase::Malformed => (),
+                    SnapshotCase::Stale => fields.head = [18; 32],
+                    SnapshotCase::Guarded => fields.ready = false,
+                    SnapshotCase::Fork => fields.cut = [19; 32],
+                }
+                let mut snapshot = fields.body().unwrap();
+                let signature = ed25519_dalek::SigningKey::from_bytes(&[domain as u8 + 11; 32])
+                    .sign(&publication_wire::signature_message(&snapshot));
+                snapshot.extend(signature.to_bytes());
+                if matches!(self.case, SnapshotCase::Malformed) {
+                    *snapshot.last_mut().unwrap() ^= 1;
+                }
+                Ok(Observation {
+                    snapshot,
+                    suffix: Vec::new(),
+                })
+            })
+        }
+        fn current_publication(&self) -> PublicationResult<Publication> {
+            Err(PublicationError::Unavailable)
+        }
+        fn publish(&self, _: &NativeBinding, _: &[u8], _: &[u8]) -> PublicationResult<Publication> {
+            Err(PublicationError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn protection_refresh_requires_the_matching_network_flight() {
+        let command = [17; 32];
+        let ticket = JobTicket {
+            id: command,
+            generation: 9,
+        };
+        for phase in [Phase::ProtectionFlight, Phase::ReleaseFlight] {
+            assert!(protection_inflight(
+                phase,
+                command,
+                Some((ticket, Pool::Network))
+            ));
+            assert!(!protection_inflight(
+                phase,
+                [18; 32],
+                Some((ticket, Pool::Network))
+            ));
+            assert!(!protection_inflight(
+                phase,
+                command,
+                Some((ticket, Pool::Proof))
+            ));
+            assert!(!protection_inflight(phase, command, None));
+        }
+        for phase in [
+            Phase::Begin,
+            Phase::ProofReady,
+            Phase::ProofFlight,
+            Phase::SealReady,
+            Phase::SealFlight,
+            Phase::RetainedReady,
+            Phase::ProtectionReady,
+            Phase::ReleaseReady,
+            Phase::Deferred,
+        ] {
+            assert!(!protection_inflight(
+                phase,
+                command,
+                Some((ticket, Pool::Network))
+            ));
+        }
+    }
+
+    #[test]
+    fn protection_refresh_requires_one_same_authority_current_failure() {
+        let (_directory, authority) = refusing_authority(PublicationError::Unavailable);
+        let selection = [17; 32];
+        let before = authority.diagnostic_position().unwrap();
+        assert_eq!(
+            authority.check_current(selection),
+            Err(PublicationError::Unavailable)
+        );
+        assert!(unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+
+        let before = authority.diagnostic_position().unwrap();
+        assert!(!unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+        let before = authority.diagnostic_position().unwrap();
+        assert!(authority.check_current(selection).is_err());
+        assert!(authority.check_current(selection).is_err());
+        assert!(!unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+        let before = authority.diagnostic_position().unwrap();
+        assert!(authority.check_current([18; 32]).is_err());
+        assert!(!unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+        let (_other_directory, other) = refusing_authority(PublicationError::Unavailable);
+        let before = other.diagnostic_position().unwrap();
+        assert!(authority.check_current(selection).is_err());
+        assert!(!unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+    }
+
+    #[test]
+    fn protection_refresh_preserves_hard_authority_and_local_refusals() {
+        let selection = [17; 32];
+        for error in [
+            PublicationError::Guarded,
+            PublicationError::Stale,
+            PublicationError::Fork,
+            PublicationError::Protocol,
+            PublicationError::Permissions,
+            PublicationError::Io,
+            PublicationError::UnknownDecision,
+            PublicationError::Historical,
+        ] {
+            let (_directory, authority) = refusing_authority(error);
+            let before = authority.diagnostic_position().unwrap();
+            assert_eq!(authority.check_current(selection), Err(error));
+            assert!(!unavailable_current_refresh(
+                &authority,
+                before,
+                selection,
+                &WalletError::History,
+            ));
+        }
+        let (_directory, authority) = refusing_authority(PublicationError::Unavailable);
+        for error in [
+            WalletError::Io,
+            WalletError::JournalRollback,
+            WalletError::PersistenceUncertain,
+            WalletError::RecoveryGuarded,
+        ] {
+            let before = authority.diagnostic_position().unwrap();
+            assert!(authority.check_current(selection).is_err());
+            assert!(!unavailable_current_refresh(
+                &authority, before, selection, &error
+            ));
+        }
+    }
+
+    #[test]
+    fn protection_refresh_signed_peer_refusals_dominate_unavailable() {
+        for unavailable in [0, 1] {
+            for (case, expected) in [
+                (SnapshotCase::Current, PublicationError::Unavailable),
+                (SnapshotCase::Stale, PublicationError::Stale),
+                (SnapshotCase::Guarded, PublicationError::Guarded),
+                (SnapshotCase::Fork, PublicationError::Fork),
+                (SnapshotCase::Malformed, PublicationError::Protocol),
+            ] {
+                let (_directory, authority) = test_authority(|pair| {
+                    Arc::new(SignedPeerTransport {
+                        pair: pair.clone(),
+                        unavailable,
+                        case,
+                    })
+                });
+                let selection = [17; 32];
+                let before = authority.diagnostic_position().unwrap();
+                assert_eq!(authority.check_current(selection), Err(expected));
+                assert_eq!(
+                    unavailable_current_refresh(
+                        &authority,
+                        before,
+                        selection,
+                        &WalletError::History,
+                    ),
+                    matches!(case, SnapshotCase::Current),
+                );
+            }
         }
     }
 
@@ -1623,9 +1943,35 @@ impl Backend for PndrOwnerBackend {
             } => Some("CONTINUE"),
             _ => None,
         };
-        self.wallet
-            .refresh_view(&mut self.view)
-            .map_err(|error| terminal_backend_error("execute_before_refresh", &error))?;
+        // The detached protection job can occupy the same serial coordinator
+        // needed by this read. Defer only its exact held authority's attributed
+        // currentness outage, without executing this command on an unchecked view.
+        let protection_authority = self
+            .pending
+            .as_ref()
+            .filter(|pending| {
+                protection_inflight(
+                    pending.phase,
+                    pending.operation.native_command,
+                    self.inflight,
+                )
+            })
+            .and_then(|pending| pending.native.clone());
+        let before = protection_authority
+            .as_ref()
+            .and_then(|authority| authority.diagnostic_position().ok());
+        let selection = self.view.selection_hash();
+        if let Err(error) = self.wallet.refresh_view(&mut self.view) {
+            if let (Some(authority), Some(before)) = (protection_authority.as_ref(), before) {
+                if unavailable_current_refresh(authority, before, selection, &error) {
+                    let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
+                    response.error_code = Some(ResponseCode::TransportBusy);
+                    response.command_id = request.command.command_id().map(str::to_owned);
+                    return Ok(response);
+                }
+            }
+            return Err(terminal_backend_error("execute_before_refresh", &error));
+        }
         let result = self.commands(request.command);
         if recovery_targeted && result.is_err() {
             // A refused attempt on the authorized command also exhausts the

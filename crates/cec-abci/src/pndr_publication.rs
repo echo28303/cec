@@ -31,6 +31,15 @@ pub enum Error {
     Historical,
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+// An unavailable domain must never hide a verified refusal from its peer.
+// Callers may defer unavailable observations; every other error stays fatal.
+fn retain_observation_failure(refusal: &mut Option<Error>, error: Error) {
+    if refusal.is_none() || (*refusal == Some(Error::Unavailable) && error != Error::Unavailable) {
+        *refusal = Some(error);
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Floor {
     pub revision: u64,
@@ -566,7 +575,7 @@ impl Authority {
             let snapshot = match checked {
                 Ok(s) => s,
                 Err(e) => {
-                    refusal.get_or_insert(e);
+                    retain_observation_failure(&mut refusal, e);
                     continue;
                 }
             };
@@ -574,13 +583,13 @@ impl Authority {
             // Each verified contiguous higher cut is retained even if another
             // provider is absent or this snapshot cannot authorize writing.
             if !f.ready || f.pending != [0; 32] {
-                refusal.get_or_insert(Error::Guarded);
+                retain_observation_failure(&mut refusal, Error::Guarded);
             }
             if f.generation != self.generation || f.session != self.session || f.head != head {
-                refusal.get_or_insert(Error::Stale);
+                retain_observation_failure(&mut refusal, Error::Stale);
             }
             if publication.is_some_and(|p| p != f.publication) || f.publication == [0; 32] {
-                refusal.get_or_insert(Error::Guarded);
+                retain_observation_failure(&mut refusal, Error::Guarded);
             }
             publication = Some(f.publication);
         }
@@ -1136,6 +1145,35 @@ fn replace_marker(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_never_masks_a_peer_observation_refusal() {
+        let mut unavailable = None;
+        retain_observation_failure(&mut unavailable, Error::Unavailable);
+        retain_observation_failure(&mut unavailable, Error::Unavailable);
+        assert_eq!(unavailable, Some(Error::Unavailable));
+        for hard in [
+            Error::Guarded,
+            Error::Stale,
+            Error::Fork,
+            Error::Protocol,
+            Error::Permissions,
+            Error::Io,
+            Error::UnknownDecision,
+            Error::Historical,
+        ] {
+            for errors in [[Error::Unavailable, hard], [hard, Error::Unavailable]] {
+                let mut refusal = None;
+                for error in errors {
+                    retain_observation_failure(&mut refusal, error);
+                }
+                assert_eq!(refusal, Some(hard));
+            }
+        }
+        let mut first_hard = Some(Error::Protocol);
+        retain_observation_failure(&mut first_hard, Error::Fork);
+        assert_eq!(first_hard, Some(Error::Protocol));
+    }
+
     #[test]
     fn history_recovery_accepts_only_exact_successor_fence_parent() {
         let candidate = NativeBinding {
