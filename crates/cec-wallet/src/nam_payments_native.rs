@@ -3458,7 +3458,7 @@ impl Run {
     /// Use only while the runtime writer is stopped. The normal exclusive,
     /// authenticated published open may reconcile its retained publication;
     /// subsequent reads neither admit work nor prepare protection or release.
-    fn supply_diagnose(&self, stage: usize, target: u64) -> Check {
+    fn supply_diagnose(&self, stage: usize, target: u64, capacity: bool) -> Check {
         need(self.supply_journey() && stage < 10, "SELECTED_SUPPLY_STAGE")?;
         let original: Value = ck(
             serde_json::from_slice(&read(
@@ -3512,7 +3512,12 @@ impl Run {
             original["supply"] == ck(serde_json::to_value(&expected), "SUPPLY_DIAGNOSTIC_REQUEST")?,
             "SUPPLY_DIAGNOSTIC_SELECTED_REQUEST",
         )?;
-        let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        let config = self.config(sender, target, true)?;
+        let mut owner = self.published(sender, &config)?;
+        need(
+            owner.view.height() == target,
+            "SUPPLY_DIAGNOSTIC_AUTHENTICATED_HEIGHT",
+        )?;
         let operation = ck(
             owner.wallet.store.pndr_workflow_operation(&command_bytes),
             "SUPPLY_DIAGNOSTIC_WORKFLOW",
@@ -3603,8 +3608,72 @@ impl Run {
             summary["retained_frame_count"] = json!(frames);
             summary["initial_protection_observed"] = json!(protected);
         }
-        let label = self.unused_label(&format!("supply-diagnose-{stage}"))?;
-        save(&self.root.join(format!("{label}-before.json")), &summary)
+        if capacity {
+            need(
+                stage == 5
+                    && summary["workflow_exists"] == true
+                    && summary["intent_state"] == "prepared"
+                    && summary["proof_or_signing_dispatch_retained"] == false
+                    && summary["outbox_exists"] == false,
+                "CAPACITY_PROBE_REQUIRES_ORIGINAL_UNDISPATCHED_PREPARED_BURN",
+            )?;
+            let native = hash(
+                summary["native_command"]
+                    .as_str()
+                    .ok_or("CAPACITY_PROBE_NATIVE")?,
+            )?;
+            let before_generation = owner.wallet.store.generation();
+            let before_selection = ck(
+                ck(owner.wallet.store.joint_head(), "CAPACITY_PROBE_HEAD")?.selection_hash(),
+                "CAPACITY_PROBE_SELECTION",
+            )?;
+            let before_state = owner.view.state_hash();
+            let services = self.services(&config)?;
+            let started = Instant::now();
+            // This calls only the maintained observation/projection preflight.
+            // No actor, approval, proof preparation/dispatch or native handoff.
+            let result = services.preflight_full_workflow(
+                &mut owner.wallet,
+                native,
+                services.send_publication_bound(),
+            );
+            let probe = match result {
+                Ok(result) => {
+                    json!({"accepted":true,"service_credit_authorization_verified":result.service_credit_authorization_verified})
+                }
+                Err(error) => json!({"accepted":false,"error_class":error.to_string()}),
+            };
+            need(
+                owner.wallet.store.generation() == before_generation
+                    && ck(
+                        ck(owner.wallet.store.joint_head(), "CAPACITY_PROBE_AFTER_HEAD")?
+                            .selection_hash(),
+                        "CAPACITY_PROBE_AFTER_SELECTION",
+                    )? == before_selection
+                    && owner.view.state_hash() == before_state
+                    && !ck(
+                        owner.wallet.pndr_owner_proof_dispatched(native),
+                        "CAPACITY_PROBE_AFTER_DISPATCH",
+                    )?
+                    && ck(
+                        owner.wallet.store.pndr_outbox(&native),
+                        "CAPACITY_PROBE_AFTER_OUTBOX",
+                    )?
+                    .is_none(),
+                "CAPACITY_PROBE_CHANGED_RETAINED_STATE",
+            )?;
+            summary["capacity_probe"] = probe;
+            summary["capacity_probe_elapsed_ms"] = json!(started.elapsed().as_millis());
+            summary["retained_wallet_state_unchanged"] = json!(true);
+            summary["scope"] = json!(
+                "read_only_original_preproof_capacity_probe_no_actor_approval_proof_or_native_handoff"
+            );
+            let label = self.unused_label(&format!("supply-capacity-diagnose-{stage}"))?;
+            save(&self.root.join(format!("{label}-result.json")), &summary)
+        } else {
+            let label = self.unused_label(&format!("supply-diagnose-{stage}"))?;
+            save(&self.root.join(format!("{label}-before.json")), &summary)
+        }
     }
     fn supply_query(&self, stage: usize, target: u64) -> Check {
         let original: Value = ck(
@@ -4142,11 +4211,13 @@ fn native_two_payment_phase() {
                     .map_err(|_| "SUPPLY_STAGE")?,
                 target,
             ),
+            "supply-capacity-diagnose-5" => run.supply_diagnose(5, target, true),
             name if name.starts_with("supply-diagnose-") => run.supply_diagnose(
                 name.trim_start_matches("supply-diagnose-")
                     .parse()
                     .map_err(|_| "SUPPLY_STAGE")?,
                 target,
+                false,
             ),
             "protect" => run.protect(),
             "contacts" => run.contacts(),
