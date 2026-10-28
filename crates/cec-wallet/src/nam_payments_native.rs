@@ -1773,9 +1773,20 @@ impl Run {
         actor_label: &str,
         snapshot_label: &str,
     ) -> Check {
+        // Fresh S08 history reconciliation can finish multiple durable
+        // publications before import. Reuse its prospectively selected phase
+        // allowance; the supervisor still enforces its earlier outer deadline.
+        let observation_seconds = if self.root == Path::new(FRESH_SUPPLY_ROOT) {
+            self.input["native_ready_parent_seconds"]
+                .as_u64()
+                .filter(|seconds| *seconds == 7200)
+                .ok_or("FRESH_PROSPECTIVE_OBSERVATION_TIMEOUT_REQUIRED")?
+        } else {
+            900
+        };
         // Startup, history reconciliation, import and duplicate discovery all
         // consume this one original observation window without renewing it.
-        let end = Instant::now() + Duration::from_secs(900);
+        let end = Instant::now() + Duration::from_secs(observation_seconds);
         self.actor_until(
             n,
             target,
