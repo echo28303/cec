@@ -490,8 +490,8 @@ pub(super) fn discovered_upload(
 pub(super) struct StartupPendingNative {
     pub(super) serial: u64,
     pub(super) reconciled: bool,
-    // None is an original S30 owner's exact local binding before any provider
-    // statement exists. It carries no protected or committed obligation claim.
+    // None is an original S30 or current NAM owner's exact local binding before
+    // any provider statement exists. It carries no protected/committed claim.
     statement: Option<w::Statement>,
     binding: w::NativeBinding,
     descriptor: Vec<u8>,
@@ -554,8 +554,13 @@ impl StartupPendingNative {
         current: &v::Transaction,
     ) -> Result<()> {
         certificate(pair, current)?;
-        let statement = self.statement.as_ref().ok_or(Error::Denied)?;
         let pair_id = checked(pair.identity())?;
+        let Some(statement) = self.statement.as_ref() else {
+            return l::need(
+                current_nam_sender(work)
+                    && bare_pending_parent_matches(&self.binding, &current.statement, pair_id),
+            );
+        };
         let matches = if self.binding.command_kind == 1 {
             current_nam_sender(work)
                 && pending_parent_matches(statement, &self.binding, &current.statement, pair_id)
@@ -805,6 +810,10 @@ fn bare_pending_parent_matches(
         && binding.public_record == parent.native.public_record
         && binding.private_manifest != parent.native.private_manifest
 }
+fn bare_pending_entry_allowed(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| ["native-binding", "descriptor", "archive"].contains(&name))
+}
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
     load_startup_pending_at(driver, false)
 }
@@ -864,7 +873,7 @@ fn load_startup_pending_at(
             predecessor = Some((transaction.statement.clone(), transaction.encode()?));
             continue;
         }
-        if original_s30_binding
+        if (original_s30_binding || current_nam_sender(&driver.sender.work))
             && !dir
                 .join("statement")
                 .try_exists()
@@ -878,9 +887,7 @@ fn load_startup_pending_at(
             ))?;
             for entry in std::fs::read_dir(&dir).map_err(|_| Error::StorageUnavailable)? {
                 let entry = entry.map_err(|_| Error::StorageUnavailable)?;
-                l::need(entry.file_name().to_str().is_some_and(|name| {
-                    ["native-binding", "descriptor", "archive"].contains(&name)
-                }))?;
+                l::need(bare_pending_entry_allowed(&entry.file_name()))?;
             }
             let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
             let archive = l::read(
@@ -996,6 +1003,13 @@ mod startup_pending_tests {
         }
     }
     fn signed_terminal(offset: u64, abort: bool) -> Result<(w::Pair, v::Transaction)> {
+        signed_terminal_kind(offset, abort, 1)
+    }
+    fn signed_terminal_kind(
+        offset: u64,
+        abort: bool,
+        command_kind: u8,
+    ) -> Result<(w::Pair, v::Transaction)> {
         use ed25519_dalek::{Signer, SigningKey};
         let keys = [
             SigningKey::from_bytes(&[41; 32]),
@@ -1011,6 +1025,7 @@ mod startup_pending_tests {
             }),
         };
         let mut statement = statement();
+        statement.native.command_kind = command_kind;
         statement.pair = checked(pair.identity())?;
         statement.intents = [[11; 140], [12; 140]];
         statement.closure = std::array::from_fn(|domain| w::Closure {
@@ -1066,6 +1081,95 @@ mod startup_pending_tests {
             .map(|raw| checked(w::Record::parse(raw, &pair)))
             .collect::<Result<Vec<_>>>()?;
         Ok((pair, v::Transaction { statement, records }))
+    }
+    #[test]
+    fn nam_bare_pending_requires_signed_history_parent_exact_request_and_no_effects() -> Result<()>
+    {
+        let (pair, parent) = signed_terminal_kind(0, false, 2)?;
+        certificate(&pair, &parent)?;
+        let archive = b"retained-archive";
+        let mut binding = parent.statement.native.clone();
+        binding.parent = binding.head;
+        binding.head = [61; 32];
+        binding.private_manifest = [62; 32];
+        binding.command_kind = 1;
+        binding.archive_length = archive.len() as u64;
+        binding.archive_digest = p::hash(archive, &Metrics::default());
+        let mut pending = StartupPendingNative {
+            serial: 55,
+            reconciled: false,
+            statement: None,
+            binding,
+            descriptor: b"retained-descriptor".to_vec(),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        for owner in ["p", "q", "r"] {
+            let work = Path::new(l::PRIVATE_NAM_S08_SECOND)
+                .join(owner)
+                .join("send");
+            pending.check_uncommitted_parent(&work, &pair, &parent)?;
+        }
+        let work = Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send");
+        for foreign in [
+            Path::new(l::PRIVATE_S30).join("p/send"),
+            Path::new(l::PRIVATE_S28).join("p/send"),
+            Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/recv"),
+        ] {
+            assert!(
+                pending
+                    .check_uncommitted_parent(&foreign, &pair, &parent)
+                    .is_err()
+            );
+        }
+        pending.check_uncommitted_serial(54)?;
+        for serial in [0, 53, 55] {
+            assert!(pending.check_uncommitted_serial(serial).is_err());
+        }
+        let mut incomplete = v::Transaction {
+            statement: parent.statement.clone(),
+            records: parent.records.clone(),
+        };
+        incomplete.records.pop();
+        assert!(
+            pending
+                .check_uncommitted_parent(&work, &pair, &incomplete)
+                .is_err()
+        );
+        pending.binding.command_kind = 2;
+        assert!(
+            pending
+                .check_uncommitted_parent(&work, &pair, &parent)
+                .is_err()
+        );
+        pending.binding.command_kind = 1;
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend((archive.len() as u64).to_be_bytes());
+        request.extend(archive);
+        pending.check_request(&request)?;
+        for offset in [0, 201 + 4, request.len() - 1] {
+            let mut changed = request.clone();
+            changed[offset] ^= 1;
+            assert!(pending.check_request(&changed).is_err());
+        }
+        assert!(
+            StartupPendingNative::matching(Some(&pending), &parent.statement, &[], &[]).is_none()
+        );
+        for name in ["native-binding", "descriptor", "archive"] {
+            assert!(bare_pending_entry_allowed(std::ffi::OsStr::new(name)));
+        }
+        for name in [
+            "statement",
+            "writer-0",
+            "committed",
+            "capsule",
+            "stream",
+            "request-0-00",
+        ] {
+            assert!(!bare_pending_entry_allowed(std::ffi::OsStr::new(name)));
+        }
+        Ok(())
     }
     #[test]
     fn complete_retry_requires_two_identical_full_signed_certificates() -> Result<()> {
@@ -1706,6 +1810,84 @@ pub(super) fn discover_current_startup(
     inventory: StartupSenderInventory,
 ) -> Result<()> {
     let pending = load_startup_pending(driver)?;
+    if pending
+        .as_ref()
+        .is_some_and(|pending| pending.statement.is_none())
+    {
+        let pending = pending.ok_or(Error::Denied)?;
+        l::need(current_nam_sender(&driver.sender.work))?;
+        let mut stage = 0;
+        // Bare DATA cannot explain a catalog control or complete a publication.
+        // Authenticate only the already completed prefix before quarantining it.
+        discover_at(
+            driver,
+            &mut stage,
+            None,
+            true,
+            Some(inventory),
+            Some(&pending),
+        )?;
+        let current = driver.sender.current()?;
+        pending.check_uncommitted_parent(&driver.sender.work, &driver.sender.pair, &current)?;
+        pending.check_uncommitted_serial(driver.publication_serial)?;
+        let retained_dir = driver
+            .sender
+            .work
+            .join(format!("native-{}", driver.publication_serial));
+        let retained = v::Transaction::parse(
+            &l::read(
+                &retained_dir.join("committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?,
+            &driver.sender.pair,
+        )?;
+        certificate(&driver.sender.pair, &retained)?;
+        l::need(retained.encode()? == current.encode()?)?;
+        for domain in 0..2 {
+            l::read(&retained_dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+        }
+        driver.retain_native_writer(&retained_dir)?;
+        for service in &driver.sender.services {
+            let writer = service.writer.as_ref().ok_or(Error::Denied)?.fields();
+            l::need(
+                writer.generation == current.statement.generation
+                    && writer.session == current.statement.session,
+            )?;
+        }
+        let dir = driver
+            .sender
+            .work
+            .join(format!("native-{}", pending.serial));
+        let descriptor = l::read(&dir.join("descriptor"), 24576)?;
+        let archive = l::read(
+            &dir.join("archive"),
+            current_local::raw_limit(driver.sender.pair.capacity),
+        )?;
+        l::need(
+            l::read(&dir.join("native-binding"), 201)?.as_slice() == pending.binding.encode()
+                && descriptor.as_slice() == pending.descriptor
+                && archive.len() as u64 == pending.binding.archive_length
+                && p::hash(&archive, &driver.sender.m) == pending.binding.archive_digest,
+        )?;
+        // As in S30, owner-open only a separate validation copy. The prospective
+        // directory keeps exactly its three original files and gains no effects.
+        let validation = driver.publication_validation_dir()?;
+        driver
+            .sender
+            .stable(&validation.join("descriptor"), &descriptor)?;
+        driver
+            .sender
+            .stable(&validation.join("archive"), &archive)?;
+        driver.prepare_native_archive(&validation, &descriptor, &archive)?;
+        let selected = driver.sender.current()?;
+        pending.check_uncommitted_parent(&driver.sender.work, &driver.sender.pair, &selected)?;
+        pending.check_uncommitted_serial(driver.publication_serial)?;
+        l::need(selected.encode()? == current.encode()?)?;
+        // Only the original owner's authenticated private WAL may now supply
+        // the exact op3 request. Discovery never selects this candidate as CURRENT.
+        driver.startup_pending = Some(pending);
+        return Ok(());
+    }
     let quarantined_parent = match pending.as_ref() {
         // Every positive GET stays on the existing strict materialized path.
         // An undecided original NAM publication remains DATA until its exact
@@ -2172,7 +2354,9 @@ fn discover_at(
             // parent, sealed DATA and partial catalog associations above. Skip
             // only its committed-history interpretation; catalogs, fetched
             // bytes, maps and upload accounting remain complete.
-            if quarantined_data.is_some_and(|pending| pending.control == digest) {
+            if quarantined_data
+                .is_some_and(|pending| pending.statement.is_some() && pending.control == digest)
+            {
                 continue;
             }
             controls.entry(digest).or_insert_with(|| bytes.clone());
@@ -2341,7 +2525,11 @@ fn discover_at(
         } else {
             false
         };
-        let transaction = if complete_retry {
+        let bare_pending = quarantined_data.is_some_and(|pending| pending.statement.is_none());
+        // Bare DATA cannot authorize reconciliation/signing. A's independently
+        // completed certificate is mandatory below; the existing terminal-DATA
+        // copy may retain its authentic settlement at B without a new decision.
+        let transaction = if complete_retry || bare_pending {
             retained
         } else {
             d.sender.reconcile(&statement, true)?
