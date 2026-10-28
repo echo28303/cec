@@ -393,6 +393,11 @@ where
     }
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
+    // Prepare the unchanged claim verifier before this admitted I5 node serves
+    // requests. First-use setup must not consume a submit response deadline.
+    if genesis.ledger().descriptor().dpos_enabled() {
+        cec_nam::dpos::Artifacts::shared().map_err(|_| Code::SafetyHalt)?;
+    }
     // Select the finite guard-aware HTTP window only after the existing local
     // authorization and pinned configuration have passed admission. Merely
     // setting an option in untrusted config cannot widen the server window.
@@ -1060,4 +1065,32 @@ fn dpos_i5_retained_application_joins_original_native_evidence_source() {
     drop(application);
     drop(writer);
     assert_eq!(Sha256::digest(fs::read(continuity).unwrap()), before);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "one-thread setup-only deadline diagnostic; no proof, state or service"]
+fn dpos_i5_cold_claim_artifacts_setup_diagnostic() {
+    assert_eq!(std::env::var("RAYON_NUM_THREADS").unwrap(), "1");
+    let started = Instant::now();
+    let cold = cec_nam::dpos::Artifacts::shared().unwrap();
+    let cold_elapsed = started.elapsed();
+    let started = Instant::now();
+    let warm = cec_nam::dpos::Artifacts::shared().unwrap();
+    let warm_elapsed = started.elapsed();
+    assert!(Arc::ptr_eq(&cold, &warm));
+    assert_eq!(cold.setup.len(), 4);
+    eprintln!(
+        "DPOS_I5_SETUP_DIAGNOSTIC threads=1 cold_ms={} warm_us={} fits_30000ms={} profile={}",
+        cold_elapsed.as_millis(),
+        warm_elapsed.as_micros(),
+        cold_elapsed < Duration::from_secs(30),
+        hex::encode(cec_nam::dpos::Artifacts::profile()),
+    );
+    for (inputs, outputs, elapsed) in &cold.setup {
+        eprintln!(
+            "DPOS_I5_SETUP_SHAPE inputs={inputs} outputs={outputs} elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
 }
