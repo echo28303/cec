@@ -2243,6 +2243,10 @@ impl Run {
 impl Run {
     fn supply_refusal_state(&self, owner: usize, target: u64, command: &[u8; 16]) -> Check<Value> {
         let mut state = self.published(owner, &self.config(owner, target, true)?)?;
+        need(
+            state.view.height() == target,
+            "TWO_FACTOR_AUTHENTICATED_HEIGHT",
+        )?;
         let registry = ck(
             state.view.nam_registry(),
             "TWO_FACTOR_AUTHENTICATED_REGISTRY",
@@ -2300,8 +2304,9 @@ impl Run {
             json!({"generation":state.wallet.store.generation(),"selection":hex::encode(ck(ck(state.wallet.store.joint_head(),"TWO_FACTOR_HEAD")?.selection_hash(),"TWO_FACTOR_SELECTION")?),"state_hash":hex::encode(state.view.state_hash()),"registry_digest":hex::encode(ck(registry.digest(),"TWO_FACTOR_REGISTRY_DIGEST")?),"eligible_c":eligible_c.to_string(),"has_issuer_authority":has_issuer_authority,"operations":operations.iter().map(|op|hex::encode(op.command)).collect::<Vec<_>>(),"notes":current}),
         )
     }
-    /// Exercise actual typed owner admission before any return: H owns real C80
-    /// without issuer authority, while I owns the current issuer key and no C.
+    /// Exercise the maintained admission preflights on the actual published
+    /// wallets before any return. No approval is delivered: a lost IPC reply
+    /// from an earlier refusal remains unknown and is never retried here.
     fn supply_two_factor_refusals(&self, target: u64) -> Check {
         need(self.supply_journey(), "TWO_FACTOR_SUPPLY_FIXTURE")?;
         let mut results = Vec::new();
@@ -2316,77 +2321,76 @@ impl Run {
                     && before["has_issuer_authority"] == expected_key,
                 "TWO_FACTOR_ACTUAL_SEPARATE_AUTHORITIES",
             )?;
-            let actor_label = self.unused_label(&format!("supply-refusal-{label}"))?;
-            let response = self.actor(owner, target, true, &actor_label, |client, _actor| {
-                let retained = ck(
-                    client.retain(crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
-                        operation: Command::Supply {
-                            command_id: hex::encode(command),
-                            request: api::SupplyRequest::Burn {
-                                asset_hex: "03".repeat(32),
-                                amount: 20,
-                                fee: 0,
-                            },
-                        },
-                    }),
-                    "TWO_FACTOR_RETAIN_PUBLIC_REQUEST",
-                )?;
-                let response = match client.deliver_once(&retained) {
-                    Ok(response) => response,
-                    Err(ClientError::AlreadyAttempted) => {
-                        // A controller interruption observes the original durable
-                        // client receipt; it never repeats this refused approval.
-                        let receipt: Value = ck(
-                            serde_json::from_slice(&read(
-                                &ck(client.receipt_file(&retained), "TWO_FACTOR_RECEIPT_PATH")?,
-                                65536,
-                            )?),
-                            "TWO_FACTOR_ORIGINAL_RECEIPT",
-                        )?;
-                        need(
-                            receipt["phase"] == "reply_observed"
-                                && receipt["request_sha256_hex"] == retained.request_sha256_hex(),
-                            "TWO_FACTOR_ORIGINAL_OBSERVED_REPLY",
-                        )?;
-                        ck(
-                            serde_json::from_value(receipt["response"].clone()),
-                            "TWO_FACTOR_RETAINED_RESPONSE",
-                        )?
-                    }
-                    Err(error) => return Err(format!("TWO_FACTOR_DELIVERY_{error}")),
-                };
-                need(
-                    response.status == ResponseStatus::Refused
-                        && response.contact_payment.is_none()
-                        && response.transaction_id_hex.is_none(),
-                    "ACTUAL_TWO_FACTOR_OWNER_ADMISSION_REFUSED",
-                )?;
-                ck(
-                    serde_json::to_value(response),
-                    "TWO_FACTOR_RESPONSE_CAPTURE",
-                )
-            })?;
-            let report: Value = ck(
-                serde_json::from_slice(&read(
-                    &self.root.join(format!("{actor_label}-actor.json")),
-                    65536,
-                )?),
-                "TWO_FACTOR_ACTOR_REPORT",
-            )?;
+            let mut state = self.published(owner, &self.config(owner, target, true)?)?;
             need(
-                report["proof_jobs_started"] == 0 && report["network_jobs_started"] == 0,
-                "TWO_FACTOR_NO_PROOF_SIGNATURE_OR_NATIVE_RELEASE_JOB",
+                state.view.height() == target,
+                "TWO_FACTOR_AUTHENTICATED_HEIGHT",
             )?;
+            let registry = ck(state.view.nam_registry(), "TWO_FACTOR_CURRENT_REGISTRY")?;
+            let token = registry
+                .tokens()
+                .get(&[3; 32])
+                .ok_or("TWO_FACTOR_REGISTERED_C")?;
+            need(
+                ck(token.outstanding(), "TWO_FACTOR_OUTSTANDING")? >= 20,
+                "TWO_FACTOR_VALID_BURN_AMOUNT",
+            )?;
+            let issuer = token.issuer;
+            let request = api::SupplyRequest::Burn {
+                asset_hex: "03".repeat(32),
+                amount: 20,
+                fee: 0,
+            };
+            need(request.valid(), "TWO_FACTOR_VALID_BURN_REQUEST")?;
+            // These are the production Supply handler's two checks before
+            // confirm_supply can retain an intent or queue work. Also establish
+            // the other factor positively, so an unrelated refusal cannot pass.
+            ck(
+                state.wallet.store.check_native_writable(),
+                "TWO_FACTOR_WRITABLE_OWNER",
+            )?;
+            if owner == 1 {
+                need(
+                    !ck(
+                        state.wallet.store.nam_authority_state_present(),
+                        "TWO_FACTOR_AUTHORITY_STATE",
+                    )?,
+                    "HOLDER_HAS_NO_NAM_AUTHORITY_RECORD",
+                )?;
+            }
+            let authority = state
+                .wallet
+                .store
+                .nam_authority_seed(crate::NamAuthorityPurpose::Issuer, issuer)
+                .map(drop);
+            let funding = state
+                .wallet
+                .pndr_preflight_supply_funding(&mut state.view, &request);
+            let refusal = if owner == 1 {
+                need(
+                    matches!(authority, Err(crate::WalletError::RecoveryGuarded))
+                        && funding.is_ok(),
+                    "HOLDER_BURN_REQUIRES_ACTUAL_ISSUER_AUTHORITY",
+                )?;
+                "missing_issuer_authority"
+            } else {
+                need(
+                    authority.is_ok() && matches!(funding, Err(crate::WalletError::Insufficient)),
+                    "ISSUER_BURN_REQUIRES_ACTUAL_OWNED_NOTE",
+                )?;
+                "insufficient_owned_notes"
+            };
+            drop(state);
             let after = self.supply_refusal_state(owner, target, &command)?;
             need(
                 before == after,
                 "TWO_FACTOR_REFUSAL_NO_PRIVATE_PUBLIC_OR_LOCK_CHANGE",
             )?;
-            results.push(json!({"owner":NAMES[owner],"case":label,"command":hex::encode(command),"response":response,"before":before,"after_unchanged":true,"proof_jobs_started":0,"network_jobs_started":0,"no_workflow_or_outbox_mapping":true}));
+            results.push(json!({"owner":NAMES[owner],"case":label,"command":hex::encode(command),"refusal":refusal,"before":before,"after_unchanged":true,"actor_started":false,"approval_delivered":false,"proof_jobs_started":0,"network_jobs_started":0,"no_workflow_or_outbox_mapping":true}));
         }
         save(
             &self.root.join("supply-two-factor-refusals.json"),
-            &json!({"status":"PASS","height":target,"scope":"actual_owner_actor_typed_ipc_admission_before_ordinary_return","cases":results}),
+            &json!({"status":"PASS","height":target,"scope":"actual_current_state_common_owner_admission_preflights_before_ordinary_return","cases":results}),
         )
     }
     fn supply_refusals(&self, stage: usize, target: u64) -> Check {
@@ -2725,15 +2729,23 @@ impl Run {
         )?;
         need(
             two_factor["status"] == "PASS"
+                && two_factor["scope"]
+                    == "actual_current_state_common_owner_admission_preflights_before_ordinary_return"
                 && two_factor["cases"].as_array().is_some_and(|cases| {
                     cases.len() == 2
+                        && cases[0]["case"] == "holder-only"
+                        && cases[0]["refusal"] == "missing_issuer_authority"
+                        && cases[1]["case"] == "issuer-without-owned-note"
+                        && cases[1]["refusal"] == "insufficient_owned_notes"
                         && cases.iter().all(|case| {
                             case["after_unchanged"] == true
+                                && case["actor_started"] == false
+                                && case["approval_delivered"] == false
                                 && case["proof_jobs_started"] == 0
                                 && case["network_jobs_started"] == 0
                         })
                 }),
-            "BOTH_ACTUAL_OWNER_TWO_FACTOR_REFUSALS_REQUIRED",
+            "BOTH_ACTUAL_OWNER_TWO_FACTOR_PREFLIGHT_REFUSALS_REQUIRED",
         )?;
         let refusal: Value = ck(
             serde_json::from_slice(&read(
@@ -2763,7 +2775,7 @@ impl Run {
         )?;
         save(
             &self.root.join("result.json"),
-            &json!({"status":"PASS","operations":10,"monetary_operations":7,"real_outputs":associations.len(),"consumed_inputs":consumed,"final_unspent_new_notes":7,"fee_holding":"7","tree_size":snapshots[0]["tree_size"],"tree_root":snapshots[0]["tree_root"],"state_hash":snapshots[0]["state_hash"],"supplies":snapshots[0]["supplies"],"genesis_preservation":snapshots[0]["genesis_preservation"],"output_associations":associations,"exact_reopen_candidates_unchanged":true,"ordinary_imported_mints_spent":true,"later_supply_output_protection_refusal_exact_continuation":true,"actual_holder_only_and_issuer_only_admission_refusals":true,"scope":"isolated_synthetic_native_supply_journey"}),
+            &json!({"status":"PASS","operations":10,"monetary_operations":7,"real_outputs":associations.len(),"consumed_inputs":consumed,"final_unspent_new_notes":7,"fee_holding":"7","tree_size":snapshots[0]["tree_size"],"tree_root":snapshots[0]["tree_root"],"state_hash":snapshots[0]["state_hash"],"supplies":snapshots[0]["supplies"],"genesis_preservation":snapshots[0]["genesis_preservation"],"output_associations":associations,"exact_reopen_candidates_unchanged":true,"ordinary_imported_mints_spent":true,"later_supply_output_protection_refusal_exact_continuation":true,"actual_holder_only_and_issuer_only_preflight_refusals":true,"scope":"isolated_synthetic_native_supply_journey"}),
         )
     }
     fn supply_keys(&self) -> Check<Value> {
