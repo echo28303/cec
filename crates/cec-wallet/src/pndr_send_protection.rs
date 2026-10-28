@@ -1323,11 +1323,14 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // all read the complete finite provider catalogs/objects through Tor.
     // S28 all-copy verification covers five complete migrated namespaces and
     // their native epochs. Its finite reply allowance extends no signed term.
+    // S28 full-workflow capacity (including routed op35) reads those catalogs
+    // before replying and shares the existing catalog allowance.
     // Keep the established native-publication budget; legacy stays unchanged.
     std::time::Duration::from_secs(if capacity == Capacity::S28LocalV1 && op == 43 {
         7200
     } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
-        && (matches!(op, 18 | 21 | 32 | 34 | 44) || capacity == Capacity::S28LocalV1 && op == 40)
+        && (matches!(op, 18 | 21 | 32 | 34 | 44)
+            || capacity == Capacity::S28LocalV1 && matches!(op, 35 | 40))
     {
         600
     } else {
@@ -2403,13 +2406,13 @@ mod evidence_wire_tests {
             os::unix::net::UnixStream,
             time::Duration,
         };
-        for op in [18, 21, 24, 32, 34, 40, 41, 42, 43] {
+        for op in [18, 21, 24, 32, 34, 35, 40, 41, 42, 43] {
             for capacity in [Capacity::Legacy, Capacity::S18LabV1, Capacity::S28LocalV1] {
                 let seconds = if capacity == Capacity::S28LocalV1 && op == 43 {
                     7200
                 } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
                     && (matches!(op, 18 | 21 | 32 | 34 | 44)
-                        || capacity == Capacity::S28LocalV1 && op == 40)
+                        || capacity == Capacity::S28LocalV1 && matches!(op, 35 | 40))
                 {
                     600
                 } else {
@@ -2619,23 +2622,25 @@ mod evidence_wire_tests {
     #[test]
     fn s28_all_copies_budget_preserves_shorter_and_expired_parent() {
         use std::time::{Duration, Instant};
-        let budget = coordinator_timeout(43, Capacity::S28LocalV1);
-        assert_eq!(budget, Duration::from_secs(7200));
-        assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
-        let now = Instant::now();
-        {
-            let _ample = coordinator_request_scope(now + Duration::from_secs(7201));
+        for (op, seconds) in [(35, 600), (43, 7200)] {
+            let budget = coordinator_timeout(op, Capacity::S28LocalV1);
+            assert_eq!(budget, Duration::from_secs(seconds));
             assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
-            let short = now + Duration::from_secs(30);
-            let _short = coordinator_request_scope(short);
-            let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(7201));
-            assert_eq!(coordinator_parent_deadline(), Some(short));
-            let remaining = coordinator_remaining_budget(budget).unwrap();
-            assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(30));
-            let _expired = coordinator_request_scope(now - Duration::from_secs(1));
-            assert_eq!(coordinator_remaining_budget(budget), Err(Error::Authority));
+            let now = Instant::now();
+            {
+                let _ample = coordinator_request_scope(now + Duration::from_secs(7201));
+                assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
+                let short = now + Duration::from_secs(30);
+                let _short = coordinator_request_scope(short);
+                let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(7201));
+                assert_eq!(coordinator_parent_deadline(), Some(short));
+                let remaining = coordinator_remaining_budget(budget).unwrap();
+                assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(30));
+                let _expired = coordinator_request_scope(now - Duration::from_secs(1));
+                assert_eq!(coordinator_remaining_budget(budget), Err(Error::Authority));
+            }
+            assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
         }
-        assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
     }
     #[test]
     fn s23_retained_financial_budget_preserves_probe_and_full_parent_admission() {
