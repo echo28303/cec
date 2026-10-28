@@ -554,13 +554,22 @@ impl StartupPendingNative {
         current: &v::Transaction,
     ) -> Result<()> {
         certificate(pair, current)?;
-        l::need(nam_history_pending_parent_matches(
-            work,
-            self.statement.as_ref().ok_or(Error::Denied)?,
-            &self.binding,
-            &current.statement,
-            checked(pair.identity())?,
-        ))
+        let statement = self.statement.as_ref().ok_or(Error::Denied)?;
+        let pair_id = checked(pair.identity())?;
+        let matches = if self.binding.command_kind == 1 {
+            current_nam_sender(work)
+                && pending_parent_matches(statement, &self.binding, &current.statement, pair_id)
+                && statement.native.head != statement.native.parent
+        } else {
+            nam_history_pending_parent_matches(
+                work,
+                statement,
+                &self.binding,
+                &current.statement,
+                pair_id,
+            )
+        };
+        l::need(matches)
     }
     fn check_uncommitted_serial(&self, completed_serial: u64) -> Result<()> {
         l::need(completed_serial > 0 && completed_serial.checked_add(1) == Some(self.serial))
@@ -735,6 +744,14 @@ fn pending_parent_matches(
         && statement.native.public_record == parent.native.public_record
         && statement.native.private_manifest != parent.native.private_manifest
 }
+fn current_nam_sender(work: &Path) -> bool {
+    l::current_local_root(work).is_some_and(|root| {
+        l::is_current_nam_root(&root)
+            && ["p", "q", "r"]
+                .iter()
+                .any(|owner| work == root.join(owner).join("send"))
+    })
+}
 // A NAM history candidate may be retained as quarantined DATA on same-owner
 // startup. This does not authorize its public change: discovery can finish an
 // existing signed COMMIT, but an undecided candidate waits for the original
@@ -746,12 +763,8 @@ fn nam_history_pending_parent_matches(
     parent: &w::Statement,
     pair: p::Id,
 ) -> bool {
-    l::current_local_root(work).is_some_and(|root| {
-        l::is_current_nam_root(&root)
-            && ["p", "q", "r"]
-                .iter()
-                .any(|owner| work == root.join(owner).join("send"))
-    }) && statement.capacity == w::Capacity::S28LocalV1
+    current_nam_sender(work)
+        && statement.capacity == w::Capacity::S28LocalV1
         && parent.capacity == statement.capacity
         && statement.kind == w::PUBLISH
         && parent.kind == w::PUBLISH
@@ -1150,6 +1163,105 @@ mod startup_pending_tests {
     }
 
     #[test]
+    fn nam_kind1_uncommitted_data_binds_original_signed_parent_and_sender() -> Result<()> {
+        let (pair, current) = signed_terminal(0, false)?;
+        let mut statement = current.statement.clone();
+        statement.native.parent = current.statement.native.head;
+        statement.native.head = [61; 32];
+        statement.native.private_manifest = [62; 32];
+        statement.native.command_kind = 1;
+        let pending = StartupPendingNative {
+            serial: 55,
+            reconciled: false,
+            binding: statement.native.clone(),
+            statement: Some(statement),
+            descriptor: b"retained-descriptor".to_vec(),
+            intent: Vec::new(),
+            control: [64; 32],
+        };
+        let work = Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send");
+        for root in [
+            l::PRIVATE_NAM_S07,
+            l::PRIVATE_NAM_S08,
+            l::PRIVATE_NAM_S08_SECOND,
+        ] {
+            for owner in ["p", "q", "r"] {
+                pending.check_uncommitted_parent(
+                    &Path::new(root).join(owner).join("send"),
+                    &pair,
+                    &current,
+                )?;
+            }
+        }
+        pending.check_uncommitted_serial(54)?;
+        assert!(!pending.reconciled);
+        for completed in [0, 53, 55, u64::MAX] {
+            assert!(pending.check_uncommitted_serial(completed).is_err());
+        }
+        for foreign in [
+            Path::new(l::PRIVATE_S30).join("p/send"),
+            Path::new(l::PRIVATE_S28).join("p/send"),
+            Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/recv"),
+            Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/routes/foreign/send"),
+            Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send/nested"),
+            Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/../p/send"),
+        ] {
+            assert!(
+                pending
+                    .check_uncommitted_parent(&foreign, &pair, &current)
+                    .is_err()
+            );
+        }
+        for field in 0..10 {
+            let mut changed = pending.clone();
+            let candidate = changed.statement.as_mut().ok_or(Error::Invalid)?;
+            match field {
+                0 => candidate.native.parent = [65; 32],
+                1 => candidate.native.public_record = [66; 32],
+                2 => candidate.native.private_manifest = current.statement.native.private_manifest,
+                3 => candidate.pair = [67; 32],
+                4 => candidate.generation += 1,
+                5 => candidate.session = [68; 32],
+                6 => candidate.native.head = candidate.native.parent,
+                7 => candidate.native.command_kind = 2,
+                8 => candidate.kind = w::FENCE,
+                _ => candidate.capacity = w::Capacity::S18LabV1,
+            }
+            changed.binding = candidate.native.clone();
+            assert!(
+                changed
+                    .check_uncommitted_parent(&work, &pair, &current)
+                    .is_err()
+            );
+        }
+        let mut changed = pending.clone();
+        changed.binding.archive_digest = [69; 32];
+        assert!(
+            changed
+                .check_uncommitted_parent(&work, &pair, &current)
+                .is_err()
+        );
+        let (_, mut lost) = signed_terminal(0, false)?;
+        lost.records.remove(0);
+        assert!(
+            pending
+                .check_uncommitted_parent(&work, &pair, &lost)
+                .is_err()
+        );
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend(16u64.to_be_bytes());
+        request.extend(b"retained-archive");
+        pending.check_request(&request)?;
+        for offset in [0, 201 + 4, request.len() - 1] {
+            let mut changed = request.clone();
+            changed[offset] ^= 1;
+            assert!(pending.check_request(&changed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nam_history_pending_data_binds_signed_parent_and_keeps_s30_private_only() -> Result<()> {
         let (pair, current) = signed_terminal(0, false)?;
         certificate(&pair, &current)?;
@@ -1305,9 +1417,13 @@ mod startup_pending_tests {
             Error::StorageUnavailable,
             Error::Invalid,
         ] {
-            assert!(
-                matches!(no_retained_transaction([Err(error), Err(Error::MissingObject)]), Err(actual) if actual == error)
-            );
+            for domain in 0..2 {
+                let mut transactions = [Err(Error::MissingObject), Err(Error::MissingObject)];
+                transactions[domain] = Err(error);
+                assert!(
+                    matches!(no_retained_transaction(transactions), Err(actual) if actual == error)
+                );
+            }
         }
         for domain in 0..2 {
             let (_, mut prepared) = signed_terminal(0, false)?;
@@ -1592,8 +1708,9 @@ pub(super) fn discover_current_startup(
     let pending = load_startup_pending(driver)?;
     let quarantined_parent = match pending.as_ref() {
         // Every positive GET stays on the existing strict materialized path.
-        // Only an undecided NAM history candidate can be separated as DATA.
-        Some(pending) if pending.binding.command_kind == 2 => {
+        // An undecided original NAM publication remains DATA until its exact
+        // retained request resumes through the ordinary owner opener.
+        Some(pending) if matches!(pending.binding.command_kind, 1 | 2) => {
             let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
             let id = checked(statement.identity())?;
             if no_retained_transaction([driver.sender.get(0, id), driver.sender.get(1, id)])? {
