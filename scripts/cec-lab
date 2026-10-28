@@ -2719,7 +2719,7 @@ def complete_dpos_i5_bound_initialization(run: Path):
 
 # Appointed only after the exact corrected node build and selection metadata
 # receive the required independent review. A caller's DATA cannot fill this pin.
-_DPOS_I5_REVIEWED_NODE_SELECTION_SHA256 = None
+_DPOS_I5_REVIEWED_NODE_SELECTION_SHA256 = "51fc89239937c50c990eae8bdbafae9197a6d24984a35c28f3f559f0e60793ac"
 _DPOS_I5_COMPLETED_MANIFEST_SHA256 = "2b7c07cc593f0aadd11e6938f1b93cfa8bccfd543bdbb606750f6ed953975b52"
 _DPOS_I5_ORIGINAL_PERMIT_SHA256 = "29b3b325f3a3e9cb7ab16d7196976375cd52e9a51388fc6b43b37c3c39311735"
 
