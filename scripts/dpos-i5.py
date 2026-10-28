@@ -650,56 +650,64 @@ def continue_bound_initialization(args):
 
 
 def continue_repaired_node(args):
-    """Exact stopped admission failure; same initialized network and journey."""
+    """Exact stopped assembly failure; same initialized network and journey."""
     roles = retained_runtime_roles(args)
     run_id = 'f707c04f21984727b7eaf12f6a2c321f'
-    need(read_json(ROOT/'execution-outcome-continuation-01.json') == {
+    need(read_json(ROOT/'execution-outcome-node-repair-01.json') == {
         'success': False, 'error': 'LabError', 'cleanup_errors': [],
         'native_stop': {'status': 'STOPPED', 'history_preserved': True,
-                        'process_records': 1, 'run_id': run_id},
+                        'process_records': 2, 'run_id': run_id},
         'owned_children': [], 'real_clock_error': None,
         'retained_same_journey': True, 'automatic_retry_authorized': False},
-        'EXACT_STOPPED_NODE_ADMISSION_FAILURE')
-    labels = {'001-identities', '002-compiled-profile', '003-initialize', '004-initializer-tail'}
+        'EXACT_STOPPED_NODE_ASSEMBLY_FAILURE')
+    labels = {'001-identities', '002-compiled-profile', '003-initialize', '004-initializer-tail', '005-node-admission'}
     need({p.name for p in (ROOT/'captures').iterdir() if p.is_dir()} == labels,
          'NO_LATER_OR_UNCERTAIN_JOURNEY_PHASE')
     completed = read_json(ROOT/'captures/004-initializer-tail/result.json')
     need(completed['exit_code'] == 0 and completed['completion']['status'] == 'INITIALIZED'
          and completed['completion']['run_id'] == run_id, 'ORIGINAL_TAIL_COMPLETED')
     records = read_json(ROOT/'native/processes.json')
-    need(records['run_id'] == run_id and len(records['processes']) == 1,
-         'EXACT_SINGLE_FAILED_NODE_PROCESS')
-    node = records['processes'][0]
-    expected_node = str(ROOT/'native/bin/cec-node')
+    need(records['run_id'] == run_id and len(records['processes']) == 2,
+         'EXACT_TWO_FAILED_NODE_PROCESSES')
     expected_config = str(ROOT/'native/validators/v000/node.json')
-    need(node['kind'] == 'node' and node['operator'] == 'v000'
-         and node['executable'] == expected_node
-         and node['argv'] == [expected_node, '--config', expected_config]
-         and node['terminal'] == 'NOT_RUNNING_EXIT_UNOBSERVED'
-         and node['log'] == 'logs/v000-node-5bf8d51e249d448e83dcec573a687826.log'
-         and (ROOT/'native'/node['log']).read_bytes() == b'SAFETY_HALT\n',
-         'ORIGINAL_NODE_ADMISSION_REFUSAL')
+    previous_node = '991db34bdb0626eac63aabfd9c02ac33e8dba782a9e1ce7e462f31c96045e7de'
+    previous_build = '0d8e2adf32125bfecd86a709af1ebbed10492c5bd4072d302b39823bfc374f5e'
+    expected_failures = [
+        ('cec-node', 'logs/v000-node-5bf8d51e249d448e83dcec573a687826.log', b'SAFETY_HALT\n'),
+        ('cec-node-i5-'+previous_node, 'logs/v000-node-b74af959355b4b3fb3bf47090a52d872.log', b'STORAGE_FAILURE\n'),
+    ]
+    for node, (name, log, failure) in zip(records['processes'], expected_failures):
+        executable = str(ROOT/'native/bin'/name)
+        need(node['kind'] == 'node' and node['operator'] == 'v000'
+             and node['executable'] == executable
+             and node['argv'] == [executable, '--config', expected_config]
+             and node['terminal'] == 'NOT_RUNNING_EXIT_UNOBSERVED'
+             and node['log'] == log and (ROOT/'native'/log).read_bytes() == failure,
+             'EXACT_RETAINED_NODE_FAILURES')
+    need(read_json(ROOT/'captures/005-node-admission/result.json') == {
+        'exit_code': 0, 'node_build': previous_build, 'node_sha256': previous_node},
+        'PREVIOUS_NODE_ADMISSION_PASSED')
     for name in ('service-origin.json', 'clock', 'provider-plan', 'saved-recovery', 'recovery',
-                 'result.json', 'execution-outcome-node-repair-01.json'):
+                 'result.json', 'execution-outcome-node-repair-02.json'):
         need(not os.path.lexists(ROOT/name), 'NODE_REPAIR_BEFORE_OWNER_PHASES_ONLY')
     for role in ('p', 'q', 'r'):
         need(not os.path.lexists(ROOT/'w'/role/'setup-command')
              and not os.path.lexists(ROOT/'w'/role/'identity-ready'), 'OWNER_NOT_YET_ENROLLED')
     need({p.name for p in (ROOT/'native/validators/v000/comet-home/data').iterdir()}
          == {'priv_validator_state.json'}, 'NO_NATIVE_ENGINE_HISTORY_YET')
-    selection = read_json(CHECKOUT/'.local/dpos-i5-node-selection-01.json')
+    selection = read_json(CHECKOUT/'.local/dpos-i5-node-selection-02.json')
     capture = Capture()
-    capture.ordinal = 4
+    capture.ordinal = 5
     journey = None
     success = False
     error = None
     try:
         original_lab, run = load_lab().select_dpos_i5_repaired_node(ROOT/'native', selection)
-        folder = ROOT/'captures/005-node-admission'
+        folder = ROOT/'captures/006-node-assembly'
         private_dir(folder)
         save(folder/'result.json', {'exit_code': 0, 'node_build': selection['node_build_id'],
                                    'node_sha256': selection['node_sha256']})
-        capture.ordinal = 5
+        capture.ordinal = 6
         journey = Journey(capture, original_lab, run, roles)
         outcome = journey.execute()
         save(ROOT/'result.json', outcome)
@@ -709,10 +717,11 @@ def continue_repaired_node(args):
         error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
         raise
     finally:
-        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-node-repair-01.json')
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-node-repair-02.json')
 
 
 def main():
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission'))
     parser.add_argument('--artifact-build')

@@ -2720,6 +2720,9 @@ def complete_dpos_i5_bound_initialization(run: Path):
 # Appointed only after the exact corrected node build and selection metadata
 # receive the required independent review. A caller's DATA cannot fill this pin.
 _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256 = "51fc89239937c50c990eae8bdbafae9197a6d24984a35c28f3f559f0e60793ac"
+# Selection01 is retained historical evidence; only an independently reviewed
+# selection02 may continue its exact stopped application-assembly failure.
+_DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256 = None
 _DPOS_I5_COMPLETED_MANIFEST_SHA256 = "2b7c07cc593f0aadd11e6938f1b93cfa8bccfd543bdbb606750f6ed953975b52"
 _DPOS_I5_ORIGINAL_PERMIT_SHA256 = "29b3b325f3a3e9cb7ab16d7196976375cd52e9a51388fc6b43b37c3c39311735"
 
@@ -2728,14 +2731,14 @@ def select_dpos_i5_repaired_node(run: Path, reviewed_selection: dict):
     """Select one reviewed node; the original frozen Run owns its lifecycle."""
     run = Path(run)
     expected_run = ROOT / ".local/CEC-DPoS/S04-I5/run-01/native"
-    selection_sha = _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256
+    selection_sha = _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256
     require(type(selection_sha) is str and re.fullmatch(r"[0-9a-f]{64}", selection_sha),
             "DPOS_I5_REVIEWED_NODE_SELECTION_PIN_REQUIRED")
     require(ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source")
             and run == expected_run and run.resolve(strict=True) == run,
             "DPOS_I5_NODE_SELECTION_EXACT_ROOT")
     fields = {"schema", "run_id", "original_manifest_sha256", "original_permit_sha256", "original_runtime_build",
-              "source_revision", "source_tree", "source_expected", "node_build_id", "node_sha256", "node_bytes", "features"}
+              "source_revision", "source_tree", "source_expected", "node_build_id", "node_sha256", "node_bytes", "features", "predecessor_selection_sha256"}
     require(type(reviewed_selection) is dict and set(reviewed_selection) == fields
             and hashlib.sha256(encoded(reviewed_selection)).hexdigest() == selection_sha,
             "DPOS_I5_NODE_SELECTION_REVIEWED_METADATA")
@@ -2751,6 +2754,18 @@ def select_dpos_i5_repaired_node(run: Path, reviewed_selection: dict):
                     for name in ("node_build_id", "node_sha256"))
             and all(type(selected[name]) is str and re.fullmatch(r"[0-9a-f]{40}", selected[name])
                     for name in ("source_revision", "source_tree")), "DPOS_I5_NODE_SELECTION_CONTEXT")
+    require(selected["predecessor_selection_sha256"] == _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256
+            and digest(run / "node-repair-selection-01.json") == _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256
+            and digest(run / "node-repair-preflight-01.json") == "64018a09425c68e6ee72c6284daa30fce780c05375442e087a6e17aec7b8e37d",
+            "DPOS_I5_NODE_SELECTION_EXACT_PREDECESSOR")
+    predecessor = read_json(run / "node-repair-selection-01.json")
+    require(predecessor["node_build_id"] == "0d8e2adf32125bfecd86a709af1ebbed10492c5bd4072d302b39823bfc374f5e"
+            and predecessor["node_sha256"] == "991db34bdb0626eac63aabfd9c02ac33e8dba782a9e1ce7e462f31c96045e7de"
+            and predecessor["run_id"] == selected["run_id"]
+            and all(predecessor[name] == selected[name] for name in
+                    ("original_manifest_sha256", "original_permit_sha256", "original_runtime_build", "features"))
+            and selected["node_sha256"] != predecessor["node_sha256"],
+            "DPOS_I5_NODE_SELECTION_PREDECESSOR_CONTEXT")
     source_paths = {"crates/cec-node/src/runtime.rs", "crates/cec-node/src/local_authorization.rs", "Cargo.lock"}
     require(type(selected["source_expected"]) is dict and set(selected["source_expected"]) == source_paths
             and all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
@@ -2775,6 +2790,13 @@ def select_dpos_i5_repaired_node(run: Path, reviewed_selection: dict):
     require(build_id == selected["node_build_id"] and set(build["roles"]) == {"node"}
             and build["roles"]["node"] == {"sha256": selected["node_sha256"], "bytes": selected["node_bytes"]},
             "DPOS_I5_NODE_SELECTION_EXACT_ROLE")
+    _, predecessor_build = store.select(predecessor["node_build_id"])
+    predecessor_node = run / "bin" / ("cec-node-i5-" + predecessor["node_sha256"])
+    require(set(predecessor_build["roles"]) == {"node"}
+            and predecessor_build["roles"]["node"] == {"sha256": predecessor["node_sha256"], "bytes": predecessor["node_bytes"]}
+            and predecessor_node.is_file() and not predecessor_node.is_symlink()
+            and os.path.samefile(predecessor_node, store.object(predecessor["node_sha256"])),
+            "DPOS_I5_NODE_SELECTION_RETAINED_PREDECESSOR_ARTIFACT")
     provenance = build["provenance"]
     require(type(provenance) is dict and provenance.get("schema") == "cec-dpos-i5-node-repair-build-v1"
             and provenance.get("source_dirty") is False
@@ -2783,15 +2805,15 @@ def select_dpos_i5_repaired_node(run: Path, reviewed_selection: dict):
     tree = subprocess.run(["git", "rev-parse", selected["source_revision"] + "^{tree}"], cwd=ROOT,
                           check=True, capture_output=True, text=True, timeout=15).stdout.strip()
     require(tree == selected["source_tree"], "DPOS_I5_NODE_SELECTION_COMMITTED_TREE")
-    subprocess.run(["git", "merge-base", "--is-ancestor", "ad946a50e718a62f6cfea636221585843261e6ce", selected["source_revision"]],
+    subprocess.run(["git", "merge-base", "--is-ancestor", predecessor["source_revision"], selected["source_revision"]],
                    cwd=ROOT, check=True, capture_output=True, timeout=15)
     for name in sorted(source_paths):
         raw = subprocess.run(["git", "show", selected["source_revision"] + ":" + name], cwd=ROOT,
                              check=True, capture_output=True, timeout=15).stdout
         require(hashlib.sha256(raw).hexdigest() == selected["source_expected"][name],
                 "DPOS_I5_NODE_SELECTION_COMMITTED_SOURCE")
-    selection_path = run / "node-repair-selection-01.json"
-    preflight_path = run / "node-repair-preflight-01.json"
+    selection_path = run / "node-repair-selection-02.json"
+    preflight_path = run / "node-repair-preflight-02.json"
     node_path = run / "bin" / ("cec-node-i5-" + selected["node_sha256"])
     require(not any(os.path.lexists(path) for path in (selection_path, preflight_path, node_path)),
             "DPOS_I5_NODE_SELECTION_APPEND_ONLY")
@@ -2818,7 +2840,14 @@ def select_dpos_i5_repaired_node(run: Path, reviewed_selection: dict):
             return super().binary_sha256(name)
         def check_process(self, record):
             if record.get("kind") == "node":
-                require(record.get("executable") in (original_node, str(node_path)), "DPOS_I5_NODE_PROCESS_EXECUTABLE")
+                require(record.get("executable") in (original_node, str(predecessor_node), str(node_path)), "DPOS_I5_NODE_PROCESS_EXECUTABLE")
+                if record.get("executable") == str(predecessor_node):
+                    require(record.get("terminal") == "NOT_RUNNING_EXIT_UNOBSERVED"
+                            and record.get("node_selection_sha256") == _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256
+                            and record.get("node_binary_sha256") == predecessor["node_sha256"]
+                            and record.get("node_artifact_build") == predecessor["node_build_id"]
+                            and record.get("node_source_revision") == predecessor["source_revision"],
+                            "DPOS_I5_RETIRED_NODE_PROCESS_PROVENANCE")
                 if record.get("executable") == str(node_path):
                     check_node_image()
                     require(record.get("node_selection_sha256") == selection_sha
@@ -2844,23 +2873,29 @@ def select_dpos_i5_repaired_node(run: Path, reviewed_selection: dict):
 
     adapted = SelectedNodeRun(run)
     with adapted.lock():
-        require(digest(run / "processes.json") == "4efc8ad7af2745a6530426862934fb3d706d2266aed09604be53afb81152cf9c"
+        require(digest(run / "processes.json") == "e93fce3d3df01816ba5d200b4ff699c9458a2aaa350f8cf264b0599905fff405"
                 and digest(run.parent / "execution-outcome-continuation-01.json") == "3c160f47fe56ed438ec02e336f4ad7d4c49fa21207b14feda861ba1eb0050950"
+                and digest(run.parent / "execution-outcome-node-repair-01.json") == "fc980cc8b6173c9aa9dde4fe2882f9004b8059d9006ea5092ed3d3721888b9cf"
                 and digest(run / "native-signing-guards/v000.json") == "f7eb3503b72c002660188270b15e19cc067c05b9eac4bb583277e398f590f4a1",
                 "DPOS_I5_NODE_SELECTION_EXACT_STOPPED_FAILURE")
         records = adapted.processes()
-        require(len(records) == 1 and records[0]["kind"] == "node" and records[0]["operator"] == "v000"
+        require(len(records) == 2 and records[0]["kind"] == "node" and records[0]["operator"] == "v000"
                 and records[0]["executable"] == original_node and records[0]["terminal"] == "NOT_RUNNING_EXIT_UNOBSERVED"
                 and not adapted.check_process(records[0])
                 and digest(run / records[0]["log"]) == "d187166807489b59e3db8646ef14a10ccbb99d28e6922e9e13a5a682964f7e1c",
                 "DPOS_I5_NODE_SELECTION_ORIGINAL_NODE_FAILURE")
-        old_proc = Path("/proc") / str(records[0]["pid"])
-        try:
-            old_fields = (old_proc / "stat").read_text().rsplit(")", 1)[1].split()
-            require(old_fields[0] == "Z" or old_fields[19] != records[0]["start_ticks"],
-                    "DPOS_I5_NODE_SELECTION_ORIGINAL_PROCESS_STILL_LIVE")
-        except FileNotFoundError:
-            pass
+        require(records[1]["kind"] == "node" and records[1]["operator"] == "v000"
+                and records[1]["executable"] == str(predecessor_node) and not adapted.check_process(records[1])
+                and digest(run / records[1]["log"]) == "a90bbd3b3a6c03095d07b732d604d80e10f74f654a604eab9fe612d5f48c94b2",
+                "DPOS_I5_NODE_SELECTION_PREDECESSOR_FAILURE")
+        for previous in records:
+            old_proc = Path("/proc") / str(previous["pid"])
+            try:
+                old_fields = (old_proc / "stat").read_text().rsplit(")", 1)[1].split()
+                require(old_fields[0] == "Z" or old_fields[19] != previous["start_ticks"],
+                        "DPOS_I5_NODE_SELECTION_PREVIOUS_PROCESS_STILL_LIVE")
+            except FileNotFoundError:
+                pass
         provisioning = read_json(run / "validators/v000/native-provisioning.json")
         require(digest(run / "validators/v000/native-provisioning.json") == _DPOS_I5_BOUND_PUBLIC["validators/v000/native-provisioning.json"]
                 and {p.name for p in (run / "validators/v000/comet-home/data").iterdir()} == {"priv_validator_state.json"},
@@ -2880,6 +2915,7 @@ def select_dpos_i5_repaired_node(run: Path, reviewed_selection: dict):
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=1800, check=False,
                 env={**os.environ, "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1"})
             write_new(preflight_path, encoded({"schema": "cec-dpos-i5-node-repair-preflight-v1", "selection_sha256": selection_sha,
+                "predecessor_selection_sha256": selected["predecessor_selection_sha256"],
                 "node_sha256": selected["node_sha256"], "original_manifest_sha256": _DPOS_I5_COMPLETED_MANIFEST_SHA256,
                 "duration_seconds": time.monotonic() - before, "exit_code": preflight.returncode,
                 "stdout_sha256": hashlib.sha256(preflight.stdout).hexdigest(), "stderr_sha256": hashlib.sha256(preflight.stderr).hexdigest(),

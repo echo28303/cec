@@ -361,6 +361,26 @@ fn load_admitted_genesis(
     Ok(genesis)
 }
 
+/// Complete the admitted application's native-evidence join once. The original
+/// configuration was authenticated by load_admitted_genesis before this seam.
+fn assemble_application(
+    config: &Config,
+    writer: Arc<DurableWriter>,
+    genesis: Arc<ApplicationGenesis>,
+) -> Result<CecApplication> {
+    if genesis.ledger().descriptor().dpos_enabled() {
+        CecApplication::new_dpos_i5(
+            writer,
+            genesis,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+        )
+    } else {
+        CecApplication::new(writer, genesis)
+    }
+    .map_err(error::store)
+}
+
 async fn run_inner<App, Wrap>(config: Config, create: bool, wrap: Wrap) -> Result<()>
 where
     App: cec_abci::NativeApplication,
@@ -482,7 +502,7 @@ where
     {
         return Err(Code::WrongNetwork);
     }
-    let application = CecApplication::new(writer.clone(), genesis.clone()).map_err(error::store)?;
+    let application = assemble_application(&config, writer.clone(), genesis.clone())?;
     let limits = TransportLimits {
         max_frame_bytes: genesis.transport_frame_bytes(),
         ..Default::default()
@@ -1004,4 +1024,40 @@ fn dpos_i5_runtime_startup_requires_distinct_original_permit() {
         load_admitted_genesis(&config, &profile),
         Err(Code::FastPathDisabled)
     ));
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+#[ignore = "requires original I5 writer; no engine, signing or financial operation"]
+fn dpos_i5_retained_application_joins_original_native_evidence_source() {
+    use sha2::{Digest, Sha256};
+    let path = PathBuf::from(std::env::var_os("CEC_DPOS_I5_NODE_CONFIG").expect("DPOS_NODE_CONFIG"));
+    let config = read_config(&path).unwrap();
+    let profile = NamProfileFiles::load(&config.profile_dir).unwrap();
+    let genesis = load_admitted_genesis(&config, &profile).unwrap();
+    assert!(genesis.ledger().descriptor().dpos_enabled());
+    let continuity = config.identity.join("cec-continuity.bin");
+    let before = Sha256::digest(fs::read(&continuity).unwrap());
+    let writer = Arc::new(DurableWriter::open_nam_with_limits(
+        WriterConfig {
+            database: config.database.clone(),
+            identity: config.identity.clone(),
+        },
+        genesis.ledger().clone(),
+        WriterResourceLimits {
+            proof_workers: config.verification_workers,
+            queued_verifications: config.max_pending,
+            ..Default::default()
+        },
+    ).unwrap());
+    assert_eq!(writer.committed_head().unwrap().height, 0);
+    assert!(matches!(
+        CecApplication::new(writer.clone(), genesis.clone()),
+        Err(cec_store::StoreError::Configuration)
+    ));
+    let application = assemble_application(&config, writer.clone(), genesis).unwrap();
+    assert_eq!(writer.committed_head().unwrap().height, 0);
+    drop(application);
+    drop(writer);
+    assert_eq!(Sha256::digest(fs::read(continuity).unwrap()), before);
 }
