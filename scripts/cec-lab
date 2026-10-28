@@ -3076,6 +3076,13 @@ def _dpos_i5_stopped_node_context(run, adapted, manifest, previous_node_path, *,
                 14229156, "da3f5d2ddfabe43c8372a056d21a92f8f55f4f8af6f37510ef257c3b6c61f613",
                 ("MANIFEST-000093", "000009.sst", "000025.sst", "000026.sst", "000033.sst", "000034.sst", "000041.sst", "000042.sst", "000047.sst", "000048.sst", "000051.sst", "000052.sst", "000053.sst", "000054.sst", "000055.sst", "000056.sst", "000057.sst", "000058.sst", "000059.sst", "000060.sst", "000061.sst", "000068.sst", "000069.sst", "000070.sst", "000071.sst", "000078.sst", "000079.sst", "000080.sst", "000081.sst", "000082.sst", "000083.sst", "000084.sst", "000085.sst", "000086.sst", "000087.sst", "000088.sst", "000089.sst", "000090.sst", "000091.sst", "000092.log"),
                 "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36", "STOPPED_PIDFD_EXIT_OBSERVED"),
+            "ae9094b1d0368fe7502de55e7b7f9f1e3fd6b3c7bc8fc1a4cc7fee403bd9b944": (
+                "execution-outcome-restore-repair-01.json", "a206da7e898b5c31f70964ed5b28c05065aa6a748dd0c0a6d1a11b8ac450649f",
+                "c7eeb4d48cc1c1ee9bf029380096531b87f1e0b0d4b94022c320fcd4bb706640", 18,
+                "317bf161adc7782c9a257a6108168e905ffa64f647c5d0627c2a876fb55450c5",
+                15384723, "eb5b9c575f72883e4a3ea1053eecae27e9dd8ebc391e3eef640e243bd28bf6eb",
+                ("MANIFEST-000101", "000009.sst", "000025.sst", "000026.sst", "000033.sst", "000034.sst", "000041.sst", "000042.sst", "000052.sst", "000053.sst", "000054.sst", "000055.sst", "000056.sst", "000057.sst", "000059.sst", "000060.sst", "000061.sst", "000070.sst", "000071.sst", "000079.sst", "000080.sst", "000081.sst", "000082.sst", "000083.sst", "000084.sst", "000085.sst", "000086.sst", "000087.sst", "000089.sst", "000090.sst", "000091.sst", "000098.sst", "000099.sst", "000100.log", "000104.sst", "000105.sst"),
+                "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36", "STOPPED_PIDFD_EXIT_OBSERVED"),
         }
         case = stopped_cases.get(digest(run / "processes.json"))
         require(case is not None, "DPOS_I5_REOPEN_KNOWN_ORIGINAL_STOPPED_CASE")
@@ -3087,19 +3094,19 @@ def _dpos_i5_stopped_node_context(run, adapted, manifest, previous_node_path, *,
         records = adapted.processes()
         engine_argv = adapted.launch_arguments(manifest["validators"][0], "engine")
         if retained_guard is not None:
-            require(count == 16 and digest(run / "guard-repair-selection-01.json") == _DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256
+            require(count in (16, 18) and digest(run / "guard-repair-selection-01.json") == _DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256
                     and retained_guard["value"]["guard_sha256"] == "9b33a1e61a2c7231083f088e6adee829f5463c9b2689b22d48e0d50400f012b2",
                     "DPOS_I5_STOPPED_INSTALLED_GUARD_CONTEXT")
             engine_argv[0] = str(retained_guard["path"])
         else:
-            require(count != 16, "DPOS_I5_INSTALLED_GUARD_REQUIRED_FOR_RESTORE")
+            require(count not in (16, 18), "DPOS_I5_INSTALLED_GUARD_REQUIRED_FOR_RESTORE")
         require(len(records) == count
                 and [record["kind"] for record in records] == ["node", "node"] + ["node", "engine"] * ((count-2)//2)
                 and all(record["operator"] == "v000" for record in records)
                 and records[-2]["executable"] == str(previous_node_path)
                 and records[-2]["argv"] == [str(previous_node_path), "--config", str(run / "validators/v000/node.json")]
                 and records[-1]["argv"] == engine_argv
-                and all(record["terminal"] == ("NOT_RUNNING_EXIT_UNOBSERVED" if count == 16 and index == 10 else "STOPPED_PIDFD_EXIT_OBSERVED")
+                and all(record["terminal"] == ("NOT_RUNNING_EXIT_UNOBSERVED" if count in (16, 18) and index == 10 else "STOPPED_PIDFD_EXIT_OBSERVED")
                         for index, record in enumerate(records[2:-2], 2))
                 and records[-1]["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED"
                 and records[-2]["terminal"] == node_terminal
@@ -3154,7 +3161,8 @@ def _open_dpos_i5_installed_node_image(run: Path, selection_number):
         require(digest(run / "processes.json") in (
                     "77cb56d7a3117b8baaff70faa195bbb9b2107ad7bb227799aba0ea4fe0c5b647",
                     "b71d57bb5522842e0e8d3d2510bcdb490b0862a345e0137da2850556666dd2fa",
-                    "496d172ce48a7fb14659578453a63352b4b1c9f793d5fe33f5cade7d1d22d0c1"),
+                    "496d172ce48a7fb14659578453a63352b4b1c9f793d5fe33f5cade7d1d22d0c1",
+                    "ae9094b1d0368fe7502de55e7b7f9f1e3fd6b3c7bc8fc1a4cc7fee403bd9b944"),
                 "DPOS_I5_REOPEN_NODE03_EXACT_STOPPED_HISTORY")
     node_path = run / "bin" / ("cec-node-i5-" + selected["node_sha256"])
     require(node_path.is_file() and not node_path.is_symlink()
@@ -3360,7 +3368,8 @@ def select_dpos_i5_repaired_guard(run: Path, reviewed_selection: dict):
 def reopen_dpos_i5_repaired_guard(run: Path):
     """Reopen the same installed node03/guard01 after the exact pre-history restore refusal."""
     run = Path(run)
-    require(digest(run / "processes.json") == "496d172ce48a7fb14659578453a63352b4b1c9f793d5fe33f5cade7d1d22d0c1",
+    require(digest(run / "processes.json") in ("496d172ce48a7fb14659578453a63352b4b1c9f793d5fe33f5cade7d1d22d0c1",
+                "ae9094b1d0368fe7502de55e7b7f9f1e3fd6b3c7bc8fc1a4cc7fee403bd9b944"),
             "DPOS_I5_RESTORE_EXACT_STOPPED_CASE")
     selected, _, _, guard_path, fields = _validate_dpos_i5_guard_repair(
         run, read_json(run / "guard-repair-selection-01.json"), installed=True)

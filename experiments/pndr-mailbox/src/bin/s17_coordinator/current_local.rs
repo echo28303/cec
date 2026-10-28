@@ -243,6 +243,133 @@ struct Owner {
     receive: PathBuf,
     change: PathBuf,
 }
+// These are independently retained ORIGINAL public identities of the one I5
+// fixture. They select its original context, never a dynamic history or balance.
+const I5_GENESIS_SHA: &str = "b96bd38ad9db2bb69eb9683db514e59125a397a87673234356de66ad5539a816";
+const I5_PERMIT_SHA: &str = "29b3b325f3a3e9cb7ab16d7196976375cd52e9a51388fc6b43b37c3c39311735";
+const I5_HISTORY_TRUST_SHA: &str =
+    "48d36fd94e9032169c6b1854d4d4d3ea24560c9f9c7dc1fc458ddab3403e4596";
+const I5_SETUP_BINDING_SHA: &str =
+    "491f4980da97ce9aa434d32fc89dd3a7beea9a070c4fb93a428f8cf0e3040522";
+
+fn i5_original_public_pins(root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    l::need(l::is_dpos_i5_root(root))?;
+    for (path, limit, expected) in [
+        (
+            root.join("native/engine-genesis.json"),
+            32 * 1024 * 1024,
+            I5_GENESIS_SHA,
+        ),
+        (
+            root.join("native/pndr-local-authorization.json"),
+            262144,
+            I5_PERMIT_SHA,
+        ),
+    ] {
+        l::inside(&path)?;
+        pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?;
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| Error::Denied)?;
+        l::need(
+            metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.mode() & 0o777 == 0o400
+                && metadata.len() <= limit,
+        )?;
+        l::need(hex_id(&immutable_executable_hash(&path)?) == expected)?;
+    }
+    for (path, limit, expected) in [
+        (
+            root.join("recovery/r/original-inputs/history-trust"),
+            262144,
+            I5_HISTORY_TRUST_SHA,
+        ),
+        (root.join("provider-setup-inputs"), 32, I5_SETUP_BINDING_SHA),
+    ] {
+        l::need(hex_id(&p::hash(&l::read(&path, limit)?, &Metrics::default())) == expected)?;
+    }
+    Ok(())
+}
+
+fn i5_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
+    if !l::is_dpos_i5_root(root) {
+        return Ok(None);
+    }
+    let inputs = root.join("recovery/r/original-inputs");
+    let offline = root.join("original-owner-offline.json");
+    // Presence is routing DATA only. Once the original device is offline,
+    // missing imports must refuse; no fallback can reopen its credentials.
+    let present = |path: &Path| -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => {
+                l::need(!m.file_type().is_symlink())?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Error::StorageUnavailable),
+        }
+    };
+    if !present(&offline)? {
+        l::need(!present(&inputs)?)?;
+        return Ok(None);
+    }
+    i5_original_public_pins(root)?;
+    l::need(
+        owner.original == root.join("w/r/original")
+            && owner.backend == root.join("w/r/recovery-backend")
+            && owner.receive == root.join("w/r/receive-key.cipher")
+            && owner.change == root.join("w/r/change-key.cipher"),
+    )?;
+    let kit = l::read(&inputs.join("service-recovery"), 16384)?;
+    l::need(kit.as_slice() == l::read(&root.join("r/original-recovery-kit"), 16384)?.as_slice())?;
+    l::need(
+        l::read(&root.join("r/original-kit-binding"), 32)?.as_slice()
+            == p::hash(&kit, &Metrics::default()),
+    )?;
+    l::need(
+        l::read(&inputs.join("enrollment"), 16384)?.as_slice()
+            == l::read(&root.join("r/own-receive-enrollment"), 16384)?.as_slice(),
+    )?;
+    let original: [u8; 160] = l::read(&inputs.join("original"), 160)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    let outgoing = l::read(&root.join("r/enrollment"), 16384)?;
+    let configs = [
+        l::read(&root.join("r/sa/config"), 16384)?,
+        l::read(&root.join("r/sb/config"), 16384)?,
+    ];
+    pndr_mailbox::pndr_s28_grant::verify_local_archive_authority(
+        &original,
+        &outgoing,
+        &kit,
+        [&configs[0], &configs[1]],
+        w::Capacity::DposI5LocalV1.identity(),
+    )
+    .map_err(|_| Error::Denied)?;
+    Ok(Some(Owner {
+        original: inputs.join("original"),
+        backend: inputs.join("software-backend"),
+        receive: inputs.join("receive-key-cipher"),
+        change: inputs.join("change-key-cipher"),
+    }))
+}
+
+fn setup_inputs(raw: &[u8], owners: &[Owner]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut inputs = Zeroizing::new(raw.to_vec());
+    for owner in owners {
+        for path in [
+            &owner.original,
+            &owner.backend,
+            &owner.receive,
+            &owner.change,
+        ] {
+            l::blob(&mut inputs, &l::read(path, 65536)?)?;
+        }
+    }
+    Ok(inputs)
+}
+
 struct Plan {
     root: PathBuf,
     clock: PathBuf,
@@ -285,6 +412,14 @@ impl Plan {
                 l::need(l::is_s28_path(path) && path.starts_with(&root))?;
             }
         }
+        if let Some(imported) = i5_imported_owner(&root, &owners[2])? {
+            owners[2] = imported;
+            l::need(raw == l::read(&root.join("provider-setup-plan"), 16384)?.as_slice())?;
+            // Retain the ORIGINAL raw plan in the digest. Only identical
+            // original kit bytes may substitute for the lost device's inputs.
+            let actual = p::hash(&setup_inputs(raw, &owners)?, &Metrics::default());
+            l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
+        }
         let originals: Vec<_> = owners
             .iter()
             .map(|o| l::read(&o.original, 160))
@@ -305,6 +440,61 @@ impl Plan {
             owners: owners.try_into().map_err(|_| Error::Invalid)?,
         })
     }
+}
+
+pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>> {
+    if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
+        return Ok(None);
+    }
+    let root = Path::new(l::PRIVATE_DPOS_I5);
+    l::need(
+        driver.replacement.is_none()
+            && driver.sender.work == root.join("r/send")
+            && driver.recipient.work == root.join("r/recv")
+            && driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1,
+    )?;
+    let raw = l::read(&root.join("provider-setup-plan"), 16384)?;
+    let plan = Plan::parse(&raw)?;
+    let owner = &plan.owners[2];
+    let inputs = root.join("recovery/r/original-inputs");
+    l::need(
+        owner.original == inputs.join("original")
+            && owner.backend == inputs.join("software-backend")
+            && l::read(&owner.original, 160)?.as_slice() == driver.sender.pair.original,
+    )?;
+    let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
+    l::need(
+        own.pair.original == driver.sender.pair.original
+            && own.pair.capacity == w::Capacity::DposI5LocalV1,
+    )?;
+    let encode = |recipient: &RecipientDelivery| -> Result<Vec<u8>> {
+        let mut out = b"PNDRS17EN\x01".to_vec();
+        l::blob(&mut out, &checked(driver.sender.pair.encode())?)?;
+        l::blob(&mut out, &checked(recipient.pair.encode())?)?;
+        for domain in 0..2 {
+            enrollment(
+                &mut out,
+                &recipient.services[domain].catalog,
+                driver.domains[domain],
+            )?;
+            enrollment(
+                &mut out,
+                &driver.sender.services[domain].catalog,
+                driver.domains[domain],
+            )?;
+        }
+        Ok(out)
+    };
+    l::need(
+        encode(own)?.as_slice() == l::read(&inputs.join("enrollment"), 16384)?.as_slice()
+            && encode(&driver.recipient)?.as_slice()
+                == l::read(&root.join("r/enrollment"), 16384)?.as_slice(),
+    )?;
+    Ok(Some([
+        owner.original.clone(),
+        owner.backend.clone(),
+        inputs.join("service-recovery"),
+    ]))
 }
 
 fn same_catalog_scope(a: &c::Enrollment, b: &c::Enrollment) -> bool {
@@ -1392,17 +1582,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
         .map(|owner| l::read(&owner.original, 160).map(|b| b.to_vec()))
         .collect::<Result<_>>()?;
     let network = originals[0][..32].try_into().map_err(|_| Error::Invalid)?;
-    let mut inputs = Zeroizing::new(raw.to_vec());
-    for owner in &plan.owners {
-        for path in [
-            &owner.original,
-            &owner.backend,
-            &owner.receive,
-            &owner.change,
-        ] {
-            l::blob(&mut inputs, &l::read(path, 65536)?)?;
-        }
-    }
+    let inputs = setup_inputs(raw, &plan.owners)?;
     s26::stable(
         &plan.root.join("provider-setup-inputs"),
         &p::hash(&inputs, &Metrics::default()),
@@ -1792,6 +1972,73 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires the retained independently authenticated original I5 kit"]
+    fn i5_original_imports_preserve_setup_binding_without_old_owner_reads() -> Result<()> {
+        let root = Path::new(l::PRIVATE_DPOS_I5);
+        let raw = l::read(&root.join("provider-setup-plan"), 16384)?;
+        let plan = Plan::parse(&raw)?;
+        let inputs = root.join("recovery/r/original-inputs");
+        assert_eq!(plan.owners[2].original, inputs.join("original"));
+        assert_eq!(plan.owners[2].backend, inputs.join("software-backend"));
+        assert_eq!(plan.owners[2].receive, inputs.join("receive-key-cipher"));
+        assert_eq!(plan.owners[2].change, inputs.join("change-key-cipher"));
+        assert_eq!(plan.owners[0].backend, root.join("w/p/recovery-backend"));
+        assert_eq!(plan.owners[1].backend, root.join("w/q/recovery-backend"));
+        let encoded = setup_inputs(&raw, &plan.owners)?;
+        let expected = l::read(&root.join("provider-setup-inputs"), 32)?;
+        assert_eq!(
+            p::hash(&encoded, &Metrics::default()).as_slice(),
+            expected.as_slice()
+        );
+        // Alter only the imported factor in memory. Neither original nor
+        // imported credential files are changed by this read-only check.
+        let mut changed = encoded;
+        let mut at = raw.len();
+        for _ in 0..9 {
+            let len = u32::from_be_bytes(changed[at..at + 4].try_into().unwrap()) as usize;
+            at += 4 + len;
+        }
+        changed[at + 4] ^= 1;
+        assert_ne!(
+            p::hash(&changed, &Metrics::default()).as_slice(),
+            expected.as_slice()
+        );
+        let mut wrong = raw.to_vec();
+        // The retained original plan itself cannot be rewritten to appoint a
+        // different provider input path, even below the approved fixed root.
+        let old = b"w/r/recovery-backend";
+        let offset = wrong.windows(old.len()).position(|p| p == old).unwrap();
+        wrong[offset + 2] = b'q';
+        assert!(Plan::parse(&wrong).is_err());
+        let owner = Owner {
+            original: inputs.join("original"),
+            backend: inputs.join("software-backend"),
+            receive: inputs.join("receive-key-cipher"),
+            change: inputs.join("change-key-cipher"),
+        };
+        assert!(i5_imported_owner(root, &owner).is_err());
+        let kit = l::read(&inputs.join("service-recovery"), 16384)?;
+        let original: [u8; 160] = l::read(&inputs.join("original"), 160)?
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let enrollment = l::read(&root.join("r/enrollment"), 16384)?;
+        let a = l::read(&root.join("r/sa/config"), 16384)?;
+        let b = l::read(&root.join("r/sb/config"), 16384)?;
+        assert!(
+            pndr_mailbox::pndr_s28_grant::verify_local_archive_authority(
+                &original,
+                &enrollment,
+                &kit,
+                [&a, &b],
+                w::Capacity::S28LocalV1.identity()
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn retained_workflow_headers_refuse_cross_stage_profile_or_framing() {
         let capacity = w::Capacity::S28LocalV1;

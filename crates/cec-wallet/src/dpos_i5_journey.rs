@@ -419,7 +419,14 @@ impl Journey {
             Ok(json!({"status":"CURRENT_CONTACTS_CHECKED"}))
         })
     }
-    fn restore(&self, resume_pre_history: bool) -> Check<Value> {
+    fn restore(&self, check: u8) -> Check<Value> {
+        let workspace = match check {
+            0 => "recovery/kit-check",
+            1 => "recovery/kit-check-resume-01",
+            2 => "recovery/kit-check-resume-02",
+            _ => return Err("I5_RESTORE_CHECKING_WORKSPACE".into()),
+        };
+        let resume_pre_history = check != 0;
         let trust: Value = read(&self.root.join("saved-recovery/r-trust.json"))?;
         let original: [u8; 160] = ck(
             ck(
@@ -449,11 +456,7 @@ impl Journey {
                 factor: RecoveryFactor::SoftwareRecoveryKitV1,
                 kit: self.root.join("saved-recovery/r-original-kit"),
                 worker: pin_role("archive")?,
-                workspace: self.root.join(if resume_pre_history {
-                    "recovery/kit-check-resume-01"
-                } else {
-                    "recovery/kit-check"
-                }),
+                workspace: self.root.join(workspace),
             },
             destination: self.root.join("recovery/r"),
             coordinator: self.root.join("r/c.sock"),
@@ -683,8 +686,9 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         "protect" => run.protect(),
         "config" => run.config(&input),
         "contacts" => run.contacts(&input),
-        "restore" => run.restore(false),
-        "resume-restore" => run.restore(true),
+        "restore" => run.restore(0),
+        "resume-restore" => run.restore(1),
+        "resume-restore-02" => run.restore(2),
         "status" => run.snapshot(&input),
         "send" => run.send(&input),
         "receive" => run.receive(&input),

@@ -343,7 +343,11 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     preflight::s26_workflow(driver, body)
 }
 pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
-    l::need(j6(&driver.sender.work))?;
+    let imported = current_local::i5_recovery_inputs(driver)?;
+    l::need(j6(&driver.sender.work) || imported.is_some())?;
+    if let Some([original, backend, _]) = imported {
+        l::need(driver.sender.original == original && driver.owner_backend == backend)?;
+    }
     // Explicit local restore has already opened the owner recovery factor.
     // Authenticate the retained complete original catalog before relinquishing
     // the working server's old epoch. Old actor Authorities remain fenced.
@@ -354,25 +358,37 @@ pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
     s19::takeover(driver)
 }
 pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
-    l::need(j6(&driver.sender.work))?;
+    let imported = current_local::i5_recovery_inputs(driver)?;
+    l::need(j6(&driver.sender.work) || imported.is_some())?;
     let mut request = l::Cursor::new(body);
     let original = request.path()?;
     let backend = request.path()?;
     let kit = request.path()?;
     request.end()?;
     let inputs = original.parent().ok_or(Error::Denied)?;
-    l::need(
-        l::is_s26_path(inputs)
-            && inputs
-                .file_name()
-                .is_some_and(|name| name == "original-inputs")
-            && original.file_name().is_some_and(|name| name == "original")
-            && backend == inputs.join("software-backend")
-            && kit == inputs.join("service-recovery"),
-    )?;
+    if let Some(expected) = &imported {
+        l::need([&original, &backend, &kit] == expected.each_ref())?;
+    } else {
+        l::need(
+            l::is_s26_path(inputs)
+                && inputs
+                    .file_name()
+                    .is_some_and(|name| name == "original-inputs")
+                && original.file_name().is_some_and(|name| name == "original")
+                && backend == inputs.join("software-backend")
+                && kit == inputs.join("service-recovery"),
+        )?;
+    }
     l::need(l::read(&original, 160)?.as_slice() == driver.sender.pair.original)?;
     let root = driver.sender.work.parent().ok_or(Error::Denied)?;
-    l::need(root == Path::new(l::PRIVATE_S26).join("q"))?;
+    l::need(
+        root == Path::new(if imported.is_some() {
+            l::PRIVATE_DPOS_I5
+        } else {
+            l::PRIVATE_S26
+        })
+        .join(if imported.is_some() { "r" } else { "q" }),
+    )?;
     let pin = l::read(&root.join("archive-worker-pin"), 2048)?;
     let mut pin = l::Cursor::new(&pin);
     let worker = PathBuf::from(std::str::from_utf8(pin.blob(1000)?).map_err(|_| Error::Invalid)?);
@@ -382,7 +398,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let mut proposed = s19::load_original_bytes(
         &raw,
         root,
-        backend,
+        backend.clone(),
         driver.sender.clock.clone(),
         &worker,
         worker_hash,
@@ -392,7 +408,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         proposed.sender.pair == driver.sender.pair
             && proposed.recipient.pair == driver.recipient.pair,
     )?;
-    proposed.sender.original = original;
+    proposed.sender.original = original.clone();
     // Open a real existing owner control in fresh capture paths. An old cached
     // successful decrypt cannot validate a wrong or changed imported factor.
     let prefix = proposed.sender.catalog(0)?;
@@ -416,7 +432,15 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         proposed.sender.pair.capacity,
     ))?;
     l::need(intent.template().pair == checked(proposed.sender.pair.identity())?)?;
-    *driver = proposed;
+    if imported.is_some() {
+        // The fresh real factor opening above is the only gate for replacing
+        // these sources. Keep every current route, inventory, session, epoch,
+        // native publication and child record of the existing I5 coordinator.
+        driver.sender.original = original;
+        driver.owner_backend = backend;
+    } else {
+        *driver = proposed;
+    }
     Ok(b"PNDRS26REBIND\x01".to_vec())
 }
 pub(super) fn directory(path: &Path) -> Result<()> {

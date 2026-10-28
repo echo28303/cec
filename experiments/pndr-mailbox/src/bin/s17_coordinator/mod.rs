@@ -2683,6 +2683,13 @@ impl Driver {
                 _ => return Err(Error::Busy),
             }
         }
+        if matches!(op, 33 | 36) && self.sender.pair.capacity == w::Capacity::DposI5LocalV1 {
+            if op == 36 {
+                return s26::rebind(self, body);
+            }
+            l::need(body.is_empty())?;
+            return s26::takeover(self);
+        }
         if l::is_s28_path(&self.sender.work) && matches!(op, 33 | 36) {
             return Err(Error::Denied);
         }
