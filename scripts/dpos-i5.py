@@ -32,6 +32,7 @@ REVIEWED_WALLET_SELECTION_SHA256 = '6fba71dc3290afae04d4e6727bc079bf3584fe33223b
 REVIEWED_WALLET_SELECTION02_SHA256 = 'c557085c3ec8a7f05804d5f6f58f2092c3ee2c9f405772f68d3c448a22ffe9de'
 REVIEWED_WALLET_SELECTION03_SHA256 = '2ee9992a0e5083afac88489c5831f9854f318f1f61e0990ba2eb266abebc1f9e'
 REVIEWED_WALLET_SELECTION04_SHA256 = '7331eba7b99e3c5a7404976731251c9d163f6c62f0327595521a42b10fd67c27'
+REVIEWED_WALLET_SELECTION05_SHA256 = None
 _INITIAL_PROTECTION_CONTINUATION = object()
 _INITIAL_ADOPTION_CONTINUATION = object()
 _ADOPTION_RECONCILIATION_CONTINUATION = object()
@@ -340,7 +341,7 @@ class Journey:
         save(path, {'height': height, 'owner': owner, 'restored': restored,
                     'request': request, 'payout_nullifier': payout, 'transaction': transaction,
                     'receive': owner == 1 or stage == 'contacts'})
-        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target], 7200 if stage == 'restore' else 2400)
+        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target], 7200 if stage in ('restore', 'resume-restore') else 2400)
         return read_json(target), target
 
     def owner(self, config, command):
@@ -414,7 +415,7 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01')), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01')), 'EXACT_PROVIDER_CAPTURE_LABEL')
         label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
@@ -634,7 +635,24 @@ class Journey:
         self.run.start()
         self.until(self.height, lambda height: height >= before+1, 'SAME_GUARDED_NATIVE_RESTART')
         self.current()
-        self.phase('restore', output=ROOT/'restore-result.json')
+        return self.finish_after_request(adoption, request, request_id, snapshot, effective, offline)
+
+    def resume_original_restore(self):
+        self.run.start()
+        self.until(self.height, lambda height: height >= 484, 'ORIGINAL_POST_EXIT_NATIVE_HISTORY')
+        self.clock(resume=True)
+        self.providers(resume=True, label='providers-restore-repair-01')
+        evidence = read_json(CHECKOUT/'.local/dpos-i5-exit-inclusion484-01.json')
+        adoption = {'planned': read_json(ROOT/'captures/014-claim-adopt/stdout'),
+                    'transaction': ORIGINAL_ADOPTION_TX, 'height': 226,
+                    'confirmed': read_json(ROOT/'captures/022-claim-confirm/stdout')}
+        request = {'planned': read_json(ROOT/'captures/023-claim-request/stdout'),
+                   'transaction': evidence['transaction'], 'height': evidence['height'], 'confirmed': None}
+        return self.finish_after_request(adoption, request, request['planned']['inputs'][0],
+            evidence['snapshot_height'], evidence['effective_height'], read_json(ROOT/'original-owner-offline.json'), resume_restore=True)
+
+    def finish_after_request(self, adoption, request, request_id, snapshot, effective, offline, *, resume_restore=False):
+        self.phase('resume-restore' if resume_restore else 'restore', output=ROOT/'restore-result.json')
         _, restored_config = self.phase('config', restored=True)
         self.owner(restored_config, {'op': 'sync', 'height': self.current()})
         recovered_request = self.owner(restored_config, {'op': 'confirm', 'plan': request['planned']['plan']})
@@ -948,8 +966,8 @@ def continue_repaired_node(args):
 
 
 def _select_repaired_wallet(roles, selection_number, *, _reuse_confirmation=False):
-    """Only the four fixed reviewed wallet selections; original roles remain."""
-    need(type(selection_number) is int and selection_number in (1, 2, 3, 4), 'EXACT_ORIGINAL_WALLET_SELECTION')
+    """Only the five fixed reviewed wallet selections; original roles remain."""
+    need(type(selection_number) is int and selection_number in (1, 2, 3, 4, 5), 'EXACT_ORIGINAL_WALLET_SELECTION')
     need(_reuse_confirmation is False or (_reuse_confirmation is True and selection_number == 4), 'EXACT_INSTALLED_CONFIRMATION_WALLET_ONLY')
     if selection_number == 1:
         pin = REVIEWED_WALLET_SELECTION_SHA256
@@ -966,32 +984,41 @@ def _select_repaired_wallet(roles, selection_number, *, _reuse_confirmation=Fals
         prior_outcome = 'execution-outcome-adoption-repair-01.json'
         prior_outcome_sha = '47579fb9aae6589a29a3e8fd0ab15a8b4f380dcceeb7b3a482616c3c1096665e'
         ancestor = 'c2e59742010648d87b25302b7a3ade2e5a459662'
-    else:
+    elif selection_number == 4:
         pin = REVIEWED_WALLET_SELECTION04_SHA256
         prior_outcome = 'execution-outcome-adoption-reconciliation-01.json'
         prior_outcome_sha = '65a0db4eaedd27993e02888b9bd9c5dc352b6546cf327ab524612043530b434e'
         ancestor = '4be1194f9904f1611f3a35a57544e1ce1fcd6e6f'
+    else:
+        pin = REVIEWED_WALLET_SELECTION05_SHA256
+        prior_outcome = 'execution-outcome-guard-repair-01.json'
+        prior_outcome_sha = '1238e4a2941600d7eab88f3f43e95f5bf62d6c0cfd20c1d82c345ddb31b25a26'
+        ancestor = 'fdfe19ea03d5739560f17e137740a945f63afd8c'
     need(type(pin) is str and HEX.fullmatch(pin), 'REVIEWED_PROTECTION_WALLET_PIN_REQUIRED')
     selected = read_json(ROOT/'wallet-repair-selection-04.json' if _reuse_confirmation else CHECKOUT/'.local'/f'dpos-i5-wallet-selection-{selection_number:02}.json')
     fields = {'schema', 'run_id', 'original_runtime_build', 'original_worker_build',
               'original_runtime_sha256', 'node_selection_sha256', 'prior_outcome_sha256',
               'source_revision', 'source_tree', 'source_expected', 'wallet_build_id',
               'wallet_sha256', 'wallet_bytes', 'features'}
-    if selection_number in (2, 3, 4):
+    if selection_number in (2, 3, 4, 5):
         fields.add('predecessor_selection_sha256')
         previous_pin = {2: REVIEWED_WALLET_SELECTION_SHA256, 3: REVIEWED_WALLET_SELECTION02_SHA256,
-                        4: REVIEWED_WALLET_SELECTION03_SHA256}[selection_number]
+                        4: REVIEWED_WALLET_SELECTION03_SHA256, 5: REVIEWED_WALLET_SELECTION04_SHA256}[selection_number]
         need(retained_sha(ROOT/f'wallet-repair-selection-{selection_number-1:02}.json') == previous_pin,
              'EXACT_INSTALLED_PREDECESSOR_WALLET_SELECTION')
         previous = read_json(ROOT/f'wallet-repair-selection-{selection_number-1:02}.json')
         need(selected.get('predecessor_selection_sha256') == previous_pin
              and selected.get('wallet_sha256') != previous['wallet_sha256'], 'EXACT_WALLET_SELECTION_PREDECESSOR')
     expected_node_selection = 'a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113'
-    if selection_number in (3, 4):
+    if selection_number == 5:
+        fields.add('guard_selection_sha256')
+        need(selected.get('guard_selection_sha256') == retained_sha(ROOT/'native/guard-repair-selection-01.json')
+             == '81c72999ee72b17aa307acc9737419d0b5868ae642455be1d5472d07bd980a68', 'EXACT_INSTALLED_GUARD_FOR_RESTORE')
+    if selection_number in (3, 4, 5):
         expected_node_selection = '6c497f0a364556c6b996e15d42901a352fb269379535dcd6d1deb259e8730075'
         need(retained_sha(CHECKOUT/'.local/dpos-i5-node-selection-03.json') == expected_node_selection,
              'EXACT_REVIEWED_NODE03_FOR_CURRENT_WALLET')
-        if selection_number == 4:
+        if selection_number in (4, 5):
             need(retained_sha(ROOT/'native/node-repair-selection-03.json') == expected_node_selection,
                  'EXACT_INSTALLED_NODE03_FOR_CONFIRMATION')
     need(set(selected) == fields and hashlib.sha256(encoded(selected)).hexdigest() == pin,
@@ -1011,12 +1038,14 @@ def _select_repaired_wallet(roles, selection_number, *, _reuse_confirmation=Fals
          and all(type(selected[name]) is str and re.fullmatch('[0-9a-f]{40}', selected[name]) for name in ('source_revision', 'source_tree')),
          'PROTECTION_WALLET_ORIGINAL_CONTEXT')
     source_paths = {'Cargo.lock', 'crates/cec-wallet/src/pndr_send_protection.rs', 'crates/cec-wallet/src/dpos_i5_journey.rs'}
-    if selection_number in (2, 3, 4):
+    if selection_number in (2, 3, 4, 5):
         source_paths.add('crates/cec-wallet/src/dpos_owner.rs')
-    if selection_number in (3, 4):
+    if selection_number in (3, 4, 5):
         source_paths.update(('crates/cec-abci/src/incremental.rs', 'crates/cec-ledger/src/state_view.rs'))
-    if selection_number == 4:
+    if selection_number in (4, 5):
         source_paths.update(('crates/cec-wallet/src/current_wallet.rs', 'crates/cec-ledger/src/paged_state/payment_row.rs'))
+    if selection_number == 5:
+        source_paths.add('crates/cec-wallet/src/pndr_owner_restore.rs')
     need(type(selected['source_expected']) is dict and set(selected['source_expected']) == source_paths
          and all(type(value) is str and HEX.fullmatch(value) for value in selected['source_expected'].values())
          and selected['source_expected']['Cargo.lock'] == '965cc830c78e2101b7c34881da4ad1666f9eb3705153e3ded10c49ecd3e27323',
@@ -1066,6 +1095,10 @@ def select_confirmation_wallet(roles):
 
 def reopen_confirmation_wallet(roles):
     return _select_repaired_wallet(roles, 4, _reuse_confirmation=True)
+
+
+def select_restore_wallet(roles):
+    return _select_repaired_wallet(roles, 5)
 
 
 def _original_identity_authority_paths():
@@ -1485,10 +1518,101 @@ def continue_guarded_adoption_confirmation(args):
     return _continue_original_confirmation(args, guard_repair=True)
 
 
+def require_original_restore_refusal(roles):
+    """Resume only the original pre-history destination, with the old owner offline."""
+    bindings = {
+        'execution-outcome-guard-repair-01.json': '1238e4a2941600d7eab88f3f43e95f5bf62d6c0cfd20c1d82c345ddb31b25a26',
+        'native/processes.json': '496d172ce48a7fb14659578453a63352b4b1c9f793d5fe33f5cade7d1d22d0c1',
+        'native/native-signing-guards/v000.json': 'b76c664ef5938b0f9cfac433a49b791d41e9a207aea0bcce491fcea109adc2ea',
+        'native/guard-repair-selection-01.json': '81c72999ee72b17aa307acc9737419d0b5868ae642455be1d5472d07bd980a68',
+        'wallet-repair-selection-04.json': REVIEWED_WALLET_SELECTION04_SHA256,
+        'adoption-corrected-send-01.json': '426fcb58015ae8049b01fc8c7c8c35133f5c5629becdf31c48bec25b033802c2',
+        'adoption-reconciliation-confirmed-01.json': '2bfde94f759bd9696d7ddcfd65d0e4efe644fb64d928cab297d50cc0681f098a',
+        'original-owner-offline.json': '4bdb744225e4880a562362262669edaedaa4c5b7af4bc109ecffd4361dbef2f8',
+        'guarded-interruption.json': '772aea6d6cb6130d346fd265c4a76cddd47dc28c2d47e78b854e62a5d77827b8',
+        'missing-kit-refusal.json': 'c81a9f0d746e789993c03ae8054478476b6a9549c7ff38007881ee502ae8b53e',
+        'saved-recovery/r-original-kit': '4204513cba045167811f8c939348f793625d03bd74dd8c77a04df8cbe4a95f41',
+        'saved-recovery/r-trust.json': '22fc4833846320676f7b184f7541bdae30117123381422ba65da689e95833a45',
+        'captures/022-claim-confirm/stdout': '4433f474de03b8ff0e0d85faf2f1945121e99bed247d9303067d032442949100',
+        'captures/023-claim-request/stdout': 'a2c51ffdc4e8b5fc6963db0c9db57635fe12a8c83d5f8c3960c7d0ac0dce567c',
+        'captures/024-claim-prove/stdout': 'cb50c6ea4582ece207860147b381cb61128e3fd9b0939765f41a29fa969bfa57',
+        'captures/025-claim-submit/stdout': '28018475653b3af6ce5f29d2103f0826507d20a599f7bc5d7846383f32ed03ce',
+        'captures/026-owner-restore/stderr': '01da458085b957e16fddf1dba24fe733d4b9a0baa7408bf58f32d1ce24bbda0f',
+    }
+    need(all(retained_sha(ROOT/path) == value for path, value in bindings.items()), 'EXACT_ORIGINAL_PRE_HISTORY_RESTORE_REFUSAL')
+    labels = {'001-identities', '002-compiled-profile', '003-initialize', '004-initializer-tail', '005-node-admission',
+              '006-node-assembly', '007-owner-create', '008-owner-protect', '009-owner-protect', '010-owner-contacts',
+              '011-owner-config', '012-claim-adopt', '013-claim-sync', '014-claim-adopt', '015-claim-prove', '016-claim-submit',
+              '017-owner-status', '018-claim-check', '019-claim-submit', '020-claim-sync', '021-owner-status', '022-claim-confirm',
+              '023-claim-request', '024-claim-prove', '025-claim-submit', '026-owner-restore', 'providers',
+              'providers-protection-repair-01', 'providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-guard-repair-01'}
+    expected = labels | {f'journey-input-{n:03}.json' for n in (1, 2, 3, 4, 5, 11, 15, 20)}
+    expected |= {f'journey-output-{n:03}.json' for n in (1, 3, 4, 5, 11, 15)}
+    expected |= {f'claim-input-{n:03}.json' for n in (6, 7, 8, 9, 10, 12, 13, 14, 16, 17, 18, 19)}
+    need({p.name for p in (ROOT/'captures').iterdir()} == expected, 'NO_LATER_OR_UNKNOWN_RESTORE_PHASE')
+    wallet = str(Path(roles['wallet']['path']).parent/read_json(ROOT/'wallet-repair-selection-04.json')['wallet_sha256'])
+    for label in ('021-owner-status', '022-claim-confirm', '023-claim-request', '024-claim-prove', '025-claim-submit'):
+        need(read_json(ROOT/'captures'/label/'result.json') == {'exit_code': 0}, 'ORIGINAL_FINANCIAL_STAGES_COMPLETED')
+    need(read_json(ROOT/'captures/026-owner-restore/result.json') == {'exit_code': 1}
+         and (ROOT/'captures/026-owner-restore/stdout').read_bytes() == b''
+         and read_json(ROOT/'captures/026-owner-restore/process.json')['argv'] == [wallet, 'dpos-journey', 'restore',
+             str(ROOT/'captures/journey-input-020.json'), str(ROOT/'restore-result.json')], 'ORIGINAL_RESTORE_STOPPED_BEFORE_HISTORY')
+    offline = read_json(ROOT/'original-owner-offline.json')
+    need(offline['status'] == 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE' and offline['restoration_receives_cold_path'] is False
+         and offline['native_after_rename']['height'] == 431 < offline['scheduled_effective_height'] == 482,
+         'ORIGINAL_OWNER_WAS_OFFLINE_BEFORE_E')
+    for row in offline['preserved_inodes']:
+        need(row['name'] in ('wallet', 'keyring', 'public-pages') and not os.path.lexists(ROOT/'w/r'/row['name']), 'ORIGINAL_OWNER_REMAINS_UNAVAILABLE')
+        path = ROOT/'offline-owner/r'/row['name']; info = path.lstat()
+        need(stat.S_ISDIR(info.st_mode) and not path.is_symlink() and info.st_uid == os.getuid()
+             and info.st_mode & 0o077 == 0 and (info.st_dev, info.st_ino) == (row['device'], row['inode']),
+             'ORIGINAL_OFFLINE_OWNER_INODES_RETAINED')
+    need({p.name for p in (ROOT/'recovery').iterdir()} == {'kit-check', 'r'}
+         and {p.name for p in (ROOT/'recovery/r').iterdir()} == {'engine-genesis.json', 'original-inputs'}
+         and retained_sha(ROOT/'recovery/r/engine-genesis.json') == retained_sha(ROOT/'native/engine-genesis.json'),
+         'EXACT_RETAINED_PRE_HISTORY_RESTORE_DESTINATION')
+    # The current restore primitive compares imported original inputs to a fresh
+    # authenticated original-kit check; never read the cold wallet or replace them.
+    need((ROOT/'recovery/r/original-inputs').is_dir() and not (ROOT/'recovery/r/original-inputs').is_symlink()
+         and (ROOT/'recovery/kit-check').is_dir(), 'ORIGINAL_RESTORE_INPUTS_AND_OLD_KIT_CHECK_RETAINED')
+    evidence_path = CHECKOUT/'.local/dpos-i5-exit-inclusion484-01.json'
+    need(retained_sha(evidence_path) == 'c1c155c32cb63a12048c4d57aa8a0368a7dcfbae20f05991f87afacda70a1e9c', 'ORIGINAL_SIGNED_EXIT_REPLAY_DATA')
+    evidence = read_json(evidence_path)
+    need(evidence['transaction'] == 'b7511ce395e698506b3c26aa6b32992f7d2728fdbd8876e563528330467189fe'
+         and evidence['candidate_sha256'] == '7d452789d8f0d7a86a384a8c0378668968b5429703ff86915e4075390a343992'
+         and (evidence['height'], evidence['snapshot_height'], evidence['effective_height']) == (431, 480, 482), 'ORIGINAL_REQUEST_AND_H_PLUS_TWO_DATA')
+    for name in ('result.json', 'restore-result.json', 'wallet-repair-selection-05.json', 'execution-outcome-restore-repair-01.json',
+                 'recovery/kit-check-resume-01', 'recovery/missing-kit-check', 'saved-recovery/required-kit-unavailable'):
+        need(not os.path.lexists(ROOT/name), 'RESTORE_CONTINUATION_REQUIRES_ABSENT_LATER_STATE')
+    provider = read_json(ROOT/'captures/providers-guard-repair-01/process.json')
+    need(provider == {'pid': 2777427, 'argv': [roles['provider']['path'], '--local-current', str(ROOT/'provider-plan')]}
+         and read_json(ROOT/'execution-outcome-guard-repair-01.json')['owned_children'] == [{'pid': 2777427, 'exit_code': 0}], 'ORIGINAL_RESTORE_PROVIDER_STOPPED')
+    need(retained_clock() >= 1793220931, 'ORIGINAL_PRE_HISTORY_CLOCK_HIGH_WATER')
+
+
+def continue_original_restore(args):
+    roles = retained_runtime_roles(args)
+    require_original_restore_refusal(roles)
+    roles = select_restore_wallet(roles)
+    capture = Capture(); capture.ordinal = 26
+    journey = None; success = False; error = None
+    try:
+        original_lab, run = load_lab().reopen_dpos_i5_repaired_guard(ROOT/'native')
+        journey = Journey(capture, original_lab, run, roles); journey.counter = 20
+        outcome = journey.resume_original_restore()
+        save(ROOT/'result.json', outcome); success = True
+        return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+    except BaseException as caught:
+        error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+        raise
+    finally:
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-restore-repair-01.json')
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
@@ -1515,6 +1639,8 @@ def main():
             result = continue_adoption_confirmation(args)
         elif args.action == 'resume-guarded-adoption-confirmation':
             result = continue_guarded_adoption_confirmation(args)
+        elif args.action == 'resume-original-restore':
+            result = continue_original_restore(args)
         else:
             result, _, _ = preflight(args.artifact_build, scale=args.window_scale_seconds)
     print(encoded(result).decode(), end='')

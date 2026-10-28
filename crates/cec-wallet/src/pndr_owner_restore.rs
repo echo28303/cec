@@ -171,7 +171,7 @@ fn same_original_inputs(imported: &Path, retained: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn pre_history_resume(destination: &Path) -> Result<bool> {
+pub(crate) fn pre_history_resume(destination: &Path) -> Result<bool> {
     let names = fs::read_dir(destination)
         .map_err(|_| WalletError::Io)?
         .map(|entry| entry.map(|e| e.file_name()).map_err(|_| WalletError::Io))
@@ -181,6 +181,26 @@ fn pre_history_resume(destination: &Path) -> Result<bool> {
             std::ffi::OsString::from("original-inputs"),
             std::ffi::OsString::from("engine-genesis.json"),
         ]))
+}
+fn original_receive_enrollment(
+    original: &[u8; 160],
+    imported: &[u8],
+    own_receive: &[u8],
+    outgoing: &[u8],
+) -> Result<Pair> {
+    if imported != own_receive {
+        return Err(WalletError::Network);
+    }
+    let (pair, _, sender) = guarded(protection::enrollment_context(imported))?;
+    let (base_pair, _, base_sender) = guarded(protection::enrollment_context(outgoing))?;
+    if pair.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
+        || pair.original != *original
+        || pair != base_pair
+        || sender != base_sender
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(pair)
 }
 fn restore_stage<T>(stage: &'static str, outcome: Result<T>) -> Result<T> {
     outcome.inspect_err(|error| {
@@ -567,27 +587,26 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
         "ORIGINAL_ENROLLMENT",
         read(&inputs.join("enrollment"), 16384),
     )?;
-    let (pair, _, _) = restore_stage(
-        "ORIGINAL_ENROLLMENT",
-        guarded(protection::enrollment_context(&enrollment)),
-    )?;
-    if pair.original != original.0 {
-        return restore_stage("ORIGINAL_ENROLLMENT_CONTEXT", Err(WalletError::Network));
-    }
     let endpoint_root = request
         .coordinator
         .parent()
         .ok_or(WalletError::Permissions)?
         .to_path_buf();
-    if restore_stage(
+    let own_receive = restore_stage(
+        "COORDINATOR_OWN_RECEIVE_ENROLLMENT",
+        read(&endpoint_root.join("own-receive-enrollment"), 16384),
+    )?;
+    let outgoing = restore_stage(
         "COORDINATOR_ENROLLMENT",
         read(&endpoint_root.join("enrollment"), 16384),
-    )?
-    .as_slice()
-        != enrollment.as_slice()
-    {
-        return restore_stage("COORDINATOR_ENROLLMENT_CONTEXT", Err(WalletError::Network));
-    }
+    )?;
+    // The kit authenticates this owner's receiving enrollment. Its recipient
+    // differs from the outgoing route; the original sender authority must be
+    // identical in both, as in the ordinary current-local service contract.
+    let pair = restore_stage(
+        "COORDINATOR_ENROLLMENT_CONTEXT",
+        original_receive_enrollment(&original.0, &enrollment, &own_receive, &outgoing),
+    )?;
     // Replace only the owner coordinator's recovery-factor source using the
     // actually imported original kit. Its provider stores/grants remain intact;
     // no lost-device backend path may be a hidden recovery dependency.
@@ -1039,6 +1058,75 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the retained original I5 public enrollment fixture"]
+    fn i5_restore_joins_original_receive_and_outgoing_enrollment() -> Result<()> {
+        let root =
+            PathBuf::from(std::env::var_os("CEC_I5_RESTORE_CONTEXT").ok_or(WalletError::Request)?);
+        let inputs = root.join("recovery/r/original-inputs");
+        let original: [u8; 160] = read(&inputs.join("original"), 160)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let imported = read(&inputs.join("enrollment"), 16384)?;
+        let own = read(&root.join("r/own-receive-enrollment"), 16384)?;
+        let outgoing = read(&root.join("r/enrollment"), 16384)?;
+        // These are the actual independently enrolled public encodings. The
+        // valid case must exercise different recipient contexts, not equality
+        // of the two roles that concealed this missing restore join.
+        assert_ne!(imported.as_slice(), outgoing.as_slice());
+        let selected = original_receive_enrollment(&original, &imported, &own, &outgoing)?;
+        assert_eq!(selected.original, original);
+        assert!(original_receive_enrollment(&original, &imported, &[], &outgoing).is_err());
+        assert!(original_receive_enrollment(&original, &outgoing, &own, &outgoing).is_err());
+        let mut wrong_original = original;
+        wrong_original[0] ^= 1;
+        assert!(original_receive_enrollment(&wrong_original, &imported, &own, &outgoing).is_err());
+        let mut wrong_recipient = own.to_vec();
+        wrong_recipient[own.len() - 8 - 296] ^= 1;
+        assert!(
+            original_receive_enrollment(&original, &imported, &wrong_recipient, &outgoing).is_err()
+        );
+        let mut wrong_sender = outgoing.to_vec();
+        let last = wrong_sender.len() - 1;
+        wrong_sender[last] ^= 1;
+        assert!(protection::enrollment_context(&wrong_sender).is_ok());
+        assert!(original_receive_enrollment(&original, &imported, &own, &wrong_sender).is_err());
+        let change_pair = |raw: &[u8], pair: &Pair| -> Result<Vec<u8>> {
+            let len = u32::from_be_bytes(raw[10..14].try_into().unwrap()) as usize;
+            let encoded = guarded(pair.encode())?;
+            let mut out = raw[..10].to_vec();
+            out.extend((encoded.len() as u32).to_be_bytes());
+            out.extend(encoded);
+            out.extend(&raw[14 + len..]);
+            Ok(out)
+        };
+        let mut other_pair = selected.clone();
+        other_pair.original[0] ^= 1;
+        let wrong_pair = change_pair(&outgoing, &other_pair)?;
+        assert!(protection::enrollment_context(&wrong_pair).is_ok());
+        assert!(original_receive_enrollment(&original, &imported, &own, &wrong_pair).is_err());
+        other_pair = selected;
+        other_pair.capacity = cec_core::pndr_publication::Capacity::S28LocalV1;
+        let other_import = change_pair(&imported, &other_pair)?;
+        let other_base = change_pair(&outgoing, &other_pair)?;
+        assert!(protection::enrollment_context(&other_import).is_ok());
+        assert!(
+            original_receive_enrollment(&original, &other_import, &other_import, &other_base)
+                .is_err()
+        );
+        assert!(
+            original_receive_enrollment(
+                &original,
+                &imported[..imported.len() - 1],
+                &own,
+                &outgoing
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     fn signed_discovery(
         capacity: cec_core::pndr_publication::Capacity,

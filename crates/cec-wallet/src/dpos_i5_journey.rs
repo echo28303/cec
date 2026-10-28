@@ -419,7 +419,7 @@ impl Journey {
             Ok(json!({"status":"CURRENT_CONTACTS_CHECKED"}))
         })
     }
-    fn restore(&self) -> Check<Value> {
+    fn restore(&self, resume_pre_history: bool) -> Check<Value> {
         let trust: Value = read(&self.root.join("saved-recovery/r-trust.json"))?;
         let original: [u8; 160] = ck(
             ck(
@@ -449,7 +449,11 @@ impl Journey {
                 factor: RecoveryFactor::SoftwareRecoveryKitV1,
                 kit: self.root.join("saved-recovery/r-original-kit"),
                 worker: pin_role("archive")?,
-                workspace: self.root.join("recovery/kit-check"),
+                workspace: self.root.join(if resume_pre_history {
+                    "recovery/kit-check-resume-01"
+                } else {
+                    "recovery/kit-check"
+                }),
             },
             destination: self.root.join("recovery/r"),
             coordinator: self.root.join("r/c.sock"),
@@ -462,32 +466,45 @@ impl Journey {
             archive_codec: runtime::ArchiveCodecSettings::DposI5LocalV1,
             timeout_seconds: 7200,
         };
-        // Exercise the same required-kit check used before restore can obtain
-        // writer authority. No working-wallet data or substitute kit is offered.
-        let missing = KitCheckRequest {
-            trust: request.kit.trust.clone(),
-            factor: RecoveryFactor::SoftwareRecoveryKitV1,
-            kit: self.root.join("saved-recovery/required-kit-unavailable"),
-            worker: ArchiveWorkerPin {
-                path: request.kit.worker.path.clone(),
-                sha256: request.kit.worker.sha256,
-            },
-            workspace: self.root.join("recovery/missing-kit-check"),
-        };
-        need(!missing.kit.exists(), "I5_MISSING_KIT_FIXTURE")?;
-        let refusal = crate::pndr_recovery_kit::SoftwareRecoveryKitV1::self_check(&missing);
-        need(
-            matches!(refusal, Err(crate::WalletError::Permissions))
-                && !missing.workspace.exists()
-                && !request.destination.exists(),
-            "I5_MISSING_KIT_MUST_REFUSE_BEFORE_WRITER_OR_CREDIT",
-        )?;
-        save(
-            &self.root.join("missing-kit-refusal.json"),
-            &json!({"status":"EXPECTED_REFUSAL","scope":"required original-kit preflight","writer_created":false,"credit_created":false,"original_saved_kit_retained":true}),
-        )?;
+        let refusal_record = json!({"status":"EXPECTED_REFUSAL","scope":"required original-kit preflight","writer_created":false,"credit_created":false,"original_saved_kit_retained":true});
+        if resume_pre_history {
+            need(
+                ck(
+                    crate::pndr_owner_restore::pre_history_resume(&request.destination),
+                    "I5_RESTORE_PARTIAL_STATE",
+                )? && read::<Value>(&self.root.join("missing-kit-refusal.json"))? == refusal_record
+                    && !request.kit.workspace.exists(),
+                "I5_RESTORE_PRE_HISTORY_ONLY",
+            )?;
+        } else {
+            // Exercise the same required-kit check used before restore can obtain
+            // writer authority. No working-wallet data or substitute kit is offered.
+            let missing = KitCheckRequest {
+                trust: request.kit.trust.clone(),
+                factor: RecoveryFactor::SoftwareRecoveryKitV1,
+                kit: self.root.join("saved-recovery/required-kit-unavailable"),
+                worker: ArchiveWorkerPin {
+                    path: request.kit.worker.path.clone(),
+                    sha256: request.kit.worker.sha256,
+                },
+                workspace: self.root.join("recovery/missing-kit-check"),
+            };
+            need(!missing.kit.exists(), "I5_MISSING_KIT_FIXTURE")?;
+            let refusal = crate::pndr_recovery_kit::SoftwareRecoveryKitV1::self_check(&missing);
+            need(
+                matches!(refusal, Err(crate::WalletError::Permissions))
+                    && !missing.workspace.exists()
+                    && !request.destination.exists(),
+                "I5_MISSING_KIT_MUST_REFUSE_BEFORE_WRITER_OR_CREDIT",
+            )?;
+            save(&self.root.join("missing-kit-refusal.json"), &refusal_record)?;
+        }
         let report = ck(
-            crate::pndr_owner_restore::restore(request),
+            if resume_pre_history {
+                crate::pndr_owner_restore::resume(request)
+            } else {
+                crate::pndr_owner_restore::restore(request)
+            },
             "I5_ORIGINAL_KIT_RESTORE",
         )?;
         need(report.disk_reopened, "I5_RESTORE_REOPEN")?;
@@ -666,7 +683,8 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         "protect" => run.protect(),
         "config" => run.config(&input),
         "contacts" => run.contacts(&input),
-        "restore" => run.restore(),
+        "restore" => run.restore(false),
+        "resume-restore" => run.restore(true),
         "status" => run.snapshot(&input),
         "send" => run.send(&input),
         "receive" => run.receive(&input),
