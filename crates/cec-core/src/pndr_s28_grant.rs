@@ -161,9 +161,9 @@ fn cap<'a>(raw: &'a [u8], c: &Cat<'_>, right: u8) -> Result<&'a [u8]> {
         object > 0
             && object as usize <= L::MAX_OBJECT_BYTES
             && bytes > 0
-            && bytes <= 4u64 * 1024 * 1024 * 1024
+            && bytes <= L::NAMESPACE_BYTES
             && objects > 0
-            && objects <= 4096
+            && objects <= L::NAMESPACE_OBJECTS
             && generation == c.generation,
     )?;
     Ok(raw)
@@ -539,7 +539,7 @@ fn config_base(base: &[u8], c: &Cat<'_>, puts: &[&[u8]], funded: &[&[u8]]) -> Re
             && r.id()? == c.namespace
             && r.id()? == c.key,
     )?;
-    need(r.u32()? == 4096 && r.u64()? == 4u64 * 1024 * 1024 * 1024 && r.byte()? == 4)?;
+    need(r.u32()? == L::NAMESPACE_OBJECTS && r.u64()? == L::NAMESPACE_BYTES && r.byte()? == 4)?;
     for expected in puts.iter().copied().chain(std::iter::once(c.read)) {
         need(r.take(226)? == expected)?;
         cap(expected, c, if expected == c.read { 2 } else { 1 })?;
@@ -679,8 +679,9 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         }
     }
     for run in [
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01",
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",
@@ -779,8 +780,8 @@ mod tests {
                 assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
             }
         }
-        let nam = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06");
-        for run in ["run-01", "run-02"] {
+        let nam = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07");
+        for run in ["run-03"] {
             for role in ["p", "q", "r"] {
                 let root = nam.join(run).join(role);
                 assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
@@ -789,7 +790,47 @@ mod tests {
                 assert!(s28_endpoint_root(&nam.join(run).join(tail)).is_err());
             }
         }
-        assert!(s28_endpoint_root(&nam.join("run-03/p/c.sock")).is_err());
+        let s08 = std::path::Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
+        );
+        let fresh = s08.parent().unwrap().join("integration-run-02");
+        for run in [s08, fresh.as_path()] {
+            for role in ["p", "q", "r"] {
+                let root = run.join(role);
+                assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            }
+        }
+        for tail in [
+            "s/c.sock",
+            "p/m.sock",
+            "p/./c.sock",
+            "p/../q/c.sock",
+            "../integration-run-01/p/c.sock",
+            "../integration-run-02/p/c.sock",
+            "recovery/p/c.sock",
+            "p/c.sock/../c.sock",
+        ] {
+            assert!(s28_endpoint_root(&s08.join(tail)).is_err());
+        }
+        for foreign in [
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-03/p/c.sock",
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01-extra/p/c.sock",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-run-01/p/c.sock",
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/foreign/.local/CEC-NAM/S08/integration-run-01/p/c.sock",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03/../../S08/integration-run-01/p/c.sock",
+        ] {
+            assert!(s28_endpoint_root(std::path::Path::new(foreign)).is_err());
+        }
+        for run in ["run-01", "run-02", "run-04"] {
+            assert!(s28_endpoint_root(&nam.join(run).join("p/c.sock")).is_err());
+        }
+        for run in ["run-01", "run-02"] {
+            let old =
+                std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06")
+                    .join(run)
+                    .join("p/c.sock");
+            assert!(s28_endpoint_root(&old).is_err());
+        }
         let s29 = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29");
         for run in ["run-01", "run-02"] {
             for role in ["p", "q", "r"] {
@@ -893,7 +934,7 @@ mod tests {
         assert_eq!(p[3], 604900);
         assert_eq!(p[2] + p[4], p[3]);
         assert_eq!(p[9] * 2, p[12]);
-        assert_eq!(p[8], 2500);
+        assert_eq!(p[8], L::MAX_MEMBERS as u64);
         assert!(p[1] > 0);
         let next = policy_numbers(101).unwrap();
         assert_eq!(p[1], next[1]);
@@ -931,8 +972,8 @@ mod tests {
             }
             raw.push(right);
             raw.extend((L::MAX_OBJECT_BYTES as u32).to_be_bytes());
-            raw.extend((4u64 * 1024 * 1024 * 1024).to_be_bytes());
-            raw.extend(4096u32.to_be_bytes());
+            raw.extend(L::NAMESPACE_BYTES.to_be_bytes());
+            raw.extend(L::NAMESPACE_OBJECTS.to_be_bytes());
             raw.extend(1u64.to_be_bytes());
             signed(raw, b"CEC-PNDR-S09-AUTH\x01")
         };
@@ -946,8 +987,8 @@ mod tests {
         for id in [L::identity(), network, namespace, key] {
             ns.extend(id);
         }
-        ns.extend(4096u32.to_be_bytes());
-        ns.extend((4u64 * 1024 * 1024 * 1024).to_be_bytes());
+        ns.extend(L::NAMESPACE_OBJECTS.to_be_bytes());
+        ns.extend(L::NAMESPACE_BYTES.to_be_bytes());
         ns.push(4);
         for cap in puts.iter().chain(std::iter::once(&read)) {
             ns.extend(cap);

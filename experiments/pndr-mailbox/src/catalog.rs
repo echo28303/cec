@@ -585,6 +585,25 @@ impl From<Error> for ClientError {
         Self::Refused(e)
     }
 }
+// Produced by HistoricalProtectionAudit::catalog_sources from the physical/S10
+// pass of the same immutable Store audit. Those passes and Store::enrollment
+// use the same Store.signer.pin; these opaque types already authenticate their
+// exact encoded bytes. Pin binds its service ID to its signing public key.
+pub(super) enum CatalogSource<'a> {
+    Object(&'a Receipt),
+    Protection(&'a Protected),
+    Renewal(&'a Protected),
+}
+impl CatalogSource<'_> {
+    fn key(&self) -> (u8, Vec<u8>) {
+        match self {
+            Self::Object(record) => (1, record.bytes().to_vec()),
+            Self::Protection(record) => (2, record.bytes().to_vec()),
+            Self::Renewal(record) => (3, record.bytes().to_vec()),
+        }
+    }
+}
+
 struct History {
     objects: Vec<Receipt>,
     sets: BTreeMap<(Id, Id), Protected>,
@@ -605,67 +624,99 @@ impl History {
             }
             let object = raw[170..202].try_into().unwrap();
             let r = Receipt::verify(raw, &e.pin, &e.namespace, &object, m)?;
-            let f = r.fields();
-            if f.length as usize > e.read.grant().capacity.max_object()
-                || f.sequence != self.objects.len() as u64 + 1
-                || f.generation != e.generation
-                || self.objects.iter().any(|x| x.fields().object == object)
-                || !self.operations.insert((1, f.put_grant, f.put_request))
-            {
-                return Err(Error::IntegrityFailure);
-            }
-            self.objects.push(r);
+            self.accept_object(r, e)
         } else {
             // Historical service assertion: no received field is caller intent.
             let r = Protected::parse(raw, &e.pin, m)?;
-            let f = r.fields();
-            if f.namespace != e.namespace
-                || f.account != e.account
-                || f.policy != e.policy
-                || f.generation != e.generation
-                || !self
-                    .operations
-                    .insert((kind, f.operation_grant, f.operation_request))
-                || f.members.iter().any(|a| {
-                    !self
-                        .objects
-                        .iter()
-                        .any(|o| Association::from_receipt(o) == *a)
-                })
+            self.accept_protected(kind, r, e, m)
+        }
+    }
+    // Only catalog_audit may use this after exact (kind, bytes) source matching.
+    // Remote catalog verification always enters through accept above.
+    fn accept_source(
+        &mut self,
+        source: CatalogSource<'_>,
+        e: &Enrollment,
+        m: &Metrics,
+    ) -> Result<()> {
+        match source {
+            CatalogSource::Object(record) => self.accept_object(record.clone(), e),
+            CatalogSource::Protection(record) => self.accept_protected(2, record.clone(), e, m),
+            CatalogSource::Renewal(record) => self.accept_protected(3, record.clone(), e, m),
+        }
+    }
+    fn accept_object(&mut self, r: Receipt, e: &Enrollment) -> Result<()> {
+        let f = r.fields();
+        if r.bytes()[10..42] != *e.pin.network()
+            || r.bytes()[42..74] != *e.pin.service()
+            || f.namespace != e.namespace
+            || f.length as usize > e.read.grant().capacity.max_object()
+            || f.sequence != self.objects.len() as u64 + 1
+            || f.generation != e.generation
+            || self.objects.iter().any(|x| x.fields().object == f.object)
+            || !self.operations.insert((1, f.put_grant, f.put_request))
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        self.objects.push(r);
+        Ok(())
+    }
+    fn accept_protected(
+        &mut self,
+        kind: u8,
+        r: Protected,
+        e: &Enrollment,
+        m: &Metrics,
+    ) -> Result<()> {
+        let f = r.fields();
+        if r.bytes()[11..43] != *e.pin.network()
+            || r.bytes()[43..75] != *e.pin.service()
+            || f.namespace != e.namespace
+            || f.account != e.account
+            || f.policy != e.policy
+            || f.generation != e.generation
+            || !self
+                .operations
+                .insert((kind, f.operation_grant, f.operation_request))
+            || f.members.iter().any(|a| {
+                !self
+                    .objects
+                    .iter()
+                    .any(|o| Association::from_receipt(o) == *a)
+            })
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        let origin = (f.original_grant, f.original_request);
+        if kind == 2 {
+            if f.step != 0
+                || f.previous != [0; 32]
+                || f.original_grant != f.operation_grant
+                || f.original_request != f.operation_request
+                || f.recorded_at != f.admitted_at
+                || self.sets.contains_key(&origin)
+                || admission::cost(f.units, f.admitted_at, f.until)? != f.charge
             {
                 return Err(Error::IntegrityFailure);
             }
-            let origin = (f.original_grant, f.original_request);
-            if kind == 2 {
-                if f.step != 0
-                    || f.previous != [0; 32]
-                    || f.original_grant != f.operation_grant
-                    || f.original_request != f.operation_request
-                    || f.recorded_at != f.admitted_at
-                    || self.sets.contains_key(&origin)
-                    || admission::cost(f.units, f.admitted_at, f.until)? != f.charge
-                {
-                    return Err(Error::IntegrityFailure);
-                }
-            } else if kind == 3 {
-                let prior = self.sets.get(&origin).ok_or(Error::IntegrityFailure)?;
-                let p = prior.fields();
-                if f.step != p.step + 1
-                    || f.previous != prior.body_identity(m)
-                    || f.members != p.members
-                    || f.admitted_at != p.admitted_at
-                    || f.units != p.units
-                    || f.recorded_at < p.recorded_at
-                    || f.recorded_at >= p.until
-                    || admission::cost(f.units, p.until, f.until)? != f.charge
-                {
-                    return Err(Error::IntegrityFailure);
-                }
-            } else {
-                return Err(Error::Invalid);
+        } else if kind == 3 {
+            let prior = self.sets.get(&origin).ok_or(Error::IntegrityFailure)?;
+            let p = prior.fields();
+            if f.step != p.step + 1
+                || f.previous != prior.body_identity(m)
+                || f.members != p.members
+                || f.admitted_at != p.admitted_at
+                || f.units != p.units
+                || f.recorded_at < p.recorded_at
+                || f.recorded_at >= p.until
+                || admission::cost(f.units, p.until, f.until)? != f.charge
+            {
+                return Err(Error::IntegrityFailure);
             }
-            self.sets.insert(origin, r);
+        } else {
+            return Err(Error::Invalid);
         }
+        self.sets.insert(origin, r);
         Ok(())
     }
 }
@@ -1148,10 +1199,11 @@ impl Store {
         if count > e.max_events {
             return Err(Error::IntegrityFailure);
         }
-        let mut expected: BTreeSet<(u8, Vec<u8>)> = ledger
+        let mut expected: BTreeMap<_, _> = ledger
             .ok_or(Error::IntegrityFailure)?
             .catalog_sources(associations)?
             .into_iter()
+            .map(|source| (source.key(), source))
             .collect();
         if expected.len() as u64 != count {
             return Err(Error::IntegrityFailure);
@@ -1172,11 +1224,14 @@ impl Store {
         for seq in 1..=count {
             let raw = self.required(&event_key(seq), MAX_EVENT)?;
             let (i, p, k, r) = parse_event(&raw).map_err(|_| Error::IntegrityFailure)?;
-            if i != seq || p != prev || !expected.remove(&(k, r.to_vec())) {
+            if i != seq || p != prev {
                 return Err(Error::IntegrityFailure);
             }
+            let source = expected
+                .remove(&(k, r.to_vec()))
+                .ok_or(Error::IntegrityFailure)?;
             history
-                .accept(k, r, &e, &self.metrics)
+                .accept_source(source, &e, &self.metrics)
                 .map_err(|_| Error::IntegrityFailure)?;
             prev = event_hash(&raw, &self.metrics)
         }
@@ -1361,13 +1416,16 @@ pub fn test_event_hash(raw: &[u8], m: &Metrics) -> Result<Id> {
 mod retained_event_tests {
     use super::*;
 
-    #[test]
-    fn retained_signed_head_rejects_changed_missing_or_reordered_events() {
-        let metrics = Arc::new(Metrics::default());
-        let signer = ServiceSigner::from_seed(&[51; 32], [1; 32], metrics.clone()).unwrap();
-        let namespace = [2; 32];
+    fn enrollment(
+        signer: &ServiceSigner,
+        namespace: Id,
+        generation: u64,
+        metrics: &Metrics,
+    ) -> Enrollment {
         let discover = signer
-            .catalog_capability(DiscoverFields::new(namespace, [3; 32], [7; 32], 1, 8).unwrap())
+            .catalog_capability(
+                DiscoverFields::new(namespace, [3; 32], [7; 32], generation, 8).unwrap(),
+            )
             .unwrap();
         let read = signer
             .capability(Grant {
@@ -1378,10 +1436,10 @@ mod retained_event_tests {
                 max_object: 16,
                 max_bytes: 1024,
                 max_objects: 64,
-                generation: 1,
+                generation,
             })
             .unwrap();
-        let enrollment = Enrollment::new(
+        Enrollment::new(
             signer.pin.clone(),
             namespace,
             [3; 32],
@@ -1389,12 +1447,199 @@ mod retained_event_tests {
             64,
             [5; 32],
             [6; 32],
-            1,
+            generation,
             discover,
             read,
-            &metrics,
+            metrics,
+        )
+        .unwrap()
+    }
+
+    fn history_records(
+        signer: &ServiceSigner,
+        e: &Enrollment,
+        metrics: &Metrics,
+    ) -> (Receipt, Protected, Protected) {
+        let signed = signer
+            .receipt(ReceiptFields {
+                namespace: e.namespace,
+                put_grant: [7; 32],
+                put_request: [10; 32],
+                object: [20; 32],
+                length: 3,
+                digest: hash(&[21; 3], metrics),
+                sequence: 1,
+                generation: e.generation,
+            })
+            .unwrap();
+        let object = Receipt::verify(
+            signed.bytes(),
+            &e.pin,
+            &e.namespace,
+            &signed.fields().object,
+            metrics,
         )
         .unwrap();
+        let members = vec![Association::from_receipt(&object)];
+        let units = admission::set_units(&members).unwrap();
+        let protection = signer
+            .protected(admission::ProtectedFields {
+                namespace: e.namespace,
+                account: e.account,
+                policy: e.policy,
+                original_grant: [30; 32],
+                original_request: [31; 32],
+                operation_grant: [30; 32],
+                operation_request: [31; 32],
+                previous: [0; 32],
+                generation: e.generation,
+                admitted_at: 100,
+                recorded_at: 100,
+                until: 200,
+                charge: admission::cost(units, 100, 200).unwrap(),
+                units,
+                step: 0,
+                members,
+            })
+            .unwrap();
+        let mut next = protection.fields().clone();
+        next.operation_grant = [32; 32];
+        next.operation_request = [33; 32];
+        next.previous = protection.body_identity(metrics);
+        next.recorded_at = 150;
+        next.until = 300;
+        next.charge = admission::cost(units, 200, 300).unwrap();
+        next.step = 1;
+        let renewal = signer.protected(next).unwrap();
+        (object, protection, renewal)
+    }
+
+    #[test]
+    fn same_audit_sources_preserve_history_without_duplicate_authentication() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[51; 32], [1; 32], metrics.clone()).unwrap();
+        let enrollment = enrollment(&signer, [2; 32], 1, &metrics);
+        let (object, protection, renewal) = history_records(&signer, &enrollment, &metrics);
+        let before = metrics.snapshot()[metric::VERIFY];
+        let mut local = History::new();
+        for source in [
+            CatalogSource::Object(&object),
+            CatalogSource::Protection(&protection),
+            CatalogSource::Renewal(&renewal),
+        ] {
+            local.accept_source(source, &enrollment, &metrics).unwrap();
+        }
+        assert_eq!(metrics.snapshot()[metric::VERIFY], before);
+
+        // The remote entry point still authenticates every raw record, even
+        // when these exact bytes were already accepted by the local audit.
+        let mut remote = History::new();
+        for (kind, raw) in [
+            (1, object.bytes()),
+            (2, protection.bytes()),
+            (3, renewal.bytes()),
+        ] {
+            remote.accept(kind, raw, &enrollment, &metrics).unwrap();
+        }
+        assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 3);
+        assert_eq!(local.operations, remote.operations);
+        assert_eq!(local.objects.len(), 1);
+        assert_eq!(local.objects[0].bytes(), remote.objects[0].bytes());
+        assert_eq!(local.sets.len(), 1);
+        assert_eq!(
+            local.sets.keys().collect::<Vec<_>>(),
+            remote.sets.keys().collect::<Vec<_>>()
+        );
+        let origin = (
+            protection.fields().original_grant,
+            protection.fields().original_request,
+        );
+        assert_eq!(local.sets[&origin].bytes(), renewal.bytes());
+        assert_eq!(local.sets[&origin].bytes(), remote.sets[&origin].bytes());
+    }
+
+    #[test]
+    fn same_audit_sources_keep_context_renewal_and_raw_authentication_refusals() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[51; 32], [1; 32], metrics.clone()).unwrap();
+        let e = enrollment(&signer, [2; 32], 1, &metrics);
+        let (object, protection, renewal) = history_records(&signer, &e, &metrics);
+        let foreign = ServiceSigner::from_seed(&[52; 32], [1; 32], metrics.clone()).unwrap();
+        let other_network = ServiceSigner::from_seed(&[51; 32], [99; 32], metrics.clone()).unwrap();
+        let mut wrong_account = e.clone();
+        wrong_account.account = [99; 32];
+        let mut wrong_policy = e.clone();
+        wrong_policy.policy = [99; 32];
+        for context in [
+            enrollment(&foreign, e.namespace, 1, &metrics),
+            enrollment(&other_network, e.namespace, 1, &metrics),
+            enrollment(&signer, [99; 32], 1, &metrics),
+            enrollment(&signer, e.namespace, 2, &metrics),
+            wrong_account,
+            wrong_policy,
+        ] {
+            let mut history = History::new();
+            assert!(
+                history
+                    .accept_source(CatalogSource::Object(&object), &context, &metrics)
+                    .and_then(|()| history.accept_source(
+                        CatalogSource::Protection(&protection),
+                        &context,
+                        &metrics
+                    ))
+                    .is_err()
+            );
+        }
+
+        let mut without_origin = History::new();
+        without_origin
+            .accept_source(CatalogSource::Object(&object), &e, &metrics)
+            .unwrap();
+        assert_eq!(
+            without_origin.accept_source(CatalogSource::Renewal(&renewal), &e, &metrics),
+            Err(Error::IntegrityFailure)
+        );
+        let mut changed = renewal.fields().clone();
+        changed.previous = [99; 32];
+        let wrong_previous = signer.protected(changed).unwrap();
+        let mut history = History::new();
+        history
+            .accept_source(CatalogSource::Object(&object), &e, &metrics)
+            .unwrap();
+        history
+            .accept_source(CatalogSource::Protection(&protection), &e, &metrics)
+            .unwrap();
+        assert_eq!(
+            history.accept_source(CatalogSource::Renewal(&wrong_previous), &e, &metrics),
+            Err(Error::IntegrityFailure)
+        );
+
+        for (kind, raw, body_offset) in [
+            (1, object.bytes(), 206),
+            (2, protection.bytes(), 171),
+            (3, renewal.bytes(), 171),
+        ] {
+            // Tampered body and signature remain untrusted at the remote raw
+            // boundary; each refusal actually executes signature verification.
+            for offset in [body_offset, raw.len() - 1] {
+                let mut changed = raw.to_vec();
+                changed[offset] ^= 1;
+                let before = metrics.snapshot()[metric::VERIFY];
+                assert_eq!(
+                    History::new().accept(kind, &changed, &e, &metrics),
+                    Err(Error::Denied)
+                );
+                assert_eq!(metrics.snapshot()[metric::VERIFY], before + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn retained_signed_head_rejects_changed_missing_or_reordered_events() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[51; 32], [1; 32], metrics.clone()).unwrap();
+        let namespace = [2; 32];
+        let enrollment = enrollment(&signer, namespace, 1, &metrics);
         let mut events = Vec::new();
         let mut tail = enrollment.anchor(&metrics);
         for index in 0..2u8 {

@@ -381,6 +381,91 @@ fn catalog(r: &mut Reader<'_>) -> Result<crate::pndr_send_protection::CatalogEnr
         max_events: r.number()?,
     })
 }
+#[derive(Clone, Copy)]
+struct CapabilityBounds {
+    object: u32,
+    bytes: u64,
+    objects: u32,
+}
+impl CapabilityBounds {
+    fn contained_by(self, read: Self) -> bool {
+        self.object <= read.object && self.bytes <= read.bytes && self.objects <= read.objects
+    }
+}
+
+/// Authenticate an original, finite declared capability. These are immutable
+/// grant limits, not evidence of available provider credit or current readiness.
+fn catalog_capability(
+    raw: &[u8],
+    capacity: cec_core::pndr_publication::Capacity,
+    expected: &crate::pndr_send_protection::CatalogEnrollment,
+    generation: u64,
+    right: u8,
+) -> Result<CapabilityBounds> {
+    use cec_core::pndr_publication::Capacity;
+    let prefix: &[u8] = match capacity {
+        Capacity::Legacy => b"PNDRS09C\x01",
+        Capacity::S18LabV1 => b"PNDRS09C\x02",
+        Capacity::S28LocalV1 => b"PNDRS09C\x03",
+    };
+    if raw.len() != 226
+        || &raw[..9] != prefix
+        || !matches!(right, 1 | 2)
+        || raw[9..41] != expected.network
+        || raw[41..73] != expected.service
+        || raw[73..105] != expected.namespace
+        || raw[137] != right
+        || generation == 0
+        || raw[154..162] != generation.to_be_bytes()
+    {
+        return Err(WalletError::Artifact);
+    }
+    let limits = CapabilityBounds {
+        object: u32::from_be_bytes(
+            raw[138..142]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        ),
+        bytes: u64::from_be_bytes(
+            raw[142..150]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        ),
+        objects: u32::from_be_bytes(
+            raw[150..154]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        ),
+    };
+    let (objects_limit, bytes_limit) = match capacity {
+        Capacity::Legacy => (64, 1_048_576),
+        Capacity::S18LabV1 => (256, 17 * 1_048_576),
+        Capacity::S28LocalV1 => (
+            cec_core::pndr_publication::S28Local::NAMESPACE_OBJECTS,
+            cec_core::pndr_publication::S28Local::NAMESPACE_BYTES,
+        ),
+    };
+    if limits.object == 0
+        || limits.object as usize > capacity.max_object()
+        || limits.objects == 0
+        || limits.objects > objects_limit
+        || limits.bytes == 0
+        || limits.bytes > bytes_limit
+        || u64::from(limits.object) > limits.bytes
+    {
+        return Err(WalletError::Artifact);
+    }
+    cec_core::pndr_send_protection::verify_service_signature(
+        expected.key,
+        b"CEC-PNDR-S09-AUTH\x01",
+        1,
+        &raw[..162],
+        &raw[162..],
+    )
+    .map_err(|_| WalletError::RecoveryGuarded)?;
+    Ok(limits)
+}
+
 /// Verify the original capability signatures and their exact declared contexts.
 /// No provider is contacted and no available/current catalog is inferred here.
 fn discovery_original(
@@ -388,12 +473,12 @@ fn discovery_original(
     pair: &cec_core::pndr_publication::Pair,
     contexts: &[crate::pndr_send_protection::CatalogEnrollment],
     scope: usize,
-) -> Result<()> {
-    use cec_core::pndr_publication::Capacity;
+) -> Result<[CapabilityBounds; 2]> {
     let mut r = Reader { raw, offset: 0 };
     if r.take(10)? != b"PNDRS17RK\x01" {
         return Err(WalletError::Artifact);
     }
+    let mut limits = Vec::new();
     for domain in 0..2 {
         let path = std::str::from_utf8(r.blob(1000)?).map_err(|_| WalletError::Permissions)?;
         let endpoint = Path::new(path);
@@ -446,60 +531,18 @@ fn discovery_original(
         )
         .map_err(|_| WalletError::RecoveryGuarded)?;
         let read = r.take(226)?;
-        let prefix: &[u8] = match pair.capacity {
-            Capacity::Legacy => b"PNDRS09C\x01",
-            Capacity::S18LabV1 => b"PNDRS09C\x02",
-            Capacity::S28LocalV1 => b"PNDRS09C\x03",
-        };
-        let max_object = u32::from_be_bytes(
-            read[138..142]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-        );
-        let max_bytes = u64::from_be_bytes(
-            read[142..150]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-        );
-        let max_objects = u32::from_be_bytes(
-            read[150..154]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-        );
-        let (objects_limit, bytes_limit) = match pair.capacity {
-            Capacity::Legacy => (64, 1_048_576),
-            Capacity::S18LabV1 => (256, 17 * 1_048_576),
-            Capacity::S28LocalV1 => (4096, 4u64 * 1024 * 1024 * 1024),
-        };
-        if &read[..9] != prefix
-            || read[9..41] != expected.network
-            || read[41..73] != expected.service
-            || read[73..105] != expected.namespace
-            || read[137] != 2
-            || read[154..162] != generation.to_be_bytes()
-            || max_object == 0
-            || max_object as usize > pair.capacity.max_object()
-            || max_objects == 0
-            || max_objects > objects_limit
-            || max_bytes == 0
-            || max_bytes > bytes_limit
-            || u64::from(max_object) > max_bytes
-        {
-            return Err(WalletError::Artifact);
-        }
-        cec_core::pndr_send_protection::verify_service_signature(
-            expected.key,
-            b"CEC-PNDR-S09-AUTH\x01",
-            1,
-            &read[..162],
-            &read[162..],
-        )
-        .map_err(|_| WalletError::RecoveryGuarded)?;
+        limits.push(catalog_capability(
+            read,
+            pair.capacity,
+            expected,
+            generation,
+            2,
+        )?);
     }
     if r.offset != raw.len() {
         return Err(WalletError::Artifact);
     }
-    Ok(())
+    limits.try_into().map_err(|_| WalletError::Artifact)
 }
 fn original_catalog_records(raw: &[u8]) -> Result<[(&[u8], &[u8]); 2]> {
     let mut r = Reader { raw, offset: 0 };
@@ -557,6 +600,7 @@ fn service_recovery_structure(
     let recipient = Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)?;
     check_outgoing_pair(sender, &recipient)?;
     let mut outgoing_contexts = contexts.to_vec();
+    let mut outgoing_puts = Vec::new();
     let mut outgoing_receive = Zeroizing::new(b"PNDRS17RK\x01".to_vec());
     let change = original_catalog_records(change)?;
     let prefix: &[u8] = match sender.capacity {
@@ -644,55 +688,15 @@ fn service_recovery_structure(
         let receiving = &outgoing_contexts[domain * 2];
         let generation = &record[232..240];
         let put = r.take(226)?;
-        if !put.starts_with(prefix)
-            || put[137] != 1
-            || put[9..41] != receiving.network
-            || put[41..73] != receiving.service
-            || put[73..105] != receiving.namespace
-            || &put[154..162] != generation
-            || u32::from_be_bytes(
-                put[138..142]
-                    .try_into()
-                    .map_err(|_| WalletError::Artifact)?,
-            ) == 0
-            || u32::from_be_bytes(
-                put[138..142]
-                    .try_into()
-                    .map_err(|_| WalletError::Artifact)?,
-            ) as usize
-                > sender.capacity.max_object()
-            || u32::from_be_bytes(
-                put[150..154]
-                    .try_into()
-                    .map_err(|_| WalletError::Artifact)?,
-            ) != 3
-            || u64::from_be_bytes(
-                put[142..150]
-                    .try_into()
-                    .map_err(|_| WalletError::Artifact)?,
-            ) != 3 * 65536
-        {
-            return Err(WalletError::Artifact);
-        }
-        if u64::from(u32::from_be_bytes(
-            put[138..142]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-        )) > u64::from_be_bytes(
-            put[142..150]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-        ) {
-            return Err(WalletError::Artifact);
-        }
-        cec_core::pndr_send_protection::verify_service_signature(
-            receiving.key,
-            b"CEC-PNDR-S09-AUTH\x01",
+        let current_generation =
+            u64::from_be_bytes(generation.try_into().map_err(|_| WalletError::Artifact)?);
+        outgoing_puts.push(catalog_capability(
+            put,
+            sender.capacity,
+            receiving,
+            current_generation,
             1,
-            &put[..162],
-            &put[162..],
-        )
-        .map_err(|_| WalletError::RecoveryGuarded)?;
+        )?);
         for right in [1, 2] {
             let permission = r.take(338)?;
             if !permission.starts_with(b"PNDRS10C\x01")
@@ -722,7 +726,12 @@ fn service_recovery_structure(
     if r.offset != raw.len() {
         return Err(WalletError::Artifact);
     }
-    discovery_original(&outgoing_receive, &recipient, &outgoing_contexts, 0)?;
+    let reads = discovery_original(&outgoing_receive, &recipient, &outgoing_contexts, 0)?;
+    for (put, read) in outgoing_puts.into_iter().zip(reads) {
+        if !put.contained_by(read) {
+            return Err(WalletError::Artifact);
+        }
+    }
     Ok(())
 }
 fn semantic_check(
@@ -1097,19 +1106,110 @@ mod tests {
     fn s28_discovery_authenticates_finite_read_grant_and_refuses_old_profile() {
         use cec_core::pndr_publication::{Capacity, S28Local};
         let object = S28Local::MAX_OBJECT_BYTES as u32;
-        let bytes = 4u64 * 1024 * 1024 * 1024;
-        let (raw, mut pair, contexts) = s28_discovery_fixture(object, bytes, 4096);
+        let bytes = S28Local::NAMESPACE_BYTES;
+        let objects = S28Local::NAMESPACE_OBJECTS;
+        let (raw, mut pair, contexts) = s28_discovery_fixture(object, bytes, objects);
         assert!(discovery_original(&raw, &pair, &contexts, 0).is_ok());
         pair.capacity = Capacity::S18LabV1;
         assert!(discovery_original(&raw, &pair, &contexts, 0).is_err());
         for (object, bytes, objects) in [
-            (object + 1, bytes, 4096),
-            (object, bytes + 1, 4096),
-            (object, bytes, 4097),
+            (object + 1, bytes, objects),
+            (object, bytes + 1, objects),
+            (object, bytes, objects + 1),
         ] {
             let (raw, pair, contexts) = s28_discovery_fixture(object, bytes, objects);
             assert!(discovery_original(&raw, &pair, &contexts, 0).is_err());
         }
+    }
+
+    #[test]
+    fn outgoing_delivery_authenticates_selected_grant_within_signed_read_quota() {
+        use cec_core::pndr_publication::Capacity;
+        use ed25519_dalek::{Signer, SigningKey};
+        let (raw, pair, contexts) = s28_discovery_fixture(65536, 8 * 65536, 8);
+        // Both READ ceilings are provider-signed originals with the same
+        // recipient namespace and generation as the outgoing PUT below.
+        let reads = discovery_original(&raw, &pair, &contexts, 0).unwrap();
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let expected = &contexts[0];
+        let signed = |body: &[u8]| {
+            let mut raw = body.to_vec();
+            let mut message = b"CEC-PNDR-S09-AUTH\x01".to_vec();
+            message.push(1);
+            message.extend((body.len() as u32).to_be_bytes());
+            message.extend(body);
+            raw.extend(key.sign(&message).to_bytes());
+            raw
+        };
+        let grant = |object: u32, bytes: u64, objects: u32| {
+            let mut body = b"PNDRS09C\x03".to_vec();
+            for id in [
+                expected.network,
+                expected.service,
+                expected.namespace,
+                [111; 32],
+            ] {
+                body.extend(id);
+            }
+            body.push(1);
+            body.extend(object.to_be_bytes());
+            body.extend(bytes.to_be_bytes());
+            body.extend(objects.to_be_bytes());
+            body.extend(1u64.to_be_bytes());
+            signed(&body)
+        };
+        let raw_put = grant(65536, 8 * 65536, 8);
+        let put = catalog_capability(&raw_put, pair.capacity, expected, 1, 1).unwrap();
+        assert!(put.contained_by(reads[0]));
+        // A larger but still correctly signed grant cannot acquire a ceiling
+        // from a different or merely parsed READ record.
+        for (object, bytes, objects) in [
+            (65537, 8 * 65536, 8),
+            (65536, 8 * 65536 + 1, 8),
+            (65536, 8 * 65536, 9),
+        ] {
+            let larger = catalog_capability(
+                &grant(object, bytes, objects),
+                pair.capacity,
+                expected,
+                1,
+                1,
+            )
+            .unwrap();
+            assert!(!larger.contained_by(reads[0]));
+        }
+        for at in [9, 41, 73, 137, 154] {
+            let mut changed = raw_put[..162].to_vec();
+            changed[at] ^= 1;
+            // Authentic signature does not repair wrong context, role or generation.
+            assert!(catalog_capability(&signed(&changed), pair.capacity, expected, 1, 1).is_err());
+        }
+        let mut corrupt = raw_put.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(catalog_capability(&corrupt, pair.capacity, expected, 1, 1).is_err());
+        assert!(catalog_capability(&raw_put, Capacity::S18LabV1, expected, 1, 1).is_err());
+        for malformed in [&raw_put[..225], &raw_put[..0]] {
+            assert!(catalog_capability(malformed, pair.capacity, expected, 1, 1).is_err());
+        }
+        for (object, bytes, objects) in [(0, 8 * 65536, 8), (65536, 0, 8), (65536, 8 * 65536, 0)] {
+            assert!(
+                catalog_capability(
+                    &grant(object, bytes, objects),
+                    pair.capacity,
+                    expected,
+                    1,
+                    1
+                )
+                .is_err()
+            );
+        }
+        // Substituting a larger untrusted READ quota fails before it can be
+        // used by service_recovery_structure as an outgoing capability bound.
+        let mut changed_read = raw.clone();
+        let first_record = 10 + 4 + b"/tmp/disposable-provider.sock".len();
+        let first_read = first_record + 240 + 243;
+        changed_read[first_read + 150..first_read + 154].copy_from_slice(&9u32.to_be_bytes());
+        assert!(discovery_original(&changed_read, &pair, &contexts, 0).is_err());
     }
 
     #[test]

@@ -69,6 +69,10 @@ fn payment(ins: Vec<Note>, outs: Vec<Note>, fee: u64, secret: Fp) -> Payment {
         commitments: [Fp::ZERO; OUTPUTS],
         intent: [Fp::from(1), Fp::from(2)],
         contribution: Fp::ZERO,
+        mint: Fp::ZERO,
+        burn: Fp::ZERO,
+        supply_asset: [Fp::ZERO; 2],
+        supply_delta: Fp::ZERO,
         equality_override: None,
         unknown: false,
     };
@@ -286,7 +290,7 @@ pub fn cases() -> Vec<Case> {
     p.inputs[1] = p.inputs[0].clone();
     p.outputs[2].amount = Fp::from(250);
     tree(&mut p);
-    add("duplicate-input-circuit-only", p, true);
+    add("duplicate-input-circuit-only", p, false);
     let mut p = m.clone();
     p.outputs[2].owner = owner(Fp::from(987));
     p.outputs[2].rho = random();
@@ -406,6 +410,186 @@ fn intent_instances_are_copy_bound() {
                 .unwrap()
                 .verify()
                 .is_err()
+        );
+    }
+}
+
+fn supply_mint() -> Payment {
+    let a = [Fp::from_u128(u128::MAX), Fp::from_u128(u128::MAX)];
+    let mut p = payment(vec![], vec![note(a, 80, Fp::from(22))], 0, Fp::ZERO);
+    p.mint = Fp::ONE;
+    p.supply_asset = a;
+    p.supply_delta = Fp::from(80);
+    p
+}
+fn supply_burn() -> Payment {
+    let a = supply_mint().supply_asset;
+    let s = Fp::from(11);
+    let mut p = payment(
+        vec![note(a, 30, s), note([Fp::ZERO; 2], 1000, s)],
+        vec![note(a, 10, s), note([Fp::ZERO; 2], 993, s)],
+        7,
+        s,
+    );
+    p.burn = Fp::ONE;
+    p.supply_asset = a;
+    p.supply_delta = Fp::from(20);
+    p
+}
+#[test]
+fn direct_supply_relation_witnesses() {
+    let mint = supply_mint();
+    let burn = supply_burn();
+    let mut cases = vec![
+        ("mint-zero-input", mint.clone(), true),
+        ("burn-token-cec-change", burn.clone(), true),
+    ];
+    let mut add = |name, p, valid| cases.push((name, p, valid));
+    let mut p = burn.clone();
+    p.inputs[1] = Spend {
+        note: Note::default(),
+        secret: Fp::ZERO,
+        siblings: [Fp::ZERO; DEPTH],
+        right: [Fp::ZERO; DEPTH],
+    };
+    p.outputs = std::array::from_fn(|_| Note::default());
+    p.fee = Fp::ZERO;
+    p.supply_delta = Fp::from(30);
+    tree(&mut p);
+    add("full-burn-no-output", p.clone(), true);
+    let full = p;
+    let mut p = mint.clone();
+    p.supply_asset[1] -= Fp::ONE;
+    add("mint-wrong-high-asset-limb", p, false);
+    let mut p = mint.clone();
+    p.supply_delta += Fp::ONE;
+    add("mint-public-hidden-delta", p, false);
+    let mut p = mint.clone();
+    p.mint = Fp::ZERO;
+    add("mint-relabeled-transfer", p, false);
+    let mut p = mint.clone();
+    p.mint = Fp::ZERO;
+    p.burn = Fp::ONE;
+    add("mint-relabeled-burn", p, false);
+    let mut p = mint.clone();
+    p.outputs[0].asset = [Fp::ZERO; 2];
+    p.supply_asset = [Fp::ZERO; 2];
+    p.refresh_effects();
+    add("native-mint", p, false);
+    let mut p = mint.clone();
+    p.inputs[0] = burn.inputs[0].clone();
+    tree(&mut p);
+    add("mint-inactive-spend-bypass", p, false);
+    let mut p = mint.clone();
+    p.outputs[1] = note([Fp::from(99), Fp::from(88)], 1, Fp::from(22));
+    p.refresh_effects();
+    add("mint-unrelated-token", p, false);
+    let mut p = mint.clone();
+    p.fee = Fp::ONE;
+    add("unfunded-mint-fee", p, false);
+    let mut p = mint.clone();
+    p.supply_delta = -Fp::ONE;
+    add("negative-public-delta", p, false);
+    let mut p = mint.clone();
+    p.supply_delta = Fp::from_u128(1u128 << 127) * Fp::from(2);
+    add("oversized-public-delta", p, false);
+    let mut p = mint.clone();
+    p.outputs[0].amount = Fp::from_u128(1u128 << 64);
+    p.supply_delta = p.outputs[0].amount;
+    p.refresh_effects();
+    add("u64-output-truncation", p, false);
+    let mut p = mint.clone();
+    p.outputs[0].amount = Fp::ZERO;
+    p.supply_delta = Fp::ZERO;
+    p.refresh_effects();
+    add("zero-note-zero-delta", p, false);
+    let mut p = mint.clone();
+    p.outputs[1] = p.outputs[0].clone();
+    p.supply_delta = Fp::from(160);
+    p.refresh_effects();
+    add("duplicate-minted-output", p, false);
+    let mut p = mint.clone();
+    p.outputs[1].amount = Fp::ONE;
+    p.refresh_effects();
+    add("inactive-mint-output-value", p, false);
+    let mut p = mint.clone();
+    p.outputs[0].amount = Fp::from(u64::MAX);
+    p.outputs[1] = note(p.supply_asset, u64::MAX, Fp::from(22));
+    p.supply_delta = Fp::from_u128(2 * u64::MAX as u128);
+    p.refresh_effects();
+    add("mint-public-above-u64", p, true);
+    let mut p = burn.clone();
+    p.supply_asset[0] -= Fp::ONE;
+    add("burn-unrelated-public-asset", p, false);
+    let mut p = burn.clone();
+    p.inputs[0].secret += Fp::ONE;
+    p.refresh_effects();
+    add("burn-wrong-spending-secret", p, false);
+    let mut p = burn.clone();
+    p.inputs[0].siblings[12] += Fp::ONE;
+    add("burn-wrong-membership", p, false);
+    let mut p = burn.clone();
+    p.nullifiers[0] += Fp::ONE;
+    add("burn-chosen-nullifier", p, false);
+    let mut p = burn.clone();
+    p.outputs[1].amount += Fp::from(7);
+    p.outputs[0].amount -= Fp::from(7);
+    p.refresh_effects();
+    add("burn-token-funds-cec-fee", p, false);
+    let mut p = full.clone();
+    p.supply_delta = Fp::from(31);
+    add("full-burn-public-hidden-delta", p, false);
+    let mut p = full.clone();
+    p.inputs[1] = p.inputs[0].clone();
+    p.supply_delta = Fp::from(60);
+    tree(&mut p);
+    add("duplicate-burn-input", p, false);
+    let mut p = burn.clone();
+    p.burn = Fp::ZERO;
+    add("burn-relabeled-transfer", p, false);
+    let mut p = burn.clone();
+    p.burn = Fp::from(2);
+    add("nonboolean-burn-mode", p, false);
+    let mut p = burn.clone();
+    p.mint = Fp::ONE;
+    add("simultaneous-mint-burn", p, false);
+    let mut p = mint.clone();
+    p.contribution = Fp::ONE;
+    add("supply-contribution-overlap", p, false);
+    let mut p = mint.clone();
+    p.supply_asset[1] = Fp::from_u128(1u128 << 127) * Fp::from(2);
+    p.outputs[0].asset = p.supply_asset;
+    p.refresh_effects();
+    add("oversized-supply-asset-limb", p, false);
+    let mut p = full;
+    p.inputs[0].note.amount = Fp::from(u64::MAX);
+    p.supply_delta = Fp::from(u64::MAX);
+    tree(&mut p);
+    add("full-burn-maximum-note", p, true);
+    for (name, payment, valid) in cases {
+        let result = MockProver::run(K, &payment, vec![payment.public()])
+            .unwrap()
+            .verify();
+        assert_eq!(result.is_ok(), valid, "{name}: {result:?}");
+        println!(
+            "supply constraint {name}: {}",
+            if valid { "satisfied" } else { "refused" }
+        );
+    }
+}
+
+#[test]
+fn supply_instances_are_copy_bound() {
+    let p = supply_mint();
+    for index in (5 + INPUTS + OUTPUTS)..(10 + INPUTS + OUTPUTS) {
+        let mut public = p.public();
+        public[index] += Fp::ONE;
+        assert!(
+            MockProver::run(K, &p, vec![public])
+                .unwrap()
+                .verify()
+                .is_err(),
+            "supply instance {index}"
         );
     }
 }

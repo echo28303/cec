@@ -22,6 +22,19 @@ use cec_crypto::{
 };
 pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
 pub use descriptor::{RECOVERY_CONTRACT, RECOVERY_V2_CONTRACT};
+/// Actual authenticated operation conflict identity; never a monetary nullifier.
+pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::AuthorityClaim> {
+    use cec_core::protocol::AuthorityClaim;
+    use cec_nam::operation::Kind;
+    payment.nam_candidate().and_then(|c| match c.body.kind {
+        Kind::Register { asset, .. } => Some(AuthorityClaim::Admission { asset }),
+        Kind::Mint { asset, nonce, .. }
+        | Kind::Burn { asset, nonce, .. }
+        | Kind::Rotate { asset, nonce, .. } => Some(AuthorityClaim::Issuer { asset, nonce }),
+        _ => None,
+    })
+}
+
 use im::{OrdMap, OrdSet, Vector};
 pub use recovery_v2::{SealRecord, ValidatedEntry};
 use sha2::{Digest, Sha256};
@@ -323,6 +336,7 @@ impl CheckpointDelta {
 
 #[derive(Clone)]
 struct State {
+    registry: cec_nam::registry::Registry,
     height: u64,
     tree: CommitmentTree,
     commitments: Vector<Id>,
@@ -560,6 +574,7 @@ impl Ledger {
         roots.push(tree.root().to_bytes());
         let genesis_hash = genesis.context().genesis;
         let mut state = State {
+            registry: genesis.registry().clone(),
             height: 0,
             tree,
             commitment_membership: commitments.iter().copied().collect(),
@@ -588,6 +603,7 @@ impl Ledger {
             state_hash: [0; 32],
             issued: state.issued,
             genesis_rights_digest: state.genesis_rights_digest,
+            registry_digest: state.registry.digest().map_err(LedgerError::Nam)?,
             fees: 0,
             fee_digest: state.fee_digest,
             spent_count: 0,
@@ -704,7 +720,7 @@ impl Ledger {
         &self.state.fee_holdings
     }
     pub fn registry(&self) -> &cec_nam::registry::Registry {
-        self.descriptor.nam_genesis().registry()
+        &self.state.registry
     }
     pub fn applied(&self) -> &OrdMap<Id, (u64, u32)> {
         &self.state.applied
@@ -730,11 +746,20 @@ impl Ledger {
     }
     /// Verify exact public bytes against this committed snapshot, without effects.
     pub fn verify_payment(&self, crypto: &NativeCrypto, bytes: &[u8]) -> Result<VerifiedPayment> {
-        Ok(crypto.verify_nam_payment(
+        if let Some(p) = self
+            .state
+            .payments
+            .iter()
+            .find(|p| p.payment.bytes() == bytes)
+        {
+            return Ok(p.payment.clone());
+        }
+        Ok(crypto.verify_nam_operation(
             bytes,
             self.descriptor.nam_context(),
             self.descriptor.nam_artifacts(),
             self.accepted_roots(),
+            self.registry(),
         )?)
     }
     pub fn verify_payment_admission(
@@ -742,11 +767,20 @@ impl Ledger {
         crypto: &NativeCrypto,
         bytes: &[u8],
     ) -> Result<VerifiedPayment> {
-        Ok(crypto.verify_nam_payment_admission(
+        if let Some(p) = self
+            .state
+            .payments
+            .iter()
+            .find(|p| p.payment.bytes() == bytes)
+        {
+            return Ok(p.payment.clone());
+        }
+        Ok(crypto.verify_nam_operation_admission(
             bytes,
             self.descriptor.nam_context(),
             self.descriptor.nam_artifacts(),
             self.accepted_roots(),
+            self.registry(),
         )?)
     }
     /// Bounded admission against committed state; no reservation or mutation.
@@ -899,6 +933,9 @@ impl Ledger {
         for (id, r) in &effects.swaps {
             next.swaps.insert(*id, r.clone());
         }
+        if let Some(registry) = &effects.registry {
+            next.registry = registry.clone();
+        }
         next.tree.append(&effects.commitments)?;
         next.commitments.extend(effects.commitments.iter().copied());
         next.commitment_membership
@@ -960,7 +997,10 @@ impl Ledger {
         };
         next.hash = state_view::canonical_state_hash(
             self.context,
-            view.summary(),
+            state_view::StateSummary {
+                registry_digest: next.registry.digest().map_err(LedgerError::Nam)?,
+                ..view.summary()
+            },
             height,
             root,
             next.tree.len(),

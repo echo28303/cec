@@ -55,7 +55,7 @@ at ordered index `i` is appended at `first_position + i`; proof padding creates
 no ledger note. Common verification checks candidate identity, genuine proof,
 context and current eligibility independently of row decoding.
 
-Only strict canonical `cec-paged-ledger-nam-v2` is accepted. It binds complete
+Only strict canonical `cec-paged-ledger-nam-v3` is accepted. It binds complete
 authenticated NAM genesis, common context, state/history, exact issued value and
 conserved fee total/digest, tree/index and recovery fields. Its fourteen index
 roots include exact commitment membership and fee holdings. `block_context` is
@@ -64,9 +64,14 @@ present independently of swaps; selected swap state additionally requires
 fields refuse. Network configuration and descriptor bindings must agree. The
 PageStore outer encoding, namespace/object identity, hashes, budgets and limits
 are unchanged. The current genesis artifact is `NAMI2` and guarded writer state
-is `CEC-STORE-NAM-3`. The paged descriptor also requires exact protected-rights
+is `CEC-STORE-NAM-4`. The paged descriptor also requires exact protected-rights
 bytes and their digest; common initialization/reopen authenticate them against
-the selected genesis. See [DPoS initialization](dpos-initialization.md).
+the selected genesis. Mandatory `registry`/`registry_digest` bind complete
+current `NAM-LIVE1` supply/issuer/admission state, not a regenerated genesis
+snapshot. Missing or corrupt live bytes refuse. Current control rows may have
+zero inputs and outputs; mint has zero inputs and full burn may have no outputs,
+with exact canonical kind/authorization/effects still required. See
+[DPoS initialization](dpos-initialization.md).
 
 Bootstrap, ordinary checkpoints and reconstruction use one writer. Protected
 head/open/prospective/archive/restore paths validate the supported descriptor
@@ -84,11 +89,15 @@ prepared head, metadata, publication binding and archive equality.
 
 ## Current owner-private payment formats
 
-The sole PNDR owner runtime uses `cec-pndr-owner-runtime-v2` with independently
+The sole PNDR owner runtime uses `cec-pndr-owner-runtime-v3` with independently
 selected current initialization trust and proof material. Its ordinary quote
-binds full `asset_hex`, exact positive amount and separately offered CEC fee;
-amount/fee JSON fields are canonical decimal atomic strings, never floating
-point or numeric coercions. There is no cross-asset scalar debit. Signed
+binds an ordered bounded `legs` collection of full recipient root, `asset_hex`
+and exact positive amount, all selected receiving policies/generations, sender
+change policy and one separately offered CEC fee. Exact duplicate recipient/asset
+legs refuse; one-leg payments use the same interface. Amount/fee JSON fields are
+canonical decimal atomic strings, never floating point or numeric coercions.
+Per-asset funding totals include the fee once in CEC. There is no cross-asset
+scalar debit or predecessor singular-quote decoder. Signed
 receiving bundle grammar 2 binds a canonical 32-byte NAM owner and separate
 X-Wing delivery/recovery keys. Signed payment-request grammar 2 includes the
 full asset ID.

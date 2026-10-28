@@ -89,6 +89,8 @@ GUARD_NATIVE_STORAGE_OBSERVATION = {"request_schema": "cec-native-storage-reques
     "response_schema": "cec-native-storage-response-v1", "snapshot_schema": "cec-native-storage-snapshot-v1",
     "socket_name": "sync-control.sock", "read_only": True}
 MAX_GUARD_JOURNAL = 64 * 1024 * 1024
+NAM_SUPPLY_SOURCE_ROOT = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source")
+NAM_SUPPLY_ARTIFACT_STORE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -998,7 +1000,8 @@ def s28_node_selection_json(path: Path, expected: str):
 class Run:
     def __init__(self, path: Path, *, context: RunContext | None = None,
                  runtime_selection: Path | None = None, runtime_selection_sha256: str | None = None,
-                 s28_node_selection: Path | None = None, s28_node_selection_sha256: str | None = None):
+                 s28_node_selection: Path | None = None, s28_node_selection_sha256: str | None = None,
+                 controller_build_id: str | None = None, controller_build: dict | None = None):
         require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
         self._context = context
         self._runtime_binaries = {}
@@ -1006,6 +1009,7 @@ class Run:
         self._compiled_profile_identity = None
         self.runtime_selection = None
         self._s28_node_selection = None
+        self._nam_supply_controller = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
         private(self.path, True)
@@ -1053,8 +1057,58 @@ class Run:
             # Read-only status/sidecar admission must catch profile mismatches
             # before an owner performs any expensive private precall work.
             self.require_active_profile()
+        if controller_build_id is not None or controller_build is not None:
+            require(context is None and runtime_selection is None and runtime_selection_sha256 is None
+                    and s28_node_selection is None and s28_node_selection_sha256 is None,
+                    "NAM_SUPPLY_CONTROLLER_EXCLUSIVE")
+            self._nam_supply_controller = (controller_build_id, json.loads(encoded(controller_build)))
+            self._check_nam_supply_controller()
         if context is not None:
             context.bind(self)
+
+    def _check_nam_supply_controller(self):
+        """Bind reviewed current orchestration bytes separately from the original driver."""
+        require(ROOT == NAM_SUPPLY_SOURCE_ROOT
+                and self.path in (ROOT / ".local/CEC-NAM/S08/integration-run-01/native",
+                                  ROOT / ".local/CEC-NAM/S08/integration-run-02/native")
+                and getattr(self, "_context", None) is None and self.runtime_selection is None
+                and getattr(self, "_s28_node_selection", None) is None,
+                "NAM_SUPPLY_CONTROLLER_SCOPE")
+        build_id, build = self._nam_supply_controller
+        require(type(build_id) is str and re.fullmatch(r"[0-9a-f]{64}", build_id)
+                and type(build) is dict and set(build) == {"schema", "roles", "provenance"}
+                and build["schema"] == "cec-artifact-build-v1"
+                and hashlib.sha256((json.dumps(build, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest() == build_id
+                and type(build["roles"]) is dict and set(build["roles"]) == {"controller"},
+                "NAM_SUPPLY_CONTROLLER_BUILD")
+        expected = {"native_manifest_sha256": self.manifest_hash, "run_id": self.manifest["run_id"],
+                    "original_generator_sha256": self.manifest["binaries"]["generator"]["sha256"],
+                    "original_driver_sha256": self.manifest["binaries"]["driver"]["sha256"],
+                    "original_runtime_sha256": digest(self.path.parent / "runtime.json")}
+        require(type(build["provenance"]) is dict
+                and all(build["provenance"].get(key) == value for key, value in expected.items())
+                and digest(self.path / "manifest.json") == self.manifest_hash,
+                "NAM_SUPPLY_CONTROLLER_ORIGINAL_CONTEXT")
+        row = build["roles"]["controller"]
+        require(type(row) is dict and set(row) == {"sha256", "bytes"}
+                and type(row["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
+                and type(row["bytes"]) is int and 0 < row["bytes"] <= 1024 * 1024,
+                "NAM_SUPPLY_CONTROLLER_ROLE")
+        source = ROOT / "scripts/cec-lab"
+        artifact = NAM_SUPPLY_ARTIFACT_STORE / "objects/sha256" / row["sha256"]
+        require(Path(__file__) == source and source.resolve(strict=True) == source
+                and artifact.resolve(strict=True) == artifact
+                and artifact.is_file() and artifact.stat().st_uid == os.getuid()
+                and not artifact.stat().st_mode & 0o222
+                and artifact.stat().st_size == row["bytes"]
+                and digest(source) == digest(artifact) == row["sha256"],
+                "NAM_SUPPLY_CONTROLLER_BYTES")
+        driver = self.manifest["binaries"]["driver"]
+        require(self.manifest.get("driver_sha256") == driver["sha256"]
+                and self.binary("driver") == str(self.path / driver["file"])
+                and digest(immutable_file(self.path, driver["file"])) == driver["sha256"],
+                "NAM_SUPPLY_ORIGINAL_DRIVER_PIN")
+        return build_id, row["sha256"]
 
     def _select_s28_node(self, path, expected_sha256):
         """Reviewed node-only continuation; original run inputs remain immutable."""
@@ -1446,7 +1500,11 @@ class Run:
         expected_binary = self.binary_sha256("generator")
         context = getattr(self, "_context", None)
         expected_driver = None
-        if getattr(self, "_s28_node_selection", None) is not None:
+        controller_binding = None
+        if getattr(self, "_nam_supply_controller", None) is not None:
+            controller_binding = self._check_nam_supply_controller()
+            expected_driver = self.manifest["binaries"]["driver"]["sha256"]
+        elif getattr(self, "_s28_node_selection", None) is not None:
             # Only this separately reviewed launcher may query the retained
             # generator against its original, still-pinned driver identity.
             expected_driver = self.manifest["binaries"]["driver"]["sha256"]
@@ -1457,7 +1515,7 @@ class Run:
                     and self.binary("driver") == str(original_driver)
                     and digest(immutable_file(self.path, self.manifest["binaries"]["driver"]["file"]))
                     == expected_driver, "S28_NODE_ORIGINAL_DRIVER_PIN")
-        binding = (str(generator.resolve(strict=True)), expected_binary, expected_driver)
+        binding = (str(generator.resolve(strict=True)), expected_binary, expected_driver, controller_binding)
         cached = getattr(self, "_compiled_profile_identity", None)
         if cached is None:
             if context is not None:
@@ -1962,10 +2020,7 @@ class Run:
         require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         with self.lock():
             self.require_reference_signing()
-            require({"cpu-envelope.json", "resource-policy.json"}
-                    <= self.manifest["immutable_files_sha256"].keys(), "RESOURCE_ENVELOPE_REQUIRED")
-            apply_cpu_envelope(read_json(self.path / "cpu-envelope.json"),
-                               read_json(self.path / "resource-policy.json"))
+            self.enforce_workload_envelope()
             processes, created = self.processes(), []
             self._prepare_s28_node(processes)
             initial_ids = {r["pid"] for r in processes if self.check_process(r)}
@@ -2547,7 +2602,7 @@ def initialize(args) -> dict:
         frozen_generator = Path(verified_run.binary("generator"))
         frozen_metadata = frozen_generator.stat()
         verified_run._compiled_profile_identity = (
-            (str(frozen_generator.resolve(strict=True)), profile_command["binary_sha256"], None),
+            (str(frozen_generator.resolve(strict=True)), profile_command["binary_sha256"], None, None),
             (frozen_metadata.st_dev, frozen_metadata.st_ino, frozen_metadata.st_size, frozen_metadata.st_mtime_ns),
             reference,
         )

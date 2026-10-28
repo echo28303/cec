@@ -19,7 +19,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
-    Recipient,
+    Recipient(Id),
     Sender,
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,10 +43,19 @@ pub struct Dependency {
     pub ancestors: Vec<usize>,
 }
 #[derive(Clone)]
+pub struct OutputBinding {
+    /// Canonical output index in the retained operation. Per-route projections
+    /// preserve this index rather than renumbering the real output collection.
+    pub index: u16,
+    pub scope: Scope,
+    pub digest: Id,
+}
+#[derive(Clone)]
 pub struct Obligation {
     pub command: Id,
     pub candidate: Id,
     pub local_state: Id,
+    pub outputs: Vec<OutputBinding>,
     pub nodes: Vec<Dependency>,
 }
 impl Obligation {
@@ -70,7 +79,7 @@ impl Obligation {
         if self
             .nodes
             .iter()
-            .filter(|n| n.scope == Scope::Recipient)
+            .filter(|n| matches!(n.scope, Scope::Recipient(_)))
             .count()
             > capacity.max_members()
             || self
@@ -82,17 +91,52 @@ impl Obligation {
         {
             return Err(Error::Incomplete);
         }
+        if self.outputs.len() > cec_nam::note::OUTPUTS
+            || self.outputs.windows(2).any(|p| p[0].index >= p[1].index)
+            || self.outputs.iter().any(|o| {
+                usize::from(o.index) >= cec_nam::note::OUTPUTS
+                    || o.digest == [0; 32]
+                    || self
+                        .nodes
+                        .iter()
+                        .filter(|n| {
+                            n.role == Role::Note && n.scope == o.scope && n.digest == o.digest
+                        })
+                        .count()
+                        != 1
+            })
+            || self.nodes.iter().filter(|n| n.role == Role::Note).count() != self.outputs.len()
+            || self
+                .outputs
+                .iter()
+                .enumerate()
+                .any(|(i, o)| self.outputs[..i].iter().any(|p| p.digest == o.digest))
+        {
+            return Err(Error::Incomplete);
+        }
         let mut roles = BTreeSet::new();
         let mut bytes = if capacity == Capacity::S28LocalV1 {
-            let mut bytes = b"PNDRS17-OBLIGATION\x02".to_vec();
+            let mut bytes = b"PNDRS17-OBLIGATION\x05".to_vec();
             bytes.extend(capacity.identity());
             bytes
         } else {
-            b"PNDRS17-OBLIGATION\x01".to_vec()
+            b"PNDRS17-OBLIGATION\x04".to_vec()
         };
         bytes.extend(self.command);
         bytes.extend(self.candidate);
         bytes.extend(self.local_state);
+        bytes.extend((self.outputs.len() as u16).to_be_bytes());
+        for output in &self.outputs {
+            bytes.extend(output.index.to_be_bytes());
+            match output.scope {
+                Scope::Recipient(route) => {
+                    bytes.push(0);
+                    bytes.extend(route);
+                }
+                Scope::Sender => bytes.push(1),
+            }
+            bytes.extend(output.digest);
+        }
         for (i, n) in self.nodes.iter().enumerate() {
             if n.digest == [0; 32]
                 || n.length == 0
@@ -115,7 +159,14 @@ impl Obligation {
                 return Err(Error::Incomplete);
             }
             roles.insert((n.scope, n.role));
-            bytes.extend([n.scope as u8, n.role as u8]);
+            match n.scope {
+                Scope::Recipient(route) => {
+                    bytes.push(0);
+                    bytes.extend(route);
+                }
+                Scope::Sender => bytes.push(1),
+            }
+            bytes.push(n.role as u8);
             bytes.extend(n.digest);
             bytes.extend(n.length.to_be_bytes());
             bytes.extend(n.generation.to_be_bytes());
@@ -131,9 +182,22 @@ impl Obligation {
                 }
             }
         }
-        for role in [Role::Note, Role::RecoveryKey] {
-            if !roles.contains(&(Scope::Recipient, role)) {
-                return Err(Error::Incomplete);
+        let recipients = self
+            .nodes
+            .iter()
+            .filter_map(|node| match node.scope {
+                Scope::Recipient(route) => Some(route),
+                Scope::Sender => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if recipients.len() > cec_nam::note::OUTPUTS {
+            return Err(Error::Incomplete);
+        }
+        for route in recipients {
+            for role in [Role::Note, Role::RecoveryKey] {
+                if !roles.contains(&(Scope::Recipient(route), role)) {
+                    return Err(Error::Incomplete);
+                }
             }
         }
         if !roles.contains(&(Scope::Sender, Role::RecoveryKey)) {
@@ -187,7 +251,7 @@ pub struct CheckedProtection {
     coverage: Id,
     until: u64,
     pair: Pair,
-    contact_references: [EnrolledContactReferences; 2],
+    contact_references: BTreeMap<Scope, EnrolledContactReferences>,
 }
 impl CheckedProtection {
     pub(crate) fn verify(
@@ -225,12 +289,26 @@ impl CheckedProtection {
         if now == 0 || required_until <= now {
             return Err(Error::Retention);
         }
+        let recipient_scopes = obligation
+            .nodes
+            .iter()
+            .filter_map(|node| match node.scope {
+                Scope::Recipient(route) => Some(Scope::Recipient(route)),
+                Scope::Sender => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if recipient_scopes.len() > 1 {
+            return Err(Error::Incomplete);
+        }
+        let recipient_scope = recipient_scopes.first().copied();
+        let mut expected_scopes = recipient_scopes;
+        expected_scopes.insert(Scope::Sender);
         let mut domains = BTreeSet::new();
         let mut services = BTreeSet::new();
         let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
         coverage.extend(identity);
         for (i, p) in providers.iter().enumerate() {
-            if p.scopes.len() != 2 {
+            if p.scopes.len() != expected_scopes.len() {
                 return Err(Error::Incomplete);
             }
             let mut scopes = BTreeSet::new();
@@ -251,11 +329,16 @@ impl CheckedProtection {
                     provider_service = Some(e.service);
                 }
                 provider_domain = Some(e.failure_domain);
-                verify_scope(s, &obligation, now, required_until, pair.capacity)?;
+                verify_scope(s, &obligation, now, required_until, pair.capacity).inspect_err(|_error| {
+                    #[cfg(test)] eprintln!("PNDR_PROTECTION_FAILURE stage=STRICT_SCOPE domain_index={i} scope_index={} class={_error:?}",usize::from(s.scope==Scope::Sender));
+                })?;
                 coverage.extend(catalog_binding(&s.head)?);
                 for set in &s.sets {
                     coverage.extend(hash(&set.receipt));
                 }
+            }
+            if scopes != expected_scopes {
+                return Err(Error::Incomplete);
             }
             if !domains.insert(provider_domain.ok_or(Error::Domain)?)
                 || !services.insert(provider_service.ok_or(Error::Domain)?)
@@ -263,20 +346,21 @@ impl CheckedProtection {
                 return Err(Error::Domain);
             }
         }
+        let mut references = BTreeMap::from([(Scope::Sender, contact_references[1])]);
+        if let Some(scope) = recipient_scope {
+            references.insert(scope, contact_references[0]);
+        }
         Ok(Self {
             obligation,
             identity,
             coverage: hash(&coverage),
             until: required_until,
             pair,
-            contact_references,
+            contact_references: references,
         })
     }
-    pub(crate) fn contact_references(&self, scope: Scope) -> &EnrolledContactReferences {
-        &self.contact_references[match scope {
-            Scope::Recipient => 0,
-            Scope::Sender => 1,
-        }]
+    pub(crate) fn contact_references(&self, scope: Scope) -> Result<&EnrolledContactReferences> {
+        self.contact_references.get(&scope).ok_or(Error::Incomplete)
     }
     pub fn escape_intent(
         &self,
@@ -351,7 +435,7 @@ fn verify_scope(
         || s.sets.is_empty()
         || s.sets.len() > capacity.max_sets()
         || s.objects.len()
-            > if s.scope == Scope::Recipient && capacity != Capacity::S28LocalV1 {
+            > if matches!(s.scope, Scope::Recipient(_)) && capacity != Capacity::S28LocalV1 {
                 3
             } else {
                 capacity.max_members()
@@ -423,16 +507,37 @@ fn verify_scope(
     for (a, bytes) in &s.objects {
         let length = u32::from_be_bytes(a[32..36].try_into().unwrap());
         let digest = id(a, 36)?;
-        if bytes.len() != length as usize
-            || hash(bytes) != digest
-            || !expected.contains_key(&(digest, length))
-            || !associations.insert(*a)
-        {
+        if bytes.len() != length as usize || hash(bytes) != digest || !associations.insert(*a) {
             return Err(Error::Readback);
         }
-        *expected.get_mut(&(digest, length)).unwrap() = true;
+        *expected.get_mut(&(digest, length)).ok_or_else(|| {
+            #[cfg(test)]
+            eprintln!("PNDR_PROTECTION_FAILURE stage=STRICT_EXTRA_OBJECT");
+            Error::Incomplete
+        })? = true;
     }
     if expected.values().any(|v| !*v) {
+        #[cfg(test)]
+        {
+            eprintln!("PNDR_PROTECTION_FAILURE stage=STRICT_MISSING_OBJECT");
+            for (node_index, node) in o
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.scope == s.scope)
+            {
+                if expected.get(&(node.digest, node.length)) == Some(&false) {
+                    eprintln!(
+                        "PNDR_PROTECTION_FAILURE stage=MISSING_NODE node_index={node_index} role={} length={} generation={} actual_objects={} expected_objects={}",
+                        node.role as u8,
+                        node.length,
+                        node.generation,
+                        s.objects.len(),
+                        expected.len()
+                    );
+                }
+            }
+        }
         return Err(Error::Incomplete);
     }
     let mut covered = BTreeSet::new();
@@ -524,8 +629,17 @@ impl EscapeAuthority for NativeEscapeAuthority<'_> {
         {
             return Err(Error::Changed);
         }
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         self.authority
             .commit_escape(intent)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!(
+                    "PNDR_RELEASE_REFUSAL stage=ESCAPE_AUTHORITY error={_error:?} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            })
             .map_err(|_| Error::Authority)
     }
 }
@@ -543,8 +657,9 @@ fn catalog_binding(head: &[u8]) -> Result<Id> {
 pub(crate) trait ProtectionSource: Send {
     fn refresh(&mut self) -> Result<CheckedProtection>;
 }
-pub(crate) struct SocketProtectionSource {
+struct RecipientProtectionSource {
     endpoint: std::path::PathBuf,
+    route: Id,
     pair: Pair,
     enrollments: Vec<CatalogEnrollment>,
     obligation: Obligation,
@@ -554,52 +669,19 @@ pub(crate) struct SocketProtectionSource {
     floors: [Option<(u64, Id)>; 4],
     contact_references: [EnrolledContactReferences; 2],
 }
-impl SocketProtectionSource {
-    #[cfg(test)]
-    pub(crate) fn test_obligation(&self) -> &Obligation {
-        &self.obligation
-    }
-    pub(crate) fn enrolled(
+impl RecipientProtectionSource {
+    fn enrolled(
         endpoint: std::path::PathBuf,
-        original_enrollment: &[u8],
+        route: Id,
+        enrollment: &[u8],
         obligation: Obligation,
         archive: crate::wallet_store::pndr_recovery::CheckedSenderArchive,
         clock: std::path::PathBuf,
         until: u64,
     ) -> Result<Self> {
-        Self::enrolled_selected(
-            endpoint,
-            original_enrollment,
-            original_enrollment,
-            obligation,
-            archive,
-            clock,
-            until,
-        )
-    }
-
-    /// The caller authenticates the selected catalog association through the
-    /// original replacement enrollment and AnchorProof before reaching here.
-    /// Original contact references survive replacement; current protection is
-    /// still established by fresh challenges to both selected providers.
-    pub(crate) fn enrolled_selected(
-        endpoint: std::path::PathBuf,
-        selected_enrollment: &[u8],
-        original_enrollment: &[u8],
-        obligation: Obligation,
-        archive: crate::wallet_store::pndr_recovery::CheckedSenderArchive,
-        clock: std::path::PathBuf,
-        until: u64,
-    ) -> Result<Self> {
-        let (original_pair, recipient_refs, sender_refs) = enrollment_context(original_enrollment)?;
-        let (selected_pair, _, _) = enrollment_context(selected_enrollment)?;
-        if selected_pair.original != original_pair.original
-            || selected_pair.capacity != original_pair.capacity
-        {
-            return Err(Error::Domain);
-        }
+        let (_, recipient_refs, sender_refs) = enrollment_context(enrollment)?;
         let mut r = EvidenceReader {
-            bytes: selected_enrollment,
+            bytes: enrollment,
             at: 0,
         };
         r.tag(b"PNDRS17EN\x01")?;
@@ -612,6 +694,7 @@ impl SocketProtectionSource {
         r.end()?;
         Ok(Self {
             endpoint,
+            route,
             pair,
             enrollments,
             obligation,
@@ -623,24 +706,67 @@ impl SocketProtectionSource {
         })
     }
 }
-impl ProtectionSource for SocketProtectionSource {
+impl ProtectionSource for RecipientProtectionSource {
     fn refresh(&mut self) -> Result<CheckedProtection> {
         use std::io::Read;
         let mut challenges = [[0; 32]; 4];
         let mut entropy = std::fs::File::open("/dev/urandom").map_err(|_| Error::Authority)?;
-        for challenge in &mut challenges {
+        for (index, challenge) in challenges.iter_mut().enumerate() {
+            if self.route == [0; 32] && index % 2 == 0 {
+                continue;
+            }
             entropy
                 .read_exact(challenge)
                 .map_err(|_| Error::Authority)?;
         }
         let request = challenges.concat();
-        let raw =
-            coordinator_request_for_capacity(&self.endpoint, 21, &request, self.pair.capacity)?;
-        let providers = decode_evidence(&raw, &self.pair, &self.enrollments, &challenges)?;
+        let raw = coordinator_route_request(
+            &self.endpoint,
+            self.route,
+            self.obligation.command,
+            21,
+            &request,
+            self.pair.capacity,
+        )
+        .inspect_err(|_error| {
+            #[cfg(test)]
+            eprintln!("PNDR_PROTECTION_FAILURE stage=CHILD_TRANSPORT subop=21 class={_error:?}");
+        })?;
+        let mut providers = decode_evidence_scopes(
+            &raw,
+            &self.pair,
+            &self.enrollments,
+            &challenges,
+            self.route == [0; 32],
+        )
+        .inspect_err(|_error| {
+            #[cfg(test)]
+            eprintln!("PNDR_PROTECTION_FAILURE stage=BODY_DECODE class={_error:?}");
+        })?;
+        let routes = self
+            .obligation
+            .nodes
+            .iter()
+            .filter_map(|node| match node.scope {
+                Scope::Recipient(route) => Some(route),
+                Scope::Sender => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if routes.len() > 1 || (self.route == [0; 32]) != routes.is_empty() {
+            return Err(Error::Incomplete);
+        }
+        let route = routes.first().copied();
+        for provider in &mut providers {
+            for scope in &mut provider.scopes {
+                if matches!(scope.scope, Scope::Recipient(_)) {
+                    scope.scope = Scope::Recipient(route.ok_or(Error::Incomplete)?);
+                }
+            }
+        }
         let mut next = self.floors;
         for (domain, provider) in providers.iter().enumerate() {
-            for (scope, evidence) in provider.scopes.iter().enumerate() {
-                let i = domain * 2 + scope;
+            for evidence in &provider.scopes {
+                let i = domain * 2 + usize::from(evidence.scope == Scope::Sender);
                 if let Some((count, tail)) = self.floors[i] {
                     if evidence.events.len() < (count as usize) {
                         return Err(Error::Catalog);
@@ -670,11 +796,190 @@ impl ProtectionSource for SocketProtectionSource {
             self.until,
             &self.archive,
             self.contact_references,
-        )?;
+        )
+        .inspect_err(|_error| {
+            #[cfg(test)]
+            eprintln!("PNDR_PROTECTION_FAILURE stage=STRICT_VERIFY class={_error:?}");
+        })?;
         self.floors = next;
         Ok(checked)
     }
 }
+/// All routes share one sender, financial archive and release obligation. Each
+/// independently authenticated receiving scope supplies its own challenged evidence.
+pub(crate) struct SocketProtectionSource {
+    sources: Vec<RecipientProtectionSource>,
+    obligation: Obligation,
+}
+impl SocketProtectionSource {
+    #[cfg(test)]
+    pub(crate) fn test_obligation(&self) -> &Obligation {
+        &self.obligation
+    }
+    pub(crate) fn enrolled_routes(
+        endpoint: std::path::PathBuf,
+        routes: &BTreeMap<Id, Vec<u8>>,
+        obligation: Obligation,
+        archive: crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        clock: std::path::PathBuf,
+        until: u64,
+    ) -> Result<Self> {
+        let expected = obligation
+            .nodes
+            .iter()
+            .filter_map(|node| match node.scope {
+                Scope::Recipient(route) => Some(route),
+                Scope::Sender => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let transport_routes = if expected.is_empty() {
+            BTreeSet::from([[0; 32]])
+        } else {
+            expected
+        };
+        if transport_routes != routes.keys().copied().collect() {
+            return Err(Error::Incomplete);
+        }
+        let mut sources = Vec::new();
+        let mut sender_pair = None;
+        let mut sender_references = None;
+        for (route, enrollment) in routes {
+            let (pair, _, refs) = enrollment_context(enrollment)?;
+            if sender_pair.as_ref().is_some_and(|p| p != &pair)
+                || sender_references.as_ref().is_some_and(|p| p != &refs)
+            {
+                return Err(Error::Domain);
+            }
+            sender_pair = Some(pair);
+            sender_references = Some(refs);
+            let mut positions = BTreeMap::new();
+            let mut nodes = Vec::new();
+            for (old, node) in obligation.nodes.iter().enumerate() {
+                if node.scope == Scope::Sender || node.scope == Scope::Recipient(*route) {
+                    let mut node = node.clone();
+                    node.ancestors = node
+                        .ancestors
+                        .iter()
+                        .map(|a| positions.get(a).copied().ok_or(Error::Incomplete))
+                        .collect::<Result<_>>()?;
+                    positions.insert(old, nodes.len());
+                    nodes.push(node);
+                }
+            }
+            let projected = Obligation {
+                nodes,
+                outputs: obligation
+                    .outputs
+                    .iter()
+                    .filter(|o| o.scope == Scope::Sender || o.scope == Scope::Recipient(*route))
+                    .cloned()
+                    .collect(),
+                ..obligation.clone()
+            };
+            projected.identity_for_capacity(sender_pair.as_ref().ok_or(Error::Domain)?.capacity)?;
+            let source = RecipientProtectionSource::enrolled(
+                endpoint.clone(),
+                *route,
+                enrollment,
+                projected,
+                archive.clone(),
+                clock.clone(),
+                until,
+            )?;
+            sources.push(source);
+        }
+        Ok(Self {
+            sources,
+            obligation,
+        })
+    }
+}
+impl ProtectionSource for SocketProtectionSource {
+    fn refresh(&mut self) -> Result<CheckedProtection> {
+        let mut checked = Vec::new();
+        for (_ordinal, source) in self.sources.iter_mut().enumerate() {
+            checked.push(source.refresh().inspect_err(|_error| {
+                #[cfg(test)] eprintln!("PNDR_PROTECTION_FAILURE stage=CHILD_REFRESH ordinal={_ordinal} class={_error:?}");
+            })?);
+        }
+        let first = checked.first().ok_or(Error::Incomplete)?;
+        let identity = self.obligation.identity_for_capacity(first.pair.capacity)?;
+        let mut coverage = b"PNDR-NAM-MULTI-COVERAGE\x01".to_vec();
+        coverage.extend(identity);
+        let mut registration = identity.to_vec();
+        registration.extend(self.obligation.command);
+        registration.extend((checked.len() as u16).to_be_bytes());
+        let mut references = BTreeMap::new();
+        for (source, item) in self.sources.iter().zip(&checked) {
+            if item.pair != first.pair || item.until != first.until {
+                return Err(Error::Domain);
+            }
+            let route = source.route;
+            coverage.extend(route);
+            coverage.extend(item.identity);
+            coverage.extend(item.coverage);
+            registration.extend(route);
+            registration.extend(item.identity);
+            for (scope, refs) in &item.contact_references {
+                if references
+                    .insert(*scope, *refs)
+                    .is_some_and(|old| old != *refs)
+                {
+                    return Err(Error::Domain);
+                }
+            }
+        }
+        // Volatile registration gives the shared writer enough exact route
+        // information to repeat current coverage authentication at ESCAPE.
+        let response = coordinator_request_for_capacity(
+            &self.sources[0].endpoint,
+            46,
+            &registration,
+            first.pair.capacity,
+        )
+        .inspect_err(|_error| {
+            #[cfg(test)]
+            eprintln!("PNDR_PROTECTION_FAILURE stage=REGISTER subop=46 class={_error:?}");
+        })?;
+        if response != b"PNDRNAMROUTES\x01" {
+            #[cfg(test)]
+            eprintln!("PNDR_PROTECTION_FAILURE stage=REGISTER_ACK subop=46");
+            return Err(Error::Authority);
+        }
+        Ok(CheckedProtection {
+            obligation: self.obligation.clone(),
+            identity,
+            coverage: hash(&coverage),
+            until: first.until,
+            pair: first.pair.clone(),
+            contact_references: references,
+        })
+    }
+}
+
+pub(crate) fn coordinator_route_request(
+    endpoint: &std::path::Path,
+    route: Id,
+    command: Id,
+    op: u8,
+    body: &[u8],
+    capacity: Capacity,
+) -> Result<Vec<u8>> {
+    if !matches!(op, 21 | 34 | 35) || (route == [0; 32] && capacity != Capacity::S28LocalV1) {
+        return Err(Error::Authority);
+    }
+    let mut request = route.to_vec();
+    request.push(op);
+    if matches!(op, 21 | 34) {
+        if command == [0; 32] {
+            return Err(Error::Authority);
+        }
+        request.extend(command);
+    }
+    request.extend(body);
+    coordinator_request_for_capacity(endpoint, 45, &request, capacity)
+}
+
 struct EvidenceReader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -749,7 +1054,21 @@ fn decode_evidence(
     enrollments: &[CatalogEnrollment],
     challenges: &[Id; 4],
 ) -> Result<[ProviderEvidence; 2]> {
-    if enrollments.len() != 4 {
+    decode_evidence_scopes(raw, pair, enrollments, challenges, false)
+}
+fn decode_evidence_scopes(
+    raw: &[u8],
+    pair: &Pair,
+    enrollments: &[CatalogEnrollment],
+    challenges: &[Id; 4],
+    sender_only: bool,
+) -> Result<[ProviderEvidence; 2]> {
+    if enrollments.len() != 4
+        || (sender_only
+            && (pair.capacity != Capacity::S28LocalV1
+                || challenges[0] != [0; 32]
+                || challenges[2] != [0; 32]))
+    {
         return Err(Error::Domain);
     }
     if pair.capacity == Capacity::S28LocalV1 && raw.len() > S28Local::MAX_INVENTORY_BYTES {
@@ -770,7 +1089,7 @@ fn decode_evidence(
     let mut providers = Vec::new();
     for domain in 0..2 {
         let mut scopes = Vec::new();
-        for scope in 0..2 {
+        for scope in if sender_only { 1..2 } else { 0..2 } {
             if r.byte()? != scope {
                 return Err(Error::Domain);
             }
@@ -820,7 +1139,7 @@ fn decode_evidence(
             }
             scopes.push(ScopeEvidence {
                 scope: if scope == 0 {
-                    Scope::Recipient
+                    Scope::Recipient([0; 32])
                 } else {
                     Scope::Sender
                 },
@@ -850,7 +1169,6 @@ pub(crate) fn coordinator_request_for_capacity(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
-    use std::os::unix::net::UnixStream;
     if matches!(op, 40..=42)
         && (capacity != Capacity::S28LocalV1
             || match op {
@@ -879,7 +1197,14 @@ pub(crate) fn coordinator_request_for_capacity(
     if body.len() > request_limit {
         return Err(Error::Incomplete);
     }
-    let timeout = coordinator_timeout(op, capacity);
+    let timeout = coordinator_timeout(
+        if op == 45 {
+            *body.get(32).ok_or(Error::Incomplete)?
+        } else {
+            op
+        },
+        capacity,
+    );
     if capacity == Capacity::S18LabV1 && s23_coordinator_endpoint(endpoint) {
         let budget = s23_selected_coordinator_budget(endpoint, op, capacity)
             + std::time::Duration::from_secs(10);
@@ -888,12 +1213,16 @@ pub(crate) fn coordinator_request_for_capacity(
             .map_err(|_| Error::Authority)?;
         coordinator_admit_budget(budget)?;
         coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
-    } else if matches!(op, 40..=42) || capacity == Capacity::S28LocalV1 && op == 43 {
+    } else if matches!(op, 40..=42)
+        || capacity == Capacity::S28LocalV1 && matches!(op, 43 | 45 | 46)
+    {
         let budget = coordinator_remaining_budget(timeout)?;
-        let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
+        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
+            .map_err(|_| Error::Authority)?;
         coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
     } else {
-        let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
+        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
+            .map_err(|_| Error::Authority)?;
         coordinator_exchange(stream, op, body, capacity, timeout)
     }
 }
@@ -994,11 +1323,14 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // all read the complete finite provider catalogs/objects through Tor.
     // S28 all-copy verification covers five complete migrated namespaces and
     // their native epochs. Its finite reply allowance extends no signed term.
+    // S28 full-workflow capacity (including routed op35) reads those catalogs
+    // before replying and shares the existing catalog allowance.
     // Keep the established native-publication budget; legacy stays unchanged.
     std::time::Duration::from_secs(if capacity == Capacity::S28LocalV1 && op == 43 {
         7200
     } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
-        && (matches!(op, 18 | 21 | 32 | 34 | 44) || capacity == Capacity::S28LocalV1 && op == 40)
+        && (matches!(op, 18 | 21 | 32 | 34 | 44)
+            || capacity == Capacity::S28LocalV1 && matches!(op, 35 | 40))
     {
         600
     } else {
@@ -1051,6 +1383,43 @@ impl std::io::Write for CoordinatorDeadlineStream {
         std::io::Write::flush(&mut self.inner)
     }
 }
+#[cfg(test)]
+fn coordinator_exchange_io_failure(
+    op: u8,
+    body: &[u8],
+    stage: &'static str,
+    error: &std::io::Error,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+) {
+    use std::io::Write;
+
+    // Only the closed routed-operation selector is inspected. No request,
+    // response, endpoint or raw operating-system error text enters diagnostics.
+    let logical_op = if op == 45 {
+        match body.get(32) {
+            Some(21) => "21".to_owned(),
+            Some(34) => "34".to_owned(),
+            Some(35) => "35".to_owned(),
+            _ => "INVALID_ROUTE".to_owned(),
+        }
+    } else {
+        op.to_string()
+    };
+    let now = std::time::Instant::now();
+    // Legacy per-I/O waits have no whole-exchange deadline to report.
+    let remaining = deadline
+        .map(|end| end.saturating_duration_since(now).as_millis().to_string())
+        .unwrap_or_else(|| "none".to_owned());
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "PNDR_COORDINATOR_IO_FAILURE op={logical_op} wire_op={op} stage={stage} kind={:?} elapsed_ms={} selected_budget_ms={} remaining_budget_ms={remaining}",
+        error.kind(),
+        now.saturating_duration_since(started).as_millis(),
+        budget.as_millis(),
+    );
+}
 fn coordinator_exchange_with_deadline(
     stream: std::os::unix::net::UnixStream,
     op: u8,
@@ -1061,25 +1430,58 @@ fn coordinator_exchange_with_deadline(
 ) -> Result<Vec<u8>> {
     use std::io::{Read, Write};
     let timeout = Some(budget);
+    #[cfg(test)]
+    let setup_started = std::time::Instant::now();
     stream
         .set_read_timeout(timeout)
         .and_then(|_| stream.set_write_timeout(timeout))
-        .map_err(|_| Error::Authority)?;
+        .map_err(|_error| {
+            #[cfg(test)]
+            coordinator_exchange_io_failure(
+                op,
+                body,
+                "SET_TIMEOUT",
+                &_error,
+                setup_started,
+                budget,
+                None,
+            );
+            Error::Authority
+        })?;
     let started = std::time::Instant::now();
     let mut stream = CoordinatorDeadlineStream {
         inner: stream,
         deadline: absolute.then(|| started + budget),
         write_deadline: absolute.then(|| started + budget.min(std::time::Duration::from_secs(10))),
     };
+    #[cfg(test)]
+    let exchange_deadline = stream.deadline;
+    #[cfg(test)]
+    let io_failure = |stage, error: &std::io::Error| {
+        coordinator_exchange_io_failure(op, body, stage, error, started, budget, exchange_deadline);
+    };
     stream
         .write_all(b"PNDR-NATIVE-COORD-v1\n")
         .and_then(|_| stream.write_all(&[op]))
         .and_then(|_| stream.write_all(&(body.len() as u64).to_be_bytes()))
         .and_then(|_| stream.write_all(body))
-        .and_then(|_| stream.inner.shutdown(std::net::Shutdown::Write))
-        .map_err(|_| Error::Authority)?;
+        .map_err(|_error| {
+            #[cfg(test)]
+            io_failure("WRITE_REQUEST", &_error);
+            Error::Authority
+        })?;
+    stream
+        .inner
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(|_error| {
+            #[cfg(test)]
+            io_failure("SHUTDOWN_WRITE", &_error);
+            Error::Authority
+        })?;
     let mut magic = [0; b"PNDR-NATIVE-COORD-RESULT-v1\n".len()];
     stream.read_exact(&mut magic).map_err(|error| {
+        #[cfg(test)]
+        io_failure("READ_MAGIC", &error);
         if op == 32
             && matches!(
                 error.kind(),
@@ -1095,10 +1497,16 @@ fn coordinator_exchange_with_deadline(
     }
     let mut status = [0];
     let mut len = [0; 8];
-    stream
-        .read_exact(&mut status)
-        .and_then(|_| stream.read_exact(&mut len))
-        .map_err(|_| Error::Authority)?;
+    stream.read_exact(&mut status).map_err(|_error| {
+        #[cfg(test)]
+        io_failure("READ_STATUS", &_error);
+        Error::Authority
+    })?;
+    stream.read_exact(&mut len).map_err(|_error| {
+        #[cfg(test)]
+        io_failure("READ_LENGTH", &_error);
+        Error::Authority
+    })?;
     let n = usize::try_from(u64::from_be_bytes(len)).map_err(|_| Error::Authority)?;
     // Includes both domains, recipient objects, sender closure, and bounded catalog/set metadata.
     let response_limit = if capacity == Capacity::S28LocalV1 {
@@ -1119,18 +1527,42 @@ fn coordinator_exchange_with_deadline(
             .max(16 * 1024 * 1024)
     };
     if status[0] != 0 || n > response_limit {
+        if op == 45 && body.get(32) == Some(&35) {
+            #[cfg(test)]
+            eprintln!(
+                "PNDR_CAPACITY stage=6 remote_status={} response_bytes={n}",
+                status[0]
+            );
+        }
+        #[cfg(test)]
+        if (op == 45 && matches!(body.get(32), Some(21 | 34))) || op == 46 {
+            eprintln!(
+                "PNDR_PROTECTION_FAILURE stage=REMOTE_STATUS op={op} subop={} status={} response_bytes={n}",
+                if op == 45 { body[32] } else { 46 },
+                status[0]
+            );
+        }
         return Err(Error::Authority);
     }
     let mut raw = vec![0; n];
-    stream.read_exact(&mut raw).map_err(|_| Error::Authority)?;
+    stream.read_exact(&mut raw).map_err(|_error| {
+        #[cfg(test)]
+        io_failure("READ_BODY", &_error);
+        Error::Authority
+    })?;
     let mut extra = [0];
-    if stream.read(&mut extra).map_err(|_| Error::Authority)? != 0 {
+    if stream.read(&mut extra).map_err(|_error| {
+        #[cfg(test)]
+        io_failure("READ_EOF", &_error);
+        Error::Authority
+    })? != 0
+    {
         return Err(Error::Authority);
     }
     Ok(raw)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EnrolledContactReferences {
     pub directory: Id,
     pub arrangement: Id,
@@ -1271,7 +1703,7 @@ pub(crate) fn check_enrollment_protection_at(
             if scope.enrollment.failure_domain != domain {
                 return Err(Error::Domain);
             }
-            let required = if scope.scope == Scope::Recipient {
+            let required = if scope.scope == Scope::Recipient([0; 32]) {
                 receive_key
             } else {
                 change_key
@@ -1304,6 +1736,7 @@ pub(crate) fn check_enrollment_protection_at(
                 command: [0; 32],
                 candidate: [0; 32],
                 local_state: [0; 32],
+                outputs: Vec::new(),
                 nodes,
             };
             verify_scope(scope, &obligation, now, until, pair.capacity)?;
@@ -1344,6 +1777,14 @@ mod evidence_wire_tests {
         capacity: Capacity,
         object_counts: [usize; 2],
     ) -> (Vec<u8>, Pair, Vec<CatalogEnrollment>, [Id; 4]) {
+        packet_for_scopes(body_length, capacity, object_counts, false)
+    }
+    fn packet_for_scopes(
+        body_length: usize,
+        capacity: Capacity,
+        object_counts: [usize; 2],
+        sender_only: bool,
+    ) -> (Vec<u8>, Pair, Vec<CatalogEnrollment>, [Id; 4]) {
         let keys = [7u8, 8u8].map(|seed| {
             ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
                 .verifying_key()
@@ -1367,7 +1808,12 @@ mod evidence_wire_tests {
         };
         let encoded_pair = pair.encode().unwrap();
         assert!(Pair::parse_for_capacity(&encoded_pair, capacity).unwrap() == pair);
-        let challenges = [[81; 32], [82; 32], [83; 32], [84; 32]];
+        let challenges = [
+            if sender_only { [0; 32] } else { [81; 32] },
+            [82; 32],
+            if sender_only { [0; 32] } else { [83; 32] },
+            [84; 32],
+        ];
         let mut enrollments = Vec::new();
         let mut raw = if capacity == Capacity::S28LocalV1 {
             let mut raw = b"PNDRS17CV\x02".to_vec();
@@ -1403,6 +1849,10 @@ mod evidence_wire_tests {
                     config: [70; 32],
                     max_events: 256,
                 };
+                if sender_only && scope == 0 {
+                    enrollments.push(enrollment);
+                    continue;
+                }
                 raw.push(scope as u8);
                 for id in [
                     enrollment.network,
@@ -1465,6 +1915,149 @@ mod evidence_wire_tests {
             }
         }
         (raw, pair, enrollments, challenges)
+    }
+
+    #[test]
+    fn sender_only_evidence_has_exactly_two_real_sender_scopes() {
+        let (raw, pair, enrollments, challenges) =
+            packet_for_scopes(1501, Capacity::S28LocalV1, [0, 1], true);
+        let providers =
+            decode_evidence_scopes(&raw, &pair, &enrollments, &challenges, true).unwrap();
+        assert!(
+            providers
+                .iter()
+                .all(|p| p.scopes.len() == 1 && p.scopes[0].scope == Scope::Sender)
+        );
+        assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_err());
+        let mut changed = challenges;
+        changed[1][0] ^= 1;
+        assert!(decode_evidence_scopes(&raw, &pair, &enrollments, &changed, true).is_err());
+        let (four, _, _, _) = packet_for_capacity(1501, Capacity::S28LocalV1, [0, 1]);
+        assert!(decode_evidence_scopes(&four, &pair, &enrollments, &challenges, true).is_err());
+    }
+
+    #[test]
+    fn sender_only_and_empty_output_obligations_bind_exact_real_notes() {
+        let nodes = [
+            Role::RecoveryKey,
+            Role::FinancialArchive,
+            Role::OwnerCapsule,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, role)| Dependency {
+            scope: Scope::Sender,
+            role,
+            digest: [index as u8 + 1; 32],
+            length: 100,
+            generation: 1,
+            ancestors: vec![],
+        })
+        .collect::<Vec<_>>();
+        let empty = Obligation {
+            command: [8; 32],
+            candidate: [9; 32],
+            local_state: [7; 32],
+            outputs: vec![],
+            nodes,
+        };
+        let empty_id = empty.identity_for_capacity(Capacity::S28LocalV1).unwrap();
+        let mut one = empty.clone();
+        one.nodes.push(Dependency {
+            scope: Scope::Sender,
+            role: Role::Note,
+            digest: [6; 32],
+            length: 2048,
+            generation: 1,
+            ancestors: vec![0],
+        });
+        assert!(one.identity_for_capacity(Capacity::S28LocalV1).is_err());
+        one.outputs.push(OutputBinding {
+            index: 0,
+            scope: Scope::Sender,
+            digest: [6; 32],
+        });
+        let one_id = one.identity_for_capacity(Capacity::S28LocalV1).unwrap();
+        assert_ne!(empty_id, one_id);
+        let mut changed = one.clone();
+        changed.outputs[0].index = 1;
+        assert_ne!(
+            one_id,
+            changed.identity_for_capacity(Capacity::S28LocalV1).unwrap()
+        );
+        changed = one.clone();
+        changed.outputs[0].scope = Scope::Recipient([5; 32]);
+        assert!(changed.identity_for_capacity(Capacity::S28LocalV1).is_err());
+        changed = one.clone();
+        changed.outputs.push(changed.outputs[0].clone());
+        assert!(changed.identity_for_capacity(Capacity::S28LocalV1).is_err());
+        let mut missing_archive = empty;
+        missing_archive.nodes.remove(1);
+        assert!(
+            missing_archive
+                .identity_for_capacity(Capacity::S28LocalV1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn all_recipient_scope_identities_bind_obligation_and_key_dependencies() {
+        let recipient_a = Scope::Recipient([1; 32]);
+        let recipient_b = Scope::Recipient([2; 32]);
+        let mut nodes = Vec::new();
+        for (scope, role, ancestors) in [
+            (Scope::Sender, Role::RecoveryKey, vec![]),
+            (recipient_a, Role::RecoveryKey, vec![]),
+            (recipient_a, Role::Note, vec![1]),
+            (recipient_b, Role::RecoveryKey, vec![]),
+            (recipient_b, Role::Note, vec![3]),
+            (Scope::Sender, Role::FinancialArchive, vec![]),
+            (Scope::Sender, Role::OwnerCapsule, vec![]),
+        ] {
+            nodes.push(Dependency {
+                scope,
+                role,
+                digest: [nodes.len() as u8 + 10; 32],
+                length: 2048,
+                generation: 1,
+                ancestors,
+            });
+        }
+        let original = Obligation {
+            command: [8; 32],
+            candidate: [9; 32],
+            local_state: [7; 32],
+            outputs: vec![
+                OutputBinding {
+                    index: 0,
+                    scope: recipient_a,
+                    digest: nodes[2].digest,
+                },
+                OutputBinding {
+                    index: 1,
+                    scope: recipient_b,
+                    digest: nodes[4].digest,
+                },
+            ],
+            nodes,
+        };
+        let identity = original
+            .identity_for_capacity(Capacity::S28LocalV1)
+            .unwrap();
+        let mut changed = original.clone();
+        changed.nodes[3].scope = Scope::Recipient([3; 32]);
+        changed.nodes[4].scope = Scope::Recipient([3; 32]);
+        changed.outputs[1].scope = Scope::Recipient([3; 32]);
+        assert_ne!(
+            identity,
+            changed.identity_for_capacity(Capacity::S28LocalV1).unwrap()
+        );
+        changed = original.clone();
+        changed.nodes[4].ancestors = vec![1];
+        assert!(changed.identity_for_capacity(Capacity::S28LocalV1).is_err());
+        changed = original.clone();
+        changed.nodes[4].scope = Scope::Sender;
+        assert!(changed.identity_for_capacity(Capacity::S28LocalV1).is_err());
     }
 
     #[test]
@@ -1532,7 +2125,7 @@ mod evidence_wire_tests {
                 packet_for_capacity(1501, Capacity::S28LocalV1, [4, 1]);
             let mut providers = decode_evidence(&raw, &pair, &enrollments, &challenges).unwrap();
             let mut scope = providers[0].scopes.remove(0);
-            let payloads = [b"key".as_slice(), b"key", b"note", b"reference"];
+            let payloads = [b"key".as_slice(), b"key", b"note", b"note"];
             for ((association, bytes), payload) in scope.objects.iter_mut().zip(payloads) {
                 *bytes = payload.to_vec();
                 association[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
@@ -1558,9 +2151,9 @@ mod evidence_wire_tests {
             catalog(&mut scope);
             let nodes = [Role::RecoveryKey, Role::Note]
                 .into_iter()
-                .zip([b"key".as_slice(), b"note", b"reference"])
+                .zip([b"key".as_slice(), b"note"])
                 .map(|(role, bytes)| Dependency {
-                    scope: Scope::Recipient,
+                    scope: Scope::Recipient([0; 32]),
                     role,
                     digest: hash(bytes),
                     length: bytes.len() as u32,
@@ -1578,6 +2171,11 @@ mod evidence_wire_tests {
                     command: [1; 32],
                     candidate: [2; 32],
                     local_state: [3; 32],
+                    outputs: vec![OutputBinding {
+                        index: 0,
+                        scope: Scope::Recipient([0; 32]),
+                        digest: hash(b"note"),
+                    }],
                     nodes,
                 },
             )
@@ -1721,19 +2319,100 @@ mod evidence_wire_tests {
         );
     }
     #[test]
+    fn actual_long_coordinator_endpoint_covers_protection_and_route_requests() {
+        use std::{
+            io::{Read, Write},
+            os::unix::{
+                fs::{DirBuilderExt, PermissionsExt},
+                net::UnixListener,
+            },
+        };
+        let root = crate::tests::scratch();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = root.join(format!("coordinator-parent-{}", "x".repeat(100)));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let endpoint = parent.join("c.sock");
+        assert!(endpoint.as_os_str().as_encoded_bytes().len() > 108);
+        let selected = cec_core::local_socket::PinnedSocketPath::new(&endpoint).unwrap();
+        let listener = UnixListener::bind(selected.kernel_path()).unwrap();
+        selected.check_current().unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let route = [7; 32];
+        let mut routed = route.to_vec();
+        routed.push(35);
+        routed.extend(b"component");
+        let expected = vec![
+            (21, b"component".to_vec()),
+            (44, b"component".to_vec()),
+            (45, routed),
+        ];
+        let server = std::thread::spawn(move || {
+            for (op, body) in expected {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).unwrap();
+                let mut expected = b"PNDR-NATIVE-COORD-v1\n".to_vec();
+                expected.push(op);
+                expected.extend((body.len() as u64).to_be_bytes());
+                expected.extend(body);
+                assert_eq!(request, expected);
+                stream.write_all(b"PNDR-NATIVE-COORD-RESULT-v1\n").unwrap();
+                stream.write_all(&[0]).unwrap();
+                stream.write_all(&2u64.to_be_bytes()).unwrap();
+                stream.write_all(b"OK").unwrap();
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+        });
+        for op in [21, 44] {
+            assert_eq!(
+                coordinator_request_for_capacity(&endpoint, op, b"component", Capacity::Legacy)
+                    .unwrap(),
+                b"OK"
+            );
+        }
+        assert_eq!(
+            coordinator_route_request(
+                &endpoint,
+                route,
+                [0; 32],
+                35,
+                b"component",
+                Capacity::Legacy
+            )
+            .unwrap(),
+            b"OK"
+        );
+        server.join().unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            coordinator_request_for_capacity(&endpoint, 21, b"component", Capacity::Legacy),
+            Err(Error::Authority)
+        );
+        selected.check_current().unwrap();
+        drop(selected);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn coordinator_socket_budget_preserves_legacy_and_bounds_extended_evidence() {
         use std::{
             io::{Read, Write},
             os::unix::net::UnixStream,
             time::Duration,
         };
-        for op in [18, 21, 24, 32, 34, 40, 41, 42, 43] {
+        for op in [18, 21, 24, 32, 34, 35, 40, 41, 42, 43] {
             for capacity in [Capacity::Legacy, Capacity::S18LabV1, Capacity::S28LocalV1] {
                 let seconds = if capacity == Capacity::S28LocalV1 && op == 43 {
                     7200
                 } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
                     && (matches!(op, 18 | 21 | 32 | 34 | 44)
-                        || capacity == Capacity::S28LocalV1 && op == 40)
+                        || capacity == Capacity::S28LocalV1 && matches!(op, 35 | 40))
                 {
                     600
                 } else {
@@ -1943,23 +2622,25 @@ mod evidence_wire_tests {
     #[test]
     fn s28_all_copies_budget_preserves_shorter_and_expired_parent() {
         use std::time::{Duration, Instant};
-        let budget = coordinator_timeout(43, Capacity::S28LocalV1);
-        assert_eq!(budget, Duration::from_secs(7200));
-        assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
-        let now = Instant::now();
-        {
-            let _ample = coordinator_request_scope(now + Duration::from_secs(7201));
+        for (op, seconds) in [(35, 600), (43, 7200)] {
+            let budget = coordinator_timeout(op, Capacity::S28LocalV1);
+            assert_eq!(budget, Duration::from_secs(seconds));
             assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
-            let short = now + Duration::from_secs(30);
-            let _short = coordinator_request_scope(short);
-            let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(7201));
-            assert_eq!(coordinator_parent_deadline(), Some(short));
-            let remaining = coordinator_remaining_budget(budget).unwrap();
-            assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(30));
-            let _expired = coordinator_request_scope(now - Duration::from_secs(1));
-            assert_eq!(coordinator_remaining_budget(budget), Err(Error::Authority));
+            let now = Instant::now();
+            {
+                let _ample = coordinator_request_scope(now + Duration::from_secs(7201));
+                assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
+                let short = now + Duration::from_secs(30);
+                let _short = coordinator_request_scope(short);
+                let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(7201));
+                assert_eq!(coordinator_parent_deadline(), Some(short));
+                let remaining = coordinator_remaining_budget(budget).unwrap();
+                assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(30));
+                let _expired = coordinator_request_scope(now - Duration::from_secs(1));
+                assert_eq!(coordinator_remaining_budget(budget), Err(Error::Authority));
+            }
+            assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
         }
-        assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
     }
     #[test]
     fn s23_retained_financial_budget_preserves_probe_and_full_parent_admission() {

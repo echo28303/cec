@@ -20,10 +20,7 @@ pub enum Command {
         root_hex: String,
     },
     Quote {
-        root_hex: String,
-        asset_hex: String,
-        #[serde(with = "atomic_note")]
-        amount: u64,
+        legs: Vec<PaymentLeg>,
         memo: String,
         request_id: Option<String>,
         #[serde(with = "atomic_fee")]
@@ -32,6 +29,10 @@ pub enum Command {
     Confirm {
         command_id: String,
         quote: Quote,
+    },
+    Supply {
+        command_id: String,
+        request: SupplyRequest,
     },
     /// Explicitly continue an already authenticated, accepted payment.
     Continue {
@@ -101,6 +102,7 @@ impl Command {
     pub fn command_id(&self) -> Option<&str> {
         match self {
             Self::Confirm { command_id, .. }
+            | Self::Supply { command_id, .. }
             | Self::Continue { command_id }
             | Self::CreateRequest { command_id, .. }
             | Self::Query { command_id } => Some(command_id),
@@ -129,20 +131,22 @@ impl Command {
             }
             Self::Contact { root_hex } => hex_id(root_hex, 64),
             Self::Quote {
-                root_hex,
-                asset_hex,
-                amount,
+                legs,
                 memo,
                 request_id,
-                fee: _,
+                fee,
             } => {
-                hex_id(root_hex, 64)
-                    && hex_id(asset_hex, 64)
-                    && *amount > 0
+                legs_valid(legs)
+                    && debit_totals(legs, *fee).is_some()
                     && memo_valid(memo)
                     && request_id_valid(request_id)
+                    && (request_id.is_none() || legs.len() == 1)
             }
             Self::Confirm { command_id, quote } => hex_id(command_id, 32) && quote.valid(),
+            Self::Supply {
+                command_id,
+                request,
+            } => hex_id(command_id, 32) && request.valid(),
             Self::Query { command_id } | Self::Continue { command_id } => hex_id(command_id, 32),
             Self::Activity { after, limit } => {
                 *limit > 0
@@ -175,20 +179,236 @@ impl Command {
     }
 }
 
+/// Public operation terms only. Signing keys remain purpose-bound private owner data.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SupplyPolicy {
+    LifetimeCap {
+        #[serde(with = "atomic_supply")]
+        cap: u128,
+    },
+    IssuerManaged,
+}
+impl SupplyPolicy {
+    pub fn to_native(&self) -> cec_nam::supply::SupplyPolicy {
+        match self {
+            Self::LifetimeCap { cap } => cec_nam::supply::SupplyPolicy::LifetimeCap(*cap),
+            Self::IssuerManaged => cec_nam::supply::SupplyPolicy::IssuerManaged,
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SupplyRequest {
+    Register {
+        asset_hex: String,
+        precision: u8,
+        policy: SupplyPolicy,
+        issuer_hex: String,
+    },
+    Mint {
+        asset_hex: String,
+        legs: Vec<PaymentLeg>,
+    },
+    Burn {
+        asset_hex: String,
+        #[serde(with = "atomic_supply")]
+        amount: u128,
+        #[serde(with = "atomic_fee")]
+        fee: u64,
+    },
+    Rotate {
+        asset_hex: String,
+        new_issuer_hex: String,
+    },
+}
+impl SupplyRequest {
+    pub fn asset_hex(&self) -> &str {
+        match self {
+            Self::Register { asset_hex, .. }
+            | Self::Mint { asset_hex, .. }
+            | Self::Burn { asset_hex, .. }
+            | Self::Rotate { asset_hex, .. } => asset_hex,
+        }
+    }
+    pub fn payments(&self) -> Vec<PaymentLeg> {
+        match self {
+            Self::Mint { legs, .. } => legs.clone(),
+            _ => Vec::new(),
+        }
+    }
+    pub fn fee(&self) -> u64 {
+        match self {
+            Self::Burn { fee, .. } => *fee,
+            _ => 0,
+        }
+    }
+    pub fn amount(&self) -> Option<u128> {
+        match self {
+            Self::Mint { legs, .. } => legs
+                .iter()
+                .try_fold(0u128, |n, l| n.checked_add(u128::from(l.amount))),
+            Self::Burn { amount, .. } => Some(*amount),
+            _ => Some(0),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        if !hex_id(self.asset_hex(), 64) || self.asset_hex() == "00".repeat(32) {
+            return false;
+        }
+        let key_valid = |v: &String| {
+            hex_id(v, 64)
+                && hex::decode(v)
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .is_some_and(|b| cec_nam::supply::key(b).is_ok())
+        };
+        match self {
+            Self::Register {
+                precision,
+                policy,
+                issuer_hex,
+                ..
+            } => {
+                *precision <= cec_nam::supply::MAX_PRECISION
+                    && policy.to_native().validate().is_ok()
+                    && key_valid(issuer_hex)
+            }
+            Self::Mint { asset_hex, legs } => {
+                legs_valid(legs)
+                    && legs.iter().all(|l| l.asset_hex == *asset_hex)
+                    && self.amount().is_some_and(|n| n > 0)
+            }
+            Self::Burn { amount, .. } => *amount > 0,
+            Self::Rotate { new_issuer_hex, .. } => key_valid(new_issuer_hex),
+        }
+    }
+    pub(crate) fn kind(&self, nonce: u64) -> crate::Result<cec_nam::operation::Kind> {
+        if !self.valid() {
+            return Err(crate::WalletError::Request);
+        }
+        let id = |v: &str| {
+            hex::decode(v)
+                .map_err(|_| crate::WalletError::Request)?
+                .try_into()
+                .map_err(|_| crate::WalletError::Request)
+        };
+        let asset = id(self.asset_hex())?;
+        Ok(match self {
+            Self::Register {
+                precision,
+                policy,
+                issuer_hex,
+                ..
+            } => cec_nam::operation::Kind::Register {
+                asset,
+                precision: *precision,
+                policy: policy.to_native(),
+                issuer: id(issuer_hex)?,
+                nonce,
+            },
+            Self::Mint { .. } => cec_nam::operation::Kind::Mint {
+                asset,
+                amount: self.amount().ok_or(crate::WalletError::Arithmetic)?,
+                nonce,
+            },
+            Self::Burn { amount, .. } => cec_nam::operation::Kind::Burn {
+                asset,
+                amount: *amount,
+                nonce,
+            },
+            Self::Rotate { new_issuer_hex, .. } => cec_nam::operation::Kind::Rotate {
+                asset,
+                new_issuer: id(new_issuer_hex)?,
+                nonce,
+            },
+        })
+    }
+}
+/// Exact durable approval, including authenticated authority sequence and contact policies.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SupplyApproval {
+    pub request: SupplyRequest,
+    pub signer_hex: String,
+    pub nonce: u64,
+    pub delivery: Quote,
+}
+impl SupplyApproval {
+    pub(crate) fn valid(&self) -> bool {
+        self.request.valid()
+            && hex_id(&self.signer_hex, 64)
+            && self.delivery.valid_context()
+            && self.delivery.payments() == self.request.payments()
+            && self.delivery.fee == self.request.fee()
+            && self.delivery.memo.is_empty()
+            && self.delivery.request_id.is_none()
+            && (matches!(self.request, SupplyRequest::Register { .. }) == (self.nonce == 0))
+    }
+}
+
+/// One owner-approved destination/asset amount. Ordering is retained exactly;
+/// duplicate destination/asset pairs refuse before approval.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentLeg {
+    pub root_hex: String,
+    pub asset_hex: String,
+    #[serde(with = "atomic_note")]
+    pub amount: u64,
+}
+impl PaymentLeg {
+    pub fn valid(&self) -> bool {
+        hex_id(&self.root_hex, 64) && hex_id(&self.asset_hex, 64) && self.amount > 0
+    }
+}
+fn legs_valid(legs: &[PaymentLeg]) -> bool {
+    !legs.is_empty()
+        && legs.len() <= cec_nam::note::OUTPUTS
+        && legs.iter().all(PaymentLeg::valid)
+        && legs
+            .iter()
+            .map(|l| (&l.root_hex, &l.asset_hex))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == legs.len()
+}
+/// Checked per-asset funding projection, including the common CEC fee once.
+/// The ordered legs remain the sole retained intent representation.
+fn debit_totals(legs: &[PaymentLeg], fee: u64) -> Option<Vec<(String, u128)>> {
+    let mut totals = std::collections::BTreeMap::<String, u128>::new();
+    for leg in legs {
+        let value = totals.entry(leg.asset_hex.clone()).or_default();
+        *value = value.checked_add(u128::from(leg.amount))?;
+    }
+    if fee > 0 {
+        let value = totals
+            .entry(hex::encode(cec_nam::note::NATIVE))
+            .or_default();
+        *value = value.checked_add(u128::from(fee))?;
+    }
+    (totals.len() <= cec_nam::note::INPUTS).then(|| totals.into_iter().collect())
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteLeg {
+    pub payment: PaymentLeg,
+    pub bundle_id_hex: String,
+    pub policy_commitment_hex: String,
+    pub bundle_generation: u64,
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quote {
     pub quote_id: String,
-    pub root_hex: String,
-    pub bundle_id_hex: String,
-    pub policy_commitment_hex: String,
+    pub legs: Vec<QuoteLeg>,
+    pub sender_bundle_id_hex: String,
+    pub sender_policy_commitment_hex: String,
+    pub sender_bundle_generation: u64,
     pub network_hex: String,
     pub config_hex: String,
     pub profile_hex: String,
     pub genesis_hex: String,
-    pub asset_hex: String,
-    #[serde(with = "atomic_note")]
-    pub amount: u64,
     #[serde(with = "atomic_fee")]
     pub fee: u64,
     pub memo: String,
@@ -197,12 +417,20 @@ pub struct Quote {
     pub service_allowance: ServiceAllowance,
 }
 impl Quote {
+    pub fn payments(&self) -> Vec<PaymentLeg> {
+        self.legs.iter().map(|leg| leg.payment.clone()).collect()
+    }
+    pub fn debits(&self) -> Option<Vec<(String, u128)>> {
+        debit_totals(&self.payments(), self.fee)
+    }
     pub fn valid(&self) -> bool {
+        self.valid_context() && legs_valid(&self.payments()) && self.debits().is_some()
+    }
+    pub(crate) fn valid_context(&self) -> bool {
         [
             &self.quote_id,
-            &self.root_hex,
-            &self.bundle_id_hex,
-            &self.policy_commitment_hex,
+            &self.sender_bundle_id_hex,
+            &self.sender_policy_commitment_hex,
             &self.network_hex,
             &self.config_hex,
             &self.profile_hex,
@@ -210,11 +438,18 @@ impl Quote {
         ]
         .iter()
         .all(|v| hex_id(v, 64))
-            && self.amount > 0
-            && hex_id(&self.asset_hex, 64)
+            && self.sender_bundle_generation > 0
+            && self.legs.len() <= cec_nam::note::OUTPUTS
+            && (self.legs.is_empty() || legs_valid(&self.payments()))
+            && self.legs.iter().all(|l| {
+                hex_id(&l.bundle_id_hex, 64)
+                    && hex_id(&l.policy_commitment_hex, 64)
+                    && l.bundle_generation > 0
+            })
             && self.valid_until > 0
             && memo_valid(&self.memo)
             && request_id_valid(&self.request_id)
+            && (self.request_id.is_none() || self.legs.len() == 1)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,10 +558,8 @@ pub struct ActivityItem {
     pub command_id: Option<String>,
     pub sender_identity: SenderIdentity,
     pub transaction_id_hex: Option<String>,
-    pub root_hex: String,
-    pub asset_hex: String,
-    #[serde(with = "atomic_note")]
-    pub amount: u64,
+    pub legs: Vec<PaymentLeg>,
+    pub supply: Option<SupplyRequest>,
     #[serde(with = "optional_fee")]
     pub fee: Option<u64>,
     pub request_id: Option<String>,
@@ -369,9 +602,16 @@ impl ActivityItem {
                             | FinancialState::ReceivedSpent
                     )
             }
-        }) && hex_id(&self.root_hex, 64)
-            && self.amount > 0
-            && hex_id(&self.asset_hex, 64)
+        }) && match &self.supply {
+            Some(request) => {
+                self.direction == ActivityDirection::Outgoing
+                    && request.valid()
+                    && self.legs == request.payments()
+                    && self.fee == Some(request.fee())
+                    && self.request_id.is_none()
+            }
+            None => legs_valid(&self.legs),
+        } && (self.direction != ActivityDirection::Incoming || self.legs.len() == 1)
             && self
                 .transaction_id_hex
                 .as_ref()
@@ -454,18 +694,14 @@ impl Response {
                 (
                     Self::Quote { quote },
                     Command::Quote {
-                        root_hex,
-                        asset_hex,
-                        amount,
+                        legs,
                         memo,
                         request_id,
                         fee,
                     },
                 ) => {
-                    &quote.root_hex == root_hex
-                        && &quote.asset_hex == asset_hex
+                    quote.payments() == *legs
                         && quote.fee == *fee
-                        && quote.amount == *amount
                         && &quote.memo == memo
                         && &quote.request_id == request_id
                 }
@@ -475,11 +711,20 @@ impl Response {
                 ) => operation.command_id.as_ref() == Some(command_id),
                 (Self::Operation { operation }, Command::Confirm { command_id, quote }) => {
                     operation.command_id.as_ref() == Some(command_id)
-                        && operation.root_hex == quote.root_hex
-                        && operation.asset_hex == quote.asset_hex
-                        && operation.amount == quote.amount
+                        && operation.supply.is_none()
+                        && operation.legs == quote.payments()
                         && operation.fee == Some(quote.fee)
                         && operation.request_id == quote.request_id
+                }
+                (
+                    Self::Operation { operation },
+                    Command::Supply {
+                        command_id,
+                        request,
+                    },
+                ) => {
+                    operation.command_id.as_ref() == Some(command_id)
+                        && operation.supply.as_ref() == Some(request)
                 }
                 (Self::Activity { items, .. }, Command::Activity { limit, .. }) => {
                     items.len() <= usize::from(*limit)
@@ -604,12 +849,15 @@ mod tests {
         let item = ActivityItem {
             activity_id: format!("incoming:{}", "12".repeat(32)),
             direction: ActivityDirection::Incoming,
+            supply: None,
             command_id: None,
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: Some("34".repeat(32)),
-            root_hex: "56".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 23,
+            legs: vec![PaymentLeg {
+                root_hex: "56".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: 23,
+            }],
             fee: None,
             request_id: None,
             financial: FinancialState::Available,
@@ -655,10 +903,14 @@ mod tests {
     #[test]
     fn request_and_quote_boundaries_are_strict() {
         let command = Command::Quote {
-            root_hex: "ab".repeat(32),
-            asset_hex: "00".repeat(32),
+            legs: vec![PaymentLeg {
+                root_hex: "ab".repeat(32),
+                asset_hex: "00".repeat(32),
+                amount: 1,
+            }],
+
             fee: 0,
-            amount: 1,
+
             memo: String::new(),
             request_id: None,
         };
@@ -675,10 +927,14 @@ mod tests {
         );
         assert!(
             !(Command::Quote {
-                root_hex: "AB".repeat(32),
-                asset_hex: "00".repeat(32),
+                legs: vec![PaymentLeg {
+                    root_hex: "AB".repeat(32),
+                    asset_hex: "00".repeat(32),
+                    amount: 1
+                }],
+
                 fee: 0,
-                amount: 1,
+
                 memo: String::new(),
                 request_id: None
             })
@@ -686,10 +942,14 @@ mod tests {
         );
         assert!(
             !(Command::Quote {
-                root_hex: "ab".repeat(32),
-                asset_hex: "00".repeat(32),
+                legs: vec![PaymentLeg {
+                    root_hex: "ab".repeat(32),
+                    asset_hex: "00".repeat(32),
+                    amount: 0
+                }],
+
                 fee: 0,
-                amount: 0,
+
                 memo: String::new(),
                 request_id: None
             })
@@ -699,6 +959,50 @@ mod tests {
             serde_json::from_str::<Command>(r#"{"operation":"discover","limit":1,"paid":true}"#)
                 .is_err()
         );
+    }
+    #[test]
+    fn whole_collection_refuses_duplicates_and_old_scalar_payloads() {
+        let a = PaymentLeg {
+            root_hex: "11".repeat(32),
+            asset_hex: "00".repeat(32),
+            amount: 100,
+        };
+        let b = PaymentLeg {
+            root_hex: "22".repeat(32),
+            asset_hex: "aa".repeat(32),
+            amount: 150,
+        };
+        let c = PaymentLeg {
+            root_hex: "11".repeat(32),
+            asset_hex: "aa".repeat(32),
+            amount: 200,
+        };
+        let command = |legs: Vec<PaymentLeg>, request_id| Command::Quote {
+            legs,
+            fee: 7,
+            memo: String::new(),
+            request_id,
+        };
+        assert!(command(vec![a.clone(), b.clone(), c.clone()], None).valid());
+        assert!(!command(vec![a.clone(), a.clone()], None).valid());
+        assert!(!command(vec![a.clone(), b.clone()], Some("33".repeat(32))).valid());
+        assert!(!command(vec![], None).valid());
+        assert!(
+            !command(
+                (0..8)
+                    .map(|i| PaymentLeg {
+                        root_hex: format!("{i:064x}"),
+                        ..a.clone()
+                    })
+                    .collect(),
+                None
+            )
+            .valid()
+        );
+        let totals = debit_totals(&[a.clone(), b, c], 7).unwrap();
+        assert_eq!(totals, vec![("00".repeat(32), 107), ("aa".repeat(32), 350)]);
+        let old = serde_json::json!({"operation":"quote","root_hex":a.root_hex,"asset_hex":a.asset_hex,"amount":"100","fee":"7","memo":"","request_id":null});
+        assert!(serde_json::from_value::<Command>(old).is_err());
     }
     #[test]
     fn continuation_is_only_an_existing_command_identity() {
@@ -726,9 +1030,12 @@ mod tests {
     #[test]
     fn current_atomic_client_codec_and_quote_associations_are_exact() {
         let command = Command::Quote {
-            root_hex: "11".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: u64::MAX,
+            legs: vec![PaymentLeg {
+                root_hex: "11".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: u64::MAX,
+            }],
+
             fee: 7,
             memo: "private".into(),
             request_id: None,
@@ -737,7 +1044,7 @@ mod tests {
         let decode = |value: &serde_json::Value| {
             serde_json::from_slice::<Command>(&serde_json::to_vec(value).unwrap())
         };
-        assert_eq!(raw["amount"], u64::MAX.to_string());
+        assert_eq!(raw["legs"][0]["amount"], u64::MAX.to_string());
         assert_eq!(raw["fee"], "7");
         assert!(decode(&raw).unwrap() == command);
         for value in [
@@ -749,7 +1056,7 @@ mod tests {
             serde_json::json!("0"),
         ] {
             let mut changed = raw.clone();
-            changed["amount"] = value;
+            changed["legs"][0]["amount"] = value;
             assert!(decode(&changed).is_err());
         }
         for value in [
@@ -763,13 +1070,23 @@ mod tests {
             assert!(decode(&changed).is_err());
         }
         let quote = Quote {
+            legs: vec![crate::pndr_api::QuoteLeg {
+                payment: crate::pndr_api::PaymentLeg {
+                    root_hex: "11".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: u64::MAX,
+                },
+                bundle_id_hex: "33".repeat(32),
+                policy_commitment_hex: "44".repeat(32),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: "33".repeat(32),
+            sender_policy_commitment_hex: "44".repeat(32),
+            sender_bundle_generation: 1,
             quote_id: "22".repeat(32),
-            root_hex: "11".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: u64::MAX,
+
             fee: 7,
-            bundle_id_hex: "33".repeat(32),
-            policy_commitment_hex: "44".repeat(32),
+
             network_hex: "55".repeat(32),
             config_hex: "66".repeat(32),
             profile_hex: "77".repeat(32),
@@ -792,7 +1109,7 @@ mod tests {
             "request_id",
         ] {
             let mut changed = raw.clone();
-            changed[field] = match field {
+            let value = match field {
                 "asset_hex" => serde_json::json!("bb".repeat(32)),
                 "amount" => serde_json::json!("23"),
                 "fee" => serde_json::json!("0"),
@@ -800,7 +1117,41 @@ mod tests {
                 "memo" => serde_json::json!("other"),
                 _ => serde_json::json!("99".repeat(32)),
             };
+            if matches!(field, "asset_hex" | "amount" | "root_hex") {
+                changed["legs"][0][field] = value;
+            } else {
+                changed[field] = value;
+            }
             assert!(!response.valid_for(&decode(&changed).unwrap()));
+        }
+        let mut multi_quote = quote.clone();
+        let mut later = multi_quote.legs[0].clone();
+        later.payment.root_hex = "99".repeat(32);
+        later.payment.amount = 50;
+        multi_quote.legs.push(later);
+        let multi_command = Command::Quote {
+            legs: multi_quote.payments(),
+            fee: multi_quote.fee,
+            memo: multi_quote.memo.clone(),
+            request_id: None,
+        };
+        let multi_response = Response::Quote {
+            quote: multi_quote.clone(),
+        };
+        assert!(multi_response.valid_for(&multi_command));
+        for change in 0..5 {
+            let mut altered = multi_command.clone();
+            let Command::Quote { legs, fee, .. } = &mut altered else {
+                unreachable!()
+            };
+            match change {
+                0 => legs[1].amount += 1,
+                1 => legs[1].asset_hex = "bb".repeat(32),
+                2 => legs[1].root_hex = "bb".repeat(32),
+                3 => legs.swap(0, 1),
+                _ => *fee += 1,
+            }
+            assert!(!multi_response.valid_for(&altered));
         }
         // Token amount and CEC fee remain independent units, even when their
         // scalar sum would overflow a note amount.
@@ -821,10 +1172,7 @@ enum CommandWire {
         root_hex: String,
     },
     Quote {
-        root_hex: String,
-        asset_hex: String,
-        #[serde(with = "atomic_note")]
-        amount: u64,
+        legs: Vec<PaymentLeg>,
         memo: String,
         request_id: Option<String>,
         #[serde(with = "atomic_fee")]
@@ -833,6 +1181,10 @@ enum CommandWire {
     Confirm {
         command_id: String,
         quote: Quote,
+    },
+    Supply {
+        command_id: String,
+        request: SupplyRequest,
     },
     Continue {
         command_id: String,
@@ -881,21 +1233,24 @@ impl<'de> Deserialize<'de> for Command {
             },
             CommandWire::Contact { root_hex } => Self::Contact { root_hex },
             CommandWire::Quote {
-                root_hex,
-                asset_hex,
-                amount,
+                legs,
                 memo,
                 request_id,
                 fee,
             } => Self::Quote {
-                root_hex,
-                asset_hex,
-                amount,
+                legs,
                 memo,
                 request_id,
                 fee,
             },
             CommandWire::Confirm { command_id, quote } => Self::Confirm { command_id, quote },
+            CommandWire::Supply {
+                command_id,
+                request,
+            } => Self::Supply {
+                command_id,
+                request,
+            },
             CommandWire::Continue { command_id } => Self::Continue { command_id },
             CommandWire::Query { command_id } => Self::Query { command_id },
             CommandWire::Activity { after, limit } => Self::Activity { after, limit },
@@ -963,5 +1318,94 @@ mod optional_fee {
                     .map_err(|e| serde::de::Error::custom(format!("{e:?}")))
             })
             .transpose()
+    }
+}
+
+mod atomic_supply {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        cec_nam::amount::Atomic::parse(&value)
+            .map(|n| n.0)
+            .map_err(|e| serde::de::Error::custom(format!("{e:?}")))
+    }
+}
+
+#[cfg(test)]
+mod supply_tests {
+    use super::*;
+    #[test]
+    fn supply_amount_edges_and_cross_asset_legs_refuse() {
+        let valid = r#"{"operation":"supply","command_id":"11111111111111111111111111111111","request":{"kind":"burn","asset_hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":"340282366920938463463374607431768211455","fee":"7"}}"#;
+        let parsed: Command = serde_json::from_str(valid).unwrap();
+        assert!(parsed.valid());
+        for bad in [
+            valid.replace(
+                "\"340282366920938463463374607431768211455\"",
+                "340282366920938463463374607431768211455",
+            ),
+            valid.replace(
+                "340282366920938463463374607431768211455",
+                "340282366920938463463374607431768211456",
+            ),
+            valid.replace("\"7\"", "\"07\""),
+        ] {
+            assert!(serde_json::from_str::<Command>(&bad).is_err());
+        }
+        let mut mint = SupplyRequest::Mint {
+            asset_hex: "aa".repeat(32),
+            legs: vec![PaymentLeg {
+                root_hex: "11".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: 80,
+            }],
+        };
+        assert!(mint.valid());
+        if let SupplyRequest::Mint { legs, .. } = &mut mint {
+            legs[0].asset_hex = "bb".repeat(32);
+        }
+        assert!(!mint.valid());
+        let native = SupplyRequest::Burn {
+            asset_hex: "00".repeat(32),
+            amount: 1,
+            fee: 0,
+        };
+        assert!(!native.valid());
+    }
+    #[test]
+    fn zero_output_supply_does_not_enable_empty_ordinary_approval() {
+        let quote = Quote {
+            quote_id: "11".repeat(32),
+            legs: Vec::new(),
+            sender_bundle_id_hex: "22".repeat(32),
+            sender_policy_commitment_hex: "33".repeat(32),
+            sender_bundle_generation: 1,
+            network_hex: "44".repeat(32),
+            config_hex: "55".repeat(32),
+            profile_hex: "66".repeat(32),
+            genesis_hex: "77".repeat(32),
+            fee: 7,
+            memo: String::new(),
+            request_id: None,
+            valid_until: 100,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        assert!(!quote.valid());
+        let mut approval = SupplyApproval {
+            request: SupplyRequest::Burn {
+                asset_hex: "aa".repeat(32),
+                amount: 20,
+                fee: 7,
+            },
+            signer_hex: "88".repeat(32),
+            nonce: 1,
+            delivery: quote,
+        };
+        assert!(approval.valid());
+        approval.delivery.fee = 0;
+        assert!(!approval.valid());
     }
 }

@@ -1,5 +1,5 @@
-//! Curated registry reducer and authenticated initial allocation records.
-//! No notes, proof artifacts, roots, persistence, fee collection or live admission.
+//! Current token authority/supply reducer and authenticated initial allocations.
+//! Live token authority and supply; monetary effects require exact proof evidence.
 use crate::{
     Id, Reject, Result,
     operation::{Candidate, Context, Kind},
@@ -80,8 +80,8 @@ impl AllocationState {
 }
 
 /// One bounded current registry. Native CEC has its separate protocol supply
-/// record and cannot inhabit the token map. No public supply/authority mutator
-/// exists: S08 must join genuine note effects and issuer authorization first.
+/// record and cannot inhabit the token map. Supply mutation requires exact opaque
+/// proof evidence as well as the current issuer's signature and sequence.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Registry {
     context: Context,
@@ -92,7 +92,163 @@ pub struct Registry {
     /// not a synthetic Register. This index is bounded by the token count.
     registrations: BTreeMap<Id, Id>,
 }
+pub const MAX_STATE_BYTES: usize = 256 + supply::MAX_TOKENS * 200;
 impl Registry {
+    /// Validate current authority and supply headroom without changing state.
+    pub fn check(&self, candidate: &Candidate) -> Result<()> {
+        if candidate.body.context != self.context {
+            return Err(Reject::Context);
+        }
+        candidate.encode()?;
+        match candidate.body.kind {
+            Kind::Register { asset, .. } => {
+                candidate.check_registration(&self.context, self.admission_key)?;
+                if self.tokens.contains_key(&asset) {
+                    return Err(Reject::Authorization);
+                }
+                if self.tokens.len() >= supply::MAX_TOKENS {
+                    return Err(Reject::Bounds);
+                }
+            }
+            Kind::Mint { asset, .. } | Kind::Burn { asset, .. } | Kind::Rotate { asset, .. } => {
+                candidate.check_token_authority(
+                    &self.context,
+                    self.tokens.get(&asset).ok_or(Reject::Authorization)?,
+                )?;
+            }
+            Kind::Transfer => {}
+            _ => return Err(Reject::Authorization),
+        }
+        Ok(())
+    }
+    /// Join exact proof bytes and current signature/state checks before mutation.
+    /// Controls have no monetary proof; mint/burn cannot apply from syntax alone.
+    pub fn apply(
+        &mut self,
+        candidate: &Candidate,
+        proof: Option<&crate::proof::VerifiedOperation>,
+    ) -> Result<Id> {
+        if matches!(candidate.body.kind, Kind::Register { .. }) {
+            return self.register(candidate);
+        }
+        self.check(candidate)?;
+        let id = candidate.identity()?;
+        if matches!(candidate.body.kind, Kind::Mint { .. } | Kind::Burn { .. }) {
+            let bytes = candidate.encode()?;
+            if proof.is_none_or(|p| p.bytes() != bytes) {
+                return Err(Reject::Proof);
+            }
+        }
+        match candidate.body.kind {
+            Kind::Register { .. } => unreachable!("handled above"),
+            Kind::Mint {
+                asset,
+                amount,
+                nonce,
+            }
+            | Kind::Burn {
+                asset,
+                amount,
+                nonce,
+            } => {
+                let mut token = self.tokens[&asset].clone();
+                if matches!(candidate.body.kind, Kind::Mint { .. }) {
+                    token.lifetime_issued = token
+                        .lifetime_issued
+                        .checked_add(amount)
+                        .ok_or(Reject::Overflow)?;
+                } else {
+                    token.burned = token.burned.checked_add(amount).ok_or(Reject::Overflow)?;
+                }
+                token.authority_nonce = nonce;
+                token.validate()?;
+                self.tokens.insert(asset, token);
+                Ok(id)
+            }
+            Kind::Rotate {
+                asset,
+                new_issuer,
+                nonce,
+            } => {
+                let mut token = self.tokens[&asset].clone();
+                token.issuer = new_issuer;
+                token.authority_nonce = nonce;
+                token.validate()?;
+                self.tokens.insert(asset, token);
+                Ok(id)
+            }
+            Kind::Transfer => Ok(id),
+            _ => Err(Reject::Authorization),
+        }
+    }
+    /// Complete canonical current registry, including runtime admission identity.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = b"NAM-LIVE1".to_vec();
+        out.extend(self.context.bootstrap);
+        out.extend(self.context.genesis);
+        out.extend(self.context.proof);
+        out.extend(self.context.policy);
+        supply::key(self.admission_key)?;
+        out.extend(self.admission_key);
+        crate::put_bytes(&mut out, &self.encode_records()?)?;
+        out.extend((self.registrations.len() as u16).to_le_bytes());
+        for (asset, id) in &self.registrations {
+            if !self.tokens.contains_key(asset) || *id == [0; 32] {
+                return Err(Reject::Encoding);
+            }
+            out.extend(asset);
+            out.extend(id);
+        }
+        Ok(out)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(Reject::Bounds);
+        }
+        let mut r = crate::Reader::new(bytes);
+        if r.array::<9>()? != *b"NAM-LIVE1" {
+            return Err(Reject::Encoding);
+        }
+        let context = Context {
+            bootstrap: r.array()?,
+            genesis: r.array()?,
+            proof: r.array()?,
+            policy: r.array()?,
+        };
+        let admission_key = r.array()?;
+        let (native, tokens) = supply::decode_registry(&r.bytes(MAX_STATE_BYTES)?)?;
+        let n = r.u16()? as usize;
+        if n > tokens.len() {
+            return Err(Reject::Bounds);
+        }
+        let mut registrations = BTreeMap::new();
+        let mut last = None;
+        for _ in 0..n {
+            let asset = r.array()?;
+            let id = r.array()?;
+            if last.is_some_and(|p| p >= asset) {
+                return Err(Reject::Encoding);
+            }
+            last = Some(asset);
+            registrations.insert(asset, id);
+        }
+        r.end()?;
+        let registry = Self {
+            context,
+            admission_key,
+            native,
+            tokens: tokens.into_iter().map(|t| (t.asset, t)).collect(),
+            registrations,
+        };
+        if registry.encode()? != bytes {
+            return Err(Reject::Encoding);
+        }
+        Ok(registry)
+    }
+    pub fn digest(&self) -> Result<Id> {
+        Ok(crate::digest(b"NAM/live-registry", &[&self.encode()?]))
+    }
+
     pub fn context(&self) -> &Context {
         &self.context
     }
@@ -102,19 +258,17 @@ impl Registry {
     pub fn native(&self) -> &NativeSupply {
         &self.native
     }
-    /// Current issuer/policy/counters for S05/S08. Both token policies allow only
-    /// issuer-held/returned burns: issuer status is not note spending authority.
-    /// S04/S08 must enforce actual finalized-note ownership AND current issuer
-    /// authorization; the existing Burn syntax alone establishes neither.
+    /// Current issuer/policy/counters. Both token policies require genuine note
+    /// spending evidence plus current issuer authorization for burns. Issuer
+    /// status alone is not note spending authority.
     pub fn tokens(&self) -> &BTreeMap<Id, TokenRecord> {
         &self.tokens
     }
     pub fn registration_id(&self, asset: &Id) -> Option<Id> {
         self.registrations.get(asset).copied()
     }
-    /// Use the existing S02 registry codec, including deterministic asset order.
-    /// These record bytes omit context/admission replay state, so are not a full
-    /// checkpoint codec. Reconstruct this reducer by replaying ordered admissions.
+    /// Canonical supply records in deterministic asset order. These bytes omit
+    /// context/admission replay state; use encode() for a complete current state.
     pub fn encode_records(&self) -> Result<Vec<u8>> {
         let tokens: Vec<_> = self.tokens.values().cloned().collect();
         supply::encode_registry(&self.native, &tokens)
@@ -124,8 +278,8 @@ impl Registry {
     /// Exact retry and conflicting duplicate both refuse, with no second effect.
     /// The canonical Register nonce is per-asset zero; it initializes the future
     /// issuer nonce, not a global admission counter. Registration never mints.
-    /// S05 can stage this reducer on its proposed state and commit it with the
-    /// common ledger; no caller-constructible verified-effect bypass is exposed.
+    /// The common ledger stages this reducer and commits it with monetary state;
+    /// registration itself has no note or supply delta.
     pub fn register(&mut self, candidate: &Candidate) -> Result<Id> {
         candidate.check_registration(&self.context, self.admission_key)?;
         let Kind::Register {
@@ -160,5 +314,144 @@ impl Registry {
         self.tokens.insert(asset, token);
         self.registrations.insert(asset, operation);
         Ok(operation)
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::{note::FieldBytes, operation::Body, supply::SupplyPolicy};
+    use ed25519_dalek::{Signer, SigningKey};
+    fn fixture() -> (Registry, SigningKey) {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let token = TokenRecord {
+            asset: [5; 32],
+            precision: 0,
+            issuer: key.verifying_key().to_bytes(),
+            policy: SupplyPolicy::LifetimeCap(100),
+            lifetime_issued: 80,
+            burned: 20,
+            authority_nonce: 0,
+        };
+        (
+            Registry {
+                context,
+                admission_key: key.verifying_key().to_bytes(),
+                native: NativeSupply {
+                    precision: 0,
+                    genesis_issued: supply::GENESIS_CEC,
+                    future_issued: 0,
+                    burned: 0,
+                    eligible_rewards: 0,
+                },
+                tokens: [(token.asset, token)].into(),
+                registrations: BTreeMap::new(),
+            },
+            key,
+        )
+    }
+    fn signed(registry: &Registry, key: &SigningKey, kind: Kind) -> Candidate {
+        let proof = if kind.needs_proof() { vec![1] } else { vec![] };
+        let field = |value| {
+            let mut b = [0; 32];
+            b[0] = value;
+            FieldBytes::new(b).unwrap()
+        };
+        let outputs = if kind.needs_proof() {
+            vec![field(1)]
+        } else {
+            vec![]
+        };
+        let mut c = Candidate {
+            body: Body {
+                context: registry.context.clone(),
+                root: field(u8::from(kind.needs_proof())),
+                nullifiers: vec![],
+                outputs,
+                fee: 0,
+                kind,
+            },
+            proof,
+            signature: None,
+        };
+        c.signature = Some(key.sign(&c.authorization_message().unwrap()).to_bytes());
+        c
+    }
+    #[test]
+    fn live_codec_authority_and_unverified_supply_refusal() {
+        let (mut registry, key) = fixture();
+        let before = registry.encode().unwrap();
+        assert_eq!(Registry::decode(&before).unwrap().encode().unwrap(), before);
+        let over = signed(
+            &registry,
+            &key,
+            Kind::Mint {
+                asset: [5; 32],
+                amount: 21,
+                nonce: 1,
+            },
+        );
+        assert!(registry.check(&over).is_err());
+        let allowed = signed(
+            &registry,
+            &key,
+            Kind::Mint {
+                asset: [5; 32],
+                amount: 20,
+                nonce: 1,
+            },
+        );
+        registry.check(&allowed).unwrap();
+        assert_eq!(registry.apply(&allowed, None), Err(Reject::Proof));
+        assert_eq!(registry.encode().unwrap(), before);
+        let next = SigningKey::from_bytes(&[2; 32]);
+        let rotate = signed(
+            &registry,
+            &key,
+            Kind::Rotate {
+                asset: [5; 32],
+                new_issuer: next.verifying_key().to_bytes(),
+                nonce: 1,
+            },
+        );
+        registry.apply(&rotate, None).unwrap();
+        assert!(registry.check(&allowed).is_err());
+        assert_eq!(registry.tokens()[&[5; 32]].remaining(), Ok(Some(20)));
+        let allowed = signed(
+            &registry,
+            &next,
+            Kind::Mint {
+                asset: [5; 32],
+                amount: 20,
+                nonce: 2,
+            },
+        );
+        registry.check(&allowed).unwrap();
+        let bytes = registry.encode().unwrap();
+        for end in [0, 8, 160, bytes.len() - 1] {
+            assert!(Registry::decode(&bytes[..end]).is_err());
+        }
+        let mut extra = bytes;
+        extra.push(0);
+        assert!(Registry::decode(&extra).is_err());
+        let token = registry.tokens.get_mut(&[5; 32]).unwrap();
+        token.policy = SupplyPolicy::IssuerManaged;
+        token.lifetime_issued = u128::MAX - 10;
+        let overflow = signed(
+            &registry,
+            &next,
+            Kind::Mint {
+                asset: [5; 32],
+                amount: 11,
+                nonce: 2,
+            },
+        );
+        assert_eq!(registry.check(&overflow), Err(Reject::Overflow));
     }
 }

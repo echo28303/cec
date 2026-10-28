@@ -148,12 +148,22 @@ impl Validated {
         if self.context != ledger.context() || self.event != *event {
             return Err(StoreError::Integrity);
         }
-        if self
-            .payment
-            .as_ref()
-            .is_some_and(|p| !ledger.accepted_roots().contains(p.anchor()))
-        {
+        if self.payment.as_ref().is_some_and(|p| {
+            p.nam_candidate().is_some_and(|c| c.body.kind.needs_proof())
+                && !ledger.accepted_roots().contains(p.anchor())
+        }) {
             return Err(StoreError::Configuration);
+        }
+        if let Some(candidate) = self.payment.as_ref().and_then(|p| p.nam_candidate()) {
+            if !ledger
+                .applied()
+                .contains_key(self.payment.as_ref().unwrap().tx_id())
+            {
+                ledger
+                    .registry()
+                    .check(candidate)
+                    .map_err(cec_ledger::LedgerError::Nam)?;
+            }
         }
         if self.prepared.as_ref().is_some_and(|p| {
             p.previous_hash() != ledger.state_hash()

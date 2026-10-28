@@ -5,9 +5,9 @@ pub mod bench_events;
 pub mod cli;
 mod indexed_store;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod nam_s06_checks;
+mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod nam_s06_native;
+mod nam_payments_native;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
@@ -75,6 +75,14 @@ mod secret_store;
 pub mod current_wallet;
 pub mod wallet_setup;
 pub use current_wallet::{CurrentWallet, EscrowPreparation, EscrowSubmission};
+
+/// Distinct private signing purposes; neither grants note spending authority.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamAuthorityPurpose {
+    Admission,
+    Issuer,
+}
 
 use cec_core::Id;
 pub use cec_core::recovery::OperationStatus;
@@ -192,33 +200,62 @@ pub struct Balances {
 
 /// Exact current monetary intent. Assets and CEC fees have separate units.
 /// Construction does not reserve inputs or confer release authority.
-pub struct NamPaymentRequest {
-    pub(crate) network: Id,
+#[derive(Clone)]
+pub struct NamPaymentLeg {
     pub(crate) asset: Id,
     pub(crate) receiver: cec_nam::note::FieldBytes,
     pub(crate) amount: u64,
-    pub(crate) fee: u64,
 }
-impl NamPaymentRequest {
-    pub fn new(
-        network: Id,
-        asset: Id,
-        receiver: [u8; 32],
-        amount: &str,
-        fee: &str,
-    ) -> Result<Self> {
+impl NamPaymentLeg {
+    pub fn new(asset: Id, receiver: [u8; 32], amount: &str) -> Result<Self> {
         Ok(Self {
-            network,
             asset,
             receiver: cec_nam::note::FieldBytes::new(receiver).map_err(|_| WalletError::Request)?,
             amount: cec_nam::amount::Atomic::parse(amount)
                 .and_then(|v| v.note())
                 .map_err(|_| WalletError::Request)?,
+        })
+    }
+}
+#[derive(Clone)]
+pub struct NamPaymentRequest {
+    pub(crate) network: Id,
+    pub(crate) legs: Vec<NamPaymentLeg>,
+    pub(crate) fee: u64,
+}
+impl NamPaymentRequest {
+    pub fn new(network: Id, legs: Vec<NamPaymentLeg>, fee: &str) -> Result<Self> {
+        if legs.is_empty() || legs.len() > cec_nam::note::OUTPUTS {
+            return Err(WalletError::Request);
+        }
+        Ok(Self {
+            network,
+            legs,
             fee: cec_nam::amount::Atomic::parse(fee)
                 .and_then(|v| v.fee())
                 .map_err(|_| WalletError::Request)?,
         })
     }
+}
+
+/// Bind the ordered monetary legs into the generic reservation journal.
+pub(crate) fn nam_payment_intent_commitment(
+    legs: impl IntoIterator<Item = (Id, u64, [u8; 32])>,
+    fee: u64,
+) -> Id {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"CEC-NAM-owner-ordered-legs-v1\0");
+    let mut count = 0u64;
+    for (asset, amount, receiver) in legs {
+        h.update(asset);
+        h.update(amount.to_be_bytes());
+        h.update(receiver);
+        count += 1;
+    }
+    h.update(count.to_be_bytes());
+    h.update(fee.to_be_bytes());
+    h.finalize().into()
 }
 
 /// Derive the current spending authority from the retained private seed. Rejection

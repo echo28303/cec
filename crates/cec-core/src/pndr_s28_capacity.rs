@@ -7,33 +7,67 @@ use sha2::{Digest, Sha256};
 
 pub struct S28Local;
 impl S28Local {
-    pub const RAW_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
-    pub const CIPHERTEXT_ANCESTRY_BYTES: u64 = 28 * 1024 * 1024;
+    // Nine issuer commands reserve the existing per-command allowance. Retain
+    // 96 setup/import/history generations and 64 base publications. Generation
+    // reservation uses a strict upper bound, so 384 planned generations need 385.
+    pub const MAX_PRIVATE_GENERATIONS: usize = 9 * Self::MAX_SEND_GENERATIONS as usize + 96 + 1;
+    pub const MAX_PUBLICATIONS: usize = 9 * Self::MAX_SEND_PUBLICATIONS + 64;
+    pub const RAW_ARCHIVE_BYTES: u64 = 207 * 1024 * 1024 / 2;
+    pub const CIPHERTEXT_ANCESTRY_BYTES: u64 = Self::INITIAL_CIPHERTEXT_BYTES
+        + Self::MAX_PRIVATE_GENERATIONS as u64 * Self::GENERATION_GROWTH_BYTES;
     pub const INITIAL_CIPHERTEXT_BYTES: u64 = 4 * 1024 * 1024;
     pub const GENERATION_GROWTH_BYTES: u64 = 256 * 1024;
     pub const INITIAL_CIPHERTEXT_OBJECTS: u64 = 16384;
     pub const GENERATION_GROWTH_OBJECTS: u64 = 512;
     pub const MAX_SEND_GENERATIONS: u64 = 32;
     pub const MAX_SEND_PUBLICATIONS: usize = 32;
-    pub const SEALED_ARCHIVE_BYTES: u64 = 36 * 1024 * 1024;
-    pub const ARCHIVE_CHUNK_BYTES: usize = 1024 * 1024;
-    pub const MAX_PUBLICATIONS: usize = 64;
-    pub const MAX_MEMBERS: usize = 2500;
-    pub const MAX_SETS: usize = 400;
-    pub const MAX_STATEMENT_BYTES: usize = 1024 * 1024;
+    // The 103.5MiB stream includes more than 3MiB of fixed export metadata.
+    // Existing sealed framing fits 112MiB. Eight-MiB archive chunks retain the
+    // existing object ceiling while keeping the full closure's control intent
+    // within its unchanged u8 count of 7000-byte plaintext pieces.
+    pub const SEALED_ARCHIVE_BYTES: u64 = 112 * 1024 * 1024;
+    pub const ARCHIVE_CHUNK_BYTES: usize = Self::MAX_OBJECT_BYTES;
+    pub const MAX_MEMBERS: usize = Self::MAX_PUBLICATIONS
+        * ((Self::SEALED_ARCHIVE_BYTES as usize).div_ceil(Self::ARCHIVE_CHUNK_BYTES) + 2)
+        + 4;
+    pub const MAX_SETS: usize = Self::MAX_PUBLICATIONS
+        * (((Self::SEALED_ARCHIVE_BYTES as usize).div_ceil(Self::ARCHIVE_CHUNK_BYTES) + 1)
+            .div_ceil(8)
+            + 1)
+        + 2;
+    pub const MAX_STATEMENT_BYTES: usize = 1_750_000;
     pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
     pub const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
-    pub const CONTROL_PLAINTEXT_BYTES: usize = 1024 * 1024;
+    pub const CONTROL_PLAINTEXT_BYTES: usize = 255 * 7000;
     pub const CONTROL_SEALED_BYTES: usize = 8 * 1024 * 1024;
-    pub const METADATA_BYTES: usize = 512 * 1024 * 1024;
-    pub const PROTECTED_BYTES: u64 = 3 * 1024 * 1024 * 1024;
-    pub const MAX_INVENTORY_BYTES: usize = 8 * 1024 * 1024 * 1024 + 32 * 1024 * 1024;
-    pub const MAX_CATALOG_EVENTS: usize = 4096;
-    pub const COMPLETION_RECORDS: usize = 800;
+    pub const METADATA_BYTES: usize = 1024 * 1024 * 1024;
+    pub const PROTECTED_BYTES: u64 = 42 * 1024 * 1024 * 1024;
+    pub const MAX_INVENTORY_BYTES: usize = 2 * Self::PROTECTED_BYTES as usize + 32 * 1024 * 1024;
+    pub const MAX_CATALOG_EVENTS: usize =
+        Self::MAX_MEMBERS + Self::MAX_SETS + Self::COMPLETION_RECORDS;
+    pub const COMPLETION_RECORDS: usize = 2 * Self::MAX_SETS;
     pub const COMPLETION_BYTES: u64 = 256 * 1024 * 1024;
     pub const COMPLETION_OBJECTS: u64 = 512;
-    pub const MAX_EXPORT_MARKS: usize = 65536;
-    pub const MAX_PRIVATE_GENERATIONS: usize = 96;
+    pub const NAMESPACE_OBJECTS: u32 =
+        8 + Self::MAX_MEMBERS as u32 + Self::COMPLETION_OBJECTS as u32;
+    pub const NAMESPACE_BYTES: u64 =
+        8 * Self::MAX_OBJECT_BYTES as u64 + Self::PROTECTED_BYTES + Self::COMPLETION_BYTES;
+    // Distinct delivery, archive and control grants. Each remains constrained
+    // by the independently enforced shared namespace and funded policy totals.
+    pub const PUT_BYTES: [u64; 3] = [
+        384 * 1024 * 1024,
+        Self::MAX_PUBLICATIONS as u64 * Self::SEALED_ARCHIVE_BYTES,
+        (Self::MAX_PUBLICATIONS as u64 + 1) * Self::CONTROL_SEALED_BYTES as u64,
+    ];
+    pub const PUT_OBJECTS: [u32; 3] = [
+        (Self::MAX_PUBLICATIONS * 8 + 8) as u32,
+        (Self::MAX_PUBLICATIONS
+            * (Self::SEALED_ARCHIVE_BYTES as usize).div_ceil(Self::ARCHIVE_CHUNK_BYTES))
+            as u32,
+        (Self::MAX_PUBLICATIONS + 1) as u32,
+    ];
+    pub const MAX_EXPORT_MARKS: usize = Self::INITIAL_CIPHERTEXT_OBJECTS as usize
+        + Self::MAX_PRIVATE_GENERATIONS * Self::GENERATION_GROWTH_OBJECTS as usize;
     pub const MAX_NATIVE_HEIGHT: u64 = 128;
     pub const FUNDED_SECONDS: u64 = 604800;
     pub const COMPLETION_SECONDS: u64 = 3600;
@@ -63,6 +97,14 @@ impl S28Local {
             Self::CONTROL_SEALED_BYTES as u64,
             Self::METADATA_BYTES as u64,
             Self::PROTECTED_BYTES,
+            Self::NAMESPACE_OBJECTS as u64,
+            Self::NAMESPACE_BYTES,
+            Self::PUT_BYTES[0],
+            Self::PUT_BYTES[1],
+            Self::PUT_BYTES[2],
+            Self::PUT_OBJECTS[0] as u64,
+            Self::PUT_OBJECTS[1] as u64,
+            Self::PUT_OBJECTS[2] as u64,
             Self::MAX_INVENTORY_BYTES as u64,
             Self::MAX_CATALOG_EVENTS as u64,
             Self::COMPLETION_RECORDS as u64,

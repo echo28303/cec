@@ -1087,10 +1087,11 @@ pub(super) struct HistoricalProtectionAudit {
     ledger: Ledger,
 }
 impl HistoricalProtectionAudit {
-    pub(super) fn catalog_sources(
-        &self,
-        associations: &super::AuditedAssociations,
-    ) -> Result<Vec<(u8, Vec<u8>)>> {
+    pub(super) fn catalog_sources<'a>(
+        &'a self,
+        associations: &'a super::AuditedAssociations,
+    ) -> Result<Vec<super::catalog::CatalogSource<'a>>> {
+        use super::catalog::CatalogSource;
         let mut records = Vec::new();
         for row in self
             .ledger
@@ -1101,13 +1102,13 @@ impl HistoricalProtectionAudit {
             let (receipt, _) = associations
                 .get(&row.ticket.fields.object)
                 .ok_or(Error::IntegrityFailure)?;
-            records.push((1, receipt.bytes().to_vec()));
+            records.push(CatalogSource::Object(receipt));
         }
         for row in self.ledger.sets.values() {
-            records.push((2, row.bytes().to_vec()));
+            records.push(CatalogSource::Protection(row));
         }
         for row in self.ledger.renewals.values() {
-            records.push((3, row.bytes().to_vec()));
+            records.push(CatalogSource::Renewal(row));
         }
         Ok(records)
     }
@@ -1300,8 +1301,24 @@ impl Store {
         }
     }
     fn now(&self, l: &Ledger) -> Result<u64> {
+        self.now_with_floor(l, &mut None)
+    }
+    // The floor belongs to one immutable ledger visit. Only accounting is
+    // reused: each reference still reads the clock before checking its term.
+    fn now_with_floor(&self, l: &Ledger, floor: &mut Option<u64>) -> Result<u64> {
         let now = self.clock.seconds()?;
-        if now == 0 || now < l.counts()?[13] {
+        if now == 0 {
+            return Err(Error::Invalid);
+        }
+        let minimum = match *floor {
+            Some(value) => value,
+            None => {
+                let value = l.counts()?[13];
+                *floor = Some(value);
+                value
+            }
+        };
+        if now < minimum {
             return Err(Error::Invalid);
         }
         Ok(now)
@@ -1659,6 +1676,7 @@ impl Store {
             return Ok(());
         }
         let ledger = self.ledger()?;
+        let mut floor = None;
         for raw in references {
             let grant: Id = raw[..32].try_into().map_err(|_| Error::Invalid)?;
             let request: Id = raw[32..].try_into().map_err(|_| Error::Invalid)?;
@@ -1668,11 +1686,25 @@ impl Store {
                 .ok_or(Error::Denied)?;
             let latest = ledger.latest(original);
             if current {
-                latest.current_at(self.now(&ledger)?)?;
+                latest.current_at(self.now_with_floor(&ledger, &mut floor)?)?;
             }
             check(latest)?;
         }
         Ok(())
+    }
+    /// Reuse only the completed audit in one write-locked read-only request.
+    /// Current time and the latest protection term remain live checks.
+    pub(super) fn with_audited_current_protections(
+        &self,
+        audit: &HistoricalProtectionAudit,
+        references: &[[u8; 64]],
+        mut check: impl FnMut(&Protected) -> Result<()>,
+    ) -> Result<()> {
+        let mut floor = None;
+        audit.visit(references, |protected| {
+            protected.current_at(self.now_with_floor(&audit.ledger, &mut floor)?)?;
+            check(protected)
+        })
     }
     // The caller has just checked every physical O/I/R association in the
     // same immutable Store audit. Only that call may provide this metadata.
@@ -1766,8 +1798,13 @@ impl Store {
         self.handle10_inner_scoped(h, body, false)
     }
     fn handle10_inner_scoped(&self, h: &Header10, body: &[u8], migration: bool) -> Result<Vec<u8>> {
-        self.audit_inner()?;
-        let mut l = self.ledger()?;
+        // Every caller holds Store.write. The complete fresh audit already
+        // reconstructs this ledger after authenticating every physical O/I/R
+        // association. Copy only that ledger for this same locked request;
+        // drop all audit borrows before mutation. Current authorization/time
+        // checks below, later requests and the post-write audit remain fresh.
+        let mut l =
+            self.audit_inner_with(|_, _, audit| Ok(audit.ok_or(Error::Denied)?.ledger.clone()))?;
         let cap = &h.permission;
         let cf = &cap.fields;
         let policy = &self.fc()?.policy;
@@ -3087,8 +3124,8 @@ mod s28_local_policy_tests {
     fn seven_day_policy_is_finite_exact_and_does_not_reinterpret_old_profiles() {
         let p = Policy::s28_local([1; 32], [2; 32], 100).unwrap();
         let limits = Limits {
-            objects: 4096,
-            bytes: 4 * 1024 * 1024 * 1024,
+            objects: crate::publication::wire::S28Local::NAMESPACE_OBJECTS,
+            bytes: crate::publication::wire::S28Local::NAMESPACE_BYTES,
         };
         p.validate(limits).unwrap();
         assert_eq!(p.origin().unwrap(), 100);

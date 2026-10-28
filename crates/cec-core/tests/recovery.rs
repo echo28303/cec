@@ -32,6 +32,7 @@ fn payment(tx: u8, a: u8, b: u8) -> PaymentFacts {
         tx: [tx; 32],
         nullifiers: vec![[a; 32], [b; 32]],
         output_count: 2,
+        authority: None,
     }
 }
 fn signed_votes(phase: Phase, tx: Id, subset: &[usize]) -> Vec<Vote> {
@@ -396,6 +397,7 @@ fn partitioned_recovery_requires_quorum_then_exact_candidate_converges_after_rej
         tx: hash("TX-ID", &[&bytes]).unwrap(),
         nullifiers: vec![[1; 32], [2; 32]],
         output_count: 2,
+        authority: None,
     };
     let mut nodes = (0..4).map(|_| state()).collect::<Vec<_>>();
     for node in &mut nodes[..2] {
@@ -508,6 +510,7 @@ fn configured_2048_recovery_limit_survives_retained_state_and_refuses_the_next_i
             tx: indexed(1, index),
             nullifiers: vec![indexed(2, index * 2), indexed(2, index * 2 + 1)],
             output_count: 2,
+            authority: None,
         }
     }
     let mut s = LocalState::new(context(), 0, &roster(4)).unwrap();

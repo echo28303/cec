@@ -24,23 +24,43 @@ pub const PRIVATE_S23: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_S25: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
 pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
-pub const PRIVATE_NAM_S06: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01";
-pub const PRIVATE_NAM_S06_SECOND: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02";
+pub const PRIVATE_NAM_S07: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
+pub const PRIVATE_NAM_S08: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
+pub const PRIVATE_NAM_S08_SECOND: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
 pub const PRIVATE_S30: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
 pub const PRIVATE_S29_SECOND: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
 
-pub fn is_nam_s06_root(path: &Path) -> bool {
-    [PRIVATE_NAM_S06, PRIVATE_NAM_S06_SECOND]
-        .iter()
+pub fn is_current_nam_root(path: &Path) -> bool {
+    [PRIVATE_NAM_S07, PRIVATE_NAM_S08, PRIVATE_NAM_S08_SECOND]
+        .into_iter()
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+}
+
+/// Finite fresh-fixture delivery grant selection. Existing signed grants are
+/// never expanded or converted on reopen.
+pub fn delivery_object_allowance(path: &Path) -> u32 {
+    if current_local_root(path).is_some_and(|run| is_current_nam_root(&run)) {
+        8
+    } else {
+        3
+    }
 }
 
 /// Current fresh local lifecycle allocation; no historical state is admitted.
 pub fn current_local_root(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || !path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
+    {
+        return None;
+    }
     let parent = Path::new(PRIVATE_S28).parent()?;
     [
         "run-01",
@@ -52,8 +72,9 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .into_iter()
     .map(|name| parent.join(name))
     .chain([
-        PathBuf::from(PRIVATE_NAM_S06),
-        PathBuf::from(PRIVATE_NAM_S06_SECOND),
+        PathBuf::from(PRIVATE_NAM_S07),
+        PathBuf::from(PRIVATE_NAM_S08),
+        PathBuf::from(PRIVATE_NAM_S08_SECOND),
         PathBuf::from(PRIVATE_S29),
         PathBuf::from(PRIVATE_S29_SECOND),
         PathBuf::from(PRIVATE_S30),
@@ -66,8 +87,9 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
     path.is_absolute()
         && [
-            PathBuf::from(PRIVATE_NAM_S06),
-            PathBuf::from(PRIVATE_NAM_S06_SECOND),
+            PathBuf::from(PRIVATE_NAM_S07),
+            PathBuf::from(PRIVATE_NAM_S08),
+            PathBuf::from(PRIVATE_NAM_S08_SECOND),
             parent.join("run-03"),
             parent.join("run-04"),
             parent.join("capacity-recovery-01/offline"),
@@ -1088,6 +1110,7 @@ fn provision_domain(
 ) -> Result<Original> {
     inside(root)?;
     let current = capacity == v::wire::Capacity::S28LocalV1;
+    let delivery_objects = delivery_object_allowance(root);
     let expanded = capacity != v::wire::Capacity::Legacy;
     need(
         !expanded
@@ -1116,22 +1139,18 @@ fn provision_domain(
                 65536
             },
             max_bytes: if current && !delivery_only {
-                match slot {
-                    0 => 384 * 1048576,
-                    1 => 3u64 * 1024 * 1048576,
-                    _ => 640 * 1048576,
-                }
+                v::wire::S28Local::PUT_BYTES[slot]
             } else if delivery_only {
-                3 * 65536
+                u64::from(delivery_objects) * 65536
             } else if expanded {
                 if slot == 2 { 1048576 } else { 8 * 1048576 }
             } else {
                 1048576
             },
             max_objects: if current && !delivery_only {
-                if slot == 2 { 128 } else { 4096 }
+                v::wire::S28Local::PUT_OBJECTS[slot]
             } else if delivery_only {
-                3
+                delivery_objects
             } else if expanded {
                 if slot == 2 { 16 } else { 128 }
             } else {
@@ -1151,18 +1170,18 @@ fn provision_domain(
             65536
         },
         max_bytes: if current && delivery_only {
-            3 * 65536
+            u64::from(delivery_objects) * 65536
         } else if current {
-            4u64 * 1024 * 1024 * 1024
+            v::wire::S28Local::NAMESPACE_BYTES
         } else if expanded {
             17 * 1048576
         } else {
             1048576
         },
         max_objects: if current && delivery_only {
-            3
+            delivery_objects
         } else if current {
-            4096
+            v::wire::S28Local::NAMESPACE_OBJECTS
         } else if expanded {
             256
         } else {
@@ -1259,9 +1278,13 @@ fn provision_domain(
         network,
         namespace,
         Limits {
-            objects: if current { 4096 } else { 256 },
+            objects: if current {
+                v::wire::S28Local::NAMESPACE_OBJECTS
+            } else {
+                256
+            },
             bytes: if current {
-                4u64 * 1024 * 1024 * 1024
+                v::wire::S28Local::NAMESPACE_BYTES
             } else if expanded {
                 17 * 1048576
             } else {
@@ -1551,7 +1574,18 @@ fn exchange_with_response_deadline(
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
     need(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o600)?;
-    let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    let address = super::local_socket::PinnedSocketPath::new(endpoint)
+        .map_err(|_| Error::StorageUnavailable)?;
+    address
+        .check_current()
+        .map_err(|_| Error::StorageUnavailable)?;
+    let connected = UnixStream::connect(address.kernel_path());
+    address
+        .check_current()
+        .map_err(|_| Error::StorageUnavailable)?;
+    let mut stream = connected.map_err(|_| Error::StorageUnavailable)?;
+    let current = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    need(meta.dev() == current.dev() && meta.ino() == current.ino())?;
     let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     use std::os::fd::AsRawFd;
@@ -1620,11 +1654,23 @@ pub fn observation_exchange(
             && meta.mode() & 0o777 == 0o600,
     )
     .map_err(Fault)?;
-    let mut stream = match UnixStream::connect(endpoint) {
+    let address = super::local_socket::PinnedSocketPath::new(endpoint)
+        .map_err(|_| Fault(Error::StorageUnavailable))?;
+    address
+        .check_current()
+        .map_err(|_| Fault(Error::StorageUnavailable))?;
+    let connected = UnixStream::connect(address.kernel_path());
+    address
+        .check_current()
+        .map_err(|_| Fault(Error::StorageUnavailable))?;
+    let mut stream = match connected {
         Ok(stream) => stream,
         Err(e) if unavailable_connect(&e) => return Err(Unavailable),
         Err(_) => return Err(Fault(Error::StorageUnavailable)),
     };
+    let current =
+        std::fs::symlink_metadata(endpoint).map_err(|_| Fault(Error::StorageUnavailable))?;
+    need(meta.dev() == current.dev() && meta.ino() == current.ino()).map_err(Fault)?;
     let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     use std::os::fd::AsRawFd;
@@ -2457,6 +2503,48 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn current_nam_exact_roots_select_capacity_and_eight_delivery_objects() {
+        for root in [PRIVATE_NAM_S07, PRIVATE_NAM_S08, PRIVATE_NAM_S08_SECOND] {
+            let root = Path::new(root);
+            let provider = root.join("p/ra");
+            assert!(is_current_nam_root(root));
+            assert!(!is_current_nam_root(&provider));
+            assert_eq!(current_local_root(&provider).as_deref(), Some(root));
+            assert!(is_s28_capacity_path(&provider));
+            assert!(inside(&provider).is_ok());
+            assert_eq!(delivery_object_allowance(&provider), 8);
+        }
+        assert_ne!(
+            current_local_root(Path::new(PRIVATE_NAM_S07)),
+            current_local_root(Path::new(PRIVATE_NAM_S08))
+        );
+        assert_ne!(
+            current_local_root(Path::new(PRIVATE_NAM_S08)),
+            current_local_root(Path::new(PRIVATE_NAM_S08_SECOND))
+        );
+        let selected = Path::new(PRIVATE_NAM_S08_SECOND);
+        for foreign in [
+            selected.parent().unwrap().join("integration-run-03/p/ra"),
+            selected.parent().unwrap().join("p/ra"),
+            PathBuf::from(format!("{PRIVATE_NAM_S08}-other/p/ra")),
+            PathBuf::from(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-run-01/p/ra",
+            ),
+            selected.join("../integration-run-03/p/ra"),
+        ] {
+            assert!(!is_current_nam_root(&foreign));
+            assert!(current_local_root(&foreign).is_none());
+            assert!(!is_s28_capacity_path(&foreign));
+            assert!(inside(&foreign).is_err());
+            assert_eq!(delivery_object_allowance(&foreign), 3);
+        }
+        assert_eq!(
+            delivery_object_allowance(&Path::new(PRIVATE_S29).join("p/ra")),
+            3
+        );
+    }
+
     #[test]
     fn s29_exact_roots_select_existing_prospective_capacity() {
         for root in [PRIVATE_S29, PRIVATE_S29_SECOND] {

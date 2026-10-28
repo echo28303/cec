@@ -1936,10 +1936,8 @@ fn old_discovery(
         &statements,
         &maps,
     )?;
-    let mut out = b"PNDRS19RD\x02".to_vec();
-    out.extend(pair.capacity.identity());
-    l::blob(&mut out, &current.encode()?)?;
-    out.push(transactions.len() as u8);
+    let mut out =
+        s19::discovery_response_prefix(pair.capacity, &current.encode()?, transactions.len())?;
     for transaction in transactions {
         l::blob(&mut out, &transaction.encode()?)?;
     }
@@ -2318,7 +2316,7 @@ pub(super) fn handle(driver: &mut Driver, op: u8, body: &[u8]) -> Result<Vec<u8>
 fn omit_critical_dependency(raw: &[u8], ns: &Namespace, run: &Path) -> Result<Vec<u8>> {
     let pair = wire(wire(aw::Arrangement::genesis(&ns.enrollment))?.pair(&ns.enrollment))?;
     let mut r = l::Cursor::new(raw);
-    r.tag(b"PNDRS19RD\x02")?;
+    r.tag(b"PNDRS19RD\x03")?;
     l::need(r.array::<32>()? == pair.capacity.identity())?;
     let current_raw = r.blob(pair.capacity.max_body())?;
     let current = v::Transaction::parse(current_raw, &pair)?;
@@ -2333,11 +2331,8 @@ fn omit_critical_dependency(raw: &[u8], ns: &Namespace, run: &Path) -> Result<Ve
             .ok_or(Error::MissingObject)?;
         wanted[domain] = *closure.members.get(root + 1).ok_or(Error::MissingObject)?;
     }
-    let mut out = b"PNDRS19RD\x02".to_vec();
-    out.extend(pair.capacity.identity());
-    l::blob(&mut out, current_raw)?;
-    let count = r.byte()?;
-    out.push(count);
+    let count = usize::from(u16::from_be_bytes(r.array()?));
+    let mut out = s19::discovery_response_prefix(pair.capacity, current_raw, count)?;
     for _ in 0..count {
         l::blob(&mut out, r.blob(pair.capacity.max_body())?)?;
     }

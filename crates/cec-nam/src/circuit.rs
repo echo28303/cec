@@ -1,4 +1,4 @@
-//! Maintained joined NAM transfer relation. Only proof.rs exposes verification authority.
+//! Maintained joined NAM monetary relation. Only proof.rs exposes verification authority.
 use ff::{Field, PrimeField};
 use halo2_gadgets::poseidon::{
     Hash, Pow5Chip, Pow5Config,
@@ -40,6 +40,10 @@ pub(crate) struct Payment {
     pub(crate) outputs: [Note; OUTPUTS],
     pub(crate) intent: [Fp; 2],
     pub(crate) contribution: Fp,
+    pub(crate) mint: Fp,
+    pub(crate) burn: Fp,
+    pub(crate) supply_asset: [Fp; 2],
+    pub(crate) supply_delta: Fp,
     pub(crate) fee: Fp,
     pub(crate) root: Fp,
     pub(crate) nullifiers: [Fp; INPUTS],
@@ -55,7 +59,9 @@ impl Payment {
             self.nullifiers.to_vec(),
             self.commitments.to_vec(),
             self.intent.to_vec(),
-            vec![self.contribution],
+            vec![self.contribution, self.mint, self.burn],
+            self.supply_asset.to_vec(),
+            vec![self.supply_delta],
         ]
         .concat()
     }
@@ -337,6 +343,50 @@ impl Circuit<Fp> for Payment {
         let contribution = c.load(&mut l, self.value(self.contribution))?;
         c.bool(&mut l, &contribution, &zero)?;
         l.constrain_instance(contribution.cell(), c.instance, 4 + INPUTS + OUTPUTS)?;
+        let mint = c.load(&mut l, self.value(self.mint))?;
+        let burn = c.load(&mut l, self.value(self.burn))?;
+        c.bool(&mut l, &mint, &zero)?;
+        c.bool(&mut l, &burn, &zero)?;
+        let supply = c.mac(&mut l, &mint, &one, &burn)?;
+        c.bool(&mut l, &supply, &zero)?;
+        let overlap = c.mac(&mut l, &supply, &contribution, &zero)?;
+        c.equal(&mut l, &overlap, &zero)?;
+        let ordinary = c.mac(&mut l, &supply, &minus, &one)?;
+        let mut supply_asset = vec![];
+        for i in 0..2 {
+            let limb = c.load(&mut l, self.value(self.supply_asset[i]))?;
+            c.range(&mut l, &limb, 128)?;
+            let disabled = c.mac(&mut l, &ordinary, &limb, &zero)?;
+            c.equal(&mut l, &disabled, &zero)?;
+            supply_asset.push(limb);
+        }
+        let delta = c.load(&mut l, self.value(self.supply_delta))?;
+        c.range(&mut l, &delta, 128)?;
+        let inverse = c.load(
+            &mut l,
+            delta.value().map(|x| x.invert().unwrap_or(Fp::ZERO)),
+        )?;
+        let positive = c.mac(&mut l, &delta, &inverse, &zero)?;
+        c.equal(&mut l, &positive, &supply)?;
+        let disabled = c.mac(&mut l, &ordinary, &delta, &zero)?;
+        c.equal(&mut l, &disabled, &zero)?;
+        let low_zero = c.is_equal(&mut l, &supply_asset[0], &zero, &zero, &one, &minus, None)?;
+        let high_zero = c.is_equal(&mut l, &supply_asset[1], &zero, &zero, &one, &minus, None)?;
+        let native = c.mac(&mut l, &low_zero, &high_zero, &zero)?;
+        let forbidden_native = c.mac(&mut l, &native, &supply, &zero)?;
+        c.equal(&mut l, &forbidden_native, &zero)?;
+        for (i, cell) in [&mint, &burn, &supply_asset[0], &supply_asset[1], &delta]
+            .iter()
+            .enumerate()
+        {
+            l.constrain_instance(cell.cell(), c.instance, 5 + INPUTS + OUTPUTS + i)?;
+        }
+        // Mint has no spending slots or fee. Every other monetary mode requires
+        // a real input; transfer and mint require a real output, full burn does not.
+        let mint_fee = c.mac(&mut l, &mint, &fee, &zero)?;
+        c.equal(&mut l, &mint_fee, &zero)?;
+        let mut input_effects = vec![];
+        let mut output_effects = vec![];
         let mut notes = vec![];
         for (i, spend) in self.inputs.iter().enumerate() {
             let n = self.note(&c, &mut l, &spend.note, &zero, &one, &minus)?;
@@ -356,6 +406,13 @@ impl Circuit<Fp> for Payment {
             let tag = c.constant(&mut l, Fp::from(NF_TAG))?;
             let nf = c.hash(&mut l, [tag, secret, n.cm.clone()])?;
             self.expose_effect(&c, &mut l, &nf, &n.active, &zero, 2 + i)?;
+            input_effects.push(c.mac(&mut l, &nf, &n.active, &zero)?);
+            let mint_input = c.mac(&mut l, &mint, &n.active, &zero)?;
+            c.equal(&mut l, &mint_input, &zero)?;
+            if i == 0 {
+                let need_input = c.mac(&mut l, &mint, &minus, &one)?;
+                c.equal(&mut l, &n.active, &need_input)?;
+            }
             let mut node = n.cm.clone();
             for level in 0..DEPTH {
                 let sibling = c.load(&mut l, self.value(spend.siblings[level]))?;
@@ -378,7 +435,31 @@ impl Circuit<Fp> for Payment {
         for (i, note) in self.outputs.iter().enumerate() {
             let n = self.note(&c, &mut l, note, &zero, &one, &minus)?;
             self.expose_effect(&c, &mut l, &n.cm, &n.active, &zero, 2 + INPUTS + i)?;
+            output_effects.push(c.mac(&mut l, &n.cm, &n.active, &zero)?);
+            if i == 0 {
+                let optional = c.mac(&mut l, &burn, &one, &contribution)?;
+                let required = c.mac(&mut l, &optional, &minus, &one)?;
+                let missing = c.mac(&mut l, &n.active, &minus, &one)?;
+                let violation = c.mac(&mut l, &required, &missing, &zero)?;
+                c.equal(&mut l, &violation, &zero)?;
+            }
             notes.push(n);
+        }
+        // Duplicate active spend/output identities refuse inside the relation,
+        // independently of the canonical wire parser.
+        for (effects, group) in [
+            (&input_effects, &notes[..INPUTS]),
+            (&output_effects, &notes[INPUTS..]),
+        ] {
+            for i in 0..effects.len() {
+                for j in 0..i {
+                    let eq =
+                        c.is_equal(&mut l, &effects[i], &effects[j], &zero, &one, &minus, None)?;
+                    let both = c.mac(&mut l, &group[i].active, &group[j].active, &zero)?;
+                    let duplicate = c.mac(&mut l, &both, &eq, &zero)?;
+                    c.equal(&mut l, &duplicate, &zero)?;
+                }
+            }
         }
         // Canonical compressed lists map to an active prefix, never holes. The
         // same active cells govern ownership, membership, accounting and effects.
@@ -401,6 +482,7 @@ impl Circuit<Fp> for Payment {
         // Redundant same-asset rows are intentional; no host grouping or witness row list.
         let mut keys: Vec<_> = notes.iter().map(|n| n.asset.clone()).collect();
         keys.push([zero.clone(), zero.clone()]);
+        keys.push([supply_asset[0].clone(), supply_asset[1].clone()]);
         for (row, key) in keys.iter().enumerate() {
             let mut balance = zero.clone();
             for (j, n) in notes.iter().enumerate() {
@@ -431,7 +513,15 @@ impl Circuit<Fp> for Payment {
             let e1 = c.is_equal(&mut l, &key[1], &zero, &zero, &one, &minus, None)?;
             let is_cec = c.mac(&mut l, &e0, &e1, &zero)?;
             let fee_term = c.mac(&mut l, &fee, &is_cec, &zero)?;
-            c.equal(&mut l, &balance, &fee_term)?;
+            let e0 = c.is_equal(&mut l, &key[0], &supply_asset[0], &zero, &one, &minus, None)?;
+            let e1 = c.is_equal(&mut l, &key[1], &supply_asset[1], &zero, &one, &minus, None)?;
+            let target = c.mac(&mut l, &e0, &e1, &zero)?;
+            let target_delta = c.mac(&mut l, &target, &delta, &zero)?;
+            let minted = c.mac(&mut l, &mint, &target_delta, &balance)?;
+            let retired = c.mac(&mut l, &burn, &target_delta, &fee_term)?;
+            // Each side is bounded by u128::MAX + 10*u64::MAX, far
+            // below this field's modulus; equality cannot wrap an integer deficit.
+            c.equal(&mut l, &minted, &retired)?;
         }
         Ok(())
     }

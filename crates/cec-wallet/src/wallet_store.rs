@@ -994,7 +994,7 @@ impl WalletStore {
         #[cfg(feature = "pndr-send-candidate")]
         store.audit_pndr_contacts()?;
         #[cfg(feature = "pndr-send-candidate")]
-        store.audit_pndr_workflow()?;
+        store.audit_pndr_workflow_data(expected, wallet)?;
         crate::runtime_backend::audit_pndr_runtime_data(&mut store, wallet)?;
         Ok(store.engine)
     }
@@ -1947,15 +1947,24 @@ impl WalletStore {
         let record: Option<OperationRecord> = self.optional(&key(b"p/op/", tx))?;
         if let Some(record) = &record {
             validate_blob(&record.bytes)?;
+            let inputless = if record.owned_real_inputs.is_empty() {
+                let mut bytes = Zeroizing::new(Vec::new());
+                self.stream_blob(&record.bytes, &mut *bytes)?;
+                nam_inputless_bytes(&bytes, *tx)
+                    && record.original.is_none()
+                    && record.candidate_scope.is_empty()
+            } else {
+                false
+            };
             if record.tx != *tx
                 || record.sequence == 0
                 || record.sequence > self.metadata.operation_count
                 || record.bytes.length > selected_payment_length(&self.metadata.profile) as u64
-                || record.owned_real_inputs.is_empty()
+                || (record.owned_real_inputs.is_empty() && !inputless)
                 || record.owned_real_inputs.len() > cec_nam::note::INPUTS
                 || (record.owned_real_inputs.len() == 2
                     && record.owned_real_inputs[0] == record.owned_real_inputs[1])
-                || !valid_scope(&record.candidate_scope)
+                || (!valid_scope(&record.candidate_scope) && !inputless)
                 || record
                     .owned_real_inputs
                     .iter()
@@ -2054,16 +2063,20 @@ impl WalletStore {
         extra: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
     ) -> Result<bool> {
         let candidate_scope = candidate_scope.as_ref().to_vec();
+        let inputless = owned.is_empty()
+            && candidate_scope.is_empty()
+            && original.is_none()
+            && nam_inputless_bytes(bytes, tx);
         self.metadata()?;
         if self.metadata.seed_only_guard || self.metadata.contradiction_guard {
             return Err(WalletError::RecoveryGuarded);
         }
         if bytes.len() > selected_payment_length(&self.metadata.profile)
             || selected_transaction_id(&self.metadata.profile, bytes) != tx
-            || owned.is_empty()
+            || (owned.is_empty() && !inputless)
             || owned.len() > cec_nam::note::INPUTS
             || (owned.len() == 2 && owned[0] == owned[1])
-            || !valid_scope(&candidate_scope)
+            || (!valid_scope(&candidate_scope) && !inputless)
             || owned.iter().any(|nf| !candidate_scope.contains(nf))
         {
             return Err(WalletError::Artifact);
@@ -3634,11 +3647,20 @@ impl WalletStore {
         }
         Ok((ids, page.next))
     }
+    fn nam_inputless_intent(&mut self, intent: &IntentData) -> Result<bool> {
+        #[cfg(feature = "pndr-send-candidate")]
+        if intent.original.is_none() && intent.receiver.len() == 32 {
+            if let Some(request) = self.pndr_send_request(&intent.id)? {
+                return Ok(request.allows_no_inputs() && request.matches_intent(intent)?);
+            }
+        }
+        Ok(false)
+    }
     pub(crate) fn intent_data(&mut self, id: &Id) -> Result<IntentData> {
         self.ensure_committed()?;
         let intent: IntentData = self.required(&key(b"p/intent/", id))?;
         if intent.id != *id
-            || intent.inputs.is_empty()
+            || (intent.inputs.is_empty() && !self.nam_inputless_intent(&intent)?)
             || intent.inputs.len() > cec_nam::note::INPUTS
             || !matches!(intent.receiver.len(), 32 | 43)
             || intent.sequence == 0
@@ -3671,13 +3693,30 @@ impl WalletStore {
     ) -> Result<IntentData> {
         self.ensure_committed()?;
         self.metadata()?;
+        #[cfg(feature = "pndr-send-candidate")]
+        let inputless = if intent.inputs.is_empty() {
+            match &extra {
+                Some((row_key, raw)) if *row_key == key(b"p/nam-send-request/", &intent.id) => {
+                    let request: pndr_send_store::SendRequestData = decode(raw)?;
+                    request.allows_no_inputs()
+                        && request.matches_intent(&intent)?
+                        && request.command == intent.id
+                        && intent.original.is_none()
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "pndr-send-candidate"))]
+        let inputless = false;
         if self.metadata.seed_only_guard
             || self.metadata.contradiction_guard
-            || intent.inputs.is_empty()
+            || (intent.inputs.is_empty() && !inputless)
             || intent.inputs.len() > cec_nam::note::INPUTS
             || !matches!(intent.receiver.len(), 32 | 43)
             || intent.amount == 0
-            || !valid_scope(&intent.inputs)
+            || (!valid_scope(&intent.inputs) && !(inputless && intent.inputs.is_empty()))
             || intent.witnesses.len() != intent.inputs.len()
             || intent.witnesses.iter().any(|w| w.siblings.len() != 32)
         {
@@ -3688,6 +3727,7 @@ impl WalletStore {
         } else {
             self.metadata.active_ordinary >= self.metadata.admission.ordinary_active
         } {
+            eprintln!("PNDR_PREPARE stage=ACTIVE_INTENT_CAPACITY class=limit");
             return Err(WalletError::Limit);
         }
         if self.engine.read(&key(b"p/intent/", &intent.id))?.is_some()
@@ -3697,9 +3737,16 @@ impl WalletStore {
         {
             return Err(WalletError::Artifact);
         }
-        let credit = self.admission_credit(intent.id, intent.original, receipt_limit)?;
+        let credit = self
+            .admission_credit(intent.id, intent.original, receipt_limit)
+            .inspect_err(|error| {
+                eprintln!("PNDR_PREPARE stage=COMPLETION_ADMISSION class={error}");
+            })?;
         let mut batch = self.batch();
-        self.install_credit(&mut batch, credit)?;
+        self.install_credit(&mut batch, credit)
+            .inspect_err(|error| {
+                eprintln!("PNDR_PREPARE stage=COMPLETION_CREDIT class={error}");
+            })?;
         intent.sequence = batch
             .metadata
             .intent_count
@@ -3794,7 +3841,9 @@ impl WalletStore {
             let (_, point) = self.intent_reservation_failure.take().unwrap();
             self.engine.fail_once(point);
         }
-        self.commit(batch)?;
+        self.commit(batch).inspect_err(|error| {
+            eprintln!("PNDR_PREPARE stage=RESERVATION_COMMIT class={error}");
+        })?;
         Ok(intent)
     }
     /// WalletV2 calls this only after genuine verification and current-snapshot
@@ -3871,7 +3920,7 @@ impl WalletStore {
         self.metadata()?;
         let operation = self.operation(&tx)?.ok_or(WalletError::UnknownOperation)?;
         if operation.original != original
-            || consumed.is_empty()
+            || (consumed.is_empty() && !operation.owned_real_inputs.is_empty())
             || consumed.len() > cec_nam::note::INPUTS
             || (original.is_none() && operation.owned_real_inputs != consumed)
         {
@@ -4704,7 +4753,7 @@ impl WalletStore {
     }
     fn commit(&mut self, batch: Batch) -> Result<()> {
         batch.metadata.validate()?;
-        self.publish_batch_space(&batch.metadata)?;
+        indexed_store::history_stage("BATCH_BACKING", self.publish_batch_space(&batch.metadata))?;
         let raw = encode(&batch.metadata)?;
         if raw.len() > indexed_store::MAX_METADATA {
             return Err(WalletError::Limit);
@@ -4727,10 +4776,13 @@ impl WalletStore {
             self.engine.transaction()?
         };
         for (key, value) in batch.retained {
-            transaction.put_retained(&key, &value)?;
+            indexed_store::history_stage(
+                "RETAINED_RECORD",
+                transaction.put_retained(&key, &value),
+            )?;
         }
         for (key, value) in batch.current {
-            transaction.put_current(&key, &value)?;
+            indexed_store::history_stage("CURRENT_RECORD", transaction.put_current(&key, &value))?;
         }
         for key in batch.removed {
             transaction.remove_current(&key)?;
@@ -4739,7 +4791,7 @@ impl WalletStore {
         if overlay {
             transaction.commit_history_overlay()?;
         } else {
-            select_private(transaction)?;
+            indexed_store::history_stage("PRIVATE_SELECTION", select_private(transaction))?;
         }
         self.metadata = batch.metadata;
         if !self.synchronizing() && !self.engine.coherent_update_pending() {
@@ -5494,10 +5546,26 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
                         .ok_or(WalletError::Artifact)?;
                     let (actual, sequence, blob) = if kind == 0 {
                         let op: OperationRecord = decode(&record)?;
-                        if op.owned_real_inputs.is_empty()
+                        let inputless = if op.owned_real_inputs.is_empty()
+                            && op.candidate_scope.is_empty()
+                            && op.original.is_none()
+                        {
+                            let mut bytes = Zeroizing::new(Vec::new());
+                            for index in 0..op.bytes.chunks {
+                                bytes.extend_from_slice(
+                                    &engine
+                                        .read(&chunk_key(&op.bytes.id, index))?
+                                        .ok_or(WalletError::Artifact)?,
+                                );
+                            }
+                            nam_inputless_bytes(&bytes, op.tx)
+                        } else {
+                            false
+                        };
+                        if (op.owned_real_inputs.is_empty() && !inputless)
                             || op.owned_real_inputs.len() > cec_nam::note::INPUTS
                             || op.bytes.length > selected_payment_length(&metadata.profile) as u64
-                            || !valid_scope(&op.candidate_scope)
+                            || (!valid_scope(&op.candidate_scope) && !inputless)
                         {
                             return Err(WalletError::Artifact);
                         }
@@ -5542,9 +5610,23 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
             .read(&key(b"p/intent/", &id))?
             .ok_or(WalletError::Artifact)?;
         let intent: IntentData = decode(&raw)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        let inputless = if intent.inputs.is_empty() {
+            let raw = engine
+                .read(&key(b"p/nam-send-request/", &id))?
+                .ok_or(WalletError::Artifact)?;
+            let request: pndr_send_store::SendRequestData = decode(&raw)?;
+            request.allows_no_inputs()
+                && request.matches_intent(&intent)?
+                && intent.original.is_none()
+        } else {
+            false
+        };
+        #[cfg(not(feature = "pndr-send-candidate"))]
+        let inputless = false;
         if intent.id != id
             || intent.sequence != sequence
-            || intent.inputs.is_empty()
+            || (intent.inputs.is_empty() && !inputless)
             || intent.inputs.len() > cec_nam::note::INPUTS
             || !matches!(intent.receiver.len(), 32 | 43)
             || intent.witnesses.len() != intent.inputs.len()
@@ -5605,6 +5687,18 @@ pub(crate) fn receipt_parser_max(roster: &cec_core::certificate::Roster) -> Resu
 mod codec_tests;
 
 // Current format selection is explicit and rejects unsupported descriptors.
+fn nam_inputless_bytes(bytes: &[u8], tx: Id) -> bool {
+    cec_nam::operation::Candidate::decode(bytes).is_ok_and(|c| {
+        c.identity().ok() == Some(tx)
+            && c.body.nullifiers.is_empty()
+            && matches!(
+                c.body.kind,
+                cec_nam::operation::Kind::Register { .. }
+                    | cec_nam::operation::Kind::Mint { .. }
+                    | cec_nam::operation::Kind::Rotate { .. }
+            )
+    })
+}
 fn valid_scope(scope: &[Id]) -> bool {
     !scope.is_empty()
         && scope.len() <= cec_nam::note::INPUTS

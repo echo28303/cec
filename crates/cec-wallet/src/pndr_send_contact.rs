@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 const MAX_LIFETIME: u64 = 2_592_000;
 
+#[derive(Clone)]
 pub(crate) struct CheckedReceivingPolicy {
     bundle: Zeroizing<Vec<u8>>,
     root: Id,
@@ -603,35 +604,198 @@ impl WalletV2 {
             return Err(WalletError::RecoveryGuarded);
         }
         let mut policies = Vec::new();
-        for (raw, context) in [
-            (&request.recipient_policy, &request.recipient_context),
-            (&request.sender_policy, &request.change_context),
-        ] {
+        let mut selected = std::collections::BTreeMap::<(Id, u8), CheckedReceivingPolicy>::new();
+        for (raw, context) in request
+            .legs
+            .iter()
+            .map(|l| (&l.recipient.policy, &l.recipient.context))
+            .chain(std::iter::once((
+                &request.sender_policy,
+                &request.change_context,
+            )))
+        {
             let root: Id = raw
                 .get(11..43)
                 .ok_or(WalletError::Artifact)?
                 .try_into()
                 .map_err(|_| WalletError::Artifact)?;
             let context = Context::decode(context).map_err(|_| WalletError::Artifact)?;
-            let policy =
-                CheckedReceivingPolicy::verify_inner(raw, root, &context, now, false, true)?;
+            let policy = if let Some(previous) = selected.get(&(root, context.role())) {
+                if previous.signed_bundle() != raw.as_slice()
+                    || previous.context().encode() != context.encode()
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                previous.clone()
+            } else {
+                let policy =
+                    CheckedReceivingPolicy::verify_inner(raw, root, &context, now, false, true)?;
+                selected.insert((root, context.role()), policy.clone());
+                policy
+            };
             policies.push(policy);
         }
-        self.pndr_validate_current_pair(&policies[0], &policies[1], now)
+        for (leg, policy) in request.legs.iter().zip(&policies) {
+            let retained = &leg.recipient;
+            if retained.context.as_slice() != policy.context().encode().as_slice()
+                || retained.key.as_slice() != policy.delivery_key().as_slice()
+                || retained.recovery_key.as_slice() != policy.recovery_key().as_slice()
+                || retained.until != policy.valid_until()
+                || retained.directory != policy.directory_root()
+                || retained.arrangement != policy.arrangement_root()
+                || retained.receiving_policy != policy.policy_commitment()
+                || retained.recovery_locator != policy.locator()
+                || policy.context().role() != 1
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
+        let sender = policies.pop().ok_or(WalletError::Artifact)?;
+        if request.change_context.as_slice() != sender.context().encode().as_slice()
+            || request.sender_key.as_slice() != sender.delivery_key().as_slice()
+            || request.sender_recovery_key.as_slice() != sender.recovery_key().as_slice()
+            || request.sender_until != sender.valid_until()
+            || request.sender_directory != sender.directory_root()
+            || request.sender_arrangement != sender.arrangement_root()
+            || request.sender_receiving_policy != sender.policy_commitment()
+            || request.sender_recovery_locator != sender.locator()
+            || sender.context().role() != 2
+        {
+            return Err(WalletError::Artifact);
+        }
+        self.pndr_validate_current_set(&policies, &sender, now)
     }
-    /// Fresh creation re-reads both protected floors at the same supplied time.
-    /// An old CheckedReceivingPolicy cannot lower either observation.
-    pub(crate) fn pndr_validate_current_pair(
+    /// Prepare all distinct contact floors at one captured boundary time before
+    /// the existing atomic update. A bad later policy cannot advance an earlier
+    /// floor; repeated legs reuse the same root observation.
+    pub(crate) fn pndr_validate_current_set(
         &mut self,
-        recipient: &CheckedReceivingPolicy,
+        recipients: &[CheckedReceivingPolicy],
         sender: &CheckedReceivingPolicy,
         now: u64,
     ) -> Result<()> {
-        let floors = [
-            self.pndr_prepare_current_creation(recipient, now)?,
-            self.pndr_prepare_current_creation(sender, now)?,
-        ];
+        if recipients.len() > cec_nam::note::OUTPUTS {
+            return Err(WalletError::Request);
+        }
+        let mut unique = std::collections::BTreeMap::<Id, &CheckedReceivingPolicy>::new();
+        for policy in recipients.iter().chain(std::iter::once(sender)) {
+            policy.valid_at(now)?;
+            if let Some(previous) = unique.get(&policy.root) {
+                // Same root must select the same authenticated bundle; the
+                // Delivery role can differ for self-payment versus change.
+                if previous.signed_bundle() != policy.signed_bundle() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            } else {
+                unique.insert(policy.root, policy);
+            }
+        }
+        let floors = unique
+            .values()
+            .map(|p| self.pndr_prepare_current_creation(p, now))
+            .collect::<Result<Vec<_>>>()?;
         self.store.pndr_save_contacts(&floors)
+    }
+    /// Controlled enforcing-boundary injection against retained real contact
+    /// rows. No signed policy or floor is mutated in durable state.
+    #[cfg(test)]
+    pub(crate) fn pndr_test_late_invalid_creation(
+        &mut self,
+        request: &crate::wallet_store::pndr_send_store::SendRequestData,
+    ) -> Result<()> {
+        let mut policies = Vec::new();
+        for (raw, context) in request
+            .legs
+            .iter()
+            .map(|l| (&l.recipient.policy, &l.recipient.context))
+            .chain(std::iter::once((
+                &request.sender_policy,
+                &request.change_context,
+            )))
+        {
+            let root: Id = raw
+                .get(11..43)
+                .ok_or(WalletError::Artifact)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            let context = Context::decode(context).map_err(|_| WalletError::Artifact)?;
+            policies.push(CheckedReceivingPolicy::verify_inner(
+                raw,
+                root,
+                &context,
+                request.checked_at,
+                false,
+                true,
+            )?);
+        }
+        let mut roots = policies.iter().map(|p| p.root).collect::<Vec<_>>();
+        roots.sort();
+        roots.dedup();
+        if roots.len() < 3 {
+            return Err(WalletError::Request);
+        }
+        let before = roots
+            .iter()
+            .map(|root| self.store.pndr_contact(root)?.ok_or(WalletError::Artifact))
+            .collect::<Result<Vec<_>>>()?;
+        let now = before
+            .iter()
+            .map(|d| d.highwater)
+            .max()
+            .ok_or(WalletError::Artifact)?
+            .checked_add(1)
+            .ok_or(WalletError::Arithmetic)?;
+        // Prove the first contact really has a prospective floor update.
+        let first = policies
+            .iter()
+            .find(|p| p.root == roots[0])
+            .ok_or(WalletError::Artifact)?;
+        let prospective = self.pndr_prepare_current_creation(first, now)?;
+        if prospective.highwater <= before[0].highwater {
+            return Err(WalletError::Artifact);
+        }
+        // A late opaque-policy mismatch reaches floor preparation only after
+        // earlier valid rows have prepared their prospective updates.
+        let last = *roots.last().ok_or(WalletError::Artifact)?;
+        for p in policies.iter_mut().filter(|p| p.root == last) {
+            p.bundle[BUNDLE_BODY_LEN - 1] ^= 1;
+        }
+        let sender = policies.pop().ok_or(WalletError::Artifact)?;
+        if !matches!(
+            self.pndr_validate_current_set(&policies, &sender, now),
+            Err(WalletError::RecoveryGuarded)
+        ) {
+            return Err(WalletError::Artifact);
+        }
+        let after = roots
+            .iter()
+            .map(|root| self.store.pndr_contact(root)?.ok_or(WalletError::Artifact))
+            .collect::<Result<Vec<_>>>()?;
+        if after != before {
+            return Err(WalletError::Artifact);
+        }
+        // Exercise the atomic store boundary separately: a valid first floor
+        // followed by a bad final rewind cannot commit the prepared prefix.
+        let mut floors = before.clone();
+        for floor in &mut floors {
+            floor.highwater = now;
+        }
+        floors.last_mut().ok_or(WalletError::Artifact)?.highwater = before
+            .last()
+            .ok_or(WalletError::Artifact)?
+            .highwater
+            .saturating_sub(1);
+        if self.store.pndr_save_contacts(&floors).is_ok() {
+            return Err(WalletError::Artifact);
+        }
+        let after = roots
+            .iter()
+            .map(|root| self.store.pndr_contact(root)?.ok_or(WalletError::Artifact))
+            .collect::<Result<Vec<_>>>()?;
+        if after != before {
+            return Err(WalletError::Artifact);
+        }
+        Ok(())
     }
     fn pndr_prepare_current_creation(
         &mut self,

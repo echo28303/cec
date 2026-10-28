@@ -57,6 +57,7 @@ pub enum Kind {
     Burn {
         asset: Id,
         amount: u128,
+        nonce: u64,
     },
     Rotate {
         asset: Id,
@@ -83,7 +84,7 @@ impl Kind {
     pub fn needs_signature(&self) -> bool {
         matches!(
             self,
-            Self::Register { .. } | Self::Mint { .. } | Self::Rotate { .. }
+            Self::Register { .. } | Self::Mint { .. } | Self::Burn { .. } | Self::Rotate { .. }
         )
     }
     pub fn needs_proof(&self) -> bool {
@@ -179,7 +180,10 @@ impl Body {
                 }
                 self.issuance_shape(*amount)?;
             }
-            Kind::Burn { amount, .. } => {
+            Kind::Burn { asset, amount, .. } => {
+                if *asset == [0; 32] {
+                    return Err(Reject::Authorization);
+                }
                 if self.nullifiers.is_empty()
                     || *amount == 0
                     || *amount > self.nullifiers.len() as u128 * u64::MAX as u128
@@ -256,9 +260,14 @@ impl Body {
                 out.extend(amount.to_le_bytes());
                 out.extend(nonce.to_le_bytes());
             }
-            Kind::Burn { asset, amount } => {
+            Kind::Burn {
+                asset,
+                amount,
+                nonce,
+            } => {
                 out.extend(asset);
                 out.extend(amount.to_le_bytes());
+                out.extend(nonce.to_le_bytes());
             }
             Kind::Rotate {
                 asset,
@@ -327,6 +336,7 @@ impl Body {
             5 => Kind::Burn {
                 asset: r.array()?,
                 amount: r.u128()?,
+                nonce: r.u64()?,
             },
             6 => Kind::Rotate {
                 asset: r.array()?,
@@ -405,8 +415,8 @@ impl Candidate {
             &[&self.body.encode()?, &self.proof],
         ))
     }
-    /// expected_key is obtained from authenticated admission/issuer state by the
-    /// future evaluator. This verifies a signature, never a mint or state effect.
+    /// expected_key must come from authenticated current admission/issuer state.
+    /// This verifies a signature, never a monetary proof or a state effect.
     pub fn check_signature(&self, expected_context: &Context, expected_key: Id) -> Result<()> {
         self.encode()?;
         if &self.body.context != expected_context {
@@ -441,6 +451,16 @@ impl Candidate {
                 nonce,
             } => {
                 record.check_mint_amount(amount)?;
+                (asset, nonce)
+            }
+            Kind::Burn {
+                asset,
+                amount,
+                nonce,
+            } => {
+                if amount == 0 || amount > record.outstanding()? {
+                    return Err(Reject::Bounds);
+                }
                 (asset, nonce)
             }
             Kind::Rotate { asset, nonce, .. } => (asset, nonce),
@@ -569,7 +589,9 @@ mod tests {
         burn.body.kind = Kind::Burn {
             asset: [1; 32],
             amount: 5,
+            nonce: 1,
         };
+        burn.signature = Some([0; 64]);
         round(&burn);
     }
     #[test]
@@ -744,6 +766,126 @@ mod tests {
         c.body.fee = 0;
         assert!(c.encode().is_err());
     }
+    #[test]
+    fn burn_requires_current_issuer_and_shared_nonce_over_exact_effects() {
+        let issuer = SigningKey::from_bytes(&[17; 32]);
+        let other = SigningKey::from_bytes(&[18; 32]);
+        let record = supply::TokenRecord {
+            asset: [9; 32],
+            precision: 0,
+            issuer: issuer.verifying_key().to_bytes(),
+            policy: supply::SupplyPolicy::LifetimeCap(100),
+            lifetime_issued: 80,
+            burned: 20,
+            authority_nonce: 2,
+        };
+        // Opaque proof bytes test the authorization boundary only. Monetary
+        // validity is independently enforced by the maintained proof verifier.
+        let mut burn = Candidate {
+            body: Body {
+                context: ctx(),
+                root: f(20),
+                nullifiers: vec![f(21), f(22)],
+                outputs: vec![f(23), f(24)],
+                fee: 7,
+                kind: Kind::Burn {
+                    asset: record.asset,
+                    amount: 20,
+                    nonce: 3,
+                },
+            },
+            proof: vec![1, 2, 3],
+            signature: None,
+        };
+        assert_eq!(burn.encode(), Err(Reject::Shape)); // holder-only refuses
+        burn.signature = Some(
+            issuer
+                .sign(&burn.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        assert_eq!(burn.check_token_authority(&ctx(), &record), Ok(()));
+        round(&burn);
+        let original = burn.encode().unwrap();
+        // The displaced no-nonce/no-issuer-signature burn cannot be decoded.
+        let mut old = original[..original.len() - 64].to_vec();
+        let nonce_offset = burn.body.encode().unwrap().len() - 8;
+        old.drain(nonce_offset..nonce_offset + 8);
+        assert!(Candidate::decode(&old).is_err());
+        let mut changed = burn.clone();
+        changed.signature = Some(
+            other
+                .sign(&changed.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        assert_eq!(
+            changed.check_token_authority(&ctx(), &record),
+            Err(Reject::Authorization)
+        );
+        for change in 0..7 {
+            let mut changed = burn.clone();
+            match change {
+                0 => changed.body.fee += 1,
+                1 => changed.body.outputs.swap(0, 1),
+                2 => changed.proof[0] ^= 1,
+                3 => changed.body.context.genesis[0] ^= 1,
+                4 => {
+                    if let Kind::Burn { nonce, .. } = &mut changed.body.kind {
+                        *nonce += 1;
+                    }
+                }
+                5 => {
+                    if let Kind::Burn { amount, .. } = &mut changed.body.kind {
+                        *amount += 1;
+                    }
+                }
+                _ => {
+                    if let Kind::Burn { asset, .. } = &mut changed.body.kind {
+                        asset[0] ^= 1;
+                    }
+                }
+            }
+            assert!(changed.check_token_authority(&ctx(), &record).is_err());
+        }
+        let mut rotated = record.clone();
+        rotated.issuer = other.verifying_key().to_bytes();
+        assert_eq!(
+            burn.check_token_authority(&ctx(), &rotated),
+            Err(Reject::Authorization)
+        );
+        let mut consumed = record.clone();
+        consumed.authority_nonce = 3;
+        assert_eq!(
+            burn.check_token_authority(&ctx(), &consumed),
+            Err(Reject::Authorization)
+        );
+        let mut insufficient = record.clone();
+        insufficient.burned = 61;
+        assert_eq!(
+            burn.check_token_authority(&ctx(), &insufficient),
+            Err(Reject::Bounds)
+        );
+        let mut exhausted_nonce = record.clone();
+        exhausted_nonce.authority_nonce = u64::MAX;
+        assert_eq!(
+            burn.check_token_authority(&ctx(), &exhausted_nonce),
+            Err(Reject::Overflow)
+        );
+        // A genuine exact/full-burn proof may have no output and fee0. The
+        // codec must not require a fabricated change note or ciphertext.
+        burn.body.outputs.clear();
+        burn.body.fee = 0;
+        burn.signature = Some(
+            issuer
+                .sign(&burn.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        assert_eq!(burn.check_token_authority(&ctx(), &record), Ok(()));
+        round(&burn);
+        if let Kind::Burn { asset, .. } = &mut burn.body.kind {
+            *asset = crate::note::NATIVE;
+        }
+        assert_eq!(burn.body.validate(), Err(Reject::Authorization));
+    }
 }
 
 #[cfg(test)]
@@ -784,10 +926,11 @@ mod final_boundary_tests {
         c.body.kind = Kind::Burn {
             asset: [1; 32],
             amount: u64::MAX as u128 + 1,
+            nonce: 1,
         };
         c.body.nullifiers = vec![f(5)];
         c.body.outputs.clear();
-        c.signature = None;
+        c.signature = Some([0; 64]);
         assert!(c.encode().is_err());
         c.body.kind = Kind::Rotate {
             asset: [1; 32],

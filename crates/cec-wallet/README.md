@@ -104,20 +104,20 @@ LLWR reports remain evidence for their recorded revisions, not instructions to
 recreate a retired wallet or convert historical private state.
 
 Ordinary NAM payments use the enrolled [owner runtime/API](PNDR-OWNER-API.md),
-with configuration schema `cec-pndr-owner-runtime-v2`, current initialization
+with configuration schema `cec-pndr-owner-runtime-v3`, current initialization
 trust/material and encrypted store domain `cec-private-wallet-nam-v3`. The raw
 address `send`/`prepare`/`release` commands, duplicate in-process command wallet and their
 old ordinary-payment benchmark adapters have been removed. Unsupported
 predecessor command/store/profile inputs refuse without conversion or reset.
 Retained swap/recovery-specific primitives keep their authority guards; their
 remaining current-NAM integration belongs to S08/S09 and is not established by
-the ordinary S06 journey.
+the ordinary mixed-payment journey.
 
 The actor owns receiver allocation, proof construction, durable pending locks,
 exact outboxes, native history verification and recovery. The CLI sends typed
 requests through owner-local IPC; it does not open a second direct wallet stack.
 Use `receive` to allocate a receiver, `sync` for authenticated continuation,
-the owner API's exact quote/confirm/query for ordinary payments, and
+the owner API's ordered-leg quote/confirm/query for ordinary payments, and
 `command_status` for retained command observations. `recover` retains its
 explicit policy and authority boundaries; the full NAM recovery journey is S09.
 `received_spendability` remains distinct from a transport reply or receipt.

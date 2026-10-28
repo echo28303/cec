@@ -12,6 +12,7 @@ mod closure_snapshot;
 mod controls;
 pub(super) mod current_local;
 mod delivery;
+mod multi_routes;
 #[cfg(test)]
 mod native_batch_tests;
 #[cfg(test)]
@@ -98,6 +99,12 @@ struct Driver {
     recipient: RecipientDelivery,
     // Scoped receiving credentials prepared before provider DB ownership begins.
     own_receive: Option<RecipientDelivery>,
+    routes: std::collections::BTreeMap<p::Id, multi_routes::RecipientRoute>,
+    route_sender_uploads: std::collections::BTreeMap<p::Id, [Upload; 2]>,
+    route_sender_key: Option<p::Id>,
+    aggregate_routes: std::collections::BTreeMap<p::Id, multi_routes::AggregateRegistration>,
+    active_route: Option<p::Id>,
+    delivery_command: Option<p::Id>,
     domains: [p::Id; 2],
     children: Vec<Child>,
     child_receipt_root: PathBuf,
@@ -480,7 +487,7 @@ fn parse_upload_objects(
         l::need(
             scope < 2
                 && slot
-                    < if scope == 0 {
+                    < if scope == 0 && !expanded {
                         3
                     } else {
                         capacity.max_members()
@@ -807,6 +814,12 @@ fn assemble_driver_with_endpoints(
         sender,
         recipient,
         own_receive: None,
+        routes: Default::default(),
+        route_sender_uploads: Default::default(),
+        route_sender_key: None,
+        aggregate_routes: Default::default(),
+        active_route: None,
+        delivery_command: None,
         domains,
         children: vec![],
         child_receipt_root: root.to_path_buf(),
@@ -998,6 +1011,7 @@ fn provision(
 }
 /// Read-only view used by both the live Driver and retained service proof.
 struct ReadEvidenceScope<'a> {
+    index: usize,
     endpoint: &'a Path,
     catalog: &'a c::Enrollment,
     metrics: &'a Metrics,
@@ -1185,7 +1199,7 @@ mod evidence_diagnostic_tests {
 
 fn read_evidence(
     pair: &w::Pair,
-    scopes: &[ReadEvidenceScope<'_>; 4],
+    scopes: &[ReadEvidenceScope<'_>],
     challenges: Option<&[p::Id; 4]>,
     floors: Option<&[c::Floor; 4]>,
     now: impl Fn() -> Result<u64>,
@@ -1355,14 +1369,35 @@ fn s28_evidence_batch_selection_keeps_exact_order_and_original_bounds() {
     );
 }
 
+fn evidence_indices_allowed(capacity: w::Capacity, indices: &[usize]) -> bool {
+    indices == [0, 1, 2, 3] || (capacity == w::Capacity::S28LocalV1 && indices == [1, 3])
+}
+
+#[test]
+fn sender_evidence_keeps_both_exact_domains_without_recipient_placeholders() {
+    assert!(evidence_indices_allowed(w::Capacity::S28LocalV1, &[1, 3]));
+    assert!(evidence_indices_allowed(
+        w::Capacity::S28LocalV1,
+        &[0, 1, 2, 3]
+    ));
+    for indices in [&[][..], &[1][..], &[3, 1][..], &[1, 1][..], &[0, 3][..]] {
+        assert!(!evidence_indices_allowed(w::Capacity::S28LocalV1, indices));
+    }
+    assert!(!evidence_indices_allowed(w::Capacity::S18LabV1, &[1, 3]));
+}
+
 fn read_evidence_at(
     pair: &w::Pair,
-    scopes: &[ReadEvidenceScope<'_>; 4],
+    scopes: &[ReadEvidenceScope<'_>],
     challenges: Option<&[p::Id; 4]>,
     floors: Option<&[c::Floor; 4]>,
     now: impl Fn() -> Result<u64>,
     diagnostic: &mut EvidenceDiagnostic,
 ) -> Result<Vec<u8>> {
+    l::need(evidence_indices_allowed(
+        pair.capacity,
+        &scopes.iter().map(|scope| scope.index).collect::<Vec<_>>(),
+    ))?;
     diagnostic.stage = EvidenceStage::ResponseEncode;
     let expanded = pair.capacity == w::Capacity::S28LocalV1;
     let mut out = if expanded {
@@ -1373,7 +1408,9 @@ fn read_evidence_at(
         b"PNDRS17CV\x01".to_vec()
     };
     evidence_blob(pair.capacity, &mut out, &checked(pair.encode())?)?;
-    for (index, read) in scopes.iter().enumerate() {
+    for read in scopes {
+        let index = read.index;
+        l::need(index < 4)?;
         diagnostic.scope = index as u8;
         diagnostic.stage = EvidenceStage::ResponseEncode;
         let scope = (index % 2) as u8;
@@ -2145,6 +2182,8 @@ impl Driver {
     // acknowledges this phase and leaves fresh challenged evidence to op21.
     fn upload_objects(&mut self, body: &[u8]) -> Result<()> {
         let objects = parse_upload_objects(body, self.sender.pair.capacity)?;
+        let sender_only = self.active_route == Some([0; 32]);
+        l::need(!sender_only || objects[0].is_empty())?;
         if self.upload.is_none() {
             self.upload = Some(std::array::from_fn(|_| Upload {
                 members: vec![],
@@ -2157,6 +2196,9 @@ impl Driver {
                 continue;
             }
             for scope in 0..2 {
+                if sender_only && scope == 0 {
+                    continue;
+                }
                 let work = if scope == 0 {
                     &self.recipient.work
                 } else {
@@ -2164,12 +2206,30 @@ impl Driver {
                 };
                 // Admission IDs are stable across partial repair and exact retry.
                 // Missing objects never shift the slots of existing objects.
-                let dir = work.join("admitted-delivery");
-                self.sender.private_dir(&dir)?;
+                let parent = work.join("admitted-delivery");
+                self.sender.private_dir(&parent)?;
+                let dir = if let Some(command) = self.delivery_command {
+                    let selected = parent.join(hex_id(&command));
+                    self.sender.private_dir(&selected)?;
+                    selected
+                } else {
+                    parent
+                };
                 let index = domain * 2 + scope;
                 let mut upload = self.upload.as_ref().ok_or(Error::MissingObject)?[index].clone();
                 let mut new = Vec::new();
                 for (slot, bytes) in &objects[scope] {
+                    // A command snapshot may reuse its exact pre-enrolled key or
+                    // already retained frame. Physical aliases outside this
+                    // authenticated snapshot remain separately checked.
+                    if self.delivery_command.is_some()
+                        && upload.members.iter().any(|member| {
+                            member.digest == p::hash(bytes, &self.sender.m)
+                                && member.length as usize == bytes.len()
+                        })
+                    {
+                        continue;
+                    }
                     if self.skip_upload.is_some_and(|(selected_scope, digest)| {
                         selected_scope as usize == scope && p::hash(bytes, &self.sender.m) == digest
                     }) {
@@ -2246,6 +2306,7 @@ impl Driver {
                 (service.endpoint.as_path(), &service.catalog, &self.sender.m)
             };
             ReadEvidenceScope {
+                index,
                 endpoint,
                 catalog,
                 metrics,
@@ -2255,6 +2316,19 @@ impl Driver {
         }))
     }
     fn evidence(&self, challenges: Option<&[p::Id; 4]>) -> Result<Vec<u8>> {
+        if self.active_route == Some([0; 32]) {
+            if let Some(challenges) = challenges {
+                l::need(challenges[0] == [0; 32] && challenges[2] == [0; 32])?;
+            }
+            let scopes = self
+                .evidence_scopes()?
+                .into_iter()
+                .filter(|scope| scope.index % 2 == 1)
+                .collect::<Vec<_>>();
+            return read_evidence(&self.sender.pair, &scopes, challenges, None, || {
+                self.sender.now()
+            });
+        }
         if challenges.is_some() && l::is_s23_path(&self.sender.work) {
             let mut diagnostic = EvidenceDiagnostic::new(true);
             let result = (|| {
@@ -2296,8 +2370,13 @@ impl Driver {
         r.blob(4096)?;
         let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
         coverage.extend(obligation);
+        let scope_order: &[u8] = if self.active_route == Some([0; 32]) {
+            &[1]
+        } else {
+            &[0, 1]
+        };
         for domain in 0..2 {
-            for scope in 0..2 {
+            for &scope in scope_order {
                 l::need(r.byte()? == scope)?;
                 r.take(32 * 9 + 8)?;
                 r.take(32)?;
@@ -2537,12 +2616,12 @@ impl Driver {
         // fresh coverage and the durable, writer-fenced ESCAPE decision; it adds
         // no object/receipt/publication obligation for this hook to retain.
         // Unknown operations retain by default.
-        let retention = if result.is_ok() && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37)
-        {
-            s30::retain_live_associations(self)
-        } else {
-            Ok(())
-        };
+        let retention =
+            if result.is_ok() && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37 | 45 | 46) {
+                s30::retain_live_associations(self)
+            } else {
+                Ok(())
+            };
         let hook_ms = started.elapsed().as_millis();
         let started = Instant::now();
         let inventory: Result<()> = (|| {
@@ -2616,6 +2695,8 @@ impl Driver {
             return Err(Error::Denied);
         }
         match op {
+            45 => multi_routes::handle(self, body),
+            46 => multi_routes::register(self, body),
             // The existing upload-only ACK is not protection evidence. S25
             // still independently challenges all scopes before release; other
             // callers retain their original dispatch and authorization gates.
@@ -2675,9 +2756,9 @@ impl Driver {
                     eprintln!("S17_ESCAPE_STAGE=1");
                     Error::Invalid
                 })?;
-                let coverage = self
-                    .coverage_digest(intent.obligation, intent.until)
-                    .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=2"))?;
+                let coverage =
+                    multi_routes::coverage(self, intent.obligation, intent.command, intent.until)
+                        .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=2"))?;
                 if coverage != intent.coverage {
                     eprintln!("S17_ESCAPE_STAGE=3");
                     return Err(Error::ImmutableConflict);
@@ -2736,7 +2817,7 @@ impl Driver {
             19 => self.draft(body, false),
             20 => self.commit(body),
             44 if l::current_local_root(&self.sender.work)
-                .is_some_and(|root| l::is_nam_s06_root(&root)) =>
+                .is_some_and(|root| l::is_current_nam_root(&root)) =>
             {
                 current_local::own_receive_evidence(self, body)
             }

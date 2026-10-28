@@ -291,6 +291,12 @@ fn fixture(root: &Path, socks: PathBuf, onion: String) -> Result<(Driver, Vec<g:
         sender,
         recipient,
         own_receive: None,
+        routes: Default::default(),
+        route_sender_uploads: Default::default(),
+        route_sender_key: None,
+        aggregate_routes: Default::default(),
+        active_route: None,
+        delivery_command: None,
         domains: [l::random()?, l::random()?],
         children: vec![],
         child_receipt_root: root.to_owned(),
@@ -1126,6 +1132,7 @@ struct RetainedRead {
 impl RetainedRead {
     fn scopes(&self) -> [ReadEvidenceScope<'_>; 4] {
         std::array::from_fn(|index| ReadEvidenceScope {
+            index,
             endpoint: &self.configs[index].listen_socket,
             catalog: &self.catalogs[index],
             metrics: &self.metrics,

@@ -429,6 +429,8 @@ fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
     store.audit_pndr_send()?;
     #[cfg(feature = "pndr-send-candidate")]
     store.audit_pndr_contacts()?;
+    #[cfg(feature = "pndr-send-candidate")]
+    store.audit_pndr_workflow()?;
     Ok(())
 }
 /// Validate the retained S16 domains with the normal archive import. This is a
@@ -3094,11 +3096,20 @@ mod joint_tests;
 /// Select only the maintained local contexts. A root selects candidate DATA;
 /// the shared signature/configuration verifier supplies the parser authority.
 #[cfg(feature = "pndr-send-candidate")]
-fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path::PathBuf; 4]> {
-    use cec_core::pndr_publication::Capacity;
-    let run = [
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-01",
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S06/run-02",
+fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
+    if !path.is_absolute()
+        || !path.to_str().is_some_and(|text| {
+            text.split('/')
+                .skip(1)
+                .all(|part| !matches!(part, "" | "." | ".."))
+        })
+    {
+        return Err(WalletError::Permissions);
+    }
+    [
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",
@@ -3111,7 +3122,13 @@ fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path:
     .into_iter()
     .map(std::path::PathBuf::from)
     .find(|root| path.starts_with(root))
-    .ok_or(WalletError::Permissions)?;
+    .ok_or(WalletError::Permissions)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path::PathBuf; 4]> {
+    use cec_core::pndr_publication::Capacity;
+    let run = s28_archive_run(path)?;
     if path.canonicalize().map_err(|_| WalletError::Permissions)? != path {
         return Err(WalletError::Permissions);
     }
@@ -3231,6 +3248,36 @@ fn archive_reader_tag(
 #[cfg(test)]
 mod archive_reader_codec_tests {
     use super::*;
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn current_nam_archive_root_selection_is_exact_and_does_not_mix_runs() {
+        let selected = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
+        );
+        let s07 = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03");
+        let fresh = selected.parent().unwrap().join("integration-run-02");
+        for root in [selected, fresh.as_path(), s07] {
+            assert_eq!(
+                s28_archive_run(&root.join("issuer/original")).unwrap(),
+                root
+            );
+        }
+        for foreign in [
+            selected
+                .parent()
+                .unwrap()
+                .join("integration-run-03/issuer/original"),
+            selected.parent().unwrap().join("issuer/original"),
+            std::path::PathBuf::from(format!("{}-other/issuer/original", selected.display())),
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-run-01")
+                .join("issuer/original"),
+            selected.join("../../../S07/run-03/issuer/original"),
+            s07.join("../S08/integration-run-01/issuer/original"),
+        ] {
+            assert!(s28_archive_run(&foreign).is_err());
+        }
+    }
+
     #[test]
     fn archive_reader_requires_explicit_j4_and_approved_capacity() {
         use cec_abci::pndr_transport::ArchiveCodec;
@@ -3271,12 +3318,16 @@ mod archive_reader_codec_tests {
         for old in [Capacity::Legacy, Capacity::S18LabV1] {
             assert!(archive_reader_tag(old, ArchiveCodec::S28LocalV1).is_err());
         }
-        assert_eq!(archive_chunk_bytes(Capacity::S28LocalV1), 1024 * 1024);
+        assert_eq!(
+            archive_chunk_bytes(Capacity::S28LocalV1),
+            cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
+        );
         assert_eq!(
             ArchiveCodec::S28LocalV1
                 .sealed_stream_limit()
-                .div_ceil(1024 * 1024),
-            36
+                .div_ceil(cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES as u64),
+            cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES
+                .div_ceil(cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES as u64)
         );
         assert_eq!(ArchiveCodec::J6.sealed_stream_limit(), 1_638_400);
         assert_eq!(ArchiveCodec::J6.sealed_stream_limit().div_ceil(65536), 25);

@@ -889,7 +889,6 @@ fn control_path(path: &Path) -> PathBuf {
 
 fn checked_parent(path: &Path) -> Result<()> {
     if !path.is_absolute()
-        || path.as_os_str().as_bytes().len() > 100
         || path
             .components()
             .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
@@ -920,6 +919,7 @@ fn checked_parent(path: &Path) -> Result<()> {
     if metadata.uid() != uid() || metadata.mode() & 0o777 != 0o700 {
         return Err(IpcError::Permissions);
     }
+    cec_core::local_socket::PinnedSocketPath::new(path).map_err(|_| IpcError::InvalidPath)?;
     Ok(())
 }
 
@@ -956,6 +956,7 @@ fn authenticate_owner(stream: &UnixStream, owner: u32) -> Result<()> {
 }
 
 struct OwnedSocket {
+    address: cec_core::local_socket::PinnedSocketPath,
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -968,9 +969,15 @@ impl OwnedSocket {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(IpcError::Io),
         }
-        let listener = UnixListener::bind(path).map_err(|_| IpcError::AlreadyBound)?;
+        let address = cec_core::local_socket::PinnedSocketPath::new(path)
+            .map_err(|_| IpcError::InvalidPath)?;
+        address.check_current().map_err(|_| IpcError::InvalidPath)?;
+        let listener =
+            UnixListener::bind(address.kernel_path()).map_err(|_| IpcError::AlreadyBound)?;
+        address.check_current().map_err(|_| IpcError::InvalidPath)?;
         let metadata = fs::symlink_metadata(path).map_err(|_| IpcError::Io)?;
         let owned = Self {
+            address,
             path: path.into(),
             dev: metadata.dev(),
             ino: metadata.ino(),
@@ -978,11 +985,18 @@ impl OwnedSocket {
         fs::set_permissions(path, Permissions::from_mode(0o600))
             .map_err(|_| IpcError::Permissions)?;
         listener.set_nonblocking(true).map_err(|_| IpcError::Io)?;
+        owned
+            .address
+            .check_current()
+            .map_err(|_| IpcError::InvalidPath)?;
         Ok((owned, listener))
     }
 }
 impl Drop for OwnedSocket {
     fn drop(&mut self) {
+        if self.address.check_current().is_err() {
+            return;
+        }
         if let Ok(metadata) = fs::symlink_metadata(&self.path) {
             if metadata.file_type().is_socket()
                 && metadata.uid() == uid()
@@ -1127,7 +1141,13 @@ fn write_frame_guarded(
     stream.set_nonblocking(false).map_err(|_| IpcError::Io)
 }
 
-fn connect_before(path: &Path) -> Result<UnixStream> {
+fn connect_before(path: &Path) -> Result<(UnixStream, cec_core::local_socket::PinnedSocketPath)> {
+    let selected =
+        cec_core::local_socket::PinnedSocketPath::new(path).map_err(|_| IpcError::InvalidPath)?;
+    selected
+        .check_current()
+        .map_err(|_| IpcError::InvalidPath)?;
+    let bytes = selected.kernel_path().as_os_str().as_bytes();
     // SAFETY: the returned descriptor is immediately owned by UnixStream; all
     // sockaddr/output pointers below refer to initialized, correctly sized data.
     let fd = unsafe {
@@ -1145,14 +1165,15 @@ fn connect_before(path: &Path) -> Result<UnixStream> {
         sun_family: libc::AF_UNIX as libc::sa_family_t,
         sun_path: [0; 108],
     };
-    for (target, byte) in address.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+    for (target, byte) in address.sun_path.iter_mut().zip(bytes) {
         *target = *byte as libc::c_char;
     }
     let connected = unsafe {
         libc::connect(
             fd,
             (&address as *const libc::sockaddr_un).cast(),
-            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+                as libc::socklen_t,
         )
     };
     if connected != 0 {
@@ -1184,7 +1205,10 @@ fn connect_before(path: &Path) -> Result<UnixStream> {
         }
     }
     stream.set_nonblocking(false).map_err(|_| IpcError::Io)?;
-    Ok(stream)
+    selected
+        .check_current()
+        .map_err(|_| IpcError::InvalidPath)?;
+    Ok((stream, selected))
 }
 
 fn write_response(stream: &mut UnixStream, response: RuntimeResponse) {
@@ -1437,8 +1461,23 @@ pub fn call_guarded(
     {
         return Err(IpcError::Permissions);
     }
-    let mut stream = connect_before(&endpoint)?;
+    let (mut stream, selected) = connect_before(&endpoint)?;
     authenticate(&stream)?;
+    let mut endpoint_guard = || -> Result<()> {
+        selected
+            .check_current()
+            .map_err(|_| IpcError::InvalidPath)?;
+        let current = fs::symlink_metadata(&endpoint).map_err(|_| IpcError::Io)?;
+        if !current.file_type().is_socket()
+            || current.uid() != metadata.uid()
+            || current.mode() & 0o777 != 0o600
+            || current.dev() != metadata.dev()
+            || current.ino() != metadata.ino()
+        {
+            return Err(IpcError::Permissions);
+        }
+        guard()
+    };
     let id = command.id();
     let (_, response_wait) = command_reply_waits(&command);
     let history = command.history_request();
@@ -1475,8 +1514,8 @@ pub fn call_guarded(
     if bytes.len() > MAX_FRAME {
         return Err(IpcError::InvalidFrame);
     }
-    guard()?;
-    if write_frame_guarded(&mut stream, &bytes, &mut guard).is_err()
+    endpoint_guard()?;
+    if write_frame_guarded(&mut stream, &bytes, &mut endpoint_guard).is_err()
         || stream.shutdown(std::net::Shutdown::Write).is_err()
     {
         return Ok(RuntimeResponse::unknown(id));
@@ -1523,6 +1562,7 @@ pub fn call_guarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::AtomicU64;
 
     static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1735,6 +1775,60 @@ mod tests {
         drop(server);
         assert!(!directory.socket().exists());
         assert!(!control_path(&directory.socket()).exists());
+    }
+
+    #[test]
+    fn long_logical_owner_socket_keeps_normal_and_control_lanes() {
+        let directory = TestDirectory::new();
+        let parent = directory
+            .path
+            .join(format!("long-parent-{}", "x".repeat(100)));
+        fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        let endpoint = parent.join("runtime.sock");
+        assert!(endpoint.as_os_str().as_bytes().len() > 108);
+        let (channels, normal, control, emergency) = channels();
+        let server = UnixServer::bind(&endpoint, channels).unwrap();
+        let actor = thread::spawn(move || {
+            let message = normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                message.command,
+                TypedRuntimeCommand::Recover { .. }
+            ));
+            message
+                .reply
+                .send(RuntimeResponse::unknown(Some(
+                    "0123456789abcdef0123456789abcdef".into(),
+                )))
+                .unwrap();
+            let message = control.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(message.command, TypedRuntimeCommand::Status));
+            message
+                .reply
+                .send(RuntimeResponse::new(ResponseStatus::Observed))
+                .unwrap();
+            let message = emergency.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(message.command, TypedRuntimeCommand::Stop));
+            message
+                .reply
+                .send(RuntimeResponse::new(ResponseStatus::Stopped))
+                .unwrap();
+        });
+        assert!(matches!(
+            call(&endpoint, send()).unwrap().status,
+            ResponseStatus::Unknown
+        ));
+        assert!(matches!(
+            call(&endpoint, TypedRuntimeCommand::Status).unwrap().status,
+            ResponseStatus::Observed
+        ));
+        assert!(matches!(
+            call(&endpoint, TypedRuntimeCommand::Stop).unwrap().status,
+            ResponseStatus::Stopped
+        ));
+        actor.join().unwrap();
+        drop(server);
+        assert!(!endpoint.exists());
+        assert!(!control_path(&endpoint).exists());
     }
 
     #[test]

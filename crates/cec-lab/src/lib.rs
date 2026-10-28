@@ -97,6 +97,9 @@ pub struct Plan {
     /// Public owner commitments from already-created ordinary owner wallets.
     #[serde(default)]
     pub nam_owners: BTreeMap<String, String>,
+    /// Independently selected public admission signer, fixed before genesis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam_admission_key_hex: Option<String>,
     pub consensus_limits: ConsensusLimits,
     pub local: LocalPlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +138,16 @@ impl Plan {
     pub fn validate(&self) -> Result<()> {
         let limits = &self.consensus_limits;
         let local = &self.local;
+        if let Some(value) = &self.nam_admission_key_hex {
+            if self.pndr_local_authorization != Some(true)
+                || id(value)
+                    .ok()
+                    .and_then(|key| cec_nam::supply::key(key).ok())
+                    .is_none()
+            {
+                return Err("LAB_NAM_ADMISSION_KEY".into());
+            }
+        }
         if let Some(selected) = self.pndr_local_authorization {
             if !selected
                 || !cfg!(feature = "pndr-local-network-candidate")
@@ -420,10 +433,13 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         max_public_bytes: plan.consensus_limits.max_checkpoint_bytes as u64,
         max_work: 2_000_000,
     };
-    let authority = Keypair::generate_ed25519()
-        .public()
-        .try_into_ed25519()?
-        .to_bytes();
+    let authority = match &plan.nam_admission_key_hex {
+        Some(public) => id(public)?,
+        None => Keypair::generate_ed25519()
+            .public()
+            .try_into_ed25519()?
+            .to_bytes(),
+    };
     let bootstrap = Bootstrap {
         network,
         native_precision: 0,
@@ -674,6 +690,8 @@ fn replay_summary(history: &VerifiedReplay) -> Value {
     json!({"status":"VERIFIED_SIGNED_FULL_REPLAY","height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),
         "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),
         "issued_atomic":ledger.issued().to_string(),"collected_fees_atomic":ledger.collected_fees().to_string(),
+        "operation_count":ledger.committed_payments().len(),"registry_records_sha256_hex":hex::encode(Sha256::digest(ledger.registry().encode_records().expect("validated registry"))),
+        "registry_digest_hex":hex::encode(ledger.registry().digest().expect("validated registry")),
         "native_tip_hex":hex::encode(history.native_tip()),"verified_blocks":history.blocks().len(),
         "engine_genesis_sha256":hex::encode(history.engine_genesis_sha256())})
 }
@@ -990,6 +1008,42 @@ mod tests {
             .chain((1..=100).map(|index| format!("R{index:03}")))
             .collect();
         plan
+    }
+
+    #[test]
+    fn selected_admission_anchor_is_public_strict_and_prospectively_bound() {
+        let mut plan = benchmark_plan();
+        plan.pndr_local_authorization = Some(true);
+        plan.validator_count = 4;
+        plan.wallets = ["alice", "bob", "carol"].map(String::from).to_vec();
+        plan.nam_owners = [("alice", 1u8), ("bob", 2), ("carol", 3), ("reserve", 4)]
+            .into_iter()
+            .map(|(name, byte)| (name.into(), hex::encode([byte; 32])))
+            .collect();
+        plan.consensus_limits.max_transaction_bytes = cec_nam::operation::MAX_CANDIDATE;
+        plan.consensus_limits.max_frame_bytes = 131072;
+        plan.nam_admission_key_hex = Some(hex::encode(
+            libp2p_identity::Keypair::generate_ed25519()
+                .public()
+                .try_into_ed25519()
+                .unwrap()
+                .to_bytes(),
+        ));
+        #[cfg(feature = "pndr-local-network-candidate")]
+        assert!(plan.validate().is_ok());
+        let encoded = serde_json::to_vec(&plan).unwrap();
+        let restored: Plan = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored.nam_admission_key_hex, plan.nam_admission_key_hex);
+        plan.nam_admission_key_hex = Some(hex::encode([0; 32]));
+        assert!(plan.validate().is_err());
+        plan.nam_admission_key_hex = Some("not-a-public-key".into());
+        assert!(plan.validate().is_err());
+        plan.nam_admission_key_hex = restored.nam_admission_key_hex.clone();
+        plan.pndr_local_authorization = None;
+        assert!(plan.validate().is_err());
+        let mut private_input = serde_json::to_value(restored).unwrap();
+        private_input["nam_admission_secret"] = json!("forbidden");
+        assert!(serde_json::from_value::<Plan>(private_input).is_err());
     }
 
     #[test]

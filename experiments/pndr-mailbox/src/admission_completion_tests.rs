@@ -62,9 +62,13 @@ fn fixture(policy: Policy) -> Result<(Temp, Store, Arc<TestClock>, FundedProvisi
     .collect();
     let metrics = Arc::new(Metrics::default());
     let limits = Limits {
-        objects: if current { 4096 } else { 64 },
+        objects: if current {
+            crate::publication::wire::S28Local::NAMESPACE_OBJECTS
+        } else {
+            64
+        },
         bytes: if current {
-            4 * 1024 * 1024 * 1024
+            crate::publication::wire::S28Local::NAMESPACE_BYTES
         } else {
             1048576
         },
@@ -173,6 +177,84 @@ fn materialize(
     let mut body = ticket.to_vec();
     body.extend(payload);
     call(store, permission, 2, request, &body)
+}
+
+#[test]
+fn exact_reserve_reuses_one_fresh_audit_and_later_physical_corruption_refuses() -> Result<()> {
+    let (_temp, store, clock, provisioned) = fixture(Policy::s28_local([3; 32], [4; 32], 100)?)?;
+    let stage = permission(&provisioned, 1)?;
+    let sponsor = permission(&provisioned, 2)?;
+    let payload = vec![21; 64];
+    let mut tickets = Vec::new();
+    let mut members = Vec::new();
+    for request in 31..34 {
+        let ticket = reserve(&store, &stage, request, &payload)?;
+        let raw = materialize(&store, &stage, request, &ticket, &payload)?;
+        let receipt = Receipt::verify(
+            &raw,
+            &store.pin(),
+            &store.config.namespace,
+            &[request + 10; 32],
+            &store.metrics,
+        )?;
+        members.push(Association::from_receipt(&receipt));
+        tickets.push(ticket);
+    }
+    clock.0.store(101, Ordering::SeqCst);
+    call(&store, &sponsor, 3, 50, &protect_body(10000, &members)?)?;
+    let body = reserve_body([41; 32], payload.len() as u32, members[0].digest, 140);
+    let counts = accounting(&store)?;
+    let oracle = store.test_oracle()?;
+    assert_eq!(oracle, [3, 3, 3, 3, 3, 192]);
+
+    // Measure one complete current audit with the same independent permission
+    // check as handle10. Replay adds only its saved-ticket lookup/WAL barrier;
+    // rebuilding historical reservations/protections would repeat crypto and
+    // physical reads even though the write lock has never been released.
+    let before = store.metrics.snapshot();
+    store.authorize10(&stage)?;
+    store.audit()?;
+    let after = store.metrics.snapshot();
+    let audit: [u64; metric::COUNT] = std::array::from_fn(|i| after[i] - before[i]);
+    assert!(audit[metric::HASH] >= members.len() as u64);
+    assert!(audit[metric::VERIFY] > 0);
+    for _ in 0..2 {
+        let before = store.metrics.snapshot();
+        assert_eq!(call(&store, &stage, 1, 31, &body)?, tickets[0]);
+        let after = store.metrics.snapshot();
+        for counter in [metric::HASH, metric::VERIFY] {
+            assert_eq!(after[counter] - before[counter], audit[counter]);
+        }
+        for counter in [metric::LOOKUP, metric::READBACK, metric::WAL_BARRIER] {
+            assert_eq!(after[counter] - before[counter], audit[counter] + 1);
+        }
+        assert_eq!(after[metric::EXACT_RETRY] - before[metric::EXACT_RETRY], 1);
+        assert_eq!(after[metric::SYNC_BATCH], before[metric::SYNC_BATCH]);
+        assert_eq!(accounting(&store)?, counts);
+        assert_eq!(store.test_oracle()?, oracle);
+    }
+
+    // A later request must authenticate current bytes rather than retain a
+    // successful request's ledger. Keep signed receipts and accounting intact
+    // while corrupting one protected physical object in this disposable store.
+    let mut corrupted = payload;
+    corrupted[0] ^= 1;
+    let mut batch = WriteBatch::default();
+    batch.put(key(b'O', &[&store.config.namespace, &[41; 32]]), corrupted);
+    store
+        .db
+        .write_opt(batch, &durability())
+        .map_err(|_| Error::StorageUnavailable)?;
+    assert!(matches!(
+        call(&store, &stage, 1, 31, &body),
+        Err(Error::IntegrityFailure)
+    ));
+    assert_eq!(accounting(&store)?, counts);
+    assert!(matches!(
+        call(&store, &stage, 1, 31, &body),
+        Err(Error::StorageUnavailable)
+    ));
+    Ok(())
 }
 
 #[test]

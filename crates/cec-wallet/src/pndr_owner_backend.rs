@@ -17,14 +17,18 @@ use crate::{
         ReceivedSpendabilityPayload, ResponseCode, ResponseStatus, RuntimeRequest, RuntimeResponse,
         StatusPayload, SyncPhase, TypedRuntimeCommand,
     },
-    wallet_store::pndr_workflow_store::WorkflowOperation,
+    wallet_store::pndr_workflow_store::{
+        OwnerAuthorizedProofRecovery, OwnerRecoveryPermit, WorkflowOperation,
+    },
     wallet_v2::{
         WalletV2,
         pndr_send::{PndrBegin, PndrProofIntent, PndrProofResult},
     },
 };
 use cec_abci::incremental::VerifiedIncremental;
-use cec_abci::pndr_publication::Authority;
+use cec_abci::pndr_publication::{
+    Authority, DiagnosticPosition, Error as PublicationError, FailureStage,
+};
 use cec_crypto::{
     NativeCrypto,
     pndr_nd1::{self as nd1, Context, EnvelopePolicy, Purpose},
@@ -51,6 +55,50 @@ fn history_observation_deadline(parent: Option<Instant>, now: Instant) -> Result
         return Err(WalletError::History);
     }
     Ok(deadline)
+}
+
+fn checked_proof_deadline(
+    deadline: Instant,
+    parent: Option<Instant>,
+    now: Instant,
+) -> Result<Instant> {
+    let deadline = parent.map_or(deadline, |parent| deadline.min(parent));
+    if deadline <= now {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(deadline)
+}
+
+#[cfg(test)]
+#[test]
+fn proof_deadline_preserves_original_cap_parent_and_expiry() {
+    let start = Instant::now();
+    let configured = start + Duration::from_secs(1800);
+    let parent = start + Duration::from_secs(120);
+    let effective = checked_proof_deadline(configured, Some(parent), start).unwrap();
+    assert_eq!(effective, parent);
+    assert_eq!(
+        checked_proof_deadline(parent, Some(configured), start).unwrap(),
+        parent
+    );
+    assert_eq!(
+        checked_proof_deadline(configured, None, start).unwrap(),
+        configured
+    );
+    assert_eq!(
+        checked_proof_deadline(effective, None, start + Duration::from_secs(119)).unwrap(),
+        parent
+    );
+    for now in [parent, parent + Duration::from_secs(1)] {
+        assert!(matches!(
+            checked_proof_deadline(effective, None, now),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert!(matches!(
+            checked_proof_deadline(configured, Some(parent), now),
+            Err(WalletError::RecoveryGuarded)
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +173,38 @@ enum Phase {
     ReleaseFlight,
     Deferred,
 }
+fn protection_inflight(phase: Phase, command: Id, inflight: Option<(JobTicket, Pool)>) -> bool {
+    matches!(phase, Phase::ProtectionFlight | Phase::ReleaseFlight)
+        && inflight.is_some_and(|(ticket, pool)| pool == Pool::Network && ticket.id == command)
+}
+fn unavailable_current_refresh(
+    authority: &Authority,
+    before: DiagnosticPosition<'_>,
+    selection: Id,
+    error: &WalletError,
+) -> bool {
+    let failure = authority.diagnostic_failure_since(before).ok().flatten();
+    let unavailable = matches!(error, WalletError::History)
+        && failure.as_ref().is_some_and(|failure| {
+            failure.stage() == FailureStage::Current
+                && failure.error() == PublicationError::Unavailable
+                && failure.head() == selection
+                && failure.candidate().is_none()
+        });
+    // Closed classifications only: no head, command, note or signing bytes.
+    #[cfg(test)]
+    eprintln!(
+        "PNDR_OWNER_REFRESH unavailable_deferral={unavailable} attributed={} current={} error={:?} head_matches={} candidate_present={}",
+        failure.is_some(),
+        failure
+            .as_ref()
+            .is_some_and(|f| f.stage() == FailureStage::Current),
+        failure.as_ref().map(|f| f.error()),
+        failure.as_ref().is_some_and(|f| f.head() == selection),
+        failure.as_ref().is_some_and(|f| f.candidate().is_some())
+    );
+    unavailable
+}
 struct Pending {
     operation: WorkflowOperation,
     phase: Phase,
@@ -192,6 +272,7 @@ pub(crate) struct PndrOwnerBackend {
     policy_id: Id,
     pending: Option<Pending>,
     inflight: Option<(JobTicket, Pool)>,
+    owner_recovery: Option<OwnerRecoveryPermit>,
     pending_request: Option<[u8; 16]>,
     request_deferred: bool,
     request_work: Option<RequestWork>,
@@ -204,8 +285,8 @@ pub(crate) struct PndrOwnerBackend {
     last_discovery: Option<(u16, u16)>,
 }
 // Closed scalar diagnostics only: no identifiers, paths or private payloads.
-fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorError {
-    let class = match error {
+fn backend_error_class(error: &WalletError) -> &'static str {
+    match error {
         WalletError::Address => "address",
         WalletError::Network => "network",
         WalletError::Artifact => "artifact",
@@ -229,8 +310,27 @@ fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorErro
         WalletError::UnknownOperation => "unknown_operation",
         WalletError::RecoveryGuarded => "recovery_guarded",
         WalletError::TerminalOperation => "terminal_operation",
+    }
+}
+fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorError {
+    ActorError::BackendAt {
+        stage,
+        class: backend_error_class(error),
+    }
+}
+fn proof_stage<T>(stage: &'static str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    eprintln!("PNDR_OWNER_PROOF stage={stage} event=START");
+    let result = action();
+    let (status, class) = match &result {
+        Ok(_) => ("PASS", "none"),
+        Err(error) => ("FAIL", backend_error_class(error)),
     };
-    ActorError::BackendAt { stage, class }
+    eprintln!(
+        "PNDR_OWNER_PROOF stage={stage} event=END status={status} class={class} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    result
 }
 fn code(error: &WalletError) -> ResponseCode {
     match error {
@@ -277,12 +377,15 @@ mod projection_tests {
         let mut item = api::ActivityItem {
             activity_id: format!("outgoing:{}", "11".repeat(16)),
             direction: api::ActivityDirection::Outgoing,
+            supply: None,
             command_id: Some("11".repeat(16)),
             sender_identity: api::SenderIdentity::Unverified,
             transaction_id_hex: Some("22".repeat(32)),
-            root_hex: "33".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 5,
+            legs: vec![api::PaymentLeg {
+                root_hex: "33".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: 5,
+            }],
             fee: Some(7),
             request_id: None,
             financial: api::FinancialState::VerifiedFinal,
@@ -314,7 +417,18 @@ mod protection_responsiveness_tests {
     use super::*;
     use crate::runtime_actor::RuntimeActor;
     use crate::runtime_ipc::ActorMessage;
-    use std::{fs, os::unix::fs::DirBuilderExt, sync::mpsc};
+    use cec_abci::pndr_publication::{
+        Floor, Observation, Publication, Result as PublicationResult, Transport,
+    };
+    use cec_core::pndr_publication::{
+        self as publication_wire, Capacity, Domain, NativeBinding, Pair, SnapshotFields,
+    };
+    use ed25519_dalek::Signer;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        sync::mpsc,
+    };
 
     struct Model {
         job: Option<ProtectionJob>,
@@ -376,6 +490,291 @@ mod protection_responsiveness_tests {
     impl Drop for Directory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct RefusingTransport(PublicationError);
+    impl Transport for RefusingTransport {
+        fn observe(&self, _: Id, _: [Floor; 2]) -> [PublicationResult<Observation>; 2] {
+            [Err(self.0), Err(self.0)]
+        }
+        fn current_publication(&self) -> PublicationResult<Publication> {
+            Err(self.0)
+        }
+        fn publish(&self, _: &NativeBinding, _: &[u8], _: &[u8]) -> PublicationResult<Publication> {
+            Err(self.0)
+        }
+    }
+    fn test_authority(
+        transport: impl FnOnce(&Pair) -> Arc<dyn Transport>,
+    ) -> (Directory, Authority) {
+        use rand_core::RngCore;
+        let mut name = [0u8; 8];
+        rand_core::OsRng.fill_bytes(&mut name);
+        let directory = Directory(
+            std::env::temp_dir().join(format!("cec-owner-current-{}", hex::encode(name))),
+        );
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory.0)
+            .unwrap();
+        // Only Authority's actual diagnostic receipt path is exercised. The
+        // pinned archive helper is never run; no archive or publication is made.
+        let executable = directory.0.join("unused-verifier");
+        let bytes = b"not an archive verifier";
+        fs::write(&executable, bytes).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
+        let verifier = cec_abci::pndr_archive::Verifier::pin(
+            &executable,
+            Sha256::digest(bytes).into(),
+            &directory.0,
+            1,
+        )
+        .unwrap();
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [4; 160],
+            domains: [0u8, 1].map(|domain| Domain {
+                service: [domain + 1; 32],
+                key: ed25519_dalek::SigningKey::from_bytes(&[domain + 11; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                enrollment: [domain + 21; 32],
+            }),
+        };
+        let floor = Floor::genesis(&pair).unwrap();
+        let transport = transport(&pair);
+        let authority =
+            Authority::connect(pair, 1, [7; 32], [floor; 2], transport, Arc::new(verifier))
+                .unwrap();
+        (directory, authority)
+    }
+    fn refusing_authority(error: PublicationError) -> (Directory, Authority) {
+        test_authority(|_| Arc::new(RefusingTransport(error)))
+    }
+
+    #[derive(Clone, Copy)]
+    enum SnapshotCase {
+        Current,
+        Stale,
+        Guarded,
+        Fork,
+        Malformed,
+    }
+    struct SignedPeerTransport {
+        pair: Pair,
+        unavailable: usize,
+        case: SnapshotCase,
+    }
+    impl Transport for SignedPeerTransport {
+        fn observe(&self, challenge: Id, _: [Floor; 2]) -> [PublicationResult<Observation>; 2] {
+            [0usize, 1].map(|domain| {
+                if domain == self.unavailable {
+                    return Err(PublicationError::Unavailable);
+                }
+                let mut fields = SnapshotFields {
+                    pair: self.pair.identity().unwrap(),
+                    challenge,
+                    generation: 1,
+                    session: [7; 32],
+                    head: [17; 32],
+                    publication: [31; 32],
+                    revision: 0,
+                    cut: self.pair.identity().unwrap(),
+                    pending: [0; 32],
+                    ready: true,
+                    domain: domain as u8,
+                };
+                match self.case {
+                    SnapshotCase::Current | SnapshotCase::Malformed => (),
+                    SnapshotCase::Stale => fields.head = [18; 32],
+                    SnapshotCase::Guarded => fields.ready = false,
+                    SnapshotCase::Fork => fields.cut = [19; 32],
+                }
+                let mut snapshot = fields.body().unwrap();
+                let signature = ed25519_dalek::SigningKey::from_bytes(&[domain as u8 + 11; 32])
+                    .sign(&publication_wire::signature_message(&snapshot));
+                snapshot.extend(signature.to_bytes());
+                if matches!(self.case, SnapshotCase::Malformed) {
+                    *snapshot.last_mut().unwrap() ^= 1;
+                }
+                Ok(Observation {
+                    snapshot,
+                    suffix: Vec::new(),
+                })
+            })
+        }
+        fn current_publication(&self) -> PublicationResult<Publication> {
+            Err(PublicationError::Unavailable)
+        }
+        fn publish(&self, _: &NativeBinding, _: &[u8], _: &[u8]) -> PublicationResult<Publication> {
+            Err(PublicationError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn protection_refresh_requires_the_matching_network_flight() {
+        let command = [17; 32];
+        let ticket = JobTicket {
+            id: command,
+            generation: 9,
+        };
+        for phase in [Phase::ProtectionFlight, Phase::ReleaseFlight] {
+            assert!(protection_inflight(
+                phase,
+                command,
+                Some((ticket, Pool::Network))
+            ));
+            assert!(!protection_inflight(
+                phase,
+                [18; 32],
+                Some((ticket, Pool::Network))
+            ));
+            assert!(!protection_inflight(
+                phase,
+                command,
+                Some((ticket, Pool::Proof))
+            ));
+            assert!(!protection_inflight(phase, command, None));
+        }
+        for phase in [
+            Phase::Begin,
+            Phase::ProofReady,
+            Phase::ProofFlight,
+            Phase::SealReady,
+            Phase::SealFlight,
+            Phase::RetainedReady,
+            Phase::ProtectionReady,
+            Phase::ReleaseReady,
+            Phase::Deferred,
+        ] {
+            assert!(!protection_inflight(
+                phase,
+                command,
+                Some((ticket, Pool::Network))
+            ));
+        }
+    }
+
+    #[test]
+    fn protection_refresh_requires_one_same_authority_current_failure() {
+        let (_directory, authority) = refusing_authority(PublicationError::Unavailable);
+        let selection = [17; 32];
+        let before = authority.diagnostic_position().unwrap();
+        assert_eq!(
+            authority.check_current(selection),
+            Err(PublicationError::Unavailable)
+        );
+        assert!(unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+
+        let before = authority.diagnostic_position().unwrap();
+        assert!(!unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+        let before = authority.diagnostic_position().unwrap();
+        assert!(authority.check_current(selection).is_err());
+        assert!(authority.check_current(selection).is_err());
+        assert!(!unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+        let before = authority.diagnostic_position().unwrap();
+        assert!(authority.check_current([18; 32]).is_err());
+        assert!(!unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+        let (_other_directory, other) = refusing_authority(PublicationError::Unavailable);
+        let before = other.diagnostic_position().unwrap();
+        assert!(authority.check_current(selection).is_err());
+        assert!(!unavailable_current_refresh(
+            &authority,
+            before,
+            selection,
+            &WalletError::History,
+        ));
+    }
+
+    #[test]
+    fn protection_refresh_preserves_hard_authority_and_local_refusals() {
+        let selection = [17; 32];
+        for error in [
+            PublicationError::Guarded,
+            PublicationError::Stale,
+            PublicationError::Fork,
+            PublicationError::Protocol,
+            PublicationError::Permissions,
+            PublicationError::Io,
+            PublicationError::UnknownDecision,
+            PublicationError::Historical,
+        ] {
+            let (_directory, authority) = refusing_authority(error);
+            let before = authority.diagnostic_position().unwrap();
+            assert_eq!(authority.check_current(selection), Err(error));
+            assert!(!unavailable_current_refresh(
+                &authority,
+                before,
+                selection,
+                &WalletError::History,
+            ));
+        }
+        let (_directory, authority) = refusing_authority(PublicationError::Unavailable);
+        for error in [
+            WalletError::Io,
+            WalletError::JournalRollback,
+            WalletError::PersistenceUncertain,
+            WalletError::RecoveryGuarded,
+        ] {
+            let before = authority.diagnostic_position().unwrap();
+            assert!(authority.check_current(selection).is_err());
+            assert!(!unavailable_current_refresh(
+                &authority, before, selection, &error
+            ));
+        }
+    }
+
+    #[test]
+    fn protection_refresh_signed_peer_refusals_dominate_unavailable() {
+        for unavailable in [0, 1] {
+            for (case, expected) in [
+                (SnapshotCase::Current, PublicationError::Unavailable),
+                (SnapshotCase::Stale, PublicationError::Stale),
+                (SnapshotCase::Guarded, PublicationError::Guarded),
+                (SnapshotCase::Fork, PublicationError::Fork),
+                (SnapshotCase::Malformed, PublicationError::Protocol),
+            ] {
+                let (_directory, authority) = test_authority(|pair| {
+                    Arc::new(SignedPeerTransport {
+                        pair: pair.clone(),
+                        unavailable,
+                        case,
+                    })
+                });
+                let selection = [17; 32];
+                let before = authority.diagnostic_position().unwrap();
+                assert_eq!(authority.check_current(selection), Err(expected));
+                assert_eq!(
+                    unavailable_current_refresh(
+                        &authority,
+                        before,
+                        selection,
+                        &WalletError::History,
+                    ),
+                    matches!(case, SnapshotCase::Current),
+                );
+            }
         }
     }
 
@@ -563,6 +962,7 @@ impl PndrOwnerBackend {
             policy_id,
             pending: None,
             inflight: None,
+            owner_recovery: None,
             pending_request: None,
             request_deferred: false,
             request_work: None,
@@ -574,6 +974,55 @@ impl PndrOwnerBackend {
             discovery_limit: api::MAX_ACTIVITY,
             last_discovery: None,
         })
+    }
+    /// Only explicit fixture startup supplies this reviewed owner disposition.
+    /// Consumption does not queue work; the same authenticated Continue is still
+    /// required. Neither ordinary reopen nor a retained row reconstructs a permit.
+    pub(crate) fn consume_owner_authorized_proof_recovery(
+        &mut self,
+        grant: OwnerAuthorizedProofRecovery,
+    ) -> Result<()> {
+        let remaining = self
+            .config
+            .observation_deadline
+            .and_then(|end| end.checked_duration_since(Instant::now()))
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if remaining.is_zero()
+            || remaining > Duration::from_secs(7200)
+            || self.config.proof_timeout != Duration::from_secs(1800)
+            || self.policy.paused
+            || self.pending.is_some()
+            || self.inflight.is_some()
+            || self.owner_recovery.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        #[cfg(test)]
+        self.wallet
+            .store
+            .pndr_owner_recovery_check_rejected_bindings(&grant)?;
+        #[cfg(test)]
+        eprintln!("PNDR_OWNER_RECOVERY phase=BEFORE_CONSUME_BINDING_REFUSALS status=PASS");
+        #[cfg(test)]
+        let consumed_grant = grant.clone();
+        let permit = self.wallet.store.pndr_consume_owner_recovery(grant)?;
+        #[cfg(test)]
+        self.wallet
+            .store
+            .pndr_owner_recovery_check_consumed(&consumed_grant)?;
+        #[cfg(test)]
+        eprintln!("PNDR_OWNER_RECOVERY phase=AFTER_CONSUME_DUPLICATE_REFUSAL status=PASS");
+        // Any failure after the selected consumption drops the only permit.
+        self.wallet.refresh_view(&mut self.view)?;
+        checked_proof_deadline(
+            self.config
+                .observation_deadline
+                .ok_or(WalletError::RecoveryGuarded)?,
+            None,
+            Instant::now(),
+        )?;
+        self.owner_recovery = Some(permit);
+        Ok(())
     }
     fn persist_policy(&mut self) -> Result<()> {
         let bytes = serde_json::to_vec(&self.policy).map_err(|_| WalletError::Artifact)?;
@@ -680,12 +1129,15 @@ impl PndrOwnerBackend {
         let item = api::ActivityItem {
             activity_id: format!("incoming:{}", hex::encode(nf)),
             direction: api::ActivityDirection::Incoming,
+            supply: None,
             command_id: None,
             sender_identity: api::SenderIdentity::Unverified,
             transaction_id_hex: Some(hex::encode(note.origin)),
-            root_hex: hex::encode(self.contact.own_root),
-            asset_hex: hex::encode(opening.asset),
-            amount: opening.amount,
+            legs: vec![api::PaymentLeg {
+                root_hex: hex::encode(self.contact.own_root),
+                asset_hex: hex::encode(opening.asset),
+                amount: opening.amount,
+            }],
             fee: None,
             // The selected final NAM payload contains no request reference.
             // Equal value/asset never manufactures a paid-request association.
@@ -801,7 +1253,11 @@ impl PndrOwnerBackend {
         }
     }
     fn check_payment_lane(&self, id: [u8; 16]) -> Result<()> {
-        if self.pending_request.is_some() && !self.request_deferred
+        if self
+            .owner_recovery
+            .as_ref()
+            .is_some_and(|permit| permit.owner_command() != id)
+            || self.pending_request.is_some() && !self.request_deferred
             || self.request_work.is_some()
             || self.inflight.is_some()
                 && self
@@ -846,7 +1302,13 @@ impl PndrOwnerBackend {
                 return Err(WalletError::TerminalOperation);
             }
         }
-        if proof_dispatched && !has_outbox {
+        if proof_dispatched
+            && !has_outbox
+            && self
+                .owner_recovery
+                .as_ref()
+                .is_none_or(|permit| !permit.matches(operation))
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         if let Some(pending) = &mut self.pending {
@@ -996,9 +1458,7 @@ impl PndrOwnerBackend {
                         )
                     }
                     Command::Quote {
-                        root_hex,
-                        asset_hex,
-                        amount,
+                        legs,
                         fee,
                         memo,
                         request_id,
@@ -1009,15 +1469,59 @@ impl PndrOwnerBackend {
                         let quote = self.contact.quote(
                             &mut self.wallet,
                             &self.view,
-                            &root_hex,
-                            full_id(&asset_hex)?,
-                            amount,
+                            &legs,
                             fee,
                             &memo,
                             request_id,
                             now,
                         )?;
                         self.response(ResponseStatus::Observed, Response::Quote { quote }, None)
+                    }
+                    Command::Supply {
+                        command_id,
+                        request,
+                    } => {
+                        let id = local(&command_id)?;
+                        self.check_payment_lane(id)?;
+                        if self.wallet.store.pndr_workflow_operation(&id)?.is_none() {
+                            let (signer, _) =
+                                self.contact.supply_authority(&self.view, &request)?;
+                            let purpose = if matches!(request, api::SupplyRequest::Register { .. })
+                            {
+                                crate::NamAuthorityPurpose::Admission
+                            } else {
+                                crate::NamAuthorityPurpose::Issuer
+                            };
+                            drop(
+                                self.wallet
+                                    .store
+                                    .nam_authority_seed(purpose, full_id(&signer)?)?,
+                            );
+                            self.wallet
+                                .pndr_preflight_supply_funding(&mut self.view, &request)?;
+                        }
+                        let (operation, _) = self.contact.confirm_supply(
+                            &mut self.wallet,
+                            &self.view,
+                            &command_id,
+                            &request,
+                            now,
+                        )?;
+                        let approval = operation.supply().ok_or(WalletError::Artifact)?;
+                        let signer = full_id(&approval.signer_hex)?;
+                        let purpose = if matches!(request, api::SupplyRequest::Register { .. }) {
+                            crate::NamAuthorityPurpose::Admission
+                        } else {
+                            crate::NamAuthorityPurpose::Issuer
+                        };
+                        drop(self.wallet.store.nam_authority_seed(purpose, signer)?);
+                        let status = self.queue_accepted_operation(&operation)?;
+                        let item = self.activity(&operation)?;
+                        self.response(
+                            status,
+                            Response::Operation { operation: item },
+                            Some(command_id),
+                        )
                     }
                     Command::Confirm { command_id, quote } => {
                         let id = local(&command_id)?;
@@ -1125,9 +1629,8 @@ impl PndrOwnerBackend {
                         if asset != cec_nam::note::NATIVE
                             && !self
                                 .view
-                                .network_descriptor()
-                                .nam_genesis()
-                                .registry()
+                                .nam_registry()
+                                .map_err(|_| WalletError::History)?
                                 .tokens()
                                 .contains_key(&asset)
                         {
@@ -1232,7 +1735,13 @@ impl PndrOwnerBackend {
         let mut parts = Vec::new();
         for (output, retained) in outbox.outputs.iter().enumerate() {
             let (selected, key) = match retained.role {
-                1 => (&request.recipient_context, &request.recipient_key),
+                1 => {
+                    let leg = retained
+                        .leg
+                        .and_then(|index| request.legs.get(index))
+                        .ok_or(WalletError::Artifact)?;
+                    (&leg.recipient.context, &leg.recipient.key)
+                }
                 2 => (&request.change_context, &request.sender_key),
                 _ => return Err(WalletError::Artifact),
             };
@@ -1419,10 +1928,68 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
-        self.wallet
-            .refresh_view(&mut self.view)
-            .map_err(|error| terminal_backend_error("execute_before_refresh", &error))?;
+        let recovery_targeted = match &request.command {
+            TypedRuntimeCommand::ContactPayment {
+                operation:
+                    Command::Supply { command_id, .. }
+                    | Command::Confirm { command_id, .. }
+                    | Command::Continue { command_id },
+            } => self
+                .owner_recovery
+                .as_ref()
+                .is_some_and(|permit| local(command_id).ok() == Some(permit.owner_command())),
+            _ => false,
+        };
+        #[cfg(test)]
+        let financial_kind = match &request.command {
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Supply { .. },
+            } => Some("SUPPLY"),
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Confirm { .. },
+            } => Some("CONFIRM"),
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Continue { .. },
+            } => Some("CONTINUE"),
+            _ => None,
+        };
+        // The detached protection job can occupy the same serial coordinator
+        // needed by this read. Attribute the failure to the head's actual read
+        // authority: a resumed pending operation can hold a distinct connected
+        // release authority. No command executes on an unchecked view.
+        let protection_authority = self
+            .pending
+            .as_ref()
+            .filter(|pending| {
+                protection_inflight(
+                    pending.phase,
+                    pending.operation.native_command,
+                    self.inflight,
+                )
+            })
+            .filter(|pending| pending.native.is_some())
+            .and_then(|_| self.wallet.store.joint_head().ok()?.publication_authority());
+        let before = protection_authority
+            .as_ref()
+            .and_then(|authority| authority.diagnostic_position().ok());
+        let selection = self.view.selection_hash();
+        if let Err(error) = self.wallet.refresh_view(&mut self.view) {
+            if let (Some(authority), Some(before)) = (protection_authority.as_ref(), before) {
+                if unavailable_current_refresh(authority, before, selection, &error) {
+                    let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
+                    response.error_code = Some(ResponseCode::TransportBusy);
+                    response.command_id = request.command.command_id().map(str::to_owned);
+                    return Ok(response);
+                }
+            }
+            return Err(terminal_backend_error("execute_before_refresh", &error));
+        }
         let result = self.commands(request.command);
+        if recovery_targeted && result.is_err() {
+            // A refused attempt on the authorized command also exhausts the
+            // process-local permit. Queries and unrelated refusals do not run it.
+            self.owner_recovery = None;
+        }
         // Workflow/contact commits advance the same encrypted joint selection.
         // Keep the genuine native view bound to that selected head before a
         // later signing/import job; this creates no new financial observation.
@@ -1431,7 +1998,17 @@ impl Backend for PndrOwnerBackend {
             .map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
         match result {
             Ok(response) => Ok(response),
-            Err(error) => Ok(RuntimeResponse::refused(code(&error))),
+            Err(error) => {
+                let response = RuntimeResponse::refused(code(&error));
+                #[cfg(test)]
+                if let Some(kind) = financial_kind {
+                    eprintln!(
+                        "PNDR_OWNER_FINANCIAL kind={kind} response={}",
+                        serde_json::json!({"status":response.status,"code":response.error_code})
+                    );
+                }
+                Ok(response)
+            }
         }
     }
     fn select_work(
@@ -1445,21 +2022,61 @@ impl Backend for PndrOwnerBackend {
             let Some(mut pending) = self.pending.take() else {
                 return Ok(None);
             };
-            let result = (|| -> Result<Option<PndrProofIntent>> {
+            // Taking consumes the process-local continuation even if any later
+            // preparation/preflight fails. The durable disposition stays spent.
+            let mut owner_recovery = if pending.phase == Phase::Begin {
+                self.owner_recovery.take()
+            } else {
+                None
+            };
+            let recovering = owner_recovery.is_some();
+            let result = (|| -> Result<Option<(PndrProofIntent, Instant)>> {
                 if matches!(pending.phase, Phase::Begin | Phase::ProofReady)
                     && self
                         .wallet
                         .pndr_owner_proof_dispatched(pending.operation.native_command)?
+                    && owner_recovery
+                        .as_ref()
+                        .is_none_or(|permit| !permit.matches(&pending.operation))
                 {
                     return Err(WalletError::RecoveryGuarded);
                 }
                 if pending.phase == Phase::Begin {
-                    match self.contact.begin_confirmed(
-                        &mut self.wallet,
-                        &mut self.view,
-                        &pending.operation,
-                        self.services.trusted_now()?,
-                    )? {
+                    let now = self.services.trusted_now()?;
+                    let begun = if let Some(approval) = pending.operation.supply() {
+                        let (recipients, sender) = self.contact.supply_policies(
+                            &mut self.wallet,
+                            &self.view,
+                            approval,
+                            now,
+                        )?;
+                        if let Some(permit) = owner_recovery.take() {
+                            self.wallet.pndr_resume_owner_authorized_supply(
+                                &mut self.view,
+                                &pending.operation,
+                                &recipients,
+                                &sender,
+                                now,
+                                permit,
+                            )?
+                        } else {
+                            self.wallet.pndr_begin_supply(
+                                &mut self.view,
+                                &pending.operation,
+                                &recipients,
+                                &sender,
+                                now,
+                            )?
+                        }
+                    } else {
+                        self.contact.begin_confirmed(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &pending.operation,
+                            now,
+                        )?
+                    };
+                    match begun {
                         PndrBegin::Proof(intent) => {
                             pending.intent = Some(intent);
                             pending.phase = Phase::ProofReady;
@@ -1491,8 +2108,12 @@ impl Backend for PndrOwnerBackend {
                     .store
                     .pndr_send_request(&pending.operation.native_command)?
                     .ok_or(WalletError::Artifact)?;
-                let mut valid_until = creation.recipient_until.min(creation.sender_until);
-                if pending.operation.quote.request_id.is_some() {
+                let mut valid_until = creation
+                    .legs
+                    .iter()
+                    .map(|l| l.recipient.until)
+                    .fold(creation.sender_until, u64::min);
+                if pending.operation.delivery().request_id.is_some() {
                     valid_until = valid_until.min(self.contact.accepted_request_expiry(
                         &mut self.wallet,
                         &pending.operation,
@@ -1504,7 +2125,8 @@ impl Backend for PndrOwnerBackend {
                     .filter(|seconds| *seconds > 0)
                     .ok_or(WalletError::RecoveryGuarded)?;
                 // Admission's exact quote remains immutable. Signing retains
-                // the configured proof cap and actual policy/request horizons.
+                // the configured proof cap, actual policy/request horizons and
+                // original caller's absolute parent. No boundary restarts it.
                 let deadline = checked_at
                     .checked_add(
                         self.config
@@ -1512,6 +2134,11 @@ impl Backend for PndrOwnerBackend {
                             .min(Duration::from_secs(creation_remaining)),
                     )
                     .ok_or(WalletError::Limit)?;
+                let deadline = checked_proof_deadline(
+                    deadline,
+                    self.config.observation_deadline,
+                    Instant::now(),
+                )?;
                 let intent = pending.intent.as_mut().ok_or(WalletError::Artifact)?;
                 self.wallet.pndr_prepare_current_proof(
                     &mut self.view,
@@ -1521,43 +2148,65 @@ impl Backend for PndrOwnerBackend {
                 )?;
                 // Persist before handing spending material to any worker. A
                 // lost result or crash after this boundary remains guarded.
-                self.wallet.pndr_mark_owner_proof_dispatch(
-                    pending.operation.command,
-                    pending.operation.native_command,
-                )?;
+                checked_proof_deadline(deadline, None, Instant::now())?;
+                if !recovering {
+                    self.wallet.pndr_mark_owner_proof_dispatch(
+                        pending.operation.command,
+                        pending.operation.native_command,
+                    )?;
+                } else if !self
+                    .wallet
+                    .pndr_owner_proof_dispatched(pending.operation.native_command)?
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
                 // The dispatch history is part of the selected financial
                 // archive; bind the observer to that commit before dispatch.
-                self.wallet.refresh_view(&mut self.view)?;
+                proof_stage("POST_DISPATCH_REFRESH", || {
+                    self.wallet.refresh_view(&mut self.view)
+                })?;
                 if self.services.bounded_capacity_failures() {
                     // Contact floors and dispatch history can select new bytes.
                     // Rebind actual usage/funding/workload to the final head
                     // before any proof worker receives spending material.
-                    let admitted = self.services.preflight_full_workflow(
-                        &mut self.wallet,
-                        pending.operation.native_command,
-                        self.services.send_publication_bound(),
-                    )?;
-                    if admitted.admitted_head
-                        != Some(
-                            self.wallet
-                                .store
-                                .joint_head()?
-                                .selection_hash()
-                                .map_err(|_| WalletError::History)?,
+                    let admitted = proof_stage("POST_DISPATCH_PREFLIGHT", || {
+                        self.services.preflight_full_workflow(
+                            &mut self.wallet,
+                            pending.operation.native_command,
+                            self.services.send_publication_bound(),
                         )
-                        || admitted.admission_commitment.is_none()
-                    {
-                        return Err(WalletError::RecoveryGuarded);
-                    }
+                    })?;
+                    proof_stage("POST_DISPATCH_HEAD", || {
+                        if admitted.admitted_head
+                            != Some(
+                                self.wallet
+                                    .store
+                                    .joint_head()?
+                                    .selection_hash()
+                                    .map_err(|_| WalletError::History)?,
+                            )
+                            || admitted.admission_commitment.is_none()
+                        {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                        Ok(())
+                    })?;
                 }
-                Ok(pending.intent.take())
+                Ok(pending.intent.take().map(|intent| (intent, deadline)))
             })();
             match result {
-                Ok(Some(intent)) => {
+                Ok(Some((intent, deadline))) => {
                     pending.phase = Phase::ProofFlight;
                     let id = pending.operation.native_command;
                     self.pending = Some(pending);
                     let ticket = self.ticket(id, pool).map_err(|_| ActorError::Backend)?;
+                    // Ticket persistence and final provider admission can be
+                    // slow. Recheck the unchanged deadline at the last owner
+                    // boundary; refusal keeps the durable dispatch history.
+                    proof_stage("WORKER_HANDOFF_DEADLINE", || {
+                        checked_proof_deadline(deadline, None, Instant::now())
+                    })
+                    .map_err(|error| terminal_backend_error("proof_handoff_deadline", &error))?;
                     Ok(Some(WorkJob::Proof {
                         ticket,
                         job: OwnerProofJob {
@@ -1781,8 +2430,7 @@ impl Backend for PndrOwnerBackend {
         }
     }
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
-        job.intent
-            .prove_current(&job.crypto)
+        proof_stage("WORKER", || job.intent.prove_current(&job.crypto))
             .map_err(|_| WorkerError::Failed)
     }
     fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError> {
@@ -2115,6 +2763,7 @@ impl Backend for PndrOwnerBackend {
         // Results arriving during pause remain bound and may be retained by the
         // actor. Stop invalidates tickets, preserving all durable locks/bytes.
         if reason == DeferReason::Stopping {
+            self.owner_recovery = None;
             self.inflight = None;
             let work = self.request_work.take();
             self.defer_request_work(work);

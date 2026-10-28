@@ -28,6 +28,8 @@ pub enum AuditError {
     Core(#[from] cec_core::Error),
     #[error(transparent)]
     Crypto(#[from] cec_crypto::CryptoError),
+    #[error(transparent)]
+    Ledger(#[from] cec_ledger::LedgerError),
 }
 
 #[derive(Serialize)]
@@ -87,6 +89,7 @@ pub fn audit_known_final_receipts(
     }
     let mut observed = BTreeMap::<Id, ReceiptAccounting>::new();
     let mut pending_nullifiers = BTreeSet::new();
+    let mut pending_authorities = BTreeSet::new();
     let mut pending_fees = 0u128;
     let mut pending_outputs = 0u64;
     let mut checkpointed = 0usize;
@@ -100,12 +103,7 @@ pub fn audit_known_final_receipts(
             ledger.descriptor().receipt_profile(),
         )?;
         // Certificate quorums never replace monetary or authorization checks.
-        let payment = crypto.verify_nam_payment(
-            receipt.payment,
-            ledger.descriptor().nam_context(),
-            ledger.descriptor().nam_artifacts(),
-            ledger.accepted_roots(),
-        )?;
+        let payment = ledger.verify_payment(crypto, receipt.payment)?;
         let id = *payment.tx_id();
         if let Some(previous) = observed.get_mut(&id) {
             previous.supplied_artifacts += 1;
@@ -122,6 +120,11 @@ pub fn audit_known_final_receipts(
             }
             checkpointed += 1;
         } else {
+            if cec_ledger::authority_claim(&payment)
+                .is_some_and(|claim| !pending_authorities.insert(claim))
+            {
+                return Err(AuditError::Conflict);
+            }
             for nf in payment.nullifiers() {
                 if ledger.spends().contains_key(nf) || !pending_nullifiers.insert(*nf) {
                     return Err(AuditError::Conflict);

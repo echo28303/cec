@@ -48,8 +48,8 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 hex.workspace = true
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 
 [dev-dependencies]
 cec-store = { path = "../cec-store", version = "=0.1.0" }
-ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["ed25519", "peerid", "rand"] }

@@ -1,6 +1,6 @@
-//! Current NAM contracts, curated registry reducer and initial allocation state.
+//! Current NAM monetary proofs, supply reducer and authenticated initialization.
 //! Parsing and authorization convey no monetary verification/ledger eligibility.
-//! No live runtime admission path exists.
+//! The common runtime joins checked effects; default network admission stays off.
 pub mod amount;
 mod circuit;
 #[cfg(test)]

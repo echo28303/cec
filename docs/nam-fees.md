@@ -39,6 +39,28 @@ have their separately authorized supply effects. Native protocol subsidy is not
 an ordinary fee-paying operation and cannot become a fee component merely
 because it has deterministic validation costs.
 
+The S08 current wire shapes retain zero offered fee for registration, mint and
+rotation. These are bounded development shapes, not permanent fee exemptions.
+Positive offers on those kinds require an atomic CEC-funding extension to the
+shared operation/proof/runtime contract in S10; an unrelated CEC payment or a
+conditional contribution cannot supply it. Burn supports a positive CEC offer:
+its joined proof conserves CEC inputs against CEC outputs plus that offer,
+separately from the named token's public retirement. A full token burn with no
+fee may have no outputs. Burn now requires the same current issuer sequence
+and final proof-bound issuer signature as mint and rotation, in addition to
+the real note spending proof.
+
+The maintained cryptographic entry uses one joined, fixed 3-input/7-output
+relation and one trusted verifier for transfer, contribution, mint and burn.
+Each such candidate therefore counts one instance of that same monetary proof
+class, including a no-input mint or no-output burn. A signature and canonical
+bytes still count on supply/control operations with fee0. This is finite
+development accounting, not calibration of the changed relation. The common evaluator counts the shared current-registry read/write and digest
+work with its checkpoint state work, plus the candidate-local asset query and
+real note/outcome effects. This describes required public work; fresh checks at
+separate enforcing boundaries remain necessary. Cryptographic verification
+alone enables no supply admission. Contribution and native-reward dispatch remain refused.
+
 The owner explicitly selected: **"Anyone can add to the fee to increase the
 total transaction fee, making it more attractive to validators"**. Therefore
 manual third-party contributions are unrestricted by any relationship to
@@ -286,7 +308,8 @@ enforcement of contribution funding ownership, or native payment. Existing S01
 fee variants remain constraint-only evidence; no fee-variant real proof is
 inferred. S04 owns production relations/artifacts; S05 owns ledger/core/state
 transitions; S06-S09 own current owner/private/recovery paths; S10 owns the
-full conditional fee and economics join. No live NAM admission is enabled.
+full conditional fee and economics join. Default NAM network admission remains
+disabled; the isolated checked development fixture is separately authorized.
 
 Simplification: one immutable offer, one fee module, one existing outbox and
 one conserved holding path; no separate fee wallet, extra spending signature,

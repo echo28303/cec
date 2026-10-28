@@ -293,6 +293,14 @@ impl VerifiedIncremental {
     pub fn network_descriptor(&self) -> &cec_ledger::descriptor::NetworkDescriptor {
         self.ledger.network_descriptor()
     }
+    /// Current authenticated supply/issuer state from this selected history.
+    /// Reading the immutable genesis registry would miss later authorization.
+    pub fn nam_registry(&self) -> Result<cec_nam::registry::Registry, ReplayError> {
+        self.check_current()?;
+        let registry = self.ledger.registry()?;
+        self.check_current()?;
+        Ok(registry)
+    }
     pub fn context(&self) -> Context {
         self.ledger.context()
     }

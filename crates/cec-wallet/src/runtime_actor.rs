@@ -27,7 +27,9 @@ const POLL: Duration = Duration::from_millis(5);
 
 #[cfg(test)]
 fn contact_trace_kind(command: &TypedRuntimeCommand) -> Option<&'static str> {
-    if std::env::var_os("CEC_NAM_S06_CONTACT_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+    if std::env::var_os("CEC_NAM_PAYMENTS_CONTACT_TRACE").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
         return None;
     }
     #[cfg(feature = "pndr-send-candidate")]
@@ -829,7 +831,7 @@ fn run<B: Backend>(
                             let delivered = message.reply.try_send(cached.response.clone()).is_ok();
                             #[cfg(test)]
                             if let Some(kind) = contact_trace {
-                                eprintln!("NAM_S06_CONTACT_TRACE stage=cache_delivery kind={kind} delivered={delivered} normal_commands={}", stats.normal_commands);
+                                eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=cache_delivery kind={kind} delivered={delivered} normal_commands={}", stats.normal_commands);
                             }
                             if delivered {
                                 late_observation = None;
@@ -841,14 +843,14 @@ fn run<B: Backend>(
                         late_observation = None;
                         #[cfg(test)]
                         let contact_started = contact_trace.map(|kind| {
-                            eprintln!("NAM_S06_CONTACT_TRACE stage=execute_begin kind={kind} normal_commands={}", stats.normal_commands);
+                            eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_begin kind={kind} normal_commands={}", stats.normal_commands);
                             std::time::Instant::now()
                         });
                         match safe_execute(&mut backend, command) {
                             Ok(response) => {
                                 #[cfg(test)]
                                 if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
-                                    eprintln!("NAM_S06_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status={} normal_commands={}", started.elapsed().as_millis(), contact_trace_status(response.status), stats.normal_commands);
+                                    eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status={} normal_commands={}", started.elapsed().as_millis(), contact_trace_status(response.status), stats.normal_commands);
                                 }
                                 if matches!(
                                     response.status,
@@ -864,7 +866,7 @@ fn run<B: Backend>(
                                 let delivery = message.reply.try_send(response);
                                 #[cfg(test)]
                                 if let Some(kind) = contact_trace {
-                                    eprintln!("NAM_S06_CONTACT_TRACE stage=reply kind={kind} delivered={} normal_commands={}", delivery.is_ok(), stats.normal_commands);
+                                    eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=reply kind={kind} delivered={} normal_commands={}", delivery.is_ok(), stats.normal_commands);
                                 }
                                 if let Err(TrySendError::Disconnected(response)) = delivery {
                                     if backend.retain_late_observations()
@@ -877,14 +879,14 @@ fn run<B: Backend>(
                                     }
                                     #[cfg(test)]
                                     if let Some(kind) = contact_trace {
-                                        eprintln!("NAM_S06_CONTACT_TRACE stage=late_capture kind={kind} captured={} normal_commands={}", late_observation.is_some(), stats.normal_commands);
+                                        eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=late_capture kind={kind} captured={} normal_commands={}", late_observation.is_some(), stats.normal_commands);
                                     }
                                 }
                             }
                             Err(error) => {
                                 #[cfg(test)]
                                 if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
-                                    eprintln!("NAM_S06_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status=actor_error normal_commands={}", started.elapsed().as_millis(), stats.normal_commands);
+                                    eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status=actor_error normal_commands={}", started.elapsed().as_millis(), stats.normal_commands);
                                 }
                                 reply(
                                     message,
@@ -1069,9 +1071,11 @@ fn run<B: Backend>(
     let joined = workers.stop_join();
     workers.stats(&mut stats);
     #[cfg(test)]
-    if std::env::var_os("CEC_NAM_S06_CONTACT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if std::env::var_os("CEC_NAM_PAYMENTS_CONTACT_TRACE").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
         eprintln!(
-            "NAM_S06_CONTACT_TRACE stage=stop normal_commands={}",
+            "NAM_PAYMENTS_CONTACT_TRACE stage=stop normal_commands={}",
             stats.normal_commands
         );
     }
@@ -1577,11 +1581,9 @@ mod late_read_tests {
     }
     #[cfg(feature = "pndr-send-candidate")]
     fn quote(command: &crate::pndr_api::Command, generation: u64) -> RuntimeResponse {
-        use crate::pndr_api::{Command, Quote, Response, ServiceAllowance};
+        use crate::pndr_api::{Command, Quote, QuoteLeg, Response, ServiceAllowance};
         let Command::Quote {
-            root_hex,
-            asset_hex,
-            amount,
+            legs,
             fee,
             memo,
             request_id,
@@ -1593,15 +1595,23 @@ mod late_read_tests {
         response.contact_payment = Some(Response::Quote {
             quote: Quote {
                 quote_id: "55".repeat(32),
-                root_hex: root_hex.clone(),
-                bundle_id_hex: "22".repeat(32),
-                policy_commitment_hex: "33".repeat(32),
+                legs: legs
+                    .iter()
+                    .cloned()
+                    .map(|payment| QuoteLeg {
+                        payment,
+                        bundle_id_hex: "22".repeat(32),
+                        policy_commitment_hex: "33".repeat(32),
+                        bundle_generation: 1,
+                    })
+                    .collect(),
+                sender_bundle_id_hex: "44".repeat(32),
+                sender_policy_commitment_hex: "aa".repeat(32),
+                sender_bundle_generation: 1,
                 network_hex: "66".repeat(32),
                 config_hex: "77".repeat(32),
                 profile_hex: "88".repeat(32),
                 genesis_hex: "99".repeat(32),
-                asset_hex: asset_hex.clone(),
-                amount: *amount,
                 fee: *fee,
                 memo: memo.clone(),
                 request_id: request_id.clone(),
@@ -1939,12 +1949,21 @@ mod late_read_tests {
         )
         .unwrap();
         let request = Command::Quote {
-            root_hex: "11".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 7,
+            legs: vec![
+                crate::pndr_api::PaymentLeg {
+                    root_hex: "11".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 7,
+                },
+                crate::pndr_api::PaymentLeg {
+                    root_hex: "22".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 9,
+                },
+            ],
             fee: 1,
             memo: "exact quote request".into(),
-            request_id: Some("aa".repeat(32)),
+            request_id: None,
         };
         let command = |operation| TypedRuntimeCommand::ContactPayment { operation };
         let late = || {
@@ -1989,32 +2008,39 @@ mod late_read_tests {
     fn late_quote_requires_full_request_and_exact_payload_and_never_confirm() {
         use crate::pndr_api::{Command, Response};
         let request = Command::Quote {
-            root_hex: "11".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 7,
+            legs: vec![
+                crate::pndr_api::PaymentLeg {
+                    root_hex: "11".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 7,
+                },
+                crate::pndr_api::PaymentLeg {
+                    root_hex: "22".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 9,
+                },
+            ],
             fee: 1,
             memo: "exact quote request".into(),
-            request_id: Some("aa".repeat(32)),
+            request_id: None,
         };
         let key =
             |operation| LateReadKey::command(&TypedRuntimeCommand::ContactPayment { operation });
         for field in 0..6 {
             let mut changed = request.clone();
             if let Command::Quote {
-                root_hex,
-                asset_hex,
-                amount,
+                legs,
                 fee,
                 memo,
                 request_id,
             } = &mut changed
             {
                 match field {
-                    0 => *root_hex = "44".repeat(32),
-                    1 => *amount += 1,
+                    0 => legs[1].root_hex = "44".repeat(32),
+                    1 => legs[1].amount += 1,
                     2 => *memo = "different quote request".into(),
-                    3 => *request_id = None,
-                    4 => *asset_hex = "bb".repeat(32),
+                    3 => *request_id = Some("aa".repeat(32)),
+                    4 => legs[1].asset_hex = "bb".repeat(32),
                     5 => *fee += 1,
                     _ => unreachable!(),
                 }
@@ -2348,9 +2374,12 @@ mod late_read_tests {
             command_id: Some(command.clone()),
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: Some("22".repeat(32)),
-            root_hex: "33".repeat(32),
-            asset_hex: "aa".repeat(32),
-            amount: 1,
+            supply: None,
+            legs: vec![PaymentLeg {
+                root_hex: "33".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: 1,
+            }],
             fee: Some(7),
             request_id: None,
             financial: FinancialState::VerifiedFinal,

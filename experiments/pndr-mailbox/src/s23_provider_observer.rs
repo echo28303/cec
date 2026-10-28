@@ -715,7 +715,7 @@ mod tests {
                     .cloned()
                     .collect(),
             }
-            .encode()
+            .encode(&pair)
             .unwrap()
         });
         Fixture {
@@ -766,7 +766,7 @@ mod tests {
         let mut raw = fields.body().unwrap();
         raw.extend(f.keys[domain].sign(&w::signature_message(&raw)).to_bytes());
         observation.snapshot = raw;
-        f.observations[domain] = observation.encode().unwrap();
+        f.observations[domain] = observation.encode(&f.config.pair).unwrap();
     }
     #[test]
     fn four_request_dispatch_keeps_immutable_evidence() {
@@ -894,7 +894,7 @@ mod tests {
                         let mut snapshot = fields.body().unwrap();
                         snapshot.extend(key.sign(&w::signature_message(&snapshot)).to_bytes());
                         observation.snapshot = snapshot;
-                        observation.encode().unwrap()
+                        observation.encode(&pair).unwrap()
                     };
                     stream
                         .write_all(&v::response(header.op, &header.query, Ok(body)))
@@ -1065,7 +1065,7 @@ mod tests {
         f.config.floors[0] = (1, f.records[0].identity());
         let mut o = v::Observation::parse(&f.observations[0], &f.config.pair).unwrap();
         o.records.remove(0);
-        f.observations[0] = o.encode().unwrap();
+        f.observations[0] = o.encode(&f.config.pair).unwrap();
         assert!(valid(&f).is_ok());
     }
     #[test]
@@ -1124,7 +1124,7 @@ mod tests {
         let mut f = fixture();
         let mut o = v::Observation::parse(&f.observations[0], &f.config.pair).unwrap();
         *o.snapshot.last_mut().unwrap() ^= 1;
-        f.observations[0] = o.encode().unwrap();
+        f.observations[0] = o.encode(&f.config.pair).unwrap();
         assert!(valid(&f).is_err());
     }
     #[test]
@@ -1139,7 +1139,7 @@ mod tests {
                 1 => f.config.floors[0] = (1, [99; 32]),
                 _ => o.records[0] = f.records[1].clone(),
             };
-            f.observations[0] = o.encode().unwrap();
+            f.observations[0] = o.encode(&f.config.pair).unwrap();
             assert!(valid(&f).is_err());
         }
     }

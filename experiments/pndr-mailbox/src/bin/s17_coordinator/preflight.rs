@@ -352,6 +352,19 @@ pub(super) fn completed_outputs(
     }
     Ok(())
 }
+pub(super) fn fresh_recipient_with_history(
+    prefix: &c::VerifiedCatalogPrefix,
+    digest: p::Id,
+    length: u32,
+) -> Result<()> {
+    let matches = prefix
+        .objects()
+        .iter()
+        .filter(|receipt| receipt.fields().digest == digest)
+        .collect::<Vec<_>>();
+    l::need(matches.len() == 1 && matches[0].fields().length == length)
+}
+
 pub(super) fn fresh_current_recipient(
     prefix: &c::VerifiedCatalogPrefix,
     digest: p::Id,
@@ -941,8 +954,8 @@ mod codec_projection_tests {
                 id,
                 right: if i < 3 { 1 } else { 2 },
                 max_object: cap.max_object() as u32,
-                max_bytes: 4u64 * 1024 * 1024 * 1024,
-                max_objects: 4096,
+                max_bytes: w::S28Local::NAMESPACE_BYTES,
+                max_objects: w::S28Local::NAMESPACE_OBJECTS,
                 generation: 1,
             })
             .collect::<Vec<_>>();
@@ -1008,8 +1021,8 @@ mod codec_projection_tests {
         let (funded, _, _) = provision(
             "valid",
             Limits {
-                objects: 4096,
-                bytes: 4u64 * 1024 * 1024 * 1024,
+                objects: w::S28Local::NAMESPACE_OBJECTS,
+                bytes: w::S28Local::NAMESPACE_BYTES,
             },
         )?;
         let root = parent.join("valid");
@@ -1217,13 +1230,13 @@ mod codec_projection_tests {
                         + policy.protected_members
                         + policy.completion_objects
                         - 1) as u32,
-                    bytes: 4u64 * 1024 * 1024 * 1024,
+                    bytes: w::S28Local::NAMESPACE_BYTES,
                 },
             ),
             (
                 "short-bytes",
                 Limits {
-                    objects: 4096,
+                    objects: w::S28Local::NAMESPACE_OBJECTS,
                     bytes: policy.stage_bytes + policy.protected_bytes + policy.completion_bytes
                         - 1,
                 },
@@ -1354,6 +1367,36 @@ mod codec_projection_tests {
         )?;
         stage.set("FRESH_MODE_REJECTS_COMPLETED_RECIPIENT");
         assert!(fresh_current_recipient(&complete, digests[0], bytes.len() as u32).is_err());
+        // A separately approved current operation may target this same funded
+        // receiving namespace. Existing notes neither replace its selected key
+        // nor require a new namespace or overwrite their earlier receipts.
+        stage.set("CURRENT_RECIPIENT_REUSES_AUTHENTICATED_HISTORY");
+        fresh_recipient_with_history(&complete, digests[0], bytes.len() as u32)?;
+        assert!(fresh_recipient_with_history(&complete, [99; 32], bytes.len() as u32).is_err());
+        assert!(
+            fresh_recipient_with_history(&complete, digests[0], bytes.len() as u32 + 1).is_err()
+        );
+        completed_outputs(
+            &complete,
+            &puts[0],
+            &digests[..2],
+            bytes.len() as u32,
+            100,
+            7300,
+            false,
+        )?;
+        assert!(
+            completed_outputs(
+                &complete,
+                &puts[0],
+                &digests[..2],
+                bytes.len() as u32,
+                100,
+                7300,
+                true
+            )
+            .is_err()
+        );
         stage.set("COMPLETED_TRIPLET_BINDING_AND_TERM_REFUSALS");
         let mut wrong = digests;
         wrong[1] = [99; 32];
@@ -1431,16 +1474,18 @@ mod codec_projection_tests {
     }
 
     #[test]
-    fn s28_local_complete_sixty_four_publication_envelope() -> Result<()> {
+    fn s28_local_complete_current_publication_envelope() -> Result<()> {
         let cap = w::Capacity::S28LocalV1;
         let archive = archive_lengths_for_capacity(w::S28Local::SEALED_ARCHIVE_BYTES as u32, cap)?;
-        assert_eq!(archive.len(), 37);
-        assert_eq!(archive.chunks(8).count(), 5);
-        let members = 64 * (archive.len() + 1) + 4;
-        let sets = 64 * (archive.chunks(8).count() + 1) + 2;
-        assert_eq!((members, sets), (2436, 386));
+        assert_eq!(archive.len(), 15);
+        assert_eq!(archive.chunks(8).count(), 2);
+        let publications = w::S28Local::MAX_PUBLICATIONS;
+        let members = publications * (archive.len() + 1) + 4;
+        let sets = publications * (archive.chunks(8).count() + 1) + 2;
+        assert_eq!((members, sets), (5636, 1058));
         assert!(members <= cap.max_members() && sets <= cap.max_sets());
-        let bytes = 64 * (w::S28Local::SEALED_ARCHIVE_BYTES + 5623 + control_bytes(cap))
+        let bytes = publications as u64
+            * (w::S28Local::SEALED_ARCHIVE_BYTES + 5623 + control_bytes(cap))
             + control_bytes(cap)
             + 3 * 65536;
         assert!(bytes <= w::S28Local::PROTECTED_BYTES);

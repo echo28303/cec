@@ -44,6 +44,7 @@ pub struct StateSummary {
     pub state_hash: Id,
     pub issued: u128,
     pub genesis_rights_digest: Id,
+    pub registry_digest: Id,
     pub fees: u128,
     pub fee_digest: Id,
     pub spent_count: u64,
@@ -58,6 +59,9 @@ pub struct StateSummary {
 /// Absence is authenticated by the selected complete index. Missing/corrupt
 /// pages return errors; implementations must never turn them into absent rows.
 pub trait StateView {
+    fn registry(&mut self) -> Result<cec_nam::registry::Registry> {
+        Err(LedgerError::PublicStateCorrupt)
+    }
     fn genesis_hash(&self) -> Id {
         [0; 32]
     }
@@ -95,6 +99,9 @@ pub(crate) struct MemoryView<'a> {
     pub ledger: &'a Ledger,
 }
 impl StateView for MemoryView<'_> {
+    fn registry(&mut self) -> Result<cec_nam::registry::Registry> {
+        Ok(self.ledger.registry().clone())
+    }
     fn genesis_hash(&self) -> Id {
         self.ledger.genesis_hash()
     }
@@ -120,6 +127,11 @@ impl StateView for MemoryView<'_> {
             state_hash: l.state_hash(),
             issued: l.issued(),
             genesis_rights_digest: l.genesis_rights_digest(),
+            registry_digest: l
+                .registry()
+                .digest()
+                .map_err(LedgerError::Nam)
+                .expect("validated registry"),
             fees: l.fees(),
             fee_digest: l.fee_digest(),
             spent_count: l.spends().len() as u64,
@@ -223,6 +235,7 @@ impl CheckedEntry {
 }
 #[derive(Default)]
 pub struct Overlay {
+    pub(crate) registry: Option<cec_nam::registry::Registry>,
     pub(crate) swaps: BTreeMap<Id, crate::SwapRecord>,
     pub(crate) commitments: Vec<Id>,
     pub(crate) payments: Vec<VerifiedPayment>,
@@ -322,16 +335,25 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     }
     fn verify(&mut self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
         let candidate = cec_nam::operation::Candidate::decode(raw).map_err(LedgerError::Nam)?;
-        if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer) {
+        if !matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::Transfer
+                | cec_nam::operation::Kind::Register { .. }
+                | cec_nam::operation::Kind::Mint { .. }
+                | cec_nam::operation::Kind::Burn { .. }
+                | cec_nam::operation::Kind::Rotate { .. }
+        ) {
             return Err(LedgerError::UnsupportedKind);
         }
         let root = candidate.body.root.bytes();
         let present = self.view.accepted_root(&root)?;
-        Ok(crypto.verify_nam_payment(
+        let registry = self.view.registry()?;
+        Ok(crypto.verify_nam_operation(
             raw,
             self.descriptor.nam_context(),
             self.descriptor.nam_artifacts(),
             &PreloadedRoot { root, present },
+            &registry,
         )?)
     }
     pub(crate) fn unspent(&mut self, payment: &VerifiedPayment) -> Result<bool> {
@@ -692,7 +714,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut resources = cec_nam::fees::ResourceUsage {
             public_bytes: 4, // Canonical checkpoint list count; entries include their own frames.
             decode_items: 1,
-            state_queries: 4,
+            state_queries: 6, // Shared registry read plus authenticated registry write/digest.
             ..Default::default()
         };
         let mut offered = 0u128;
@@ -716,9 +738,25 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             let checked = check(self, i, entry)?;
             // Immutable checked evidence never substitutes for mutable eligibility.
             for p in checked.payments() {
-                if p.nam().is_none() || !self.view.accepted_root(p.anchor())? || !self.unspent(p)? {
+                let candidate = p.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
+                let control = matches!(
+                    candidate.body.kind,
+                    cec_nam::operation::Kind::Register { .. }
+                        | cec_nam::operation::Kind::Rotate { .. }
+                );
+                if (!control && !self.view.accepted_root(p.anchor())?) || !self.unspent(p)? {
                     return Err(LedgerError::Spent);
                 }
+                if effects.registry.is_none() {
+                    effects.registry = Some(self.view.registry()?);
+                }
+                let registry = effects
+                    .registry
+                    .as_mut()
+                    .ok_or(LedgerError::PublicStateCorrupt)?;
+                registry
+                    .apply(candidate, p.nam())
+                    .map_err(LedgerError::Nam)?;
                 for nf in p.nullifiers() {
                     if self.view.sealed_by(nf)?.is_some() || effects.sealed.contains_key(nf) {
                         return Err(LedgerError::Spent);
@@ -1131,6 +1169,7 @@ pub(crate) fn canonical_state_hash(
         &spent_count,
         issued.as_bytes(),
         &base.genesis_rights_digest,
+        &base.registry_digest,
         &history,
     ];
     if recovery_v2 {

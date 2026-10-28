@@ -298,6 +298,41 @@ class CpuEnvelope(unittest.TestCase):
                         lab.Run.enforce_workload_envelope(run)
                 apply.assert_not_called()
 
+    def test_start_verifies_preconfined_children_and_still_refuses_late_narrowing(self):
+        lab = load_script('cec-lab')
+        class BoundaryReached(Exception):
+            pass
+        for current_width in (30,32):
+            run = mock.Mock(manifest=dict(immutable_files_sha256={
+                'cpu-envelope.json':'a','resource-policy.json':'b'}),path=Path(self.temp.name))
+            run._context = None
+            run.lock.return_value = contextlib.nullcontext()
+            run.processes.return_value = []
+            run.enforce_workload_envelope.side_effect = lambda: lab.Run.enforce_workload_envelope(run)
+            run._prepare_s28_node.side_effect = BoundaryReached('verified before native preparation')
+            with self.subTest(current_width=current_width), \
+                 mock.patch.object(lab,'read_json',side_effect=[self.envelope,self.snapshot]), \
+                 mock.patch.object(lab,'_complete_root_cpus',return_value=list(range(32))), \
+                 mock.patch.object(lab,'envelope_task_identity',return_value=('1',os.getpid(),1,1)), \
+                 mock.patch.object(lab.Path,'iterdir',side_effect=[[Path('/proc/self/task/123')],[Path('/proc/456/task/456')]]), \
+                 mock.patch.object(lab.Path,'read_text',return_value='456'), \
+                 mock.patch.object(lab.os,'sched_getaffinity',side_effect=lambda pid:set(range(current_width if pid==0 else 30))) as masks, \
+                 mock.patch.object(lab.os,'sched_setaffinity') as mutate, \
+                 mock.patch.object(lab,'apply_cpu_envelope',wraps=lab.apply_cpu_envelope) as apply:
+                if current_width == 30:
+                    with self.assertRaises(BoundaryReached):
+                        lab.Run.start(run)
+                    self.assertIn(mock.call(456),masks.call_args_list)
+                    apply.assert_not_called()
+                else:
+                    with self.assertRaisesRegex(lab.LabError,'LATE_LAUNCH_BOUNDARY'):
+                        lab.Run.start(run)
+                    apply.assert_called_once_with(self.envelope,self.snapshot)
+                    run._prepare_s28_node.assert_not_called()
+                mutate.assert_not_called()
+                run.enforce_workload_envelope.assert_called_once_with()
+                run.spawn.assert_not_called()
+
     def test_frozen_scenario_dispatch_refuses_before_child_launch(self):
         lab = load_script('cec-lab')
         run = mock.Mock(manifest=dict(binaries=dict(scenario={})))

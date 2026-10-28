@@ -98,14 +98,13 @@ fn remaining(deadline: Instant) -> std::io::Result<Duration> {
 }
 
 fn s28_request_budget(op: u8) -> Duration {
-    // Unscoped publication reads the complete finite retained workload. Keep
-    // every explicitly parented caller's original 120s admission unchanged.
-    // This reply watchdog extends no service lifetime or financial validity.
-    Duration::from_secs(if op == 3 && current_request_deadline().is_none() {
-        600
-    } else {
-        120
-    })
+    // Publication and ESCAPE's fresh complete coverage check have the same
+    // finite workload under a history/release scope.
+    // A scope may restrict admission; it must not silently replace this reply
+    // budget with a shorter watchdog. admitted_deadline still requires the
+    // whole operation to fit the original parent before any dispatch.
+    // This extends no parent, service lifetime or financial validity.
+    Duration::from_secs(if matches!(op, 3 | 17) { 600 } else { 120 })
 }
 
 fn admitted_deadline(budget: Duration) -> Result<Instant> {
@@ -240,10 +239,9 @@ fn connect_selected(endpoint: &Path) -> Result<UnixStream> {
         #[link_name = "connect"]
         fn connect_socket(fd: i32, address: *const Address, length: u32) -> i32;
     }
-    let bytes = endpoint.as_os_str().as_bytes();
-    if bytes.len() >= 108 || bytes.contains(&0) {
-        return Err(Error::Permissions);
-    }
+    let (selected, before) = checked_endpoint(endpoint)?;
+    selected.check_current().map_err(|_| Error::Permissions)?;
+    let bytes = selected.kernel_path().as_os_str().as_bytes();
     // SAFETY: AF_UNIX, SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC on Linux.
     let raw = unsafe { socket(1, 1 | 0o4000 | 0o2000000, 0) };
     if raw < 0 {
@@ -261,18 +259,64 @@ fn connect_selected(endpoint: &Path) -> Result<UnixStream> {
         return Err(Error::Unavailable);
     }
     let stream = UnixStream::from(owned);
+    selected.check_current().map_err(|_| Error::Permissions)?;
+    let (_, after) = checked_endpoint(endpoint)?;
+    check_endpoint_identity(&before, &after)?;
+    check_owner_peer(&stream, before.uid())?;
     stream.set_nonblocking(false).map_err(|_| Error::Io)?;
+    selected.check_current().map_err(|_| Error::Permissions)?;
     Ok(stream)
 }
 #[cfg(not(target_os = "linux"))]
 fn connect_selected(_: &Path) -> Result<UnixStream> {
     Err(Error::Unavailable)
 }
+#[cfg(target_os = "linux")]
+fn check_owner_peer(stream: &UnixStream, owner: u32) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Credentials {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    unsafe extern "C" {
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            name: i32,
+            value: *mut core::ffi::c_void,
+            length: *mut u32,
+        ) -> i32;
+    }
+    let mut credentials = Credentials {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<Credentials>() as u32;
+    // Linux SOL_SOCKET/SO_PEERCRED. All pointers name live correctly sized data.
+    if unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            1,
+            17,
+            (&mut credentials as *mut Credentials).cast(),
+            &mut length,
+        )
+    } != 0
+        || length as usize != std::mem::size_of::<Credentials>()
+        || credentials.pid <= 0
+        || credentials.uid != owner
+    {
+        return Err(Error::Permissions);
+    }
+    Ok(())
+}
 /// Connect to an explicitly selected owner-local socket without waiting for a
 /// full backlog. Validates the same owner/path permissions as UnixTransport.
 /// Success grants no application identity, delivery, or retry authority.
 pub fn connect_owner_nonblocking(endpoint: &Path) -> Result<UnixStream> {
-    validate_endpoint(endpoint)?;
     connect_selected(endpoint)
 }
 /// Owner startup selects the reviewed archive codec together with the pinned
@@ -383,7 +427,7 @@ impl UnixTransport {
             let deadline = admitted_deadline(budget)?;
             return selected_exchange(stream, op, body, deadline);
         }
-        let mut stream = UnixStream::connect(&self.endpoint).map_err(|_| Error::Unavailable)?;
+        let mut stream = connect_owner_nonblocking(&self.endpoint)?;
         stream
             .set_read_timeout(Some(Duration::from_secs(600)))
             .map_err(|_| Error::Io)?;
@@ -506,28 +550,12 @@ impl Transport for UnixTransport {
             Ok(v) => v,
             Err(e) => return [Err(e), Err(e)],
         };
-        let mut reader = Reader::new(&raw);
-        let result = (|| -> Result<[Result<Observation>; 2]> {
-            let mut one = || -> Result<Result<Observation>> {
-                let status = reader.byte()?;
-                let blob = reader.blob(MAX_RESPONSE)?;
-                if status != 0 {
-                    if !blob.is_empty() {
-                        return Err(Error::Protocol);
-                    }
-                    return Ok(Err(status_error(status)?));
-                }
-                Ok(Ok(observation(blob, self.capacity)?))
-            };
-            let outcomes = [one()?, one()?];
-            reader.end()?;
-            Ok(outcomes)
-        })();
-        match result {
+        match observations(&raw, self.capacity) {
             Ok(v) => v,
             Err(e) => [Err(e), Err(e)],
         }
     }
+
     fn current_publication(&self) -> Result<Publication> {
         publication(&self.request(2, &[])?, self.capacity)
     }
@@ -603,15 +631,40 @@ fn status_result(status: u8) -> Result<()> {
         Err(status_error(status)?)
     }
 }
+fn observations(raw: &[u8], capacity: Capacity) -> Result<[Result<Observation>; 2]> {
+    let mut reader = Reader::new(raw);
+    let mut one = || -> Result<Result<Observation>> {
+        let status = reader.byte()?;
+        // Each provider reply uses the authenticated original pair's envelope,
+        // including a complete current S28 suffix larger than the legacy 64KiB.
+        let blob = reader.blob(capacity.max_body())?;
+        if status != 0 {
+            if !blob.is_empty() {
+                return Err(Error::Protocol);
+            }
+            return Ok(Err(status_error(status)?));
+        }
+        Ok(Ok(observation(blob, capacity)?))
+    };
+    let outcomes = [one()?, one()?];
+    reader.end()?;
+    Ok(outcomes)
+}
+
 fn observation(raw: &[u8], capacity: Capacity) -> Result<Observation> {
+    if raw.len() > capacity.max_body() {
+        return Err(Error::Protocol);
+    }
     let mut r = Reader::new(raw);
     let snapshot = r.blob(1024)?.to_vec();
-    let n = r.byte()? as usize;
-    let maximum = if capacity == Capacity::S28LocalV1 {
-        capacity.max_transactions() * 3
+    let n = if capacity == Capacity::S28LocalV1 {
+        usize::from(u16::from_be_bytes(
+            r.take(2)?.try_into().map_err(|_| Error::Protocol)?,
+        ))
     } else {
-        48
+        usize::from(r.byte()?)
     };
+    let maximum = capacity.max_transactions() * 3;
     if n > maximum {
         return Err(Error::Protocol);
     }
@@ -628,11 +681,15 @@ mod observation_tests {
 
     // Framing DATA only. Authority separately verifies the challenged signed
     // snapshot and every contiguous record against authenticated enrollment.
-    fn suffix_frame(count: u8) -> Vec<u8> {
+    fn suffix_frame(count: u16, capacity: Capacity) -> Vec<u8> {
         let mut raw = Vec::new();
         raw.extend(1u32.to_be_bytes());
         raw.push(1);
-        raw.push(count);
+        if capacity == Capacity::S28LocalV1 {
+            raw.extend(count.to_be_bytes());
+        } else {
+            raw.push(u8::try_from(count).unwrap());
+        }
         for _ in 0..count {
             raw.extend(1u32.to_be_bytes());
             raw.push(2);
@@ -642,23 +699,74 @@ mod observation_tests {
 
     #[test]
     fn s28_complete_suffix_uses_authenticated_capacity_and_preserves_old_bound() {
-        let actual_prefix = suffix_frame(69);
-        assert_eq!(
-            observation(&actual_prefix, Capacity::S28LocalV1)
-                .unwrap()
-                .suffix
-                .len(),
-            69
-        );
-        for old in [Capacity::Legacy, Capacity::S18LabV1] {
-            assert!(observation(&suffix_frame(48), old).is_ok());
-            assert!(observation(&actual_prefix, old).is_err());
+        let current = Capacity::S28LocalV1;
+        for count in [69, 132, 256, (current.max_transactions() * 3) as u16] {
+            let frame = suffix_frame(count, current);
+            assert_eq!(
+                observation(&frame, current).unwrap().suffix.len(),
+                usize::from(count)
+            );
+            for old in [Capacity::Legacy, Capacity::S18LabV1] {
+                assert!(observation(&frame, old).is_err());
+            }
         }
-        assert!(observation(&suffix_frame(192), Capacity::S28LocalV1).is_ok());
-        assert!(observation(&suffix_frame(193), Capacity::S28LocalV1).is_err());
-        let mut trailing = actual_prefix;
+        for old in [Capacity::Legacy, Capacity::S18LabV1] {
+            let frame = suffix_frame(48, old);
+            assert!(observation(&frame, old).is_ok());
+            assert!(observation(&frame, current).is_err());
+            assert!(observation(&suffix_frame(49, old), old).is_err());
+        }
+        let excessive = u16::try_from(current.max_transactions() * 3 + 1).unwrap();
+        assert!(observation(&suffix_frame(excessive, current), current).is_err());
+        let mut trailing = suffix_frame(69, current);
         trailing.push(0);
-        assert!(observation(&trailing, Capacity::S28LocalV1).is_err());
+        assert!(observation(&trailing, current).is_err());
+        assert!(observation(&vec![0; current.max_body() + 1], current).is_err());
+    }
+
+    #[test]
+    fn s28_outer_observation_reply_accepts_authenticated_suffix_beyond_64kib() {
+        let capacity = Capacity::S28LocalV1;
+        let count = 270u16;
+        let mut provider = Vec::new();
+        provider.extend(315u32.to_be_bytes());
+        provider.extend([1; 315]);
+        provider.extend(count.to_be_bytes());
+        for _ in 0..count {
+            provider.extend(243u32.to_be_bytes());
+            provider.extend([2; 243]);
+        }
+        assert!(provider.len() > MAX_RESPONSE);
+        assert!(provider.len() <= capacity.max_body());
+        let mut outer = Vec::new();
+        for _ in 0..2 {
+            outer.push(0);
+            outer.extend(u32::try_from(provider.len()).unwrap().to_be_bytes());
+            outer.extend(&provider);
+        }
+        // This is the exact two-provider wrapper decoded by Transport::observe.
+        // Framing DATA only: Authority authenticates snapshot/record signatures.
+        let decoded = observations(&outer, capacity).unwrap();
+        for provider in decoded {
+            let provider = provider.unwrap();
+            assert_eq!(provider.snapshot, [1; 315]);
+            assert_eq!(provider.suffix.len(), usize::from(count));
+            assert!(provider.suffix.iter().all(|record| record == &[2; 243]));
+        }
+        for old in [Capacity::Legacy, Capacity::S18LabV1] {
+            assert!(observations(&outer, old).is_err());
+        }
+        let mut trailing = outer.clone();
+        trailing.push(0);
+        assert!(observations(&trailing, capacity).is_err());
+        assert!(observations(&outer[..outer.len() - 1], capacity).is_err());
+        let mut excessive = vec![0];
+        excessive.extend(
+            u32::try_from(capacity.max_body() + 1)
+                .unwrap()
+                .to_be_bytes(),
+        );
+        assert!(observations(&excessive, capacity).is_err());
     }
 }
 /// Decode bounded publication DATA; callers must authenticate all five records.
@@ -705,11 +813,12 @@ impl<'a> Reader<'a> {
         }
     }
 }
-fn validate_endpoint(path: &Path) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    if !path.is_absolute() || path.as_os_str().as_bytes().len() > 100 {
-        return Err(Error::Permissions);
-    }
+#[cfg(target_os = "linux")]
+fn checked_endpoint(
+    path: &Path,
+) -> Result<(cec_core::local_socket::PinnedSocketPath, fs::Metadata)> {
+    let selected =
+        cec_core::local_socket::PinnedSocketPath::new(path).map_err(|_| Error::Permissions)?;
     let owner = fs::metadata("/proc/self").map_err(|_| Error::Io)?.uid();
     let metadata = fs::symlink_metadata(path).map_err(|_| Error::Unavailable)?;
     let parent = path.parent().ok_or(Error::Permissions)?;
@@ -726,7 +835,25 @@ fn validate_endpoint(path: &Path) -> Result<()> {
     if parent.canonicalize().map_err(|_| Error::Io)? != parent {
         return Err(Error::Permissions);
     }
-    Ok(())
+    selected.check_current().map_err(|_| Error::Permissions)?;
+    Ok((selected, metadata))
+}
+#[cfg(target_os = "linux")]
+fn validate_endpoint(path: &Path) -> Result<()> {
+    checked_endpoint(path).map(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn validate_endpoint(_: &Path) -> Result<()> {
+    Err(Error::Unavailable)
+}
+#[cfg(target_os = "linux")]
+fn check_endpoint_identity(before: &fs::Metadata, after: &fs::Metadata) -> Result<()> {
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        Err(Error::Permissions)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -748,6 +875,51 @@ mod tests {
             let _ = fs::remove_file(self.0.join("c.sock"));
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn long_logical_endpoint_connect_keeps_peer_and_inode_guards() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "pndr-long-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            "x".repeat(105)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scratch = Scratch(root);
+        let endpoint = scratch.0.join("c.sock");
+        assert!(endpoint.as_os_str().as_encoded_bytes().len() > 108);
+        let selected = cec_core::local_socket::PinnedSocketPath::new(&endpoint).unwrap();
+        let listener = UnixListener::bind(selected.kernel_path()).unwrap();
+        selected.check_current().unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::symlink_metadata(&endpoint).unwrap();
+        let mut client = connect_owner_nonblocking(&endpoint).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        check_owner_peer(&client, before.uid()).unwrap();
+        assert_eq!(
+            check_owner_peer(&client, before.uid().wrapping_add(1)),
+            Err(Error::Permissions)
+        );
+        client.write_all(b"x").unwrap();
+        let mut actual = [0];
+        server.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, [b'x']);
+        fs::remove_file(&endpoint).unwrap();
+        let replacement = UnixListener::bind(selected.kernel_path()).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, after) = checked_endpoint(&endpoint).unwrap();
+        assert_eq!(
+            check_endpoint_identity(&before, &after),
+            Err(Error::Permissions)
+        );
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(matches!(
+            connect_owner_nonblocking(&endpoint),
+            Err(Error::Permissions)
+        ));
+        drop(replacement);
     }
 
     #[test]
@@ -1108,39 +1280,48 @@ mod tests {
         }
     }
     #[test]
-    fn s28_unscoped_publication_budget_preserves_explicit_parent_allowance() {
+    fn s28_full_workload_budgets_require_full_fit_in_original_parent() {
         assert!(current_request_deadline().is_none());
-        let budget = s28_request_budget(3);
-        assert_eq!(budget, Duration::from_secs(600));
         for op in 0..=u8::MAX {
-            if op != 3 {
+            if !matches!(op, 3 | 17) {
                 assert_eq!(s28_request_budget(op), Duration::from_secs(120));
             }
         }
-        let now = Instant::now();
-        {
-            let _short = request_deadline_scope(now + Duration::from_secs(119));
-            assert_eq!(s28_request_budget(3), Duration::from_secs(120));
-            assert_eq!(
-                admitted_deadline(s28_request_budget(3)),
-                Err(Error::Unavailable)
-            );
+        for op in [3, 17] {
+            let budget = s28_request_budget(op);
+            assert_eq!(budget, Duration::from_secs(600));
+            let now = Instant::now();
+            {
+                let _short = request_deadline_scope(now + Duration::from_secs(119));
+                assert_eq!(
+                    admitted_deadline(s28_request_budget(op)),
+                    Err(Error::Unavailable)
+                );
+            }
+            {
+                let _parent = request_deadline_scope(now + Duration::from_secs(121));
+                assert_eq!(
+                    admitted_deadline(s28_request_budget(op)),
+                    Err(Error::Unavailable)
+                );
+                assert!(admitted_deadline(s28_request_budget(24)).is_ok());
+            }
+            {
+                let parent = now + Duration::from_secs(601);
+                let _parent = request_deadline_scope(parent);
+                assert!(admitted_deadline(s28_request_budget(op)).unwrap() <= parent);
+                let short = now + Duration::from_secs(119);
+                let _short = request_deadline_scope(short);
+                let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
+                assert_eq!(current_request_deadline(), Some(short));
+                assert_eq!(
+                    admitted_deadline(s28_request_budget(op)),
+                    Err(Error::Unavailable)
+                );
+            }
+            assert!(current_request_deadline().is_none());
+            assert_eq!(s28_request_budget(op), budget);
         }
-        {
-            let _parent = request_deadline_scope(now + Duration::from_secs(121));
-            assert_eq!(s28_request_budget(3), Duration::from_secs(120));
-            assert!(admitted_deadline(s28_request_budget(3)).is_ok());
-            let short = now + Duration::from_secs(119);
-            let _short = request_deadline_scope(short);
-            let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
-            assert_eq!(current_request_deadline(), Some(short));
-            assert_eq!(
-                admitted_deadline(s28_request_budget(3)),
-                Err(Error::Unavailable)
-            );
-        }
-        assert!(current_request_deadline().is_none());
-        assert_eq!(s28_request_budget(3), budget);
     }
     #[test]
     fn s23_retained_financial_budget_is_exact_and_requires_full_parent() {
@@ -1264,6 +1445,7 @@ mod tests {
         let scratch = Scratch(root);
         let endpoint = scratch.0.join("c.sock");
         let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
         use std::os::fd::AsRawFd;
         unsafe extern "C" {
             #[link_name = "listen"]

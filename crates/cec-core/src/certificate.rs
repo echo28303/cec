@@ -388,7 +388,14 @@ impl<'a> Receipt<'a> {
             ReceiptProfile::Nam => {
                 let candidate =
                     cec_nam::operation::Candidate::decode(payment).map_err(|_| Error::Malformed)?;
-                if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer) {
+                if !matches!(
+                    candidate.body.kind,
+                    cec_nam::operation::Kind::Transfer
+                        | cec_nam::operation::Kind::Register { .. }
+                        | cec_nam::operation::Kind::Mint { .. }
+                        | cec_nam::operation::Kind::Burn { .. }
+                        | cec_nam::operation::Kind::Rotate { .. }
+                ) {
                     return Err(Error::InvalidState);
                 }
                 if candidate.body.context.proof != context.profile {
@@ -466,7 +473,14 @@ impl<'a> Receipt<'a> {
         if profile == ReceiptProfile::Nam {
             let candidate =
                 cec_nam::operation::Candidate::decode(payment).map_err(|_| Error::Malformed)?;
-            if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer) {
+            if !matches!(
+                candidate.body.kind,
+                cec_nam::operation::Kind::Transfer
+                    | cec_nam::operation::Kind::Register { .. }
+                    | cec_nam::operation::Kind::Mint { .. }
+                    | cec_nam::operation::Kind::Burn { .. }
+                    | cec_nam::operation::Kind::Rotate { .. }
+            ) {
                 return Err(Error::InvalidState);
             }
             let id = candidate.identity().map_err(|_| Error::Malformed)?;

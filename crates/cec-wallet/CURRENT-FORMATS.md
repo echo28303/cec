@@ -2,14 +2,42 @@
 
 Current checkpoint operations use only CECCHK1 binary responses with original
 native files and mandatory committed replay metadata. Current payment rows use
-only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v2`, without a
+only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v3`, without a
 cutoff or layout policy. JSON checkpoint clients, JSON payment rows and paged
 pre-NAM descriptors are unsupported and never converted or reset. See the
 [current API/storage contract](../../docs/current-data-formats.md) for exact
 bounds, ingress checks and current-format reconstruction requirements.
-Current genesis uses `NAMI2`; guarded writer state uses `CEC-STORE-NAM-3`.
-Paged heads include authenticated protected-rights bytes/digest. See the
+Current genesis uses `NAMI2`; guarded writer state uses `CEC-STORE-NAM-4`.
+Paged heads include authenticated protected-rights bytes/digest and mandatory
+current `NAM-LIVE1` registry bytes/digest. Earlier NAM paged/store generations
+refuse without conversion or reset. Purpose-specific issuer/admission secrets
+and exact pending supply commands remain in the encrypted private index; public
+replay does not reconstruct signing permission. Durable workflow intent is
+explicitly Payment or Supply; send requests retain the exact supply approval
+without a predecessor default. Protection identities bind each real output
+index, scope and frame digest, including legitimate sender-only/zero-output
+operations. The prospectively selected local capacity identity and all signed
+grants must match the current compiled worker/provider set. See the
 [DPoS initialization contract](../../docs/dpos-initialization.md).
+
+Current S28-capacity provider observations use a checked big-endian u16 suffix
+count and the enrolled capacity's existing 2 MiB transport bound, including
+nested coordinator replies. The maximum is three signed records per admitted
+publication (1,056 records for the current 352-publication capacity). The
+snapshot and individual record signatures keep their existing exact bytes.
+Capacity comes from the authenticated original pair, never snapshot magic or
+wire negotiation; the displaced S28 u8 envelope is unsupported. This changes
+only unsigned in-flight framing, without converting retained provider stores,
+private wallet history, grants or signed publication records. Refresh both the
+provider/coordinator and wallet observation caller together.
+
+Current financial workflow archives also retain an explicit consumed
+owner-authorized recovery disposition when that separate decision applies.
+The existing workflow auditor validates its exact preparation/evidence binding
+both locally and at the offline archive/import boundary. Use a matched current
+auditor for such an archive; older software cannot establish this new record's
+invariants. There is no conversion, dispatch deletion or restored signing permit
+from that retained record. Preserve original compatible software and evidence.
 
 Experimental replacements remove obsolete code and migrate current callers
 together, without backward compatibility unless the user explicitly requests
@@ -60,10 +88,21 @@ compiled `cec-nam` proof artifacts. Retained swap/recovery consumers of upstream
 `orchard` do not confer current ordinary-payment acceptance. Current signed
 receiving bundles use owner32/grammar2, payment requests bind asset32/grammar2,
 and one `PNDRNAME` padded final envelope replaces paired note/reference formats.
-The owner runtime configuration schema is `cec-pndr-owner-runtime-v2` and requires
-current initialization trust and proof material. Client note/fee values use
+The owner runtime configuration schema is `cec-pndr-owner-runtime-v3` and requires
+current initialization trust and proof material. Payment quotes, confirmations
+and activity use one bounded ordered leg collection; outgoing service routes are
+independently pinned by recovery locator in `services.recipients`. The singular
+payment DTO and scalar recipient service configuration are unsupported. Retained
+output records bind their exact approved leg, or explicit internal change role.
+Client note/fee values use
 canonical decimal atomic strings; the retained internal values remain checked
 integers. Unsupported predecessor inputs fail without conversion or reset.
+
+Retained send-request and outbox JSON encode opaque native byte fields directly
+as canonical base64 strings. Numeric-array predecessors refuse; native signed,
+proof and envelope bytes are unchanged. This avoids expanding the same bytes
+twice inside encrypted index records without increasing storage limits.
+Individual durable delivery-frame rows retain their existing representation.
 
 The explicitly selected local PNDR feature admits fresh four- and nine-member
 configurations through the same checked descriptor/genesis/authorization path.

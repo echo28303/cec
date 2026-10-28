@@ -60,11 +60,13 @@ fn reachable_v1_two_publish_two_recover_split_stays_stalled_after_healing_and_re
         tx: [91; 32],
         nullifiers: vec![[101; 32], [102; 32]],
         output_count: 2,
+        authority: None,
     };
     let recovery = PaymentFacts {
         tx: [92; 32],
         nullifiers: original.nullifiers.clone(),
         output_count: 2,
+        authority: None,
     };
     let mut states = (0..roster.len())
         .map(|_| {

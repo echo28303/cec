@@ -141,7 +141,10 @@ impl Grant {
             (Capacity::Legacy, _) => (64, 1048576),
             (Capacity::S18LabV1, 1) => (128, 8 * 1048576),
             (Capacity::S18LabV1, 2) => (256, 17 * 1048576),
-            (Capacity::S28LocalV1, 1 | 2) => (4096, 4u64 * 1024 * 1024 * 1024),
+            (Capacity::S28LocalV1, 1 | 2) => (
+                super::publication::wire::S28Local::NAMESPACE_OBJECTS,
+                super::publication::wire::S28Local::NAMESPACE_BYTES,
+            ),
             _ => return Err(Error::Invalid),
         };
         if !matches!(self.right, 1 | 2)
@@ -767,6 +770,68 @@ mod capacity_tests {
         let mut too_large = expanded;
         too_large.max_objects += 1;
         assert!(signer.capability(too_large).is_err());
+    }
+
+    #[test]
+    fn signed_s28_namespace_envelope_uses_current_shared_limits() {
+        use super::super::{publication::wire::S28Local, store::Limits};
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
+        for right in [1, 2] {
+            let mut current = grant(Capacity::S28LocalV1);
+            current.right = right;
+            current.max_object = S28Local::MAX_OBJECT_BYTES as u32;
+            current.max_objects = S28Local::NAMESPACE_OBJECTS;
+            current.max_bytes = S28Local::NAMESPACE_BYTES;
+            let cap = signer.capability(current.clone()).unwrap();
+            assert!(
+                Capability::parse_for_capacity(
+                    cap.bytes(),
+                    &signer.pin,
+                    &metrics,
+                    Capacity::S28LocalV1
+                )
+                .unwrap()
+                .grant()
+                    == &current
+            );
+            assert!(
+                Capability::parse_for_capacity(
+                    cap.bytes(),
+                    &signer.pin,
+                    &metrics,
+                    Capacity::S18LabV1
+                )
+                .is_err()
+            );
+            let mut excess = current.clone();
+            excess.max_objects += 1;
+            assert!(signer.capability(excess).is_err());
+            current.max_bytes += 1;
+            assert!(signer.capability(current).is_err());
+        }
+        let limits = Limits {
+            objects: S28Local::NAMESPACE_OBJECTS,
+            bytes: S28Local::NAMESPACE_BYTES,
+        };
+        assert!(limits.validate_for_capacity(Capacity::S28LocalV1).is_ok());
+        assert!(limits.validate_for_capacity(Capacity::S18LabV1).is_err());
+        assert!(
+            Limits {
+                objects: limits.objects + 1,
+                ..limits
+            }
+            .validate_for_capacity(Capacity::S28LocalV1)
+            .is_err()
+        );
+        assert!(
+            Limits {
+                bytes: limits.bytes + 1,
+                ..limits
+            }
+            .validate_for_capacity(Capacity::S28LocalV1)
+            .is_err()
+        );
     }
 
     #[test]

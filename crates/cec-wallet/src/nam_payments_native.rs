@@ -1,0 +1,4253 @@
+//! The current native owner journey. This adapter supplies private fixture
+//! expectations and lifecycle scheduling, never a balance or finality verdict.
+use crate::{
+    pndr_api::{self as api, Command, Response},
+    pndr_owner_runtime::{
+        NativeReadyHook, OwnerRuntimeConfig, OwnerRuntimeHandle, PinnedFile, ServiceSettings,
+    },
+    pndr_owner_services::{OwnerServiceConfig, PndrOwnerServices},
+    pndr_owner_setup::{self as setup, CreateWallet, SetupEnvironment, SetupState},
+    pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
+    runtime_client::{ClientError, RuntimeClient},
+    runtime_ipc::ResponseStatus,
+    wallet_store::pndr_workflow_store::OwnerAuthorizedProofRecovery,
+    wallet_v2::WalletV2,
+};
+use cec_abci::{genesis::ApplicationGenesis, incremental::VerifiedIncremental};
+use cec_core::Id;
+use rand_core::{OsRng, RngCore};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Write},
+    os::{fd::FromRawFd, unix::net::UnixStream},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub(super) type Check<T = ()> = Result<T, String>;
+fn ck<T, E>(value: Result<T, E>, class: &str) -> Check<T> {
+    value.map_err(|_| class.to_owned())
+}
+fn need(value: bool, class: &str) -> Check {
+    if value { Ok(()) } else { Err(class.to_owned()) }
+}
+fn read(path: &Path, cap: usize) -> Check<Vec<u8>> {
+    ck(setup::read(path, cap), "PRIVATE_READ").map(|v| v.to_vec())
+}
+fn save(path: &Path, value: &impl serde::Serialize) -> Check {
+    let bytes = ck(serde_json::to_vec(value), "PRIVATE_ENCODING")?;
+    if path.exists() {
+        need(read(path, bytes.len())? == bytes, "RETAINED_RECORD_CHANGED")
+    } else {
+        ck(setup::write_new(path, &bytes), "PRIVATE_WRITE")
+    }
+}
+fn hash(value: &str) -> Check<Id> {
+    ck(ck(hex::decode(value), "HEX")?.try_into(), "HEX_LENGTH")
+}
+fn pin(path: &Path) -> Check<PinnedFile> {
+    Ok(PinnedFile {
+        path: path.to_owned(),
+        sha256_hex: hex::encode(Sha256::digest(ck(std::fs::read(path), "PIN_READ")?)),
+    })
+}
+fn new_dir(path: &Path) -> Check {
+    if path.exists() {
+        ck(setup::private_directory(path), "PRIVATE_DIR")
+    } else {
+        ck(setup::new_directory(path), "CREATE_DIR")
+    }
+}
+struct TestEnvironment {
+    name: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+impl TestEnvironment {
+    fn set(name: &'static str, value: &Path) -> Self {
+        let previous = std::env::var_os(name);
+        // The supervisor selects this one ignored test with one test thread.
+        unsafe {
+            std::env::set_var(name, value);
+        }
+        Self { name, previous }
+    }
+}
+impl Drop for TestEnvironment {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(value) = &self.previous {
+                std::env::set_var(self.name, value);
+            } else {
+                std::env::remove_var(self.name);
+            }
+        }
+    }
+}
+const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
+const SUPPLY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
+const FRESH_SUPPLY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
+fn supply_root(root: &Path) -> bool {
+    [SUPPLY_ROOT, FRESH_SUPPLY_ROOT]
+        .into_iter()
+        .any(|selected| root == Path::new(selected))
+}
+const NAMES: [&str; 3] = ["p", "q", "r"];
+fn selected_root() -> Check<PathBuf> {
+    let root = std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(ROOT));
+    need(
+        [ROOT, SUPPLY_ROOT, FRESH_SUPPLY_ROOT]
+            .into_iter()
+            .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
+        "EXPLICIT_CANONICAL_NAM_ROOT_REQUIRED",
+    )?;
+    ck(setup::private_directory(&root), "ROOT_PRIVATE")?;
+    Ok(root)
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialWorkerSelection {
+    schema: String,
+    worker_build_id: String,
+    original_runtime_sha256: String,
+    native_manifest_sha256: String,
+    original_archive_sha256: String,
+    original_provider_sha256: String,
+    original_archive: PinnedFile,
+    original_provider: PinnedFile,
+    roles: std::collections::BTreeMap<String, PinnedFile>,
+}
+fn selected_initial_workers(root: &Path, native: &Path, input: &Value) -> Check<Value> {
+    let mut roles = input["roles"].clone();
+    let path = root.join("pre-enrollment-worker-selection.json");
+    if !path.exists() {
+        return Ok(roles);
+    }
+    need(
+        root == Path::new(SUPPLY_ROOT),
+        "INITIAL_WORKER_SELECTION_EXACT_SUPPLY_SCOPE",
+    )?;
+    let selection: InitialWorkerSelection = ck(
+        serde_json::from_slice(&read(&path, 65536)?),
+        "INITIAL_WORKER_SELECTION",
+    )?;
+    need(
+        selection.schema == "cec-nam-pre-enrollment-workers-v1"
+            && hash(&selection.worker_build_id).is_ok()
+            && selection
+                .roles
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                == ["archive", "provider"]
+            && selection.original_runtime_sha256
+                == hex::encode(Sha256::digest(read(&root.join("runtime.json"), 65536)?))
+            && selection.native_manifest_sha256
+                == hex::encode(Sha256::digest(read(
+                    &native.join("manifest.json"),
+                    4 * 1024 * 1024,
+                )?)),
+        "INITIAL_WORKER_SELECTION_ORIGINAL_CONTEXT",
+    )?;
+    for (name, original, digest) in [
+        (
+            "archive",
+            selection.original_archive,
+            selection.original_archive_sha256,
+        ),
+        (
+            "provider",
+            selection.original_provider,
+            selection.original_provider_sha256,
+        ),
+    ] {
+        let original_pin: PinnedFile = ck(
+            serde_json::from_value(input["roles"][name].clone()),
+            "INITIAL_WORKER_ORIGINAL_ROLE",
+        )?;
+        need(
+            original.path == original_pin.path
+                && original.sha256_hex == original_pin.sha256_hex
+                && digest == original_pin.sha256_hex,
+            "INITIAL_WORKER_ORIGINAL_PIN",
+        )?;
+        let corrected = selection
+            .roles
+            .get(name)
+            .ok_or("EXACT_INITIAL_WORKER_PAIR")?;
+        hash(&corrected.sha256_hex)?;
+        let expected =
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
+                .join(&corrected.sha256_hex);
+        need(
+            corrected.path == expected
+                && ck(
+                    std::fs::canonicalize(&expected),
+                    "INITIAL_WORKER_CANONICAL_OBJECT",
+                )? == expected
+                && ck(
+                    std::fs::symlink_metadata(&expected),
+                    "INITIAL_WORKER_OBJECT",
+                )?
+                .is_file()
+                && pin(&expected)?.sha256_hex == corrected.sha256_hex,
+            "INITIAL_WORKER_ACTUAL_IMMUTABLE_PIN",
+        )?;
+        roles[name] = ck(
+            serde_json::to_value(corrected),
+            "INITIAL_WORKER_EFFECTIVE_ROLE",
+        )?;
+    }
+    Ok(roles)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentDiscoverySelection {
+    schema: String,
+    discovery_build_id: String,
+    original_runtime_sha256: String,
+    native_manifest_sha256: String,
+    pre_enrollment_selection_sha256: String,
+    provider_plan_sha256: String,
+    original_provider_sha256: String,
+    current_discovery: PinnedFile,
+}
+fn select_current_discovery_input(
+    root: &Path,
+    native: &Path,
+    input: &mut Value,
+    roles: &Value,
+) -> Check {
+    let explicit = std::env::var_os("CEC_NAM_CURRENT_DISCOVERY_SELECTION");
+    let path = explicit
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("current-discovery-selection.json"));
+    need(
+        path.parent() == Some(root),
+        "CURRENT_DISCOVERY_SELECTION_PATH",
+    )?;
+    if !path.exists() {
+        need(
+            explicit.is_none(),
+            "EXPLICIT_CURRENT_DISCOVERY_SELECTION_REQUIRED",
+        )?;
+        return Ok(());
+    }
+    need(
+        root == Path::new(SUPPLY_ROOT) && input["current_discovery"].is_null(),
+        "CURRENT_DISCOVERY_EXACT_ORIGINAL_SCOPE",
+    )?;
+    let selected: CurrentDiscoverySelection = ck(
+        serde_json::from_slice(&read(&path, 65536)?),
+        "CURRENT_DISCOVERY_SELECTION",
+    )?;
+    if explicit.is_some() {
+        need(
+            path == root.join(format!(
+                "current-discovery-selection-{}.json",
+                selected.discovery_build_id
+            )),
+            "EXACT_CURRENT_DISCOVERY_BUILD_SELECTION_PATH",
+        )?;
+    }
+    need(
+        selected.schema == "cec-nam-current-discovery-selection-v1"
+            && hash(&selected.discovery_build_id).is_ok()
+            && selected.original_runtime_sha256
+                == hex::encode(Sha256::digest(read(&root.join("runtime.json"), 65536)?))
+            && selected.native_manifest_sha256
+                == hex::encode(Sha256::digest(read(
+                    &native.join("manifest.json"),
+                    4 * 1024 * 1024,
+                )?))
+            && selected.pre_enrollment_selection_sha256
+                == hex::encode(Sha256::digest(read(
+                    &root.join("pre-enrollment-worker-selection.json"),
+                    65536,
+                )?))
+            && selected.provider_plan_sha256
+                == hex::encode(Sha256::digest(read(&root.join("provider-plan"), 65536)?))
+            && roles["provider"]["sha256_hex"].as_str()
+                == Some(selected.original_provider_sha256.as_str()),
+        "CURRENT_DISCOVERY_ORIGINAL_CONTEXT",
+    )?;
+    hash(&selected.current_discovery.sha256_hex)?;
+    let expected =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
+            .join(&selected.current_discovery.sha256_hex);
+    need(
+        selected.current_discovery.path == expected
+            && ck(
+                std::fs::canonicalize(&expected),
+                "CURRENT_DISCOVERY_CANONICAL_OBJECT",
+            )? == expected
+            && ck(
+                std::fs::symlink_metadata(&expected),
+                "CURRENT_DISCOVERY_OBJECT",
+            )?
+            .is_file()
+            && pin(&expected)?.sha256_hex == selected.current_discovery.sha256_hex,
+        "CURRENT_DISCOVERY_ACTUAL_IMMUTABLE_PIN",
+    )?;
+    // This is the existing read-only discovery selection. Original provider
+    // pins, setup settings and all enrolled endpoint/grant bytes stay retained.
+    input["current_discovery"] = ck(
+        serde_json::to_value(selected.current_discovery),
+        "CURRENT_DISCOVERY_INPUT",
+    )?;
+    Ok(())
+}
+
+pub(super) struct Owner {
+    pub(super) wallet: WalletV2,
+    pub(super) view: VerifiedIncremental,
+    pub(super) root: PathBuf,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupplementalArchiveVerifierSelection {
+    schema: String,
+    archive_verifier_build_id: String,
+    original_runtime_sha256: String,
+    native_manifest_sha256: String,
+    original_verifier_sha256: String,
+    supplemental_verifier: PinnedFile,
+}
+fn select_archive_verifier(root: &Path, native: &Path, input: &Value, roles: &mut Value) -> Check {
+    let Some(selected) = std::env::var_os("CEC_NAM_SUPPLEMENTAL_ARCHIVE_VERIFIER_SELECTION") else {
+        need(
+            root != Path::new(FRESH_SUPPLY_ROOT)
+                || !root
+                    .join("owner-authorized-recovery-attempt.json")
+                    .try_exists()
+                    .map_err(|_| "OWNER_RECOVERY_ATTEMPT_METADATA")?,
+            "OWNER_RECOVERY_REQUIRES_CURRENT_SUPPLEMENTAL_AUDIT",
+        )?;
+        return Ok(());
+    };
+    need(
+        root == Path::new(FRESH_SUPPLY_ROOT),
+        "CURRENT_ARCHIVE_VERIFIER_EXACT_SCOPE",
+    )?;
+    let path = PathBuf::from(selected);
+    need(
+        path.parent() == Some(root),
+        "CURRENT_ARCHIVE_VERIFIER_SELECTION_PATH",
+    )?;
+    let row: SupplementalArchiveVerifierSelection = ck(
+        serde_json::from_slice(&read(&path, 65536)?),
+        "CURRENT_ARCHIVE_VERIFIER_SELECTION",
+    )?;
+    hash(&row.archive_verifier_build_id)?;
+    need(
+        path == root.join(format!(
+            "supplemental-archive-verifier-selection-{}.json",
+            row.archive_verifier_build_id
+        )) && row.schema == "cec-nam-supplemental-archive-verifier-selection-v1"
+            && row.original_runtime_sha256
+                == hex::encode(Sha256::digest(read(&root.join("runtime.json"), 65536)?))
+            && row.native_manifest_sha256
+                == hex::encode(Sha256::digest(ck(
+                    std::fs::read(native.join("manifest.json")),
+                    "CURRENT_ARCHIVE_VERIFIER_MANIFEST",
+                )?))
+            && input["roles"]["verifier"]["sha256_hex"] == row.original_verifier_sha256,
+        "CURRENT_ARCHIVE_VERIFIER_ORIGINAL_CONTEXT",
+    )?;
+    hash(&row.supplemental_verifier.sha256_hex)?;
+    let object =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
+            .join(&row.supplemental_verifier.sha256_hex);
+    need(
+        row.supplemental_verifier.path == object
+            && ck(
+                std::fs::canonicalize(&object),
+                "CURRENT_ARCHIVE_VERIFIER_CANONICAL",
+            )? == object
+            && ck(
+                std::fs::symlink_metadata(&object),
+                "CURRENT_ARCHIVE_VERIFIER_OBJECT",
+            )?
+            .is_file()
+            && pin(&object)?.sha256_hex == row.supplemental_verifier.sha256_hex
+            && row.supplemental_verifier.sha256_hex != row.original_verifier_sha256,
+        "CURRENT_ARCHIVE_VERIFIER_ACTUAL_IMMUTABLE_PIN",
+    )?;
+    roles["supplemental_verifier"] = ck(
+        serde_json::to_value(&row.supplemental_verifier),
+        "CURRENT_ARCHIVE_VERIFIER_ROLE",
+    )?;
+    Ok(())
+}
+pub(super) struct Run {
+    pub(super) root: PathBuf,
+    pub(super) genesis: Arc<ApplicationGenesis>,
+    pub(super) roles: Value,
+    input: Value,
+    manifest: Value,
+    native: PathBuf,
+    engine: PathBuf,
+}
+impl Run {
+    fn supply_journey(&self) -> bool {
+        supply_root(&self.root)
+    }
+    fn load() -> Check<Self> {
+        let root = selected_root()?;
+        let mut input: Value = ck(
+            serde_json::from_slice(&read(&root.join("runtime.json"), 65536)?),
+            "RUNTIME_INPUT",
+        )?;
+        let native = PathBuf::from(
+            input["native_directory"]
+                .as_str()
+                .ok_or("NATIVE_DIRECTORY_REQUIRED")?,
+        );
+        ck(
+            setup::private_directory(&native),
+            "NATIVE_DIRECTORY_CANONICAL_PRIVATE",
+        )?;
+        need(
+            native.parent() == Some(root.as_path()),
+            "NATIVE_DIRECTORY_SCOPE",
+        )?;
+        let manifest: Value = ck(
+            serde_json::from_slice(&ck(
+                std::fs::read(native.join("manifest.json")),
+                "MANIFEST_READ",
+            )?),
+            "MANIFEST",
+        )?;
+        let mut roles = selected_initial_workers(&root, &native, &input)?;
+        select_archive_verifier(&root, &native, &input, &mut roles)?;
+        select_current_discovery_input(&root, &native, &mut input, &roles)?;
+        let helper: PinnedFile = ck(
+            serde_json::from_value(roles["helper"].clone()),
+            "HELPER_ROLE",
+        )?;
+        let profile = ck(
+            cec_abci::cli::NamProfileFiles::load(&native.join("profile")),
+            "CURRENT_PROFILE",
+        )?;
+        let engine = native.join("engine-genesis.json");
+        let genesis = ck(
+            ApplicationGenesis::load_nam_local(
+                &helper.path,
+                &engine,
+                hash(
+                    manifest["engine_genesis_sha256"]
+                        .as_str()
+                        .ok_or("MANIFEST_ENGINE")?,
+                )?,
+                hash(
+                    manifest["config_hash_hex"]
+                        .as_str()
+                        .ok_or("MANIFEST_CONFIG")?,
+                )?,
+                profile.artifacts(),
+                profile.trust(),
+                &read(&native.join("pndr-local-authorization.json"), 262144)?,
+            ),
+            "CURRENT_GENESIS",
+        )?;
+        need(
+            genesis.ledger().descriptor().members().len() == 4
+                && genesis.ledger().descriptor().roster().quorum() == 3,
+            "SUPPORTED_NATIVE_TOPOLOGY",
+        )?;
+        Ok(Self {
+            root,
+            genesis: Arc::new(genesis),
+            roles,
+            input,
+            manifest,
+            native,
+            engine,
+        })
+    }
+    pub(super) fn role(&self, name: &str) -> Check<PinnedFile> {
+        ck(
+            serde_json::from_value(self.roles[name].clone()),
+            "WORKER_ROLE",
+        )
+    }
+    fn owner(&self, n: usize) -> PathBuf {
+        self.root.join("w").join(NAMES[n])
+    }
+    fn endpoint(&self, n: usize) -> PathBuf {
+        self.root.join(NAMES[n])
+    }
+    fn until(&self) -> Check<u64> {
+        let origin = u64::from_be_bytes(
+            read(&self.root.join("funding-origin"), 8)?
+                .try_into()
+                .map_err(|_| "FUNDING_ORIGIN")?,
+        );
+        origin
+            .checked_add(cec_core::pndr_publication::S28Local::FUNDED_SECONDS)
+            .and_then(|n| n.checked_sub(1))
+            .ok_or("FUNDING_HORIZON".into())
+    }
+    fn input_helper(&self) -> PathBuf {
+        PathBuf::from(
+            self.roles["helper"]["path"]
+                .as_str()
+                .expect("validated helper"),
+        )
+    }
+    fn request(&self, n: usize) -> CreateWallet {
+        CreateWallet {
+            command_id: [n as u8 + 1; 16],
+            directory: self.owner(n),
+            transport: TransportMode::Off,
+        }
+    }
+    fn create(&self) -> Check {
+        let helper = self.input_helper();
+        let history = self.root.join("history");
+        let archive = self.role("archive")?;
+        let env = SetupEnvironment {
+            genesis: self.genesis.clone(),
+            history_helper: &helper,
+            engine_genesis: &self.engine,
+            history_blocks: &history,
+            original_height: 1,
+            archive_worker: ArchiveWorkerPin {
+                path: archive.path,
+                sha256: hash(&archive.sha256_hex)?,
+            },
+        };
+        for n in 0..3 {
+            let request = self.request(n);
+            if self
+                .root
+                .join("pre-enrollment-worker-selection.json")
+                .exists()
+                && request.directory.join("setup-command").exists()
+                && !request.directory.join("setup-archive-selection").exists()
+            {
+                let original: PinnedFile = ck(
+                    serde_json::from_value(self.input["roles"]["archive"].clone()),
+                    "ORIGINAL_SETUP_ARCHIVE_PIN",
+                )?;
+                let previous = SetupEnvironment {
+                    genesis: self.genesis.clone(),
+                    history_helper: &helper,
+                    engine_genesis: &self.engine,
+                    history_blocks: &history,
+                    original_height: 1,
+                    archive_worker: ArchiveWorkerPin {
+                        path: original.path,
+                        sha256: hash(&original.sha256_hex)?,
+                    },
+                };
+                // A fresh q/r command already written with the corrected pin
+                // continues directly; only the retained original p command
+                // may enter the strict one-time pre-enrollment transition.
+                if setup::query_status(&request, &previous).is_ok() {
+                    ck(
+                        setup::select_pre_enrollment_archive_worker(
+                            &request,
+                            &previous,
+                            &env.archive_worker,
+                        ),
+                        "SELECT_PRE_ENROLLMENT_ARCHIVE_WORKER",
+                    )?;
+                }
+            }
+            let result = ck(setup::create_wallet(&request, &env), "CREATE_WALLET")?;
+            need(
+                result.state == SetupState::AwaitingServiceProtection,
+                "CREATE_REQUIRES_PROTECTION",
+            )?;
+        }
+        save(
+            &self.root.join("create-result.json"),
+            &json!({"status":"PASS","owners":3,"authenticated_genesis":true}),
+        )
+    }
+    fn card(&self, n: usize, change: bool) -> Check<(String, Vec<u8>)> {
+        let raw = read(
+            &self.owner(n).join(if change {
+                "change-bundle"
+            } else {
+                "receive-bundle"
+            }),
+            16384,
+        )?;
+        need(raw.starts_with(b"PNDRS08B\x02"), "CURRENT_RECEIVING_FORMAT")?;
+        Ok((hex::encode(&raw[11..43]), raw))
+    }
+    fn settings_value(&self, n: usize, change: bool, setup_mode: bool) -> Check<Value> {
+        let owner = self.owner(n);
+        let endpoint = self.endpoint(n);
+        let mut recipients = serde_json::Map::new();
+        for recipient in 0..3 {
+            if recipient == n {
+                continue;
+            }
+            let key = self.owner(recipient).join("receive-key.cipher");
+            let locator = hex::encode(Sha256::digest(read(&key, 65536)?));
+            recipients.insert(locator.clone(), json!({"enrollment":pin(&endpoint.join("routes").join(&locator).join("enrollment"))?,"key_cipher":pin(&key)?}));
+        }
+        let discovery_original = endpoint.join(if change {
+            "sender-original"
+        } else {
+            "own-receive-original"
+        });
+        let mut settings = json!({"archive_codec":"s28_local_v1","current_local_plan":pin(&self.root.join("provider-setup-plan"))?,
+            "endpoint_root":endpoint,"enrollment":pin(&endpoint.join("enrollment"))?,"receive_enrollment":pin(&endpoint.join("own-receive-enrollment"))?,"writer_context":pin(&endpoint.join("writer-context"))?,
+            "original":pin(&owner.join("original"))?,"recovery_backend":pin(&owner.join("recovery-backend"))?,"clock":self.root.join("clock"),
+            "recipients":recipients,
+            "sender_key_cipher":pin(&owner.join("change-key.cipher"))?,"discovery_original":pin(&discovery_original)?,
+            "discovery_key_cipher":pin(&owner.join(if change{"change-key.cipher"}else{"receive-key.cipher"}))?,
+            "archive_worker":self.role("archive")?,"archive_verifier":self.role("verifier")?,"envelope_worker":self.role("envelope")?,"provider_worker":self.role("provider")?,"required_until":self.until()?});
+        if !setup_mode && !change {
+            if let Some(current) = self
+                .input
+                .get("current_discovery")
+                .filter(|value| !value.is_null())
+            {
+                let selected: PinnedFile = ck(
+                    serde_json::from_value(current.clone()),
+                    "CURRENT_DISCOVERY_PIN",
+                )?;
+                settings["current_discovery_worker"] =
+                    ck(serde_json::to_value(selected), "CURRENT_DISCOVERY_SETTINGS")?;
+            }
+        }
+        Ok(settings)
+    }
+    fn protect(&self) -> Check {
+        let helper = self.input_helper();
+        let history = self.root.join("history");
+        let archive = self.role("archive")?;
+        let env = SetupEnvironment {
+            genesis: self.genesis.clone(),
+            history_helper: &helper,
+            engine_genesis: &self.engine,
+            history_blocks: &history,
+            original_height: 1,
+            archive_worker: ArchiveWorkerPin {
+                path: archive.path,
+                sha256: hash(&archive.sha256_hex)?,
+            },
+        };
+        for n in 0..3 {
+            let owner = self.owner(n);
+            let source = crate::pndr_owner_restore::OriginalHistorySource {
+                schema: crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA.into(),
+                engine_genesis_sha256_hex: hex::encode(self.genesis.engine_sha256()),
+                address: ck(
+                    self.manifest["validators"][0]["api_address"]
+                        .as_str()
+                        .ok_or("API_ADDRESS")?
+                        .parse(),
+                    "API_ADDRESS",
+                )?,
+            };
+            let history_trust = owner.join("history-trust");
+            save(&history_trust, &source)?;
+            let settings: ServiceSettings = ck(
+                serde_json::from_value(self.settings_value(n, false, true)?),
+                "SETUP_SETTINGS",
+            )?;
+            let protected = ck(
+                setup::protect_wallet(&self.request(n), &env, settings, history_trust),
+                "PROTECT_WALLET",
+            )?;
+            let kit_path = owner.join("original-kit");
+            match protected.status().state {
+                SetupState::SaveRecoveryKit => {
+                    need(!kit_path.exists(), "ORIGINAL_KIT_EXPORT_ALREADY_EXISTS")?;
+                    ck(
+                        protected.save_recovery_kit(kit_path.clone()),
+                        "SAVE_ORIGINAL_KIT",
+                    )?;
+                }
+                SetupState::CheckSavedKit | SetupState::ReadyToReceive => (),
+                _ => return Err("UNEXPECTED_PROTECTED_SETUP_STAGE".into()),
+            }
+            // Reselect and authenticate the actual retained kit at every stage;
+            // readiness and the live challenge flag are required only afterward.
+            ck(protected.check_saved_kit(kit_path), "CHECK_SAVED_KIT")?;
+            need(
+                protected.status().state == SetupState::ReadyToReceive
+                    && protected.status().service_protection_verified,
+                "ACTUAL_RECEIVING_READINESS",
+            )?;
+            let card = protected.recovery_card();
+            save(
+                &owner.join("recovery-card.json"),
+                &json!({"original":hex::encode(card.original),"receive_root":hex::encode(card.receive_root),"change_root":hex::encode(card.change_root),"required_until":card.required_until,"transport":"off"}),
+            )?;
+        }
+        save(
+            &self.root.join("setup-result.json"),
+            &json!({"status":"PASS","owners":3,"actual_two_copy_protection":true,"saved_kit_checked":true}),
+        )
+    }
+    pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
+        let owner = self.owner(n);
+        let c = self.genesis.ledger().context();
+        let proof_timeout_seconds = if self.root == Path::new(FRESH_SUPPLY_ROOT) {
+            need(
+                self.input["proof_timeout_seconds"].as_u64() == Some(1800)
+                    && self.input["native_ready_parent_seconds"].as_u64() == Some(7200),
+                "FRESH_PROSPECTIVE_PROOF_TIMEOUT_REQUIRED",
+            )?;
+            1800
+        } else {
+            180
+        };
+        Ok(
+            json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),"socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
+            "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
+            "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
+            "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
+            "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][n]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
+            "requests":null,"startup_timeout_seconds":180,"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
+        )
+    }
+    pub(super) fn services(&self, config: &Value) -> Check<PndrOwnerServices> {
+        let s: ServiceSettings = ck(
+            serde_json::from_value(config["services"].clone()),
+            "SERVICE_SETTINGS",
+        )?;
+        let services = ck(
+            PndrOwnerServices::new(
+                OwnerServiceConfig {
+                    current_local_plan: s.current_local_plan,
+                    receive_enrollment: s.receive_enrollment.path,
+                    replacement_bootstrap: None,
+                    archive_codec: s.archive_codec.into(),
+                    owner_root: self.root.clone(),
+                    original: s.original.path,
+                    recovery_backend: s.recovery_backend.path,
+                    endpoint_root: s.endpoint_root,
+                    writer_context: s.writer_context.path,
+                    clock: s.clock,
+                    recipients: s
+                        .recipients
+                        .into_iter()
+                        .map(|(route, setting)| {
+                            Ok((
+                                hash(&route)?,
+                                crate::pndr_owner_services::RecipientServiceConfig {
+                                    enrollment: setting.enrollment.path,
+                                    key_cipher: setting.key_cipher.path,
+                                },
+                            ))
+                        })
+                        .collect::<Check<_>>()?,
+                    sender_key_cipher: s.sender_key_cipher.path,
+                    discovery_original: s.discovery_original.path,
+                    discovery_key_cipher: s.discovery_key_cipher.path,
+                    archive_worker: ck(s.archive_worker.worker(), "ARCHIVE_PIN")?,
+                    archive_verifier: ck(s.archive_verifier.worker(), "VERIFIER_PIN")?,
+                    envelope_worker: ck(s.envelope_worker.worker(), "ENVELOPE_PIN")?,
+                    provider_worker: ck(s.provider_worker.worker(), "PROVIDER_PIN")?,
+                    directory_floor: None,
+                    current_discovery_worker: s
+                        .current_discovery_worker
+                        .as_ref()
+                        .map(PinnedFile::worker)
+                        .transpose()
+                        .map_err(|_| "CURRENT_DISCOVERY_WORKER")?,
+                    history_helper: ck(self.role("helper")?.worker(), "HELPER_PIN")?,
+                    engine_genesis: self.engine.clone(),
+                    history_blocks: self.root.join("history"),
+                    public_pages: PathBuf::from(config["public_pages"].as_str().ok_or("PAGES")?),
+                    required_until: s.required_until,
+                },
+                self.genesis.clone(),
+            ),
+            "SERVICES",
+        )?;
+        match self.supplemental_verifier()? {
+            Some(auditor) => ck(
+                services.with_supplemental_archive_verifier(auditor),
+                "SERVICES_REQUIRED_SUPPLEMENTAL_AUDIT",
+            ),
+            None => Ok(services),
+        }
+    }
+    fn supplemental_verifier(&self) -> Check<Option<crate::pndr_owner_services::WorkerPin>> {
+        self.roles
+            .get("supplemental_verifier")
+            .map(|value| {
+                let pin: PinnedFile = ck(
+                    serde_json::from_value(value.clone()),
+                    "SUPPLEMENTAL_AUDITOR",
+                )?;
+                ck(pin.worker(), "SUPPLEMENTAL_AUDITOR_PIN")
+            })
+            .transpose()
+    }
+    pub(super) fn published(&self, n: usize, config: &Value) -> Check<Owner> {
+        let services = self.services(config)?;
+        let root = self.owner(n);
+        let identity: Id = read(&root.join("keyring/llwr-wallet-id"), 32)?
+            .try_into()
+            .map_err(|_| "WALLET_IDENTITY")?;
+        let indexed = root.join("wallet/indexed-objects-v2");
+        let (wallet, view) = ck(
+            services.reopen_published(&indexed, &root.join("keyring"), identity, None),
+            "PUBLISHED_HEAD",
+        )?;
+        Ok(Owner { wallet, view, root })
+    }
+    fn actor<T>(
+        &self,
+        n: usize,
+        target: u64,
+        change: bool,
+        label: &str,
+        action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
+    ) -> Check<T> {
+        self.actor_until(n, target, change, label, None, None, action)
+    }
+    fn actor_until<T>(
+        &self,
+        n: usize,
+        target: u64,
+        change: bool,
+        label: &str,
+        deadline: Option<Instant>,
+        native_ready: Option<NativeReadyHook>,
+        action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
+    ) -> Check<T> {
+        self.actor_until_with_recovery(
+            n,
+            target,
+            change,
+            label,
+            deadline,
+            native_ready,
+            None,
+            action,
+        )
+    }
+    fn actor_until_with_recovery<T>(
+        &self,
+        n: usize,
+        target: u64,
+        change: bool,
+        label: &str,
+        deadline: Option<Instant>,
+        native_ready: Option<NativeReadyHook>,
+        recovery: Option<OwnerAuthorizedProofRecovery>,
+        action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
+    ) -> Check<T> {
+        // A failed backend drops its release target before this thread can
+        // collect the terminal report. Retain the same channel until the report
+        // is captured, so EOF cannot make the supervisor kill those diagnostics.
+        // This clone neither invokes the hook nor permits another handoff.
+        let _ready_diagnostic_lifetime = native_ready.clone();
+        let config = self.config(n, target, change)?;
+        save(&self.root.join(format!("{label}-config.json")), &config)?;
+        let config = ck(
+            serde_json::from_value::<OwnerRuntimeConfig>(config),
+            "ACTOR_CONFIG",
+        )?;
+        let actor = ck(
+            if let Some(auditor) = self.supplemental_verifier()? {
+                OwnerRuntimeHandle::start_fixture_with_supplemental_auditor(
+                    config,
+                    deadline,
+                    native_ready,
+                    recovery,
+                    auditor,
+                )
+            } else {
+                match (deadline, native_ready, recovery) {
+                    (Some(deadline), Some(ready), None) => {
+                        OwnerRuntimeHandle::start_until_with_native_ready(
+                            config, deadline, ready, None,
+                        )
+                    }
+                    (Some(deadline), None, None) => {
+                        OwnerRuntimeHandle::start_until(config, deadline)
+                    }
+                    (None, None, None) => OwnerRuntimeHandle::start(config),
+                    _ => return Err("NATIVE_READY_ORIGINAL_PARENT_REQUIRED".into()),
+                }
+            }
+            .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=START class={error}")),
+            "ACTOR_START",
+        )?;
+        let clients = self.owner(n).join("client");
+        let result = (|| {
+            new_dir(&clients)?;
+            let client = ck(
+                RuntimeClient::open(&self.root.join(format!("owner-{n}.sock")), &clients),
+                "CLIENT_OPEN",
+            )?;
+            action(&client, &actor)
+        })();
+        if let Err(error) = &result {
+            let class = match error.as_str() {
+                "SUPPLY_OWNER_ACTOR_TERMINATED" => "SUPPLY_OWNER_ACTOR_TERMINATED",
+                "SUPPLY_ORIGINAL_OBSERVATION_DEADLINE" => "SUPPLY_ORIGINAL_OBSERVATION_DEADLINE",
+                "AUTHENTICATED_IMPORT_ACTOR_TERMINATED" => "AUTHENTICATED_IMPORT_ACTOR_TERMINATED",
+                "SUPPLY_QUERY_EXACT_SETTLED_OPERATION" => "SUPPLY_QUERY_EXACT_SETTLED_OPERATION",
+                "SUPPLY_ADMISSION_REFUSED" => "SUPPLY_ADMISSION_REFUSED",
+                "SUPPLY_ADMISSION_DEFERRED" => "SUPPLY_ADMISSION_DEFERRED",
+                "SUPPLY_ADMISSION_STOPPED" => "SUPPLY_ADMISSION_STOPPED",
+                _ => "PHASE_ACTION_FAILED",
+            };
+            eprintln!("NAM_OWNER_ACTOR stage=ACTION class={class}");
+        }
+        let report = ck(
+            actor
+                .stop()
+                .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=STOP class={error}")),
+            "ACTOR_STOP",
+        )?;
+        // These report fields are closed runtime classes/counters, never
+        // request bodies, note data, keys or arbitrary error payloads.
+        eprintln!(
+            "NAM_OWNER_ACTOR stage=REPORT terminal={} terminal_stage={} wallet_class={} proof_jobs={} network_jobs={} worker_failures={}",
+            report.terminal_error.unwrap_or("none"),
+            report.terminal_stage.unwrap_or("none"),
+            report.terminal_wallet_error.unwrap_or("none"),
+            report.proof_jobs_started,
+            report.network_jobs_started,
+            report.worker_failures,
+        );
+        save(&self.root.join(format!("{label}-actor.json")), &report).inspect_err(|_| {
+            eprintln!("NAM_OWNER_ACTOR stage=REPORT_SAVE class=PRIVATE_CAPTURE_FAILED");
+        })?;
+        result
+    }
+    fn unused_label(&self, base: &str) -> Check<String> {
+        for attempt in 0..256 {
+            let label = if attempt == 0 {
+                base.to_owned()
+            } else {
+                format!("{base}-attempt-{attempt}")
+            };
+            if !self.root.join(format!("{label}-config.json")).exists()
+                && !self.root.join(format!("{label}-actor.json")).exists()
+                && !self.root.join(format!("{label}-before.json")).exists()
+                && !self.root.join(format!("{label}-after.json")).exists()
+            {
+                return Ok(label);
+            }
+        }
+        Err("FINITE_CAPTURE_LIMIT".into())
+    }
+    fn contacts(&self) -> Check {
+        for n in 0..3 {
+            let contacts = {
+                let config = self.config(n, 1, false)?;
+                let mut state = self.published(n, &config)?;
+                let now = ck(self.services(&config)?.trusted_now(), "CONTACT_CLOCK")?;
+                let c = self.genesis.ledger().context();
+                let mut contacts = Vec::new();
+                for (owner, change) in [
+                    (n, false),
+                    (n, true),
+                    ((n + 1) % 3, false),
+                    ((n + 2) % 3, false),
+                ] {
+                    let (root_hex, raw) = self.card(owner, change)?;
+                    let root = hash(&root_hex)?;
+                    let context = ck(
+                        cec_crypto::pndr_nd1::Context::new(
+                            c.network,
+                            c.config,
+                            c.profile,
+                            self.genesis.ledger().genesis_hash(),
+                            cec_crypto::pndr_nd1::Purpose::Delivery,
+                            if change { 2 } else { 1 },
+                            1,
+                        ),
+                        "CONTACT_CONTEXT",
+                    )?;
+                    let policy = ck(
+                        crate::pndr_send_contact::CheckedReceivingPolicy::verify(
+                            &raw, root, &context, now,
+                        ),
+                        "CONTACT_CARD",
+                    )?;
+                    let trusted = ck(
+                        state.wallet.store.pndr_workflow_contact(&root),
+                        "CONTACT_RETAINED_TRUST",
+                    )?
+                    .is_some();
+                    contacts.push((root_hex, raw, policy, trusted));
+                }
+                contacts
+            }; // Release the authenticated preflight wallet writer before the actor.
+            self.actor(n, 1, false, &self.unused_label(&format!("contacts-{n}"))?, |client, _| {
+                for (ordinal, (root_hex, raw, policy, trusted)) in contacts.into_iter().enumerate() {
+                    let began = Instant::now();
+                    let end = began + Duration::from_secs(30);
+                    let trace = |stage: &str, attempt: usize, result: &Result<Response, ClientError>| {
+                        let class = match result {
+                            Ok(_) => "observed".to_owned(),
+                            Err(error) => error.to_string(),
+                        };
+                        eprintln!("NAM_S07_CONTACT owner={n} root_ordinal={ordinal} trusted={trusted} stage={stage} attempt={attempt} elapsed_ms={} class={class}", began.elapsed().as_millis());
+                    };
+                    // Retained trust is read only. A missing trust label gets
+                    // exactly one explicit verification, even if its reply is lost.
+                    let mut result = if trusted {
+                        client.contact_payment(Command::Contact { root_hex: root_hex.clone() })
+                    } else {
+                        client.contact_payment(Command::VerifyContact {
+                            root_hex: root_hex.clone(),
+                            label: "enrolled current owner".into(),
+                            history_b64: vec![cec_api::encode(&raw)],
+                        })
+                    };
+                    trace(if trusted { "observe-first" } else { "verify-once" }, 1, &result);
+                    let mut attempt = 1;
+                    // This bounds result observation under the existing phase
+                    // budget; each IPC and worker deadline remains unchanged.
+                    while matches!(result, Err(ClientError::UnknownQueryOriginal)) && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(200).min(end.saturating_duration_since(Instant::now())));
+                        if Instant::now() >= end { break; }
+                        attempt += 1;
+                        result = client.contact_payment(Command::Contact { root_hex: root_hex.clone() });
+                        trace(if trusted { "observe-first" } else { "observe-after-verify" }, attempt, &result);
+                    }
+                    let response = result.map_err(|error| format!("VERIFY_CONTACT_{error}"))?;
+                    need(
+                        response.valid_for(&Command::Contact {
+                            root_hex: root_hex.clone(),
+                        }),
+                        "CONTACT_RESPONSE_ROOT",
+                    )?;
+                    let Response::Contact { contact } = response else {
+                        return Err("CONTACT_RESPONSE".into());
+                    };
+                    need(
+                        contact.label == "enrolled current owner"
+                            && contact.bundle_id_hex == hex::encode(policy.bundle_id())
+                            && contact.policy_commitment_hex
+                                == hex::encode(policy.policy_commitment())
+                            && contact.bundle_generation == policy.generation()
+                            && contact.valid_until == policy.valid_until(),
+                        "CONTACT_CURRENT_CARD",
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        save(
+            &self.root.join("contacts-result.json"),
+            &json!({"status":"PASS","owners":3,"trusted_current_contacts_per_owner":4}),
+        )
+    }
+
+    fn payments(&self, payment: usize) -> Check<Vec<api::PaymentLeg>> {
+        let a = self.input["token_hex"]
+            .as_str()
+            .ok_or("TOKEN_A")?
+            .to_owned();
+        let b = self.input["token_b_hex"]
+            .as_str()
+            .ok_or("TOKEN_B")?
+            .to_owned();
+        let bob = self.card(1, false)?.0;
+        let carol = self.card(2, false)?.0;
+        let leg = |root_hex, asset_hex, amount| api::PaymentLeg {
+            root_hex,
+            asset_hex,
+            amount,
+        };
+        match payment {
+            0 => Ok(vec![
+                leg(bob.clone(), hex::encode(cec_nam::note::NATIVE), 100),
+                leg(bob, a.clone(), 200),
+                leg(carol.clone(), a, 150),
+                leg(carol, b, 250),
+            ]),
+            1 => Ok(vec![leg(bob.clone(), a, 60), leg(bob, b, 100)]),
+            _ => Err("EXACT_TWO_PAYMENTS".into()),
+        }
+    }
+    fn financial_observation(&self, owner: &mut Owner, command: Id) -> Check<Value> {
+        let state = ck(
+            owner.wallet.store.intent_state(&command),
+            "DIAGNOSTIC_INTENT_STATE",
+        )?;
+        let intent = if state.is_some() {
+            Some(ck(
+                owner.wallet.store.intent_data(&command),
+                "DIAGNOSTIC_INTENT",
+            )?)
+        } else {
+            None
+        };
+        let request = ck(
+            owner.wallet.store.pndr_send_request(&command),
+            "DIAGNOSTIC_SEND_REQUEST",
+        )?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&command),
+            "DIAGNOSTIC_OUTBOX",
+        )?;
+        let dispatched = ck(
+            owner.wallet.pndr_owner_proof_dispatched(command),
+            "DIAGNOSTIC_PROOF_DISPATCH",
+        )?;
+        let initial_protection = ck(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_initial_protection(&command),
+            "DIAGNOSTIC_INITIAL_PROTECTION",
+        )?;
+        let mut inputs = Vec::new();
+        for input in intent.as_ref().map(|i| i.inputs.as_slice()).unwrap_or(&[]) {
+            inputs.push(json!({"nullifier":hex::encode(input),"locked":ck(owner.wallet.store.lock_data(input),"DIAGNOSTIC_INPUT_LOCK")?.is_some(),
+                "spent_at_selected_history":ck(owner.view.spend(input),"DIAGNOSTIC_INPUT_SPEND")?.map(hex::encode),
+                "sealed_at_selected_history":ck(owner.view.sealed_by(input),"DIAGNOSTIC_INPUT_SEAL")?.map(hex::encode)}));
+        }
+        let mut frame_count = 0usize;
+        let mut frame_hashes = Vec::new();
+        for output in 0..cec_nam::note::OUTPUTS {
+            if let Some(frame) = ck(
+                owner.wallet.store.pndr_frame(
+                    &command,
+                    output,
+                    cec_crypto::pndr_nd1::Purpose::Delivery,
+                ),
+                "DIAGNOSTIC_RETAINED_FRAME",
+            )? {
+                frame_count += 1;
+                frame_hashes
+                    .push(json!({"index":output,"sha256":hex::encode(Sha256::digest(frame))}));
+            }
+        }
+        let notes = ck(
+            owner.wallet.store.nam_notes(None, 128),
+            "DIAGNOSTIC_OWNED_NOTES",
+        )?;
+        need(notes.len() < 128, "DIAGNOSTIC_COMPLETE_OWNED_NOTE_BOUND")?;
+        let mut owned_locks = Vec::new();
+        for note in notes {
+            if ck(
+                owner.wallet.store.lock_data(&note.nullifier),
+                "DIAGNOSTIC_OWNED_LOCK",
+            )?
+            .is_some()
+            {
+                owned_locks.push(note.nullifier);
+            }
+        }
+        owned_locks.sort();
+        let owned_lock_digest = hex::encode(Sha256::digest(
+            owned_locks.iter().flatten().copied().collect::<Vec<_>>(),
+        ));
+        let head = ck(
+            ck(owner.wallet.store.joint_head(), "DIAGNOSTIC_HEAD")?.selection_hash(),
+            "DIAGNOSTIC_HEAD_SELECTION",
+        )?;
+        Ok(
+            json!({"native_command":hex::encode(command),"head":hex::encode(head),"private_generation":owner.wallet.store.generation(),
+            "authenticated_history_height":owner.view.height(),"history_state_hash":hex::encode(owner.view.state_hash()),
+            "intent_state":match state {None=>"missing",Some(crate::wallet_store::IntentState::Prepared)=>"prepared",Some(crate::wallet_store::IntentState::Proved{..})=>"proved"},
+            "send_request_exists":request.is_some(),"leg_count":request.as_ref().map(|r|r.legs.len()),"change_count":request.as_ref().map(|r|r.changes.len()),
+            "proof_dispatch_marker":dispatched,"initial_protection_observed":initial_protection,"outbox_exists":outbox.is_some(),"transaction":outbox.as_ref().map(|o|hex::encode(o.tx)),
+            "candidate_sha256":outbox.as_ref().map(|o|hex::encode(Sha256::digest(&o.bytes))),"retained_output_count":outbox.as_ref().map(|o|o.outputs.len()),
+            "retained_frame_count":frame_count,"retained_frames_sha256":frame_hashes,"owned_locked_note_count":owned_locks.len(),"owned_lock_digest":owned_lock_digest,"inputs":inputs}),
+        )
+    }
+    /// Original-provider authentication/open may reconcile the same pending
+    /// private publication. After that boundary, this diagnostic never queues
+    /// an actor, proof, payment continuation, release or input retirement.
+    fn diagnose_financial(&self, payment: usize, target: u64, preflight: bool) -> Check<()> {
+        let sender = match payment {
+            0 => 0,
+            1 => 2,
+            _ => return Err("DIAGNOSTIC_EXACT_TWO_OPERATIONS".into()),
+        };
+        let approval: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("operation-{payment}.json")),
+                65536,
+            )?),
+            "DIAGNOSTIC_ORIGINAL_APPROVAL",
+        )?;
+        let command = approval["command"]
+            .as_str()
+            .ok_or("DIAGNOSTIC_OWNER_COMMAND")?;
+        let config = self.config(sender, target, true)?;
+        let mut owner = self.published(sender, &config)?;
+        let operations = ck(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "DIAGNOSTIC_WORKFLOW",
+        )?;
+        need(
+            operations.len() == 1
+                && hex::encode(operations[0].command) == command
+                && operations[0].delivery().payments() == self.payments(payment)?
+                && operations[0].delivery().fee == if payment == 0 { 7 } else { 0 },
+            "DIAGNOSTIC_EXACT_ORIGINAL_OPERATION",
+        )?;
+        let operation = &operations[0];
+        let before = self.financial_observation(&mut owner, operation.native_command)?;
+        let label = self.unused_label(if payment == 1 {
+            "financial-state-onward"
+        } else if preflight {
+            "capacity-check"
+        } else {
+            "financial-state"
+        })?;
+        let record = self.root.join(format!("{label}-before.json"));
+        save(
+            &record,
+            &json!({"scope":"original_provider_authenticated_open_may_reconcile_same_private_publication_then_financial_observation",
+            "payment":payment,"owner_command":command,"quote_id":operation.delivery().quote_id,"observation":before,
+            "new_actor_quote_confirmation_proof_release_or_input_retirement":false}),
+        )?;
+        if !preflight {
+            return Ok(());
+        }
+        let services = self.services(&config)?;
+        let result = services.preflight_full_workflow(
+            &mut owner.wallet,
+            operation.native_command,
+            services.send_publication_bound(),
+        );
+        ck(
+            owner.wallet.refresh_view(&mut owner.view),
+            "DIAGNOSTIC_REFRESH_AFTER_PREFLIGHT",
+        )?;
+        let after = self.financial_observation(&mut owner, operation.native_command)?;
+        need(
+            [
+                "intent_state",
+                "send_request_exists",
+                "proof_dispatch_marker",
+                "initial_protection_observed",
+                "outbox_exists",
+                "transaction",
+                "candidate_sha256",
+                "retained_output_count",
+                "retained_frame_count",
+                "retained_frames_sha256",
+                "inputs",
+                "owned_locked_note_count",
+                "owned_lock_digest",
+            ]
+            .iter()
+            .all(|key| before[*key] == after[*key]),
+            "DIAGNOSTIC_PREFLIGHT_PRESERVES_FINANCIAL_OBLIGATIONS",
+        )?;
+        let capacity = match &result {
+            Ok(p) => {
+                json!({"status":"PASS","service_credit_authorization_verified":p.service_credit_authorization_verified,
+                "native_publications_observed":p.native_publications_observed,"native_publications_planned":p.native_publications_planned,
+                "sender_members_upper":p.sender_members_upper,"sender_sets_upper":p.sender_sets_upper,"sender_bytes_upper":p.sender_bytes_upper.to_string(),
+                "recipient_members":p.recipient_members,"recipient_bytes":p.recipient_bytes.to_string(),"completion_reserve":p.completion_reserve.to_string()})
+            }
+            Err(error) => json!({"status":"FAIL","class":error.to_string()}),
+        };
+        save(
+            &self.root.join(format!("{label}-after.json")),
+            &json!({"scope":"ordinary_existing_capacity_preflight_only_no_actor_or_financial_dispatch",
+            "before_record":record,"capacity":capacity,"observation":after,"financial_obligations_unchanged":true}),
+        )?;
+        ck(result.map(|_| ()), "DIAGNOSTIC_CAPACITY_PREFLIGHT")
+    }
+    /// Refresh only the original O candidate's complete provider protection.
+    /// The checked result is dropped: no initial marker, ESCAPE or release is
+    /// selected, and no proof or actor work is created by this phase.
+    fn diagnose_onward_protection(&self, target: u64) -> Check<()> {
+        let approval: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("operation-1.json"), 65536)?),
+            "PROTECTION_ORIGINAL_ONWARD_APPROVAL",
+        )?;
+        let command = approval["command"]
+            .as_str()
+            .ok_or("PROTECTION_ORIGINAL_OWNER_COMMAND")?;
+        let config = self.config(2, target, true)?;
+        let mut owner = self.published(2, &config)?;
+        let operations = ck(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "PROTECTION_ORIGINAL_WORKFLOW",
+        )?;
+        need(
+            operations.len() == 1
+                && hex::encode(operations[0].command) == command
+                && operations[0].delivery().payments() == self.payments(1)?
+                && operations[0].delivery().fee == 0,
+            "PROTECTION_EXACT_ORIGINAL_O",
+        )?;
+        let operation = &operations[0];
+        let before = self.financial_observation(&mut owner, operation.native_command)?;
+        need(
+            before["intent_state"] == "proved"
+                && before["proof_dispatch_marker"] == true
+                && before["outbox_exists"] == true
+                && before["retained_output_count"] == 4
+                && before["retained_frame_count"] == 4
+                && before["inputs"].as_array().is_some_and(|inputs| {
+                    inputs.len() == 2 && inputs.iter().all(|input| input["locked"] == true)
+                }),
+            "PROTECTION_ONLY_EXACT_RETAINED_SIGNED_O",
+        )?;
+        let label = self.unused_label("protection-check-onward")?;
+        save(
+            &self.root.join(format!("{label}-before.json")),
+            &json!({"scope":"original_provider_authenticated_open_then_original_O_protection_only",
+            "owner_command":command,"quote_id":operation.delivery().quote_id,"observation":before,
+            "proof_dispatch_release_escape_or_new_command_invoked":false}),
+        )?;
+        let services = self.services(&config)?;
+        let (_authority, job, _initial_observed) = match services.prepare_retained_protection(
+            &mut owner.wallet,
+            &mut owner.view,
+            operation,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let class = error.to_string();
+                save(
+                    &self.root.join(format!("{label}-after.json")),
+                    &json!({"status":"FAIL","stage":"retained_prepare","class":class,
+                    "after_observation":"guarded/reopen_required","financial_mutation_status":"unknown_until_fresh_authenticated_reopen",
+                    "proof_dispatch_release_escape_or_new_command_invoked":false}),
+                )?;
+                return Err(format!("PROTECTION_RETAINED_PREPARE_{class}"));
+            }
+        };
+        let result = job.run();
+        let (passed, class) = match &result {
+            Ok(checked) => (
+                checked.command() == operation.native_command,
+                "checked_original_protection".to_owned(),
+            ),
+            Err(error) => (false, error.to_string()),
+        };
+        // ProtectionJob owns no wallet handle; it can upload original objects
+        // and authenticate current coverage, but cannot commit financial rows.
+        let after = match self.financial_observation(&mut owner, operation.native_command) {
+            Ok(after) => after,
+            Err(error) => {
+                save(
+                    &self.root.join(format!("{label}-after.json")),
+                    &json!({"status":"FAIL","stage":"post_run_observation","class":class,
+                    "observation_error":error,"after_observation":"guarded/reopen_required",
+                    "financial_mutation_status":"unknown_until_fresh_authenticated_reopen",
+                    "proof_dispatch_release_escape_or_new_command_invoked":false}),
+                )?;
+                return Err(format!("PROTECTION_RUN_{class}_AFTER_OBSERVATION_GUARDED"));
+            }
+        };
+        let unchanged = before == after;
+        save(
+            &self.root.join(format!("{label}-after.json")),
+            &json!({"scope":"original_candidate_upload_and_challenged_protection_only_checked_result_dropped",
+            "status":if passed {"PASS"} else {"FAIL"},"stage":"protection_job","class":class,"observation":after,
+            "original_candidate_frames_inputs_marker_locks_generation_head_unchanged":unchanged,
+            "proof_dispatch_release_escape_or_new_command_invoked":false}),
+        )?;
+        drop(result);
+        need(unchanged, "PROTECTION_DIAGNOSTIC_FINANCIAL_STATE_CHANGED")?;
+        need(passed, &format!("PROTECTION_JOB_{class}"))
+    }
+    /// Exercise only normal preparation of the exact accepted operation. A
+    /// returned proof intent is dropped before any dispatch marker or WorkJob.
+    fn diagnose_preparation(&self, target: u64) -> Check<()> {
+        let approval: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("operation-0.json"), 65536)?),
+            "PREPARATION_ORIGINAL_APPROVAL",
+        )?;
+        let command = approval["command"]
+            .as_str()
+            .ok_or("PREPARATION_OWNER_COMMAND")?;
+        let config = self.config(0, target, true)?;
+        let mut owner = self.published(0, &config)?;
+        let operations = ck(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "PREPARATION_WORKFLOW",
+        )?;
+        need(
+            operations.len() == 1
+                && hex::encode(operations[0].command) == command
+                && operations[0].delivery().payments() == self.payments(0)?
+                && operations[0].delivery().fee == 7,
+            "PREPARATION_EXACT_ACCEPTED_M",
+        )?;
+        let operation = &operations[0];
+        let before = self.financial_observation(&mut owner, operation.native_command)?;
+        need(
+            before["intent_state"] == "missing"
+                && before["send_request_exists"] == false
+                && before["proof_dispatch_marker"] == false
+                && before["outbox_exists"] == false
+                && before["retained_frame_count"] == 0,
+            "PREPARATION_ONLY_UNRESERVED_UNDISPATCHED_ACCEPTED_OPERATION",
+        )?;
+        let label = self.unused_label("preparation-check")?;
+        save(
+            &self.root.join(format!("{label}-before.json")),
+            &json!({"scope":"original_provider_authenticated_open_then_one_normal_begin_of_exact_accepted_M",
+            "owner_command":command,"quote_id":operation.delivery().quote_id,"observation":before}),
+        )?;
+        let context = owner.view.context();
+        let worker = self.role("contact")?;
+        let contact = crate::pndr_contact_runtime::ContactRuntime {
+            own_root: hash(
+                config["own_contact_root_hex"]
+                    .as_str()
+                    .ok_or("PREPARATION_OWN_ROOT")?,
+            )?,
+            change_root: hash(
+                config["own_change_root_hex"]
+                    .as_str()
+                    .ok_or("PREPARATION_CHANGE_ROOT")?,
+            )?,
+            context: cec_crypto::pndr_contacts::RequestContext {
+                network: context.network,
+                config: context.config,
+                profile: context.profile,
+                genesis: owner.view.genesis_hash(),
+            },
+            worker: ck(
+                crate::pndr_send_contact::PinnedContactWorker::pin(
+                    &worker.path,
+                    hash(&worker.sha256_hex)?,
+                ),
+                "PREPARATION_CONTACT_WORKER",
+            )?,
+        };
+        let services = self.services(&config)?;
+        let result = contact.begin_confirmed(
+            &mut owner.wallet,
+            &mut owner.view,
+            operation,
+            ck(services.trusted_now(), "PREPARATION_CAPTURED_TIME")?,
+        );
+        let (prepared, class) = match &result {
+            Ok(crate::wallet_v2::pndr_send::PndrBegin::Proof(_)) => {
+                (true, "prepared_undispatched".to_owned())
+            }
+            Ok(crate::wallet_v2::pndr_send::PndrBegin::Retained) => {
+                (false, "unexpected_retained".to_owned())
+            }
+            Err(error) => (false, error.to_string()),
+        };
+        drop(result);
+        if !prepared {
+            // A failed commit can poison this very handle while retaining a
+            // complete or incomplete same-publication obligation. Preserve
+            // the original error; only a fresh authenticated open may resolve
+            // and observe the selected financial state afterward.
+            save(
+                &self.root.join(format!("{label}-after.json")),
+                &json!({
+                "scope":"one_normal_begin_confirmed_no_workjob_dispatch_mark_proof_or_release",
+                "status":"FAIL","class":class,"after_observation":"guarded/reopen_required",
+                "financial_mutation_status":"unknown_until_fresh_authenticated_reopen",
+                "required_next_phase":"financial-state","atomic_current_contact_floors_may_advance":true}),
+            )?;
+            return Err(format!("PREPARATION_NORMAL_BEGIN_{class}"));
+        }
+        ck(
+            owner.wallet.refresh_view(&mut owner.view),
+            "PREPARATION_REFRESH_SELECTED_VIEW",
+        )?;
+        let after = self.financial_observation(&mut owner, operation.native_command)?;
+        let undispatched = after["proof_dispatch_marker"] == false
+            && after["outbox_exists"] == false
+            && after["retained_frame_count"] == 0;
+        let complete = after["intent_state"] == "prepared"
+            && after["send_request_exists"] == true
+            && after["inputs"].as_array().is_some_and(|inputs| {
+                !inputs.is_empty() && inputs.iter().all(|input| input["locked"] == true)
+            });
+        save(
+            &self.root.join(format!("{label}-after.json")),
+            &json!({"scope":"one_normal_begin_confirmed_no_workjob_dispatch_mark_proof_or_release",
+            "status":"PASS","class":class,"observation":after,
+            "no_dispatch_outbox_or_frames":undispatched,"complete_original_reservation":complete,
+            "atomic_current_contact_floors_may_advance":true}),
+        )?;
+        need(
+            undispatched && complete,
+            "PREPARATION_PARTIAL_OR_DISPATCHED_OBLIGATION",
+        )?;
+        Ok(())
+    }
+    /// One owner approval and proof per monetary transaction. The explicit
+    /// continuation branch can only select the exact durable command retained
+    /// by the original invocation; it never quotes, confirms or replaces it.
+    fn send(&self, payment: usize, target: u64, continuation: bool) -> Check {
+        let sender = if payment == 0 { 0 } else { 2 };
+        let legs = self.payments(payment)?;
+        let fee = if payment == 0 { 7 } else { 0 };
+        let path = self.root.join(format!("operation-{payment}.json"));
+        need(
+            path.exists() == continuation,
+            "EXPLICIT_SAME_OPERATION_CONTINUATION_REQUIRED",
+        )?;
+        let ordinal = if continuation {
+            (1u32..=256)
+                .find(|n| {
+                    !self
+                        .root
+                        .join(format!("send-{payment}-continue-{n}-actor.json"))
+                        .exists()
+                })
+                .ok_or("CONTINUATION_CAPTURE_LIMIT")?
+        } else {
+            0
+        };
+        let label = self.unused_label(&if continuation {
+            format!("send-{payment}-continue-{ordinal}")
+        } else {
+            format!("send-{payment}")
+        })?;
+        let refusal = self.root.join("protection-later-recipient-refusal.json");
+        let withhold = if payment == 0 && !refusal.exists() {
+            Some(TestEnvironment::set(
+                "CEC_NAM_PAYMENTS_WITHHOLD_LATER_RECIPIENT",
+                &refusal,
+            ))
+        } else {
+            None
+        };
+        self.actor(sender, target, true, &label, |client, actor| {
+            let (command, retained) = if continuation {
+                let old: Value = ck(serde_json::from_slice(&read(&path, 65536)?), "RETAINED_APPROVAL")?;
+                let command = old["command"].as_str().ok_or("RETAINED_COMMAND")?.to_owned();
+                let retained = ck(client.load(old["local_request_id"].as_str().ok_or("RETAINED_REQUEST")?), "RELOAD_CONFIRMATION")?;
+                need(retained.request_sha256_hex() == old["request_sha256"].as_str().ok_or("RETAINED_HASH")?, "EXACT_RETAINED_CONFIRMATION")?;
+                // A retained but never attempted confirmation may make its one
+                // original delivery. Any durable attempt record, including an
+                // Unknown receipt, selects only the explicit Continue API.
+                let receipt = ck(client.receipt_file(&retained), "ORIGINAL_RECEIPT_PATH")?;
+                let reply = match std::fs::symlink_metadata(receipt) {
+                    Ok(_) => ck(client.continue_original_contact_payment(&retained), "EXPLICIT_CONTINUE_ORIGINAL")?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => ck(client.deliver_once(&retained), "DELIVER_UNATTEMPTED_ORIGINAL_ONCE")?,
+                    Err(_) => return Err("ORIGINAL_ATTEMPT_OBSERVATION_FAILED".into()),
+                };
+                need(matches!(reply.status, ResponseStatus::Accepted|ResponseStatus::Observed|ResponseStatus::Deferred|ResponseStatus::Unknown), "CONTINUE_STATUS")?;
+                if let Some(response) = reply.contact_payment {
+                    let Response::Operation {operation} = response else {return Err("CONTINUE_OPERATION_RESPONSE".into())};
+                    need(operation.command_id.as_deref() == Some(command.as_str()) && operation.legs == legs && operation.fee == Some(fee), "CONTINUE_WHOLE_ORIGINAL_OPERATION")?;
+                }
+                (command, retained)
+            } else {
+                let quote_command = Command::Quote {legs: legs.clone(), fee, memo: "current native mixed payment journey".into(), request_id: None};
+                let end = Instant::now() + Duration::from_secs(30);
+                let response = loop {
+                    match client.contact_payment(quote_command.clone()) {
+                        Ok(response) => break response,
+                        Err(ClientError::UnknownQueryOriginal) if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
+                        Err(error) => return Err(format!("OWNER_QUOTE_{error}")),
+                    }
+                };
+                need(response.valid_for(&quote_command), "WHOLE_QUOTE_COMMAND")?;
+                let Response::Quote {quote} = response else {return Err("QUOTE_RESPONSE".into())};
+                let context = self.genesis.ledger().context();
+                need(quote.payments() == legs && quote.fee == fee
+                    && quote.network_hex == hex::encode(context.network)
+                    && quote.config_hex == hex::encode(context.config)
+                    && quote.profile_hex == hex::encode(context.profile)
+                    && quote.genesis_hex == hex::encode(self.genesis.ledger().genesis_hash()), "WHOLE_CURRENT_QUOTE")?;
+                let command = ck(client.new_contact_command_id(), "COMMAND_ID")?;
+                let retained = ck(client.retain_contact_confirmation(command.clone(), quote.clone()), "RETAIN_CONFIRMATION")?;
+                for changed in 0..3 {
+                    let mut altered = quote.clone();
+                    match changed {
+                        0 => altered.legs.last_mut().ok_or("LATE_LEG")?.payment.amount += 1,
+                        1 => altered.legs.swap(0, legs.len()-1),
+                        _ => altered.fee += 1,
+                    }
+                    need(client.retain_contact_confirmation(command.clone(), altered).is_err(), "CHANGED_RETAINED_APPROVAL_REFUSED")?;
+                }
+                let displayed_debits = quote.debits().ok_or("EXACT_DISPLAYED_DEBITS")?.into_iter()
+                    .map(|(asset,amount)| (asset,amount.to_string())).collect::<Vec<_>>();
+                save(&path, &json!({"command":command,"local_request_id":retained.local_request_id(),
+                    "request_sha256":retained.request_sha256_hex(),"legs":legs,"debits":displayed_debits,"fee":fee.to_string()}))?;
+                let reply = ck(client.deliver_once(&retained), "CONFIRM_ONCE")?;
+                need(matches!(reply.status, ResponseStatus::Accepted|ResponseStatus::Observed|ResponseStatus::Deferred|ResponseStatus::Unknown), "CONFIRM_STATE")?;
+                if let Some(response) = reply.contact_payment {
+                    need(response.valid_for(&Command::Confirm {command_id:command.clone(),quote:quote.clone()}), "CONFIRM_EXACT_OPERATION_RESPONSE")?;
+                }
+                need(matches!(client.deliver_once(&retained), Err(ClientError::AlreadyAttempted)), "NO_SECOND_CONFIRMATION_DELIVERY")?;
+                (command, retained)
+            };
+            let end = Instant::now() + Duration::from_secs(1800);
+            loop {
+                need(!actor.is_finished() && Instant::now() < end, "SEND_OBSERVATION_DEADLINE")?;
+                if let Ok(response) = client.query_original(&retained) {
+                    if let Some(Response::Operation {operation}) = response.contact_payment {
+                        need(operation.command_id.as_deref() == Some(command.as_str()) && operation.legs == legs && operation.fee == Some(fee), "WHOLE_OPERATION_BINDING")?;
+                        if let Some(tx) = operation.transaction_id_hex {
+                            let address = ck(self.manifest["validators"][sender]["api_address"].as_str().ok_or("API_ADDRESS")?.parse(), "API_ADDRESS")?;
+                            if let Ok(reply) = cec_api::http::post_blocking(address, &cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()}, 65536, Duration::from_secs(3)) {
+                                if reply.into_result().is_ok_and(|data| data["status"] == "CHECKPOINTED") {
+                                    save(&self.root.join(format!("submitted-{payment}.json")), &json!({"command":command,"transaction":tx,"scope":"node_hint_authenticated_receipt_follows"}))?;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })?;
+        drop(withhold);
+        self.inspect_retained(payment, target)
+    }
+    /// Complete private evidence after a settled send observer returned. This
+    /// route performs only authenticated retained reads and Query on reopen;
+    /// it cannot quote, confirm, Continue, prove, seal or release a payment.
+    fn inspect_retained(&self, payment: usize, previous_height: u64) -> Check {
+        need(
+            self.root
+                .join(format!("submitted-{payment}.json"))
+                .is_file(),
+            "INSPECT_ONLY_AFTER_RETAINED_SUBMISSION",
+        )?;
+        self.capture_outbox(
+            payment,
+            previous_height,
+            &format!("send-{payment}-retained"),
+        )?;
+        if !self
+            .root
+            .join(format!("send-{payment}-reopen-retained.json"))
+            .exists()
+        {
+            self.reopen(payment, previous_height)?;
+        }
+        Ok(())
+    }
+    fn reopen(&self, payment: usize, target: u64) -> Check {
+        let sender = if payment == 0 { 0 } else { 2 };
+        let path = self.root.join(format!("operation-{payment}.json"));
+        let operation: Value = ck(
+            serde_json::from_slice(&read(&path, 65536)?),
+            "REOPEN_OPERATION",
+        )?;
+        let submitted: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("submitted-{payment}.json")),
+                65536,
+            )?),
+            "REOPEN_SUBMITTED",
+        )?;
+        let legs = self.payments(payment)?;
+        let label = self.unused_label(&format!("send-{payment}-reconnect"))?;
+        self.actor(sender, target, true, &label, |client, actor| {
+            let retained = ck(
+                client.load(
+                    operation["local_request_id"]
+                        .as_str()
+                        .ok_or("REOPEN_REQUEST")?,
+                ),
+                "REOPEN_RETAINED_CLIENT",
+            )?;
+            need(
+                retained.request_sha256_hex()
+                    == operation["request_sha256"].as_str().ok_or("REOPEN_HASH")?,
+                "EXACT_CLIENT_BYTES_REOPEN",
+            )?;
+            let end = Instant::now() + Duration::from_secs(120);
+            loop {
+                need(
+                    !actor.is_finished() && Instant::now() < end,
+                    "REOPEN_QUERY_DEADLINE",
+                )?;
+                if let Ok(response) = client.query_original(&retained) {
+                    if let Some(Response::Operation {
+                        operation: observed,
+                    }) = response.contact_payment
+                    {
+                        need(
+                            observed.command_id.as_deref() == operation["command"].as_str()
+                                && observed.legs == legs
+                                && observed.transaction_id_hex.as_deref()
+                                    == submitted["transaction"].as_str(),
+                            "WHOLE_REOPEN_ASSOCIATION",
+                        )?;
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })?;
+        let report: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("{label}-actor.json")),
+                65536,
+            )?),
+            "REOPEN_REPORT",
+        )?;
+        need(
+            report["proof_jobs_started"] == 0 && report["network_jobs_started"] == 0,
+            "QUERY_REOPEN_CREATES_NO_WORK",
+        )?;
+        self.capture_outbox(payment, target, &format!("send-{payment}-reopen-retained"))?;
+        need(
+            read(
+                &self.root.join(format!("send-{payment}-retained.json")),
+                65536,
+            )? == read(
+                &self
+                    .root
+                    .join(format!("send-{payment}-reopen-retained.json")),
+                65536,
+            )?,
+            "EXACT_OUTBOX_FRAMES_INPUTS_REOPEN",
+        )
+    }
+    fn capture_outbox(&self, n: usize, target: u64, label: &str) -> Check {
+        let sender = if n == 0 { 0 } else { 2 };
+        let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        let operations = ck(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "WORKFLOW_OPERATIONS",
+        )?;
+        need(operations.len() == 1, "EXACT_ONE_OPERATION")?;
+        let operation = &operations[0];
+        let row = ck(
+            owner.wallet.store.pndr_outbox(&operation.native_command),
+            "OUTBOX_READ",
+        )?
+        .ok_or("OUTBOX_MISSING")?;
+        let request = ck(
+            owner
+                .wallet
+                .store
+                .pndr_send_request(&operation.native_command),
+            "REQUEST_READ",
+        )?
+        .ok_or("REQUEST_MISSING")?;
+        let intent = ck(
+            owner.wallet.store.intent_data(&operation.native_command),
+            "INTENT_READ",
+        )?;
+        let frames = ck(
+            owner.wallet.store.pndr_frames(&operation.native_command),
+            "FRAMES_READ",
+        )?
+        .ok_or("FRAMES_MISSING")?;
+        need(
+            row.outputs.len() == if n == 0 { 7 } else { 4 } && frames.len() == row.outputs.len(),
+            "ALL_REAL_OUTPUTS_RETAINED",
+        )?;
+        let payloads=row.outputs.iter().map(|output|{
+            let p=ck(cec_nam::private::Payload::decode(&output.payload),"PAYLOAD_READ")?;
+            Ok(json!({"index":p.output_index,"commitment":hex::encode(ck(p.opening.commitment(),"OUTPUT_COMMITMENT")?.bytes()),"asset":hex::encode(p.opening.asset),"amount":p.opening.amount.to_string(),"role":output.role,"leg":output.leg}))
+        }).collect::<Check<Vec<_>>>()?;
+        save(
+            &self.root.join(format!("{label}.json")),
+            &json!({"command":hex::encode(operation.command),"native_command":hex::encode(operation.native_command),"transaction":hex::encode(row.tx),"candidate_sha256":hex::encode(Sha256::digest(&row.bytes)),"frames_sha256":frames.iter().map(|f|hex::encode(Sha256::digest(&f.note))).collect::<Vec<_>>(),"inputs":intent.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"legs":request.legs.iter().map(|l|json!({"asset":hex::encode(l.asset),"amount":l.amount.to_string()})).collect::<Vec<_>>(),"fee":request.fee.to_string(),"changes":request.changes.iter().map(|(a,n)|json!({"asset":hex::encode(a),"amount":n.to_string()})).collect::<Vec<_>>(),"outputs":payloads}),
+        )
+    }
+    fn observe(&self, n: usize, target: u64, label: &str) -> Check {
+        self.observe_named(n, target, label, label)
+    }
+    fn observe_named(
+        &self,
+        n: usize,
+        target: u64,
+        actor_label: &str,
+        snapshot_label: &str,
+    ) -> Check {
+        // Fresh S08 history reconciliation can finish multiple durable
+        // publications before import. Reuse its prospectively selected phase
+        // allowance; the supervisor still enforces its earlier outer deadline.
+        let observation_seconds = if self.root == Path::new(FRESH_SUPPLY_ROOT) {
+            self.input["native_ready_parent_seconds"]
+                .as_u64()
+                .filter(|seconds| *seconds == 7200)
+                .ok_or("FRESH_PROSPECTIVE_OBSERVATION_TIMEOUT_REQUIRED")?
+        } else {
+            900
+        };
+        // Startup, history reconciliation, import and duplicate discovery all
+        // consume this one original observation window without renewing it.
+        let end = Instant::now() + Duration::from_secs(observation_seconds);
+        self.actor_until(
+            n,
+            target,
+            false,
+            &self.unused_label(actor_label)?,
+            Some(end),
+            None,
+            |client, actor| {
+                let mut discovered = false;
+                loop {
+                    need(
+                        !actor.is_finished(),
+                        "AUTHENTICATED_IMPORT_ACTOR_TERMINATED",
+                    )?;
+                    need(Instant::now() < end, "AUTHENTICATED_IMPORT_DEADLINE")?;
+                    // Ordinary discovery advances the authenticated history target;
+                    // waiting for that target before queuing discovery would deadlock.
+                    if !discovered {
+                        if let Ok(reply) = client.discover_contact_payments(api::MAX_ACTIVITY) {
+                            if reply.status == ResponseStatus::Observed
+                                && matches!(reply.contact_payment, Some(Response::Discovery { .. }))
+                            {
+                                discovered = true;
+                            }
+                        }
+                    }
+                    if discovered {
+                        if let Ok(status) = client.status_details() {
+                            need(
+                                !status.seed_only_guard && !status.contradiction_guard,
+                                "OWNER_GUARDS",
+                            )?;
+                            if status.verified_height == target {
+                                break;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                // Keep one ordinary duplicate discovery on the first recipient in
+                // this live actor; the fresh-ciphertext aliases are checked separately.
+                if n == 1 {
+                    loop {
+                        need(!actor.is_finished(), "DEDUP_DISCOVERY_ACTOR_TERMINATED")?;
+                        need(Instant::now() < end, "DEDUP_DISCOVERY_DEADLINE")?;
+                        if let Ok(reply) = client.discover_contact_payments(api::MAX_ACTIVITY) {
+                            if reply.status == ResponseStatus::Observed {
+                                if let Some(Response::Discovery { new_payments, .. }) =
+                                    reply.contact_payment
+                                {
+                                    need(new_payments == 0, "DUPLICATE_DISCOVERY_NO_CREDIT")?;
+                                    break;
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        self.snapshot(n, target, snapshot_label)
+    }
+    fn snapshot(&self, n: usize, target: u64, label: &str) -> Check {
+        let mut owner = self.published(n, &self.config(n, target, false)?)?;
+        need(
+            owner.view.height() == target,
+            "CURRENT_AUTHENTICATED_HEIGHT",
+        )?;
+        let completed_import_revisits = if label == "final-1" {
+            let count = ck(
+                owner.wallet.store.pndr_test_revisit_completed_imports(),
+                "COMPLETED_IMPORT_REVISITS_UNCHANGED",
+            )?;
+            need(count >= 2, "MULTIPLE_ACTUAL_COMPLETED_IMPORT_REVISITS")?;
+            Some(count)
+        } else {
+            None
+        };
+        let registry = ck(owner.view.nam_registry(), "AUTHENTICATED_CURRENT_REGISTRY")?;
+        if !self.supply_journey() {
+            need(
+                &registry == self.genesis.ledger().registry(),
+                "AUTHENTICATED_REGISTRY_UNCHANGED",
+            )?;
+        }
+        let native = registry.native();
+        let tokens = registry.tokens().values().map(|token| {
+            let (policy,cap) = match token.policy {
+                cec_nam::supply::SupplyPolicy::LifetimeCap(cap) => ("lifetime_cap",Some(cap.to_string())),
+                cec_nam::supply::SupplyPolicy::IssuerManaged => ("issuer_managed",None),
+            };
+            Ok(json!({"asset":hex::encode(token.asset),"precision":token.precision,"issuer":hex::encode(token.issuer),
+                "policy":policy,"lifetime_cap":cap,"lifetime_issued":token.lifetime_issued.to_string(),
+                "burned":token.burned.to_string(),"outstanding":ck(token.outstanding(),"TOKEN_OUTSTANDING")?.to_string(),
+                "authority_nonce":token.authority_nonce.to_string()}))
+        }).collect::<Check<Vec<_>>>()?;
+        let supplies = json!({"records_sha256":hex::encode(Sha256::digest(ck(registry.encode_records(),"REGISTRY_RECORDS")?)),
+            "unchanged_from_authenticated_genesis":&registry==self.genesis.ledger().registry(),"native":{"precision":native.precision,
+            "genesis_issued":native.genesis_issued.to_string(),"future_issued":native.future_issued.to_string(),
+            "burned":native.burned.to_string(),"eligible_rewards":native.eligible_rewards.to_string()},"tokens":tokens});
+        let genesis_preservation = if label == "final-0" {
+            let seed = zeroize::Zeroizing::new(read(&self.root.join("reserve-seed"), 32)?);
+            let seed: &[u8; 32] = seed
+                .as_slice()
+                .try_into()
+                .map_err(|_| "RESERVE_SEED_LENGTH")?;
+            let secret =
+                zeroize::Zeroizing::new(ck(crate::nam_spending_secret(seed), "RESERVE_SECRET")?);
+            let reserve_owner = ck(cec_nam::note::owner(secret.field()), "RESERVE_OWNER")?;
+            let genesis = self.genesis.ledger().descriptor().nam_genesis();
+            need(
+                genesis.commitments().len() == 8,
+                "COMPLETE_EIGHT_GENESIS_ALLOCATIONS",
+            )?;
+            let mut rows = Vec::new();
+            let mut reserve_count = 0usize;
+            for (position, commitment) in genesis.commitments().iter().enumerate() {
+                need(
+                    ck(
+                        owner.view.commitment(position as u64),
+                        "AUTHENTICATED_GENESIS_COMMITMENT",
+                    )? == commitment.bytes(),
+                    "ORIGINAL_GENESIS_COMMITMENT_UNCHANGED",
+                )?;
+                let opening = ck(genesis.opening(position), "GENESIS_OPENING")?;
+                let reserve = opening.owner.field() == reserve_owner;
+                if reserve {
+                    let nf = ck(opening.nullifier(secret.field()), "RESERVE_NULLIFIER")?.bytes();
+                    need(
+                        ck(owner.view.spend(&nf), "RESERVE_SPENT_STATE")?.is_none()
+                            && ck(owner.view.sealed_by(&nf), "RESERVE_SEALED_STATE")?.is_none(),
+                        "UNTOUCHED_RESERVE_ALLOCATION_UNSPENT_UNSEALED",
+                    )?;
+                    reserve_count += 1;
+                }
+                rows.push(json!({"position":position,"commitment":hex::encode(commitment.bytes()),"asset":hex::encode(opening.asset),"amount":opening.amount.to_string(),"reserve":reserve,"reserve_unspent_unsealed":reserve.then_some(true)}));
+            }
+            need(reserve_count == 5, "ALL_FIVE_UNTOUCHED_RESERVE_ALLOCATIONS")?;
+            Some(
+                json!({"original_commitments_unchanged":8,"reserve_allocations_unspent_unsealed":reserve_count,"allocations":rows}),
+            )
+        } else {
+            None
+        };
+        let notes = ck(owner.wallet.store.nam_notes(None, 128), "CURRENT_NOTES")?;
+        let mut balances = std::collections::BTreeMap::<String, u128>::new();
+        let mut rows = Vec::new();
+        for note in notes {
+            let opening = ck(note.opening(), "CURRENT_OPENING")?;
+            let spent = ck(owner.view.spend(&note.nullifier), "CURRENT_SPEND")?.is_some();
+            let locked = ck(
+                owner.wallet.store.lock_data(&note.nullifier),
+                "CURRENT_LOCK",
+            )?
+            .is_some();
+            let eligible = owner
+                .wallet
+                .pndr_eligible(&mut owner.view, note.nullifier)
+                .is_ok();
+            need(eligible == (!spent && !locked), "CURRENT_NOTE_ELIGIBILITY")?;
+            if eligible {
+                *balances.entry(hex::encode(opening.asset)).or_default() +=
+                    u128::from(opening.amount);
+            }
+            rows.push(json!({"origin":hex::encode(note.origin),"index":note.output_index,"position":note.position,"commitment":hex::encode(note.commitment),"nullifier":hex::encode(note.nullifier),"asset":hex::encode(opening.asset),"amount":opening.amount.to_string(),"internal":note.internal,"spent":spent,"locked":locked,"eligible":eligible}));
+        }
+        save(
+            &self.root.join(format!("{label}-snapshot.json")),
+            &json!({"height":target,"owner":NAMES[n],"private_generation":owner.wallet.store.generation(),"state_hash":hex::encode(owner.view.state_hash()),"tree_root":hex::encode(owner.view.root()),"tree_size":owner.view.tree_size(),"payment_count":owner.view.payment_count(),"balances":balances.iter().map(|(a,n)|(a,n.to_string())).collect::<std::collections::BTreeMap<_,_>>(),"fee_holding":ck(owner.view.collected_fees(),"CONSERVed_FEES")?.to_string(),"supplies":supplies,"genesis_preservation":genesis_preservation,"completed_import_revisits_unchanged":completed_import_revisits,"notes":rows}),
+        )
+    }
+    fn initial(&self) -> Check {
+        if self.supply_journey() {
+            let registry = self.genesis.ledger().registry();
+            need(
+                !registry.tokens().contains_key(&[3; 32])
+                    && !registry.tokens().contains_key(&[4; 32]),
+                "POSTGENESIS_C_D_ABSENT",
+            )?;
+            let keys = self.supply_keys()?;
+            need(
+                registry.admission_key()
+                    == hash(keys["admission"].as_str().ok_or("SELECTED_ADMISSION")?)?,
+                "PUBLIC_ADMISSION_ANCHOR_FIXED_BEFORE_GENESIS",
+            )?;
+        }
+        let token = self.input["token_hex"].as_str().ok_or("TOKEN_ID")?;
+        for n in 0..3 {
+            self.snapshot(n, 1, &format!("initial-{n}"))?;
+            let row: Value = ck(
+                serde_json::from_slice(&read(
+                    &self.root.join(format!("initial-{n}-snapshot.json")),
+                    65536,
+                )?),
+                "INITIAL_SNAPSHOT",
+            )?;
+            let amount = |asset: &str| {
+                row["balances"][asset]
+                    .as_str()
+                    .unwrap_or("0")
+                    .parse::<u128>()
+                    .map_err(|_| "BALANCE_DECIMAL".to_owned())
+            };
+            need(
+                amount(token)? == if n == 0 { 700 } else { 0 }
+                    && amount(&"00".repeat(32))? == if n == 0 { 1000 } else { 0 }
+                    && amount(&"02".repeat(32))? == if n == 0 { 900 } else { 0 }
+                    && row["fee_holding"] == "0",
+                "EXACT_AUTHENTICATED_INITIAL_FUNDING",
+            )?;
+            if n > 0 {
+                need(
+                    row["notes"]
+                        .as_array()
+                        .is_some_and(|notes| notes.is_empty()),
+                    "RECIPIENT_BEGINS_WITHOUT_INJECTED_NOTES",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn accounting(&self, target: u64) -> Check {
+        let a = self.input["token_hex"].as_str().ok_or("TOKEN_A")?;
+        let b = self.input["token_b_hex"].as_str().ok_or("TOKEN_B")?;
+        let cec = hex::encode(cec_nam::note::NATIVE);
+        let mut snapshots = Vec::new();
+        for (n, native, token_a, token_b) in [
+            (0, 893u128, 350u128, 650u128),
+            (1, 100, 260, 100),
+            (2, 0, 90, 150),
+        ] {
+            self.snapshot(n, target, &format!("final-{n}"))?;
+            let row: Value = ck(
+                serde_json::from_slice(&read(
+                    &self.root.join(format!("final-{n}-snapshot.json")),
+                    65536,
+                )?),
+                "FINAL_SNAPSHOT",
+            )?;
+            let amount = |asset: &str| {
+                row["balances"][asset]
+                    .as_str()
+                    .unwrap_or("0")
+                    .parse::<u128>()
+                    .map_err(|_| "FINAL_AMOUNT".to_owned())
+            };
+            need(
+                amount(&cec)? == native
+                    && amount(a)? == token_a
+                    && amount(b)? == token_b
+                    && row["fee_holding"] == "7"
+                    && row["payment_count"] == 2
+                    && row["tree_size"] == 19,
+                "EXACT_FINAL_AUTHENTICATED_RECONCILIATION",
+            )?;
+            snapshots.push(row);
+        }
+        need(
+            snapshots
+                .iter()
+                .all(|row| row["state_hash"] == snapshots[0]["state_hash"]),
+            "ALL_OWNERS_SAME_AUTHENTICATED_STATE",
+        )?;
+        let initial: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("initial-0-snapshot.json"), 65536)?),
+            "INITIAL_SUPPLY_SNAPSHOT",
+        )?;
+        need(
+            snapshots
+                .iter()
+                .all(|row| row["supplies"] == initial["supplies"])
+                && snapshots[0]["genesis_preservation"]["original_commitments_unchanged"] == 8
+                && snapshots[0]["genesis_preservation"]["reserve_allocations_unspent_unsealed"]
+                    == 5,
+            "UNCHANGED_REGISTERED_SUPPLIES_AND_UNTOUCHED_ALLOCATIONS",
+        )?;
+        let received: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("carol-receive-snapshot.json"),
+                65536,
+            )?),
+            "CAROL_ACTUAL_RECEIPT",
+        )?;
+        let onward: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("send-1-retained.json"), 65536)?),
+            "ONWARD_OUTBOX",
+        )?;
+        let received_notes = received["notes"].as_array().ok_or("CAROL_NOTES")?;
+        need(
+            received_notes.len() == 2
+                && received_notes
+                    .iter()
+                    .all(|note| note["eligible"] == true && note["internal"] == false),
+            "CAROL_TWO_ACTUAL_ELIGIBLE_TOKENS",
+        )?;
+        let mut actual = received_notes
+            .iter()
+            .map(|note| {
+                note["nullifier"]
+                    .as_str()
+                    .ok_or("RECEIVED_NF")
+                    .map(str::to_owned)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        actual.sort();
+        let mut selected = onward["inputs"]
+            .as_array()
+            .ok_or("ONWARD_INPUTS")?
+            .iter()
+            .map(|nf| nf.as_str().ok_or("ONWARD_NF").map(str::to_owned))
+            .collect::<Result<Vec<_>, _>>()?;
+        selected.sort();
+        need(
+            actual == selected
+                && onward["fee"] == "0"
+                && received_notes.iter().all(|note| note["asset"] != cec),
+            "ONWARD_SPENDS_BOTH_RECEIVED_TOKENS_NO_CEC",
+        )?;
+        let bob = snapshots[1]["notes"].as_array().ok_or("BOB_NOTES")?;
+        need(
+            bob.iter()
+                .filter(|note| note["asset"] == a && note["eligible"] == true)
+                .count()
+                == 2
+                && bob
+                    .iter()
+                    .any(|note| note["asset"] == a && note["amount"] == "200")
+                && bob
+                    .iter()
+                    .any(|note| note["asset"] == a && note["amount"] == "60"),
+            "DISTINCT_BOB_A_NOTES_RETAINED",
+        )?;
+        let completed_import_revisits = snapshots[1]["completed_import_revisits_unchanged"]
+            .as_u64()
+            .ok_or("ACTUAL_COMPLETED_IMPORT_REVISIT_COUNT")?;
+        need(
+            completed_import_revisits >= 2,
+            "MULTIPLE_ACTUAL_COMPLETED_IMPORT_REVISITS",
+        )?;
+        let mut associations = Vec::new();
+        for payment in 0..2 {
+            let retained: Value = ck(
+                serde_json::from_slice(&read(
+                    &self.root.join(format!("send-{payment}-retained.json")),
+                    65536,
+                )?),
+                "FINAL_RETAINED",
+            )?;
+            let tx = retained["transaction"].as_str().ok_or("FINAL_TX")?;
+            for output in retained["outputs"].as_array().ok_or("FINAL_OUTPUTS")? {
+                let matches = snapshots
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(owner, row)| {
+                        row["notes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(move |note| (owner, note))
+                    })
+                    .filter(|(_, note)| {
+                        note["origin"] == tx
+                            && note["index"] == output["index"]
+                            && note["commitment"] == output["commitment"]
+                    })
+                    .collect::<Vec<_>>();
+                need(matches.len() == 1, "EVERY_REAL_OUTPUT_ONE_ORDINARY_OWNER")?;
+                let (owner, note) = matches[0];
+                need(
+                    note["asset"] == output["asset"] && note["amount"] == output["amount"],
+                    "OUTPUT_PRIVATE_PUBLIC_ASSOCIATION",
+                )?;
+                associations.push(json!({"payment":payment,"transaction":tx,"owner":NAMES[owner],"index":output["index"],"leg":output["leg"],"position":note["position"],"commitment":output["commitment"],"asset":output["asset"],"amount":output["amount"],"role":output["role"]}));
+            }
+            for nf in retained["inputs"].as_array().ok_or("RETAINED_INPUTS")? {
+                need(
+                    snapshots
+                        .iter()
+                        .flat_map(|row| row["notes"].as_array().into_iter().flatten())
+                        .any(|note| {
+                            note["nullifier"] == *nf
+                                && note["spent"] == true
+                                && note["locked"] == false
+                        }),
+                    "ALL_INPUTS_SPENT_LOCKS_RETIRED",
+                )?;
+            }
+        }
+        need(
+            associations.len() == 11,
+            "ALL_ELEVEN_REAL_OUTPUT_ASSOCIATIONS",
+        )?;
+        let mut proofs = 0u64;
+        let mut network_jobs = 0u64;
+        for entry in ck(std::fs::read_dir(&self.root), "ACTOR_CAPTURE_DIRECTORY")? {
+            let entry = ck(entry, "ACTOR_CAPTURE_ENTRY")?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with("send-") && name.ends_with("-actor.json") {
+                let report: Value = ck(
+                    serde_json::from_slice(&read(&entry.path(), 65536)?),
+                    "ACTOR_CAPTURE",
+                )?;
+                proofs = proofs
+                    .checked_add(
+                        report["proof_jobs_started"]
+                            .as_u64()
+                            .ok_or("ACTOR_PROOF_COUNT")?,
+                    )
+                    .ok_or("PROOF_COUNT_OVERFLOW")?;
+                network_jobs = network_jobs
+                    .checked_add(
+                        report["network_jobs_started"]
+                            .as_u64()
+                            .ok_or("ACTOR_NETWORK_COUNT")?,
+                    )
+                    .ok_or("NETWORK_COUNT_OVERFLOW")?;
+            }
+        }
+        need(proofs == 2, "TWO_DISTINCT_PAYMENTS_EXACTLY_TWO_PROOFS")?;
+        let refusal: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("protection-later-recipient-refusal.json"),
+                65536,
+            )?),
+            "ACTUAL_PROTECTION_REFUSAL",
+        )?;
+        let first: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("send-0-retained.json"), 65536)?),
+            "FIRST_RETAINED",
+        )?;
+        need(
+            refusal["command"] == first["native_command"]
+                && refusal["candidate"] == first["candidate_sha256"]
+                && refusal["withheld_digest"] == first["frames_sha256"][3]
+                && refusal["escape_attempted"] == false
+                && refusal["original_upload_retained"] == true,
+            "LATE_RECIPIENT_REFUSAL_EXACT_CANDIDATE_CONTINUED",
+        )?;
+        save(
+            &self.root.join("result.json"),
+            &json!({"status":"PASS","payments":2,"real_outputs":11,"padding_outputs":0,
+            "one_collected_fee":7,"zero_fee_onward":true,"onward_actual_received_nullifiers":actual,
+            "all_outputs_protected_and_imported":true,"private_reconciliation":true,"output_associations":associations,
+            "proof_jobs":proofs,"network_jobs":network_jobs,
+            "completed_import_revisits_unchanged":completed_import_revisits,
+            "supplies":snapshots[0]["supplies"],"genesis_preservation":snapshots[0]["genesis_preservation"],
+            "scope":"isolated_synthetic_native_4_validator_2_complete_local_provider_copies"}),
+        )
+    }
+}
+impl Run {
+    fn supply_refusal_state(&self, owner: usize, target: u64, command: &[u8; 16]) -> Check<Value> {
+        let mut state = self.published(owner, &self.config(owner, target, true)?)?;
+        need(
+            state.view.height() == target,
+            "TWO_FACTOR_AUTHENTICATED_HEIGHT",
+        )?;
+        let registry = ck(
+            state.view.nam_registry(),
+            "TWO_FACTOR_AUTHENTICATED_REGISTRY",
+        )?;
+        need(
+            ck(
+                state.wallet.store.pndr_workflow_operation(command),
+                "TWO_FACTOR_NO_RETAINED_OPERATION",
+            )?
+            .is_none(),
+            "REFUSED_BURN_HAS_NO_WORKFLOW_OR_OUTBOX_MAPPING",
+        )?;
+        let operations = ck(
+            state
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "TWO_FACTOR_ALL_OPERATIONS",
+        )?;
+        let notes = ck(
+            state.wallet.store.nam_notes(None, 128),
+            "TWO_FACTOR_ALL_NOTES",
+        )?;
+        need(notes.len() < 128, "TWO_FACTOR_COMPLETE_NOTE_BOUND")?;
+        let mut current = Vec::new();
+        let mut eligible_c = 0u128;
+        for note in notes {
+            let opening = ck(note.opening(), "TWO_FACTOR_OPENING")?;
+            let spent = ck(state.view.spend(&note.nullifier), "TWO_FACTOR_SPENT")?.is_some();
+            let locked = ck(
+                state.wallet.store.lock_data(&note.nullifier),
+                "TWO_FACTOR_LOCKED",
+            )?
+            .is_some();
+            let eligible = state
+                .wallet
+                .pndr_eligible(&mut state.view, note.nullifier)
+                .is_ok();
+            if opening.asset == [3; 32] && eligible {
+                eligible_c += u128::from(opening.amount);
+            }
+            current.push(json!({"nullifier":hex::encode(note.nullifier),"commitment":hex::encode(note.commitment),"asset":hex::encode(opening.asset),"amount":opening.amount.to_string(),"spent":spent,"locked":locked,"eligible":eligible}));
+        }
+        let issuer = registry
+            .tokens()
+            .get(&[3; 32])
+            .ok_or("TWO_FACTOR_REGISTERED_C")?
+            .issuer;
+        let has_issuer_authority = state
+            .wallet
+            .store
+            .nam_authority_seed(crate::NamAuthorityPurpose::Issuer, issuer)
+            .is_ok();
+        Ok(
+            json!({"generation":state.wallet.store.generation(),"selection":hex::encode(ck(ck(state.wallet.store.joint_head(),"TWO_FACTOR_HEAD")?.selection_hash(),"TWO_FACTOR_SELECTION")?),"state_hash":hex::encode(state.view.state_hash()),"registry_digest":hex::encode(ck(registry.digest(),"TWO_FACTOR_REGISTRY_DIGEST")?),"eligible_c":eligible_c.to_string(),"has_issuer_authority":has_issuer_authority,"operations":operations.iter().map(|op|hex::encode(op.command)).collect::<Vec<_>>(),"notes":current}),
+        )
+    }
+    /// Exercise the maintained admission preflights on the actual published
+    /// wallets before any return. No approval is delivered: a lost IPC reply
+    /// from an earlier refusal remains unknown and is never retried here.
+    fn supply_two_factor_refusals(&self, target: u64) -> Check {
+        need(self.supply_journey(), "TWO_FACTOR_SUPPLY_FIXTURE")?;
+        let mut results = Vec::new();
+        for (owner, label, expected_c, expected_key) in [
+            (1usize, "holder-only", "80", false),
+            (0, "issuer-without-owned-note", "0", true),
+        ] {
+            let command = [0xf0 + owner as u8; 16];
+            let before = self.supply_refusal_state(owner, target, &command)?;
+            need(
+                before["eligible_c"] == expected_c
+                    && before["has_issuer_authority"] == expected_key,
+                "TWO_FACTOR_ACTUAL_SEPARATE_AUTHORITIES",
+            )?;
+            let mut state = self.published(owner, &self.config(owner, target, true)?)?;
+            need(
+                state.view.height() == target,
+                "TWO_FACTOR_AUTHENTICATED_HEIGHT",
+            )?;
+            let registry = ck(state.view.nam_registry(), "TWO_FACTOR_CURRENT_REGISTRY")?;
+            let token = registry
+                .tokens()
+                .get(&[3; 32])
+                .ok_or("TWO_FACTOR_REGISTERED_C")?;
+            need(
+                ck(token.outstanding(), "TWO_FACTOR_OUTSTANDING")? >= 20,
+                "TWO_FACTOR_VALID_BURN_AMOUNT",
+            )?;
+            let issuer = token.issuer;
+            let request = api::SupplyRequest::Burn {
+                asset_hex: "03".repeat(32),
+                amount: 20,
+                fee: 0,
+            };
+            need(request.valid(), "TWO_FACTOR_VALID_BURN_REQUEST")?;
+            // These are the production Supply handler's two checks before
+            // confirm_supply can retain an intent or queue work. Also establish
+            // the other factor positively, so an unrelated refusal cannot pass.
+            ck(
+                state.wallet.store.check_native_writable(),
+                "TWO_FACTOR_WRITABLE_OWNER",
+            )?;
+            if owner == 1 {
+                need(
+                    !ck(
+                        state.wallet.store.nam_authority_state_present(),
+                        "TWO_FACTOR_AUTHORITY_STATE",
+                    )?,
+                    "HOLDER_HAS_NO_NAM_AUTHORITY_RECORD",
+                )?;
+            }
+            let authority = state
+                .wallet
+                .store
+                .nam_authority_seed(crate::NamAuthorityPurpose::Issuer, issuer)
+                .map(drop);
+            let funding = state
+                .wallet
+                .pndr_preflight_supply_funding(&mut state.view, &request);
+            let refusal = if owner == 1 {
+                need(
+                    matches!(authority, Err(crate::WalletError::RecoveryGuarded))
+                        && funding.is_ok(),
+                    "HOLDER_BURN_REQUIRES_ACTUAL_ISSUER_AUTHORITY",
+                )?;
+                "missing_issuer_authority"
+            } else {
+                need(
+                    authority.is_ok() && matches!(funding, Err(crate::WalletError::Insufficient)),
+                    "ISSUER_BURN_REQUIRES_ACTUAL_OWNED_NOTE",
+                )?;
+                "insufficient_owned_notes"
+            };
+            drop(state);
+            let after = self.supply_refusal_state(owner, target, &command)?;
+            need(
+                before == after,
+                "TWO_FACTOR_REFUSAL_NO_PRIVATE_PUBLIC_OR_LOCK_CHANGE",
+            )?;
+            results.push(json!({"owner":NAMES[owner],"case":label,"command":hex::encode(command),"refusal":refusal,"before":before,"after_unchanged":true,"actor_started":false,"approval_delivered":false,"proof_jobs_started":0,"network_jobs_started":0,"no_workflow_or_outbox_mapping":true}));
+        }
+        save(
+            &self.root.join("supply-two-factor-refusals.json"),
+            &json!({"status":"PASS","height":target,"scope":"actual_current_state_common_owner_admission_preflights_before_ordinary_return","cases":results}),
+        )
+    }
+    fn supply_refusals(&self, stage: usize, target: u64) -> Check {
+        use ed25519_dalek::Signer;
+        need([6, 7, 8].contains(&stage), "SUPPLY_REFUSAL_BOUNDARY")?;
+        let mut owner = self.published(0, &self.config(0, target, true)?)?;
+        let registry = ck(owner.view.nam_registry(), "SUPPLY_REFUSAL_CURRENT_STATE")?;
+        let before = ck(registry.encode(), "SUPPLY_REFUSAL_STATE_BYTES")?;
+        let c = [3; 32];
+        let token = registry.tokens().get(&c).ok_or("SUPPLY_REFUSAL_TOKEN")?;
+        let original: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("supply-operation-2.json"), 65536)?),
+            "SUPPLY_ORIGINAL_MINT",
+        )?;
+        let command: [u8; 16] = ck(
+            ck(
+                hex::decode(original["command"].as_str().ok_or("MINT_COMMAND")?),
+                "MINT_HEX",
+            )?
+            .try_into(),
+            "MINT_COMMAND_LENGTH",
+        )?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command),
+            "ORIGINAL_MINT_INTENT",
+        )?
+        .ok_or("ORIGINAL_MINT_INTENT_MISSING")?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&operation.native_command),
+            "ORIGINAL_MINT_OUTBOX",
+        )?
+        .ok_or("ORIGINAL_MINT_OUTBOX_MISSING")?;
+        let mut candidate = ck(
+            cec_nam::operation::Candidate::decode(&outbox.bytes),
+            "ORIGINAL_MINT_CANDIDATE",
+        )?;
+        let (amount, role, label) = match stage {
+            6 => (21, "issuer_k0", "capped-21"),
+            7 => (20, "issuer_k0", "old-key"),
+            8 => (1, "issuer_k1", "capped-extra-1"),
+            _ => unreachable!(),
+        };
+        candidate.body.kind = cec_nam::operation::Kind::Mint {
+            asset: c,
+            amount,
+            nonce: ck(token.next_nonce(), "REFUSAL_NEXT_NONCE")?,
+        };
+        let keys = self.supply_keys()?;
+        let public = hash(keys[role].as_str().ok_or("REFUSAL_SIGNER_PUBLIC")?)?;
+        let seed = ck(
+            owner
+                .wallet
+                .store
+                .nam_authority_seed(crate::NamAuthorityPurpose::Issuer, public),
+            "REFUSAL_RETAINED_ISSUER_KEY",
+        )?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        candidate.signature = Some(
+            key.sign(&ck(
+                candidate.authorization_message(),
+                "REFUSAL_AUTHORIZATION",
+            )?)
+            .to_bytes(),
+        );
+        ck(
+            candidate.check_signature(registry.context(), key.verifying_key().to_bytes()),
+            "FRESH_CORRECT_TEST_SIGNATURE",
+        )?;
+        let refusal = registry.check(&candidate);
+        let expected = if stage == 7 {
+            cec_nam::Reject::Authorization
+        } else {
+            cec_nam::Reject::Bounds
+        };
+        need(
+            matches!(refusal,Err(ref e) if *e==expected),
+            "CURRENT_STATE_SUPPLY_REFUSAL",
+        )?;
+        need(
+            before == ck(registry.encode(), "REFUSAL_AFTER_STATE")?,
+            "REFUSAL_REGISTRY_UNCHANGED",
+        )?;
+        save(
+            &self.root.join(format!("supply-refusal-{label}.json")),
+            &json!({"status":"PASS","height":target,"asset":hex::encode(c),"requested_amount":amount.to_string(),"nonce":token.next_nonce().map_err(|_|"NONCE")?,"fresh_signature_valid_for_selected_test_key":true,"selected_test_key":hex::encode(key.verifying_key().to_bytes()),"current_issuer":hex::encode(token.issuer),"live_registry_digest":hex::encode(ck(registry.digest(),"REFUSAL_REGISTRY_DIGEST")?),"state_unchanged":true,"scope":"authenticated_current_registry_authority_and_cap_refusal; mutated_proof_not_evaluated; no_runtime_admission_or_new_proof"}),
+        )
+    }
+    fn supply_accounting(&self, target: u64) -> Check {
+        need(self.supply_journey(), "SUPPLY_FIXTURE_REQUIRED")?;
+        let mut snapshots = Vec::new();
+        for n in 0..3 {
+            self.snapshot(n, target, &format!("final-{n}"))?;
+            snapshots.push(ck(
+                serde_json::from_slice::<Value>(&read(
+                    &self.root.join(format!("final-{n}-snapshot.json")),
+                    262144,
+                )?),
+                "SUPPLY_FINAL_SNAPSHOT",
+            )?);
+        }
+        need(
+            snapshots.iter().all(|s| {
+                s["state_hash"] == snapshots[0]["state_hash"]
+                    && s["supplies"] == snapshots[0]["supplies"]
+                    && s["fee_holding"] == "7"
+                    && s["payment_count"] == 10
+            }),
+            "SUPPLY_COMMON_AUTHENTICATED_FINAL_STATE",
+        )?;
+        let amount = |owner: usize, asset: &str| -> Check<u128> {
+            snapshots[owner]["balances"][asset]
+                .as_str()
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| "SUPPLY_BALANCE".into())
+        };
+        let native = hex::encode(cec_nam::note::NATIVE);
+        let c = "03".repeat(32);
+        let d = "04".repeat(32);
+        need(
+            amount(0, &native)? == 993
+                && amount(1, &native)? == 0
+                && amount(0, &c)? == 10
+                && amount(1, &c)? == 70
+                && amount(0, &d)? == 10
+                && amount(1, &d)? == 100,
+            "SUPPLY_EXACT_OWNER_BALANCES",
+        )?;
+        let keys = self.supply_keys()?;
+        let tokens = snapshots[0]["supplies"]["tokens"]
+            .as_array()
+            .ok_or("SUPPLY_FINAL_TOKENS")?;
+        for (asset, issued, burned, outstanding, nonce, issuer, policy, cap) in [
+            (
+                &c,
+                "100",
+                "20",
+                "80",
+                "4",
+                "issuer_k1",
+                "lifetime_cap",
+                Some("100"),
+            ),
+            (
+                &d,
+                "130",
+                "20",
+                "110",
+                "3",
+                "issuer_k0",
+                "issuer_managed",
+                None,
+            ),
+        ] {
+            let row = tokens
+                .iter()
+                .find(|t| t["asset"] == *asset)
+                .ok_or("SUPPLY_REGISTERED_FINAL_TOKEN")?;
+            need(
+                row["lifetime_issued"] == issued
+                    && row["burned"] == burned
+                    && row["outstanding"] == outstanding
+                    && row["authority_nonce"] == nonce
+                    && row["issuer"] == keys[issuer]
+                    && row["policy"] == policy
+                    && row["lifetime_cap"].as_str() == cap,
+                "SUPPLY_EXACT_COUNTER_POLICY_ISSUER_NONCE",
+            )?;
+        }
+        let initial: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("initial-0-snapshot.json"), 262144)?),
+            "SUPPLY_INITIAL_SNAPSHOT",
+        )?;
+        need(
+            snapshots[0]["supplies"]["native"] == initial["supplies"]["native"],
+            "SUPPLY_NATIVE_ISSUANCE_UNCHANGED",
+        )?;
+        for asset in ["01".repeat(32), "02".repeat(32)] {
+            let original = initial["supplies"]["tokens"]
+                .as_array()
+                .ok_or("GENESIS_TOKENS")?
+                .iter()
+                .find(|t| t["asset"] == asset)
+                .ok_or("GENESIS_TOKEN")?;
+            need(
+                tokens.iter().find(|t| t["asset"] == asset) == Some(original),
+                "UNTOUCHED_GENESIS_TOKEN_SUPPLY",
+            )?;
+            for n in 0..3 {
+                need(
+                    amount(n, &asset)?
+                        == if n == 0 {
+                            if asset == "01".repeat(32) { 700 } else { 900 }
+                        } else {
+                            0
+                        },
+                    "UNTOUCHED_GENESIS_TOKEN_NOTES",
+                )?;
+            }
+        }
+        let notes = snapshots
+            .iter()
+            .enumerate()
+            .flat_map(|(owner, s)| {
+                s["notes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |note| (owner, note))
+            })
+            .collect::<Vec<_>>();
+        let mut associations = Vec::new();
+        let mut consumed = Vec::new();
+        let mut transactions = Vec::new();
+        let mut monetary_proofs = 0usize;
+        for stage in 0..10 {
+            let load = |suffix: &str| -> Check<Value> {
+                ck(
+                    serde_json::from_slice(&read(
+                        &self
+                            .root
+                            .join(format!("supply-{stage}-{suffix}-retained.json")),
+                        262144,
+                    )?),
+                    "SUPPLY_RETAINED_EVIDENCE",
+                )
+            };
+            let prepared = load("prepared")?;
+            let final_row = load("inspect")?;
+            need(
+                prepared == final_row,
+                "SUPPLY_EXACT_REOPEN_CANDIDATE_SIGNATURE_FRAMES_INPUTS",
+            )?;
+            monetary_proofs += usize::from(final_row["monetary_proof"] == true);
+            let tx = final_row["transaction"].as_str().ok_or("SUPPLY_FINAL_TX")?;
+            need(
+                !transactions.contains(&tx.to_owned()),
+                "TEN_DISTINCT_SUPPLY_OPERATION_IDS",
+            )?;
+            transactions.push(tx.to_owned());
+            for output in final_row["outputs"]
+                .as_array()
+                .ok_or("SUPPLY_FINAL_OUTPUTS")?
+            {
+                let matches = notes
+                    .iter()
+                    .filter(|(_, n)| {
+                        n["origin"] == tx
+                            && n["index"] == output["index"]
+                            && n["commitment"] == output["commitment"]
+                    })
+                    .collect::<Vec<_>>();
+                need(
+                    matches.len() == 1,
+                    "SUPPLY_EVERY_REAL_OUTPUT_EXACTLY_ONE_OWNER",
+                )?;
+                let (owner, note) = *matches[0];
+                need(
+                    note["asset"] == output["asset"] && note["amount"] == output["amount"],
+                    "SUPPLY_PRIVATE_PUBLIC_OUTPUT_ASSOCIATION",
+                )?;
+                associations.push(json!({"stage":stage,"transaction":tx,"owner":NAMES[owner],"index":output["index"],"position":note["position"],"commitment":note["commitment"],"asset":note["asset"],"amount":note["amount"],"spent":note["spent"],"eligible":note["eligible"],"role":output["role"]}));
+            }
+            for nf in final_row["inputs"]
+                .as_array()
+                .ok_or("SUPPLY_FINAL_INPUTS")?
+            {
+                need(
+                    !consumed.contains(nf)
+                        && notes.iter().any(|(_, note)| {
+                            note["nullifier"] == *nf
+                                && note["spent"] == true
+                                && note["locked"] == false
+                        }),
+                    "SUPPLY_CONSUMED_INPUT_SPENT_LOCK_RETIRED",
+                )?;
+                consumed.push(nf.clone());
+            }
+        }
+        need(
+            monetary_proofs == 7
+                && associations.len() == 11
+                && consumed.len() == 5
+                && associations
+                    .iter()
+                    .filter(|o| o["eligible"] == true)
+                    .count()
+                    == 7
+                && associations.iter().filter(|o| o["spent"] == true).count() == 4,
+            "ELEVEN_OUTPUTS_FIVE_INPUTS_SEVEN_UNSPENT_NEW_NOTES",
+        )?;
+        let original_count = self
+            .genesis
+            .ledger()
+            .descriptor()
+            .nam_genesis()
+            .commitments()
+            .len() as u64;
+        need(
+            snapshots[0]["tree_size"].as_u64() == Some(original_count + associations.len() as u64),
+            "SUPPLY_ACTUAL_TREE_APPEND_COUNT",
+        )?;
+        let return_row: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("supply-4-inspect-retained.json"),
+                262144,
+            )?),
+            "ORDINARY_RETURN_RETAINED",
+        )?;
+        let minted_inputs = notes
+            .iter()
+            .filter(|(owner, n)| {
+                *owner == 1
+                    && n["spent"] == true
+                    && n["internal"] == false
+                    && transactions[2..4].iter().any(|tx| n["origin"] == *tx)
+            })
+            .map(|(_, n)| n["nullifier"].clone())
+            .collect::<Vec<_>>();
+        let return_inputs = return_row["inputs"]
+            .as_array()
+            .ok_or("ORDINARY_RETURN_INPUTS")?;
+        need(
+            minted_inputs.len() == 2
+                && return_inputs.len() == 2
+                && minted_inputs.iter().all(|nf| return_inputs.contains(nf))
+                && return_row["fee"] == "0",
+            "ORDINARY_RETURN_SPENT_BOTH_NORMALLY_IMPORTED_MINTS",
+        )?;
+        let two_factor: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("supply-two-factor-refusals.json"),
+                262144,
+            )?),
+            "ACTUAL_TWO_FACTOR_REFUSAL_EVIDENCE",
+        )?;
+        need(
+            two_factor["status"] == "PASS"
+                && two_factor["scope"]
+                    == "actual_current_state_common_owner_admission_preflights_before_ordinary_return"
+                && two_factor["cases"].as_array().is_some_and(|cases| {
+                    cases.len() == 2
+                        && cases[0]["case"] == "holder-only"
+                        && cases[0]["refusal"] == "missing_issuer_authority"
+                        && cases[1]["case"] == "issuer-without-owned-note"
+                        && cases[1]["refusal"] == "insufficient_owned_notes"
+                        && cases.iter().all(|case| {
+                            case["after_unchanged"] == true
+                                && case["actor_started"] == false
+                                && case["approval_delivered"] == false
+                                && case["proof_jobs_started"] == 0
+                                && case["network_jobs_started"] == 0
+                        })
+                }),
+            "BOTH_ACTUAL_OWNER_TWO_FACTOR_PREFLIGHT_REFUSALS_REQUIRED",
+        )?;
+        let refusal: Value = ck(
+            serde_json::from_slice(&read(
+                &self
+                    .root
+                    .join("protection-later-supply-change-refusal.json"),
+                65536,
+            )?),
+            "SUPPLY_LATE_OUTPUT_PROTECTION_REFUSAL",
+        )?;
+        let burn: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("supply-5-inspect-retained.json"),
+                262144,
+            )?),
+            "SUPPLY_BURN_EXACT_CANDIDATE",
+        )?;
+        need(
+            refusal["command"] == burn["native_command"]
+                && refusal["candidate"] == burn["candidate_sha256"]
+                && refusal["withheld_digest"] == burn["frames_sha256"][1]
+                && refusal["note_count"] == 2
+                && refusal["sender_only"] == true
+                && refusal["escape_attempted"] == false
+                && refusal["original_upload_retained"] == true,
+            "LATER_REAL_SUPPLY_CHANGE_WITHHELD_THEN_EXACT_CANDIDATE_RESTORED",
+        )?;
+        save(
+            &self.root.join("result.json"),
+            &json!({"status":"PASS","operations":10,"monetary_operations":7,"real_outputs":associations.len(),"consumed_inputs":consumed,"final_unspent_new_notes":7,"fee_holding":"7","tree_size":snapshots[0]["tree_size"],"tree_root":snapshots[0]["tree_root"],"state_hash":snapshots[0]["state_hash"],"supplies":snapshots[0]["supplies"],"genesis_preservation":snapshots[0]["genesis_preservation"],"output_associations":associations,"exact_reopen_candidates_unchanged":true,"ordinary_imported_mints_spent":true,"later_supply_output_protection_refusal_exact_continuation":true,"actual_holder_only_and_issuer_only_preflight_refusals":true,"scope":"isolated_synthetic_native_supply_journey"}),
+        )
+    }
+    fn supply_keys(&self) -> Check<Value> {
+        ck(
+            serde_json::from_slice(&read(&self.root.join("supply-authorities.json"), 65536)?),
+            "PUBLIC_SUPPLY_AUTHORITIES",
+        )
+    }
+    fn supply_provision(&self) -> Check {
+        need(self.supply_journey(), "SUPPLY_FIXTURE_REQUIRED")?;
+        let keys = self.supply_keys()?;
+        need(
+            self.genesis.ledger().registry().admission_key()
+                == hash(keys["admission"].as_str().ok_or("ADMISSION_KEY")?)?,
+            "PRESELECTED_ADMISSION_ANCHOR",
+        )?;
+        let mut owner = self.published(0, &self.config(0, 1, false)?)?;
+        for role in ["admission", "issuer_k0", "issuer_k1"] {
+            let seed = supply_authority_seed(&self.root, role)?;
+            let purpose = if role == "admission" {
+                crate::NamAuthorityPurpose::Admission
+            } else {
+                crate::NamAuthorityPurpose::Issuer
+            };
+            let public = ck(
+                owner.wallet.provision_nam_authority(purpose, *seed),
+                "PROVISION_PRIVATE_AUTHORITY",
+            )?;
+            need(
+                hex::encode(public) == keys[role].as_str().ok_or("SELECTED_AUTHORITY")?,
+                "SELECTED_AUTHORITY_MATCH",
+            )?;
+        }
+        save(
+            &self.root.join("supply-provisioned.json"),
+            &json!({"status":"PASS","owner":"p","public_keys":keys,"encrypted_private_authorities":3,"ordinary_holder_authorities":0,"preselected_admission_anchor_matched":true}),
+        )
+    }
+    fn supply_request(&self, stage: usize) -> Check<Option<api::SupplyRequest>> {
+        let c = "03".repeat(32);
+        let d = "04".repeat(32);
+        let keys = self.supply_keys()?;
+        let key = |role: &str| {
+            keys[role]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "SUPPLY_KEY".to_owned())
+        };
+        let mint = |asset_hex: String, amount| -> Check<_> {
+            Ok(api::SupplyRequest::Mint {
+                legs: vec![api::PaymentLeg {
+                    root_hex: self.card(1, false)?.0,
+                    asset_hex: asset_hex.clone(),
+                    amount,
+                }],
+                asset_hex,
+            })
+        };
+        Ok(Some(match stage {
+            0 => api::SupplyRequest::Register {
+                asset_hex: c,
+                precision: 0,
+                policy: api::SupplyPolicy::LifetimeCap { cap: 100 },
+                issuer_hex: key("issuer_k0")?,
+            },
+            1 => api::SupplyRequest::Register {
+                asset_hex: d,
+                precision: 0,
+                policy: api::SupplyPolicy::IssuerManaged,
+                issuer_hex: key("issuer_k0")?,
+            },
+            2 => mint(c, 80)?,
+            3 => mint(d, 80)?,
+            4 => return Ok(None),
+            5 => api::SupplyRequest::Burn {
+                asset_hex: c,
+                amount: 20,
+                fee: 7,
+            },
+            6 => api::SupplyRequest::Burn {
+                asset_hex: d,
+                amount: 20,
+                fee: 0,
+            },
+            7 => api::SupplyRequest::Rotate {
+                asset_hex: c,
+                new_issuer_hex: key("issuer_k1")?,
+            },
+            8 => mint(c, 20)?,
+            9 => mint(d, 50)?,
+            _ => return Err("EXACT_TEN_SUPPLY_STAGES".into()),
+        }))
+    }
+    fn supply_sender(stage: usize) -> usize {
+        if stage == 4 { 1 } else { 0 }
+    }
+    fn supply_outputs(stage: usize) -> usize {
+        match stage {
+            0 | 1 | 7 => 0,
+            2 | 3 | 6 | 8 | 9 => 1,
+            4 => 4,
+            5 => 2,
+            _ => usize::MAX,
+        }
+    }
+    fn supply_return_legs(&self) -> Check<Vec<api::PaymentLeg>> {
+        let root_hex = self.card(0, false)?.0;
+        Ok(["03", "04"]
+            .map(|a| api::PaymentLeg {
+                root_hex: root_hex.clone(),
+                asset_hex: a.repeat(32),
+                amount: 30,
+            })
+            .to_vec())
+    }
+    /// Retain once while production is paused; submit/continue only that original
+    /// command after the supervisor resumes the same native signing stores.
+    fn supply_prepared_readback(&self, stage: usize, target: u64, native_paused: bool) -> Check {
+        let record: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("supply-operation-{stage}.json")),
+                65536,
+            )?),
+            "ORIGINAL_PREPARED_OPERATION",
+        )?;
+        let command: [u8; 16] = ck(
+            ck(
+                hex::decode(record["command"].as_str().ok_or("PREPARED_COMMAND")?),
+                "PREPARED_COMMAND_HEX",
+            )?
+            .try_into(),
+            "PREPARED_COMMAND_LENGTH",
+        )?;
+        let sender = Self::supply_sender(stage);
+        let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command),
+            "PREPARED_ORIGINAL_INTENT",
+        )?
+        .ok_or("PREPARED_INTENT_MISSING")?;
+        need(
+            operation.supply().map(|s| s.request.clone()) == self.supply_request(stage)?,
+            "PREPARED_ORIGINAL_REQUEST",
+        )?;
+        need(
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_workflow_initial_protection(&operation.native_command),
+                "PREPARED_AUTHENTICATED_INITIAL_PROTECTION",
+            )?,
+            "ORIGINAL_FULL_INITIAL_PROTECTION_REQUIRED",
+        )?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&operation.native_command),
+            "PREPARED_EXACT_OUTBOX",
+        )?
+        .ok_or("PREPARED_OUTBOX_MISSING")?;
+        let tx = hex::encode(outbox.tx);
+        let dispatch = ck(
+            owner
+                .wallet
+                .pndr_owner_proof_dispatched(operation.native_command),
+            "PREPARED_ORIGINAL_DISPATCH",
+        )?;
+        need(dispatch, "ORIGINAL_DISPATCH_MARKER_REQUIRED")?;
+        let services = self.services(&self.config(sender, target, true)?)?;
+        let authority = ck(
+            services.connect(),
+            "PREPARED_ORIGINAL_PUBLICATION_AUTHORITY",
+        )?;
+        let exposure = ck(
+            owner
+                .wallet
+                .store
+                .pndr_recovered_exposure(&operation.native_command, &authority),
+            "PREPARED_EXISTING_ESCAPE_ASSOCIATION",
+        )?;
+        let exposure = match exposure {
+            crate::wallet_store::pndr_send_store::ExposureObservation::Unknown => {
+                json!({"state":"unknown","locks_and_possible_exposure_retained":true})
+            }
+            crate::wallet_store::pndr_send_store::ExposureObservation::AuthenticatedPossible {
+                decisions,
+            } => {
+                json!({"state":"authenticated_possible","decisions":decisions,"locks_and_possible_exposure_retained":true})
+            }
+        };
+        drop(owner);
+        save(
+            &self.root.join(format!("supply-prepared-{stage}.json")),
+            &json!({"command":hex::encode(command),"transaction":tx,"full_initial_protection":true,"proof_or_signing_dispatch_retained":dispatch,"existing_exposure":exposure,"native_paused":native_paused,"scope":if native_paused {"authenticated_retained_readback_no_actor_or_dispatch"} else {"immutable_candidate_readback_after_node_hint_before_authenticated_receipt"}}),
+        )?;
+        // Includes exact dispatch/intent/nullifiers/frames. Opening the original
+        // publication may reconcile it; no proof, signature, ESCAPE or release
+        // routine is called, and existing exposure is never cleared.
+        self.supply_capture(stage, target, "prepared")
+    }
+    fn supply_owner_recovery(
+        &self,
+        target: u64,
+        deadline: Instant,
+    ) -> Check<OwnerAuthorizedProofRecovery> {
+        const COMMAND: &str = "bf4a8b921b1f90dcff271e9dc348d41e";
+        const NATIVE: &str = "44380526a2394d2415f0a95a50b15e9f0a6c329cfbe548979072aeab8fbff41e";
+        const REQUEST: &str = "c918aee7a935b1b74f080df757ed7ef35b1097d57a350af43b76b7e0cb222df8";
+        const DECISION: &str = "d555db256c0478d3e1ae0e0244378f2c2e087be05b5370ae139827ac0e5e2170";
+        const EVIDENCE: &str = "a296b124edd1259425a95fb6d2e8dd41ec0eae19dc89196b7f71a712bba93cc4";
+        need(
+            self.root == Path::new(FRESH_SUPPLY_ROOT) && target == 6 && Instant::now() < deadline,
+            "EXACT_OWNER_RECOVERY_SCOPE",
+        )?;
+        let decision = read(
+            &self.root.join("owner-authorized-recovery-decision.json"),
+            65536,
+        )?;
+        let evidence = read(
+            &self.root.join("owner-authorized-recovery-evidence.json"),
+            65536,
+        )?;
+        need(
+            hex::encode(Sha256::digest(&decision)) == DECISION
+                && hex::encode(Sha256::digest(&evidence)) == EVIDENCE,
+            "EXACT_OWNER_DECISION_AND_HISTORICAL_EVIDENCE",
+        )?;
+        let evidence_data: Value =
+            ck(serde_json::from_slice(&evidence), "OWNER_RECOVERY_EVIDENCE")?;
+        let files = [
+            "runtime.json",
+            "supply-operation-2.json",
+            "supply-submit-2-actor.json",
+            "execution-outcome.json",
+            "supply-diagnose-2-before.json",
+            "observation-codec-diagnostic-outcome.json",
+            "captures/supply-submit-2/process.json",
+            "captures/supply-submit-2/stdout",
+            "captures/supply-submit-2/stderr",
+            "captures/supply-submit-2/wait.json",
+        ];
+        need(
+            evidence_data["files"]
+                .as_object()
+                .is_some_and(|v| v.len() == files.len()),
+            "OWNER_RECOVERY_EVIDENCE_FILES",
+        )?;
+        for name in files {
+            need(
+                evidence_data["files"][name].as_str()
+                    == Some(
+                        hex::encode(Sha256::digest(read(
+                            &self.root.join(name),
+                            16 * 1024 * 1024,
+                        )?))
+                        .as_str(),
+                    ),
+                "OWNER_RECOVERY_RETAINED_EVIDENCE_CHANGED",
+            )?;
+        }
+        let manifest_sha = hex::encode(Sha256::digest(ck(
+            std::fs::read(self.native.join("manifest.json")),
+            "OWNER_RECOVERY_MANIFEST",
+        )?));
+        need(
+            evidence_data["run_id"] == self.manifest["run_id"]
+                && evidence_data["native_manifest_sha256"] == manifest_sha
+                && evidence_data["failed_actor_sha256"]
+                    == self.input["roles"]["wallet_test"]["sha256_hex"],
+            "OWNER_RECOVERY_ORIGINAL_ARTIFACTS",
+        )?;
+        let attempt_raw = read(
+            &self.root.join("owner-authorized-recovery-attempt.json"),
+            65536,
+        )?;
+        let attempt: Value = ck(
+            serde_json::from_slice(&attempt_raw),
+            "OWNER_RECOVERY_ATTEMPT",
+        )?;
+        let issued = attempt["issued_monotonic_ns"]
+            .as_u64()
+            .ok_or("OWNER_RECOVERY_ISSUED")?;
+        let end = attempt["deadline_monotonic_ns"]
+            .as_u64()
+            .ok_or("OWNER_RECOVERY_END")?;
+        let inherited: u64 = std::env::var("CEC_NAM_NATIVE_READY_DEADLINE_NS")
+            .map_err(|_| "OWNER_RECOVERY_PARENT")?
+            .parse()
+            .map_err(|_| "OWNER_RECOVERY_PARENT")?;
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                && clock.tv_sec >= 0
+                && clock.tv_nsec >= 0,
+            "OWNER_RECOVERY_MONOTONIC",
+        )?;
+        let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
+        let boot = ck(
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+            "OWNER_RECOVERY_BOOT",
+        )?;
+        need(
+            attempt["schema"] == "cec-nam-owner-authorized-mint-c-recovery-attempt-v1"
+                && attempt["boot_id"].as_str() == Some(boot.trim())
+                && attempt["command"] == COMMAND
+                && attempt["request_sha256"] == REQUEST
+                && attempt["attempt_seconds"] == 7200
+                && attempt["proof_seconds"] == 1800
+                && attempt["decision_sha256"] == DECISION
+                && attempt["evidence_sha256"] == EVIDENCE
+                && attempt["runtime_sha256"] == evidence_data["files"]["runtime.json"]
+                && attempt["manifest_sha256"] == manifest_sha
+                && attempt["provider_build_id"] == evidence_data["provider_build"]
+                && issued.checked_add(7_200_000_000_000) == Some(end)
+                && end == inherited
+                && u128::from(issued) <= now
+                && now < u128::from(end),
+            "OWNER_RECOVERY_EXACT_ABSOLUTE_ATTEMPT",
+        )?;
+        let correction_path = std::env::var_os("CEC_NAM_OWNER_RECOVERY_ARTIFACT_CORRECTION")
+            .map(PathBuf::from)
+            .ok_or("OWNER_RECOVERY_EXPLICIT_PRECONSUMPTION_CORRECTION")?;
+        need(
+            correction_path
+                == self
+                    .root
+                    .join("owner-authorized-recovery-artifact-correction-2.json"),
+            "OWNER_RECOVERY_CORRECTION_PATH",
+        )?;
+        let correction_raw = read(&correction_path, 65536)?;
+        let correction: Value = ck(
+            serde_json::from_slice(&correction_raw),
+            "OWNER_RECOVERY_CORRECTION",
+        )?;
+        let verifier_build = correction["corrected_archive_verifier_build_id"]
+            .as_str()
+            .ok_or("OWNER_RECOVERY_VERIFIER_BUILD")?;
+        hash(verifier_build)?;
+        need(
+            std::env::var_os("CEC_NAM_SUPPLEMENTAL_ARCHIVE_VERIFIER_SELECTION").map(PathBuf::from)
+                == Some(self.root.join(format!(
+                    "supplemental-archive-verifier-selection-{verifier_build}.json"
+                )))
+                && self.roles["verifier"]["sha256_hex"]
+                    == self.input["roles"]["verifier"]["sha256_hex"]
+                && self.roles["supplemental_verifier"]["sha256_hex"]
+                    != self.input["roles"]["verifier"]["sha256_hex"],
+            "OWNER_RECOVERY_CURRENT_WORKFLOW_AUDITOR",
+        )?;
+        let attempt_sha = hex::encode(Sha256::digest(&attempt_raw));
+        need(
+            attempt_sha == "07c78cf1dc4671399d7bccdbcb3d14f0fcfad61f2799f84be9fcbfa866ba3c53"
+                && correction.as_object().is_some_and(|v| v.len() == 19)
+                && correction["predecessor_artifact_correction_sha256"]
+                    == "be11e30ba26b7b0e26229e76855ce233308a8bd40563a5165f206a56de69e93b"
+                && hex::encode(Sha256::digest(read(
+                    &self
+                        .root
+                        .join("owner-authorized-recovery-artifact-correction.json"),
+                    65536,
+                )?)) == "be11e30ba26b7b0e26229e76855ce233308a8bd40563a5165f206a56de69e93b"
+                && correction["schema"]
+                    == "cec-nam-owner-authorized-mint-c-recovery-artifact-correction-v1"
+                && correction["original_attempt_sha256"] == attempt_sha
+                && correction["original_owner_build_id"] == attempt["owner_build_id"]
+                && correction["original_owner_build_id"]
+                    == "db3025f55de9aba3add329235639199ace051979ea2266b22381edb3f7a28033"
+                && correction["corrected_owner_build_id"] != correction["original_owner_build_id"]
+                && correction["provider_build_id"] == attempt["provider_build_id"]
+                && correction["archive_verifier_build_id"] == attempt["archive_verifier_build_id"]
+                && correction["corrected_archive_verifier_build_id"]
+                    != correction["archive_verifier_build_id"]
+                && correction["primary_verifier_sha256"] == self.roles["verifier"]["sha256_hex"]
+                && correction["supplemental_verifier_sha256"]
+                    == self.roles["supplemental_verifier"]["sha256_hex"]
+                && correction["decision_sha256"] == attempt["decision_sha256"]
+                && correction["evidence_sha256"] == attempt["evidence_sha256"]
+                && correction["runtime_sha256"] == attempt["runtime_sha256"]
+                && correction["manifest_sha256"] == attempt["manifest_sha256"]
+                && correction["boot_id"] == attempt["boot_id"]
+                && correction["issued_monotonic_ns"] == attempt["issued_monotonic_ns"]
+                && correction["deadline_monotonic_ns"] == attempt["deadline_monotonic_ns"]
+                && correction["proof_seconds"] == 1800
+                && correction["attempt_seconds"] == 7200,
+            "OWNER_RECOVERY_CORRECTION_PRESERVES_ORIGINAL_AUTHORITY_AND_PARENT",
+        )?;
+        let build = correction["corrected_owner_build_id"]
+            .as_str()
+            .ok_or("OWNER_RECOVERY_OWNER_BUILD")?;
+        hash(build)?;
+        let selected: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("owner-selection-{build}.json")),
+                65536,
+            )?),
+            "OWNER_RECOVERY_OWNER_SELECTION",
+        )?;
+        let executable = ck(std::env::current_exe(), "OWNER_RECOVERY_EXECUTABLE")?;
+        let actual = pin(&executable)?;
+        need(
+            selected["owner_build_id"] == build
+                && selected["wallet_test"]["sha256_hex"] == actual.sha256_hex
+                && selected["wallet_test"]["path"].as_str() == executable.to_str()
+                && selected["original_runtime_sha256"] == attempt["runtime_sha256"]
+                && selected["native_manifest_sha256"] == manifest_sha,
+            "OWNER_RECOVERY_ACTUAL_SELECTED_EXECUTABLE",
+        )?;
+        let original: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("supply-operation-2.json"), 65536)?),
+            "OWNER_RECOVERY_ORIGINAL_REQUEST",
+        )?;
+        need(
+            original["stage"] == 2
+                && original["command"] == COMMAND
+                && original["local_request_id"] == COMMAND
+                && original["request_sha256"] == REQUEST
+                && original["supply"]
+                    == ck(
+                        serde_json::to_value(self.supply_request(2)?),
+                        "OWNER_RECOVERY_APPROVAL",
+                    )?,
+            "OWNER_RECOVERY_EXACT_APPROVAL",
+        )?;
+        let clients = self.owner(0).join("client");
+        let socket = self.root.join("owner-0.sock");
+        need(
+            read(&clients.join("context.json"), 4096)?
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clients),
+                    "OWNER_RECOVERY_CLIENT_CONTEXT",
+                )?,
+            "OWNER_RECOVERY_EXISTING_CLIENT_CONTEXT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &clients),
+            "OWNER_RECOVERY_CLIENT",
+        )?;
+        let retained = ck(
+            client.load(COMMAND),
+            "OWNER_RECOVERY_RETAINED_CLIENT_REQUEST",
+        )?;
+        need(
+            retained.command_id() == Some(COMMAND)
+                && retained.local_request_id() == COMMAND
+                && retained.request_sha256_hex() == REQUEST,
+            "OWNER_RECOVERY_RETAINED_APPROVAL_BINDING",
+        )?;
+        let mut owner = self.published(0, &self.config(0, target, true)?)?;
+        need(
+            owner.view.height() == target,
+            "OWNER_RECOVERY_AUTHENTICATED_HEIGHT",
+        )?;
+        let previously_prepared: OwnerAuthorizedProofRecovery = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("owner-authorized-recovery-grant.json"),
+                65536,
+            )?),
+            "OWNER_RECOVERY_PRIOR_UNCONSUMED_PREPARATION",
+        )?;
+        need(
+            previously_prepared.request_sha256 == hash(REQUEST)?
+                && previously_prepared.owner_decision_sha256 == hash(DECISION)?
+                && previously_prepared.recovery_actor_sha256
+                    == hash("ecb972ca447c53faba9f60f01aae076b9ac512fb5ea79e707d3b51bcf67f6dc2")?,
+            "OWNER_RECOVERY_EXACT_PRIOR_PRECONSUMPTION_FAILURE",
+        )?;
+        ck(
+            owner
+                .wallet
+                .store
+                .pndr_owner_recovery_check_unconsumed(&previously_prepared),
+            "OWNER_RECOVERY_AUTHENTICATED_UNCHANGED_HEAD_AND_UNCONSUMED_DISPOSITION",
+        )?;
+        save(
+            &self
+                .root
+                .join("owner-authorized-recovery-preconsumption-readback.json"),
+            &json!({
+                "binding":previously_prepared.binding,"consumed_record_present":false,
+                "authenticated_height":owner.view.height(),"scope":"normal published open, exact original selected head/preparation and explicit absence; no permit or mutation"
+            }),
+        )?;
+        let command: [u8; 16] = ck(
+            ck(hex::decode(COMMAND), "OWNER_RECOVERY_COMMAND")?.try_into(),
+            "OWNER_RECOVERY_COMMAND_LENGTH",
+        )?;
+        let binding = ck(
+            owner
+                .wallet
+                .store
+                .pndr_owner_recovery_binding(command, hash(NATIVE)?),
+            "OWNER_RECOVERY_COMPLETE_RETAINED_PREPARATION",
+        )?;
+        let mut evidence_hash = Sha256::new();
+        evidence_hash.update(b"CEC-NAM-OWNER-RECOVERY-EVIDENCE-AND-ABSOLUTE-ATTEMPT\x01");
+        evidence_hash.update(&evidence);
+        evidence_hash.update(&attempt_raw);
+        evidence_hash.update(&correction_raw);
+        evidence_hash.update(hash(
+            self.roles["verifier"]["sha256_hex"]
+                .as_str()
+                .ok_or("OWNER_RECOVERY_VERIFIER_PIN")?,
+        )?);
+        evidence_hash.update(hash(
+            self.roles["supplemental_verifier"]["sha256_hex"]
+                .as_str()
+                .ok_or("OWNER_RECOVERY_SUPPLEMENTAL_VERIFIER_PIN")?,
+        )?);
+        for name in [
+            "execution-outcome-1.json",
+            "captures/supply-recover-2/process.json",
+            "captures/supply-recover-2/stdout",
+            "captures/supply-recover-2/stderr",
+            "captures/supply-recover-2/wait.json",
+            "execution-outcome-2.json",
+            "captures/supply-recover-2-02/process.json",
+            "captures/supply-recover-2-02/stdout",
+            "captures/supply-recover-2-02/stderr",
+            "captures/supply-recover-2-02/wait.json",
+            "owner-authorized-recovery-grant.json",
+            "owner-authorized-recovery-preconsumption-readback.json",
+        ] {
+            evidence_hash.update(Sha256::digest(read(
+                &self.root.join(name),
+                16 * 1024 * 1024,
+            )?));
+        }
+        let grant = OwnerAuthorizedProofRecovery {
+            binding,
+            request_sha256: hash(REQUEST)?,
+            native_manifest_sha256: hash(&manifest_sha)?,
+            owner_decision_sha256: hash(DECISION)?,
+            evidence_sha256: evidence_hash.finalize().into(),
+            failed_actor_sha256: hash(
+                evidence_data["failed_actor_sha256"]
+                    .as_str()
+                    .ok_or("OWNER_RECOVERY_FAILED_ARTIFACT")?,
+            )?,
+            recovery_actor_sha256: hash(&actual.sha256_hex)?,
+        };
+        save(
+            &self
+                .root
+                .join("owner-authorized-recovery-grant-correction-2.json"),
+            &grant,
+        )?;
+        Ok(grant)
+    }
+    fn supply_stage(&self, stage: usize, target: u64, submit: bool) -> Check {
+        self.supply_stage_inner(stage, target, submit, false)
+    }
+    fn supply_stage_inner(&self, stage: usize, target: u64, submit: bool, recover: bool) -> Check {
+        need(self.supply_journey() && stage < 10, "SELECTED_SUPPLY_STAGE")?;
+        if !submit {
+            return self.supply_prepared_readback(stage, target, true);
+        }
+        let handoff = native_ready_handoff()?;
+        let gated = handoff.is_some();
+        let (deadline, ready) = match handoff {
+            Some((end, ready)) => (Some(end), Some(ready)),
+            None => (None, None),
+        };
+        let sender = Self::supply_sender(stage);
+        let request = self.supply_request(stage)?;
+        let path = self.root.join(format!("supply-operation-{stage}.json"));
+        need(gated || path.exists(), "SUPPLY_ORIGINAL_OPERATION_REQUIRED")?;
+        let label = self.unused_label(&format!(
+            "supply-{}-{stage}",
+            if recover {
+                "recover"
+            } else if submit {
+                "submit"
+            } else {
+                "prepare"
+            }
+        ))?;
+        let recovery = if recover {
+            need(
+                stage == 2 && submit && gated,
+                "OWNER_RECOVERY_EXACT_FIRST_PROOF_PHASE",
+            )?;
+            Some(self.supply_owner_recovery(target, deadline.ok_or("OWNER_RECOVERY_PARENT")?)?)
+        } else {
+            None
+        };
+        let refusal_path = self
+            .root
+            .join("protection-later-supply-change-refusal.json");
+        let _withhold = if stage == 5 && gated && !refusal_path.exists() {
+            Some(TestEnvironment::set(
+                "CEC_NAM_SUPPLY_WITHHOLD_LATER_OUTPUT",
+                &refusal_path,
+            ))
+        } else {
+            None
+        };
+        self.actor_until_with_recovery(sender,target,true,&label,deadline,ready,recovery,|client,actor| {
+            let (command, retained) = if path.exists() {
+                let previous: Value = ck(serde_json::from_slice(&read(&path,65536)?),"SUPPLY_RETAINED_OPERATION")?;
+                let retained = ck(client.load(previous["local_request_id"].as_str().ok_or("SUPPLY_LOCAL_REQUEST")?),"SUPPLY_RETAINED_CLIENT")?;
+                need(retained.request_sha256_hex() == previous["request_sha256"].as_str().ok_or("SUPPLY_REQUEST_HASH")?,"EXACT_SUPPLY_RETAINED_BYTES")?;
+                (previous["command"].as_str().ok_or("SUPPLY_COMMAND")?.to_owned(),retained)
+            } else {
+                let command = ck(client.new_contact_command_id(),"SUPPLY_NEW_COMMAND")?;
+                let approval = if let Some(request) = request.clone() {
+                    Command::Supply {command_id:command.clone(),request}
+                } else {
+                    let quote_command = Command::Quote {legs:self.supply_return_legs()?,fee:0,memo:"ordinary return of actually imported minted notes".into(),request_id:None};
+                    let end=Instant::now()+Duration::from_secs(120);
+                    let response=loop {
+                        match client.contact_payment(quote_command.clone()) {
+                            Ok(response)=>break response,
+                            Err(ClientError::UnknownQueryOriginal) if Instant::now()<end=>std::thread::sleep(Duration::from_millis(200)),
+                            Err(error)=>return Err(format!("SUPPLY_RETURN_QUOTE_{error}")),
+                        }
+                    };
+                    need(response.valid_for(&quote_command),"EXACT_ORDINARY_RETURN_QUOTE")?;
+                    let Response::Quote {quote}=response else {return Err("RETURN_QUOTE".into())};
+                    Command::Confirm {command_id:command.clone(),quote}
+                };
+                let retained=ck(client.retain(crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {operation:approval}),"SUPPLY_RETAIN_APPROVAL")?;
+                save(&path,&json!({"stage":stage,"command":command,"local_request_id":retained.local_request_id(),"request_sha256":retained.request_sha256_hex(),"supply":request,"ordinary_return_legs":if stage==4 {Some(self.supply_return_legs()?)} else {None}}))?;
+                (command,retained)
+            };
+            let receipt=ck(client.receipt_file(&retained),"SUPPLY_DELIVERY_RECORD")?;
+            let (action, admission) = if !receipt.exists() {
+                ("deliver",client.deliver_once(&retained))
+            } else {
+                ("continue",client.continue_original_contact_payment(&retained))
+            };
+            let admission = match admission {
+                Ok(response) => response,
+                Err(ClientError::UnknownQueryOriginal) => {
+                    let mut response=crate::runtime_ipc::RuntimeResponse::new(ResponseStatus::Unknown);
+                    response.error_code=Some(crate::runtime_ipc::ResponseCode::QueryCommand);
+                    response
+                }
+                Err(error) => {
+                    eprintln!("NAM_SUPPLY_ADMISSION action={action} client_error={error}");
+                    return Err("SUPPLY_ADMISSION_CLIENT_ERROR".into());
+                }
+            };
+            // Only closed enums are logged. Unknown permits observation of this
+            // exact original command, never another delivery or proof request.
+            eprintln!("NAM_SUPPLY_ADMISSION {}",json!({"action":action,"status":admission.status,"error_code":admission.error_code}));
+            match admission.status {
+                ResponseStatus::Refused => return Err("SUPPLY_ADMISSION_REFUSED".into()),
+                ResponseStatus::Deferred => return Err("SUPPLY_ADMISSION_DEFERRED".into()),
+                ResponseStatus::Stopped => return Err("SUPPLY_ADMISSION_STOPPED".into()),
+                ResponseStatus::Accepted | ResponseStatus::Observed | ResponseStatus::Unknown => {}
+            }
+            let end=deadline.unwrap_or_else(||Instant::now()+Duration::from_secs(1800));
+            loop {
+                need(!actor.is_finished(),"SUPPLY_OWNER_ACTOR_TERMINATED")?;
+                need(Instant::now()<end,"SUPPLY_ORIGINAL_OBSERVATION_DEADLINE")?;
+                if let Ok(reply)=client.query_original(&retained) {
+                    if let Some(Response::Operation {operation})=reply.contact_payment {
+                        need(operation.command_id.as_deref()==Some(command.as_str()) && operation.supply==request,"SUPPLY_WHOLE_ORIGINAL_OPERATION")?;
+                        if let Some(tx)=operation.transaction_id_hex {
+                            if submit {
+                                let address=ck(self.manifest["validators"][sender]["api_address"].as_str().ok_or("SUPPLY_API")?.parse(),"SUPPLY_API")?;
+                                if let Ok(reply)=cec_api::http::post_blocking(address,&cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()},65536,Duration::from_secs(3)) {
+                                    if reply.into_result().is_ok_and(|data|data["status"]=="CHECKPOINTED") {
+                                        save(&self.root.join(format!("supply-submitted-{stage}.json")),&json!({"command":command,"transaction":tx,"scope":"node_hint_authenticated_receipt_follows"}))?;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })?;
+        self.supply_capture(stage, target, "submitted")?;
+        if gated {
+            self.supply_prepared_readback(stage, target, false)?;
+        }
+        Ok(())
+    }
+    /// Use only while the runtime writer is stopped. The normal exclusive,
+    /// authenticated published open may reconcile its retained publication;
+    /// subsequent reads neither admit work nor prepare protection or release.
+    fn supply_diagnose(&self, stage: usize, target: u64, capacity: bool) -> Check {
+        need(self.supply_journey() && stage < 10, "SELECTED_SUPPLY_STAGE")?;
+        let original: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("supply-operation-{stage}.json")),
+                65536,
+            )?),
+            "SUPPLY_DIAGNOSTIC_ORIGINAL",
+        )?;
+        need(
+            original["stage"].as_u64() == Some(stage as u64),
+            "SUPPLY_DIAGNOSTIC_STAGE",
+        )?;
+        let command = original["command"].as_str().ok_or("SUPPLY_COMMAND")?;
+        let command_bytes: [u8; 16] = ck(
+            ck(hex::decode(command), "SUPPLY_COMMAND_HEX")?.try_into(),
+            "SUPPLY_COMMAND_LENGTH",
+        )?;
+        let sender = Self::supply_sender(stage);
+        let clients = self.owner(sender).join("client");
+        let socket = self.root.join(format!("owner-{sender}.sock"));
+        // Require the existing context before opening the ordinary loader: no
+        // context creation, receipt write or socket exchange is needed here.
+        need(
+            read(&clients.join("context.json"), 4096)?
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clients),
+                    "SUPPLY_DIAGNOSTIC_CLIENT_CONTEXT",
+                )?,
+            "SUPPLY_DIAGNOSTIC_EXISTING_CLIENT_CONTEXT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &clients),
+            "SUPPLY_DIAGNOSTIC_CLIENT",
+        )?;
+        let retained = ck(
+            client.load(
+                original["local_request_id"]
+                    .as_str()
+                    .ok_or("SUPPLY_LOCAL_REQUEST")?,
+            ),
+            "SUPPLY_DIAGNOSTIC_RETAINED_REQUEST",
+        )?;
+        need(
+            retained.command_id() == Some(command)
+                && retained.local_request_id() == command
+                && Some(retained.request_sha256_hex()) == original["request_sha256"].as_str(),
+            "SUPPLY_DIAGNOSTIC_EXACT_ORIGINAL_REQUEST",
+        )?;
+        let expected = self.supply_request(stage)?;
+        need(
+            original["supply"] == ck(serde_json::to_value(&expected), "SUPPLY_DIAGNOSTIC_REQUEST")?,
+            "SUPPLY_DIAGNOSTIC_SELECTED_REQUEST",
+        )?;
+        let config = self.config(sender, target, true)?;
+        let mut owner = self.published(sender, &config)?;
+        need(
+            owner.view.height() == target,
+            "SUPPLY_DIAGNOSTIC_AUTHENTICATED_HEIGHT",
+        )?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command_bytes),
+            "SUPPLY_DIAGNOSTIC_WORKFLOW",
+        )?;
+        let mut summary = json!({
+            "stage":stage,"command":command,"request_sha256":retained.request_sha256_hex(),"original_request_bound":true,
+            "scope":"authenticated_published_open_then_retained_observation",
+            "authenticated_history_height":owner.view.height(),"workflow_exists":operation.is_some(),
+            "native_command":null,"proof_or_signing_dispatch_retained":null,"outbox_exists":null,
+            "transaction":null,"candidate_sha256":null,"intent_state":null,"state":null,
+            "retained_frame_count":null,"initial_protection_observed":null
+        });
+        if let Some(operation) = operation {
+            need(
+                operation.supply().map(|s| &s.request) == expected.as_ref(),
+                "SUPPLY_DIAGNOSTIC_WORKFLOW_REQUEST",
+            )?;
+            if stage == 4 {
+                need(
+                    operation.delivery().payments() == self.supply_return_legs()?
+                        && operation.delivery().fee == 0,
+                    "SUPPLY_DIAGNOSTIC_RETURN_REQUEST",
+                )?;
+            }
+            let native = operation.native_command;
+            let dispatched = ck(
+                owner.wallet.pndr_owner_proof_dispatched(native),
+                "SUPPLY_DIAGNOSTIC_DISPATCH",
+            )?;
+            let outbox = ck(
+                owner.wallet.store.pndr_outbox(&native),
+                "SUPPLY_DIAGNOSTIC_OUTBOX",
+            )?;
+            let intent = ck(
+                owner.wallet.store.intent_state(&native),
+                "SUPPLY_DIAGNOSTIC_INTENT",
+            )?;
+            let (intent_state, transaction) = match intent {
+                None => (None, outbox.as_ref().map(|row| row.tx)),
+                Some(crate::wallet_store::IntentState::Prepared) => {
+                    (Some("prepared"), outbox.as_ref().map(|row| row.tx))
+                }
+                Some(crate::wallet_store::IntentState::Proved { tx }) => {
+                    need(
+                        outbox.as_ref().is_none_or(|row| row.tx == tx),
+                        "SUPPLY_DIAGNOSTIC_INTENT_OUTBOX",
+                    )?;
+                    (Some("proved"), Some(tx))
+                }
+            };
+            let state = match transaction {
+                Some(tx) => ck(
+                    owner.wallet.store.state_data(&tx),
+                    "SUPPLY_DIAGNOSTIC_STATE",
+                )?
+                .map(|row| row.state),
+                None => None,
+            };
+            let mut frames = 0;
+            for output in 0..outbox.as_ref().map_or(0, |row| row.outputs.len()) {
+                frames += usize::from(
+                    ck(
+                        owner.wallet.store.pndr_frame(
+                            &native,
+                            output,
+                            cec_crypto::pndr_nd1::Purpose::Delivery,
+                        ),
+                        "SUPPLY_DIAGNOSTIC_FRAME",
+                    )?
+                    .is_some(),
+                );
+            }
+            let protected = ck(
+                owner.wallet.store.pndr_workflow_initial_protection(&native),
+                "SUPPLY_DIAGNOSTIC_INITIAL_PROTECTION",
+            )?;
+            summary["native_command"] = json!(hex::encode(native));
+            summary["proof_or_signing_dispatch_retained"] = json!(dispatched);
+            summary["outbox_exists"] = json!(outbox.is_some());
+            summary["transaction"] = json!(transaction.map(hex::encode));
+            summary["candidate_sha256"] = json!(
+                outbox
+                    .as_ref()
+                    .map(|row| hex::encode(Sha256::digest(&row.bytes)))
+            );
+            summary["intent_state"] = json!(intent_state);
+            summary["state"] = json!(state);
+            summary["retained_frame_count"] = json!(frames);
+            summary["initial_protection_observed"] = json!(protected);
+        }
+        if capacity {
+            need(
+                stage == 5
+                    && summary["workflow_exists"] == true
+                    && summary["intent_state"] == "prepared"
+                    && summary["proof_or_signing_dispatch_retained"] == false
+                    && summary["outbox_exists"] == false,
+                "CAPACITY_PROBE_REQUIRES_ORIGINAL_UNDISPATCHED_PREPARED_BURN",
+            )?;
+            let native = hash(
+                summary["native_command"]
+                    .as_str()
+                    .ok_or("CAPACITY_PROBE_NATIVE")?,
+            )?;
+            let before_generation = owner.wallet.store.generation();
+            let before_selection = ck(
+                ck(owner.wallet.store.joint_head(), "CAPACITY_PROBE_HEAD")?.selection_hash(),
+                "CAPACITY_PROBE_SELECTION",
+            )?;
+            let before_state = owner.view.state_hash();
+            let services = self.services(&config)?;
+            let started = Instant::now();
+            // This calls only the maintained observation/projection preflight.
+            // No actor, approval, proof preparation/dispatch or native handoff.
+            let result = services.preflight_full_workflow(
+                &mut owner.wallet,
+                native,
+                services.send_publication_bound(),
+            );
+            let probe = match result {
+                Ok(result) => {
+                    json!({"accepted":true,"service_credit_authorization_verified":result.service_credit_authorization_verified})
+                }
+                Err(error) => json!({"accepted":false,"error_class":error.to_string()}),
+            };
+            need(
+                owner.wallet.store.generation() == before_generation
+                    && ck(
+                        ck(owner.wallet.store.joint_head(), "CAPACITY_PROBE_AFTER_HEAD")?
+                            .selection_hash(),
+                        "CAPACITY_PROBE_AFTER_SELECTION",
+                    )? == before_selection
+                    && owner.view.state_hash() == before_state
+                    && !ck(
+                        owner.wallet.pndr_owner_proof_dispatched(native),
+                        "CAPACITY_PROBE_AFTER_DISPATCH",
+                    )?
+                    && ck(
+                        owner.wallet.store.pndr_outbox(&native),
+                        "CAPACITY_PROBE_AFTER_OUTBOX",
+                    )?
+                    .is_none(),
+                "CAPACITY_PROBE_CHANGED_RETAINED_STATE",
+            )?;
+            summary["capacity_probe"] = probe;
+            summary["capacity_probe_elapsed_ms"] = json!(started.elapsed().as_millis());
+            summary["retained_wallet_state_unchanged"] = json!(true);
+            summary["scope"] = json!(
+                "read_only_original_preproof_capacity_probe_no_actor_approval_proof_or_native_handoff"
+            );
+            let label = self.unused_label(&format!("supply-capacity-diagnose-{stage}"))?;
+            save(&self.root.join(format!("{label}-result.json")), &summary)
+        } else {
+            let label = self.unused_label(&format!("supply-diagnose-{stage}"))?;
+            save(&self.root.join(format!("{label}-before.json")), &summary)
+        }
+    }
+    fn supply_query(&self, stage: usize, target: u64) -> Check {
+        let original: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("supply-operation-{stage}.json")),
+                65536,
+            )?),
+            "SUPPLY_QUERY_ORIGINAL",
+        )?;
+        let prepared: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("supply-prepared-{stage}.json")),
+                65536,
+            )?),
+            "SUPPLY_QUERY_PREPARED",
+        )?;
+        let label = self.unused_label(&format!("supply-query-{stage}"))?;
+        self.actor(
+            Self::supply_sender(stage),
+            target,
+            true,
+            &label,
+            |client, actor| {
+                let retained = ck(
+                    client.load(
+                        original["local_request_id"]
+                            .as_str()
+                            .ok_or("QUERY_LOCAL_ID")?,
+                    ),
+                    "QUERY_RETAINED_BYTES",
+                )?;
+                need(
+                    retained.request_sha256_hex()
+                        == original["request_sha256"]
+                            .as_str()
+                            .ok_or("QUERY_REQUEST_HASH")?,
+                    "QUERY_EXACT_ORIGINAL_CLIENT_BYTES",
+                )?;
+                let end = Instant::now() + Duration::from_secs(120);
+                loop {
+                    need(
+                        !actor.is_finished() && Instant::now() < end,
+                        "SUPPLY_QUERY_REOPEN_DEADLINE",
+                    )?;
+                    if let Ok(reply) = client.query_original(&retained) {
+                        if let Some(Response::Operation { operation }) = reply.contact_payment {
+                            need(
+                                operation.command_id.as_deref() == original["command"].as_str()
+                                    && operation.transaction_id_hex.as_deref()
+                                        == prepared["transaction"].as_str()
+                                    && operation.supply == self.supply_request(stage)?
+                                    && operation.financial == api::FinancialState::VerifiedFinal
+                                    && operation.initial_protection
+                                        == api::InitialProtection::Established,
+                                "SUPPLY_QUERY_EXACT_SETTLED_OPERATION",
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            },
+        )?;
+        let report: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("{label}-actor.json")),
+                65536,
+            )?),
+            "SUPPLY_QUERY_ACTOR_REPORT",
+        )?;
+        need(
+            report["proof_jobs_started"] == 0 && report["network_jobs_started"] == 0,
+            "SUPPLY_SETTLED_QUERY_REOPEN_CREATES_NO_WORK",
+        )?;
+        self.supply_capture(stage, target, "inspect")?;
+        save(
+            &self
+                .root
+                .join(format!("supply-{stage}-verified-final-query.json")),
+            &json!({"stage":stage,"height":target,"command":original["command"],"transaction":prepared["transaction"],"financial":"verified_final","initial_protection":"established","proof_jobs_started":0,"network_jobs_started":0}),
+        )
+    }
+    fn supply_capture(&self, stage: usize, target: u64, suffix: &str) -> Check {
+        need(stage < 10, "EXACT_SUPPLY_STAGE")?;
+        let record: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join(format!("supply-operation-{stage}.json")),
+                65536,
+            )?),
+            "SUPPLY_CAPTURE_COMMAND",
+        )?;
+        let command: [u8; 16] = ck(
+            ck(
+                hex::decode(record["command"].as_str().ok_or("SUPPLY_COMMAND")?),
+                "SUPPLY_COMMAND_HEX",
+            )?
+            .try_into(),
+            "SUPPLY_COMMAND_LENGTH",
+        )?;
+        let sender = Self::supply_sender(stage);
+        let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        if stage == 2 && suffix == "inspect" && self.root == Path::new(FRESH_SUPPLY_ROOT) {
+            let grant: OwnerAuthorizedProofRecovery = ck(
+                serde_json::from_slice(&read(
+                    &self
+                        .root
+                        .join("owner-authorized-recovery-grant-correction-2.json"),
+                    65536,
+                )?),
+                "OWNER_RECOVERY_REOPEN_GRANT",
+            )?;
+            need(
+                grant.binding.command == command,
+                "OWNER_RECOVERY_REOPEN_EXACT_COMMAND",
+            )?;
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_owner_recovery_check_consumed(&grant),
+                "OWNER_RECOVERY_DURABLE_REOPEN_DUPLICATE_REFUSAL",
+            )?;
+            save(
+                &self.root.join("owner-authorized-recovery-reopen.json"),
+                &json!({
+                    "command":hex::encode(command),"authenticated_height":owner.view.height(),
+                    "selected_consumption_retained":true,"second_consumption_refused":true,
+                    "scope":"normal authenticated reopened financial history; duplicate refusal leaves head unchanged"
+                }),
+            )?;
+        }
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command),
+            "SUPPLY_RETAINED_INTENT",
+        )?
+        .ok_or("SUPPLY_INTENT_MISSING")?;
+        let row = ck(
+            owner.wallet.store.pndr_outbox(&operation.native_command),
+            "SUPPLY_OUTBOX",
+        )?
+        .ok_or("SUPPLY_OUTBOX_MISSING")?;
+        let request = ck(
+            owner
+                .wallet
+                .store
+                .pndr_send_request(&operation.native_command),
+            "SUPPLY_SEND_REQUEST",
+        )?
+        .ok_or("SUPPLY_SEND_REQUEST_MISSING")?;
+        let intent = ck(
+            owner.wallet.store.intent_data(&operation.native_command),
+            "SUPPLY_MONETARY_INTENT",
+        )?;
+        let dispatched = ck(
+            owner
+                .wallet
+                .pndr_owner_proof_dispatched(operation.native_command),
+            "SUPPLY_RETAINED_DISPATCH",
+        )?;
+        let frames = ck(
+            owner.wallet.store.pndr_frames(&operation.native_command),
+            "SUPPLY_FRAMES",
+        )?
+        .unwrap_or_default();
+        need(
+            row.outputs.len() == Self::supply_outputs(stage) && frames.len() == row.outputs.len(),
+            "EXACT_REAL_SUPPLY_OUTPUTS",
+        )?;
+        let outputs=row.outputs.iter().map(|output| {
+            let payload=ck(cec_nam::private::Payload::decode(&output.payload),"SUPPLY_PRIVATE_PAYLOAD")?;
+            Ok(json!({"index":payload.output_index,"commitment":hex::encode(ck(payload.opening.commitment(),"SUPPLY_COMMITMENT")?.bytes()),"asset":hex::encode(payload.opening.asset),"amount":payload.opening.amount.to_string(),"role":output.role,"leg":output.leg}))
+        }).collect::<Check<Vec<_>>>()?;
+        let candidate = ck(
+            cec_nam::operation::Candidate::decode(&row.bytes),
+            "SUPPLY_CANONICAL_CANDIDATE",
+        )?;
+        let (kind, nonce) = match candidate.body.kind {
+            cec_nam::operation::Kind::Register { nonce, .. } => ("register", Some(nonce)),
+            cec_nam::operation::Kind::Mint { nonce, .. } => ("mint", Some(nonce)),
+            cec_nam::operation::Kind::Burn { nonce, .. } => ("burn", Some(nonce)),
+            cec_nam::operation::Kind::Rotate { nonce, .. } => ("rotate", Some(nonce)),
+            cec_nam::operation::Kind::Transfer => ("transfer", None),
+            _ => return Err("SUPPLY_JOURNEY_KIND".into()),
+        };
+        save(
+            &self
+                .root
+                .join(format!("supply-{stage}-{suffix}-retained.json")),
+            &json!({"stage":stage,"command":hex::encode(command),"native_command":hex::encode(operation.native_command),"transaction":hex::encode(row.tx),"candidate_sha256":hex::encode(Sha256::digest(&row.bytes)),"kind":kind,"issuer_nonce":nonce,"monetary_proof":!candidate.proof.is_empty(),"proof_or_signing_dispatch_retained":dispatched,"inputs":intent.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"fee":request.fee.to_string(),"outputs":outputs,"frames_sha256":frames.iter().map(|f|hex::encode(Sha256::digest(&f.note))).collect::<Vec<_>>()}),
+        )
+    }
+}
+
+// The inherited socket is an ephemeral scheduling channel from the owned
+// supervisor. It grants no signing/release authority; the maintained native
+// ready hook runs only after initial authorization and before fresh write guards.
+fn native_ready_fd_cloexec(fd: i32) -> Check {
+    need(fd >= 3, "NATIVE_READY_FD")?;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    need(
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0,
+        "NATIVE_READY_NO_WORKER_INHERITANCE",
+    )
+}
+
+fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
+    let fd = std::env::var("CEC_NAM_NATIVE_READY_FD").ok();
+    let end = std::env::var("CEC_NAM_NATIVE_READY_DEADLINE_NS").ok();
+    if fd.is_none() && end.is_none() {
+        return Ok(None);
+    }
+    let fd: i32 = fd
+        .ok_or("NATIVE_READY_FD")?
+        .parse()
+        .map_err(|_| "NATIVE_READY_FD")?;
+    let end: u128 = end
+        .ok_or("NATIVE_READY_PARENT")?
+        .parse()
+        .map_err(|_| "NATIVE_READY_PARENT")?;
+    need(fd >= 3, "NATIVE_READY_FD")?;
+    let mut kind: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&kind) as libc::socklen_t;
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut peer_size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    need(
+        unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut kind as *mut libc::c_int).cast(),
+                &mut size,
+            )
+        } == 0
+            && kind == libc::SOCK_STREAM
+            && unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut peer as *mut libc::ucred).cast(),
+                    &mut peer_size,
+                )
+            } == 0
+            && peer.uid == unsafe { libc::geteuid() }
+            && peer.pid == unsafe { libc::getppid() },
+        "NATIVE_READY_OWNED_SOCKETPAIR",
+    )?;
+    native_ready_fd_cloexec(fd)?;
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let start = Instant::now();
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+            && clock.tv_sec >= 0
+            && clock.tv_nsec >= 0,
+        "NATIVE_READY_MONOTONIC_PARENT",
+    )?;
+    let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
+    let maximum_parent_ns = if std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
+        == Some(std::ffi::OsStr::new(FRESH_SUPPLY_ROOT))
+    {
+        7_200_000_000_000
+    } else {
+        1_800_000_000_000
+    };
+    let remaining = end
+        .checked_sub(now)
+        .filter(|left| *left > 0 && *left <= maximum_parent_ns)
+        .ok_or("NATIVE_READY_PARENT_EXPIRED")?;
+    let deadline =
+        start + Duration::from_nanos(u64::try_from(remaining).map_err(|_| "NATIVE_READY_PARENT")?);
+    let channel = Arc::new(Mutex::new((stream, false)));
+    let ready: NativeReadyHook = Arc::new(move || {
+        let mut state = channel.lock().map_err(|_| cec_api::Code::Unavailable)?;
+        let (stream, used) = &mut *state;
+        if *used {
+            return Err(cec_api::Code::Unavailable);
+        }
+        *used = true;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(cec_api::Code::Unavailable)?;
+        stream
+            .set_write_timeout(Some(left))
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        stream
+            .write_all(b"R")
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(cec_api::Code::Unavailable)?;
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        let mut go = [0; 1];
+        stream
+            .read_exact(&mut go)
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        if go != *b"G" || Instant::now() >= deadline {
+            return Err(cec_api::Code::Unavailable);
+        }
+        Ok(())
+    });
+    Ok(Some((deadline, ready)))
+}
+
+/// One prospective finite workload using the maintained per-command reserve.
+/// The setup allowance includes provisioning, contacts, incoming imports and
+/// history installations; it is not a fabricated count of actual generations.
+fn supply_fixture_preflight(root: &Path) -> Check<Value> {
+    use cec_core::pndr_publication::S28Local as Limits;
+    need(supply_root(root), "EXACT_SUPPLY_PREFLIGHT_ROOT")?;
+    let proof_timeout_seconds = if root == Path::new(FRESH_SUPPLY_ROOT) {
+        let input: Value = ck(
+            serde_json::from_slice(&read(&root.join("runtime.json"), 65536)?),
+            "FRESH_RUNTIME_PREFLIGHT",
+        )?;
+        need(
+            input["proof_timeout_seconds"].as_u64() == Some(1800)
+                && input["native_ready_parent_seconds"].as_u64() == Some(7200),
+            "FRESH_PROSPECTIVE_PROOF_TIMEOUT_REQUIRED",
+        )?;
+        1800
+    } else {
+        180
+    };
+    let mut owners = Vec::new();
+    for (owner, commands, outputs, received) in
+        [("p", 9u64, 7u64, 5u64), ("q", 1, 4, 6), ("r", 0, 0, 0)]
+    {
+        let private_generations = 96u64
+            .checked_add(
+                commands
+                    .checked_mul(Limits::MAX_SEND_GENERATIONS)
+                    .ok_or("PREFLIGHT_GENERATIONS")?,
+            )
+            .ok_or("PREFLIGHT_GENERATIONS")?;
+        let publications = 64usize
+            .checked_add(
+                usize::try_from(commands)
+                    .map_err(|_| "PREFLIGHT_COMMANDS")?
+                    .checked_mul(Limits::MAX_SEND_PUBLICATIONS)
+                    .ok_or("PREFLIGHT_PUBLICATIONS")?,
+            )
+            .ok_or("PREFLIGHT_PUBLICATIONS")?;
+        need(
+            private_generations < Limits::MAX_PRIVATE_GENERATIONS as u64
+                && publications <= Limits::MAX_PUBLICATIONS,
+            "PROSPECTIVE_SUPPLY_CAPACITY_REQUIRED_BEFORE_IDENTITIES",
+        )?;
+        let budget = ck(
+            crate::pndr_owner_services::workflow_capacity_budget(
+                cec_abci::pndr_transport::ArchiveCodec::S28LocalV1,
+                publications,
+            ),
+            "PREFLIGHT_MAINTAINED_ARCHIVE_BUDGET",
+        )?;
+        let ciphertext = Limits::INITIAL_CIPHERTEXT_BYTES
+            .checked_add(
+                private_generations
+                    .checked_mul(Limits::GENERATION_GROWTH_BYTES)
+                    .ok_or("PREFLIGHT_BYTES")?,
+            )
+            .ok_or("PREFLIGHT_BYTES")?;
+        let objects = Limits::INITIAL_CIPHERTEXT_OBJECTS
+            .checked_add(
+                private_generations
+                    .checked_mul(Limits::GENERATION_GROWTH_OBJECTS)
+                    .ok_or("PREFLIGHT_OBJECTS")?,
+            )
+            .ok_or("PREFLIGHT_OBJECTS")?;
+        need(
+            ciphertext <= Limits::CIPHERTEXT_ANCESTRY_BYTES
+                && objects <= Limits::MAX_EXPORT_MARKS as u64
+                && budget.sender_members_upper <= Limits::MAX_MEMBERS
+                && budget.sender_sets_upper <= Limits::MAX_SETS
+                && budget.sender_bytes_upper <= Limits::PROTECTED_BYTES,
+            "PROSPECTIVE_SUPPLY_ARCHIVE_OBJECT_QUOTAS",
+        )?;
+        owners.push(json!({"owner":owner,"commands":commands,"created_outputs":outputs,"final_or_spent_received_outputs":received,"private_generation_bound":private_generations,"setup_keys_contacts_import_history_allowance":96,"publication_bound":publications,"base_publication_allowance":64,"ciphertext_ancestry_bytes_bound":ciphertext.to_string(),"ciphertext_objects_bound":objects,"sender_members_bound":budget.sender_members_upper,"sender_sets_bound":budget.sender_sets_upper,"sender_protected_bytes_bound":budget.sender_bytes_upper.to_string()}));
+    }
+    need(
+        Limits::ARCHIVE_CHUNK_BYTES <= Limits::MAX_OBJECT_BYTES && Limits::MAX_NATIVE_HEIGHT >= 48,
+        "PROSPECTIVE_SUPPLY_OBJECT_AND_NATIVE_BUDGET",
+    )?;
+    Ok(
+        json!({"stages":10,"proof_timeout_seconds":proof_timeout_seconds,"native_ready_parent_seconds":if root==Path::new(FRESH_SUPPLY_ROOT) {7200} else {1800},"parent_includes_startup_proof_protection_and_native_start":true,"monetary_operations":7,"real_outputs":11,"recipient_outputs":6,"change_outputs":5,"consumed_inputs":5,"final_unspent_new_notes":7,"native_checkpoint_budget":48,"max_native_height":Limits::MAX_NATIVE_HEIGHT,"funded_seconds":Limits::FUNDED_SECONDS,"pause_during_proof_and_receipts":true,"issuer_private_authorities":3,"ordinary_holder_authorities":0,"per_owner":owners,"selected_capacity_identity":hex::encode(Limits::identity()),"private_generation_capacity":Limits::MAX_PRIVATE_GENERATIONS,"publication_capacity":Limits::MAX_PUBLICATIONS,"raw_archive_bytes":Limits::RAW_ARCHIVE_BYTES,"sealed_archive_bytes":Limits::SEALED_ARCHIVE_BYTES,"archive_chunk_bytes":Limits::ARCHIVE_CHUNK_BYTES,"max_object_bytes":Limits::MAX_OBJECT_BYTES,"all_limits_selected_before_identities_and_native_initialization":true}),
+    )
+}
+
+// Existing retained random setup master, distinct authority domains and key types.
+// Only public keys leave this trusted adapter; the owner runtime never sees seeds.
+fn supply_authority_seed(root: &Path, role: &str) -> Check<zeroize::Zeroizing<Id>> {
+    need(
+        ["admission", "issuer_k0", "issuer_k1"].contains(&role),
+        "AUTHORITY_PURPOSE",
+    )?;
+    let master = zeroize::Zeroizing::new(read(&root.join("w/p/setup-secrets"), 224)?);
+    need(master.len() == 224, "SETUP_MASTER_LENGTH")?;
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-NAM-S08-LOCAL-AUTHORITY-SEED-v1\0");
+    hash.update(role.as_bytes());
+    hash.update(&master[..96]);
+    Ok(zeroize::Zeroizing::new(hash.finalize().into()))
+}
+
+fn identities() -> Check {
+    let root = selected_root()?;
+    if supply_root(&root) {
+        save(
+            &root.join("supply-preflight.json"),
+            &supply_fixture_preflight(&root)?,
+        )?;
+    }
+    new_dir(&root.join("w"))?;
+    let mut owners = serde_json::Map::new();
+    for (name, label) in NAMES.iter().zip(["alice", "bob", "carol"]) {
+        let path = root.join("w").join(name);
+        new_dir(&path)?;
+        owners.insert(
+            label.into(),
+            Value::String(hex::encode(ck(
+                setup::prepare_wallet_identity(&path),
+                "PREPARE_IDENTITY",
+            )?)),
+        );
+    }
+    let seed_path = root.join("reserve-seed");
+    if !seed_path.exists() {
+        let mut seed = [0; 32];
+        OsRng.fill_bytes(&mut seed);
+        ck(setup::write_new(&seed_path, &seed), "RESERVE_IDENTITY")?;
+    }
+    let seed: Id = read(&seed_path, 32)?
+        .try_into()
+        .map_err(|_| "RESERVE_SEED")?;
+    owners.insert(
+        "reserve".into(),
+        Value::String(hex::encode(ck(
+            crate::nam_owner_from_seed(&seed),
+            "RESERVE_OWNER",
+        )?)),
+    );
+    save(&root.join("owners.json"), &owners)?;
+    if supply_root(&root) {
+        let mut authorities = serde_json::Map::new();
+        for role in ["admission", "issuer_k0", "issuer_k1"] {
+            let seed = supply_authority_seed(&root, role)?;
+            authorities.insert(
+                role.into(),
+                json!(hex::encode(
+                    ed25519_dalek::SigningKey::from_bytes(&seed)
+                        .verifying_key()
+                        .to_bytes()
+                )),
+            );
+        }
+        save(&root.join("supply-authorities.json"), &authorities)?;
+    }
+    save(
+        &root.join("limits.json"),
+        &json!({"max_native_height":cec_core::pndr_publication::S28Local::MAX_NATIVE_HEIGHT,"funded_seconds":cec_core::pndr_publication::S28Local::FUNDED_SECONDS}),
+    )
+}
+
+#[test]
+#[ignore = "parent-owned inherited socketpair component; no wallet or native state"]
+fn inherited_native_ready_socket_component() {
+    let (_, ready) = native_ready_handoff()
+        .expect("valid inherited scheduling channel")
+        .expect("parent scheduling channel required");
+    let expected = std::env::var("CEC_NAM_NATIVE_READY_EXPECT").expect("expected component result");
+    let succeeds = match expected.as_str() {
+        "go" => true,
+        "error" => false,
+        _ => panic!("unknown component expectation"),
+    };
+    assert_eq!(ready().is_ok(), succeeds, "first scheduling result");
+    assert!(ready().is_err(), "scheduling channel must be one-shot");
+}
+
+#[test]
+#[ignore = "authorized isolated current NAM owner/native fixture and pinned providers required"]
+fn native_two_payment_phase() {
+    let result = (|| -> Check {
+        let phase = std::env::var("CEC_NAM_PAYMENTS_PHASE").map_err(|_| "PHASE")?;
+        // pass_fds crosses only the phase exec. Restore CLOEXEC before profile
+        // or history loading can spawn any unrelated helper.
+        if let Ok(fd) = std::env::var("CEC_NAM_NATIVE_READY_FD") {
+            native_ready_fd_cloexec(fd.parse().map_err(|_| "NATIVE_READY_FD")?)?;
+        }
+        if phase == "identity" {
+            return identities();
+        }
+        let run = Run::load()?;
+        let target = std::env::var("CEC_NAM_PAYMENTS_HEIGHT")
+            .unwrap_or_else(|_| "1".into())
+            .parse::<u64>()
+            .map_err(|_| "HEIGHT")?;
+        match phase.as_str() {
+            "create" => run.create(),
+            "supply-provision" => run.supply_provision(),
+            "supply-accounting" => run.supply_accounting(target),
+            "supply-two-factor-refusals" => run.supply_two_factor_refusals(target),
+            "supply-issuer-observe" => run.observe(0, target, &format!("supply-issuer-{target}")),
+            "supply-carol-observe" => run.observe(2, target, "supply-carol-final"),
+            name if name.starts_with("supply-refusals-") => run.supply_refusals(
+                name.trim_start_matches("supply-refusals-")
+                    .parse()
+                    .map_err(|_| "SUPPLY_STAGE")?,
+                target,
+            ),
+            "supply-holder-observe" => run.observe(1, target, &format!("supply-holder-{target}")),
+            "supply-recover-2" => run.supply_stage_inner(2, target, true, true),
+            name if name.starts_with("supply-prepare-") => run.supply_stage(
+                name.trim_start_matches("supply-prepare-")
+                    .parse()
+                    .map_err(|_| "SUPPLY_STAGE")?,
+                target,
+                false,
+            ),
+            name if name.starts_with("supply-submit-") => run.supply_stage(
+                name.trim_start_matches("supply-submit-")
+                    .parse()
+                    .map_err(|_| "SUPPLY_STAGE")?,
+                target,
+                true,
+            ),
+            name if name.starts_with("supply-inspect-") => run.supply_query(
+                name.trim_start_matches("supply-inspect-")
+                    .parse()
+                    .map_err(|_| "SUPPLY_STAGE")?,
+                target,
+            ),
+            "supply-capacity-diagnose-5" => run.supply_diagnose(5, target, true),
+            name if name.starts_with("supply-diagnose-") => run.supply_diagnose(
+                name.trim_start_matches("supply-diagnose-")
+                    .parse()
+                    .map_err(|_| "SUPPLY_STAGE")?,
+                target,
+                false,
+            ),
+            "protect" => run.protect(),
+            "contacts" => run.contacts(),
+            "initial" => run.initial(),
+            "financial-state" => run.diagnose_financial(0, target, false),
+            "financial-state-onward" => run.diagnose_financial(1, target, false),
+            "protection-check-onward" => run.diagnose_onward_protection(target),
+            "capacity-check" => run.diagnose_financial(0, target, true),
+            "preparation-check" => run.diagnose_preparation(target),
+            "alice-send" => run.send(0, target, false),
+            "alice-continue" => run.send(0, target, true),
+            "alice-inspect" => run.inspect_retained(0, target),
+            "carol-send" => run.send(1, target, false),
+            "carol-continue" => run.send(1, target, true),
+            "carol-inspect" => run.inspect_retained(1, target),
+            "checks-after-first" => super::nam_payments_checks::after_first(&run, target),
+            "checks-after-receive" => super::nam_payments_checks::after_receive(&run, target),
+            "alice-finish" => run.observe(0, target, "alice-finish"),
+            "bob-receive" => run.observe(1, target, "bob-receive"),
+            "carol-receive" => run.observe(2, target, "carol-receive"),
+            "carol-finish" => run.observe(2, target, "carol-finish"),
+            "bob-onward-receive" => run.observe(1, target, "bob-onward-receive"),
+            "alice-update" => run.observe(0, target, "alice-update"),
+            "accounting" => run.accounting(target),
+            _ => Err("PHASE".into()),
+        }
+    })();
+    if let Err(class) = &result {
+        eprintln!("NAM_S07_PHASE_FAIL class={class}");
+    }
+    assert!(result.is_ok(), "NAM_S07_PHASE_FAILED");
+    println!("NAM_S07_PHASE_PASS");
+}

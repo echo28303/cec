@@ -154,7 +154,7 @@ enum EvidenceBinding {
 #[derive(Clone)]
 enum Evidence {
     Legacy(VerifiedPayment),
-    Nam(cec_nam::proof::VerifiedTransfer),
+    Nam(cec_nam::proof::VerifiedOperation),
     #[cfg(feature = "pndr-public-candidate")]
     PndrPublic(super::pndr_public::NativeEvidence),
 }
@@ -470,8 +470,8 @@ impl VerificationService {
         context: &cec_nam::operation::Context,
         artifacts: [u8; 32],
         lane: Lane,
-        job: impl FnOnce(Arc<[u8]>) -> Result<cec_nam::proof::VerifiedTransfer>,
-    ) -> Result<cec_nam::proof::VerifiedTransfer> {
+        job: impl FnOnce(Arc<[u8]>) -> Result<cec_nam::proof::VerifiedOperation>,
+    ) -> Result<cec_nam::proof::VerifiedOperation> {
         // The existing fixed header stores three context IDs; the binding owns
         // the fourth plus the trusted artifact identity. Both are exact keys.
         let cache_context = PaymentContext {

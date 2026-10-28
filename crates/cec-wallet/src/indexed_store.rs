@@ -1457,11 +1457,23 @@ impl IndexedStore {
             return Err(WalletError::Limit);
         }
         let added_objects = new_objects.difference(&old_objects).count() as u64;
-        check_s28_generation_growth(
+        let growth = check_s28_generation_growth(
             before.ciphertext_ancestry_bytes,
             after.ciphertext_ancestry_bytes,
             added_objects,
-        )
+        );
+        #[cfg(all(test, feature = "pndr-send-candidate"))]
+        if growth.is_err() {
+            eprintln!(
+                "PNDR_PREPARE stage=GENERATION_GROWTH before_bytes={} after_bytes={} added_objects={} byte_bound={} object_bound={}",
+                before.ciphertext_ancestry_bytes,
+                after.ciphertext_ancestry_bytes,
+                added_objects,
+                S28Local::GENERATION_GROWTH_BYTES,
+                S28Local::GENERATION_GROWTH_OBJECTS
+            );
+        }
+        history_stage("GENERATION_GROWTH", growth)
     }
     pub(crate) fn check_native_writable(&mut self) -> Result<()> {
         self.check_current()?;
@@ -5490,11 +5502,14 @@ pub(crate) mod tests {
         ));
     }
 
-    #[test]
-    fn s28_real_ciphertext_walker_retains_replaced_roots_and_deduplicates() {
+    fn ciphertext_snapshot_fixture(
+        metadata: Vec<u8>,
+        wallet: Hash,
+        context: Hash,
+    ) -> (PathBuf, IndexedStore) {
         let directory = fixture();
         make_dir(&directory.join("objects")).unwrap();
-        let mut store = IndexedStore {
+        let store = IndexedStore {
             keyring: directory.clone(),
             directory: directory.clone(),
             identity: x25519::Identity::generate(),
@@ -5521,18 +5536,70 @@ pub(crate) mod tests {
             staging_generation: None,
             anchor: Anchor {
                 schema: SCHEMA.into(),
-                wallet: [1; 32],
-                context: [2; 32],
+                wallet,
+                context,
                 generation: 0,
                 manifest: [0; 32],
             },
             root: None,
-            metadata: Zeroizing::new(Vec::new()),
+            metadata: Zeroizing::new(metadata),
             poisoned: false,
             work: Work::default(),
             failpoint: None,
             fixture_export_hook: None,
         };
+        (directory, store)
+    }
+    /// Actual encrypted record/tree reader, with DATA-only export context and
+    /// no Joint writer. It creates no financial history or replay capability.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn workflow_audit_snapshot(
+        metadata: Vec<u8>,
+        wallet: Hash,
+        context: Hash,
+        mut rows: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> (PathBuf, IndexedStore) {
+        let (directory, mut store) = ciphertext_snapshot_fixture(metadata, wallet, context);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(!rows.is_empty() && rows.len() <= FANOUT);
+        assert!(rows.windows(2).all(|pair| pair[0].0 != pair[1].0));
+        let mut leaf_rows = Vec::new();
+        for (key, value) in rows {
+            let record = store
+                .write_object(Object::Record {
+                    key: key.clone(),
+                    value,
+                })
+                .unwrap();
+            leaf_rows.push(Row { key, record });
+        }
+        let min = leaf_rows.first().unwrap().key.clone();
+        let max = leaf_rows.last().unwrap().key.clone();
+        let count = leaf_rows.len() as u64;
+        let hash = store
+            .write_object(Object::Leaf { rows: leaf_rows })
+            .unwrap();
+        let root = Reference {
+            hash,
+            min,
+            max,
+            count,
+        };
+        store.anchor.manifest = store
+            .write_object(Object::Manifest {
+                generation: 0,
+                previous: None,
+                root: Some(root.clone()),
+                metadata: store.metadata.to_vec(),
+            })
+            .unwrap();
+        store.root = Some(root);
+        (directory, store)
+    }
+
+    #[test]
+    fn s28_real_ciphertext_walker_retains_replaced_roots_and_deduplicates() {
+        let (directory, mut store) = ciphertext_snapshot_fixture(Vec::new(), [1; 32], [2; 32]);
         let mut previous = None;
         let mut expected_objects = BTreeSet::new();
         for generation in 0..2 {

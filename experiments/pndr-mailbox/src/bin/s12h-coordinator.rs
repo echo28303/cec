@@ -3041,18 +3041,19 @@ impl Coordinator {
     fn observe(&self, challenge: p::Id, floors: [(u64, p::Id); 2]) -> Vec<u8> {
         let mut out = Vec::new();
         for i in 0..2 {
-            let result = v::request(
+            let result = v::request_for_capacity(
                 v::OBSERVE,
                 &self.services[i].read,
                 challenge,
                 &v::observe_body(floors[i].0, floors[i].1),
+                self.pair.capacity,
             )
             .map_err(l::ObservationExchangeError::Fault)
             .and_then(|request| {
                 l::observation_exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)
             })
             .and_then(|response| {
-                v::response_body(&response, v::OBSERVE, &challenge)
+                v::response_body_for_capacity(&response, v::OBSERVE, &challenge, self.pair.capacity)
                     .map(|raw| raw.to_vec())
                     .map_err(l::ObservationExchangeError::Fault)
             })

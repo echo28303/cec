@@ -6,6 +6,7 @@ fn current_local_path(path: &std::path::Path) -> bool {
 }
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct DeliveryService {
     pub endpoint: PathBuf,
     pub catalog: c::Enrollment,
@@ -25,7 +26,11 @@ pub(super) struct RecipientDelivery {
 impl DeliveryService {
     pub fn from_original(o: l::Original) -> Result<Self> {
         let put = o.puts.first().ok_or(Error::Denied)?.clone();
-        l::need(put.grant().max_objects == 3 && put.grant().max_bytes == 3 * 65536)?;
+        let maximum = l::delivery_object_allowance(&o.root);
+        l::need(
+            put.grant().max_objects == maximum
+                && put.grant().max_bytes == u64::from(maximum) * 65536,
+        )?;
         let stage = o
             .permissions
             .iter()
@@ -186,7 +191,11 @@ impl RecipientDelivery {
         ordinal: usize,
         bytes: &[u8],
     ) -> Result<a::Association> {
-        l::need(ordinal < 3 && !bytes.is_empty() && bytes.len() <= 65536)?;
+        l::need(
+            ordinal < self.services[i].put.grant().max_objects as usize
+                && !bytes.is_empty()
+                && bytes.len() <= 65536,
+        )?;
         let s = &self.services[i];
         let q = Self::id(&dir.join(format!("request-{i}-{ordinal:02}")))?;
         let receipt_path = dir.join(format!("receipt-{i}-{ordinal:02}"));
@@ -274,7 +283,11 @@ impl RecipientDelivery {
         batch: usize,
         members: &[a::Association],
     ) -> Result<[u8; 64]> {
-        l::need(batch < 3 && !members.is_empty() && members.len() <= 3)?;
+        l::need(
+            batch < self.services[i].put.grant().max_objects as usize
+                && !members.is_empty()
+                && members.len() <= 8,
+        )?;
         let s = &self.services[i];
         l::need(members.iter().all(|m| m.grant == s.put.grant().id))?;
         let q = Self::id(&dir.join(format!("set-{i}-{batch}")))?;
@@ -522,7 +535,7 @@ fn authenticate_own_receive_original(
 ) -> Result<()> {
     let run = l::current_local_root(root).ok_or(Error::Denied)?;
     l::need(
-        l::is_nam_s06_root(&run)
+        l::is_current_nam_root(&run)
             && ["p", "q", "r"]
                 .iter()
                 .any(|role| root.as_os_str() == run.join(role).as_os_str())
@@ -815,7 +828,7 @@ mod parallel_original_tests {
     #[ignore = "read-only retained current NAM own-receive authority; no services"]
     fn nam_own_receive_original_authenticates_actual_scopes_and_refuses_substitution() -> Result<()>
     {
-        let run = Path::new(l::PRIVATE_NAM_S06_SECOND);
+        let run = Path::new(l::PRIVATE_NAM_S07);
         let load = |role| -> Result<_> {
             let root = run.join(role);
             let raw = l::read(&root.join("own-receive-original"), 4096)?;

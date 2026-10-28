@@ -2,7 +2,8 @@ use cec_core::{
     Error,
     certificate::{Certificate, Roster, VerifiedCertificate, Vote},
     protocol::{
-        CheckpointOutcome, LocalState, NATIVE_TREE_CAPACITY, Outcome, PaymentFacts, reserve_budget,
+        AuthorityClaim, CheckpointOutcome, LocalState, NATIVE_TREE_CAPACITY, Outcome, PaymentFacts,
+        reserve_budget,
     },
     wire::{Context, Phase},
 };
@@ -21,6 +22,7 @@ fn payment(tx: u8, a: u8, b: u8) -> PaymentFacts {
         tx: [tx; 32],
         nullifiers: vec![[a; 32], [b; 32]],
         output_count: 2,
+        authority: None,
     }
 }
 fn roster() -> Roster {
@@ -32,6 +34,9 @@ fn roster() -> Roster {
     .unwrap()
 }
 fn rc(p: &PaymentFacts, subset: &[u8]) -> VerifiedCertificate {
+    certificate(Phase::Reserve, p, subset)
+}
+fn certificate(phase: Phase, p: &PaymentFacts, subset: &[u8]) -> VerifiedCertificate {
     let keys = (0..4)
         .map(|i| SigningKey::from_bytes(&[i + 1; 32]))
         .collect::<Vec<_>>();
@@ -46,15 +51,13 @@ fn rc(p: &PaymentFacts, subset: &[u8]) -> VerifiedCertificate {
     let votes = subset
         .iter()
         .map(|&i| Vote {
-            phase: Phase::Reserve,
+            phase,
             tx: p.tx,
             signer: i as u32,
-            signature: keys[i as usize]
-                .sign(&c.statement(Phase::Reserve, p.tx))
-                .to_bytes(),
+            signature: keys[i as usize].sign(&c.statement(phase, p.tx)).to_bytes(),
         })
         .collect::<Vec<_>>();
-    Certificate::collect(&c, &roster, Phase::Reserve, p.tx, &votes)
+    Certificate::collect(&c, &roster, phase, p.tx, &votes)
         .unwrap()
         .verify(&c, &roster)
         .unwrap()
@@ -306,6 +309,7 @@ fn complete_third_input_scope_and_exact_leaf_obligations_are_atomic() {
         tx: [20; 32],
         nullifiers: vec![[1; 32], [2; 32], [3; 32]],
         output_count: 1,
+        authority: None,
     };
     state.reserve(&occupied).unwrap();
     let before = state.clone();
@@ -313,6 +317,7 @@ fn complete_third_input_scope_and_exact_leaf_obligations_are_atomic() {
         tx: [21; 32],
         nullifiers: vec![[4; 32], [5; 32], [3; 32]],
         output_count: 6,
+        authority: None,
     };
     assert_eq!(state.reserve(&later), Err(Error::ReservationConflict));
     assert_eq!(state, before);
@@ -327,6 +332,7 @@ fn complete_third_input_scope_and_exact_leaf_obligations_are_atomic() {
         tx: [22; 32],
         nullifiers: vec![[7; 32]],
         output_count: 1,
+        authority: None,
     };
     assert_eq!(state.reserve(&one_more), Err(Error::CapacityExhausted));
     assert_eq!(state, full);
@@ -357,6 +363,7 @@ fn malformed_complete_scopes_and_output_bounds_never_leave_intents() {
             tx: [30; 32],
             nullifiers: scope,
             output_count: outputs,
+            authority: None,
         };
         let before = state.clone();
         assert_eq!(state.reserve(&payment), Err(error));
@@ -366,6 +373,7 @@ fn malformed_complete_scopes_and_output_bounds_never_leave_intents() {
         tx: [31; 32],
         nullifiers: vec![[1; 32], [2; 32], [3; 32]],
         output_count: 7,
+        authority: None,
     };
     state.reserve(&allowed).unwrap();
     state.publish(&allowed, &rc(&allowed, &[0, 1, 2])).unwrap();
@@ -374,6 +382,7 @@ fn malformed_complete_scopes_and_output_bounds_never_leave_intents() {
         tx: [32; 32],
         nullifiers: vec![[3; 32]],
         output_count: 1,
+        authority: None,
     };
     let before = state.clone();
     assert_eq!(state.reserve(&third_only), Err(Error::CertifiedConflict));
@@ -385,4 +394,233 @@ fn malformed_complete_scopes_and_output_bounds_never_leave_intents() {
         Err(Error::AlreadyCheckpointed)
     );
     assert_eq!(state, before);
+}
+
+// Synthetic facts exercise strict core exclusion, never monetary proof validity.
+// Certificates use the actual Ed25519 signing and verified-certificate path.
+fn authority_payment(tx: u8, claim: AuthorityClaim, inputs: &[u8], outputs: u8) -> PaymentFacts {
+    PaymentFacts {
+        tx: [tx; 32],
+        nullifiers: inputs.iter().map(|nf| [*nf; 32]).collect(),
+        authority: Some(claim),
+        output_count: outputs,
+    }
+}
+fn issuer(nonce: u64) -> AuthorityClaim {
+    AuthorityClaim::Issuer {
+        asset: [90; 32],
+        nonce,
+    }
+}
+
+#[test]
+fn authority_shapes_use_real_claims_without_fabricated_nullifiers() {
+    let mut state = LocalState::new(context(), 0, &roster()).unwrap();
+    let admission = authority_payment(10, AuthorityClaim::Admission { asset: [91; 32] }, &[], 0);
+    let mint = authority_payment(11, issuer(0), &[], 2);
+    let burn = authority_payment(
+        12,
+        AuthorityClaim::Issuer {
+            asset: [92; 32],
+            nonce: 0,
+        },
+        &[1],
+        0,
+    );
+    let rotation = authority_payment(
+        13,
+        AuthorityClaim::Issuer {
+            asset: [93; 32],
+            nonce: 0,
+        },
+        &[],
+        0,
+    );
+    for p in [&admission, &mint, &burn, &rotation] {
+        assert_eq!(state.reserve(p), Ok(Outcome::NewIntent));
+        assert_eq!(state.publish(p, &rc(p, &[0, 1, 2])), Ok(Outcome::NewIntent));
+        assert!(state.signing_permitted(Phase::Publish, p.tx));
+    }
+    assert_eq!(state.reserve_history().len(), 1);
+    assert_eq!(state.reserve_history().get(&[1; 32]), Some(&burn.tx));
+    assert_eq!(state.authority_reserve_history().len(), 4);
+    assert_eq!(state.obligated_leaves(), 2);
+    let before = state.clone();
+    let mut unauthenticated = mint.clone();
+    unauthenticated.tx = [20; 32];
+    unauthenticated.authority = None;
+    assert_eq!(state.reserve(&unauthenticated), Err(Error::LimitExceeded));
+    let mut ordinary_input_only = payment(21, 2, 3);
+    ordinary_input_only.output_count = 0;
+    assert_eq!(
+        state.reserve(&ordinary_input_only),
+        Err(Error::InvalidState)
+    );
+    let mut malformed_admission = admission.clone();
+    malformed_admission.tx = [22; 32];
+    malformed_admission.output_count = 1;
+    assert_eq!(
+        state.reserve(&malformed_admission),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(state, before);
+}
+
+#[test]
+fn same_nonce_and_unfinished_asset_sequence_refuse_before_mutation_then_replay() {
+    let first = authority_payment(10, issuer(0), &[], 1);
+    let conflicting_mint = authority_payment(11, issuer(0), &[], 2);
+    let rotation = authority_payment(12, issuer(1), &[], 0);
+    let mut state = LocalState::new(context(), 0, &roster()).unwrap();
+    state.reserve(&first).unwrap();
+    let before = state.clone();
+    assert_eq!(
+        state.reserve(&conflicting_mint),
+        Err(Error::ReservationConflict)
+    );
+    assert_eq!(state.reserve(&rotation), Err(Error::CertifiedConflict));
+    assert_eq!(
+        state.publish(&rotation, &rc(&rotation, &[0, 1, 2])),
+        Err(Error::CertifiedConflict)
+    );
+    assert_eq!(state, before);
+    state.publish(&first, &rc(&first, &[0, 1, 2])).unwrap();
+    assert_eq!(state.reserve(&rotation), Err(Error::CertifiedConflict));
+    state
+        .learn_final(&first, &certificate(Phase::Publish, &first, &[0, 1, 2]))
+        .unwrap();
+    state.checkpoint(&[first.clone()]).unwrap();
+    assert!(!state.signing_permitted(Phase::Reserve, first.tx));
+    assert!(!state.signing_permitted(Phase::Publish, first.tx));
+    assert_eq!(state.reserve(&rotation), Ok(Outcome::NewIntent));
+    // Learning old final evidence must not erase the newer unresolved rotation.
+    assert_eq!(
+        state.learn_final(&first, &certificate(Phase::Publish, &first, &[0, 1, 2])),
+        Ok(Outcome::AlreadyCheckpointed)
+    );
+    let next = authority_payment(13, issuer(2), &[], 1);
+    assert_eq!(state.reserve(&next), Err(Error::CertifiedConflict));
+    let before_retry = state.clone();
+    assert_eq!(state.reserve(&rotation), Ok(Outcome::ExistingIntent));
+    assert_eq!(state.reserve(&first), Ok(Outcome::AlreadyCheckpointed));
+    assert_eq!(state, before_retry);
+    let mut replay = LocalState::new(context(), 0, &roster()).unwrap();
+    replay.reserve(&first).unwrap();
+    replay.publish(&first, &rc(&first, &[0, 1, 2])).unwrap();
+    replay
+        .learn_final(&first, &certificate(Phase::Publish, &first, &[0, 1, 2]))
+        .unwrap();
+    replay.checkpoint(&[first.clone()]).unwrap();
+    replay.reserve(&rotation).unwrap();
+    assert_eq!(replay, state);
+    assert_eq!(
+        replay.authority_reserve_history().get(&issuer(0)),
+        Some(&first.tx)
+    );
+    assert!(replay.checkpoint_spends().is_empty());
+}
+
+#[test]
+fn authority_rc_supersession_preserves_history_but_contradictory_certificates_halt() {
+    let first = authority_payment(10, issuer(0), &[], 1);
+    let winner = authority_payment(11, issuer(0), &[], 2);
+    for reverse in [false, true] {
+        let (a, b) = if reverse {
+            (&winner, &first)
+        } else {
+            (&first, &winner)
+        };
+        let mut state = LocalState::new(context(), 0, &roster()).unwrap();
+        state.reserve(a).unwrap();
+        state.publish(b, &rc(b, &[0, 1, 2])).unwrap();
+        assert!(!state.signing_permitted(Phase::Reserve, a.tx));
+        assert_eq!(
+            state.authority_reserve_history().get(&issuer(0)),
+            Some(&a.tx)
+        );
+        let before = state.clone();
+        assert_eq!(
+            state.publish(b, &rc(b, &[1, 2, 3])),
+            Ok(Outcome::ExistingIntent)
+        );
+        assert_eq!(state, before);
+        assert_eq!(
+            state.publish(a, &rc(a, &[0, 1, 3])),
+            Ok(Outcome::SafetyHalt)
+        );
+        assert!(state.halted());
+        let mut final_conflict = before;
+        assert_eq!(
+            final_conflict.learn_final(a, &certificate(Phase::Publish, a, &[0, 1, 3])),
+            Ok(Outcome::SafetyHalt)
+        );
+    }
+}
+
+#[test]
+fn admission_and_same_nonce_checkpoint_conflicts_are_atomic() {
+    for claim in [AuthorityClaim::Admission { asset: [90; 32] }, issuer(0)] {
+        let first = authority_payment(10, claim, &[], 0);
+        let second = authority_payment(11, claim, &[], 0);
+        let mut state = LocalState::new(context(), 0, &roster()).unwrap();
+        let before = state.clone();
+        assert_eq!(
+            state.checkpoint(&[first.clone(), second.clone()]),
+            Err(Error::AlreadyCheckpointed)
+        );
+        assert_eq!(state, before);
+        state.publish(&first, &rc(&first, &[0, 1, 2])).unwrap();
+        assert_eq!(
+            state.checkpoint(&[second.clone()]),
+            Ok(CheckpointOutcome::AppliedSigningHalted)
+        );
+        assert_eq!(
+            state.authority_checkpoint_owner().get(&claim),
+            Some(&second.tx)
+        );
+        assert!(state.halted());
+    }
+    // An externally validated evolving registry can commit dependent sequences
+    // together; distinct typed claims remain distinct from note nullifiers.
+    let mut state = LocalState::new(context(), 0, &roster()).unwrap();
+    let first = authority_payment(12, issuer(0), &[], 1);
+    let second = authority_payment(13, issuer(1), &[], 0);
+    assert_eq!(
+        state.checkpoint(&[first, second]),
+        Ok(CheckpointOutcome::Applied)
+    );
+    assert_eq!(state.authority_checkpoint_owner().len(), 2);
+}
+
+#[test]
+fn recovery_retires_burn_authority_only_after_authenticated_committed_input_conflict() {
+    let mut state = LocalState::new(context(), 0, &roster()).unwrap();
+    state.enable_recovery(8).unwrap();
+    let burn = authority_payment(10, issuer(0), &[1], 0);
+    let later_rotation = authority_payment(11, issuer(1), &[], 0);
+    let replacement = authority_payment(12, issuer(0), &[], 1);
+    let recovery = payment(13, 1, 2);
+    state.reserve(&burn).unwrap();
+    assert_eq!(state.recover(&burn), Err(Error::InvalidState));
+    state.recover(&recovery).unwrap();
+    assert_eq!(
+        state.reserve(&later_rotation),
+        Err(Error::CertifiedConflict)
+    );
+    assert_eq!(state.reserve(&replacement), Err(Error::ReservationConflict));
+    // This entry point requires independent authenticated committed validation;
+    // selecting a recovery or learning its certificate alone never frees claims.
+    state
+        .checkpoint_with_recovery(&[recovery.clone()], &[recovery.tx])
+        .unwrap();
+    assert_eq!(state.reserve(&replacement), Ok(Outcome::NewIntent));
+    assert_eq!(
+        state.authority_reserve_history().get(&issuer(0)),
+        Some(&burn.tx)
+    );
+    assert!(!state.signing_permitted(Phase::Reserve, burn.tx));
+    assert_eq!(
+        state.learn_final(&burn, &certificate(Phase::Publish, &burn, &[0, 1, 2])),
+        Ok(Outcome::SafetyHalt)
+    );
 }

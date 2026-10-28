@@ -359,11 +359,12 @@ mod tests {
     }
     #[test]
     fn s28_local_bound_and_early_oversize_refusal() {
-        assert_eq!(STREAM_CAP, 32 * 1024 * 1024);
-        assert_eq!(PIECES_CAP, 2212);
+        assert_eq!(STREAM_CAP, crate::s28_capacity::S28Local::RAW_ARCHIVE_BYTES);
+        assert_eq!(STREAM_CAP, 207 * 1024 * 1024 / 2);
+        assert_eq!(PIECES_CAP, 7153);
         // Full frame bound plus stream tag and terminal marker. This is a
         // mathematical upper bound, not financial history or full-run evidence.
-        assert_eq!(9 + PIECES_CAP * (4 + FRAME_CAP as u64) + 4, 36_250_269);
+        assert_eq!(9 + PIECES_CAP * (4 + FRAME_CAP as u64) + 4, 117_223_377);
         assert!(9 + PIECES_CAP * (4 + FRAME_CAP as u64) + 4 < SEALED_CAP);
         let e = enrollment();
         let backend = SoftwareBackend::enroll(e.clone(), Route::Recovery).unwrap();
@@ -457,11 +458,13 @@ mod tests {
         let e = enrollment();
         let backend = SoftwareBackend::enroll(e, Route::Recovery).unwrap();
         let bytes = vec![0x55; crate::s28_capacity::S28Local::CONTROL_PLAINTEXT_BYTES];
+        assert_eq!(bytes.len(), 255 * 7000);
         let cipher = backend
             .seal_owner_coordinator_packet_s28_local_v1(0, &bytes)
             .unwrap();
         assert!(cipher.len() <= crate::s28_capacity::S28Local::CONTROL_SEALED_BYTES);
-        assert_eq!(cipher.len(), 1_234_443);
+        assert_eq!(cipher[16], u8::MAX);
+        assert_eq!(cipher.len(), 2_100_962);
         assert_eq!(
             backend
                 .open_owner_coordinator_packet_s28_local_v1(0, &cipher)
@@ -480,8 +483,8 @@ mod tests {
         archive_roundtrip(PIECE + 1);
     }
     #[test]
-    #[ignore = "explicit synthetic full32MiB codec boundary; no financial-history claim"]
-    fn s28_local_full32mib_codec_boundary_roundtrip() {
+    #[ignore = "explicit synthetic full current stream boundary; no financial-history claim"]
+    fn s28_local_full_stream_codec_boundary_roundtrip() {
         archive_roundtrip(STREAM_CAP as usize);
     }
     fn archive_roundtrip(n: usize) {

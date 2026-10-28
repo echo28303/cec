@@ -335,7 +335,7 @@ pub struct VerifiedPayment {
 #[derive(Clone)]
 pub enum CheckedPayment {
     Legacy(VerifiedPayment),
-    Nam(CheckedNamPayment),
+    Nam(CheckedNamOperation),
     #[cfg(feature = "pndr-ledger-candidate")]
     PndrPublic(CheckedPublicPayment),
 }
@@ -358,32 +358,18 @@ impl From<VerifiedPayment> for CheckedPayment {
     }
 }
 
-/// An opaque ordinary NAM transfer. Only verified proof evidence can construct it;
-/// conditional contribution evidence cannot enter ordinary monetary dispatch.
+/// Checked current NAM operation. Control operations have real authority and no
+/// monetary proof; monetary operations retain their inseparable proof evidence.
+/// Current registry/root/spend eligibility is rechecked at application.
 #[derive(Clone)]
-pub struct CheckedNamPayment {
-    verified: cec_nam::proof::VerifiedTransfer,
+pub struct CheckedNamOperation {
+    verified: Option<cec_nam::proof::VerifiedOperation>,
+    candidate: cec_nam::operation::Candidate,
+    bytes: Arc<[u8]>,
     tx_id: [u8; 32],
     nullifiers: Vec<[u8; 32]>,
     commitments: Vec<[u8; 32]>,
     anchor: [u8; 32],
-}
-
-impl TryFrom<cec_nam::proof::VerifiedTransfer> for CheckedPayment {
-    type Error = CryptoError;
-    fn try_from(verified: cec_nam::proof::VerifiedTransfer) -> Result<Self> {
-        let body = verified.body();
-        if !matches!(body.kind, cec_nam::operation::Kind::Transfer) {
-            return Err(CryptoError::WrongContext);
-        }
-        Ok(Self::Nam(CheckedNamPayment {
-            tx_id: verified.identity(),
-            nullifiers: body.nullifiers.iter().map(|v| v.bytes()).collect(),
-            commitments: body.outputs.iter().map(|v| v.bytes()).collect(),
-            anchor: body.root.bytes(),
-            verified,
-        }))
-    }
 }
 
 impl CheckedPayment {
@@ -395,9 +381,17 @@ impl CheckedPayment {
             Self::PndrPublic(_) => None,
         }
     }
-    pub fn nam(&self) -> Option<&cec_nam::proof::VerifiedTransfer> {
+    pub fn nam(&self) -> Option<&cec_nam::proof::VerifiedOperation> {
         match self {
-            Self::Nam(payment) => Some(&payment.verified),
+            Self::Nam(payment) => payment.verified.as_ref(),
+            _ => None,
+        }
+    }
+    /// The exact checked current body for both monetary and control operations.
+    /// This does not replace fresh authority/counter checks against staged state.
+    pub fn nam_candidate(&self) -> Option<&cec_nam::operation::Candidate> {
+        match self {
+            Self::Nam(payment) => Some(&payment.candidate),
             _ => None,
         }
     }
@@ -436,7 +430,7 @@ impl CheckedPayment {
     pub fn fee(&self) -> u64 {
         match self {
             Self::Legacy(payment) => payment.fee(),
-            Self::Nam(payment) => payment.verified.body().fee,
+            Self::Nam(payment) => payment.candidate.body.fee,
             #[cfg(feature = "pndr-ledger-candidate")]
             Self::PndrPublic(payment) => payment.fee,
         }
@@ -452,7 +446,7 @@ impl CheckedPayment {
     pub fn bytes(&self) -> &[u8] {
         match self {
             Self::Legacy(payment) => payment.bytes(),
-            Self::Nam(payment) => payment.verified.bytes(),
+            Self::Nam(payment) => &payment.bytes,
             #[cfg(feature = "pndr-ledger-candidate")]
             Self::PndrPublic(payment) => &payment.bytes,
         }
@@ -722,63 +716,117 @@ impl NativeCrypto {
         }
     }
 
-    /// Current NAM verification through the existing shared executor/cache.
-    /// Context and artifacts are selected by the authenticated descriptor, never
-    /// by the candidate. The root lookup remains a current-state decision.
-    pub fn verify_nam_payment<R: RootMembership + ?Sized>(
+    /// Current operation entry. The registry is authenticated live state, never
+    /// selected by the request. The common reducer rechecks it at each enforcing
+    /// boundary; immutable proof-cache hits do not cache issuer/nonce/cap checks.
+    pub fn verify_nam_operation<R: RootMembership + ?Sized>(
         &self,
         bytes: &[u8],
         context: &cec_nam::operation::Context,
         artifacts: Arc<cec_nam::proof::Artifacts>,
         accepted_roots: &R,
+        registry: &cec_nam::registry::Registry,
     ) -> Result<CheckedPayment> {
-        self.verify_nam_payment_lane(bytes, context, artifacts, accepted_roots, Lane::Consensus)
+        self.verify_nam_operation_lane(
+            bytes,
+            context,
+            artifacts,
+            accepted_roots,
+            registry,
+            Lane::Consensus,
+        )
     }
-    pub fn verify_nam_payment_admission<R: RootMembership + ?Sized>(
+    pub fn verify_nam_operation_admission<R: RootMembership + ?Sized>(
         &self,
         bytes: &[u8],
         context: &cec_nam::operation::Context,
         artifacts: Arc<cec_nam::proof::Artifacts>,
         accepted_roots: &R,
+        registry: &cec_nam::registry::Registry,
     ) -> Result<CheckedPayment> {
-        self.verify_nam_payment_lane(bytes, context, artifacts, accepted_roots, Lane::Admission)
+        self.verify_nam_operation_lane(
+            bytes,
+            context,
+            artifacts,
+            accepted_roots,
+            registry,
+            Lane::Admission,
+        )
     }
-    fn verify_nam_payment_lane<R: RootMembership + ?Sized>(
+    fn verify_nam_operation_lane<R: RootMembership + ?Sized>(
         &self,
         bytes: &[u8],
         context: &cec_nam::operation::Context,
         artifacts: Arc<cec_nam::proof::Artifacts>,
         accepted_roots: &R,
+        registry: &cec_nam::registry::Registry,
         lane: Lane,
     ) -> Result<CheckedPayment> {
+        use cec_nam::operation::Kind;
         self.verification.request();
         let candidate = cec_nam::operation::Candidate::decode(bytes).map_err(CryptoError::Nam)?;
         if candidate.body.context != *context
-            || !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer)
+            || registry.context() != context
+            || artifacts.identity() != context.proof
         {
             return Err(CryptoError::WrongContext);
         }
-        let anchor = candidate.body.root.bytes();
-        drop(candidate);
-        let artifact_id = artifacts.identity();
-        let verifier =
-            cec_nam::proof::Verifier::new(context.clone(), artifacts).map_err(CryptoError::Nam)?;
-        self.verification.state_recheck();
-        if !accepted_roots.contains_root(&anchor) {
-            return Err(CryptoError::UnknownAnchor);
+        if !matches!(
+            candidate.body.kind,
+            Kind::Transfer
+                | Kind::Register { .. }
+                | Kind::Mint { .. }
+                | Kind::Burn { .. }
+                | Kind::Rotate { .. }
+        ) {
+            return Err(CryptoError::WrongContext);
         }
-        self.verification
-            .verify_nam(bytes, context, artifact_id, lane, |bytes| {
-                self.verification.cold_reparse();
-                self.verification.proof_check();
-                let started = Instant::now();
-                let result = verifier.verify(&bytes).map_err(CryptoError::Nam);
-                self.verification.proof_elapsed(started.elapsed());
-                result
-            })?
-            .try_into()
+        self.verification.state_recheck();
+        registry.check(&candidate).map_err(CryptoError::Nam)?;
+        let anchor = candidate.body.root.bytes();
+        let proof = if candidate.body.kind.needs_proof() {
+            if !accepted_roots.contains_root(&anchor) {
+                return Err(CryptoError::UnknownAnchor);
+            }
+            let artifact_id = artifacts.identity();
+            let verifier = cec_nam::proof::Verifier::new(context.clone(), artifacts)
+                .map_err(CryptoError::Nam)?;
+            Some(
+                self.verification
+                    .verify_nam(bytes, context, artifact_id, lane, |bytes| {
+                        self.verification.cold_reparse();
+                        self.verification.proof_check();
+                        let started = Instant::now();
+                        let result = verifier.verify(&bytes).map_err(CryptoError::Nam);
+                        self.verification.proof_elapsed(started.elapsed());
+                        result
+                    })?,
+            )
+        } else {
+            // The parser and registry enforce exact zero-input/output/fee/root
+            // control shape and its real configured/current signature.
+            None
+        };
+        Ok(CheckedPayment::Nam(CheckedNamOperation {
+            tx_id: candidate.identity().map_err(CryptoError::Nam)?,
+            nullifiers: candidate
+                .body
+                .nullifiers
+                .iter()
+                .map(|value| value.bytes())
+                .collect(),
+            commitments: candidate
+                .body
+                .outputs
+                .iter()
+                .map(|value| value.bytes())
+                .collect(),
+            anchor,
+            candidate,
+            bytes: Arc::from(bytes),
+            verified: proof,
+        }))
     }
-
     /// Bounded, context-checked advisory parsing before committed-root lookup.
     /// This never verifies proof/signatures or authorizes any ledger mutation.
     pub fn selected_anchor_hint(

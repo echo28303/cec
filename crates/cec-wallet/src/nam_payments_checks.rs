@@ -1,7 +1,7 @@
 //! Focused refusal checks using the first real owner payment and its genuine
 //! native history. Mutated frames never supply monetary credit or finality.
 use crate::{
-    nam_s06_native::{Check, Owner, Run},
+    nam_payments_native::{Check, Owner, Run},
     pndr_envelope::{self, DeliveryGrant, PinnedWorker},
     pndr_import_history::{self, HistoryPaths},
     pndr_owner_setup as setup,
@@ -209,14 +209,14 @@ fn confirmations(run: &Run, alice: &mut Owner, config: &Value, command: Id) -> C
             .is_none(),
         "CHECK_FRESH_COMMAND_NOT_RETAINED",
     )?;
-    let expired_at = operation.quote.valid_until;
+    let expired_at = operation.delivery().valid_until;
     need(
         matches!(
             contact.confirm(
                 &mut alice.wallet,
                 &alice.view,
                 &hex::encode(fresh),
-                &operation.quote,
+                operation.delivery(),
                 expired_at
             ),
             Err(crate::WalletError::Request)
@@ -236,7 +236,7 @@ fn confirmations(run: &Run, alice: &mut Owner, config: &Value, command: Id) -> C
             &mut alice.wallet,
             &alice.view,
             &hex::encode(operation.command),
-            &operation.quote,
+            operation.delivery(),
             expired_at,
         ),
         "CHECK_EXPIRED_EXACT_ACCEPTED_CONTINUATION",
@@ -245,26 +245,61 @@ fn confirmations(run: &Run, alice: &mut Owner, config: &Value, command: Id) -> C
         !is_new && retained == operation,
         "CHECK_ACCEPTED_EXACT_OPERATION_RETAINED",
     )?;
-    for field in 0..5 {
-        let mut changed = operation.quote.clone();
+    for field in 0..7 {
+        let mut changed = operation.delivery().clone();
         match field {
             0 => {
-                let mut asset = id(&changed.asset_hex)?;
+                let mut asset = id(&changed
+                    .legs
+                    .last()
+                    .ok_or("CHECK_LATE_LEG")?
+                    .payment
+                    .asset_hex)?;
                 asset[0] ^= 1;
-                changed.asset_hex = hex::encode(asset);
+                changed
+                    .legs
+                    .last_mut()
+                    .ok_or("CHECK_LATE_LEG")?
+                    .payment
+                    .asset_hex = hex::encode(asset);
             }
-            1 => changed.amount = changed.amount.checked_add(1).ok_or("CHECK_QUOTE_AMOUNT")?,
+            1 => {
+                changed
+                    .legs
+                    .last_mut()
+                    .ok_or("CHECK_LATE_LEG")?
+                    .payment
+                    .amount += 1
+            }
             2 => changed.fee = changed.fee.checked_add(1).ok_or("CHECK_QUOTE_FEE")?,
             3 => {
-                let mut root = id(&changed.root_hex)?;
+                let mut root = id(&changed
+                    .legs
+                    .last()
+                    .ok_or("CHECK_LATE_LEG")?
+                    .payment
+                    .root_hex)?;
                 root[0] ^= 1;
-                changed.root_hex = hex::encode(root);
+                changed
+                    .legs
+                    .last_mut()
+                    .ok_or("CHECK_LATE_LEG")?
+                    .payment
+                    .root_hex = hex::encode(root);
             }
-            _ => {
+            4 => {
                 let mut context = id(&changed.genesis_hex)?;
                 context[0] ^= 1;
                 changed.genesis_hex = hex::encode(context);
             }
+            5 => {
+                changed
+                    .legs
+                    .last_mut()
+                    .ok_or("CHECK_LATE_LEG")?
+                    .bundle_generation += 1
+            }
+            _ => changed.legs.swap(1, 3),
         }
         need(
             matches!(
@@ -315,6 +350,10 @@ pub(super) fn after_first(run: &Run, target: u64) -> Check {
     let intent = ck(
         alice.wallet.store.intent_data(&command),
         "CHECK_ACTUAL_INTENT",
+    )?;
+    ck(
+        alice.wallet.pndr_test_late_invalid_creation(&request),
+        "CHECK_LATE_INVALID_POLICY_NO_PARTIAL_FLOORS",
     )?;
     confirmations(run, &mut alice, &config, command)?;
     let frames = ck(
@@ -398,10 +437,10 @@ pub(super) fn after_first(run: &Run, target: u64) -> Check {
     for (name, field) in [("delivery_key", 0), ("recovery_key", 1), ("role", 2)] {
         let mut changed = outbox.clone();
         if field == 2 {
-            changed.outputs[2].role = 1;
+            changed.outputs[6].role = 1;
         } else {
             let mut p = ck(
-                Payload::decode(&changed.outputs[2].payload),
+                Payload::decode(&changed.outputs[6].payload),
                 "CHECK_PAYLOAD",
             )?;
             if field == 0 {
@@ -409,7 +448,7 @@ pub(super) fn after_first(run: &Run, target: u64) -> Check {
             } else {
                 p.association.recovery_key[0] ^= 1;
             }
-            changed.outputs[2].payload = ck(p.encode(), "CHECK_PAYLOAD_ENCODE")?.to_vec();
+            changed.outputs[6].payload = ck(p.encode(), "CHECK_PAYLOAD_ENCODE")?.to_vec();
         }
         need(
             alice
@@ -422,7 +461,7 @@ pub(super) fn after_first(run: &Run, target: u64) -> Check {
         unchanged_pending(&mut alice, &outbox, &intent.inputs, generation, notes)?;
     }
     let original = ck(
-        Payload::decode(&outbox.outputs[0].payload),
+        Payload::decode(&outbox.outputs[1].payload),
         "CHECK_RECIPIENT_PAYLOAD",
     )?;
     let alice_owner = ck(alice.wallet.nam_owner(), "CHECK_SENDER_OWNER")?;
@@ -435,10 +474,20 @@ pub(super) fn after_first(run: &Run, target: u64) -> Check {
         "CHECK_BOB_STARTS_WITH_ZERO_NOTES",
     )?;
     let context = ck(
-        Context::decode(&request.recipient_context),
+        Context::decode(&request.legs[1].recipient.context),
         "CHECK_RECIPIENT_CONTEXT",
     )?;
     let receiving = grant(&mut bob, &context, &original)?;
+    need(
+        pndr_envelope::open(
+            &worker,
+            &receiving,
+            &frames[3].note,
+            Duration::from_secs(30),
+        )
+        .is_err(),
+        "CHECK_BOB_CANNOT_OPEN_CAROL_SIBLING_OUTPUT",
+    )?;
     let mut refusals = Vec::new();
     for index in 0..5 {
         let mut changed = original.clone();
@@ -464,7 +513,7 @@ pub(super) fn after_first(run: &Run, target: u64) -> Check {
                 "wrong_owner"
             }
             3 => {
-                changed.output_index = 2;
+                changed.output_index = 3;
                 "wrong_output_locator"
             }
             _ => {
@@ -476,7 +525,7 @@ pub(super) fn after_first(run: &Run, target: u64) -> Check {
         let sealed = ck(
             pndr_seal::seal(
                 &seal,
-                &request.recipient_key,
+                &request.legs[1].recipient.key,
                 &encoded,
                 &context,
                 Duration::from_secs(30),
@@ -540,12 +589,13 @@ pub(super) fn after_first(run: &Run, target: u64) -> Check {
         "decryptable_private_association_refusals":refusals,"missing_later_change_holds_all_inputs":true,"corrupt_later_change_no_partial_credit":true,
         "outbox_selected_delivery_recovery_key_and_role_refusals":true,"spent_locked_inputs_ineligible":true,"stale_native_selection_refused":stale.is_some(),"bob_credit_before_ordinary_discovery":0,
         "expired_unaccepted_quote_refused":true,"expired_exact_accepted_command_retained":true,
-        "accepted_confirmation_substitution_refusals":["asset","amount","fee","recipient","context"],
+        "accepted_confirmation_substitution_refusals":["later_asset","later_amount","fee","later_recipient","context","later_key_generation","order"],
+        "late_invalid_policy_and_floor_batch_no_partial_update":true,"wrong_recipient_sibling_open_refused":true,
         "confirmation_checks_create_no_operation_intent_proof_or_private_generation":true}),
     )
 }
 
-/// Run only after the ordinary Bob owner has discovered and imported Payment1.
+/// Run after both ordinary recipients have imported M, before Carol spends.
 pub(super) fn after_receive(run: &Run, target: u64) -> Check {
     let command = first_command(run)?;
     let config = run.config(0, target, true)?;
@@ -564,46 +614,36 @@ pub(super) fn after_receive(run: &Run, target: u64) -> Check {
         alice.wallet.store.intent_data(&command),
         "CHECK_ACTUAL_INTENT",
     )?;
-    for nf in intent.inputs {
+    for nf in &intent.inputs {
         need(
-            ck(
-                alice.wallet.store.lock_data(&nf),
-                "CHECK_FINISHED_INPUT_LOCK",
-            )?
-            .is_none(),
-            "CHECK_COMPLETED_LOCK_RETIRED",
-        )?;
-        need(
-            ck(alice.view.spend(&nf), "CHECK_SPENT_INPUT")? == Some(outbox.tx),
-            "CHECK_ACTUAL_SPENT_INPUT",
-        )?;
-        need(
-            alice.wallet.pndr_eligible(&mut alice.view, nf).is_err(),
-            "CHECK_PUBLIC_SPENT_NOTE_INELIGIBLE",
+            ck(alice.wallet.store.lock_data(nf), "CHECK_FINISHED_LOCK")?.is_none()
+                && ck(alice.view.spend(nf), "CHECK_SPENT_INPUT")? == Some(outbox.tx)
+                && alice.wallet.pndr_eligible(&mut alice.view, *nf).is_err(),
+            "CHECK_FINISHED_INPUT_SPENT_UNLOCKED_INELIGIBLE",
         )?;
     }
-    let native_notes = ck(
+    let native = ck(
         alice.wallet.store.nam_notes(None, 128),
-        "CHECK_NATIVE_FUNDING_NOTES",
-    )?;
-    let native_note = native_notes
-        .iter()
-        .find(|note| {
-            note.internal
-                && note.opening().is_ok_and(|opening| {
-                    opening.asset == cec_nam::note::NATIVE && opening.amount > 2
-                })
-        })
-        .ok_or("CHECK_ACTUAL_CEC_CHANGE")?;
-    let native_amount = ck(native_note.opening(), "CHECK_ACTUAL_CEC_OPENING")?.amount;
-    let native_request = ck(
-        crate::NamPaymentRequest::new(
-            alice.view.context().network,
+        "CHECK_NATIVE_NOTES",
+    )?
+    .into_iter()
+    .find(|n| {
+        n.internal
+            && n.opening()
+                .is_ok_and(|o| o.asset == cec_nam::note::NATIVE && o.amount > 2)
+    })
+    .ok_or("CHECK_NATIVE_CHANGE")?;
+    let native_amount = ck(native.opening(), "CHECK_NATIVE_OPENING")?.amount;
+    let leg = ck(
+        crate::NamPaymentLeg::new(
             cec_nam::note::NATIVE,
-            ck(alice.wallet.nam_owner(), "CHECK_CURRENT_OWNER")?.bytes(),
-            "1",
+            ck(alice.wallet.nam_owner(), "CHECK_OWNER")?.bytes(),
             "1",
         ),
+        "CHECK_NATIVE_LEG",
+    )?;
+    let native_request = ck(
+        crate::NamPaymentRequest::new(alice.view.context().network, vec![leg], "1"),
         "CHECK_NATIVE_REQUEST",
     )?;
     let generation = alice.wallet.store.generation();
@@ -611,154 +651,172 @@ pub(super) fn after_receive(run: &Run, target: u64) -> Check {
         alice
             .wallet
             .pndr_test_select_nam(&mut alice.view, &native_request),
-        "CHECK_SHARED_NATIVE_SELECTION",
+        "CHECK_SHARED_CEC_SELECTION",
     )?;
     need(
-        selected == vec![native_note.nullifier]
+        selected == vec![native.nullifier]
             && changes == vec![(cec_nam::note::NATIVE, native_amount - 2)]
             && alice.wallet.store.generation() == generation,
-        "CHECK_NATIVE_AMOUNT_FEE_COUNTED_ONCE_NO_DUPLICATE_INPUT",
+        "CHECK_CEC_PAYMENT_FEE_COUNTED_ONCE",
     )?;
     drop(alice);
-    let config = run.config(1, target, false)?;
-    let mut bob = run.published(1, &config)?;
-    need(bob.view.height() == target, "CHECK_RECEIVER_REAL_HISTORY")?;
-    let original = ck(
-        Payload::decode(&outbox.outputs[0].payload),
-        "CHECK_RECIPIENT_PAYLOAD",
-    )?;
-    let nf = ck(
-        original
-            .opening
-            .nullifier(ck(bob.wallet.nam_secret(), "CHECK_OWNER_SECRET")?.field()),
-        "CHECK_ACTUAL_NOTE_IDENTITY",
-    )?
-    .bytes();
-    let before = ck(
-        bob.wallet.store.nam_notes(None, 128),
-        "CHECK_ACTUAL_IMPORTED_NOTES",
-    )?;
+    let config = run.config(2, target, false)?;
+    let mut carol = run.published(2, &config)?;
+    let before = ck(carol.wallet.store.nam_notes(None, 128), "CHECK_CAROL_NOTES")?;
     need(
-        before.len() == 1 && before[0].nullifier == nf && before[0].origin == outbox.tx,
-        "CHECK_ORDINARY_RUNTIME_IMPORTED_ACTUAL_NOTE",
+        before.len() == 2
+            && before
+                .iter()
+                .all(|n| n.origin == outbox.tx && matches!(n.output_index, 2 | 3)),
+        "CHECK_CAROL_ACTUAL_LATER_OUTPUTS",
     )?;
-    drop(ck(
-        bob.wallet.pndr_eligible(&mut bob.view, nf),
-        "CHECK_ACTUAL_RECEIVED_NOTE_ELIGIBLE",
-    )?);
-    let amount = original.opening.amount / 2;
-    need(amount > 0, "CHECK_REAL_TOKEN_AMOUNT")?;
-    let mut funding_request = ck(
-        crate::NamPaymentRequest::new(
-            bob.view.context().network,
-            original.opening.asset,
-            original.opening.owner.bytes(),
-            &amount.to_string(),
-            "1",
-        ),
-        "CHECK_TOKEN_FEE_REQUEST",
+    let mut legs = Vec::new();
+    for note in &before {
+        let opening = ck(note.opening(), "CHECK_CAROL_OPENING")?;
+        need(
+            opening.asset != cec_nam::note::NATIVE,
+            "CHECK_NO_CEC_ALLOCATION",
+        )?;
+        drop(ck(
+            carol.wallet.pndr_eligible(&mut carol.view, note.nullifier),
+            "CHECK_ACTUAL_TOKEN_ELIGIBLE",
+        )?);
+        legs.push(ck(
+            crate::NamPaymentLeg::new(opening.asset, opening.owner.bytes(), "1"),
+            "CHECK_TOKEN_LEG",
+        )?);
+    }
+    let generation = carol.wallet.store.generation();
+    let mut funding = ck(
+        crate::NamPaymentRequest::new(carol.view.context().network, legs, "1"),
+        "CHECK_BOTH_TOKEN_REQUEST",
     )?;
-    let generation = bob.wallet.store.generation();
     need(
         matches!(
-            bob.wallet
-                .pndr_test_select_nam(&mut bob.view, &funding_request),
+            carol.wallet.pndr_test_select_nam(&mut carol.view, &funding),
             Err(crate::WalletError::Insufficient)
         ),
-        "CHECK_TOKEN_CANNOT_FUND_CEC_FEE",
+        "CHECK_TOKENS_CANNOT_FUND_CEC_FEE",
     )?;
-    funding_request.fee = 0;
-    let (selected, changes) = ck(
-        bob.wallet
-            .pndr_test_select_nam(&mut bob.view, &funding_request),
-        "CHECK_ZERO_FEE_TOKEN_SELECTION",
+    funding.fee = 0;
+    let (mut selected, changes) = ck(
+        carol.wallet.pndr_test_select_nam(&mut carol.view, &funding),
+        "CHECK_ZERO_FEE_BOTH_TOKENS",
+    )?;
+    let mut actual = before.iter().map(|n| n.nullifier).collect::<Vec<_>>();
+    actual.sort();
+    selected.sort();
+    need(
+        selected == actual && changes.len() == 2 && carol.wallet.store.generation() == generation,
+        "CHECK_BOTH_ACTUAL_TOKEN_INPUTS_NO_CEC_OR_RESERVATION",
+    )?;
+    let mut insufficient = funding.clone();
+    insufficient.legs.last_mut().ok_or("CHECK_LATE_LEG")?.amount = u64::MAX;
+    need(
+        carol
+            .wallet
+            .pndr_test_select_nam(&mut carol.view, &insufficient)
+            .is_err(),
+        "CHECK_INSUFFICIENT_LATER_ASSET",
+    )?;
+    let mut oversized = funding.clone();
+    oversized.legs = vec![oversized.legs[0].clone(); cec_nam::note::OUTPUTS];
+    need(
+        carol
+            .wallet
+            .pndr_test_select_nam(&mut carol.view, &oversized)
+            .is_err(),
+        "CHECK_FINAL_OUTPUT_SET_TOO_LARGE",
     )?;
     need(
-        selected == vec![nf]
-            && changes == vec![(original.opening.asset, original.opening.amount - amount)]
-            && bob.wallet.store.generation() == generation,
-        "CHECK_ZERO_FEE_TOKEN_NO_CEC_INPUT_OR_CREDIT",
+        carol.wallet.store.generation() == generation
+            && before.iter().all(|n| {
+                carol
+                    .wallet
+                    .store
+                    .lock_data(&n.nullifier)
+                    .is_ok_and(|l| l.is_none())
+            }),
+        "CHECK_FAILED_WHOLE_FUNDING_NO_PARTIAL_RESERVATIONS",
     )?;
     let pages = PathBuf::from(config["public_pages"].as_str().ok_or("CHECK_PAGES")?);
     let mut stale = ck(
         VerifiedIncremental::restore(
             &run.genesis,
-            ck(bob.wallet.store.joint_head(), "CHECK_JOINT")?,
+            ck(carol.wallet.store.joint_head(), "CHECK_JOINT")?,
             &pages,
         ),
-        "CHECK_SECOND_PROTECTED_VIEW",
+        "CHECK_STALE_VIEW",
     )?;
-    let (worker, seal) = workers(run)?;
+    let original = ck(
+        Payload::decode(&outbox.outputs[2].payload),
+        "CHECK_LATE_RECIPIENT_PAYLOAD",
+    )?;
     let context = ck(
-        Context::decode(&request.recipient_context),
-        "CHECK_RECIPIENT_CONTEXT",
+        Context::decode(&request.legs[2].recipient.context),
+        "CHECK_LATE_RECIPIENT_CONTEXT",
     )?;
-    let receiving = grant(&mut bob, &context, &original)?;
-    let bytes = ck(original.encode(), "CHECK_DUPLICATE_PAYLOAD")?;
-    for index in 0..2 {
+    let receiving = grant(&mut carol, &context, &original)?;
+    let (worker, seal) = workers(run)?;
+    let bytes = ck(original.encode(), "CHECK_ALIAS_PAYLOAD")?;
+    for alias in 0..2 {
         let sealed = ck(
             pndr_seal::seal(
                 &seal,
-                &request.recipient_key,
+                &request.legs[2].recipient.key,
                 &bytes,
                 &context,
                 Duration::from_secs(30),
             ),
-            "CHECK_DUPLICATE_NEW_CIPHERTEXT",
+            "CHECK_ALIAS_REAL_ENCRYPTION",
         )?;
         let opened = ck(
             pndr_envelope::open(&worker, &receiving, sealed.frame(), Duration::from_secs(30)),
-            "CHECK_DUPLICATE_REAL_DECRYPTION",
+            "CHECK_ALIAS_REAL_DECRYPTION",
         )?;
         need(
-            ck(opened.payload(), "CHECK_DUPLICATE_PLAINTEXT")? == original,
-            "CHECK_DUPLICATE_SAME_MONETARY_NOTE",
+            ck(opened.payload(), "CHECK_ALIAS_PLAINTEXT")? == original,
+            "CHECK_ALIAS_EXACT_CANONICAL_NOTE",
         )?;
         let sequence = ck(
-            bob.wallet.pndr_intake(
-                &mut bob.view,
-                format!("duplicate-current-note-{index}").as_bytes(),
+            carol.wallet.pndr_intake(
+                &mut carol.view,
+                format!("same-current-note-alias-{alias}").as_bytes(),
                 sealed.frame(),
                 &worker,
             ),
-            "CHECK_DUPLICATE_INTAKE",
+            "CHECK_ALIAS_INTAKE",
         )?;
         let plan = ck(
-            bob.wallet
-                .pndr_prepare(&mut bob.view, sequence, &worker, &run.genesis.crypto()),
-            "CHECK_DUPLICATE_NATIVE_PREPARE",
+            carol
+                .wallet
+                .pndr_prepare(&mut carol.view, sequence, &worker, &run.genesis.crypto()),
+            "CHECK_ALIAS_AUTHENTICATED_PREPARE",
         )?;
         need(
-            ck(bob.wallet.pndr_commit(plan), "CHECK_DUPLICATE_COMMIT")?
+            ck(carol.wallet.pndr_commit(plan), "CHECK_ALIAS_COMMIT")?
                 == ImportDisposition::Imported,
-            "CHECK_DUPLICATE_AUTHENTICATED",
+            "CHECK_ALIAS_VALID_IMPORT",
         )?;
         ck(
-            bob.wallet.refresh_view(&mut bob.view),
-            "CHECK_DUPLICATE_REFRESH",
+            carol.wallet.refresh_view(&mut carol.view),
+            "CHECK_ALIAS_REFRESH",
         )?;
         need(
-            ck(
-                bob.wallet.store.nam_notes(None, 128),
-                "CHECK_DUPLICATE_CURRENT_NOTES",
-            )? == before,
-            "CHECK_ONE_CANONICAL_CREDIT",
+            ck(carol.wallet.store.nam_notes(None, 128), "CHECK_ALIAS_NOTES")? == before,
+            "CHECK_ALIAS_ADDS_NO_CREDIT_TWO_DISTINCT_NOTES_STAY",
         )?;
     }
     need(
-        bob.wallet.pndr_eligible(&mut stale, nf).is_err(),
+        carol.wallet.pndr_eligible(&mut stale, actual[0]).is_err(),
         "CHECK_STALE_PRIVATE_GENERATION_REFUSED",
     )?;
-    drop(ck(
-        bob.wallet.pndr_eligible(&mut bob.view, nf),
-        "CHECK_CURRENT_NOTE_STILL_ELIGIBLE",
-    )?);
     save(
         run,
         "checks-after-receive.json",
         &json!({"status":"PASS","transaction":hex::encode(outbox.tx),"authenticated_height":target,
-        "duplicate_new_ciphertexts":2,"canonical_note_count":1,"actual_imported_nullifier":hex::encode(nf),"current_note_identity_and_credit_unchanged":true,
-        "spent_inputs_ineligible_after_lock_retirement":true,"stale_private_generation_refused":true,
-        "positive_fee_without_cec_funding_refused":true,"zero_fee_selection_uses_actual_token_only":true,"native_amount_and_fee_funding_counted_once":true}),
+        "actual_imported_nullifiers":actual.iter().map(hex::encode).collect::<Vec<_>>(),"canonical_note_count":2,"duplicate_new_ciphertexts":2,
+        "actual_two_token_selection_no_cec":true,"positive_fee_without_cec_refused":true,"insufficient_later_asset_no_partial_reservation":true,
+        "oversized_final_outputs_no_partial_reservation":true,"stale_private_generation_refused":true,"native_amount_fee_counted_once":true}),
     )
 }

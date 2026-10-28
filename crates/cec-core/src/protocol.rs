@@ -24,23 +24,45 @@ pub fn reserve_budget(genesis_leaves: u64, validators: usize) -> Result<u64> {
     Ok(available / u64::try_from(validators).map_err(|_| Error::InvalidRoster)?)
 }
 
+/// An authenticated operation's exclusion lane, separate from real spent notes.
+/// The caller authenticates this claim from the exact candidate and live registry;
+/// constructing a claim is never monetary or issuer authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AuthorityClaim {
+    Admission { asset: Id },
+    Issuer { asset: Id, nonce: u64 },
+}
+impl AuthorityClaim {
+    fn asset(self) -> Id {
+        match self {
+            Self::Admission { asset } | Self::Issuer { asset, .. } => asset,
+        }
+    }
+}
+
 /// Public effects extracted from a payment whose native validity the caller
 /// has already established. This type is not a cryptographic verification token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaymentFacts {
     pub tx: Id,
     pub nullifiers: Vec<Id>,
+    pub authority: Option<AuthorityClaim>,
     /// Exact appended leaves, including any actual tree padding. Zero is only
-    /// meaningful for authenticated input-only effects such as a swap lock.
+    /// meaningful for authenticated controls, full burns, or input-only swap locks.
     pub output_count: u8,
 }
 impl PaymentFacts {
     fn check(&self) -> Result<()> {
-        if self.nullifiers.is_empty()
+        if (self.nullifiers.is_empty() && self.authority.is_none())
             || self.nullifiers.len() > MAX_INPUT_NULLIFIERS
             || self.output_count > MAX_OUTPUT_LEAVES
         {
             return Err(Error::LimitExceeded);
+        }
+        if matches!(self.authority, Some(AuthorityClaim::Admission { .. }))
+            && (!self.nullifiers.is_empty() || self.output_count != 0)
+        {
+            return Err(Error::InvalidState);
         }
         let mut seen = BTreeSet::new();
         if self.nullifiers.iter().any(|nf| !seen.insert(*nf)) {
@@ -84,6 +106,14 @@ pub struct LocalState {
     publication_owner: OrdMap<Id, Id>,
     finalized_owner: OrdMap<Id, Id>,
     certified_owner: OrdMap<Id, Id>,
+    authority_reserve_history: OrdMap<AuthorityClaim, Id>,
+    authority_active_reservations: OrdMap<AuthorityClaim, Id>,
+    authority_publication_owner: OrdMap<AuthorityClaim, Id>,
+    authority_finalized_owner: OrdMap<AuthorityClaim, Id>,
+    authority_certified_owner: OrdMap<AuthorityClaim, Id>,
+    authority_checkpoint_owner: OrdMap<AuthorityClaim, Id>,
+    // One unresolved effective sequence per asset; terminal history stays above.
+    authority_pending: OrdMap<Id, Id>,
     recovery_limit: Option<u64>,
     recovery_v2: bool,
     sealed: OrdSet<Id>,
@@ -116,6 +146,13 @@ impl LocalState {
             publication_owner: OrdMap::new(),
             finalized_owner: OrdMap::new(),
             certified_owner: OrdMap::new(),
+            authority_reserve_history: OrdMap::new(),
+            authority_active_reservations: OrdMap::new(),
+            authority_publication_owner: OrdMap::new(),
+            authority_finalized_owner: OrdMap::new(),
+            authority_certified_owner: OrdMap::new(),
+            authority_checkpoint_owner: OrdMap::new(),
+            authority_pending: OrdMap::new(),
             recovery_limit: None,
             recovery_v2: false,
             sealed: OrdSet::new(),
@@ -132,6 +169,12 @@ impl LocalState {
     }
     pub fn reserve_history(&self) -> &OrdMap<Id, Id> {
         &self.reserve_history
+    }
+    pub fn authority_reserve_history(&self) -> &OrdMap<AuthorityClaim, Id> {
+        &self.authority_reserve_history
+    }
+    pub fn authority_checkpoint_owner(&self) -> &OrdMap<AuthorityClaim, Id> {
+        &self.authority_checkpoint_owner
     }
     pub fn active_reservations(&self) -> &OrdMap<Id, Id> {
         &self.active_reservations
@@ -196,6 +239,7 @@ impl LocalState {
             tx: lock_id,
             nullifiers: scope.to_vec(),
             output_count: 0,
+            authority: None,
         }])
     }
     fn recovery_enabled(&self) -> bool {
@@ -241,7 +285,11 @@ impl LocalState {
         Ok(())
     }
     fn invalidated(&self, payment: &PaymentFacts) -> bool {
-        payment.nullifiers.iter().any(|nf| {
+        payment.authority.is_some_and(|claim| {
+            self.authority_checkpoint_owner
+                .get(&claim)
+                .is_some_and(|owner| *owner != payment.tx)
+        }) || payment.nullifiers.iter().any(|nf| {
             self.checkpoint_spends
                 .get(nf)
                 .is_some_and(|owner| *owner != payment.tx)
@@ -263,6 +311,42 @@ impl LocalState {
             .get(nf)
             .is_some_and(|owner| *owner != tx && self.owner_active(*owner))
     }
+    fn authority_conflict(
+        &self,
+        owners: &OrdMap<AuthorityClaim, Id>,
+        claim: AuthorityClaim,
+        tx: Id,
+    ) -> bool {
+        owners
+            .get(&claim)
+            .is_some_and(|owner| *owner != tx && self.owner_active(*owner))
+    }
+    fn authority_sequence_pending(&self, payment: &PaymentFacts) -> bool {
+        payment.authority.is_some_and(|claim| {
+            self.authority_pending
+                .get(&claim.asset())
+                .is_some_and(|owner| {
+                    *owner != payment.tx
+                        && self.owner_active(*owner)
+                        && self.facts.get(owner).is_none_or(|old| {
+                            old.authority != Some(claim)
+                                && !self.checkpoint_tx.contains(owner)
+                                && old.authority.is_none_or(|old_claim| {
+                                    self.authority_finalized_owner.get(&old_claim) != Some(owner)
+                                })
+                        })
+                })
+        })
+    }
+    fn authority_certified_conflict(&self, payment: &PaymentFacts) -> bool {
+        payment.authority.is_some_and(|claim| {
+            self.authority_conflict(&self.authority_certified_owner, claim, payment.tx)
+                || self
+                    .authority_checkpoint_owner
+                    .get(&claim)
+                    .is_some_and(|owner| *owner != payment.tx)
+        })
+    }
     fn certificate_matches(
         &self,
         p: &PaymentFacts,
@@ -274,8 +358,8 @@ impl LocalState {
             && cert.tx_id() == p.tx
             && cert.roster_keys() == self.roster_keys
     }
-    /// Historical signatures remain evidence, but fenced or terminal intents
-    /// must not be signed again or selected for delivery on a recovery network.
+    /// Historical signatures remain evidence. Settled authority intents and
+    /// fenced or terminal recovery-network intents cannot be signed or delivered again.
     pub fn signing_permitted(&self, phase: Phase, tx: Id) -> bool {
         if self.halted {
             return false;
@@ -288,12 +372,18 @@ impl LocalState {
         if !known {
             return false;
         }
-        if !self.recovery_enabled() {
-            return phase != Phase::Recover;
-        }
         let Some(payment) = self.facts.get(&tx) else {
             return false;
         };
+        if self.authority_certified_conflict(payment)
+            || self.authority_sequence_pending(payment)
+            || (payment.authority.is_some() && self.checkpoint_tx.contains(&tx))
+        {
+            return false;
+        }
+        if !self.recovery_enabled() {
+            return phase != Phase::Recover;
+        }
         if self.recovery_v2
             && (phase == Phase::Recover
                 || payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)))
@@ -324,7 +414,7 @@ impl LocalState {
     }
     pub fn reserve(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
         self.common(payment)?;
-        if payment.output_count == 0 {
+        if payment.output_count == 0 && payment.authority.is_none() {
             return Err(Error::InvalidState);
         }
         if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
@@ -343,6 +433,19 @@ impl LocalState {
                 .any(|nf| self.active_owner(&self.recovery_owner, nf))
             {
                 return Err(Error::CertifiedConflict);
+            }
+        }
+        if self.authority_sequence_pending(payment) || self.authority_certified_conflict(payment) {
+            return Err(Error::CertifiedConflict);
+        }
+        if let Some(claim) = payment.authority {
+            let exclusions = if self.recovery_enabled() {
+                &self.authority_active_reservations
+            } else {
+                &self.authority_reserve_history
+            };
+            if self.authority_conflict(exclusions, claim, payment.tx) {
+                return Err(Error::ReservationConflict);
             }
         }
         if self.reserved.contains(&payment.tx) {
@@ -381,6 +484,13 @@ impl LocalState {
             self.reserve_history.entry(nf).or_insert(payment.tx);
             self.active_reservations.insert(nf, payment.tx);
         }
+        if let Some(claim) = payment.authority {
+            self.authority_reserve_history
+                .entry(claim)
+                .or_insert(payment.tx);
+            self.authority_active_reservations.insert(claim, payment.tx);
+            self.authority_pending.insert(claim.asset(), payment.tx);
+        }
         self.facts.insert(payment.tx, payment.clone());
         self.reserved.insert(payment.tx);
         self.reserve_count = next;
@@ -390,7 +500,7 @@ impl LocalState {
 
     pub fn publish(&mut self, payment: &PaymentFacts, rc: &VerifiedCertificate) -> Result<Outcome> {
         self.common(payment)?;
-        if payment.output_count == 0 {
+        if payment.output_count == 0 && payment.authority.is_none() {
             return Err(Error::InvalidState);
         }
         if !self.certificate_matches(payment, rc, Phase::Reserve) {
@@ -398,6 +508,13 @@ impl LocalState {
         }
         if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
             return Err(Error::CertifiedConflict);
+        }
+        if self.authority_certified_conflict(payment) {
+            self.halted = true;
+            return Ok(Outcome::SafetyHalt);
+        }
+        if payment.authority.is_some() && self.checkpoint_tx.contains(&payment.tx) {
+            return Ok(Outcome::AlreadyCheckpointed);
         }
         if self.recovery_enabled() {
             if self.checkpoint_tx.contains(&payment.tx) {
@@ -413,6 +530,9 @@ impl LocalState {
             {
                 return Err(Error::CertifiedConflict);
             }
+        }
+        if self.authority_sequence_pending(payment) {
+            return Err(Error::CertifiedConflict);
         }
         for nf in payment.nullifiers.iter().copied() {
             if self.active_conflict(&self.certified_owner, &nf, payment.tx)
@@ -431,6 +551,11 @@ impl LocalState {
             self.certified_owner.insert(nf, payment.tx);
             self.publication_owner.insert(nf, payment.tx);
         }
+        if let Some(claim) = payment.authority {
+            self.authority_certified_owner.insert(claim, payment.tx);
+            self.authority_publication_owner.insert(claim, payment.tx);
+            self.authority_pending.insert(claim.asset(), payment.tx);
+        }
         self.facts.insert(payment.tx, payment.clone());
         if !self.published.contains(&payment.tx) {
             self.published.insert(payment.tx);
@@ -445,7 +570,7 @@ impl LocalState {
     /// exposing a Recover signature. Reserve certificates alone do not forbid it.
     pub fn recover(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
         self.common(payment)?;
-        if payment.output_count == 0 {
+        if payment.output_count == 0 || payment.authority.is_some() {
             return Err(Error::InvalidState);
         }
         let limit = self.recovery_limit.ok_or(Error::RecoveryGuarded)?;
@@ -503,7 +628,7 @@ impl LocalState {
         cert: &VerifiedCertificate,
     ) -> Result<Outcome> {
         self.common(payment)?;
-        if self.recovery_limit.is_none() {
+        if self.recovery_limit.is_none() || payment.authority.is_some() {
             return Err(Error::RecoveryGuarded);
         }
         if !self.certificate_matches(payment, cert, Phase::Recover) {
@@ -555,7 +680,8 @@ impl LocalState {
         if !self.certificate_matches(payment, pc, Phase::Publish) {
             return Err(Error::InvalidCertificate);
         }
-        let mut contradiction = self.invalidated(payment);
+        let mut contradiction =
+            self.invalidated(payment) || self.authority_certified_conflict(payment);
         for nf in payment.nullifiers.iter().copied() {
             contradiction |= self.active_conflict(&self.certified_owner, &nf, payment.tx)
                 || self
@@ -576,12 +702,19 @@ impl LocalState {
             return Ok(Outcome::AlreadyCheckpointed);
         }
         let existing = payment
-            .nullifiers
-            .iter()
-            .all(|nf| self.finalized_owner.get(nf) == Some(&payment.tx));
+            .authority
+            .is_none_or(|claim| self.authority_finalized_owner.get(&claim) == Some(&payment.tx))
+            && payment
+                .nullifiers
+                .iter()
+                .all(|nf| self.finalized_owner.get(nf) == Some(&payment.tx));
         for nf in payment.nullifiers.iter().copied() {
             self.certified_owner.insert(nf, payment.tx);
             self.finalized_owner.insert(nf, payment.tx);
+        }
+        if let Some(claim) = payment.authority {
+            self.authority_certified_owner.insert(claim, payment.tx);
+            self.authority_finalized_owner.insert(claim, payment.tx);
         }
         Ok(if existing {
             Outcome::ExistingIntent
@@ -614,6 +747,7 @@ impl LocalState {
         }
         // Validate all effects before changing any committed state.
         let mut pending = BTreeSet::new();
+        let mut pending_authorities = BTreeSet::new();
         let mut ids = BTreeSet::new();
         let mut halt = self.halted;
         for payment in payments {
@@ -627,6 +761,17 @@ impl LocalState {
                 .is_some_and(|old| old != payment)
             {
                 return Err(Error::InvalidState);
+            }
+            if let Some(claim) = payment.authority {
+                if recovery.contains(&payment.tx) {
+                    return Err(Error::InvalidState);
+                }
+                if self.authority_checkpoint_owner.contains_key(&claim)
+                    || !pending_authorities.insert(claim)
+                {
+                    return Err(Error::AlreadyCheckpointed);
+                }
+                halt |= self.authority_certified_conflict(payment);
             }
             for nf in payment.nullifiers.iter().copied() {
                 if self.checkpoint_spends.contains_key(&nf) || !pending.insert(nf) {
@@ -663,6 +808,15 @@ impl LocalState {
                     self.finalized_owner.entry(nf).or_insert(payment.tx);
                 }
             }
+            if let Some(claim) = payment.authority {
+                self.authority_checkpoint_owner.insert(claim, payment.tx);
+                if !self.authority_certified_conflict(payment) {
+                    self.authority_certified_owner.insert(claim, payment.tx);
+                }
+                self.authority_finalized_owner
+                    .entry(claim)
+                    .or_insert(payment.tx);
+            }
             self.checkpoint_tx.insert(payment.tx);
             self.facts.insert(payment.tx, payment.clone());
         }
@@ -681,6 +835,23 @@ impl LocalState {
                                     self.active_reservations.remove(&old_nf);
                                 }
                             }
+                            if let Some(claim) = historical.authority {
+                                if self.authority_active_reservations.get(&claim) == Some(&owner) {
+                                    self.authority_active_reservations.remove(&claim);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.recovery_enabled() {
+            for payment in payments {
+                if let Some(claim) = payment.authority {
+                    if let Some(owner) = self.authority_active_reservations.get(&claim).copied() {
+                        let historical = self.facts.get(&owner).ok_or(Error::InvalidState)?;
+                        if owner == payment.tx || self.invalidated(historical) {
+                            self.authority_active_reservations.remove(&claim);
                         }
                     }
                 }
@@ -711,6 +882,7 @@ mod sharing_tests {
             tx: id(1, index),
             nullifiers: vec![id(2, 2 * index), id(2, 2 * index + 1)],
             output_count: 2,
+            authority: None,
         }
     }
     #[test]
@@ -800,6 +972,7 @@ mod recovery_v2_durable_core_tests {
             tx: [44; 32],
             nullifiers: vec![[45; 32], [46; 32]],
             output_count: 2,
+            authority: None,
         };
         state.reserve(&payment).unwrap();
         let history = state.reserve_history().clone();
@@ -842,6 +1015,7 @@ mod recovery_v2_durable_core_tests {
             tx: [4; 32],
             nullifiers: vec![[5; 32], [6; 32]],
             output_count: 2,
+            authority: None,
         };
         assert_eq!(state.reserve(&payment).unwrap(), Outcome::NewIntent);
         let vote = Vote {
@@ -874,6 +1048,7 @@ mod recovery_v2_durable_core_tests {
             tx: [7; 32],
             nullifiers: payment.nullifiers.clone(),
             output_count: 2,
+            authority: None,
         };
         state
             .checkpoint_with_recovery(&[recovery.clone()], &[recovery.tx])
@@ -882,6 +1057,7 @@ mod recovery_v2_durable_core_tests {
             tx: [8; 32],
             nullifiers: vec![[6; 32], [9; 32]],
             output_count: 2,
+            authority: None,
         };
         assert_eq!(state.reserve(&survivor), Err(Error::CertifiedConflict));
         assert_eq!(state.reserve_count(), 1);
