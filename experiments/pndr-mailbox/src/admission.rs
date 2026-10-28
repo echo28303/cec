@@ -1423,7 +1423,7 @@ impl Store {
             let v = it.value().ok_or(Error::IntegrityFailure)?;
             match k[0] {
                 b'V' => {
-                    let ticket = Ticket::parse(&v[..TICKET_LEN], &self.signer.pin, &self.metrics)?;
+                    let ticket = Ticket::parse(&v[..TICKET_LEN], &self.audit_pin, &self.metrics)?;
                     let mut c = Cursor::new(&v[TICKET_LEN..]);
                     let r = Reservation {
                         ticket,
@@ -1469,7 +1469,7 @@ impl Store {
                     l.stages.insert(k.to_vec(), r);
                 }
                 b'P' | b'E' => {
-                    let r = Protected::parse(v, &self.signer.pin, &self.metrics)?;
+                    let r = Protected::parse(v, &self.audit_pin, &self.metrics)?;
                     let p = &r.fields;
                     let right = if k[0] == b'P' { 2 } else { 3 };
                     let cap = f

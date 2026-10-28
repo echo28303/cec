@@ -3,7 +3,10 @@ pub use super::publication::wire::Capacity;
 use super::{Error, Metrics, Result, metric};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 use zeroize::Zeroizing;
 
 pub type Id = [u8; 32];
@@ -34,12 +37,48 @@ fn signed_message(kind: u8, body: &[u8]) -> Zeroizing<Vec<u8>> {
     v
 }
 /// The caller independently retains this pin; a received record cannot install it.
-#[derive(Clone)]
 pub struct Pin {
     network: Id,
     public_key: Id,
     service: Id,
     key: VerifyingKey,
+    historical_signatures: Option<Mutex<HistoricalSignatures>>,
+}
+
+// This is only a positive pure-signature memo, scoped to one immutable Pin.
+// Entries retain the exact domain/kind/length/body/signature bytes; the owning
+// Pin fixes the network, service ID and key. No hash is an authentication key.
+const HISTORICAL_SIGNATURE_ENTRIES: usize = 4096;
+const HISTORICAL_SIGNATURE_BYTES: usize = 4 * 1024 * 1024;
+#[derive(Default)]
+struct HistoricalSignatures {
+    entries: BTreeSet<Box<[u8]>>,
+    bytes: usize,
+}
+impl HistoricalSignatures {
+    fn remember(&mut self, exact: Vec<u8>) {
+        if self.entries.len() >= HISTORICAL_SIGNATURE_ENTRIES
+            || exact.len() > HISTORICAL_SIGNATURE_BYTES - self.bytes
+        {
+            return;
+        }
+        let length = exact.len();
+        if self.entries.insert(exact.into_boxed_slice()) {
+            self.bytes += length;
+        }
+    }
+}
+impl Clone for Pin {
+    fn clone(&self) -> Self {
+        Self {
+            network: self.network,
+            public_key: self.public_key,
+            service: self.service,
+            key: self.key,
+            // Exported/client/signing pins never inherit remembered trust.
+            historical_signatures: None,
+        }
+    }
 }
 impl Pin {
     pub fn network(&self) -> &Id {
@@ -64,14 +103,53 @@ impl Pin {
             public_key,
             service: service_id(&public_key, metrics),
             key,
+            historical_signatures: None,
         })
+    }
+    pub(crate) fn for_store_audit(&self) -> Self {
+        let mut pin = self.clone();
+        pin.historical_signatures = Some(Mutex::new(HistoricalSignatures::default()));
+        pin
+    }
+    fn verify_signature(&self, message: &[u8], sig: &[u8; 64], metrics: &Metrics) -> Result<()> {
+        metrics.add(metric::VERIFY, 1);
+        self.key
+            .verify_strict(message, &Signature::from_bytes(sig))
+            .map_err(|_| Error::Denied)
+    }
+    // Called only for S09 receipts and S10 tickets/protected records. Their
+    // parsers and every storage, membership, funding and currentness check
+    // still run afresh. Poison, a miss or a full/oversize insertion never
+    // substitutes for successful strict verification.
+    fn verify_historical_signature(
+        &self,
+        message: &[u8],
+        sig: &[u8; 64],
+        metrics: &Metrics,
+    ) -> Result<()> {
+        if let Some(memo) = &self.historical_signatures {
+            if let Ok(mut memo) = memo.lock() {
+                let mut exact = Vec::with_capacity(message.len() + sig.len());
+                exact.extend_from_slice(message);
+                exact.extend_from_slice(sig);
+                if memo.entries.contains(exact.as_slice()) {
+                    return Ok(());
+                }
+                self.verify_signature(message, sig, metrics)?;
+                memo.remember(exact);
+                return Ok(());
+            }
+        }
+        self.verify_signature(message, sig, metrics)
     }
     fn verify(&self, kind: u8, body: &[u8], bytes: &[u8], metrics: &Metrics) -> Result<()> {
         let sig: [u8; 64] = bytes.try_into().map_err(|_| Error::Invalid)?;
-        metrics.add(metric::VERIFY, 1);
-        self.key
-            .verify_strict(&signed_message(kind, body), &Signature::from_bytes(&sig))
-            .map_err(|_| Error::Denied)
+        let message = signed_message(kind, body);
+        if kind == 2 {
+            self.verify_historical_signature(&message, &sig, metrics)
+        } else {
+            self.verify_signature(&message, &sig, metrics)
+        }
     }
 }
 pub(crate) struct ServiceSigner {
@@ -481,10 +559,12 @@ fn s10_message(kind: u8, body: &[u8]) -> Zeroizing<Vec<u8>> {
 impl Pin {
     pub(crate) fn verify_s10(&self, kind: u8, body: &[u8], sig: &[u8], m: &Metrics) -> Result<()> {
         let sig: [u8; 64] = sig.try_into().map_err(|_| Error::Invalid)?;
-        m.add(metric::VERIFY, 1);
-        self.key
-            .verify_strict(&s10_message(kind, body), &Signature::from_bytes(&sig))
-            .map_err(|_| Error::Denied)
+        let message = s10_message(kind, body);
+        if matches!(kind, 2 | 3) {
+            self.verify_historical_signature(&message, &sig, m)
+        } else {
+            self.verify_signature(&message, &sig, m)
+        }
     }
 }
 impl ServiceSigner {
@@ -721,6 +801,281 @@ impl ServiceSigner {
         self.metrics.add(metric::RECEIPT_SIGN, 1);
         body.extend(sig.to_bytes());
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod historical_signature_tests {
+    use super::super::admission::{self, Protected, ProtectedFields, Ticket, TicketFields};
+    use super::*;
+
+    fn receipt(signer: &ServiceSigner) -> Receipt {
+        signer
+            .receipt(ReceiptFields {
+                namespace: [5; 32],
+                put_grant: [6; 32],
+                put_request: [7; 32],
+                object: [8; 32],
+                length: 1,
+                digest: [9; 32],
+                sequence: 1,
+                generation: 1,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn historical_signature_memo_requires_exact_bytes_domain_kind_and_fixed_key() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
+        let pin = signer.pin.for_store_audit();
+        let record = receipt(&signer);
+        let check = |raw: &[u8], pin: &Pin| Receipt::verify(raw, pin, &[5; 32], &[8; 32], &metrics);
+        let before = metrics.snapshot()[metric::VERIFY];
+        check(record.bytes(), &pin).unwrap();
+        check(record.bytes(), &pin).unwrap();
+        assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 1);
+
+        for offset in [138, RECEIPT_LEN - 1] {
+            let mut changed = record.bytes().to_vec();
+            changed[offset] ^= 1;
+            let before = metrics.snapshot()[metric::VERIFY];
+            for _ in 0..2 {
+                assert!(matches!(check(&changed, &pin), Err(Error::Denied)));
+            }
+            // Neither body/signature mutation nor a previous refusal is a hit.
+            assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 2);
+        }
+        let body = &record.bytes()[..RECEIPT_BODY];
+        let sig = &record.bytes()[RECEIPT_BODY..];
+        assert!(matches!(
+            pin.verify_s10(2, body, sig, &metrics),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            pin.verify(1, body, sig, &metrics),
+            Err(Error::Denied)
+        ));
+        let foreign = ServiceSigner::from_seed(&[10; 32], [4; 32], metrics.clone()).unwrap();
+        assert!(matches!(
+            foreign.pin.for_store_audit().verify(2, body, sig, &metrics),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            check(record.bytes(), &foreign.pin),
+            Err(Error::Denied)
+        ));
+        let other_network = Pin::new([11; 32], *pin.public_key(), &metrics).unwrap();
+        assert!(matches!(
+            check(record.bytes(), &other_network),
+            Err(Error::Denied)
+        ));
+        assert!(Receipt::verify(record.bytes(), &pin, &[12; 32], &[8; 32], &metrics).is_err());
+        assert!(Receipt::verify(record.bytes(), &pin, &[5; 32], &[12; 32], &metrics).is_err());
+        assert_eq!(
+            pin.historical_signatures
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+
+        for public in [pin.clone(), signer.pin.clone()] {
+            assert!(public.historical_signatures.is_none());
+            let before = metrics.snapshot()[metric::VERIFY];
+            check(record.bytes(), &public).unwrap();
+            check(record.bytes(), &public).unwrap();
+            assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 2);
+        }
+
+        // A genuine signature over an invalid shape still never yields a
+        // Receipt, including on its second (pure-signature memo hit) parse.
+        let mut invalid = body.to_vec();
+        invalid[202..206].fill(0);
+        invalid.extend_from_slice(&signer.key.sign(&signed_message(2, &invalid)).to_bytes());
+        let before = metrics.snapshot()[metric::VERIFY];
+        for _ in 0..2 {
+            assert!(matches!(check(&invalid, &pin), Err(Error::Invalid)));
+        }
+        assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 1);
+    }
+
+    #[test]
+    fn historical_signature_memo_keeps_s10_expectations_and_currentness_fresh() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
+        let pin = signer.pin.for_store_audit();
+        let fields = TicketFields {
+            namespace: [5; 32],
+            account: [6; 32],
+            policy: [7; 32],
+            stage: [8; 32],
+            request: [9; 32],
+            object: [10; 32],
+            digest: [11; 32],
+            generation: 1,
+            length: 1,
+            admitted_at: 100,
+            expires: 140,
+        };
+        let ticket = signer.ticket(fields.clone()).unwrap();
+        let members = vec![admission::Association::from_receipt(&receipt(&signer))];
+        let units = admission::set_units(&members).unwrap();
+        let protection = signer
+            .protected(ProtectedFields {
+                namespace: [5; 32],
+                account: [6; 32],
+                policy: [7; 32],
+                original_grant: [8; 32],
+                original_request: [9; 32],
+                operation_grant: [8; 32],
+                operation_request: [9; 32],
+                previous: [0; 32],
+                generation: 1,
+                admitted_at: 100,
+                recorded_at: 100,
+                until: 200,
+                charge: admission::cost(units, 100, 200).unwrap(),
+                units,
+                step: 0,
+                members,
+            })
+            .unwrap();
+        let before = metrics.snapshot()[metric::VERIFY];
+        for _ in 0..2 {
+            Ticket::verify(ticket.bytes(), &pin, &fields, &metrics).unwrap();
+            Protected::verify(protection.bytes(), &pin, protection.fields(), &metrics).unwrap();
+        }
+        assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 2);
+        let mut wrong = fields.clone();
+        wrong.policy[0] ^= 1;
+        assert!(matches!(
+            Ticket::verify(ticket.bytes(), &pin, &wrong, &metrics),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            Ticket::verify_request_timing(ticket.bytes(), &pin, &fields, 140, &metrics),
+            Err(Error::Denied)
+        ));
+        let mut wrong = protection.fields().clone();
+        wrong.operation_request[0] ^= 1;
+        assert!(matches!(
+            Protected::verify(protection.bytes(), &pin, &wrong, &metrics),
+            Err(Error::Denied)
+        ));
+        let parsed = Protected::parse(protection.bytes(), &pin, &metrics).unwrap();
+        assert!(parsed.current_at(199).is_ok());
+        assert!(matches!(parsed.current_at(200), Err(Error::Denied)));
+        assert!(matches!(
+            pin.verify_s10(
+                3,
+                &ticket.bytes()[..admission::TICKET_BODY],
+                &ticket.bytes()[admission::TICKET_BODY..],
+                &metrics
+            ),
+            Err(Error::Denied)
+        ));
+        let end = protection.bytes().len() - 64;
+        assert!(matches!(
+            pin.verify_s10(
+                2,
+                &protection.bytes()[..end],
+                &protection.bytes()[end..],
+                &metrics
+            ),
+            Err(Error::Denied)
+        ));
+        for raw in [ticket.bytes(), protection.bytes()] {
+            let mut changed = raw.to_vec();
+            *changed.last_mut().unwrap() ^= 1;
+            let before = metrics.snapshot()[metric::VERIFY];
+            for _ in 0..2 {
+                if raw.len() == admission::TICKET_LEN {
+                    assert!(Ticket::parse(&changed, &pin, &metrics).is_err());
+                } else {
+                    assert!(Protected::parse(&changed, &pin, &metrics).is_err());
+                }
+            }
+            assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 2);
+        }
+
+        // Even a Store-private Pin cannot memoize a capability or an S11
+        // challenge-domain signature. Use genuine domain-specific signatures.
+        let body = b"uncached domain check";
+        for (domain, kind) in [(9, 1), (10, 1), (11, 2)] {
+            let message = match domain {
+                9 => signed_message(kind, body),
+                10 => s10_message(kind, body),
+                _ => s11_message(kind, body),
+            };
+            let sig = signer.key.sign(&message).to_bytes();
+            let before = metrics.snapshot()[metric::VERIFY];
+            for _ in 0..2 {
+                match domain {
+                    9 => pin.verify(kind, body, &sig, &metrics),
+                    10 => pin.verify_s10(kind, body, &sig, &metrics),
+                    _ => pin.verify_s11(kind, body, &sig, &metrics),
+                }
+                .unwrap();
+            }
+            assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 2);
+        }
+    }
+
+    #[test]
+    fn historical_signature_memo_bounds_and_poison_only_disable_reuse() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
+        let record = receipt(&signer);
+        let check_twice = |pin: &Pin| {
+            let before = metrics.snapshot()[metric::VERIFY];
+            for _ in 0..2 {
+                Receipt::verify(record.bytes(), pin, &[5; 32], &[8; 32], &metrics).unwrap();
+            }
+            assert_eq!(metrics.snapshot()[metric::VERIFY] - before, 2);
+        };
+        let pin = signer.pin.for_store_audit();
+        {
+            let mut memo = pin.historical_signatures.as_ref().unwrap().lock().unwrap();
+            // Unreachable keys exercise storage limits without thousands of
+            // crypto operations. All fallback checks below use real signatures.
+            for n in 0..HISTORICAL_SIGNATURE_ENTRIES {
+                memo.remember(n.to_be_bytes().to_vec());
+            }
+            assert_eq!(memo.entries.len(), HISTORICAL_SIGNATURE_ENTRIES);
+            let bytes = memo.bytes;
+            memo.remember(vec![255; 64]);
+            assert_eq!(memo.entries.len(), HISTORICAL_SIGNATURE_ENTRIES);
+            assert_eq!(memo.bytes, bytes);
+        }
+        check_twice(&pin);
+
+        let pin = signer.pin.for_store_audit();
+        {
+            let mut memo = pin.historical_signatures.as_ref().unwrap().lock().unwrap();
+            memo.remember(vec![0; HISTORICAL_SIGNATURE_BYTES + 1]);
+            assert!(memo.entries.is_empty());
+            assert_eq!(memo.bytes, 0);
+            memo.remember(vec![0; HISTORICAL_SIGNATURE_BYTES]);
+            memo.remember(vec![1]);
+            assert_eq!(memo.entries.len(), 1);
+            assert_eq!(memo.bytes, HISTORICAL_SIGNATURE_BYTES);
+        }
+        check_twice(&pin);
+
+        let pin = signer.pin.for_store_audit();
+        Receipt::verify(record.bytes(), &pin, &[5; 32], &[8; 32], &metrics).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = pin.historical_signatures.as_ref().unwrap().lock().unwrap();
+                panic!("poison the disposable signature memo");
+            })
+            .is_err()
+        );
+        check_twice(&pin);
     }
 }
 

@@ -481,6 +481,23 @@ fn selected_exchange(
 ) -> Result<Vec<u8>> {
     selected_exchange_bounded(stream, op, body, deadline, MAX_RESPONSE)
 }
+fn selected_exchange_io_failure(
+    op: u8,
+    phase: &'static str,
+    kind: std::io::ErrorKind,
+    started: Instant,
+    deadline: Instant,
+) {
+    let now = Instant::now();
+    // Only closed labels and timings: no payload, endpoint or raw error text.
+    // This must remain present when cec-abci is a non-test wallet dependency.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "PNDR_NATIVE_TRANSPORT_IO_FAILURE op={op} phase={phase} kind={kind:?} elapsed_ms={} remaining_budget_ms={}",
+        now.saturating_duration_since(started).as_millis(),
+        deadline.saturating_duration_since(now).as_millis(),
+    );
+}
 fn selected_exchange_bounded(
     mut stream: UnixStream,
     op: u8,
@@ -488,6 +505,7 @@ fn selected_exchange_bounded(
     deadline: Instant,
     maximum: usize,
 ) -> Result<Vec<u8>> {
+    let started = Instant::now();
     let ambiguous = || {
         if matches!(op, 3 | 17) {
             Error::UnknownDecision
@@ -495,23 +513,31 @@ fn selected_exchange_bounded(
             Error::Unavailable
         }
     };
+    let io_failure = |phase, error: std::io::Error| {
+        selected_exchange_io_failure(op, phase, error.kind(), started, deadline);
+        ambiguous()
+    };
     // All request writes share ten seconds, charged to the whole request.
     let write_deadline = (Instant::now() + Duration::from_secs(10)).min(deadline);
     for bytes in [REQUEST, &[op], &(body.len() as u64).to_be_bytes(), body] {
-        write_all_before(&mut stream, bytes, write_deadline).map_err(|_| ambiguous())?;
+        write_all_before(&mut stream, bytes, write_deadline)
+            .map_err(|error| io_failure("WRITE_REQUEST", error))?;
     }
     stream
         .shutdown(std::net::Shutdown::Write)
-        .map_err(|_| ambiguous())?;
+        .map_err(|error| io_failure("SHUTDOWN_WRITE", error))?;
     let mut magic = [0; RESPONSE.len()];
-    read_exact_before(&mut stream, &mut magic, deadline).map_err(|_| ambiguous())?;
+    read_exact_before(&mut stream, &mut magic, deadline)
+        .map_err(|error| io_failure("READ_MAGIC", error))?;
     if magic.as_slice() != RESPONSE {
         return Err(Error::Protocol);
     }
     let mut status = [0];
-    read_exact_before(&mut stream, &mut status, deadline).map_err(|_| ambiguous())?;
+    read_exact_before(&mut stream, &mut status, deadline)
+        .map_err(|error| io_failure("READ_STATUS", error))?;
     let mut length = [0; 8];
-    read_exact_before(&mut stream, &mut length, deadline).map_err(|_| ambiguous())?;
+    read_exact_before(&mut stream, &mut length, deadline)
+        .map_err(|error| io_failure("READ_LENGTH", error))?;
     let length = usize::try_from(u64::from_be_bytes(length)).map_err(|_| Error::Protocol)?;
     if length > maximum {
         return Err(Error::Protocol);
@@ -519,17 +545,20 @@ fn selected_exchange_bounded(
     let mut out = Vec::new();
     out.try_reserve_exact(length).map_err(|_| Error::Protocol)?;
     out.resize(length, 0);
-    read_exact_before(&mut stream, &mut out, deadline).map_err(|_| ambiguous())?;
+    read_exact_before(&mut stream, &mut out, deadline)
+        .map_err(|error| io_failure("READ_BODY", error))?;
     let mut tail = [0];
     loop {
         stream
-            .set_read_timeout(Some(remaining(deadline).map_err(|_| ambiguous())?))
-            .map_err(|_| ambiguous())?;
+            .set_read_timeout(Some(
+                remaining(deadline).map_err(|error| io_failure("READ_TAIL", error))?,
+            ))
+            .map_err(|error| io_failure("READ_TAIL", error))?;
         match stream.read(&mut tail) {
             Ok(0) => break,
             Ok(_) => return Err(Error::Protocol),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
-            Err(_) => return Err(ambiguous()),
+            Err(error) => return Err(io_failure("READ_TAIL", error)),
         }
     }
     status_result(status[0])?;

@@ -35,6 +35,7 @@ fn read_only_store(root: &Path, now: u64) -> Result<Store> {
         root: root.to_owned(),
         db,
         config,
+        audit_pin: signer.pin.for_store_audit(),
         signer,
         write: Mutex::new(()),
         clock: Arc::new(Clock(now)),

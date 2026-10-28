@@ -333,6 +333,9 @@ pub struct Store {
     db: DB,
     config: Config,
     signer: ServiceSigner,
+    // Fresh on each open and never exported: only immutable historical
+    // signature facts survive between otherwise complete audits.
+    audit_pin: Pin,
     write: Mutex<()>,
     clock: Arc<dyn admission::Clock>,
     // Local host admission floor, additive to the unchanged signed policy.
@@ -552,6 +555,7 @@ impl Store {
             root: root.to_owned(),
             db,
             config,
+            audit_pin: signer.pin.for_store_audit(),
             signer,
             write: Mutex::new(()),
             clock: Arc::new(admission::HostClock),
@@ -617,6 +621,7 @@ impl Store {
             root: root.to_owned(),
             db,
             config,
+            audit_pin: signer.pin.for_store_audit(),
             signer,
             write: Mutex::new(()),
             clock,
@@ -742,7 +747,7 @@ impl Store {
         let ns = &self.config.namespace;
         let bytes = self.required(&key(b'O', &[ns, object]), MAX_OBJECT)?;
         let raw = self.required(&key(b'I', &[ns, object]), super::protocol::RECEIPT_LEN)?;
-        let r = Receipt::verify(&raw, &self.signer.pin, ns, object, &self.metrics)
+        let r = Receipt::verify(&raw, &self.audit_pin, ns, object, &self.metrics)
             .map_err(|_| Error::IntegrityFailure)?;
         r.verify_bytes(&bytes, &self.metrics)?;
         if self.required(
@@ -1225,3 +1230,98 @@ pub fn corrupt_stopped(root: &Path, namespace: &Id, corruption: Corruption) -> R
 #[cfg(test)]
 #[path = "get_batch_tests.rs"]
 mod get_batch_tests;
+
+#[cfg(test)]
+mod historical_signature_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn store_signature_memo_reopens_cold_exports_uncached_and_rereads_objects() -> Result<()> {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).map_err(|_| Error::StorageUnavailable)?;
+        let temp = Temp(std::env::temp_dir().join(format!(
+            "pndr-signature-memo-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(random)
+        )));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temp.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let root = temp.0.join("namespace");
+        let metrics = Arc::new(Metrics::default());
+        let namespace = [2; 32];
+        let provisioned = Store::provision(
+            &root,
+            [1; 32],
+            namespace,
+            Limits::default(),
+            [(1, [3; 32]), (2, [4; 32])]
+                .into_iter()
+                .map(|(right, id)| Grant {
+                    capacity: super::super::protocol::Capacity::Legacy,
+                    namespace,
+                    id,
+                    right,
+                    max_object: 65536,
+                    max_bytes: 1048576,
+                    max_objects: 64,
+                    generation: 1,
+                })
+                .collect(),
+            metrics,
+        )?;
+        let metrics = Arc::new(Metrics::default());
+        let store = Store::open(&root, metrics.clone())?;
+        let empty_open_verifies = metrics.snapshot()[metric::VERIFY];
+        let object = [5; 32];
+        let record = store.put(
+            &provisioned.capabilities[0],
+            [6; 32],
+            object,
+            b"retained bytes",
+        )?;
+        let before = metrics.snapshot();
+        store.audit()?;
+        store.audit()?;
+        let after = metrics.snapshot();
+        assert_eq!(after[metric::VERIFY], before[metric::VERIFY]);
+        assert_eq!(after[metric::READBACK] - before[metric::READBACK], 2);
+        assert_eq!(after[metric::HASH] - before[metric::HASH], 2);
+        let exported = store.pin();
+        for _ in 0..2 {
+            Receipt::verify(record.bytes(), &exported, &namespace, &object, &metrics)?;
+        }
+        assert_eq!(
+            metrics.snapshot()[metric::VERIFY] - after[metric::VERIFY],
+            2
+        );
+        drop(store);
+
+        let metrics = Arc::new(Metrics::default());
+        let reopened = Store::open(&root, metrics.clone())?;
+        assert_eq!(metrics.snapshot()[metric::VERIFY], empty_open_verifies + 1);
+        let before = metrics.snapshot()[metric::VERIFY];
+        reopened.audit()?;
+        assert_eq!(metrics.snapshot()[metric::VERIFY], before);
+        reopened
+            .db
+            .put_opt(
+                key(b'O', &[&namespace, &object]),
+                b"changed bytes!",
+                &durability(),
+            )
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(matches!(reopened.audit(), Err(Error::IntegrityFailure)));
+        assert!(matches!(reopened.audit(), Err(Error::StorageUnavailable)));
+        Ok(())
+    }
+}
