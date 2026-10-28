@@ -3427,6 +3427,189 @@ mod dpos_i5_archive_scope_tests {
             cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
         );
     }
+
+    /// One offline diagnostic of capture028's already authenticated archive.
+    /// It creates only fresh guarded scratch and never contacts the providers,
+    /// exposes a writer, or reopens the failed recovery quarantine.
+    #[test]
+    #[ignore = "one explicitly authorized retained I5 history diagnostic"]
+    fn retained_i5_archive_history_diagnostic() {
+        use std::{
+            io::Write,
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+            sync::{Arc, atomic::AtomicBool},
+            time::{Duration, Instant},
+        };
+        fn bytes(path: &Path, limit: usize) -> Zeroizing<Vec<u8>> {
+            assert!(path.is_absolute() && path.canonicalize().ok().as_deref() == Some(path));
+            Zeroizing::new(
+                crate::secret_store::read_private(path, limit)
+                    .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_PRIVATE_INPUT")),
+            )
+        }
+        fn pinned(
+            path: &Path,
+            length: Option<usize>,
+            limit: usize,
+            expected: &str,
+        ) -> Zeroizing<Vec<u8>> {
+            let raw = bytes(path, limit);
+            assert!(length.is_none_or(|length| raw.len() == length));
+            assert!(hex::encode(Sha256::digest(&*raw)) == expected);
+            raw
+        }
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+        );
+        let failed = root.join("recovery/r");
+        let preserved = [
+            failed.join("restored/keyring/current-head"),
+            failed.join("restored/keyring/identity.txt"),
+            failed.join("restored/keyring/pndr-restore-incomplete"),
+        ];
+        let fingerprints = || {
+            preserved
+                .each_ref()
+                .map(|path| hex::encode(Sha256::digest(&*bytes(path, 4096))))
+        };
+        let before = fingerprints();
+        let worker = failed.join("archive-work/archive-owner-98b7c405b50f62ec3f4fb8cf7257f282");
+        let archive = worker.join("native.recovered");
+        let _archive = pinned(
+            &archive,
+            Some(941915),
+            941915,
+            "59b23cd70ade9817f66c487c64518a490038df3987b9bd9698a111a676594a63",
+        );
+        let descriptor = pinned(
+            &worker.join("descriptor.recovered"),
+            Some(1531),
+            DESCRIPTOR_CAP,
+            "d14f6d2466cd5dd67d6844a5399f7622fbfd3ffdcf11648045798bb44be03707",
+        );
+        let original = Original(
+            bytes(&failed.join("original-inputs/original"), 160)
+                .as_slice()
+                .try_into()
+                .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_ORIGINAL")),
+        );
+        let trust_raw = pinned(
+            &failed.join("original-inputs/history-trust"),
+            None,
+            262144,
+            "48d36fd94e9032169c6b1854d4d4d3ea24560c9f9c7dc1fc458ddab3403e4596",
+        );
+        let history =
+            crate::pndr_owner_restore::CurrentHistorySourceV2::decode(&trust_raw, &original.0)
+                .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_ORIGINAL_TRUST"));
+        let engine_path = root.join("native/engine-genesis.json");
+        let engine = pinned(
+            &engine_path,
+            None,
+            32 * 1024 * 1024,
+            "b96bd38ad9db2bb69eb9683db514e59125a397a87673234356de66ad5539a816",
+        );
+        let permit = pinned(
+            &root.join("native/pndr-local-authorization.json"),
+            None,
+            262144,
+            "29b3b325f3a3e9cb7ab16d7196976375cd52e9a51388fc6b43b37c3c39311735",
+        );
+        let authorization = history
+            .authorization()
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_ORIGINAL_PERMIT"));
+        assert!(authorization.as_slice() == permit.as_slice());
+        let trust = history
+            .initialization_trust()
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_INITIALIZATION_TRUST"));
+        let artifacts = Arc::new(
+            cec_nam::proof::Artifacts::derive()
+                .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_COMPILED_ARTIFACTS")),
+        );
+        assert!(artifacts.identity() == trust.genesis.proof);
+        let helper = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256/8daa621f74b2fb059ee1ab231bb5fa46c0919107fcff4c9c1f5120069fe19af6",
+        );
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        let genesis = cec_abci::genesis::ApplicationGenesis::load_dpos_i5_local_with_cancel(
+            helper,
+            &engine_path,
+            Sha256::digest(&*engine).into(),
+            original.0[32..64]
+                .try_into()
+                .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_CONFIG")),
+            artifacts,
+            &trust,
+            &authorization,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_ADMITTED_GENESIS"));
+        let scratch = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/dpos-i5-history-diagnostic-01",
+        );
+        assert!(
+            matches!(std::fs::symlink_metadata(scratch), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        );
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(scratch)
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_FRESH_SCRATCH"));
+        let recovered = import_joint(
+            &original,
+            &descriptor,
+            &archive,
+            &scratch.join("quarantine"),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_EXACT_ARCHIVE_IMPORT"));
+        let result = recovered.verify_history_classified(
+            &genesis,
+            &scratch.join("public-pages"),
+            helper,
+            &engine_path,
+            &failed.join("history-cache"),
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        );
+        let (verified, stage, class) = match result {
+            Ok(bound) => {
+                drop(bound);
+                (true, None, None)
+            }
+            Err(failure) => (
+                false,
+                failure.replay.as_ref().map(|failure| failure.stage_code()),
+                failure
+                    .replay
+                    .as_ref()
+                    .map(|failure| failure.source_class_code()),
+            ),
+        };
+        let after = fingerprints();
+        let record = serde_json::json!({
+            "history_verified": verified, "replay_stage": stage, "replay_class": class,
+            "original_marker_sha256_before": before, "original_marker_sha256_after": after,
+        });
+        let raw = serde_json::to_vec(&record).unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_RECORD"));
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(scratch.join("result.json"))
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_RESULT_FILE"));
+        output
+            .write_all(&raw)
+            .and_then(|()| output.sync_all())
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_RETAIN_RESULT"));
+        File::open(scratch)
+            .and_then(|directory| directory.sync_all())
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_RESULT_DIRECTORY"));
+        eprintln!("I5_HISTORY_DIAGNOSTIC={record}");
+        assert!(before == after, "I5_DIAGNOSTIC_ORIGINAL_MARKERS_CHANGED");
+        assert!(verified, "I5_DIAGNOSTIC_HISTORY_REFUSED");
+    }
 }
 
 #[cfg(all(test, feature = "pndr-send-candidate"))]
