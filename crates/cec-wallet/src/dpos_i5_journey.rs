@@ -52,6 +52,53 @@ fn dir(path: &Path) -> Check<()> {
         ck(setup::new_directory(path), "I5_NEW_DIR")
     }
 }
+fn recovered_recipient_binding(
+    cipher: &[u8],
+    card: &[u8],
+    contact_root: [u8; 32],
+    context: &cec_crypto::pndr_nd1::Context,
+    now: u64,
+    original: &[u8; 160],
+    own_enrollment: &[u8],
+    base_enrollment: &[u8],
+    route_enrollment: &[u8],
+) -> Check<[u8; 32]> {
+    use crate::{
+        pndr_send_contact::CheckedReceivingPolicy, pndr_send_protection::enrollment_context,
+    };
+    let policy = ck(
+        CheckedReceivingPolicy::verify(card, contact_root, context, now),
+        "I5_RECOVERED_RECIPIENT_CARD",
+    )?;
+    let (own, recipient, _) = ck(
+        enrollment_context(own_enrollment),
+        "I5_RECOVERED_RECIPIENT_OWN",
+    )?;
+    let (base, _, sender) = ck(
+        enrollment_context(base_enrollment),
+        "I5_RECOVERED_RECIPIENT_BASE",
+    )?;
+    let (route, routed_recipient, routed_sender) = ck(
+        enrollment_context(route_enrollment),
+        "I5_RECOVERED_RECIPIENT_ROUTE",
+    )?;
+    let locator: [u8; 32] = Sha256::digest(cipher).into();
+    need(
+        !cipher.is_empty()
+            && own.original == *original
+            && own.capacity == cec_core::pndr_publication::Capacity::DposI5LocalV1
+            && route.capacity == own.capacity
+            && route == base
+            && sender == routed_sender
+            && recipient == routed_recipient
+            && recipient.directory == policy.directory_root()
+            && recipient.arrangement == policy.arrangement_root()
+            && recipient.policy == policy.policy_commitment()
+            && policy.locator() == locator,
+        "I5_RECOVERED_RECIPIENT_BINDING",
+    )?;
+    Ok(locator)
+}
 fn pin(path: &Path) -> Check<PinnedFile> {
     Ok(PinnedFile {
         path: path.into(),
@@ -189,6 +236,161 @@ impl Journey {
         )?;
         Ok((hex::encode(&raw[11..43]), raw.to_vec()))
     }
+    fn recovered_recipient_key(&self, endpoint: &Path) -> Check<PathBuf> {
+        let restored = self.root.join("recovery/r");
+        let material = restored.join("original-inputs");
+        need(
+            ck(
+                setup::read(&restored.join("restore-complete"), 64),
+                "I5_RECIPIENT_RESTORE_COMPLETE",
+            )?
+            .as_slice()
+                == b"CEC-S26-RESTORED-REOPENED\n"
+                && matches!(std::fs::symlink_metadata(restored.join("restored/keyring/pndr-restore-incomplete")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "I5_RECIPIENT_RESTORE_NOT_COMPLETE",
+        )?;
+        let independent: Value = read(&self.root.join("saved-recovery/r-trust.json"))?;
+        let original: [u8; 160] = ck(
+            ck(
+                hex::decode(independent["original"].as_str().ok_or("I5_ORIGINAL")?),
+                "I5_ORIGINAL",
+            )?
+            .try_into(),
+            "I5_ORIGINAL",
+        )?;
+        let c = self.genesis.ledger().context();
+        need(
+            ck(
+                setup::read(&material.join("original"), 160),
+                "I5_RECIPIENT_ORIGINAL",
+            )?
+            .as_slice()
+                == original
+                && original[..32] == c.network
+                && original[32..64] == c.config
+                && original[64..96] == c.profile
+                && original[96..128] == self.genesis.ledger().genesis_hash(),
+            "I5_RECIPIENT_ORIGINAL_CONTEXT",
+        )?;
+        let history = ck(
+            crate::pndr_owner_restore::CurrentHistorySourceV2::decode(
+                &ck(
+                    setup::read(&material.join("history-trust"), 262144),
+                    "I5_RECIPIENT_HISTORY_TRUST",
+                )?,
+                &original,
+            ),
+            "I5_RECIPIENT_HISTORY_CONTEXT",
+        )?;
+        let trust = ck(history.initialization_trust(), "I5_RECIPIENT_INITIAL_TRUST")?;
+        let descriptor = self.genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or("I5_RECIPIENT_ADMISSION")?;
+        need(
+            trust.genesis.artifact == descriptor.nam_genesis().artifact_identity()
+                && trust.genesis.proof == descriptor.profile_id()
+                && trust.genesis.policy == descriptor.nam_context().policy
+                && trust.descriptor == cec_ledger::descriptor_digest(descriptor.bytes())
+                && history.source.engine_genesis_sha256_hex
+                    == hex::encode(self.genesis.engine_sha256())
+                && ck(history.authorization(), "I5_RECIPIENT_PERMIT")?
+                    == ck(
+                        cec_core::cj::encode(permit.manifest()),
+                        "I5_RECIPIENT_PERMIT",
+                    )?,
+            "I5_RECIPIENT_INDEPENDENT_PINS",
+        )?;
+        let own = ck(
+            setup::read(&material.join("enrollment"), 16384),
+            "I5_RECIPIENT_ENROLLMENT",
+        )?;
+        need(
+            own.as_slice()
+                == ck(
+                    setup::read(&self.root.join("r/own-receive-enrollment"), 16384),
+                    "I5_RECIPIENT_ORIGINAL_ENROLLMENT",
+                )?
+                .as_slice(),
+            "I5_RECIPIENT_EXACT_ENROLLMENT",
+        )?;
+        let (pair, _, _) = ck(
+            crate::pndr_send_protection::enrollment_context(&own),
+            "I5_RECIPIENT_PAIR",
+        )?;
+        let fence = ck(
+            crate::pndr_owner_restore::committed(
+                &ck(
+                    setup::read(&restored.join("same-pair-fence"), pair.capacity.max_body()),
+                    "I5_RECIPIENT_FENCE",
+                )?,
+                &pair,
+            ),
+            "I5_RECIPIENT_SIGNED_FENCE",
+        )?;
+        let epoch = ck(
+            crate::pndr_owner_restore::epoch(&fence),
+            "I5_RECIPIENT_EPOCH",
+        )?;
+        let writer = ck(
+            setup::read(&restored.join("writer-context"), 40),
+            "I5_RECIPIENT_WRITER",
+        )?;
+        need(
+            fence.statement().kind == cec_core::pndr_publication::FENCE
+                && fence.statement().native.parent == fence.statement().native.head
+                && writer.len() == 40
+                && writer[..8] == epoch.0.to_be_bytes()
+                && writer[8..] == epoch.1,
+            "I5_RECIPIENT_COMPLETED_FENCE_EPOCH",
+        )?;
+        let key = material.join("receive-key-cipher");
+        let cipher = ck(setup::read(&key, 65536), "I5_RECIPIENT_IMPORTED_KEY")?;
+        let locator = hex::encode(Sha256::digest(&cipher));
+        let (_, card) = self.card(2, false)?;
+        let context = ck(
+            cec_crypto::pndr_nd1::Context::new(
+                c.network,
+                c.config,
+                c.profile,
+                self.genesis.ledger().genesis_hash(),
+                cec_crypto::pndr_nd1::Purpose::Delivery,
+                1,
+                1,
+            ),
+            "I5_RECIPIENT_CONTEXT",
+        )?;
+        let now = u64::from_be_bytes(ck(
+            ck(
+                setup::read(&self.root.join("clock"), 8),
+                "I5_RECIPIENT_CLOCK",
+            )?
+            .as_slice()
+            .try_into(),
+            "I5_RECIPIENT_CLOCK",
+        )?);
+        recovered_recipient_binding(
+            &cipher,
+            &card,
+            id(independent["receive_root"].as_str().ok_or("I5_ROOT")?)?,
+            &context,
+            now,
+            &original,
+            &own,
+            &ck(
+                setup::read(&endpoint.join("enrollment"), 16384),
+                "I5_RECIPIENT_BASE",
+            )?,
+            &ck(
+                setup::read(
+                    &endpoint.join("routes").join(&locator).join("enrollment"),
+                    16384,
+                ),
+                "I5_RECIPIENT_ROUTE",
+            )?,
+        )?;
+        Ok(key)
+    }
     fn settings(&self, n: usize, change: bool, restored: bool, setup_mode: bool) -> Check<Value> {
         let owner = self.owner(n);
         let endpoint = self.root.join(OWNERS[n]);
@@ -200,7 +402,14 @@ impl Journey {
         let mut recipients = serde_json::Map::new();
         for other in 0..3 {
             if other != n {
-                let key = self.owner(other).join("receive-key.cipher");
+                let key = if other == 2
+                    && !setup_mode
+                    && self.root.join("original-owner-offline.json").exists()
+                {
+                    self.recovered_recipient_key(&endpoint)?
+                } else {
+                    self.owner(other).join("receive-key.cipher")
+                };
                 let locator =
                     hex::encode(Sha256::digest(ck(std::fs::read(&key), "I5_RECIPIENT_KEY")?));
                 recipients.insert(locator.clone(),json!({"enrollment":pin(&endpoint.join("routes").join(&locator).join("enrollment"))?,"key_cipher":pin(&key)?}));
@@ -286,7 +495,10 @@ impl Journey {
                     "I5_ORIGINAL_TRUST_CHANGED",
                 )?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    ck(setup::write_new(&trust, &original_trust), "I5_ORIGINAL_TRUST_WRITE")?;
+                    ck(
+                        setup::write_new(&trust, &original_trust),
+                        "I5_ORIGINAL_TRUST_WRITE",
+                    )?;
                 }
                 Err(_) => return Err("I5_ORIGINAL_TRUST_METADATA".into()),
             }
@@ -424,9 +636,10 @@ impl Journey {
             0 => "recovery/kit-check",
             1 => "recovery/kit-check-resume-01",
             2 => "recovery/kit-check-resume-02",
+            3 => "recovery/kit-check-resume-03",
             _ => return Err("I5_RESTORE_CHECKING_WORKSPACE".into()),
         };
-        let resume_pre_history = check != 0;
+        let resume_existing = check != 0;
         let trust: Value = read(&self.root.join("saved-recovery/r-trust.json"))?;
         let original: [u8; 160] = ck(
             ck(
@@ -470,7 +683,19 @@ impl Journey {
             timeout_seconds: 7200,
         };
         let refusal_record = json!({"status":"EXPECTED_REFUSAL","scope":"required original-kit preflight","writer_created":false,"credit_created":false,"original_saved_kit_retained":true});
-        if resume_pre_history {
+        if check == 3 {
+            // Phase recognition is DATA only. The maintained restore path must
+            // still authenticate the original kit, guarded archive, history and
+            // current provider epoch before obtaining writer authority.
+            need(
+                ck(
+                    crate::pndr_owner_restore::imported_guarded_resume(&request.destination),
+                    "I5_RESTORE_IMPORTED_GUARDED_STATE",
+                )? && read::<Value>(&self.root.join("missing-kit-refusal.json"))? == refusal_record
+                    && matches!(std::fs::symlink_metadata(&request.kit.workspace), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                "I5_RESTORE_IMPORTED_GUARDED_ONLY",
+            )?;
+        } else if resume_existing {
             need(
                 ck(
                     crate::pndr_owner_restore::pre_history_resume(&request.destination),
@@ -503,7 +728,7 @@ impl Journey {
             save(&self.root.join("missing-kit-refusal.json"), &refusal_record)?;
         }
         let report = ck(
-            if resume_pre_history {
+            if resume_existing {
                 crate::pndr_owner_restore::resume(request)
             } else {
                 crate::pndr_owner_restore::restore(request)
@@ -689,6 +914,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         "restore" => run.restore(0),
         "resume-restore" => run.restore(1),
         "resume-restore-02" => run.restore(2),
+        "resume-restore-03" => run.restore(3),
         "status" => run.snapshot(&input),
         "send" => run.send(&input),
         "receive" => run.receive(&input),
@@ -696,4 +922,95 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
     }?;
     save(output, &result)?;
     Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_recipient_exact_signed_binding_and_refusals() {
+    // Original public receiving metadata and imported ciphertext only. This
+    // reads no lost wallet/backend and creates no service, writer or payment.
+    let root = Path::new(ROOT);
+    let raw = setup::read(&root.join("saved-recovery/r-trust.json"), 16384).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&raw)),
+        "22fc4833846320676f7b184f7541bdae30117123381422ba65da689e95833a45"
+    );
+    let trust: Value = serde_json::from_slice(&raw).unwrap();
+    let original: [u8; 160] = hex::decode(trust["original"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let context = cec_crypto::pndr_nd1::Context::new(
+        original[..32].try_into().unwrap(),
+        original[32..64].try_into().unwrap(),
+        original[64..96].try_into().unwrap(),
+        original[96..128].try_into().unwrap(),
+        cec_crypto::pndr_nd1::Purpose::Delivery,
+        1,
+        1,
+    )
+    .unwrap();
+    let independent = id(trust["receive_root"].as_str().unwrap()).unwrap();
+    let cipher = setup::read(
+        &root.join("recovery/r/original-inputs/receive-key-cipher"),
+        65536,
+    )
+    .unwrap();
+    let card = setup::read(&root.join("public-cards/r-receive"), 16384).unwrap();
+    let own = setup::read(&root.join("r/own-receive-enrollment"), 16384).unwrap();
+    let base = setup::read(&root.join("q/enrollment"), 16384).unwrap();
+    let locator: [u8; 32] = Sha256::digest(&cipher).into();
+    let route = setup::read(
+        &root
+            .join("q/routes")
+            .join(hex::encode(locator))
+            .join("enrollment"),
+        16384,
+    )
+    .unwrap();
+    let now = u64::from_be_bytes(
+        setup::read(&root.join("clock"), 8)
+            .unwrap()
+            .as_slice()
+            .try_into()
+            .unwrap(),
+    );
+    let check = |cipher: &[u8], card: &[u8], root, context: &_, own: &[u8], route: &[u8]| {
+        recovered_recipient_binding(
+            cipher, card, root, context, now, &original, own, &base, route,
+        )
+    };
+    assert!(
+        matches!(check(&cipher, &card, independent, &context, &own, &route), Ok(value) if value == locator)
+    );
+    assert!(check(&[], &card, independent, &context, &own, &route).is_err());
+    assert!(
+        check(
+            b"changed ciphertext",
+            &card,
+            independent,
+            &context,
+            &own,
+            &route
+        )
+        .is_err()
+    );
+    assert!(check(&cipher, &card, [0; 32], &context, &own, &route).is_err());
+    assert!(check(&cipher, &card, independent, &context, &[], &route).is_err());
+    assert!(check(&cipher, &card, independent, &context, &own, &own).is_err());
+    let wrong = cec_crypto::pndr_nd1::Context::new(
+        [0; 32],
+        context.config(),
+        context.profile(),
+        context.genesis(),
+        cec_crypto::pndr_nd1::Purpose::Delivery,
+        1,
+        1,
+    )
+    .unwrap();
+    assert!(check(&cipher, &card, independent, &wrong, &own, &route).is_err());
+    let mut changed_card = card.to_vec();
+    let last = changed_card.len() - 1;
+    changed_card[last] ^= 1;
+    assert!(check(&cipher, &changed_card, independent, &context, &own, &route).is_err());
 }

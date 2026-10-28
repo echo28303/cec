@@ -2724,6 +2724,8 @@ _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256 = "51fc89239937c50c990eae8bdbafae9197a6d
 # selection02 may continue its exact stopped application-assembly failure.
 _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256 = "a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113"
 _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256 = "6c497f0a364556c6b996e15d42901a352fb269379535dcd6d1deb259e8730075"
+# Appointed only after independent review of the exact API-only image.
+_DPOS_I5_REVIEWED_NODE_SELECTION04_SHA256 = None
 _DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256 = "81c72999ee72b17aa307acc9737419d0b5868ae642455be1d5472d07bd980a68"
 _DPOS_I5_REVIEWED_GUARD_CANDIDATE01_SHA256 = "87a25ecadbc03c767a9ab7ac4e39cb89e3c67eb96ddfe50ed97dfb00b77bf959"
 _DPOS_I5_COMPLETED_MANIFEST_SHA256 = "2b7c07cc593f0aadd11e6938f1b93cfa8bccfd543bdbb606750f6ed953975b52"
@@ -2731,11 +2733,13 @@ _DPOS_I5_ORIGINAL_PERMIT_SHA256 = "29b3b325f3a3e9cb7ab16d7196976375cd52e9a51388f
 
 
 def _validate_dpos_i5_selected_node(run: Path, reviewed_selection: dict, selection_number=2):
-    """Validate only the fixed reviewed node02 or node03 and original run inputs."""
+    """Validate only the fixed reviewed node02/node03/node04 and original run inputs."""
     run = Path(run)
     expected_run = ROOT / ".local/CEC-DPoS/S04-I5/run-01/native"
-    require(type(selection_number) is int and selection_number in (2, 3), "DPOS_I5_EXACT_NODE_SELECTION")
-    selection_sha = _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256 if selection_number == 2 else _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256
+    require(type(selection_number) is int and selection_number in (2, 3, 4), "DPOS_I5_EXACT_NODE_SELECTION")
+    selection_sha = {2: _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256,
+                     3: _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256,
+                     4: _DPOS_I5_REVIEWED_NODE_SELECTION04_SHA256}[selection_number]
     require(type(selection_sha) is str and re.fullmatch(r"[0-9a-f]{64}", selection_sha),
             "DPOS_I5_REVIEWED_NODE_SELECTION_PIN_REQUIRED")
     require(ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source")
@@ -2743,7 +2747,7 @@ def _validate_dpos_i5_selected_node(run: Path, reviewed_selection: dict, selecti
             "DPOS_I5_NODE_SELECTION_EXACT_ROOT")
     fields = {"schema", "run_id", "original_manifest_sha256", "original_permit_sha256", "original_runtime_build",
               "source_revision", "source_tree", "source_expected", "node_build_id", "node_sha256", "node_bytes", "features", "predecessor_selection_sha256"}
-    if selection_number == 3:
+    if selection_number in (3, 4):
         fields.add("prior_outcome_sha256")
     require(type(reviewed_selection) is dict and set(reviewed_selection) == fields
             and hashlib.sha256(encoded(reviewed_selection)).hexdigest() == selection_sha,
@@ -2760,16 +2764,21 @@ def _validate_dpos_i5_selected_node(run: Path, reviewed_selection: dict, selecti
                     for name in ("node_build_id", "node_sha256"))
             and all(type(selected[name]) is str and re.fullmatch(r"[0-9a-f]{40}", selected[name])
                     for name in ("source_revision", "source_tree")), "DPOS_I5_NODE_SELECTION_CONTEXT")
-    predecessor_sha = _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256 if selection_number == 2 else _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256
+    predecessor_sha = {2: _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256,
+                       3: _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256,
+                       4: _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256}[selection_number]
     predecessor_number = selection_number-1
     preflight_sha = "64018a09425c68e6ee72c6284daa30fce780c05375442e087a6e17aec7b8e37d" if selection_number == 2 else "cb6a40975d5728842674345b20e2803dca50e3eb62e789dea65e8bd3889052fe"
     require(selected["predecessor_selection_sha256"] == predecessor_sha
             and digest(run / f"node-repair-selection-{predecessor_number:02}.json") == predecessor_sha
-            and digest(run / f"node-repair-preflight-{predecessor_number:02}.json") == preflight_sha,
+            and (selection_number == 4 or digest(run / f"node-repair-preflight-{predecessor_number:02}.json") == preflight_sha),
             "DPOS_I5_NODE_SELECTION_EXACT_PREDECESSOR")
     predecessor = read_json(run / f"node-repair-selection-{predecessor_number:02}.json")
-    expected_build, expected_node = (("0d8e2adf32125bfecd86a709af1ebbed10492c5bd4072d302b39823bfc374f5e", "991db34bdb0626eac63aabfd9c02ac33e8dba782a9e1ce7e462f31c96045e7de")
-        if selection_number == 2 else ("6c9b761f1de2f9910ce54f2fa78bcaa9d4d59e3a7bc31385436bc6c336d7f3bb", "6f6d9a70bdda0cb7ce145d37aef862ca85624a0f1c9abfcde439475e35e655f8"))
+    expected_build, expected_node = {
+        2: ("0d8e2adf32125bfecd86a709af1ebbed10492c5bd4072d302b39823bfc374f5e", "991db34bdb0626eac63aabfd9c02ac33e8dba782a9e1ce7e462f31c96045e7de"),
+        3: ("6c9b761f1de2f9910ce54f2fa78bcaa9d4d59e3a7bc31385436bc6c336d7f3bb", "6f6d9a70bdda0cb7ce145d37aef862ca85624a0f1c9abfcde439475e35e655f8"),
+        4: ("096e5ce0f4fad4333914ad4c3bfdf48399a730d4381394c5871f055f3ed15e30", "c41c019bf3575c62f3e0a570cc4967b9be2bd16f1e7b8fde5f74bd2a390e3c2f"),
+    }[selection_number]
     require(predecessor["node_build_id"] == expected_build
             and predecessor["node_sha256"] == expected_node
             and predecessor["run_id"] == selected["run_id"]
@@ -2783,7 +2792,13 @@ def _validate_dpos_i5_selected_node(run: Path, reviewed_selection: dict, selecti
                 "DPOS_I5_NODE03_ORIGINAL_UNKNOWN_OUTCOME")
         subprocess.run(["git", "merge-base", "--is-ancestor", "25c21d37e44ce8e583a9abbb399ed4561ec0cd3d", selected["source_revision"]],
                        cwd=ROOT, check=True, capture_output=True, timeout=15)
+    if selection_number == 4:
+        require(selected["prior_outcome_sha256"] == digest(run.parent / "execution-outcome-rebind-repair-01.json")
+                == "52af9dc421e28a2a71db78bfe7c31d65198ad1aaf20a151249bcc2d94e4369eb",
+                "DPOS_I5_NODE04_ORIGINAL_HISTORY_FAILURE")
     source_paths = {"crates/cec-node/src/runtime.rs", "crates/cec-node/src/local_authorization.rs", "Cargo.lock"}
+    if selection_number == 4:
+        source_paths.update(("crates/cec-api/src/lib.rs", "crates/cec-node/src/engine.rs", "crates/cec-node/src/lib.rs"))
     require(type(selected["source_expected"]) is dict and set(selected["source_expected"]) == source_paths
             and all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
                     for value in selected["source_expected"].values())
@@ -2832,10 +2847,134 @@ def _validate_dpos_i5_selected_node(run: Path, reviewed_selection: dict, selecti
     return original, store, selected, predecessor, manifest
 
 
+def prepare_dpos_i5_history_node(run: Path, reviewed_selection: dict):
+    """Read-only H556 observation and node04 validation; grants no startup.
+
+    No Run is constructed, lock/state file created, image materialized or
+    selection installed. A later continuation needs its own exact admission.
+    """
+    metadata = ROOT / ".local/dpos-i5-node-selection-04.json"
+    require(type(_DPOS_I5_REVIEWED_NODE_SELECTION04_SHA256) is str
+            and metadata.resolve(strict=True) == metadata and not metadata.is_symlink()
+            and digest(metadata) == _DPOS_I5_REVIEWED_NODE_SELECTION04_SHA256
+            and read_json(metadata) == reviewed_selection, "DPOS_I5_NODE04_PREPARED_METADATA")
+    previous_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        original, store, selected, predecessor, manifest = _validate_dpos_i5_selected_node(run, reviewed_selection, 4)
+        _validate_dpos_i5_history_stopped(Path(run), store, manifest)
+        return selected
+    finally:
+        sys.dont_write_bytecode = previous_bytecode
+
+
+def _validate_dpos_i5_history_stopped(run, store, manifest):
+    """Observe only the fixed original H556/process20 stopped bytes."""
+    for name, expected in {
+        "processes.json": "cb1725aa9fbd054ca22269d90dd9f96a410f35dfa8cce502664091fccc2a51be",
+        "../execution-outcome-rebind-repair-01.json": "52af9dc421e28a2a71db78bfe7c31d65198ad1aaf20a151249bcc2d94e4369eb",
+        "native-signing-guards/v000.json": "a6cf14d28202969633a6b05c033633bac621e7172929ab8d6192f6d123e63423",
+        "../runtime.json": "0f4ce18f2a048134a2c442cb1593c51a80c3e169568fe11c7b011971c7e56fe6",
+        "../wallet-repair-selection-06.json": "3865450e1339010dc8fdba8e05aff2304a80da790f5ecebce3fc723407823f8a",
+        "../provider-repair-selection-01.json": "a99fe3521565c2d8f454470c105e99a97bab6d6fb48bcc0539582547f719a066",
+        "../captures/providers-rebind-repair-01/process.json": "6638ebcffed89c7dd26a10e11fc8ce8fadf023568c9e48ba56cbbed977b385ef",
+        "logs/v000-node-9b0e95bc4c9846bd9f53f66b450820b5.log": "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36",
+        "logs/v000-engine-ffa099571ac6437dbfd4289a904df5fe.log": "272ac5e6b68e665b2cbac651e08818c6ddf027db71c119293cde538970c62510",
+    }.items():
+        path = Path(os.path.abspath(run / name))
+        private(path)
+        require(path.resolve(strict=True) == path and digest(path) == expected, "DPOS_I5_HISTORY_PREPARATION_STOPPED_BINDING")
+    require(not any(os.path.lexists(path) for path in (run / "node-repair-selection-04.json", run.parent / "wallet-repair-selection-07.json")),
+            "DPOS_I5_HISTORY_PREPARATION_NOT_INSTALLED")
+    for name, expected in manifest["immutable_files_sha256"].items():
+        path = run / name
+        private(path)
+        require(path.resolve(strict=True) == path and digest(path) == expected, "DPOS_I5_HISTORY_PREPARATION_ORIGINAL_INPUT")
+    _, runtime = store.select(_DPOS_I5_BOUND_RUNTIME)
+    _, workers = store.select(_DPOS_I5_BOUND_WORKERS)
+    require(set(workers["roles"]) == {"provider", "archive", "envelope", "seal", "contact", "verifier", "current_discovery"},
+            "DPOS_I5_HISTORY_PREPARATION_ORIGINAL_WORKERS")
+    for role, row in manifest["binaries"].items():
+        if role not in runtime["roles"]:
+            continue
+        path = run / row["file"]
+        require(row["sha256"] == runtime["roles"][role]["sha256"]
+                and not path.is_symlink() and path.stat().st_size == runtime["roles"][role]["bytes"]
+                and (os.path.samefile(path, store.object(row["sha256"])) or digest(path) == row["sha256"]),
+                "DPOS_I5_HISTORY_PREPARATION_ORIGINAL_ROLE")
+    guard, _, _, guard_path, fields = _validate_dpos_i5_guard_repair(run, read_json(run / "guard-repair-selection-01.json"), installed=True)
+    _validate_dpos_i5_guard_build(store, guard, fields)
+    require(not guard_path.is_symlink() and os.path.samefile(guard_path, store.object(guard["guard_sha256"])),
+            "DPOS_I5_HISTORY_PREPARATION_RETAINED_GUARD")
+    for number, role in (("06", "wallet"), ("01", "provider")):
+        value = read_json(run.parent / f"{role}-repair-selection-{number}.json")
+        build_id, build = store.select(value[f"{role}_build_id"])
+        require(build_id == value[f"{role}_build_id"] and set(build["roles"]) == {role}
+                and build["roles"][role] == {"sha256": value[f"{role}_sha256"], "bytes": value[f"{role}_bytes"]},
+                "DPOS_I5_HISTORY_PREPARATION_RETAINED_OWNER_ROLE")
+    directory = run / "validators/v000"
+    for name, expected_stat, expected_sha in (
+        ("identity/cec-continuity.bin", (66307, 52201388, 17587849), "da75777b00343d694f83b0218e0570006b983a909c254647d366142b9931722c"),
+        ("native-guard/journal.bin", (66307, 52201372, 3457018), "79cdd737ea3a234f48d90845734440a8b88eaf192840ac6b7ceee2e7e5d64473"),
+        ("comet-home/data/priv_validator_state.json", (66307, 52238978, 470), "40cf231ce132207a35f0519c0b44aafca337bd56753943d02b61b2f57ad7d9c2"),
+        ("comet-home/config/priv_validator_key.json", (66307, 52201368, 345), "9176214cf4ddcb5073dc53f3bc7ceccdc27e78471780871493713ed175262cf0"),
+    ):
+        path = directory / name
+        private(path)
+        info = path.stat()
+        require(path.resolve(strict=True) == path and (info.st_dev, info.st_ino, info.st_size) == expected_stat
+                and digest(path) == expected_sha, "DPOS_I5_HISTORY_PREPARATION_OPAQUE_HISTORY")
+    inventory = []
+    for path in sorted((directory / "cec-data").iterdir()):
+        private(path)
+        info = path.lstat()
+        require(path.is_file() and not path.is_symlink(), "DPOS_I5_HISTORY_PREPARATION_DB_ENTRY")
+        inventory.append([path.name, info.st_dev, info.st_ino, info.st_size, info.st_mode & 0o777])
+    # Inventory/stat only: do not open RocksDB or derive authority from its DATA.
+    raw = (json.dumps(inventory, separators=(",", ":")) + "\n").encode()
+    require(len(inventory) == 57 and hashlib.sha256(raw).hexdigest() == "ca4260349fe8b8cd4b1689496d72c8221b9a19400a816a21560adf9f3ed773be",
+            "DPOS_I5_HISTORY_PREPARATION_RETAINED_DB_INVENTORY")
+    records = read_json(run / "processes.json")
+    guard_state = read_json(run / "native-signing-guards/v000.json")
+    rows = records["processes"]
+    require(records["run_id"] == manifest["run_id"] and records["manifest_sha256"] == _DPOS_I5_COMPLETED_MANIFEST_SHA256
+            and len(rows) == 20 and rows[-2]["kind"] == "node" and rows[-1]["kind"] == "engine"
+            and rows[-2]["terminal"] == rows[-1]["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED"
+            and rows[-2]["executable"] == str(run / "bin/cec-node-i5-c41c019bf3575c62f3e0a570cc4967b9be2bd16f1e7b8fde5f74bd2a390e3c2f")
+            and rows[-1]["executable"] == str(guard_path)
+            and rows[-1]["native_signing_state_after_stop"] == guard_state["state"]
+            and guard_state["engine_may_have_signed"] is False
+            and [guard_state["state"][name] for name in ("height", "round", "step")] == [556, 0, 3],
+            "DPOS_I5_HISTORY_PREPARATION_ACTUAL_STOPPED_HISTORY")
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    for row in rows:
+        if row["boot_id"] == boot:
+            try:
+                fields = (Path("/proc") / str(row["pid"]) / "stat").read_text().rsplit(")", 1)[1].split()
+                require(fields[0] == "Z" or fields[19] != row["start_ticks"], "DPOS_I5_HISTORY_PREPARATION_PROCESS_LIVE")
+            except FileNotFoundError:
+                pass
+    provider = Path("/proc/2862707/cmdline")
+    try:
+        require(str(run.parent).encode() not in provider.read_bytes(), "DPOS_I5_HISTORY_PREPARATION_PROVIDER_LIVE")
+    except FileNotFoundError:
+        pass
+    require(str(run.parent) not in Path("/proc/net/unix").read_text(), "DPOS_I5_HISTORY_PREPARATION_SOCKET_LIVE")
+    permit = read_json(run / "pndr-local-authorization.json")["nodes"][0]
+    ports = {int(permit[name].rsplit(":", 1)[1]) for name in ("api_address", "abci_address", "engine_rpc", "engine_p2p_address")}
+    ports.add(int(permit["transport_address"].rsplit("/", 1)[1]))
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for row in Path(table).read_text().splitlines()[1:]:
+            fields = row.split()
+            require(fields[3] != "0A" or int(fields[1].split(":")[1], 16) not in ports,
+                    "DPOS_I5_HISTORY_PREPARATION_BOUND_PORT_LIVE")
+
+
 def _dpos_i5_selected_node_adapter(original, run, selected, predecessor, manifest, selection_number=2):
     """One lifecycle adapter retains every previous exact node executable."""
-    require(type(selection_number) is int and selection_number in (2, 3), "DPOS_I5_EXACT_NODE_ADAPTER")
-    selection_sha = _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256 if selection_number == 2 else _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256
+    require(type(selection_number) is int and selection_number in (2, 3, 4), "DPOS_I5_EXACT_NODE_ADAPTER")
+    selection_sha = {2: _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256, 3: _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256,
+                     4: _DPOS_I5_REVIEWED_NODE_SELECTION04_SHA256}[selection_number]
     selection_path = run / f"node-repair-selection-{selection_number:02}.json"
     node_path = run / "bin" / ("cec-node-i5-" + selected["node_sha256"])
     predecessor_node = run / "bin" / ("cec-node-i5-" + predecessor["node_sha256"])
@@ -2845,8 +2984,13 @@ def _dpos_i5_selected_node_adapter(original, run, selected, predecessor, manifes
     node01 = read_json(run / "node-repair-selection-01.json")
     retired = {str(run / "bin" / ("cec-node-i5-" + node01["node_sha256"])):
                (_DPOS_I5_REVIEWED_NODE_SELECTION_SHA256, node01, "NOT_RUNNING_EXIT_UNOBSERVED")}
-    if selection_number == 3:
-        retired[str(predecessor_node)] = (_DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256, predecessor, "STOPPED_PIDFD_EXIT_OBSERVED")
+    if selection_number in (3, 4):
+        for number, pin in ((2, _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256), (3, _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256)):
+            if number >= selection_number:
+                continue
+            require(digest(run / f"node-repair-selection-{number:02}.json") == pin, "DPOS_I5_RETAINED_NODE_SELECTION")
+            old = read_json(run / f"node-repair-selection-{number:02}.json")
+            retired[str(run / "bin" / ("cec-node-i5-" + old["node_sha256"]))] = (pin, old, "STOPPED_PIDFD_EXIT_OBSERVED")
     node_image = {"file": None, "image": None}
     def image(info):
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_uid)
@@ -2907,7 +3051,11 @@ def _dpos_i5_selected_node_adapter(original, run, selected, predecessor, manifes
                         "DPOS_I5_NODE_PROCESS_EXECUTABLE")
                 if record.get("executable") in retired:
                     old_sha, old_selection, terminal = retired[record["executable"]]
-                    require(record.get("terminal") == terminal
+                    legacy_readiness_failure = (selection_number == 4 and old_sha == _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256
+                        and record.get("pid") == 2736557 and record.get("start_ticks") == "135960842"
+                        and record.get("log") == "logs/v000-node-aa27f62e52a943bd916f649796eb648d.log"
+                        and record.get("terminal") == "NOT_RUNNING_EXIT_UNOBSERVED")
+                    require((record.get("terminal") == terminal or legacy_readiness_failure)
                             and record.get("node_selection_sha256") == old_sha
                             and record.get("node_binary_sha256") == old_selection["node_sha256"]
                             and record.get("node_artifact_build") == old_selection["node_build_id"]
@@ -3228,6 +3376,63 @@ def select_dpos_i5_preloaded_node(run: Path, reviewed_selection: dict):
     except BaseException:
         if node_file is not None:
             node_file.close()
+        raise
+    adapted._dpos_i5_selected_node_file = node_file
+    return original, adapted
+
+
+def select_dpos_i5_history_node(run: Path, reviewed_selection: dict):
+    """Install only node04 for the consumed exact H556 history continuation."""
+    run = Path(run)
+    original, store, selected, predecessor, manifest = _validate_dpos_i5_selected_node(run, reviewed_selection, 4)
+    marker = read_json(run.parent / "history-repair-consumed-01.json")
+    require(marker["schema"] == "cec-dpos-i5-history-repair-consumed-v1" and marker["run_id"] == _DPOS_I5_BOUND_RUN_ID
+            and marker["node_selection_sha256"] == _DPOS_I5_REVIEWED_NODE_SELECTION04_SHA256
+            and marker["wallet_selection_sha256"] == digest(ROOT / ".local/dpos-i5-wallet-selection-07.json")
+            and marker["processes_sha256"] == "cb1725aa9fbd054ca22269d90dd9f96a410f35dfa8cce502664091fccc2a51be"
+            and marker["prior_outcome_sha256"] == "52af9dc421e28a2a71db78bfe7c31d65198ad1aaf20a151249bcc2d94e4369eb"
+            and marker["allowance_consumed"] is True
+            and not os.path.lexists(run.parent / "execution-outcome-history-repair-01.json"), "DPOS_I5_HISTORY_SINGLE_CONSUMED_CONTINUATION")
+    selection_path = run / "node-repair-selection-04.json"
+    node_path = run / "bin" / ("cec-node-i5-" + selected["node_sha256"])
+    require(not os.path.lexists(node_path), "DPOS_I5_NODE04_APPEND_ONLY")
+    guard, _, _, guard_path, fields = _validate_dpos_i5_guard_repair(run, read_json(run / "guard-repair-selection-01.json"), installed=True)
+    _validate_dpos_i5_guard_build(store, guard, fields)
+    adapted, node_image, image = _dpos_i5_selected_node_adapter(original, run, selected, predecessor, manifest, 4)
+    guard_file = node_file = None
+    try:
+        require(not guard_path.is_symlink() and os.path.samefile(guard_path, store.object(guard["guard_sha256"])), "DPOS_I5_HISTORY_GUARD_OBJECT")
+        guard_file = guard_path.open("rb")
+        guard_image = image(os.fstat(guard_file.fileno()))
+        require(image(guard_path.stat()) == guard_image and guard_image[2] == guard["guard_bytes"]
+                and guard_image[5] & 0o777 == 0o500, "DPOS_I5_HISTORY_GUARD_FD")
+        adapted._dpos_i5_selected_guard = {"value": guard, "file": guard_file, "image": guard_image, "path": guard_path}
+        with adapted.lock(), contextlib.ExitStack() as held:
+            directory = run / "validators/v000"
+            for path in (directory / "native-guard/owner.lock", directory / "comet-home/config/priv_validator_key.json",
+                         directory / "identity/cec-continuity.bin", directory / "cec-data/LOCK"):
+                private(path)
+                stream = held.enter_context(os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC), "r+b"))
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _validate_dpos_i5_history_stopped(run, store, manifest)
+            records = adapted.processes()
+            require(all(not adapted.check_process(row) for row in records)
+                    and adapted.native_preflight(manifest["validators"][0]) == records[-1]["native_signing_state_after_stop"],
+                    "DPOS_I5_HISTORY_ORIGINAL_STOPPED_CURRENTNESS")
+            adapted.require_active_profile()
+            store.materialize(selected["node_sha256"], node_path, selected["node_bytes"])
+            node_file = node_path.open("rb")
+            node_image.update(file=node_file, image=image(os.fstat(node_file.fileno())))
+            require(image(node_path.stat()) == node_image["image"] and node_image["image"][2] == selected["node_bytes"]
+                    and node_image["image"][5] & 0o777 == 0o500, "DPOS_I5_NODE04_IMMUTABLE_FD")
+            write_new(selection_path, encoded(selected))
+            selection_path.chmod(0o400)
+            require(adapted.binary("node") == str(node_path) and adapted.binary("engine_guard") == str(guard_path),
+                    "DPOS_I5_HISTORY_INSTALLED_ROLES")
+    except BaseException:
+        for stream in (node_file, guard_file):
+            if stream is not None:
+                stream.close()
         raise
     adapted._dpos_i5_selected_node_file = node_file
     return original, adapted

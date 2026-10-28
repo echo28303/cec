@@ -51,6 +51,8 @@ pub struct OriginalHistorySource {
     pub address: SocketAddr,
 }
 pub const HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-history-source-v1";
+pub(crate) const I5_RESTORE_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01";
 pub struct OwnerRestoreRequest {
     /// Expected trust is the documented original public recovery card, or
     /// trusted custody of the original saved kit; never a current-device file.
@@ -182,6 +184,107 @@ pub(crate) fn pre_history_resume(destination: &Path) -> Result<bool> {
             std::ffi::OsString::from("engine-genesis.json"),
         ]))
 }
+
+pub(crate) const IMPORTED_GUARDED_ARCHIVE_WORKER: &str =
+    "archive-owner-98b7c405b50f62ec3f4fb8cf7257f282";
+
+fn resume_private_file(path: &Path) -> Result<()> {
+    safe(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|_| WalletError::Permissions)?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o7777 != 0o600
+    {
+        return Err(WalletError::Permissions);
+    }
+    Ok(())
+}
+
+/// Classify only the retained imported I5 phase as DATA. Neither this shape nor
+/// the absence of local takeover output establishes provider state or authority.
+pub(crate) fn imported_guarded_resume(destination: &Path) -> Result<bool> {
+    crate::pndr_owner_setup::private_directory(destination)?;
+    let names = fs::read_dir(destination)
+        .map_err(|_| WalletError::Io)?
+        .map(|entry| entry.map(|e| e.file_name()).map_err(|_| WalletError::Io))
+        .collect::<Result<BTreeSet<_>>>()?;
+    if names
+        != BTreeSet::from(
+            [
+                "original-inputs",
+                "engine-genesis.json",
+                "archive-work",
+                "observer-verifier",
+                "history-cache",
+                "public-pages",
+                "restored",
+            ]
+            .map(std::ffi::OsString::from),
+        )
+    {
+        return Ok(false);
+    }
+    for name in [
+        "original-inputs",
+        "archive-work",
+        "observer-verifier",
+        "history-cache",
+        "public-pages",
+        "restored",
+        "restored/data",
+        "restored/data/objects",
+        "restored/keyring",
+    ] {
+        crate::pndr_owner_setup::private_directory(&destination.join(name))?;
+    }
+    for name in [
+        "engine-genesis.json",
+        "restored/keyring/current-head",
+        "restored/keyring/identity.txt",
+        "restored/keyring/pndr-publication-v1",
+        "restored/keyring/pndr-restore-incomplete",
+        "restored/keyring/writer.lock",
+    ] {
+        resume_private_file(&destination.join(name))?;
+    }
+    let recovered = destination
+        .join("archive-work")
+        .join(IMPORTED_GUARDED_ARCHIVE_WORKER);
+    crate::pndr_owner_setup::private_directory(&recovered)?;
+    for name in ["descriptor.recovered", "native.recovered"] {
+        resume_private_file(&recovered.join(name))?;
+    }
+    if read(
+        &destination.join("restored/keyring/pndr-restore-incomplete"),
+        29,
+    )?
+    .as_slice()
+        != b"CEC-OWNER-RESTORE-INCOMPLETE\n"
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(true)
+}
+
+fn imported_guarded_current(before: &Statement, current: &Statement) -> Result<()> {
+    if before.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
+        || before.kind != cec_core::pndr_publication::PUBLISH
+        || current != before
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(())
+}
+
+fn imported_guarded_replay_pages(destination: &Path) -> Result<PathBuf> {
+    let pages = destination.join("public-pages-resume-01");
+    safe(&pages)?;
+    match fs::symlink_metadata(&pages) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(pages),
+        _ => Err(WalletError::RecoveryGuarded),
+    }
+}
+
 fn original_receive_enrollment(
     original: &[u8; 160],
     imported: &[u8],
@@ -445,8 +548,8 @@ pub fn restore(request: OwnerRestoreRequest) -> Result<OwnerRestoreReport> {
 }
 
 /// Reconcile the same destination after its first post-takeover history
-/// publication was interrupted, or before public-history setup started with
-/// only its authenticated original inputs and exact engine genesis retained.
+/// publication was interrupted, before public-history setup started, or at the
+/// exact original I5 imported-but-guarded phase before a verified takeover.
 /// It never repeats an existing FENCE, initializes another archive/wallet over
 /// retained state, or accepts a lost-device path or latest target.
 /// `kit.workspace` must name a new absent owner-private checking workspace.
@@ -458,9 +561,7 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
     // Finite invocation watchdog only; signed service horizons and original
     // financial clocks remain independently checked throughout restoration.
     if matches!(request.archive_codec, ArchiveCodecSettings::DposI5LocalV1) {
-        let root = Path::new(
-            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
-        );
+        let root = Path::new(I5_RESTORE_ROOT);
         if !request.destination.starts_with(root)
             || request.destination == root
             || !["p", "q", "r"]
@@ -487,9 +588,27 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
     }
     // The observed early failure left exactly these two entries, before any
     // cache, quarantine, writer context or FENCE could be created by this path.
-    // Other partial states keep the existing exact-writer resume contract.
+    // The separately recognized imported phase is still untrusted DATA. Other
+    // partial states keep the existing exact-writer resume contract.
     let resume_pre_history = resume_existing && pre_history_resume(&request.destination)?;
-    let resume_writer = resume_existing && !resume_pre_history;
+    let resume_imported_guarded = resume_existing
+        && !resume_pre_history
+        && matches!(request.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
+        && imported_guarded_resume(&request.destination)?;
+    let resume_writer = resume_existing && !resume_pre_history && !resume_imported_guarded;
+    if resume_imported_guarded {
+        let root = Path::new(I5_RESTORE_ROOT);
+        if request.destination != root.join("recovery/r")
+            || request.coordinator != root.join("r/c.sock")
+        {
+            return Err(WalletError::Network);
+        }
+    }
+    let imported_replay_pages = if resume_imported_guarded {
+        Some(imported_guarded_replay_pages(&request.destination)?)
+    } else {
+        None
+    };
     let inputs = request.destination.join("original-inputs");
     let card = request.kit.trust.clone();
     // Construct the import request without exposing raw factor material.
@@ -640,7 +759,7 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
     }
     let quarantine = request.destination.join("restored");
     let blocks = request.destination.join("history-cache");
-    if resume_writer {
+    if resume_writer || resume_imported_guarded {
         restore_stage(
             "HISTORY_CACHE_REOPEN",
             crate::pndr_owner_setup::private_directory(&blocks),
@@ -667,7 +786,10 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
             deadline,
         ))?)
     };
-    let pages = request.destination.join("public-pages");
+    // Guarded recovery derives one fresh public DATA cache. The retained failed
+    // public-pages directory is never its output or a replacement target. This
+    // path reaches the report/actor only after genuine verification completes.
+    let pages = imported_replay_pages.unwrap_or_else(|| request.destination.join("public-pages"));
     let writer_context = request.destination.join("writer-context");
     let replacement_path = inputs.join("replacement-bootstrap");
     let replacement = match fs::symlink_metadata(&replacement_path) {
@@ -678,6 +800,9 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err(WalletError::Permissions),
     };
+    if resume_imported_guarded && replacement.is_some() {
+        return Err(WalletError::RecoveryGuarded);
+    }
     let (discovered, mut selected) = if let Some(bootstrap) = &replacement {
         crate::pndr_owner_replacement::check_original(bootstrap, &pair, card.required_until)?;
         if resume_writer {
@@ -822,27 +947,58 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
                 &request,
                 pair.clone(),
                 &discovered.current,
-                &request.destination.join("observer-verifier"),
+                &if resume_imported_guarded {
+                    request
+                        .kit
+                        .workspace
+                        .join("imported-guarded-observer-verifier")
+                } else {
+                    request.destination.join("observer-verifier")
+                },
                 None,
             )?;
             guarded(observer.verify_existing(discovered.current.statement().native.head))?;
+            if resume_imported_guarded {
+                // A local incomplete marker cannot prove that takeover did not
+                // happen. Only the separate exact post-FENCE writer resume has
+                // the retained successor-private provenance needed for it.
+                imported_guarded_current(
+                    discovered.current.statement(),
+                    discovered.current.statement(),
+                )?;
+            }
             Some(observer)
         } else {
             None
         };
         let work = request.destination.join("archive-work");
-        directory(&work)?;
-        let guarded_wallet = archive.recover_discovered_sender_archive_for_codec(
-            &original,
-            &inputs.join("software-backend"),
-            &pair,
-            &discovered.current,
-            &discovered.history,
-            [&discovered.providers[0], &discovered.providers[1]],
-            &work,
-            &quarantine,
-            request.archive_codec.into(),
-        )?;
+        let guarded_wallet = if resume_imported_guarded {
+            crate::pndr_owner_setup::private_directory(&work)?;
+            archive.resume_discovered_sender_archive_for_codec(
+                &original,
+                &inputs.join("software-backend"),
+                &pair,
+                &discovered.current,
+                &discovered.history,
+                [&discovered.providers[0], &discovered.providers[1]],
+                &work,
+                &quarantine,
+                request.archive_codec.into(),
+            )?
+        } else {
+            directory(&work)?;
+            archive.recover_discovered_sender_archive_for_codec(
+                &original,
+                &inputs.join("software-backend"),
+                &pair,
+                &discovered.current,
+                &discovered.history,
+                [&discovered.providers[0], &discovered.providers[1]],
+                &work,
+                &quarantine,
+                request.archive_codec.into(),
+            )?
+        };
         // Persist before any owner FENCE or activation. Later catalog discovery
         // can still fail; the sole actor must refuse that partial destination
         // while preserving its authentic takeover and financial history.
@@ -866,6 +1022,22 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
         )?;
         if tip.ok_or(WalletError::History)? < bound.height() {
             return Err(WalletError::NotSynchronized);
+        }
+        if resume_imported_guarded {
+            if bound.height() != 294 {
+                return Err(WalletError::JournalRollback);
+            }
+            // Full replay can take time. Enumerate/reconcile normally again,
+            // then require the identical authenticated publication and fresh
+            // two-provider epoch/head observations before the ordinary FENCE.
+            let fresh = discover(&request.coordinator, &pair)?;
+            imported_guarded_current(discovered.current.statement(), fresh.current.statement())?;
+            guarded(
+                observer
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?
+                    .verify_existing(fresh.current.statement().native.head),
+            )?;
         }
         drop(observer);
         let mut fence_body = Vec::new();
@@ -1339,6 +1511,167 @@ mod tests {
         assert!(!pre_history_resume(&root).unwrap());
         fs::remove_dir(root.join("original-inputs")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    fn imported_guarded_fixture() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "cec-imported-guarded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        for name in [
+            "original-inputs",
+            "archive-work",
+            "observer-verifier",
+            "history-cache",
+            "public-pages",
+            "restored",
+            "restored/data",
+            "restored/data/objects",
+            "restored/keyring",
+        ] {
+            directory(&root.join(name)).unwrap();
+        }
+        for name in [
+            "engine-genesis.json",
+            "restored/keyring/current-head",
+            "restored/keyring/identity.txt",
+            "restored/keyring/pndr-publication-v1",
+            "restored/keyring/writer.lock",
+        ] {
+            write(&root.join(name), b"shape-only; no authority").unwrap();
+        }
+        write(
+            &root.join("restored/keyring/pndr-restore-incomplete"),
+            b"CEC-OWNER-RESTORE-INCOMPLETE\n",
+        )
+        .unwrap();
+        let recovered = root
+            .join("archive-work")
+            .join(IMPORTED_GUARDED_ARCHIVE_WORKER);
+        directory(&recovered).unwrap();
+        for name in ["descriptor.recovered", "native.recovered"] {
+            write(&recovered.join(name), b"shape-only; no authority").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn imported_guarded_resume_is_exact_phase_data_and_preserves_retained_head() {
+        let root = imported_guarded_fixture();
+        let head = root.join("restored/keyring/current-head");
+        let before = fs::read(&head).unwrap();
+        let inode = fs::symlink_metadata(&head).unwrap().ino();
+        assert!(!pre_history_resume(&root).unwrap());
+        assert!(imported_guarded_resume(&root).unwrap());
+        for name in [
+            "writer-context",
+            "same-pair-fence",
+            "restore-complete",
+            "unexpected",
+        ] {
+            write(&root.join(name), b"retained-state").unwrap();
+            assert!(!imported_guarded_resume(&root).unwrap());
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        assert_eq!(fs::read(&head).unwrap(), before);
+        assert_eq!(fs::symlink_metadata(&head).unwrap().ino(), inode);
+        fs::write(
+            root.join("restored/keyring/pndr-restore-incomplete"),
+            b"changed",
+        )
+        .unwrap();
+        assert!(matches!(
+            imported_guarded_resume(&root),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imported_guarded_resume_refuses_nonprivate_or_wrong_types() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = imported_guarded_fixture();
+        let head = root.join("restored/keyring/current-head");
+        fs::set_permissions(&head, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            imported_guarded_resume(&root),
+            Err(WalletError::Permissions)
+        ));
+        fs::set_permissions(&head, fs::Permissions::from_mode(0o600)).unwrap();
+        let pages = root.join("public-pages");
+        fs::set_permissions(&pages, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            imported_guarded_resume(&root),
+            Err(WalletError::Permissions)
+        ));
+        fs::set_permissions(&pages, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = root.join("restored/keyring/writer.lock");
+        fs::remove_file(&lock).unwrap();
+        directory(&lock).unwrap();
+        assert!(matches!(
+            imported_guarded_resume(&root),
+            Err(WalletError::Permissions)
+        ));
+        fs::remove_dir(&lock).unwrap();
+        symlink(&head, &lock).unwrap();
+        assert!(matches!(
+            imported_guarded_resume(&root),
+            Err(WalletError::Permissions)
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imported_guarded_replay_pages_requires_one_absent_path_and_retains_old_pages() {
+        let root = imported_guarded_fixture();
+        let old = root.join("public-pages");
+        write(&old.join("retained-page"), b"retained failed replay DATA").unwrap();
+        let inode = fs::symlink_metadata(&old).unwrap().ino();
+        let fresh = imported_guarded_replay_pages(&root).unwrap();
+        assert_eq!(fresh, root.join("public-pages-resume-01"));
+        assert!(!fresh.exists());
+        directory(&fresh).unwrap();
+        assert!(matches!(
+            imported_guarded_replay_pages(&root),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert!(!root.join("public-pages-resume-02").exists());
+        assert_eq!(fs::symlink_metadata(&old).unwrap().ino(), inode);
+        assert_eq!(
+            fs::read(old.join("retained-page")).unwrap(),
+            b"retained failed replay DATA"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imported_guarded_current_refuses_fence_advanced_or_other_profile() -> Result<()> {
+        let (pair, raw, _) =
+            signed_discovery(cec_core::pndr_publication::Capacity::DposI5LocalV1, 1)?;
+        let discovered = decode_discovery(&raw, &pair)?;
+        let current = discovered.current.statement();
+        imported_guarded_current(current, current)?;
+        for change in [0, 1, 2] {
+            let mut changed = current.clone();
+            match change {
+                0 => changed.kind = FENCE,
+                1 => changed.generation += 1,
+                _ => changed.native.head[0] ^= 1,
+            }
+            assert!(matches!(
+                imported_guarded_current(current, &changed),
+                Err(WalletError::JournalRollback)
+            ));
+        }
+        let mut other = current.clone();
+        other.capacity = cec_core::pndr_publication::Capacity::S28LocalV1;
+        assert!(imported_guarded_current(&other, &other).is_err());
+        Ok(())
     }
 
     #[test]

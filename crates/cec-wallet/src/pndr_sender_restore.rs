@@ -7,6 +7,27 @@ use std::collections::{BTreeMap, BTreeSet};
 type Association = [u8; 140];
 type CatalogObjects = [(Association, Vec<u8>)];
 
+fn imported_guarded_archive_context(
+    original: &Original,
+    pair: &Pair,
+    current: &Statement,
+    codec: cec_abci::pndr_transport::ArchiveCodec,
+) -> Result<()> {
+    if pair.capacity != Capacity::DposI5LocalV1
+        || codec != cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+        || current.kind != PUBLISH
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    if pair.original != original.0
+        || current.capacity != pair.capacity
+        || current.pair != pair.identity().map_err(|_| WalletError::Network)?
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+
 fn catalog_maps<'a>(
     pair: &Pair,
     providers: [&'a CatalogObjects; 2],
@@ -318,6 +339,75 @@ impl PinnedArchiveWorker {
         )
     }
 
+    /// Resume only the unchanged original I5 archive into its existing guarded
+    /// quarantine. Fixed retained fixture pins narrow this operation; normal
+    /// owner/control/journal authentication and native binding checks remain
+    /// mandatory in the shared decoder before its guarded reopen.
+    pub(crate) fn resume_discovered_sender_archive_for_codec(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        quarantine: &Path,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
+    ) -> Result<GuardedJointRecovery> {
+        imported_guarded_archive_context(original, pair, current.statement(), archive_codec)?;
+        let destination = Path::new(crate::pndr_owner_restore::I5_RESTORE_ROOT).join("recovery/r");
+        if private_root != destination.join("archive-work")
+            || quarantine != destination.join("restored")
+        {
+            return Err(WalletError::Permissions);
+        }
+        let retained =
+            private_root.join(crate::pndr_owner_restore::IMPORTED_GUARDED_ARCHIVE_WORKER);
+        let raw = Zeroizing::new(crate::secret_store::read_private(
+            &retained.join("descriptor.recovered"),
+            DESCRIPTOR_CAP,
+        )?);
+        let archive = retained.join("native.recovered");
+        let digest = pndr_native::archive_digest(&archive)?;
+        if raw.len() != 1531
+            || hex::encode(Sha256::digest(raw.as_slice()))
+                != "d14f6d2466cd5dd67d6844a5399f7622fbfd3ffdcf11648045798bb44be03707"
+            || digest.1 != 941915
+            || hex::encode(digest.0)
+                != "59b23cd70ade9817f66c487c64518a490038df3987b9bd9698a111a676594a63"
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let descriptor = JointDescriptor::decode(&raw, original)?;
+        let native = &current.statement().native;
+        if Sha256::digest(&descriptor.selection.head).as_slice() != native.head
+            || native.archive_digest != digest.0
+            || native.archive_length != digest.1
+            || descriptor.inspection.archive != digest.0
+            || descriptor.archive_length != digest.1
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut recovered = self.recover_discovered_sender_archive_mode(
+            original,
+            backend,
+            pair,
+            current,
+            committed_history,
+            providers,
+            private_root,
+            quarantine,
+            true,
+            archive_codec,
+        )?;
+        descriptor.check_store(&mut recovered.store)?;
+        if !equal_inspection(&recovered.inspection, &descriptor.inspection) {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(recovered)
+    }
+
     fn recover_discovered_sender_archive_mode(
         &self,
         original: &Original,
@@ -477,6 +567,44 @@ mod tests {
             next_grants: [[0; 32]; 2],
         };
         (pair, statement, providers)
+    }
+
+    #[test]
+    fn imported_guarded_archive_refuses_other_profile_owner_pair_or_fence() {
+        use cec_abci::pndr_transport::ArchiveCodec;
+        let (mut pair, mut current, _) = fixture_for_capsule(0x28);
+        pair.capacity = Capacity::DposI5LocalV1;
+        current.capacity = pair.capacity;
+        current.pair = pair.identity().unwrap();
+        let original = Original(pair.original);
+        let codec = ArchiveCodec::DposI5LocalV1;
+        assert!(imported_guarded_archive_context(&original, &pair, &current, codec).is_ok());
+        for codec in [ArchiveCodec::J3, ArchiveCodec::S28LocalV1] {
+            assert!(matches!(
+                imported_guarded_archive_context(&original, &pair, &current, codec),
+                Err(WalletError::RecoveryGuarded)
+            ));
+        }
+        let mut wrong_owner = original.0;
+        wrong_owner[0] ^= 1;
+        assert!(matches!(
+            imported_guarded_archive_context(&Original(wrong_owner), &pair, &current, codec),
+            Err(WalletError::Network)
+        ));
+        for change in [0, 1, 2] {
+            let mut changed = current.clone();
+            match change {
+                0 => changed.capacity = Capacity::S28LocalV1,
+                1 => changed.pair[0] ^= 1,
+                _ => changed.kind = FENCE,
+            }
+            assert!(imported_guarded_archive_context(&original, &pair, &changed, codec).is_err());
+        }
+        pair.capacity = Capacity::S28LocalV1;
+        assert!(matches!(
+            imported_guarded_archive_context(&original, &pair, &current, codec),
+            Err(WalletError::RecoveryGuarded)
+        ));
     }
 
     #[test]
