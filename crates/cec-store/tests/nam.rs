@@ -1240,6 +1240,99 @@ fn genuine_genesis_many_note_fees_atomicity_reopen_and_replay() {
         (3, 7, 7)
     );
     assert_eq!(mixed.anchor(), &memory.root());
+    {
+        // Reuse this genuine, still-unspent ordinary proof across rotation.
+        // This isolated branch adds no proof and leaves the original history intact.
+        let mut rotated = memory.clone();
+        let mut rotated_paged =
+            PagedLedger::import_genesis(&directory.0.join("rotated-pages"), &memory).unwrap();
+        let issuer = SigningKey::from_bytes(&[41; 32]);
+        let next_issuer = SigningKey::from_bytes(&[42; 32]);
+        let mut expected_tokens = memory.registry().tokens().clone();
+        let expected = expected_tokens.get_mut(&A).unwrap();
+        assert_eq!(expected.issuer, issuer.verifying_key().to_bytes());
+        expected.issuer = next_issuer.verifying_key().to_bytes();
+        expected.authority_nonce = expected.next_nonce().unwrap();
+        let mut rotation = Candidate {
+            body: cec_nam::operation::Body {
+                context: f.genesis.context().clone(),
+                root: field(0),
+                nullifiers: vec![],
+                outputs: vec![],
+                fee: 0,
+                kind: Kind::Rotate {
+                    asset: A,
+                    new_issuer: expected.issuer,
+                    nonce: expected.authority_nonce,
+                },
+            },
+            proof: vec![],
+            signature: None,
+        };
+        rotation.signature = Some(
+            issuer
+                .sign(&rotation.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        let rotation_entry = entry(&rotated, &rotation.encode().unwrap());
+        let prepared = rotated
+            .prepare_with_context(&crypto, block(1), &[rotation_entry.clone()])
+            .unwrap();
+        let prepared_paged = rotated_paged
+            .prepare_with_context(&crypto, block(1), &[rotation_entry])
+            .unwrap();
+        rotated.activate(&prepared).unwrap();
+        rotated_paged.activate(&prepared_paged).unwrap();
+        assert_same(&rotated, &mut rotated_paged);
+        assert_eq!(rotated.registry().tokens(), &expected_tokens);
+        assert_eq!(rotated.registry().native(), memory.registry().native());
+        assert_eq!(rotated.commitments(), memory.commitments());
+        assert_eq!(rotated.root(), memory.root());
+        assert_eq!(rotated.spends(), memory.spends());
+        assert_eq!(rotated.collected_fees(), memory.collected_fees());
+        let rotated_registry = rotated.registry().encode().unwrap();
+
+        let candidate = Candidate::decode(&mixed_bytes).unwrap();
+        assert!(matches!(candidate.body.kind, Kind::Transfer));
+        assert!(candidate.signature.is_none());
+        assert!(!rotated.applied().contains_key(mixed.tx_id()));
+        assert_eq!(
+            rotated
+                .verify_payment(&crypto, &mixed_bytes)
+                .unwrap()
+                .bytes(),
+            mixed_bytes
+        );
+        let transfer_entry = entry(&rotated, &mixed_bytes);
+        let prepared = rotated
+            .prepare_with_context(&crypto, block(2), &[transfer_entry.clone()])
+            .unwrap();
+        let prepared_paged = rotated_paged
+            .prepare_with_context(&crypto, block(2), &[transfer_entry])
+            .unwrap();
+        rotated.activate(&prepared).unwrap();
+        rotated_paged.activate(&prepared_paged).unwrap();
+        assert_same(&rotated, &mut rotated_paged);
+        assert_eq!(rotated.registry().encode().unwrap(), rotated_registry);
+        assert_eq!(rotated.issued(), memory.issued());
+        assert_eq!(rotated.collected_fees(), 7);
+        assert_eq!(rotated.spends().len(), 3);
+        assert_eq!(rotated.tree_size(), memory.tree_size() + 7);
+        for nf in mixed.nullifiers() {
+            assert_eq!(rotated.spends().get(nf), Some(mixed.tx_id()));
+        }
+        for (index, commitment) in mixed.commitments().iter().enumerate() {
+            assert_eq!(
+                rotated
+                    .commitments()
+                    .get(memory.tree_size() as usize + index),
+                Some(commitment)
+            );
+        }
+        assert_eq!(rotated.applied().get(mixed.tx_id()), Some(&(2, 0)));
+        assert_eq!(memory.state_hash(), initial_hash);
+        assert_same(&memory, &mut paged);
+    }
     let usage =
         cec_nam::fees::candidate_resources(&Candidate::decode(&mixed_bytes).unwrap()).unwrap();
     assert_eq!(
