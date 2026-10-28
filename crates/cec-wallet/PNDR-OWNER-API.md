@@ -73,10 +73,14 @@ private identifiers or payloads.
 During the original protection upload or challenged refresh, the serial service
 can temporarily block a concurrent current-authority observation. The runtime
 returns `Deferred/TransportBusy` only for one attributable current-observation
-outage from the same held authority and selected head during that command's
-matching network job. It does not execute the request or read financial results
+outage from the authority actually attached to the retained joint head, for the
+unchanged selected head during that command's matching network job. It does not
+execute the request or read financial results
 from an unchecked view. The original job, intent and reservations remain; keep
 querying that original command rather than delivering another confirmation.
+The separately connected retained-operation release checker is not a substitute
+for the head's protected-read diagnostic instance. Neither authority is replaced
+or reattached to defer a query.
 Missing, foreign or ambiguous diagnostics and stale, fork, protocol or guarded
 observations still fail closed. A peer's hard refusal takes precedence over
 transport unavailability. Fresh state and release checks remain required after

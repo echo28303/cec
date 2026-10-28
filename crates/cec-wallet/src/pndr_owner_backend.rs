@@ -183,17 +183,27 @@ fn unavailable_current_refresh(
     selection: Id,
     error: &WalletError,
 ) -> bool {
-    matches!(error, WalletError::History)
-        && authority
-            .diagnostic_failure_since(before)
-            .ok()
-            .flatten()
-            .is_some_and(|failure| {
-                failure.stage() == FailureStage::Current
-                    && failure.error() == PublicationError::Unavailable
-                    && failure.head() == selection
-                    && failure.candidate().is_none()
-            })
+    let failure = authority.diagnostic_failure_since(before).ok().flatten();
+    let unavailable = matches!(error, WalletError::History)
+        && failure.as_ref().is_some_and(|failure| {
+            failure.stage() == FailureStage::Current
+                && failure.error() == PublicationError::Unavailable
+                && failure.head() == selection
+                && failure.candidate().is_none()
+        });
+    // Closed classifications only: no head, command, note or signing bytes.
+    #[cfg(test)]
+    eprintln!(
+        "PNDR_OWNER_REFRESH unavailable_deferral={unavailable} attributed={} current={} error={:?} head_matches={} candidate_present={}",
+        failure.is_some(),
+        failure
+            .as_ref()
+            .is_some_and(|f| f.stage() == FailureStage::Current),
+        failure.as_ref().map(|f| f.error()),
+        failure.as_ref().is_some_and(|f| f.head() == selection),
+        failure.as_ref().is_some_and(|f| f.candidate().is_some())
+    );
+    unavailable
 }
 struct Pending {
     operation: WorkflowOperation,
@@ -1944,8 +1954,9 @@ impl Backend for PndrOwnerBackend {
             _ => None,
         };
         // The detached protection job can occupy the same serial coordinator
-        // needed by this read. Defer only its exact held authority's attributed
-        // currentness outage, without executing this command on an unchecked view.
+        // needed by this read. Attribute the failure to the head's actual read
+        // authority: a resumed pending operation can hold a distinct connected
+        // release authority. No command executes on an unchecked view.
         let protection_authority = self
             .pending
             .as_ref()
@@ -1956,7 +1967,8 @@ impl Backend for PndrOwnerBackend {
                     self.inflight,
                 )
             })
-            .and_then(|pending| pending.native.clone());
+            .filter(|pending| pending.native.is_some())
+            .and_then(|_| self.wallet.store.joint_head().ok()?.publication_authority());
         let before = protection_authority
             .as_ref()
             .and_then(|authority| authority.diagnostic_position().ok());

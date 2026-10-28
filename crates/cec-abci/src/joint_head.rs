@@ -685,6 +685,17 @@ impl OpenedJointHead {
         }
     }
 
+    /// The exact authority used by this head and its new read leases. This
+    /// observation performs no currentness check and grants no new permission.
+    /// In particular, a newly connected release authority cannot substitute for
+    /// this instance when attributing a failed protected read.
+    pub fn publication_authority(&self) -> Option<Arc<crate::pndr_publication::Authority>> {
+        match &self.publication {
+            PublicationMode::Enrolled(authority) => Some(authority.clone()),
+            _ => None,
+        }
+    }
+
     pub fn publication_budget(&self) -> Option<cec_ledger::page_store::PublicationBudget> {
         self.publication_budget.clone()
     }
@@ -3196,6 +3207,108 @@ mod tests {
         assert!(matches!(fixture.open(), Err(Error::Busy)));
         drop(lease);
         assert!(fixture.open().is_ok());
+    }
+    #[test]
+    fn protected_read_diagnostics_use_attached_authority_not_new_connection() {
+        use crate::pndr_publication::{
+            Authority, Error as PublicationError, FailureStage, Floor, Observation, Publication,
+            Result as PublicationResult, Transport,
+        };
+        use cec_core::pndr_publication::{Capacity, Domain, NativeBinding, Pair};
+        struct Unavailable;
+        impl Transport for Unavailable {
+            fn observe(&self, _: Hash, _: [Floor; 2]) -> [PublicationResult<Observation>; 2] {
+                [
+                    Err(PublicationError::Unavailable),
+                    Err(PublicationError::Unavailable),
+                ]
+            }
+            fn current_publication(&self) -> PublicationResult<Publication> {
+                Err(PublicationError::Unavailable)
+            }
+            fn publish(
+                &self,
+                _: &NativeBinding,
+                _: &[u8],
+                _: &[u8],
+            ) -> PublicationResult<Publication> {
+                Err(PublicationError::Unavailable)
+            }
+        }
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let mut lease = opened.protected_read_lease().unwrap();
+        assert!(opened.publication_authority().is_none());
+        let executable = fixture.root.join("unused-verifier");
+        let bytes = b"unused structural verifier";
+        durable_new(&executable, bytes, 0o500).unwrap();
+        let verifier = Arc::new(
+            crate::pndr_archive::Verifier::pin(&executable, hash(bytes), &fixture.root, 1).unwrap(),
+        );
+        let keys: [[u8; 32]; 2] = [
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        ]
+        .map(|key| hex::decode(key).unwrap().try_into().unwrap());
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [4; 160],
+            domains: [0u8, 1].map(|domain| Domain {
+                service: [domain + 1; 32],
+                key: keys[domain as usize],
+                enrollment: [domain + 21; 32],
+            }),
+        };
+        let connect = || {
+            Arc::new(
+                Authority::connect(
+                    pair.clone(),
+                    1,
+                    [7; 32],
+                    [Floor::genesis(&pair).unwrap(); 2],
+                    Arc::new(Unavailable),
+                    verifier.clone(),
+                )
+                .unwrap(),
+            )
+        };
+        let attached = connect();
+        let release = connect();
+        // Structural lease wiring only: no enrollment, archive, provider
+        // certificate or monetary acceptance is manufactured by this fixture.
+        opened.publication = PublicationMode::Enrolled(attached.clone());
+        lease.publication = opened.publication.clone();
+        let observed = opened.publication_authority().unwrap();
+        assert!(Arc::ptr_eq(&observed, &attached));
+        assert!(!Arc::ptr_eq(&observed, &release));
+        let before = observed.diagnostic_position().unwrap();
+        let unrelated = release.diagnostic_position().unwrap();
+        assert_eq!(opened.public_record_hash(), Err(Error::Poisoned));
+        let failure = observed.diagnostic_failure_since(before).unwrap().unwrap();
+        assert!(failure.stage() == FailureStage::Current);
+        assert_eq!(failure.error(), PublicationError::Unavailable);
+        assert_eq!(failure.head(), lease.selection_hash());
+        assert!(failure.candidate().is_none());
+        assert!(
+            release
+                .diagnostic_failure_since(unrelated)
+                .unwrap()
+                .is_none()
+        );
+        let before = observed.diagnostic_position().unwrap();
+        assert_eq!(lease.check_current(), Err(Error::Poisoned));
+        let failure = observed.diagnostic_failure_since(before).unwrap().unwrap();
+        assert!(failure.stage() == FailureStage::Current);
+        assert_eq!(failure.error(), PublicationError::Unavailable);
+        assert_eq!(failure.head(), lease.selection_hash());
+        assert!(failure.candidate().is_none());
+        for publication in [
+            PublicationMode::Guarded,
+            PublicationMode::Recovering(attached),
+        ] {
+            opened.publication = publication;
+            assert!(opened.publication_authority().is_none());
+        }
     }
     #[test]
     fn opaque_read_lease_is_stale_after_actual_private_commit() {
