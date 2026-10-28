@@ -31,11 +31,14 @@ HEX = re.compile(r'[0-9a-f]{64}')
 REVIEWED_WALLET_SELECTION_SHA256 = '6fba71dc3290afae04d4e6727bc079bf3584fe33223b736a57152eb1c52ee4a2'
 REVIEWED_WALLET_SELECTION02_SHA256 = 'c557085c3ec8a7f05804d5f6f58f2092c3ee2c9f405772f68d3c448a22ffe9de'
 REVIEWED_WALLET_SELECTION03_SHA256 = '2ee9992a0e5083afac88489c5831f9854f318f1f61e0990ba2eb266abebc1f9e'
+REVIEWED_WALLET_SELECTION04_SHA256 = None
 _INITIAL_PROTECTION_CONTINUATION = object()
 _INITIAL_ADOPTION_CONTINUATION = object()
 _ADOPTION_RECONCILIATION_CONTINUATION = object()
+_ADOPTION_CONFIRMATION_CONTINUATION = object()
 ORIGINAL_ADOPTION_PLAN = 'd460af1fb83ea296e2507aa4cc27560cd77a750833808752e0e28dc2b52ddbd5'
 ORIGINAL_ADOPTION_TX = 'd1388a4ff5888ab3e68acb965880a4ca60e6560092c42b1ed7010d45a09db1e4'
+ORIGINAL_ADOPTION_CANDIDATE_SHA256 = 'f7367eea41add9414ea15b417e6ada2eecbddef0085ea76812a27097a562ba84'
 
 
 class Refused(ValueError):
@@ -406,7 +409,7 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01')), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01')), 'EXACT_PROVIDER_CAPTURE_LABEL')
         label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
@@ -493,20 +496,51 @@ class Journey:
         return {'planned': planned, 'transaction': ORIGINAL_ADOPTION_TX,
                 'height': confirmed['height'], 'confirmed': confirmed}
 
+    def confirm_original_adoption(self, config):
+        """The corrected allowance is consumed; this path can only confirm inclusion."""
+        planned = read_json(ROOT/'captures/014-claim-adopt/stdout')
+        observed, _ = self.phase('status', transaction=ORIGINAL_ADOPTION_TX)
+        plans = observed['claims']['plans']
+        payment = observed['payment']
+        need(len(plans) == 1 and plans[0]['plan'] == ORIGINAL_ADOPTION_PLAN
+             and plans[0]['tx'] == ORIGINAL_ADOPTION_TX and payment is not None
+             and payment['transaction'] == ORIGINAL_ADOPTION_TX and payment['height'] == 226
+             and observed['height'] >= 227 and payment['ordinary_transfer'] is False
+             and payment['fee'] == 0 and payment['nullifiers'] == [] and payment['outputs'] == [],
+             'FRESH_AUTHENTICATED_ORIGINAL_ADOPTION_INCLUSION_REQUIRED')
+        confirmed = self.owner(config, {'op': 'confirm', 'plan': ORIGINAL_ADOPTION_PLAN})
+        need(confirmed['plan'] == planned['plan'] == ORIGINAL_ADOPTION_PLAN
+             and confirmed['transaction'] == ORIGINAL_ADOPTION_TX and confirmed['height'] == 226
+             and confirmed['payout_atoms'] == 0 and confirmed['payout_nullifier'] is None,
+             'AUTHENTICATED_ORIGINAL_ADOPTION_CONFIRMATION')
+        save(ROOT/'adoption-reconciliation-confirmed-01.json', {
+            'schema': 'cec-dpos-i5-original-adoption-confirmed-v1', 'plan': ORIGINAL_ADOPTION_PLAN,
+            'transaction': ORIGINAL_ADOPTION_TX, 'height': confirmed['height'],
+            'authenticated_height': observed['height'], 'original_send_attempts': 1, 'corrected_send_attempts': 1})
+        return {'planned': planned, 'transaction': ORIGINAL_ADOPTION_TX, 'height': confirmed['height'], 'confirmed': confirmed}
+
     def execute(self, *, _resume=None):
         need(_resume is None or _resume is _INITIAL_PROTECTION_CONTINUATION or _resume is _INITIAL_ADOPTION_CONTINUATION
-             or _resume is _ADOPTION_RECONCILIATION_CONTINUATION,
+             or _resume is _ADOPTION_RECONCILIATION_CONTINUATION or _resume is _ADOPTION_CONFIRMATION_CONTINUATION,
              'EXACT_ORIGINAL_JOURNEY_CONTINUATION_ONLY')
         resume = _resume is not None
         adoption_resume = _resume is _INITIAL_ADOPTION_CONTINUATION
         reconcile = _resume is _ADOPTION_RECONCILIATION_CONTINUATION
+        confirm_only = _resume is _ADOPTION_CONFIRMATION_CONTINUATION
         self.run.start()
         self.until(self.height, lambda height: height >= 2, 'INITIAL_NATIVE_HISTORY')
         self.clock(resume=resume)
         if not resume:
             self.phase('create')
-        self.providers(resume=resume, label='providers-reconciliation-01' if reconcile else ('providers-adoption-repair-01' if adoption_resume else None))
-        if reconcile:
+        provider_label = None
+        if confirm_only:
+            provider_label = 'providers-confirmation-01'
+        elif reconcile:
+            provider_label = 'providers-reconciliation-01'
+        elif adoption_resume:
+            provider_label = 'providers-adoption-repair-01'
+        self.providers(resume=resume, label=provider_label)
+        if reconcile or confirm_only:
             config = ROOT/'captures/journey-output-005.json'
         elif adoption_resume:
             config = ROOT/'captures/journey-output-005.json'
@@ -521,7 +555,12 @@ class Journey:
         entitlements = [row for row in generated['genesis_entitlements']
                         if row['owner_hex'] == owners['carol'] and row['role'] == 'delegation']
         need(len(entitlements) == 1, 'EXACT_GENESIS_DELEGATOR_ENTITLEMENT')
-        adoption = self.reconcile_adoption(config) if reconcile else self.operation(config, {'op': 'adopt', 'entitlement': entitlements[0]['identity_hex']})
+        if confirm_only:
+            adoption = self.confirm_original_adoption(config)
+        elif reconcile:
+            adoption = self.reconcile_adoption(config)
+        else:
+            adoption = self.operation(config, {'op': 'adopt', 'entitlement': entitlements[0]['identity_hex']})
         request = self.operation(config, {'op': 'request', 'claim': adoption['planned']['outputs'][0],
                                          'units': 2048000000000001}, confirm=False)
         self.take_original_owner_offline()
@@ -840,8 +879,8 @@ def continue_repaired_node(args):
 
 
 def _select_repaired_wallet(roles, selection_number):
-    """Only the three fixed reviewed wallet selections; original roles remain."""
-    need(type(selection_number) is int and selection_number in (1, 2, 3), 'EXACT_ORIGINAL_WALLET_SELECTION')
+    """Only the four fixed reviewed wallet selections; original roles remain."""
+    need(type(selection_number) is int and selection_number in (1, 2, 3, 4), 'EXACT_ORIGINAL_WALLET_SELECTION')
     if selection_number == 1:
         pin = REVIEWED_WALLET_SELECTION_SHA256
         prior_outcome = 'execution-outcome-node-repair-02.json'
@@ -852,30 +891,39 @@ def _select_repaired_wallet(roles, selection_number):
         prior_outcome = 'execution-outcome-protection-repair-01.json'
         prior_outcome_sha = 'e8f84fb3e72b393cea1aa269f33b80a832eba6837e1b6aa3aa698ec427a1b21d'
         ancestor = '143a6cd504baaeb732ed4b90e3d7134ea05c6c39'
-    else:
+    elif selection_number == 3:
         pin = REVIEWED_WALLET_SELECTION03_SHA256
         prior_outcome = 'execution-outcome-adoption-repair-01.json'
         prior_outcome_sha = '47579fb9aae6589a29a3e8fd0ab15a8b4f380dcceeb7b3a482616c3c1096665e'
         ancestor = 'c2e59742010648d87b25302b7a3ade2e5a459662'
+    else:
+        pin = REVIEWED_WALLET_SELECTION04_SHA256
+        prior_outcome = 'execution-outcome-adoption-reconciliation-01.json'
+        prior_outcome_sha = '65a0db4eaedd27993e02888b9bd9c5dc352b6546cf327ab524612043530b434e'
+        ancestor = '4be1194f9904f1611f3a35a57544e1ce1fcd6e6f'
     need(type(pin) is str and HEX.fullmatch(pin), 'REVIEWED_PROTECTION_WALLET_PIN_REQUIRED')
     selected = read_json(CHECKOUT/'.local'/f'dpos-i5-wallet-selection-{selection_number:02}.json')
     fields = {'schema', 'run_id', 'original_runtime_build', 'original_worker_build',
               'original_runtime_sha256', 'node_selection_sha256', 'prior_outcome_sha256',
               'source_revision', 'source_tree', 'source_expected', 'wallet_build_id',
               'wallet_sha256', 'wallet_bytes', 'features'}
-    if selection_number in (2, 3):
+    if selection_number in (2, 3, 4):
         fields.add('predecessor_selection_sha256')
-        previous_pin = REVIEWED_WALLET_SELECTION_SHA256 if selection_number == 2 else REVIEWED_WALLET_SELECTION02_SHA256
+        previous_pin = {2: REVIEWED_WALLET_SELECTION_SHA256, 3: REVIEWED_WALLET_SELECTION02_SHA256,
+                        4: REVIEWED_WALLET_SELECTION03_SHA256}[selection_number]
         need(retained_sha(ROOT/f'wallet-repair-selection-{selection_number-1:02}.json') == previous_pin,
              'EXACT_INSTALLED_PREDECESSOR_WALLET_SELECTION')
         previous = read_json(ROOT/f'wallet-repair-selection-{selection_number-1:02}.json')
         need(selected.get('predecessor_selection_sha256') == previous_pin
              and selected.get('wallet_sha256') != previous['wallet_sha256'], 'EXACT_WALLET_SELECTION_PREDECESSOR')
     expected_node_selection = 'a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113'
-    if selection_number == 3:
+    if selection_number in (3, 4):
         expected_node_selection = '6c497f0a364556c6b996e15d42901a352fb269379535dcd6d1deb259e8730075'
         need(retained_sha(CHECKOUT/'.local/dpos-i5-node-selection-03.json') == expected_node_selection,
              'EXACT_REVIEWED_NODE03_FOR_CURRENT_WALLET')
+        if selection_number == 4:
+            need(retained_sha(ROOT/'native/node-repair-selection-03.json') == expected_node_selection,
+                 'EXACT_INSTALLED_NODE03_FOR_CONFIRMATION')
     need(set(selected) == fields and hashlib.sha256(encoded(selected)).hexdigest() == pin,
          'EXACT_REVIEWED_PROTECTION_WALLET_SELECTION')
     need(selected['schema'] == 'cec-dpos-i5-wallet-repair-selection-v1'
@@ -893,10 +941,12 @@ def _select_repaired_wallet(roles, selection_number):
          and all(type(selected[name]) is str and re.fullmatch('[0-9a-f]{40}', selected[name]) for name in ('source_revision', 'source_tree')),
          'PROTECTION_WALLET_ORIGINAL_CONTEXT')
     source_paths = {'Cargo.lock', 'crates/cec-wallet/src/pndr_send_protection.rs', 'crates/cec-wallet/src/dpos_i5_journey.rs'}
-    if selection_number in (2, 3):
+    if selection_number in (2, 3, 4):
         source_paths.add('crates/cec-wallet/src/dpos_owner.rs')
-    if selection_number == 3:
+    if selection_number in (3, 4):
         source_paths.update(('crates/cec-abci/src/incremental.rs', 'crates/cec-ledger/src/state_view.rs'))
+    if selection_number == 4:
+        source_paths.update(('crates/cec-wallet/src/current_wallet.rs', 'crates/cec-ledger/src/paged_state/payment_row.rs'))
     need(type(selected['source_expected']) is dict and set(selected['source_expected']) == source_paths
          and all(type(value) is str and HEX.fullmatch(value) for value in selected['source_expected'].values())
          and selected['source_expected']['Cargo.lock'] == '965cc830c78e2101b7c34881da4ad1666f9eb3705153e3ded10c49ecd3e27323',
@@ -937,6 +987,10 @@ def select_adoption_wallet(roles):
 
 def select_reconciliation_wallet(roles):
     return _select_repaired_wallet(roles, 3)
+
+
+def select_confirmation_wallet(roles):
+    return _select_repaired_wallet(roles, 4)
 
 
 def _original_identity_authority_paths():
@@ -1214,10 +1268,105 @@ def continue_adoption_reconciliation(args):
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-adoption-reconciliation-01.json')
 
 
+def require_included_adoption_sync_failure(roles):
+    """The original corrected send is consumed; only its confirmation may resume."""
+    bindings = {
+        'execution-outcome-adoption-reconciliation-01.json': '65a0db4eaedd27993e02888b9bd9c5dc352b6546cf327ab524612043530b434e',
+        'native/processes.json': '77cb56d7a3117b8baaff70faa195bbb9b2107ad7bb227799aba0ea4fe0c5b647',
+        'native/node-repair-selection-03.json': '6c497f0a364556c6b996e15d42901a352fb269379535dcd6d1deb259e8730075',
+        'wallet-repair-selection-03.json': REVIEWED_WALLET_SELECTION03_SHA256,
+        'adoption-corrected-send-01.json': '426fcb58015ae8049b01fc8c7c8c35133f5c5629becdf31c48bec25b033802c2',
+        'adoption-reconciliation-01.json': '8ca6cb874d1186425718f55016bff7122ba153ec88f33d019fd016fe2bb675a0',
+        'captures/014-claim-adopt/stdout': '432a41160acd95dcde860d38e95d5c55500594e20e1a9e0aa5ab7cd4fed5f7a4',
+        'captures/015-claim-prove/stdout': '57a1e5670bbf60e9719065f03bac4c162f3659dd9f35e8e6be72947152e953e4',
+        'captures/017-owner-status/stdout': 'e546395fdcd774d6d729441051fe5134c2d3650c89f248bb63e58b3c70399d8b',
+        'captures/018-claim-check/stdout': '8bd4cb337f9c7c5e61ae2ed49314a3fd0ced95374e94c95e349436d1ba50688c',
+        'captures/019-claim-submit/stdout': 'c7ee0ff8c0e615d69164a64f5f8343df4e29274b4c5d242f83084b1fa536e1eb',
+        'captures/020-claim-sync/stderr': 'fc617d088a2a21453b05ebcdaf0b642d56b59db0c8b3656b1248fb7d5310e2bc',
+        'captures/journey-output-005.json': 'b92fa3e4fa95abd19dfd795f4d8ba579463107d91bf727ec3036e72caae01c0b',
+    }
+    need(all(retained_sha(ROOT/path) == expected for path, expected in bindings.items()),
+         'EXACT_CONSUMED_SEND_AND_COMPLETED_HISTORY_FAILURE')
+    labels = {'001-identities', '002-compiled-profile', '003-initialize', '004-initializer-tail',
+              '005-node-admission', '006-node-assembly', '007-owner-create', '008-owner-protect',
+              '009-owner-protect', '010-owner-contacts', '011-owner-config', '012-claim-adopt',
+              '013-claim-sync', '014-claim-adopt', '015-claim-prove', '016-claim-submit',
+              '017-owner-status', '018-claim-check', '019-claim-submit', '020-claim-sync',
+              'providers', 'providers-protection-repair-01', 'providers-adoption-repair-01', 'providers-reconciliation-01'}
+    expected = labels | {f'journey-input-{n:03}.json' for n in (1, 2, 3, 4, 5, 11)}
+    expected |= {f'journey-output-{n:03}.json' for n in (1, 3, 4, 5, 11)}
+    expected |= {f'claim-input-{n:03}.json' for n in (6, 7, 8, 9, 10, 12, 13, 14)}
+    need({p.name for p in (ROOT/'captures').iterdir()} == expected, 'NO_LATER_OR_UNCERTAIN_CONFIRMATION_PHASE')
+    previous = read_json(ROOT/'wallet-repair-selection-03.json')
+    wallet = str(Path(roles['wallet']['path']).parent/previous['wallet_sha256'])
+    need(read_json(ROOT/'captures/017-owner-status/result.json') == {'exit_code': 0}
+         and read_json(ROOT/'captures/017-owner-status/process.json')['argv'] == [wallet, 'dpos-journey', 'status',
+             str(ROOT/'captures/journey-input-011.json'), str(ROOT/'captures/journey-output-011.json')],
+         'ORIGINAL_WALLET03_AUTHENTICATED_STATUS')
+    commands = [('018-claim-check', 12, {'op': 'check', 'plan': ORIGINAL_ADOPTION_PLAN}, 0),
+                ('019-claim-submit', 13, {'op': 'submit', 'plan': ORIGINAL_ADOPTION_PLAN}, 0),
+                ('020-claim-sync', 14, {'op': 'sync', 'height': 227}, 1)]
+    for label, index, command, code in commands:
+        path = ROOT/'captures'/f'claim-input-{index:03}.json'
+        need(read_json(path) == command and read_json(ROOT/'captures'/label/'result.json') == {'exit_code': code}
+             and read_json(ROOT/'captures'/label/'process.json')['argv'] == [wallet, 'dpos-owner', str(ROOT/'captures/journey-output-005.json'), str(path)],
+             'ORIGINAL_CORRECTED_SEND_AND_FAILED_SYNC_COMMANDS')
+    need((ROOT/'captures/020-claim-sync/stdout').read_bytes() == b'', 'ORIGINAL_SYNC_FAILED_BEFORE_RESULT')
+    consumed = read_json(ROOT/'adoption-corrected-send-01.json')
+    need(consumed['plan'] == ORIGINAL_ADOPTION_PLAN and consumed['transaction'] == ORIGINAL_ADOPTION_TX
+         and consumed['candidate_sha256'] == ORIGINAL_ADOPTION_CANDIDATE_SHA256
+         and consumed['original_send_attempts'] == consumed['corrected_send_allowance_consumed'] == consumed['maximum_corrected_sends'] == 1
+         and consumed['automatic_retry_authorized'] is False, 'ORIGINAL_CORRECTED_SEND_ALLOWANCE_EXHAUSTED')
+    # This retained public replay evidence binds the previous observation only.
+    # The continuation still requires fresh authenticated owner status/Confirm.
+    inclusion_path = CHECKOUT/'.local/dpos-i5-adoption-inclusion227-01.json'
+    need(retained_sha(inclusion_path) == '9cd3670c779d5043c965664a9bfaeb586c03e5005609d8c617128029b97237d8',
+         'RETAINED_ORIGINAL_SIGNED_REPLAY_INCLUSION_EVIDENCE')
+    inclusion = read_json(inclusion_path)
+    need(inclusion['transaction'] == ORIGINAL_ADOPTION_TX and inclusion['candidate_sha256'] == ORIGINAL_ADOPTION_CANDIDATE_SHA256
+         and inclusion['height'] == 226 and inclusion['follow_on'] == 227, 'ORIGINAL_ADOPTION_INCLUSION_BINDING')
+    need(hashlib.sha256(encoded({path: retained_sha(ROOT/path) for path in _original_checked_protection_paths()})).hexdigest()
+         == '8b4c806cdac8165374c1be29e180a5ca83a0604527b89751b34de34fa8db5363',
+         'ORIGINAL_CHECKED_KITS_AND_AUTHORITIES_REQUIRED')
+    for name in ('result.json', 'recovery', 'offline-owner', 'original-owner-offline.json', 'guarded-interruption.json',
+                 'restore-result.json', 'wallet-repair-selection-04.json', 'adoption-reconciliation-confirmed-01.json',
+                 'execution-outcome-adoption-confirmation-01.json'):
+        need(not os.path.lexists(ROOT/name), 'NO_LATER_ORIGINAL_CLAIM_OR_CONFIRMATION')
+    provider = read_json(ROOT/'captures/providers-reconciliation-01/process.json')
+    need(provider == {'pid': 2718459, 'argv': [roles['provider']['path'], '--local-current', str(ROOT/'provider-plan')]}
+         and read_json(ROOT/'execution-outcome-adoption-reconciliation-01.json')['owned_children'] == [{'pid': 2718459, 'exit_code': 0}],
+         'ORIGINAL_RECONCILIATION_PROVIDER_STOPPED')
+    need(retained_clock() >= 1793216204, 'ORIGINAL_POST_INCLUSION_CLOCK_HIGH_WATER')
+
+
+def continue_adoption_confirmation(args):
+    roles = retained_runtime_roles(args)
+    require_included_adoption_sync_failure(roles)
+    roles = select_confirmation_wallet(roles)
+    capture = Capture()
+    capture.ordinal = 20
+    journey = None
+    success = False
+    error = None
+    try:
+        original_lab, run = load_lab().reopen_dpos_i5_preloaded_node(ROOT/'native')
+        journey = Journey(capture, original_lab, run, roles)
+        journey.counter = 14
+        outcome = journey.execute(_resume=_ADOPTION_CONFIRMATION_CONTINUATION)
+        save(ROOT/'result.json', outcome)
+        success = True
+        return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+    except BaseException as caught:
+        error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+        raise
+    finally:
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-adoption-confirmation-01.json')
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
@@ -1240,6 +1389,8 @@ def main():
             result = continue_initial_adoption(args)
         elif args.action == 'resume-adoption-reconciliation':
             result = continue_adoption_reconciliation(args)
+        elif args.action == 'resume-adoption-confirmation':
+            result = continue_adoption_confirmation(args)
         else:
             result, _, _ = preflight(args.artifact_build, scale=args.window_scale_seconds)
     print(encoded(result).decode(), end='')

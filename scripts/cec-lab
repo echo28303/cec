@@ -3006,6 +3006,12 @@ def _dpos_i5_stopped_node_context(run, adapted, manifest, previous_node_path):
                 "5ea55e66e54c8565bb1fa5e36c285c4d65d9e9e6995f0dbd691e2b042f6b566e",
                 1764841, "426a090ec3c2c79c2659416f93fc04729d78c56507054353be8b1ea4e2001dab",
                 ("MANIFEST-000036", "000008.sst", "000009.sst", "000010.sst", "000023.sst", "000024.sst", "000025.sst", "000026.sst", "000031.sst", "000032.sst", "000033.sst", "000034.sst", "000035.log")),
+            "77cb56d7a3117b8baaff70faa195bbb9b2107ad7bb227799aba0ea4fe0c5b647": (
+                "execution-outcome-adoption-reconciliation-01.json", "65a0db4eaedd27993e02888b9bd9c5dc352b6546cf327ab524612043530b434e",
+                "27eb6c5588995b2406347285aad365d597af67bba0b450b4519e12a584657c4f", 10,
+                "11c97427b4873ebfd4294c4ffb0a576101877b3ac60339ac80c957985c1979e6",
+                3988277, "65e6517cb4137c6c1335297bdcd2fe0d18ee21ded566f12e19379c49a118f356",
+                ("MANIFEST-000044", "000009.sst", "000025.sst", "000026.sst", "000033.sst", "000034.sst", "000041.sst", "000042.sst", "000043.log", "000047.sst", "000048.sst")),
         }
         case = stopped_cases.get(digest(run / "processes.json"))
         require(case is not None, "DPOS_I5_REOPEN_KNOWN_ORIGINAL_STOPPED_CASE")
@@ -3056,21 +3062,27 @@ def _dpos_i5_stopped_node_context(run, adapted, manifest, previous_node_path):
         yield
 
 
-def reopen_dpos_i5_selected_node(run: Path):
-    """Reopen identical node02 from the separately pinned original stopped cases."""
+def _reopen_dpos_i5_installed_node(run: Path, selection_number):
+    """Reopen only the installed reviewed node02 or node03, with retained history."""
     run = Path(run)
+    require(type(selection_number) is int and selection_number in (2, 3), "DPOS_I5_EXACT_INSTALLED_NODE")
+    selection_sha = _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256 if selection_number == 2 else _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256
     require(run == ROOT / ".local/CEC-DPoS/S04-I5/run-01/native"
-            and digest(run / "node-repair-selection-02.json") == _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256,
+            and digest(run / f"node-repair-selection-{selection_number:02}.json") == selection_sha,
             "DPOS_I5_REOPEN_INSTALLED_SELECTION")
     original, store, selected, predecessor, manifest = _validate_dpos_i5_selected_node(
-        run, read_json(run / "node-repair-selection-02.json"))
-    require(digest(run / "node-repair-preflight-02.json") == "cb6a40975d5728842674345b20e2803dca50e3eb62e789dea65e8bd3889052fe",
-            "DPOS_I5_REOPEN_ORIGINAL_PREFLIGHT")
+        run, read_json(run / f"node-repair-selection-{selection_number:02}.json"), selection_number)
+    if selection_number == 2:
+        require(digest(run / "node-repair-preflight-02.json") == "cb6a40975d5728842674345b20e2803dca50e3eb62e789dea65e8bd3889052fe",
+                "DPOS_I5_REOPEN_ORIGINAL_PREFLIGHT")
+    else:
+        require(digest(run / "processes.json") == "77cb56d7a3117b8baaff70faa195bbb9b2107ad7bb227799aba0ea4fe0c5b647",
+                "DPOS_I5_REOPEN_NODE03_EXACT_STOPPED_HISTORY")
     node_path = run / "bin" / ("cec-node-i5-" + selected["node_sha256"])
     require(node_path.is_file() and not node_path.is_symlink()
             and os.path.samefile(node_path, store.object(selected["node_sha256"])),
             "DPOS_I5_REOPEN_INSTALLED_NODE_OBJECT")
-    adapted, node_image, image = _dpos_i5_selected_node_adapter(original, run, selected, predecessor, manifest)
+    adapted, node_image, image = _dpos_i5_selected_node_adapter(original, run, selected, predecessor, manifest, selection_number)
     node_file = node_path.open("rb")
     node_image.update(file=node_file, image=image(os.fstat(node_file.fileno())))
     try:
@@ -3085,6 +3097,14 @@ def reopen_dpos_i5_selected_node(run: Path):
         raise
     adapted._dpos_i5_selected_node_file = node_file
     return original, adapted
+
+
+def reopen_dpos_i5_selected_node(run: Path):
+    return _reopen_dpos_i5_installed_node(run, 2)
+
+
+def reopen_dpos_i5_preloaded_node(run: Path):
+    return _reopen_dpos_i5_installed_node(run, 3)
 
 
 def select_dpos_i5_preloaded_node(run: Path, reviewed_selection: dict):

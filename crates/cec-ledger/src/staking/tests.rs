@@ -343,7 +343,7 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
     let f = fixture();
     let mut s = f.state.clone();
     let a = Artifacts::shared().unwrap();
-    let (mut ledger, _, _) = initialized_ledger();
+    let (mut ledger, descriptor, trust) = initialized_ledger();
     let native_root = FieldBytes::new(ledger.root()).unwrap();
     let witness = Witness::adoption(
         s.binding(),
@@ -413,12 +413,57 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
         evidence_hash: [32; 32],
         evidence: vec![],
     };
+    let page_root = std::env::temp_dir().join(format!(
+        "cec-i5-claim-pages-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let mut paged = crate::paged_state::PagedLedger::import_genesis(&page_root, &ledger).unwrap();
     let prepared = ledger
         .prepare_with_native_context(&crypto, context, &[entry.clone()], &native)
         .unwrap();
+    let page_prepared = paged
+        .prepare_with_native_context(&crypto, context, &[entry.clone()], &native)
+        .unwrap();
+    assert_eq!(prepared.state_hash(), page_prepared.state_hash());
     assert_eq!(prepared.staking().unwrap().commitments().len(), 1);
     assert_eq!(prepared.tree_size(), original_tree);
     ledger.activate(&prepared).unwrap();
+    paged.activate(&page_prepared).unwrap();
+    let row = paged.payment(0).unwrap();
+    assert_eq!(row.payment, candidate);
+    assert_eq!(
+        (row.height, row.index, row.first_position),
+        (1, 0, original_tree),
+    );
+    assert_eq!(
+        row.tx,
+        cec_nam::operation::Candidate::decode(&candidate)
+            .unwrap()
+            .identity()
+            .unwrap(),
+    );
+    let page_head =
+        crate::paged_state::PagedStateDescriptor::decode(&paged.public_root_descriptor().unwrap())
+            .unwrap();
+    drop(paged);
+    let mut reopened = crate::paged_state::PagedLedger::open_nam(
+        &page_root,
+        &descriptor,
+        f.state.genesis.bytes(),
+        &trust,
+        nam_artifacts(),
+        &page_head,
+    )
+    .unwrap();
+    assert_eq!(reopened.state_hash(), ledger.state_hash());
+    assert_eq!(reopened.payment(0).unwrap().payment, candidate);
+    assert_eq!(reopened.staking().unwrap().commitments().len(), 1);
+    drop(reopened);
+    std::fs::remove_dir_all(&page_root).unwrap();
     assert!(ledger.staking().unwrap().check(&e.statement).is_err());
     {
         let mut view = crate::state_view::MemoryView { ledger: &ledger };
