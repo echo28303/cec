@@ -2957,7 +2957,7 @@ def select_dpos_i5_repaired_node(run: Path, reviewed_selection: dict):
 
 
 def reopen_dpos_i5_selected_node(run: Path):
-    """Reopen identical installed node02 after the exact stopped owner-protect failure."""
+    """Reopen identical node02 from either separately pinned original stopped case."""
     run = Path(run)
     require(run == ROOT / ".local/CEC-DPoS/S04-I5/run-01/native"
             and digest(run / "node-repair-selection-02.json") == _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256,
@@ -2978,20 +2978,39 @@ def reopen_dpos_i5_selected_node(run: Path):
                 and node_image["image"][5] & 0o777 == 0o500
                 and adapted.binary("node") == str(node_path), "DPOS_I5_REOPEN_NODE_IMAGE")
         with adapted.lock(), contextlib.ExitStack() as held:
-            require(digest(run / "processes.json") == "672dd6baf568c654cb272172cd4d2d24d77042956e8ddad952c8011346784711"
+            # These two observations belong to the same original private run.
+            # No caller-provided snapshot, height or selection can add a case.
+            stopped_cases = {
+                "672dd6baf568c654cb272172cd4d2d24d77042956e8ddad952c8011346784711": (
+                    "execution-outcome-node-repair-02.json", "cc0252dfc8114356c5f0e272bc2cb39b0f6385472a6451af29c43b46a9ea64ab",
+                    "1aac188d5304f3f64a8d8f0272708fa7bd16b22f12c44488e44022af5f3c699d", 4,
+                    "f3331c016e1e81c92b6374cc6a19eabf0e8af72401dd862cbb1a7dc60ec40642",
+                    104127, "d354f1dd02ff0af90f26c11de0faf717af81710d6ea2c5d9cfc981886156a38b",
+                    ("MANIFEST-000020", "000008.sst", "000009.sst", "000010.sst", "000019.log")),
+                "c0c739b004881c6281f4dbd27fdb5f265d96b38b7d2704a6981962f6b16632ba": (
+                    "execution-outcome-protection-repair-01.json", "e8f84fb3e72b393cea1aa269f33b80a832eba6837e1b6aa3aa698ec427a1b21d",
+                    "b5ec2723d8fe78ef225150d0702621543b9d8027277e7aa225e7db3843e0754e", 6,
+                    "233776c97c75bb3c36684a94b21a7d77c97ed86c00eb8afa560de96c034e074f",
+                    578103, "c05a939caca3d0732ba868e87fd9eb82a237512dad181684b2a153092b024c83",
+                    ("MANIFEST-000028", "000008.sst", "000009.sst", "000010.sst", "000023.sst", "000024.sst", "000025.sst", "000026.sst", "000027.log")),
+            }
+            case = stopped_cases.get(digest(run / "processes.json"))
+            require(case is not None, "DPOS_I5_REOPEN_KNOWN_ORIGINAL_STOPPED_CASE")
+            outcome, outcome_sha, guard_sha, count, engine_log_sha, continuity_bytes, continuity_sha, database_files = case
+            require(digest(run.parent / outcome) == outcome_sha
                     and digest(run.parent / "execution-outcome-node-repair-02.json") == "cc0252dfc8114356c5f0e272bc2cb39b0f6385472a6451af29c43b46a9ea64ab"
-                    and digest(run / "native-signing-guards/v000.json") == "1aac188d5304f3f64a8d8f0272708fa7bd16b22f12c44488e44022af5f3c699d",
+                    and digest(run / "native-signing-guards/v000.json") == guard_sha,
                     "DPOS_I5_REOPEN_EXACT_STOPPED_PHASE")
             records = adapted.processes()
-            require(len(records) == 4
-                    and [record["kind"] for record in records] == ["node", "node", "node", "engine"]
+            require(len(records) == count
+                    and [record["kind"] for record in records] == ["node", "node"] + ["node", "engine"] * ((count-2)//2)
                     and all(record["operator"] == "v000" for record in records)
-                    and records[2]["executable"] == str(node_path)
-                    and records[2]["argv"] == [str(node_path), "--config", str(run / "validators/v000/node.json")]
-                    and records[3]["argv"] == adapted.launch_arguments(manifest["validators"][0], "engine")
+                    and records[-2]["executable"] == str(node_path)
+                    and records[-2]["argv"] == [str(node_path), "--config", str(run / "validators/v000/node.json")]
+                    and records[-1]["argv"] == adapted.launch_arguments(manifest["validators"][0], "engine")
                     and all(record["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED" for record in records[2:])
-                    and digest(run / records[2]["log"]) == "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36"
-                    and digest(run / records[3]["log"]) == "f3331c016e1e81c92b6374cc6a19eabf0e8af72401dd862cbb1a7dc60ec40642",
+                    and digest(run / records[-2]["log"]) == "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36"
+                    and digest(run / records[-1]["log"]) == engine_log_sha,
                     "DPOS_I5_REOPEN_ACTUAL_SELECTED_PROCESSES")
             for previous in records:
                 require(not adapted.check_process(previous), "DPOS_I5_REOPEN_PROCESS_STILL_RUNNING")
@@ -3012,14 +3031,14 @@ def reopen_dpos_i5_selected_node(run: Path):
             # Opaque observation of the actual post-native original continuity;
             # never parse, recreate, or open the CEC database here.
             info = continuity.stat()
-            require((info.st_dev, info.st_ino, info.st_size) == (66307, 52201388, 104127)
-                    and digest(continuity) == "d354f1dd02ff0af90f26c11de0faf717af81710d6ea2c5d9cfc981886156a38b",
+            require((info.st_dev, info.st_ino, info.st_size) == (66307, 52201388, continuity_bytes)
+                    and digest(continuity) == continuity_sha,
                     "DPOS_I5_REOPEN_ORIGINAL_CEC_CONTINUITY")
             require(all(path.is_file() and not path.is_symlink() and path.stat().st_size > 0
                         for path in (directory / "cec-data" / name for name in
-                                     ("CURRENT", "IDENTITY", "MANIFEST-000020", "000008.sst", "000009.sst", "000010.sst", "000019.log"))),
+                                     ("CURRENT", "IDENTITY") + database_files)),
                     "DPOS_I5_REOPEN_RETAINED_CEC_DATABASE_FILES")
-            require(adapted.native_preflight(manifest["validators"][0]) == records[3]["native_signing_state_after_stop"],
+            require(adapted.native_preflight(manifest["validators"][0]) == records[-1]["native_signing_state_after_stop"],
                     "DPOS_I5_REOPEN_RETAINED_PRIVATE_NATIVE_HISTORY")
             adapted.require_active_profile()  # One normal startup validation, reused by its original Run.
             require(adapted.binary("node") == str(node_path), "DPOS_I5_REOPEN_FINAL_NODE_IMAGE")

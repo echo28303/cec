@@ -61,6 +61,28 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
         payout_atoms: s.payout_atoms,
     })
 }
+fn check_admitted_history(
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    replayed: &cec_ledger::descriptor::NetworkDescriptor,
+    context: cec_core::wire::Context,
+    genesis_hash: Id,
+) -> Result<()> {
+    // Public replay reconstructs canonical descriptor data without carrying
+    // transient local authority. Only the independently admitted original
+    // genesis can authorize this owner; the replay must bind that same context.
+    let admitted = genesis.ledger().descriptor();
+    let raw: Value = serde_json::from_slice(admitted.bytes()).map_err(|_| WalletError::Artifact)?;
+    if raw.get("schema_version").and_then(Value::as_str) != Some("cec-network-dpos-i5-local-v1")
+        || !admitted.dpos_enabled()
+        || !admitted.network_admission_allowed()
+        || replayed.bytes() != admitted.bytes()
+        || context != genesis.ledger().context()
+        || genesis_hash != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
 impl CurrentWallet {
     fn dpos_gate(&mut self) -> Result<()> {
         let root = std::path::Path::new(RUN_ROOT)
@@ -71,18 +93,15 @@ impl CurrentWallet {
             .wallet_dir
             .canonicalize()
             .map_err(|_| WalletError::Network)?;
-        let descriptor = self.view.network_descriptor();
-        let raw: Value =
-            serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Artifact)?;
-        if wallet == root
-            || !wallet.starts_with(&root)
-            || raw.get("schema_version").and_then(Value::as_str)
-                != Some("cec-network-dpos-i5-local-v1")
-            || !descriptor.dpos_enabled()
-            || !descriptor.network_admission_allowed()
-        {
+        if wallet == root || !wallet.starts_with(&root) {
             return Err(WalletError::Network);
         }
+        check_admitted_history(
+            &self.genesis,
+            self.view.network_descriptor(),
+            self.view.context(),
+            self.view.genesis_hash(),
+        )?;
         self.wallet
             .store
             .check_joint_selection(self.view.selection_hash())?;
@@ -443,4 +462,85 @@ impl CurrentWallet {
             json!({"plan":hex::encode(id),"transaction":hex::encode(retained.id),"height":inclusion.0,"payout_atoms":statement.payout_atoms,"payout_nullifier":note.as_ref().map(|(n,_)|hex::encode(n.nullifier))}),
         )
     }
+}
+
+/// Reproduce the actual original-context admission/replay distinction without
+/// opening a working wallet, provider, native engine or signing history.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+#[ignore = "requires original I5 owner configuration; read-only genesis inspection"]
+fn dpos_i5_reopened_history_requires_original_admission_and_exact_context() {
+    use cec_abci::{cli::NamProfileFiles, genesis::ApplicationGenesis};
+    use cec_ledger::descriptor::NetworkDescriptor;
+    let path = std::path::PathBuf::from(
+        std::env::var_os("CEC_DPOS_I5_OWNER_CONFIG").expect("I5_OWNER_CONFIG"),
+    );
+    let config: crate::pndr_owner_runtime::OwnerRuntimeConfig =
+        serde_json::from_slice(&crate::secret_store::read_private(&path, 128 * 1024).unwrap())
+            .unwrap();
+    let profile = NamProfileFiles::load(&config.profile_directory).unwrap();
+    let helper = config.history_helper.worker().unwrap();
+    let engine = id(&config.engine_genesis.sha256_hex).unwrap();
+    let configuration = id(&config.expected.config_hex).unwrap();
+    let crate::pndr_owner_runtime::ReleaseSettings::Local { authorization, .. } = config.release
+    else {
+        panic!("I5_ORIGINAL_LOCAL_PERMIT");
+    };
+    let permit = authorization.private_bytes(262144).unwrap();
+    let genesis = ApplicationGenesis::load_dpos_i5_local(
+        &helper.path,
+        &config.engine_genesis.path,
+        engine,
+        configuration,
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+    )
+    .unwrap();
+    let admitted = genesis.ledger().descriptor();
+    let replayed = NetworkDescriptor::parse_nam(
+        admitted.bytes(),
+        admitted.nam_genesis(),
+        admitted.nam_artifacts(),
+        genesis.initialization_trust().descriptor,
+    )
+    .unwrap();
+    assert!(admitted.network_admission_allowed());
+    assert!(!replayed.network_admission_allowed());
+    let context = genesis.ledger().context();
+    let original = genesis.ledger().genesis_hash();
+    assert!(check_admitted_history(&genesis, &replayed, context, original).is_ok());
+    let mut wrong_context = context;
+    wrong_context.config[0] ^= 1;
+    assert!(check_admitted_history(&genesis, &replayed, wrong_context, original).is_err());
+    let mut wrong_genesis = original;
+    wrong_genesis[0] ^= 1;
+    assert!(check_admitted_history(&genesis, &replayed, context, wrong_genesis).is_err());
+    let mut changed_value: Value = serde_json::from_slice(admitted.bytes()).unwrap();
+    let count = changed_value["consensus_limits"]["max_checkpoint_transactions"]
+        .as_u64()
+        .unwrap();
+    changed_value["consensus_limits"]["max_checkpoint_transactions"] =
+        json!(if count == 1 { 2 } else { 1 });
+    let changed_bytes = cec_core::cj::encode(&changed_value).unwrap();
+    let changed = NetworkDescriptor::parse_nam(
+        &changed_bytes,
+        admitted.nam_genesis(),
+        admitted.nam_artifacts(),
+        cec_ledger::descriptor_digest(&changed_bytes),
+    )
+    .unwrap();
+    assert!(check_admitted_history(&genesis, &changed, context, original).is_err());
+    // The same real genesis loaded only for inspection carries no local permit
+    // and cannot become owner authority merely because its bytes match.
+    let unadmitted = ApplicationGenesis::load_nam(
+        &helper.path,
+        &config.engine_genesis.path,
+        engine,
+        configuration,
+        profile.artifacts(),
+        profile.trust(),
+    )
+    .unwrap();
+    assert!(check_admitted_history(&unadmitted, &replayed, context, original).is_err());
 }

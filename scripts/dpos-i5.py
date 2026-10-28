@@ -29,7 +29,9 @@ MAX_JSON = 4 * 1024 * 1024
 HEX = re.compile(r'[0-9a-f]{64}')
 # Appointed only after independent review of the clean wallet-only build.
 REVIEWED_WALLET_SELECTION_SHA256 = '6fba71dc3290afae04d4e6727bc079bf3584fe33223b736a57152eb1c52ee4a2'
+REVIEWED_WALLET_SELECTION02_SHA256 = None
 _INITIAL_PROTECTION_CONTINUATION = object()
+_INITIAL_ADOPTION_CONTINUATION = object()
 
 
 class Refused(ValueError):
@@ -383,7 +385,7 @@ class Journey:
         self.clock_thread = threading.Thread(target=tick, daemon=True)
         self.clock_thread.start()
 
-    def providers(self, *, resume=False):
+    def providers(self, *, resume=False, label=None):
         def blob(path):
             raw = os.fsencode(path)
             return len(raw).to_bytes(4, 'big')+raw
@@ -400,7 +402,8 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        label = 'providers-protection-repair-01' if resume else 'providers'
+        need(label is None or (resume and label == 'providers-adoption-repair-01'), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
                    bool, 'AUTHENTICATED_PROVIDER_STARTUP', 900)
@@ -430,20 +433,25 @@ class Journey:
         save(ROOT/'original-owner-offline.json', {'status': 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE',
              'preserved_inodes': records, 'restoration_receives_cold_path': False})
 
-    def execute(self, *, _resume_initial_protection=None):
-        need(_resume_initial_protection is None or _resume_initial_protection is _INITIAL_PROTECTION_CONTINUATION,
-             'EXACT_INITIAL_PROTECTION_CONTINUATION_ONLY')
-        resume = _resume_initial_protection is _INITIAL_PROTECTION_CONTINUATION
+    def execute(self, *, _resume=None):
+        need(_resume is None or _resume is _INITIAL_PROTECTION_CONTINUATION or _resume is _INITIAL_ADOPTION_CONTINUATION,
+             'EXACT_ORIGINAL_JOURNEY_CONTINUATION_ONLY')
+        resume = _resume is not None
+        adoption_resume = _resume is _INITIAL_ADOPTION_CONTINUATION
         self.run.start()
         self.until(self.height, lambda height: height >= 2, 'INITIAL_NATIVE_HISTORY')
         self.clock(resume=resume)
         if not resume:
             self.phase('create')
-        self.providers(resume=resume)
-        self.phase('protect')
-        self.phase('contacts')
-        height = self.current()
-        _, config = self.phase('config', height=height)
+        self.providers(resume=resume, label='providers-adoption-repair-01' if adoption_resume else None)
+        if adoption_resume:
+            config = ROOT/'captures/journey-output-005.json'
+            self.owner(config, {'op': 'sync', 'height': self.current()})
+        else:
+            self.phase('protect')
+            self.phase('contacts')
+            height = self.current()
+            _, config = self.phase('config', height=height)
         generated = read_json(ROOT/'native/generated-public.json')
         owners = read_json(ROOT/'identities.json')['owners']
         entitlements = [row for row in generated['genesis_entitlements']
@@ -767,15 +775,32 @@ def continue_repaired_node(args):
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-node-repair-02.json')
 
 
-def select_protection_wallet(roles):
-    """One independently reviewed wallet role; all original role bindings remain."""
-    pin = REVIEWED_WALLET_SELECTION_SHA256
+def _select_repaired_wallet(roles, selection_number):
+    """Only the two fixed reviewed wallet selections; original roles remain."""
+    need(type(selection_number) is int and selection_number in (1, 2), 'EXACT_ORIGINAL_WALLET_SELECTION')
+    if selection_number == 1:
+        pin = REVIEWED_WALLET_SELECTION_SHA256
+        prior_outcome = 'execution-outcome-node-repair-02.json'
+        prior_outcome_sha = 'cc0252dfc8114356c5f0e272bc2cb39b0f6385472a6451af29c43b46a9ea64ab'
+        ancestor = '0a6c2838bdfc99769f28c9a1289f91cffcdcd4cb'
+    else:
+        pin = REVIEWED_WALLET_SELECTION02_SHA256
+        prior_outcome = 'execution-outcome-protection-repair-01.json'
+        prior_outcome_sha = 'e8f84fb3e72b393cea1aa269f33b80a832eba6837e1b6aa3aa698ec427a1b21d'
+        ancestor = '143a6cd504baaeb732ed4b90e3d7134ea05c6c39'
     need(type(pin) is str and HEX.fullmatch(pin), 'REVIEWED_PROTECTION_WALLET_PIN_REQUIRED')
-    selected = read_json(CHECKOUT/'.local/dpos-i5-wallet-selection-01.json')
+    selected = read_json(CHECKOUT/'.local'/f'dpos-i5-wallet-selection-{selection_number:02}.json')
     fields = {'schema', 'run_id', 'original_runtime_build', 'original_worker_build',
               'original_runtime_sha256', 'node_selection_sha256', 'prior_outcome_sha256',
               'source_revision', 'source_tree', 'source_expected', 'wallet_build_id',
               'wallet_sha256', 'wallet_bytes', 'features'}
+    if selection_number == 2:
+        fields.add('predecessor_selection_sha256')
+        need(retained_sha(ROOT/'wallet-repair-selection-01.json') == REVIEWED_WALLET_SELECTION_SHA256,
+             'EXACT_INSTALLED_PREDECESSOR_WALLET_SELECTION')
+        previous = read_json(ROOT/'wallet-repair-selection-01.json')
+        need(selected.get('predecessor_selection_sha256') == REVIEWED_WALLET_SELECTION_SHA256
+             and selected.get('wallet_sha256') != previous['wallet_sha256'], 'EXACT_WALLET_SELECTION_PREDECESSOR')
     need(set(selected) == fields and hashlib.sha256(encoded(selected)).hexdigest() == pin,
          'EXACT_REVIEWED_PROTECTION_WALLET_SELECTION')
     need(selected['schema'] == 'cec-dpos-i5-wallet-repair-selection-v1'
@@ -784,7 +809,7 @@ def select_protection_wallet(roles):
          and selected['original_worker_build'] == '27598a481e24924876dd5feaf0cecd3d54b0589a601171dd59cfbc184c1bc3cb'
          and selected['original_runtime_sha256'] == retained_sha(ROOT/'runtime.json') == '0f4ce18f2a048134a2c442cb1593c51a80c3e169568fe11c7b011971c7e56fe6'
          and selected['node_selection_sha256'] == retained_sha(ROOT/'native/node-repair-selection-02.json') == 'a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113'
-         and selected['prior_outcome_sha256'] == retained_sha(ROOT/'execution-outcome-node-repair-02.json') == 'cc0252dfc8114356c5f0e272bc2cb39b0f6385472a6451af29c43b46a9ea64ab'
+         and selected['prior_outcome_sha256'] == retained_sha(ROOT/prior_outcome) == prior_outcome_sha
          and selected['features'] == ['pndr-local-network-candidate']
          and all(type(selected[name]) is str and HEX.fullmatch(selected[name]) for name in ('wallet_build_id', 'wallet_sha256'))
          and selected['wallet_sha256'] != roles['wallet']['sha256_hex']
@@ -792,6 +817,8 @@ def select_protection_wallet(roles):
          and all(type(selected[name]) is str and re.fullmatch('[0-9a-f]{40}', selected[name]) for name in ('source_revision', 'source_tree')),
          'PROTECTION_WALLET_ORIGINAL_CONTEXT')
     source_paths = {'Cargo.lock', 'crates/cec-wallet/src/pndr_send_protection.rs', 'crates/cec-wallet/src/dpos_i5_journey.rs'}
+    if selection_number == 2:
+        source_paths.add('crates/cec-wallet/src/dpos_owner.rs')
     need(type(selected['source_expected']) is dict and set(selected['source_expected']) == source_paths
          and all(type(value) is str and HEX.fullmatch(value) for value in selected['source_expected'].values())
          and selected['source_expected']['Cargo.lock'] == '965cc830c78e2101b7c34881da4ad1666f9eb3705153e3ded10c49ecd3e27323',
@@ -810,16 +837,41 @@ def select_protection_wallet(roles):
     tree = subprocess.run(['git', 'rev-parse', selected['source_revision']+'^{tree}'], cwd=CHECKOUT,
                           check=True, capture_output=True, text=True, timeout=15).stdout.strip()
     need(tree == selected['source_tree'], 'PROTECTION_WALLET_COMMITTED_TREE')
-    subprocess.run(['git', 'merge-base', '--is-ancestor', '0a6c2838bdfc99769f28c9a1289f91cffcdcd4cb', selected['source_revision']],
+    subprocess.run(['git', 'merge-base', '--is-ancestor', ancestor, selected['source_revision']],
                    cwd=CHECKOUT, check=True, capture_output=True, timeout=15)
     for path in sorted(source_paths):
         raw = subprocess.run(['git', 'show', selected['source_revision']+':'+path], cwd=CHECKOUT,
                              check=True, capture_output=True, timeout=15).stdout
         need(hashlib.sha256(raw).hexdigest() == selected['source_expected'][path], 'PROTECTION_WALLET_COMMITTED_SOURCE')
-    save(ROOT/'wallet-repair-selection-01.json', selected)
+    save(ROOT/f'wallet-repair-selection-{selection_number:02}.json', selected)
     current_roles = {**roles, 'wallet': {'path': str(store.object(selected['wallet_sha256'])),
                                       'sha256_hex': selected['wallet_sha256']}}
     return current_roles
+
+
+def select_protection_wallet(roles):
+    return _select_repaired_wallet(roles, 1)
+
+
+def select_adoption_wallet(roles):
+    return _select_repaired_wallet(roles, 2)
+
+
+def _original_identity_authority_paths():
+    """Exact retained identities and provider authorities of the original I5 run."""
+    paths = ['service-a', 'service-b', 'domain-a', 'domain-b', 'session-a', 'session-b', 'session-c',
+             'funding-origin', 'provider-plan', 'provider-setup-plan', 'provider-setup-inputs', 'identities.json',
+             'w/p/history-trust', 'w/p/protection-context']
+    paths += [f'w/{name}/{path}' for name in ('p', 'q', 'r') for path in
+              ('original', 'identity-ready', 'recovery-backend', 'receive-key.cipher', 'change-key.cipher',
+               'setup-command', 'setup-secrets', 'owner-authorities')]
+    paths += [f'{name}/{path}' for name in ('p', 'q', 'r') for path in
+              ('archive-worker-pin', 'bootstrap-ready', 'enrollment', 'original', 'original-kit-binding',
+               'original-recovery-kit', 'own-receive-enrollment', 'own-receive-original', 'recipient-original',
+               'sender-original', 'writer-context')]
+    paths += [f'{name}/{namespace}/{path}' for name in ('p', 'q', 'r')
+              for namespace in ('sa', 'sb', 'ra', 'rb') for path in ('seed', 'config')]
+    return paths
 
 
 def require_initial_protection_failure(roles):
@@ -866,18 +918,7 @@ def require_initial_protection_failure(roles):
             provider = ROOT/name/namespace
             need((provider/'seed').is_file() and (provider/'config').is_file()
                  and (provider/'db').is_dir() and any((provider/'db').iterdir()), 'ORIGINAL_PROVIDER_STATE_REQUIRED')
-    paths = ['service-a', 'service-b', 'domain-a', 'domain-b', 'session-a', 'session-b', 'session-c',
-             'funding-origin', 'provider-plan', 'provider-setup-plan', 'provider-setup-inputs', 'identities.json',
-             'w/p/history-trust', 'w/p/protection-context']
-    paths += [f'w/{name}/{path}' for name in ('p', 'q', 'r') for path in
-              ('original', 'identity-ready', 'recovery-backend', 'receive-key.cipher', 'change-key.cipher',
-               'setup-command', 'setup-secrets', 'owner-authorities')]
-    paths += [f'{name}/{path}' for name in ('p', 'q', 'r') for path in
-              ('archive-worker-pin', 'bootstrap-ready', 'enrollment', 'original', 'original-kit-binding',
-               'original-recovery-kit', 'own-receive-enrollment', 'own-receive-original', 'recipient-original',
-               'sender-original', 'writer-context')]
-    paths += [f'{name}/{namespace}/{path}' for name in ('p', 'q', 'r')
-              for namespace in ('sa', 'sb', 'ra', 'rb') for path in ('seed', 'config')]
+    paths = _original_identity_authority_paths()
     need(hashlib.sha256(encoded({path: retained_sha(ROOT/path) for path in paths})).hexdigest()
          == 'a300829156c8eff201ca463b7c484217b7b564fbf366f701925219ba0385d78a',
          'ORIGINAL_OWNER_AND_PROVIDER_AUTHORITIES_REQUIRED')
@@ -908,7 +949,7 @@ def continue_initial_protection(args):
         original_lab, run = load_lab().reopen_dpos_i5_selected_node(ROOT/'native')
         journey = Journey(capture, original_lab, run, roles)
         journey.counter = 2
-        outcome = journey.execute(_resume_initial_protection=_INITIAL_PROTECTION_CONTINUATION)
+        outcome = journey.execute(_resume=_INITIAL_PROTECTION_CONTINUATION)
         save(ROOT/'result.json', outcome)
         success = True
         return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
@@ -919,10 +960,104 @@ def continue_initial_protection(args):
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-protection-repair-01.json')
 
 
+def require_initial_adoption_failure(roles):
+    """Only the observed profile refusal before any claim plan, proof or submission."""
+    need(retained_sha(ROOT/'execution-outcome-protection-repair-01.json') == 'e8f84fb3e72b393cea1aa269f33b80a832eba6837e1b6aa3aa698ec427a1b21d'
+         and retained_sha(ROOT/'native/processes.json') == 'c0c739b004881c6281f4dbd27fdb5f265d96b38b7d2704a6981962f6b16632ba'
+         and retained_sha(ROOT/'wallet-repair-selection-01.json') == REVIEWED_WALLET_SELECTION_SHA256,
+         'EXACT_INITIAL_ADOPTION_STOPPED_OUTCOME')
+    labels = {'001-identities', '002-compiled-profile', '003-initialize', '004-initializer-tail',
+              '005-node-admission', '006-node-assembly', '007-owner-create', '008-owner-protect',
+              '009-owner-protect', '010-owner-contacts', '011-owner-config', '012-claim-adopt',
+              'providers', 'providers-protection-repair-01'}
+    inputs = {f'journey-input-{n:03}.json' for n in range(1, 6)}
+    outputs = {f'journey-output-{n:03}.json' for n in (1, 3, 4, 5)}
+    need({p.name for p in (ROOT/'captures').iterdir()} == labels | inputs | outputs | {'claim-input-006.json'},
+         'NO_LATER_OR_UNCERTAIN_ADOPTION_PHASE')
+    previous = read_json(ROOT/'wallet-repair-selection-01.json')
+    wallet = str(Path(roles['wallet']['path']).parent/previous['wallet_sha256'])
+    for label, stage, index, code in [('009-owner-protect', 'protect', 3, 0),
+                                     ('010-owner-contacts', 'contacts', 4, 0),
+                                     ('011-owner-config', 'config', 5, 0), ('012-claim-adopt', 'adopt', 6, 1)]:
+        need(read_json(ROOT/'captures'/label/'result.json') == {'exit_code': code}, 'EXACT_COMPLETED_OWNER_PHASES')
+        argv = [wallet, 'dpos-journey', stage, str(ROOT/'captures'/f'journey-input-{index:03}.json'),
+                str(ROOT/'captures'/f'journey-output-{index:03}.json')]
+        if stage == 'adopt':
+            argv = [wallet, 'dpos-owner', str(ROOT/'captures/journey-output-005.json'), str(ROOT/'captures/claim-input-006.json')]
+        need(read_json(ROOT/'captures'/label/'process.json')['argv'] == argv, 'ACTUAL_PRIOR_SELECTED_WALLET_COMMANDS')
+    need(read_json(ROOT/'captures/journey-output-003.json') == {'status': 'ORIGINAL_KITS_CHECKED', 'actual_two_copy_protection': True}
+         and read_json(ROOT/'captures/journey-output-004.json') == {'status': 'CURRENT_CONTACTS_CHECKED'}
+         and retained_sha(ROOT/'captures/journey-output-005.json') == 'b92fa3e4fa95abd19dfd795f4d8ba579463107d91bf727ec3036e72caae01c0b'
+         and json.loads((ROOT/'captures/011-owner-config/stdout').read_bytes()) == read_json(ROOT/'captures/journey-output-005.json')
+         and (ROOT/'captures/012-claim-adopt/stdout').read_bytes() == b''
+         and (ROOT/'captures/012-claim-adopt/stderr').read_bytes() == b'WRONG_NETWORK_OR_PROFILE\n'
+         and read_json(ROOT/'captures/claim-input-006.json') == {
+             'op': 'adopt', 'entitlement': 'd49655afeb102c6ee670095b7b42cc3f7a44b3ad2456cb4103844824d26e6b1a'},
+         'EXACT_PREPARATION_PASSED_ADOPTION_REFUSAL')
+    for name in ('result.json', 'recovery', 'offline-owner', 'original-owner-offline.json', 'guarded-interruption.json',
+                 'restore-result.json', 'wallet-repair-selection-02.json', 'execution-outcome-adoption-repair-01.json'):
+        need(not os.path.lexists(ROOT/name), 'NO_LATER_CLAIM_OR_RECOVERY_STATE')
+    kits = {f'{owner}-{suffix}' for owner in ('p', 'q', 'r') for suffix in ('original-kit', 'trust.json')}
+    cards = {f'{owner}-{suffix}' for owner in ('p', 'q', 'r') for suffix in ('receive', 'change')}
+    need({p.name for p in (ROOT/'saved-recovery').iterdir()} == kits
+         and {p.name for p in (ROOT/'public-cards').iterdir()} == cards, 'ORIGINAL_CHECKED_KITS_AND_CARDS_REQUIRED')
+    protected = [f'w/{owner}/{name}' for owner in ('p', 'q', 'r') for name in
+                 ('history-trust', 'protection-context', 'protection-ready', 'receive-bundle', 'change-bundle',
+                  'saved-kit-checked', 'saved-kit-exported', 'saved-kit-replacement-binding')]
+    protected += [f'saved-recovery/{name}' for name in sorted(kits)] + [f'public-cards/{name}' for name in sorted(cards)]
+    paths = _original_identity_authority_paths() + protected
+    need(hashlib.sha256(encoded({path: retained_sha(ROOT/path) for path in paths})).hexdigest()
+         == '8b4c806cdac8165374c1be29e180a5ca83a0604527b89751b34de34fa8db5363',
+         'ORIGINAL_PROTECTED_OWNERS_AND_AUTHORITIES_REQUIRED')
+    for owner in ('p', 'q', 'r'):
+        for name in ('wallet', 'keyring', 'public-pages'):
+            path = ROOT/'w'/owner/name
+            need(path.is_dir() and not path.is_symlink() and any(path.iterdir()), 'ORIGINAL_PROTECTED_OWNER_STATE_REQUIRED')
+        for namespace in ('sa', 'sb', 'ra', 'rb'):
+            path = ROOT/owner/namespace/'db'
+            need(path.is_dir() and not path.is_symlink() and any(path.iterdir()), 'ORIGINAL_PROVIDER_DATABASE_REQUIRED')
+    provider = read_json(ROOT/'captures/providers-protection-repair-01/process.json')
+    need(provider == {'pid': 2627748, 'argv': [roles['provider']['path'], '--local-current', str(ROOT/'provider-plan')]}
+         and read_json(ROOT/'execution-outcome-protection-repair-01.json')['owned_children'] == [{'pid': provider['pid'], 'exit_code': 0}],
+         'ORIGINAL_RESUMED_PROVIDER_EXITED_CLEANLY')
+    try:
+        proc = Path('/proc')/str(provider['pid'])
+        fields = (proc/'stat').read_text().rsplit(')', 1)[1].split()
+        need(fields[0] == 'Z' or (proc/'cmdline').read_bytes().split(b'\0')[:-1] != [arg.encode() for arg in provider['argv']],
+             'ORIGINAL_RESUMED_PROVIDER_STILL_RUNNING')
+    except FileNotFoundError:
+        pass
+    need(retained_clock() >= 1793211241, 'ORIGINAL_POST_CONFIG_CLOCK_HIGH_WATER')
+
+
+def continue_initial_adoption(args):
+    roles = retained_runtime_roles(args)
+    require_initial_adoption_failure(roles)
+    roles = select_adoption_wallet(roles)
+    capture = Capture()
+    capture.ordinal = 12
+    journey = None
+    success = False
+    error = None
+    try:
+        original_lab, run = load_lab().reopen_dpos_i5_selected_node(ROOT/'native')
+        journey = Journey(capture, original_lab, run, roles)
+        journey.counter = 6
+        outcome = journey.execute(_resume=_INITIAL_ADOPTION_CONTINUATION)
+        save(ROOT/'result.json', outcome)
+        success = True
+        return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+    except BaseException as caught:
+        error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+        raise
+    finally:
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-adoption-repair-01.json')
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
@@ -941,6 +1076,8 @@ def main():
             result = continue_repaired_node(args)
         elif args.action == 'resume-initial-protection':
             result = continue_initial_protection(args)
+        elif args.action == 'resume-initial-adoption':
+            result = continue_initial_adoption(args)
         else:
             result, _, _ = preflight(args.artifact_build, scale=args.window_scale_seconds)
     print(encoded(result).decode(), end='')
