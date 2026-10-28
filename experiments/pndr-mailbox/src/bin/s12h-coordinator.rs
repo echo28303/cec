@@ -339,6 +339,14 @@ struct Coordinator {
     fork_initial: Option<PathBuf>,
     data_enabled: bool,
 }
+fn stable_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if !path.exists() {
+        l::write(path, bytes)?;
+    }
+    // Callers bound their typed inputs before retention. Re-entry must match
+    // those exact bytes, including archives above an older profile's limit.
+    l::need(l::read(path, bytes.len())?.as_slice() == bytes)
+}
 impl Coordinator {
     fn parse_statement(&self, raw: &[u8]) -> w::Result<w::Statement> {
         w::Statement::parse_for_capacity(raw, self.pair.capacity)
@@ -2182,10 +2190,7 @@ impl Coordinator {
         Ok((archive, descriptor, owner_data))
     }
     fn stable(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        if !path.exists() {
-            l::write(path, bytes)?;
-        }
-        l::need(l::read(path, 6 * 1024 * 1024)?.as_slice() == bytes)
+        stable_private_file(path, bytes)
     }
     fn id(&self, path: &Path) -> Result<p::Id> {
         if !path.exists() {
@@ -4024,6 +4029,49 @@ fn main() {
             eprintln!("S12H_COORDINATOR FAIL {}", e as u8);
             std::process::exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod stable_file_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    #[test]
+    fn retained_archive_uses_exact_length_and_preserves_private_guards() -> Result<()> {
+        let root = Path::new(l::PRIVATE).join(format!(
+            "stable-file-test-{}-{}",
+            std::process::id(),
+            hex_id(&l::random()?)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let result = (|| {
+            let path = root.join("archive");
+            let mut expected = vec![7; 6 * 1024 * 1024 + 1];
+            stable_private_file(&path, &expected)?;
+            stable_private_file(&path, &expected)?;
+            expected[0] = 8;
+            l::need(stable_private_file(&path, &expected).is_err())?;
+            expected[0] = 7;
+            l::need(stable_private_file(&path, &expected[..expected.len() - 1]).is_err())?;
+            expected.push(9);
+            l::need(stable_private_file(&path, &expected).is_err())?;
+            expected.pop();
+            stable_private_file(&path, &expected)?;
+
+            let link = root.join("linked-archive");
+            symlink(&path, &link).map_err(|_| Error::StorageUnavailable)?;
+            l::need(stable_private_file(&link, &expected).is_err())?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .map_err(|_| Error::StorageUnavailable)?;
+            l::need(stable_private_file(&path, &expected).is_err())
+        })();
+        // Only this newly created, synthetic fixture is disposable.
+        let cleanup = std::fs::remove_dir_all(&root).map_err(|_| Error::StorageUnavailable);
+        result.and(cleanup)
     }
 }
 
