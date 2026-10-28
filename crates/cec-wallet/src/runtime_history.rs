@@ -2,9 +2,9 @@
 //! server heights and cached bytes are DATA; only the pinned native observer
 //! and common CEC evaluator can authorize a completed replay.
 use cec_api::{
-    Code, Request,
+    Code, MAX_NATIVE_VALIDATORS, Request,
     checkpoints::{MAX_BLOCK, MAX_BODY as MAX_HTTP, MAX_COMMIT, Page},
-    http::post_checkpoints_blocking,
+    http::{post_blocking, post_checkpoints_blocking},
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -800,6 +800,179 @@ fn s23_snapshot_data_with_reconnect_wait(
     Ok(target)
 }
 
+// These fields select additional public DATA, not a validator authority. Opaque
+// non-native transport fixtures remain opaque; the native verifier rejects any
+// missing/malformed native header before completing replay.
+fn required_native_validators(block: &[u8], height: u64) -> Result<Option<u64>, HistoryError> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(block) else {
+        return Ok(None);
+    };
+    if !value["error"].is_null() {
+        return Err(HistoryError::Evidence);
+    }
+    // The maintained native source accepts both a bare Comet ResultBlock and
+    // its JSON-RPC envelope. This is the same DATA format distinction as the
+    // pinned helper, not a second history or checkpoint parser.
+    let result = value.get("result").unwrap_or(&value);
+    let Some(header) = result.pointer("/block/header") else {
+        return Ok(None);
+    };
+    if header["height"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        != Some(height)
+    {
+        return Err(HistoryError::Evidence);
+    }
+    let hash = |name| -> Result<[u8; 32], HistoryError> {
+        let encoded = header[name].as_str().ok_or(HistoryError::Evidence)?;
+        let mut hash = [0; 32];
+        hex::decode_to_slice(encoded, &mut hash).map_err(|_| HistoryError::Evidence)?;
+        Ok(hash)
+    };
+    if hash("validators_hash")? == hash("next_validators_hash")? {
+        Ok(None)
+    } else {
+        Ok(Some(height.checked_add(1).ok_or(HistoryError::Counter)?))
+    }
+}
+
+fn checked_validator_data(bytes: &[u8], height: u64) -> Result<(), HistoryError> {
+    if bytes.is_empty() || bytes.len() > MAX_NATIVE_VALIDATORS {
+        return Err(HistoryError::Evidence);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| HistoryError::Evidence)?;
+    let result = value.get("result").unwrap_or(&value);
+    if !value["error"].is_null()
+        || result["block_height"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            != Some(height)
+        || result["count"].as_str() != Some("1")
+        || result["total"].as_str() != Some("1")
+        || result["validators"].as_array().is_none_or(|v| v.len() != 1)
+    {
+        return Err(HistoryError::Evidence);
+    }
+    // The pinned observer owns exact original-key/address, bounded positive
+    // power, signed header hash and commit checks. Rust replay independently
+    // compares the result with committed staking current/next powers.
+    Ok(())
+}
+
+fn retained_cache(cache: &Path, name: &str, bound: usize) -> Result<Option<Vec<u8>>, HistoryError> {
+    let path = cache.join(name);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(HistoryError::Io),
+        Ok(_) => crate::secret_store::read_private(&path, bound)
+            .map(Some)
+            .map_err(|_| HistoryError::Evidence),
+    }
+}
+
+fn preserve_cached_pair(
+    cache: &Path,
+    height: u64,
+    block: &[u8],
+    commit: &[u8],
+    work: &mut HistoryWork,
+    budget: Option<&cec_ledger::page_store::PublicationBudget>,
+) -> Result<(), HistoryError> {
+    let names = [
+        format!("block-{height}.json"),
+        format!("commit-{height}.json"),
+    ];
+    let old = [
+        retained_cache(cache, &names[0], MAX_BLOCK)?,
+        retained_cache(cache, &names[1], MAX_COMMIT)?,
+    ];
+    for (retained, expected) in old.iter().zip([block, commit]) {
+        if retained.as_deref().is_some_and(|bytes| bytes != expected) {
+            return Err(HistoryError::Evidence);
+        }
+    }
+    if old.iter().all(Option::is_none) {
+        if let Some(budget) = budget {
+            return publish_pair(
+                cache,
+                (&names[0], block),
+                (&names[1], commit),
+                work,
+                budget,
+                height,
+            );
+        }
+    }
+    for ((retained, name), bytes) in old.iter().zip(&names).zip([block, commit]) {
+        if retained.is_none() {
+            publish(cache, name, bytes, work, budget, height)?;
+        }
+    }
+    Ok(())
+}
+
+fn complete_native_validators(
+    config: &HistoryConfig,
+    block: &[u8],
+    block_height: u64,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    work: &mut HistoryWork,
+    budget: Option<&cec_ledger::page_store::PublicationBudget>,
+) -> Result<(), HistoryError> {
+    let Some(height) = required_native_validators(block, block_height)? else {
+        return Ok(());
+    };
+    let name = format!("validators-{height}.json");
+    if let Some(bytes) = retained_cache(&config.cache, &name, MAX_NATIVE_VALIDATORS)? {
+        return checked_validator_data(&bytes, height);
+    }
+    if config.private_network.is_some() {
+        return Err(HistoryError::ApiRefused);
+    }
+    let mut retry = false;
+    let bytes = loop {
+        control(cancel, deadline)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(HistoryError::Deadline)?;
+        if retry {
+            add(&mut work.busy_read_retries, 1)?;
+        }
+        add(&mut work.requests_attempted, 1)?;
+        let response = post_blocking(
+            config.address,
+            &Request::GetNativeValidators { height },
+            MAX_NATIVE_VALIDATORS,
+            remaining.min(config.request_timeout),
+        )
+        .map_err(|code| record_transport_failure(code, deadline, Instant::now(), work))?;
+        control(cancel, deadline)?;
+        let code = match response.into_result() {
+            Ok(value) => {
+                let bytes = serde_json::to_vec(&value).map_err(|_| HistoryError::Evidence)?;
+                checked_validator_data(&bytes, height)?;
+                break bytes;
+            }
+            Err(code) => code,
+        };
+        work.last_api_error_code = Some(code as u16);
+        if code != Code::Busy {
+            return Err(HistoryError::ApiRefused);
+        }
+        add(&mut work.api_busy_responses, 1)?;
+        retry = true;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(HistoryError::Deadline)?;
+        std::thread::sleep(remaining.min(BUSY_READ_BACKOFF));
+    };
+    control(cancel, deadline)?;
+    publish(&config.cache, &name, &bytes, work, budget, height)
+}
+
 pub(crate) fn download_suffix_budgeted(
     config: &HistoryConfig,
     after: u64,
@@ -854,34 +1027,25 @@ pub(crate) fn download_suffix_budgeted(
             add(&mut work.block_bytes_downloaded, block.len() as u64)?;
             add(&mut work.commit_bytes_downloaded, commit.len() as u64)?;
             control(&cancel, deadline)?;
-            if let Some(budget) = budget.as_ref() {
-                publish_pair(
-                    &config.cache,
-                    (&format!("block-{next}.json"), &block),
-                    (&format!("commit-{next}.json"), &commit),
-                    &mut work,
-                    budget,
-                    next,
-                )?;
-            } else {
-                // Ordinary unbound publication retains its original behavior.
-                publish(
-                    &config.cache,
-                    &format!("block-{next}.json"),
-                    &block,
-                    &mut work,
-                    None,
-                    next,
-                )?;
-                publish(
-                    &config.cache,
-                    &format!("commit-{next}.json"),
-                    &commit,
-                    &mut work,
-                    None,
-                    next,
-                )?;
-            }
+            preserve_cached_pair(
+                &config.cache,
+                next,
+                block,
+                commit,
+                &mut work,
+                budget.as_ref(),
+            )?;
+            // This also backfills a missing export when this suffix's matching
+            // block/commit pair was already retained by an interrupted read.
+            complete_native_validators(
+                config,
+                block,
+                next,
+                &cancel,
+                deadline,
+                &mut work,
+                budget.as_ref(),
+            )?;
             control(&cancel, deadline)?;
             if next == end {
                 return Ok((end, observed_tip, owner));
@@ -905,6 +1069,239 @@ pub(crate) fn download_suffix_budgeted(
 mod inner_limit_tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    fn native_validators_block(height: u64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"result":{"block":{"header":{
+            "height": height.to_string(), "validators_hash": "11".repeat(32),
+            "next_validators_hash": "22".repeat(32)
+        }}}}))
+        .unwrap()
+    }
+    fn native_validators_value(height: u64) -> serde_json::Value {
+        // Structural carrier DATA only; the genuine archive case owns native
+        // signature, header-set hash and expected staking-power evidence.
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
+            "block_height":height.to_string(), "count":"1", "total":"1",
+            "validators":[{"pub_key":{"type":"tendermint/PubKeyEd25519","value":"data"},
+                "address":"data", "voting_power":"1", "proposer_priority":"0"}]
+        }})
+    }
+
+    #[test]
+    fn native_validators_requires_exact_transition_height_and_complete_data() {
+        let block = native_validators_block(241);
+        assert_eq!(required_native_validators(&block, 241), Ok(Some(242)));
+        let bare_block: serde_json::Value = serde_json::from_slice(&block).unwrap();
+        assert_eq!(
+            required_native_validators(&serde_json::to_vec(&bare_block["result"]).unwrap(), 241),
+            Ok(Some(242))
+        );
+        assert_eq!(
+            required_native_validators(&block, 240),
+            Err(HistoryError::Evidence)
+        );
+        let mut unchanged: serde_json::Value = serde_json::from_slice(&block).unwrap();
+        unchanged["result"]["block"]["header"]["next_validators_hash"] = "11".repeat(32).into();
+        assert_eq!(
+            required_native_validators(&serde_json::to_vec(&unchanged).unwrap(), 241),
+            Ok(None)
+        );
+        let good = native_validators_value(242);
+        assert!(checked_validator_data(&serde_json::to_vec(&good).unwrap(), 242).is_ok());
+        assert!(checked_validator_data(&serde_json::to_vec(&good["result"]).unwrap(), 242).is_ok());
+        assert_eq!(
+            checked_validator_data(&serde_json::to_vec(&good).unwrap(), 243),
+            Err(HistoryError::Evidence)
+        );
+        for field in ["count", "total", "block_height"] {
+            let mut changed = good.clone();
+            changed["result"][field] = "2".into();
+            assert_eq!(
+                checked_validator_data(&serde_json::to_vec(&changed).unwrap(), 242),
+                Err(HistoryError::Evidence)
+            );
+        }
+        let mut truncated = good;
+        truncated["result"]["validators"] = serde_json::json!([]);
+        assert_eq!(
+            checked_validator_data(&serde_json::to_vec(&truncated).unwrap(), 242),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(
+            checked_validator_data(&vec![b' '; MAX_NATIVE_VALIDATORS + 1], 242),
+            Err(HistoryError::Evidence)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "local-fault-tests")]
+    fn native_validators_backfills_retained_pair_under_existing_publication_budget() {
+        use cec_api::http::{ServerResponse, serve_blocking_for_local_fault};
+        use std::sync::atomic::AtomicUsize;
+        let cache = pair_cache();
+        let block = native_validators_block(1);
+        let commit = b"{}";
+        s23_test_cached(&cache, 1, &block, Some(commit));
+        let original = ["block-1.json", "commit-1.json"].map(|name| {
+            let metadata = fs::metadata(cache.join(name)).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let server = serve_blocking_for_local_fault(
+            "127.0.0.1:0".parse().unwrap(),
+            4096,
+            1,
+            move |request, _| {
+                let block = block.clone();
+                let seen = seen.clone();
+                async move {
+                    match request {
+                        Request::StreamCheckpoints {
+                            from_height: 1,
+                            limit: 1,
+                        } => {
+                            let mut page = s23_test_page(1, 1, 1);
+                            page.checkpoints[0].block = block.into();
+                            ServerResponse::Checkpoints {
+                                operation: cec_api::checkpoints::Operation::Stream {
+                                    from_height: 1,
+                                    limit: 1,
+                                },
+                                result: Ok(page),
+                            }
+                        }
+                        Request::GetNativeValidators { height: 2 } => {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            ServerResponse::Json(cec_api::Response::success(
+                                native_validators_value(2),
+                            ))
+                        }
+                        _ => ServerResponse::Json(cec_api::Response::error(Code::Malformed)),
+                    }
+                }
+            },
+        )
+        .unwrap();
+        let config = s23_test_config(server.address(), &cache);
+        let refuse: cec_ledger::page_store::PublicationBudget = Arc::new(|_, growth| {
+            assert_eq!(
+                (growth.files, growth.retained_files, growth.height),
+                (1, 1, Some(2))
+            );
+            Err(())
+        });
+        let failure = download_suffix_budgeted(
+            &config,
+            0,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(5),
+            Some(refuse),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure.error, HistoryError::Evidence);
+        assert_eq!(failure.work.files_written, 0);
+        assert!(!cache.join("validators-2.json").exists());
+        let result = download_suffix(
+            &config,
+            0,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (result.work.files_written, result.work.requests_attempted),
+            (1, 2)
+        );
+        drop(result);
+        for (name, identity) in ["block-1.json", "commit-1.json"].into_iter().zip(original) {
+            let metadata = fs::metadata(cache.join(name)).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), identity);
+        }
+        let result = download_suffix(
+            &config,
+            0,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (result.work.files_written, result.work.requests_attempted),
+            (0, 1)
+        );
+        drop(result);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(server);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn native_validators_retains_corrupt_cache_and_obeys_deadline() {
+        let cache = pair_cache();
+        let config = s23_test_config("127.0.0.1:1".parse().unwrap(), &cache);
+        let block = native_validators_block(1);
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            complete_native_validators(
+                &config,
+                &block,
+                1,
+                &AtomicBool::new(false),
+                Instant::now(),
+                &mut work,
+                None
+            ),
+            Err(HistoryError::Deadline)
+        );
+        assert_eq!(work.requests_attempted, 0);
+        publish(
+            &cache,
+            "validators-2.json",
+            b"retained corrupt data",
+            &mut work,
+            None,
+            2,
+        )
+        .unwrap();
+        let before = fs::metadata(cache.join("validators-2.json")).unwrap().ino();
+        assert_eq!(
+            complete_native_validators(
+                &config,
+                &block,
+                1,
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(1),
+                &mut work,
+                None
+            ),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(work.requests_attempted, 0);
+        assert_eq!(
+            fs::metadata(cache.join("validators-2.json")).unwrap().ino(),
+            before
+        );
+        assert_eq!(
+            fs::read(cache.join("validators-2.json")).unwrap(),
+            b"retained corrupt data"
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 1, b"new", b"commit", &mut work, None),
+            Ok(())
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 1, b"different", b"commit", &mut work, None),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(fs::read(cache.join("block-1.json")).unwrap(), b"new");
+        fs::remove_dir_all(cache).unwrap();
+    }
 
     fn s23_test_page(first: u64, count: u64, tip: u64) -> Page {
         // Shape-only DATA for bounded transport tests, never signed-history evidence.

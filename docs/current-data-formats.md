@@ -38,6 +38,21 @@ private signed operation identities, route/guard binding, SOCKS, parent deadline
 cancellation and transport ownership checks remain. Current metrics count
 checkpoint responses/body bytes and existing raw-file/publication work.
 
+The isolated, independently admitted single-validator I5 profile additionally
+accepts JSON `get_native_validators` with a positive `height` no later than its
+durable committed native head plus one. `data` contains the complete native
+JSON-RPC validator export; the carrier is bounded to 1 MiB and must contain the
+complete one-entry set for that exact height and original Ed25519 key. Other
+profiles and private history endpoints refuse this operation. Checkpoint framing
+is unchanged. The maintained wallet downloader fills missing
+`validators-(height+1).json` when a native header changes its next validator
+hash, including matching checkpoints retained from interrupted downloads.
+Existing conflicting or malformed cache data is retained and refused.
+These exports are public DATA: the pinned native verifier still checks original
+keys, bounded powers, signatures and the signed header hash, and CEC replay still
+checks the authenticated committed staking powers. A download or cache filename
+conveys no financial or history authority.
+
 The retained-history service accepts only its current v3 manifest, whose explicit
 file contract selects native Comet Result or RPC files and whose records bind
 exact lengths/hashes plus mandatory committed replay metadata. That manifest

@@ -3610,6 +3610,332 @@ mod dpos_i5_archive_scope_tests {
         assert!(before == after, "I5_DIAGNOSTIC_ORIGINAL_MARKERS_CHANGED");
         assert!(verified, "I5_DIAGNOSTIC_HISTORY_REFUSED");
     }
+
+    /// A distinct, one-shot corrected offline diagnostic. The fixture server
+    /// carries recorded public DATA through the maintained downloader; only the
+    /// original pinned native verifier and CEC replay authorize history.
+    #[cfg(feature = "local-fault-tests")]
+    #[test]
+    #[ignore = "one explicitly authorized corrected retained I5 history diagnostic"]
+    fn retained_i5_archive_history_diagnostic_02() {
+        use std::{
+            io::Write,
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        fn bytes(path: &Path, limit: usize) -> Zeroizing<Vec<u8>> {
+            assert!(path.is_absolute() && path.canonicalize().ok().as_deref() == Some(path));
+            Zeroizing::new(
+                crate::secret_store::read_private(path, limit)
+                    .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_PRIVATE_INPUT")),
+            )
+        }
+        fn pinned(
+            path: &Path,
+            length: Option<usize>,
+            limit: usize,
+            expected: &str,
+        ) -> Zeroizing<Vec<u8>> {
+            let raw = bytes(path, limit);
+            assert!(length.is_none_or(|length| raw.len() == length));
+            assert!(hex::encode(Sha256::digest(&*raw)) == expected);
+            raw
+        }
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+        );
+        let failed = root.join("recovery/r");
+        let preserved = [
+            failed.join("restored/keyring/current-head"),
+            failed.join("restored/keyring/identity.txt"),
+            failed.join("restored/keyring/pndr-restore-incomplete"),
+        ];
+        let fingerprints = || {
+            preserved
+                .each_ref()
+                .map(|path| hex::encode(Sha256::digest(&*bytes(path, 4096))))
+        };
+        let before = fingerprints();
+        assert!(
+            before
+                == [
+                    "5257ba706e1dbbe54896b3031347c10670dc182274d81651cda72f7b93a1ad5f",
+                    "839e9bab5622f57db0e082fff078a249f1d0ec646ce3af259b083f18c328baa3",
+                    "3f1530ce23ba3504eadc2291d9d52008d3450786bd98a5b07d1f8b8fd0d5888b",
+                ]
+        );
+        let worker = failed.join("archive-work/archive-owner-98b7c405b50f62ec3f4fb8cf7257f282");
+        let archive = worker.join("native.recovered");
+        let _archive = pinned(
+            &archive,
+            Some(941915),
+            941915,
+            "59b23cd70ade9817f66c487c64518a490038df3987b9bd9698a111a676594a63",
+        );
+        let descriptor = pinned(
+            &worker.join("descriptor.recovered"),
+            Some(1531),
+            DESCRIPTOR_CAP,
+            "d14f6d2466cd5dd67d6844a5399f7622fbfd3ffdcf11648045798bb44be03707",
+        );
+        let original = Original(
+            bytes(&failed.join("original-inputs/original"), 160)
+                .as_slice()
+                .try_into()
+                .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_ORIGINAL")),
+        );
+        let trust_raw = pinned(
+            &failed.join("original-inputs/history-trust"),
+            None,
+            262144,
+            "48d36fd94e9032169c6b1854d4d4d3ea24560c9f9c7dc1fc458ddab3403e4596",
+        );
+        let history =
+            crate::pndr_owner_restore::CurrentHistorySourceV2::decode(&trust_raw, &original.0)
+                .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_ORIGINAL_TRUST"));
+        let engine_path = root.join("native/engine-genesis.json");
+        let engine = pinned(
+            &engine_path,
+            None,
+            32 * 1024 * 1024,
+            "b96bd38ad9db2bb69eb9683db514e59125a397a87673234356de66ad5539a816",
+        );
+        let permit = pinned(
+            &root.join("native/pndr-local-authorization.json"),
+            None,
+            262144,
+            "29b3b325f3a3e9cb7ab16d7196976375cd52e9a51388fc6b43b37c3c39311735",
+        );
+        let authorization = history
+            .authorization()
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_ORIGINAL_PERMIT"));
+        assert!(authorization.as_slice() == permit.as_slice());
+        let trust = history
+            .initialization_trust()
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_INITIALIZATION_TRUST"));
+        let artifacts = Arc::new(
+            cec_nam::proof::Artifacts::derive()
+                .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_COMPILED_ARTIFACTS")),
+        );
+        assert!(artifacts.identity() == trust.genesis.proof);
+        let helper = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256/8daa621f74b2fb059ee1ab231bb5fa46c0919107fcff4c9c1f5120069fe19af6",
+        );
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        let genesis = cec_abci::genesis::ApplicationGenesis::load_dpos_i5_local_with_cancel(
+            helper,
+            &engine_path,
+            Sha256::digest(&*engine).into(),
+            original.0[32..64]
+                .try_into()
+                .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_CONFIG")),
+            artifacts,
+            &trust,
+            &authorization,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_ADMITTED_GENESIS"));
+        let scratch = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/dpos-i5-history-diagnostic-02",
+        );
+        assert!(
+            matches!(std::fs::symlink_metadata(scratch), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        );
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(scratch)
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_FRESH_SCRATCH"));
+        let recovered = import_joint(
+            &original,
+            &descriptor,
+            &archive,
+            &scratch.join("quarantine"),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_EXACT_ARCHIVE_IMPORT"));
+        let cache = scratch.join("history-cache");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&cache)
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_FRESH_CACHE"));
+        let reference = root.join("history");
+        let validators = pinned(
+            &reference.join("validators-242.json"),
+            None,
+            cec_api::MAX_NATIVE_VALIDATORS,
+            "186b5599c16c86ca49aff2ca7334021ea65be278e6b91c57a5431a2b12e483cf",
+        );
+        let validator_data: serde_json::Value = serde_json::from_slice(&validators)
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_VALIDATOR_REFERENCE"));
+        let served_validators = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_validators = served_validators.clone();
+        let server_requests = requests.clone();
+        let server_validator_data = validator_data.clone();
+        // Reference reads are bounded public carrier bytes. No response opens a
+        // wallet, chooses trust, submits work, or writes any original cache.
+        fn reference_bytes(path: &Path, cap: usize) -> cec_api::Result<Vec<u8>> {
+            if path.canonicalize().ok().as_deref() != Some(path) {
+                return Err(cec_api::Code::Malformed);
+            }
+            crate::secret_store::read_private(path, cap).map_err(|_| cec_api::Code::NotFound)
+        }
+        let server = cec_api::http::serve_blocking_for_local_fault(
+            "127.0.0.1:0".parse().unwrap(),
+            4096,
+            4,
+            move |request, authorization| {
+                use cec_api::{Code, Request, Response, checkpoints::*, http::ServerResponse};
+                let response = if authorization.is_some()
+                    || Instant::now() >= deadline
+                    || server_requests.fetch_add(1, Ordering::AcqRel) >= 295
+                {
+                    ServerResponse::Json(Response::error(Code::Malformed))
+                } else {
+                    match request {
+                        Request::StreamCheckpoints {
+                            from_height,
+                            limit: 1,
+                        } if (1..=294).contains(&from_height) => {
+                            let result = (|| {
+                                let block = reference_bytes(
+                                    &reference.join(format!("block-{from_height}.json")),
+                                    MAX_BLOCK,
+                                )?;
+                                let commit = reference_bytes(
+                                    &reference.join(format!("commit-{from_height}.json")),
+                                    MAX_COMMIT,
+                                )?;
+                                Ok(Page {
+                                    checkpoints: vec![Checkpoint {
+                                        height: from_height,
+                                        block: block.into(),
+                                        commit: commit.into(),
+                                        // Shape-only checkpoint DATA. The downloader
+                                        // does not use these fields as authority;
+                                        // native replay authenticates the actual
+                                        // signed block/commit and resulting ledger.
+                                        replay: Replay {
+                                            state_hash: [0; 32],
+                                            root: [0; 32],
+                                            tree_size: 0,
+                                            engine_block_hash: [0; 32],
+                                        },
+                                    }],
+                                    next_height: from_height + 1,
+                                    tip_height: 294,
+                                })
+                            })();
+                            ServerResponse::Checkpoints {
+                                operation: Operation::Stream {
+                                    from_height,
+                                    limit: 1,
+                                },
+                                result,
+                            }
+                        }
+                        Request::GetNativeValidators { height: 242 } => {
+                            server_validators.store(true, Ordering::Release);
+                            // Full original engine JSON wrapper, not a bare list.
+                            ServerResponse::Json(Response::success(server_validator_data.clone()))
+                        }
+                        _ => ServerResponse::Json(Response::error(Code::Malformed)),
+                    }
+                };
+                async move { response }
+            },
+        )
+        .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_REFERENCE_TRANSPORT"));
+        let config = crate::runtime_history::HistoryConfig {
+            address: server.address(),
+            private_network: None,
+            cache: cache.clone(),
+            request_timeout: Duration::from_secs(30),
+        };
+        let downloaded = crate::runtime_history::download_snapshot(
+            &config,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        );
+        // This RAII shutdown cancels and joins only this fixture's bounded
+        // connection tasks, including on downloader failure or unwinding.
+        drop(server);
+        let downloaded_tip = downloaded.as_ref().ok().copied();
+        let download_error = downloaded.as_ref().err().map(|failure| failure.error);
+        let validator_received = served_validators.load(Ordering::Acquire);
+        let cached_validator_matches = crate::secret_store::read_private(
+            &cache.join("validators-242.json"),
+            cec_api::MAX_NATIVE_VALIDATORS,
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .is_some_and(|value| value == validator_data);
+        let transport_complete = downloaded_tip == Some(294)
+            && validator_received
+            && cached_validator_matches
+            && requests.load(Ordering::Acquire) == 295;
+        let result = transport_complete.then(|| {
+            recovered.verify_history_classified(
+                &genesis,
+                &scratch.join("public-pages"),
+                helper,
+                &engine_path,
+                &cache,
+                Arc::new(AtomicBool::new(false)),
+                deadline,
+            )
+        });
+        let (verified, stage, class) = match result {
+            Some(Ok(bound)) => {
+                drop(bound);
+                (true, None, None)
+            }
+            Some(Err(failure)) => (
+                false,
+                failure.replay.as_ref().map(|failure| failure.stage_code()),
+                failure
+                    .replay
+                    .as_ref()
+                    .map(|failure| failure.source_class_code()),
+            ),
+            None => (false, None, None),
+        };
+        let after = fingerprints();
+        let record = serde_json::json!({
+            "history_verified": verified, "replay_stage": stage, "replay_class": class,
+            "downloaded_tip_data": downloaded_tip, "download_error": download_error,
+            "validator242_received": validator_received,
+            "validator242_data_matches_reference": cached_validator_matches,
+            "transport_requests": requests.load(Ordering::Acquire),
+            "checkpoint_replay_fields": "SHAPE_ONLY_DATA",
+            "original_marker_sha256_before": before, "original_marker_sha256_after": after,
+        });
+        let raw = serde_json::to_vec(&record).unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_RECORD"));
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(scratch.join("result.json"))
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_RESULT_FILE"));
+        output
+            .write_all(&raw)
+            .and_then(|()| output.sync_all())
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_RETAIN_RESULT"));
+        File::open(scratch)
+            .and_then(|directory| directory.sync_all())
+            .unwrap_or_else(|_| panic!("I5_DIAGNOSTIC_RESULT_DIRECTORY"));
+        eprintln!("I5_HISTORY_DIAGNOSTIC_02={record}");
+        assert!(before == after, "I5_DIAGNOSTIC_ORIGINAL_MARKERS_CHANGED");
+        assert!(transport_complete, "I5_DIAGNOSTIC_DOWNLOADER_REFUSED");
+        assert!(verified, "I5_DIAGNOSTIC_HISTORY_REFUSED");
+    }
 }
 
 #[cfg(all(test, feature = "pndr-send-candidate"))]
