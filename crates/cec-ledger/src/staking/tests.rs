@@ -361,6 +361,38 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
     // consume the actual entitlement, and append no ordinary native value.
     let crypto = crate::NativeCrypto::new();
     let entry = claim_receipt(&ledger, &e);
+    let candidate = {
+        let mut view = crate::state_view::MemoryView { ledger: &ledger };
+        let mut evaluator = crate::state_view::Evaluator::new(
+            &mut view,
+            ledger.descriptor(),
+            ledger.context(),
+        );
+        let bytes = evaluator.entry_payment(&entry).unwrap().to_vec();
+        let mut candidate = cec_nam::operation::Candidate::decode(&bytes).unwrap();
+        assert_eq!(
+            evaluator.validate_candidate(&crypto, &bytes).unwrap(),
+            candidate.identity().unwrap(),
+        );
+        assert!(
+            evaluator
+                .validate_candidate(&crypto, &bytes[..bytes.len() - 1])
+                .is_err()
+        );
+        candidate.body.root = scalar(99);
+        let cec_nam::operation::Kind::DposClaim { statement } = &mut candidate.body.kind else {
+            panic!("claim fixture");
+        };
+        let mut wrong_root = cec_nam::dpos::Statement::decode(statement).unwrap();
+        wrong_root.native_root = candidate.body.root;
+        *statement = wrong_root.encode().unwrap();
+        assert!(evaluator
+            .validate_candidate(&crypto, &candidate.encode().unwrap())
+            .is_err());
+        // A read-only bare verdict never fabricates the mandatory CEC receipt.
+        assert!(evaluator.validate_payment(&crypto, &bytes).is_err());
+        bytes
+    };
     let original_tree = ledger.tree_size();
     let context = crate::BlockContext {
         height: 1,
@@ -388,6 +420,16 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
     assert_eq!(prepared.tree_size(), original_tree);
     ledger.activate(&prepared).unwrap();
     assert!(ledger.staking().unwrap().check(&e.statement).is_err());
+    {
+        let mut view = crate::state_view::MemoryView { ledger: &ledger };
+        assert!(crate::state_view::Evaluator::new(
+            &mut view,
+            ledger.descriptor(),
+            ledger.context(),
+        )
+        .validate_candidate(&crypto, &candidate)
+        .is_err());
+    }
     let next_context = crate::BlockContext {
         height: 2,
         engine_hash: Some([33; 32]),

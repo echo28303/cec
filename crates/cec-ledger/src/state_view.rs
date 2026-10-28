@@ -422,6 +422,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         raw: &[u8],
     ) -> Result<VerifiedPayment> {
         let bytes = self.entry_payment(raw)?;
+        self.validate_candidate_inner(crypto, bytes)
+    }
+    /// Read-only eligibility for exact unframed candidate bytes. This verdict
+    /// cannot replace the receipt/qualification path that owns application.
+    pub fn validate_candidate(&mut self, crypto: &NativeCrypto, bytes: &[u8]) -> Result<Id> {
+        self.validate_candidate_inner(crypto, bytes)
+            .map(|payment| *payment.tx_id())
+    }
+    fn validate_candidate_inner(
+        &mut self,
+        crypto: &NativeCrypto,
+        bytes: &[u8],
+    ) -> Result<VerifiedPayment> {
         let payment = self.verify(crypto, bytes)?;
         if payment.kind() == PaymentKind::Recovery
             && (!self.descriptor.recovery_enabled() || self.descriptor.mode() != Mode::Cec)

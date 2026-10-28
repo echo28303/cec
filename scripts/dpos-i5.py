@@ -30,6 +30,7 @@ HEX = re.compile(r'[0-9a-f]{64}')
 # Appointed only after independent review of the clean wallet-only build.
 REVIEWED_WALLET_SELECTION_SHA256 = '6fba71dc3290afae04d4e6727bc079bf3584fe33223b736a57152eb1c52ee4a2'
 REVIEWED_WALLET_SELECTION02_SHA256 = 'c557085c3ec8a7f05804d5f6f58f2092c3ee2c9f405772f68d3c448a22ffe9de'
+REVIEWED_WALLET_SELECTION03_SHA256 = None
 _INITIAL_PROTECTION_CONTINUATION = object()
 _INITIAL_ADOPTION_CONTINUATION = object()
 _ADOPTION_RECONCILIATION_CONTINUATION = object()
@@ -451,20 +452,46 @@ class Journey:
             'transaction': ORIGINAL_ADOPTION_TX, 'authenticated_height': observed['height'],
             'included': payment is not None, 'payment': payment})
         if payment is None:
-            # wallet02 audits retained locks/identity, but has no read-only
-            # genuine-proof/current-ledger candidate eligibility command.
-            # Do not consume/send the corrected allowance without that surface.
-            raise Refused('RETAINED_CANDIDATE_CURRENT_ELIGIBILITY_SURFACE_REQUIRED')
-        need(payment['transaction'] == ORIGINAL_ADOPTION_TX and payment['ordinary_transfer'] is False
-             and payment['fee'] == 0 and payment['nullifiers'] == [] and payment['outputs'] == [],
-             'AUTHENTICATED_EXACT_ADOPTION_INCLUSION')
-        self.until(self.height, lambda height: height >= payment['height']+1, 'ORIGINAL_ADOPTION_NATIVE_FOLLOW_ON')
+            checked = self.owner(config, {'op': 'check', 'plan': ORIGINAL_ADOPTION_PLAN})
+            need(set(checked) == {'plan', 'transaction', 'candidate_sha256', 'height', 'eligible'}
+                 and checked['plan'] == ORIGINAL_ADOPTION_PLAN and checked['transaction'] == ORIGINAL_ADOPTION_TX
+                 and type(checked['candidate_sha256']) is str and HEX.fullmatch(checked['candidate_sha256'])
+                 and checked['eligible'] is True and type(checked['height']) is int
+                 and observed['height'] <= checked['height'] <= 4096, 'ORIGINAL_CANDIDATE_CURRENT_ELIGIBILITY')
+            with self.run.lock():
+                # No-overwrite creation plus file/directory fsync consumes the
+                # one allowance before the submit process can produce HTTP effects.
+                save(ROOT/'adoption-corrected-send-01.json', {
+                    'schema': 'cec-dpos-i5-original-candidate-corrected-send-v1',
+                    'plan': ORIGINAL_ADOPTION_PLAN, 'transaction': ORIGINAL_ADOPTION_TX,
+                    'candidate_sha256': checked['candidate_sha256'], 'checked_height': checked['height'],
+                    'check_result_sha256': hashlib.sha256(encoded(checked)).hexdigest(),
+                    'original_submission_capture_sha256': '7238d29b99e105a036346ba5b33f785a15fb2fd3dad1396200b67ef7c8650c75',
+                    'original_send_attempts': 1, 'corrected_send_allowance_consumed': 1,
+                    'maximum_corrected_sends': 1, 'automatic_retry_authorized': False})
+                submitted = self.owner(config, {'op': 'submit', 'plan': ORIGINAL_ADOPTION_PLAN})
+            need(submitted['plan'] == ORIGINAL_ADOPTION_PLAN and submitted['transaction'] == ORIGINAL_ADOPTION_TX
+                 and submitted['candidate_sha256'] == checked['candidate_sha256'], 'BYTE_IDENTICAL_ORIGINAL_CANDIDATE_DISPATCH')
+            hint = self.until(lambda: self.api('get_payment_status', tx_id_hex=ORIGINAL_ADOPTION_TX),
+                lambda row: row.get('status') == 'CHECKPOINTED', 'CORRECTED_ORIGINAL_ADOPTION_INCLUSION_HINT')
+            included_height = hint['checkpoint_height']
+        else:
+            need(payment['transaction'] == ORIGINAL_ADOPTION_TX and payment['ordinary_transfer'] is False
+                 and payment['fee'] == 0 and payment['nullifiers'] == [] and payment['outputs'] == [],
+                 'AUTHENTICATED_EXACT_ADOPTION_INCLUSION')
+            included_height = payment['height']
+        self.until(self.height, lambda height: height >= included_height+1, 'ORIGINAL_ADOPTION_NATIVE_FOLLOW_ON')
         self.owner(config, {'op': 'sync', 'height': self.current()})
         confirmed = self.owner(config, {'op': 'confirm', 'plan': ORIGINAL_ADOPTION_PLAN})
-        need(confirmed['transaction'] == ORIGINAL_ADOPTION_TX and confirmed['height'] == payment['height'],
+        need(confirmed['plan'] == ORIGINAL_ADOPTION_PLAN and confirmed['transaction'] == ORIGINAL_ADOPTION_TX
+             and confirmed['height'] == included_height,
              'AUTHENTICATED_ORIGINAL_ADOPTION_CONFIRMATION')
+        save(ROOT/'adoption-reconciliation-confirmed-01.json', {
+            'schema': 'cec-dpos-i5-original-adoption-confirmed-v1', 'plan': ORIGINAL_ADOPTION_PLAN,
+            'transaction': ORIGINAL_ADOPTION_TX, 'height': confirmed['height'],
+            'original_send_attempts': 1, 'corrected_send_attempts': int(payment is None)})
         return {'planned': planned, 'transaction': ORIGINAL_ADOPTION_TX,
-                'height': payment['height'], 'confirmed': confirmed}
+                'height': confirmed['height'], 'confirmed': confirmed}
 
     def execute(self, *, _resume=None):
         need(_resume is None or _resume is _INITIAL_PROTECTION_CONTINUATION or _resume is _INITIAL_ADOPTION_CONTINUATION
@@ -812,33 +839,43 @@ def continue_repaired_node(args):
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-node-repair-02.json')
 
 
-def _select_repaired_wallet(roles, selection_number, *, _installed=False):
-    """Only the two fixed reviewed wallet selections; original roles remain."""
-    need(type(selection_number) is int and selection_number in (1, 2), 'EXACT_ORIGINAL_WALLET_SELECTION')
-    need(_installed is False or (_installed is True and selection_number == 2), 'EXACT_RETAINED_WALLET02_ONLY')
+def _select_repaired_wallet(roles, selection_number):
+    """Only the three fixed reviewed wallet selections; original roles remain."""
+    need(type(selection_number) is int and selection_number in (1, 2, 3), 'EXACT_ORIGINAL_WALLET_SELECTION')
     if selection_number == 1:
         pin = REVIEWED_WALLET_SELECTION_SHA256
         prior_outcome = 'execution-outcome-node-repair-02.json'
         prior_outcome_sha = 'cc0252dfc8114356c5f0e272bc2cb39b0f6385472a6451af29c43b46a9ea64ab'
         ancestor = '0a6c2838bdfc99769f28c9a1289f91cffcdcd4cb'
-    else:
+    elif selection_number == 2:
         pin = REVIEWED_WALLET_SELECTION02_SHA256
         prior_outcome = 'execution-outcome-protection-repair-01.json'
         prior_outcome_sha = 'e8f84fb3e72b393cea1aa269f33b80a832eba6837e1b6aa3aa698ec427a1b21d'
         ancestor = '143a6cd504baaeb732ed4b90e3d7134ea05c6c39'
+    else:
+        pin = REVIEWED_WALLET_SELECTION03_SHA256
+        prior_outcome = 'execution-outcome-adoption-repair-01.json'
+        prior_outcome_sha = '47579fb9aae6589a29a3e8fd0ab15a8b4f380dcceeb7b3a482616c3c1096665e'
+        ancestor = 'c2e59742010648d87b25302b7a3ade2e5a459662'
     need(type(pin) is str and HEX.fullmatch(pin), 'REVIEWED_PROTECTION_WALLET_PIN_REQUIRED')
-    selected = read_json(ROOT/'wallet-repair-selection-02.json' if _installed else CHECKOUT/'.local'/f'dpos-i5-wallet-selection-{selection_number:02}.json')
+    selected = read_json(CHECKOUT/'.local'/f'dpos-i5-wallet-selection-{selection_number:02}.json')
     fields = {'schema', 'run_id', 'original_runtime_build', 'original_worker_build',
               'original_runtime_sha256', 'node_selection_sha256', 'prior_outcome_sha256',
               'source_revision', 'source_tree', 'source_expected', 'wallet_build_id',
               'wallet_sha256', 'wallet_bytes', 'features'}
-    if selection_number == 2:
+    if selection_number in (2, 3):
         fields.add('predecessor_selection_sha256')
-        need(retained_sha(ROOT/'wallet-repair-selection-01.json') == REVIEWED_WALLET_SELECTION_SHA256,
+        previous_pin = REVIEWED_WALLET_SELECTION_SHA256 if selection_number == 2 else REVIEWED_WALLET_SELECTION02_SHA256
+        need(retained_sha(ROOT/f'wallet-repair-selection-{selection_number-1:02}.json') == previous_pin,
              'EXACT_INSTALLED_PREDECESSOR_WALLET_SELECTION')
-        previous = read_json(ROOT/'wallet-repair-selection-01.json')
-        need(selected.get('predecessor_selection_sha256') == REVIEWED_WALLET_SELECTION_SHA256
+        previous = read_json(ROOT/f'wallet-repair-selection-{selection_number-1:02}.json')
+        need(selected.get('predecessor_selection_sha256') == previous_pin
              and selected.get('wallet_sha256') != previous['wallet_sha256'], 'EXACT_WALLET_SELECTION_PREDECESSOR')
+    expected_node_selection = 'a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113'
+    if selection_number == 3:
+        expected_node_selection = '6c497f0a364556c6b996e15d42901a352fb269379535dcd6d1deb259e8730075'
+        need(retained_sha(CHECKOUT/'.local/dpos-i5-node-selection-03.json') == expected_node_selection,
+             'EXACT_REVIEWED_NODE03_FOR_CURRENT_WALLET')
     need(set(selected) == fields and hashlib.sha256(encoded(selected)).hexdigest() == pin,
          'EXACT_REVIEWED_PROTECTION_WALLET_SELECTION')
     need(selected['schema'] == 'cec-dpos-i5-wallet-repair-selection-v1'
@@ -846,7 +883,8 @@ def _select_repaired_wallet(roles, selection_number, *, _installed=False):
          and selected['original_runtime_build'] == '326215e1cce04d2f62cb3dc2f229f89da94de2c0a6e539c378891f0c49506f3d'
          and selected['original_worker_build'] == '27598a481e24924876dd5feaf0cecd3d54b0589a601171dd59cfbc184c1bc3cb'
          and selected['original_runtime_sha256'] == retained_sha(ROOT/'runtime.json') == '0f4ce18f2a048134a2c442cb1593c51a80c3e169568fe11c7b011971c7e56fe6'
-         and selected['node_selection_sha256'] == retained_sha(ROOT/'native/node-repair-selection-02.json') == 'a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113'
+         and retained_sha(ROOT/'native/node-repair-selection-02.json') == 'a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113'
+         and selected['node_selection_sha256'] == expected_node_selection
          and selected['prior_outcome_sha256'] == retained_sha(ROOT/prior_outcome) == prior_outcome_sha
          and selected['features'] == ['pndr-local-network-candidate']
          and all(type(selected[name]) is str and HEX.fullmatch(selected[name]) for name in ('wallet_build_id', 'wallet_sha256'))
@@ -855,8 +893,10 @@ def _select_repaired_wallet(roles, selection_number, *, _installed=False):
          and all(type(selected[name]) is str and re.fullmatch('[0-9a-f]{40}', selected[name]) for name in ('source_revision', 'source_tree')),
          'PROTECTION_WALLET_ORIGINAL_CONTEXT')
     source_paths = {'Cargo.lock', 'crates/cec-wallet/src/pndr_send_protection.rs', 'crates/cec-wallet/src/dpos_i5_journey.rs'}
-    if selection_number == 2:
+    if selection_number in (2, 3):
         source_paths.add('crates/cec-wallet/src/dpos_owner.rs')
+    if selection_number == 3:
+        source_paths.update(('crates/cec-abci/src/incremental.rs', 'crates/cec-ledger/src/state_view.rs'))
     need(type(selected['source_expected']) is dict and set(selected['source_expected']) == source_paths
          and all(type(value) is str and HEX.fullmatch(value) for value in selected['source_expected'].values())
          and selected['source_expected']['Cargo.lock'] == '965cc830c78e2101b7c34881da4ad1666f9eb3705153e3ded10c49ecd3e27323',
@@ -881,8 +921,7 @@ def _select_repaired_wallet(roles, selection_number, *, _installed=False):
         raw = subprocess.run(['git', 'show', selected['source_revision']+':'+path], cwd=CHECKOUT,
                              check=True, capture_output=True, timeout=15).stdout
         need(hashlib.sha256(raw).hexdigest() == selected['source_expected'][path], 'PROTECTION_WALLET_COMMITTED_SOURCE')
-    if not _installed:
-        save(ROOT/f'wallet-repair-selection-{selection_number:02}.json', selected)
+    save(ROOT/f'wallet-repair-selection-{selection_number:02}.json', selected)
     current_roles = {**roles, 'wallet': {'path': str(store.object(selected['wallet_sha256'])),
                                       'sha256_hex': selected['wallet_sha256']}}
     return current_roles
@@ -896,8 +935,8 @@ def select_adoption_wallet(roles):
     return _select_repaired_wallet(roles, 2)
 
 
-def reopen_adoption_wallet(roles):
-    return _select_repaired_wallet(roles, 2, _installed=True)
+def select_reconciliation_wallet(roles):
+    return _select_repaired_wallet(roles, 3)
 
 
 def _original_identity_authority_paths():
@@ -1140,6 +1179,7 @@ def require_original_adoption_unknown(roles):
          'ORIGINAL_KITS_AND_PRIVATE_AUTHORITIES_RETAINED')
     for name in ('result.json', 'recovery', 'offline-owner', 'original-owner-offline.json', 'guarded-interruption.json',
                  'restore-result.json', 'adoption-reconciliation-01.json', 'adoption-corrected-send-01.json',
+                 'adoption-reconciliation-confirmed-01.json', 'wallet-repair-selection-03.json',
                  'execution-outcome-adoption-reconciliation-01.json'):
         need(not os.path.lexists(ROOT/name), 'NO_ADDITIONAL_ORIGINAL_CLAIM_EFFECTS_OR_RETRY')
     provider = read_json(ROOT/'captures/providers-adoption-repair-01/process.json')
@@ -1152,7 +1192,7 @@ def require_original_adoption_unknown(roles):
 def continue_adoption_reconciliation(args):
     roles = retained_runtime_roles(args)
     require_original_adoption_unknown(roles)
-    roles = reopen_adoption_wallet(roles)
+    roles = select_reconciliation_wallet(roles)
     selection = read_json(CHECKOUT/'.local/dpos-i5-node-selection-03.json')
     capture = Capture()
     capture.ordinal = 16

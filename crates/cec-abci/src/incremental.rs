@@ -308,6 +308,16 @@ impl VerifiedIncremental {
         self.check_current()?;
         Ok(state)
     }
+    /// Recheck exact retained candidate bytes against this protected selection.
+    /// The identity is a read-only verdict, never an application capability.
+    pub fn validate_retained_payment(&mut self, bytes: &[u8]) -> Result<Id, ReplayError> {
+        self.read(|ledger| {
+            let descriptor = ledger.network_descriptor().clone();
+            let context = ledger.context();
+            cec_ledger::state_view::Evaluator::new(ledger, &descriptor, context)
+                .validate_candidate(&cec_crypto::NativeCrypto::new(), bytes)
+        })
+    }
     pub fn context(&self) -> Context {
         self.ledger.context()
     }

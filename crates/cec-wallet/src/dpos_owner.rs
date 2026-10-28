@@ -11,6 +11,7 @@ use cec_nam::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 pub const RUN_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01";
 #[derive(Deserialize)]
@@ -24,6 +25,7 @@ pub enum Command {
     Redeem { claim: String },
     Merge { left: String, right: String },
     Prove { plan: String },
+    Check { plan: String },
     Submit { plan: String },
     Confirm { plan: String },
     Sync { height: u64 },
@@ -125,6 +127,12 @@ impl CurrentWallet {
             Command::Prove { plan } => {
                 let tx = self.dpos_prove(id(&plan)?)?;
                 Ok(json!({"plan":plan,"transaction":hex::encode(tx)}))
+            }
+            Command::Check { plan } => {
+                let (tx, bytes) = self.dpos_checked_candidate(id(&plan)?)?;
+                Ok(json!({"plan":plan,"transaction":hex::encode(tx),
+                    "candidate_sha256":hex::encode(Sha256::digest(&bytes)),
+                    "height":self.view.height(),"eligible":true}))
             }
             Command::Submit { plan } => self.dpos_submit(id(&plan)?),
             Command::Confirm { plan } => self.dpos_confirm(id(&plan)?),
@@ -315,7 +323,8 @@ impl CurrentWallet {
         self.wallet.refresh_view(&mut self.view)?;
         candidate.identity().map_err(|_| WalletError::Artifact)
     }
-    fn dpos_submit(&mut self, id: Id) -> Result<Value> {
+    fn dpos_checked_candidate(&mut self, id: Id) -> Result<(Id, Vec<u8>)> {
+        let plan = self.wallet.store.dpos_plan(&id)?;
         let retained = self
             .wallet
             .store
@@ -323,6 +332,26 @@ impl CurrentWallet {
             .ok_or(WalletError::RecoveryGuarded)?;
         let bytes = cec_api::decode(&retained.bytes, cec_nam::operation::MAX_CANDIDATE)
             .map_err(|_| WalletError::Artifact)?;
+        let candidate = Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
+        let statement = checked(plan.public()?.encode())?;
+        if candidate.identity().map_err(|_| WalletError::Artifact)? != retained.id
+            || candidate.body.root.bytes() != plan.native_root
+            || !matches!(&candidate.body.kind, Kind::DposClaim { statement: bytes } if *bytes == statement)
+            || self
+                .view
+                .validate_retained_payment(&bytes)
+                .map_err(|_| WalletError::History)?
+                != retained.id
+        {
+            return Err(WalletError::History);
+        }
+        Ok((retained.id, bytes))
+    }
+    fn dpos_submit(&mut self, id: Id) -> Result<Value> {
+        // Check and Submit both start behind dpos_gate's original admission,
+        // private plan/lock audit and current protected selection. Submit checks
+        // the same retained bytes again immediately before its existing guard.
+        let (tx, bytes) = self.dpos_checked_candidate(id)?;
         let head = self.wallet.store.joint_head()?;
         let authority = head
             .publication_authority()
@@ -354,7 +383,8 @@ impl CurrentWallet {
         .into_result()
         .map_err(|_| WalletError::History)?;
         Ok(
-            json!({"plan":hex::encode(id),"transaction":hex::encode(retained.id),"submission":response}),
+            json!({"plan":hex::encode(id),"transaction":hex::encode(tx),
+                "candidate_sha256":hex::encode(Sha256::digest(&bytes)),"submission":response}),
         )
     }
     fn dpos_confirm(&mut self, id: Id) -> Result<Value> {
