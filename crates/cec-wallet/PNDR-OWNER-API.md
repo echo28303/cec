@@ -86,6 +86,14 @@ observations still fail closed. A peer's hard refusal takes precedence over
 transport unavailability. Fresh state and release checks remain required after
 the job completes; this deferral creates no new deadline or payment authority.
 
+S28 publication and final ESCAPE each allow 600 seconds for the complete finite
+handler/reply workload. ESCAPE still repeats the fresh coverage and writer checks;
+it does not reuse a protection verdict as permission. The whole allowance must
+fit the original caller deadline before dispatch, including each actual-write
+guard. Other S28 operations retain 120 seconds. This changes no absolute parent,
+HTTP I/O allowance, signed policy, service lifetime, quota or unknown-decision
+handling; missing replies retain possible exposure and the original reservations.
+
 S28 protection evidence retains every physical catalog association, including
 separate object IDs for identical ciphertext, within the selected capacity and
 response-byte limits. The recipient obligation still permits only its exact

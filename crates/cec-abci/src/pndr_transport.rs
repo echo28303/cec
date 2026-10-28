@@ -98,12 +98,13 @@ fn remaining(deadline: Instant) -> std::io::Result<Duration> {
 }
 
 fn s28_request_budget(op: u8) -> Duration {
-    // Publication has the same complete finite workload under a history scope.
+    // Publication and ESCAPE's fresh complete coverage check have the same
+    // finite workload under a history/release scope.
     // A scope may restrict admission; it must not silently replace this reply
     // budget with a shorter watchdog. admitted_deadline still requires the
     // whole operation to fit the original parent before any dispatch.
     // This extends no parent, service lifetime or financial validity.
-    Duration::from_secs(if op == 3 { 600 } else { 120 })
+    Duration::from_secs(if matches!(op, 3 | 17) { 600 } else { 120 })
 }
 
 fn admitted_deadline(budget: Duration) -> Result<Instant> {
@@ -1279,49 +1280,48 @@ mod tests {
         }
     }
     #[test]
-    fn s28_publication_budget_requires_full_fit_in_original_parent() {
+    fn s28_full_workload_budgets_require_full_fit_in_original_parent() {
         assert!(current_request_deadline().is_none());
-        let budget = s28_request_budget(3);
-        assert_eq!(budget, Duration::from_secs(600));
         for op in 0..=u8::MAX {
-            if op != 3 {
+            if !matches!(op, 3 | 17) {
                 assert_eq!(s28_request_budget(op), Duration::from_secs(120));
             }
         }
-        let now = Instant::now();
-        {
-            let _short = request_deadline_scope(now + Duration::from_secs(119));
-            assert_eq!(s28_request_budget(3), budget);
-            assert_eq!(
-                admitted_deadline(s28_request_budget(3)),
-                Err(Error::Unavailable)
-            );
+        for op in [3, 17] {
+            let budget = s28_request_budget(op);
+            assert_eq!(budget, Duration::from_secs(600));
+            let now = Instant::now();
+            {
+                let _short = request_deadline_scope(now + Duration::from_secs(119));
+                assert_eq!(
+                    admitted_deadline(s28_request_budget(op)),
+                    Err(Error::Unavailable)
+                );
+            }
+            {
+                let _parent = request_deadline_scope(now + Duration::from_secs(121));
+                assert_eq!(
+                    admitted_deadline(s28_request_budget(op)),
+                    Err(Error::Unavailable)
+                );
+                assert!(admitted_deadline(s28_request_budget(24)).is_ok());
+            }
+            {
+                let parent = now + Duration::from_secs(601);
+                let _parent = request_deadline_scope(parent);
+                assert!(admitted_deadline(s28_request_budget(op)).unwrap() <= parent);
+                let short = now + Duration::from_secs(119);
+                let _short = request_deadline_scope(short);
+                let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
+                assert_eq!(current_request_deadline(), Some(short));
+                assert_eq!(
+                    admitted_deadline(s28_request_budget(op)),
+                    Err(Error::Unavailable)
+                );
+            }
+            assert!(current_request_deadline().is_none());
+            assert_eq!(s28_request_budget(op), budget);
         }
-        {
-            let _parent = request_deadline_scope(now + Duration::from_secs(121));
-            assert_eq!(s28_request_budget(3), budget);
-            assert_eq!(
-                admitted_deadline(s28_request_budget(3)),
-                Err(Error::Unavailable)
-            );
-            assert!(admitted_deadline(s28_request_budget(24)).is_ok());
-        }
-        {
-            let parent = now + Duration::from_secs(601);
-            let _parent = request_deadline_scope(parent);
-            assert_eq!(s28_request_budget(3), budget);
-            assert!(admitted_deadline(s28_request_budget(3)).unwrap() <= parent);
-            let short = now + Duration::from_secs(119);
-            let _short = request_deadline_scope(short);
-            let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
-            assert_eq!(current_request_deadline(), Some(short));
-            assert_eq!(
-                admitted_deadline(s28_request_budget(3)),
-                Err(Error::Unavailable)
-            );
-        }
-        assert!(current_request_deadline().is_none());
-        assert_eq!(s28_request_budget(3), budget);
     }
     #[test]
     fn s23_retained_financial_budget_is_exact_and_requires_full_parent() {
