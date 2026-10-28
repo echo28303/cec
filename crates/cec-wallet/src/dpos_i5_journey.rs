@@ -278,7 +278,18 @@ impl Journey {
                 )?),
             };
             let trust = owner.join("history-trust");
-            save(&trust, &source)?;
+            let original_trust = ck(serde_json::to_vec(&source), "I5_ORIGINAL_TRUST")?;
+            match std::fs::symlink_metadata(&trust) {
+                Ok(_) => need(
+                    ck(setup::read(&trust, 262144), "I5_RETAINED_TRUST")?.as_slice()
+                        == original_trust.as_slice(),
+                    "I5_ORIGINAL_TRUST_CHANGED",
+                )?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ck(setup::write_new(&trust, &original_trust), "I5_ORIGINAL_TRUST_WRITE")?;
+                }
+                Err(_) => return Err("I5_ORIGINAL_TRUST_METADATA".into()),
+            }
             let services: ServiceSettings = ck(
                 serde_json::from_value(self.settings(n, false, false, true)?),
                 "I5_SETUP_SERVICES",

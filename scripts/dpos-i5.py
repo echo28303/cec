@@ -27,6 +27,9 @@ RUNTIME_ROLES = frozenset(('engine', 'helper', 'engine_guard', 'generator', 'nod
                            'wallet', 'driver', 'artifact_helper'))
 MAX_JSON = 4 * 1024 * 1024
 HEX = re.compile(r'[0-9a-f]{64}')
+# Appointed only after independent review of the clean wallet-only build.
+REVIEWED_WALLET_SELECTION_SHA256 = None
+_INITIAL_PROTECTION_CONTINUATION = object()
 
 
 class Refused(ValueError):
@@ -55,6 +58,32 @@ def read_json(path):
             value[key] = item
         return value
     return json.loads(path.read_bytes(), object_pairs_hook=pairs)
+
+
+def retained_sha(path):
+    path = Path(path)
+    info = path.lstat()
+    need(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode)
+         and info.st_uid == os.getuid() and 0 < info.st_size <= MAX_JSON,
+         'RETAINED_FILE_REQUIRED')
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def retained_clock():
+    need(retained_sha(ROOT/'service-origin.json') == '842a939203efbc10f90878d13fc74d8c7167213775ec450926fa7dca8889f568',
+         'ORIGINAL_SERVICE_ORIGIN_REQUIRED')
+    origin = read_json(ROOT/'service-origin.json')
+    need(origin == {'unix_seconds': 1793209284, 'source': 'actual system UTC seconds'},
+         'ORIGINAL_SERVICE_CLOCK_CONTEXT')
+    path = ROOT/'clock'
+    need(path.is_file() and not path.is_symlink() and path.stat().st_size == 8,
+         'ORIGINAL_SERVICE_CLOCK_REQUIRED')
+    previous = int.from_bytes(path.read_bytes(), 'big')
+    now = int(time.time())
+    need(1793209320 <= previous <= now < origin['unix_seconds']+604800-1,
+         'ORIGINAL_SERVICE_CLOCK_OR_FUNDING_HORIZON')
+    need(not os.path.lexists(ROOT/'clock-next'), 'UNCERTAIN_ORIGINAL_CLOCK_UPDATE')
+    return previous
 
 
 def windows(scale):
@@ -326,26 +355,35 @@ class Journey:
             result = self.owner(config, {'op': 'confirm', 'plan': planned['plan']})
         return {'planned': planned, 'transaction': transaction, 'height': height, 'confirmed': result}
 
-    def clock(self):
-        origin = int(time.time())
-        save(ROOT/'service-origin.json', {'unix_seconds': origin, 'source': 'actual system UTC seconds'})
-        put(ROOT/'clock', origin.to_bytes(8, 'big'))
+    def clock(self, *, resume=False):
+        if resume:
+            origin = retained_clock()
+        else:
+            origin = int(time.time())
+            save(ROOT/'service-origin.json', {'unix_seconds': origin, 'source': 'actual system UTC seconds'})
+            put(ROOT/'clock', origin.to_bytes(8, 'big'))
+        def advance(previous):
+            now = int(time.time())
+            need(now >= previous, 'REAL_CLOCK_REWIND')
+            if resume:
+                need(now < 1793209284+604800-1, 'ORIGINAL_SERVICE_FUNDING_EXPIRED')
+            temporary = ROOT/'clock-next'
+            put(temporary, now.to_bytes(8, 'big'))
+            os.replace(temporary, ROOT/'clock')
+            return now
+        if resume:
+            origin = advance(origin)
         def tick():
             previous = origin
             try:
                 while not self.stop_clock.wait(.25):
-                    now = int(time.time())
-                    need(now >= previous, 'REAL_CLOCK_REWIND')
-                    previous = now
-                    temporary = ROOT/'clock-next'
-                    put(temporary, now.to_bytes(8, 'big'))
-                    os.replace(temporary, ROOT/'clock')
+                    previous = advance(previous)
             except BaseException:
                 self.clock_error = True
         self.clock_thread = threading.Thread(target=tick, daemon=True)
         self.clock_thread.start()
 
-    def providers(self):
+    def providers(self, *, resume=False):
         def blob(path):
             raw = os.fsencode(path)
             return len(raw).to_bytes(4, 'big')+raw
@@ -357,8 +395,13 @@ class Journey:
             owner = ROOT/'w'/name
             for path in [owner/'original', owner/'recovery-backend', owner/'receive-key.cipher', owner/'change-key.cipher']:
                 raw += blob(path)
-        put(ROOT/'provider-plan', raw)
-        self.provider = self.capture.spawn('providers', [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
+        if resume:
+            need((ROOT/'provider-plan').read_bytes() == (ROOT/'provider-setup-plan').read_bytes() == raw,
+                 'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
+        else:
+            put(ROOT/'provider-plan', raw)
+        label = 'providers-protection-repair-01' if resume else 'providers'
+        self.provider = self.capture.spawn(label, [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
                    bool, 'AUTHENTICATED_PROVIDER_STARTUP', 900)
 
@@ -387,12 +430,16 @@ class Journey:
         save(ROOT/'original-owner-offline.json', {'status': 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE',
              'preserved_inodes': records, 'restoration_receives_cold_path': False})
 
-    def execute(self):
+    def execute(self, *, _resume_initial_protection=None):
+        need(_resume_initial_protection is None or _resume_initial_protection is _INITIAL_PROTECTION_CONTINUATION,
+             'EXACT_INITIAL_PROTECTION_CONTINUATION_ONLY')
+        resume = _resume_initial_protection is _INITIAL_PROTECTION_CONTINUATION
         self.run.start()
         self.until(self.height, lambda height: height >= 2, 'INITIAL_NATIVE_HISTORY')
-        self.clock()
-        self.phase('create')
-        self.providers()
+        self.clock(resume=resume)
+        if not resume:
+            self.phase('create')
+        self.providers(resume=resume)
         self.phase('protect')
         self.phase('contacts')
         height = self.current()
@@ -720,10 +767,162 @@ def continue_repaired_node(args):
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-node-repair-02.json')
 
 
+def select_protection_wallet(roles):
+    """One independently reviewed wallet role; all original role bindings remain."""
+    pin = REVIEWED_WALLET_SELECTION_SHA256
+    need(type(pin) is str and HEX.fullmatch(pin), 'REVIEWED_PROTECTION_WALLET_PIN_REQUIRED')
+    selected = read_json(CHECKOUT/'.local/dpos-i5-wallet-selection-01.json')
+    fields = {'schema', 'run_id', 'original_runtime_build', 'original_worker_build',
+              'original_runtime_sha256', 'node_selection_sha256', 'prior_outcome_sha256',
+              'source_revision', 'source_tree', 'source_expected', 'wallet_build_id',
+              'wallet_sha256', 'wallet_bytes', 'features'}
+    need(set(selected) == fields and hashlib.sha256(encoded(selected)).hexdigest() == pin,
+         'EXACT_REVIEWED_PROTECTION_WALLET_SELECTION')
+    need(selected['schema'] == 'cec-dpos-i5-wallet-repair-selection-v1'
+         and selected['run_id'] == 'f707c04f21984727b7eaf12f6a2c321f'
+         and selected['original_runtime_build'] == '326215e1cce04d2f62cb3dc2f229f89da94de2c0a6e539c378891f0c49506f3d'
+         and selected['original_worker_build'] == '27598a481e24924876dd5feaf0cecd3d54b0589a601171dd59cfbc184c1bc3cb'
+         and selected['original_runtime_sha256'] == retained_sha(ROOT/'runtime.json') == '0f4ce18f2a048134a2c442cb1593c51a80c3e169568fe11c7b011971c7e56fe6'
+         and selected['node_selection_sha256'] == retained_sha(ROOT/'native/node-repair-selection-02.json') == 'a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113'
+         and selected['prior_outcome_sha256'] == retained_sha(ROOT/'execution-outcome-node-repair-02.json') == 'cc0252dfc8114356c5f0e272bc2cb39b0f6385472a6451af29c43b46a9ea64ab'
+         and selected['features'] == ['pndr-local-network-candidate']
+         and all(type(selected[name]) is str and HEX.fullmatch(selected[name]) for name in ('wallet_build_id', 'wallet_sha256'))
+         and selected['wallet_sha256'] != roles['wallet']['sha256_hex']
+         and type(selected['wallet_bytes']) is int and 0 < selected['wallet_bytes'] <= 2*1024**3
+         and all(type(selected[name]) is str and re.fullmatch('[0-9a-f]{40}', selected[name]) for name in ('source_revision', 'source_tree')),
+         'PROTECTION_WALLET_ORIGINAL_CONTEXT')
+    source_paths = {'Cargo.lock', 'crates/cec-wallet/src/pndr_send_protection.rs', 'crates/cec-wallet/src/dpos_i5_journey.rs'}
+    need(type(selected['source_expected']) is dict and set(selected['source_expected']) == source_paths
+         and all(type(value) is str and HEX.fullmatch(value) for value in selected['source_expected'].values())
+         and selected['source_expected']['Cargo.lock'] == '965cc830c78e2101b7c34881da4ad1666f9eb3705153e3ded10c49ecd3e27323',
+         'PROTECTION_WALLET_SOURCE_BINDINGS')
+    store = artifact_module().Store(create=False)
+    need(store.root == Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store'), 'CANONICAL_ARTIFACT_STORE_REQUIRED')
+    build_id, build = store.select(selected['wallet_build_id'])
+    need(build_id == selected['wallet_build_id'] and set(build['roles']) == {'wallet'}
+         and build['roles']['wallet'] == {'sha256': selected['wallet_sha256'], 'bytes': selected['wallet_bytes']},
+         'EXACT_WALLET_ONLY_REPAIR_ROLE')
+    provenance = build['provenance']
+    need(type(provenance) is dict and provenance.get('schema') == 'cec-dpos-i5-wallet-repair-build-v1'
+         and provenance.get('source_dirty') is False
+         and all(provenance.get(name) == selected[name] for name in fields-{'schema', 'wallet_build_id', 'wallet_sha256', 'wallet_bytes'}),
+         'PROTECTION_WALLET_BUILD_PROVENANCE')
+    tree = subprocess.run(['git', 'rev-parse', selected['source_revision']+'^{tree}'], cwd=CHECKOUT,
+                          check=True, capture_output=True, text=True, timeout=15).stdout.strip()
+    need(tree == selected['source_tree'], 'PROTECTION_WALLET_COMMITTED_TREE')
+    subprocess.run(['git', 'merge-base', '--is-ancestor', '0a6c2838bdfc99769f28c9a1289f91cffcdcd4cb', selected['source_revision']],
+                   cwd=CHECKOUT, check=True, capture_output=True, timeout=15)
+    for path in sorted(source_paths):
+        raw = subprocess.run(['git', 'show', selected['source_revision']+':'+path], cwd=CHECKOUT,
+                             check=True, capture_output=True, timeout=15).stdout
+        need(hashlib.sha256(raw).hexdigest() == selected['source_expected'][path], 'PROTECTION_WALLET_COMMITTED_SOURCE')
+    save(ROOT/'wallet-repair-selection-01.json', selected)
+    current_roles = {**roles, 'wallet': {'path': str(store.object(selected['wallet_sha256'])),
+                                      'sha256_hex': selected['wallet_sha256']}}
+    return current_roles
+
+
+def require_initial_protection_failure(roles):
+    """The sole stopped state eligible to skip the already completed owner creation."""
+    need(retained_sha(ROOT/'execution-outcome-node-repair-02.json') == 'cc0252dfc8114356c5f0e272bc2cb39b0f6385472a6451af29c43b46a9ea64ab'
+         and retained_sha(ROOT/'native/processes.json') == '672dd6baf568c654cb272172cd4d2d24d77042956e8ddad952c8011346784711',
+         'EXACT_INITIAL_PROTECTION_STOPPED_OUTCOME')
+    labels = {'001-identities', '002-compiled-profile', '003-initialize', '004-initializer-tail',
+              '005-node-admission', '006-node-assembly', '007-owner-create', '008-owner-protect', 'providers'}
+    need({p.name for p in (ROOT/'captures').iterdir()} == labels | {
+        'journey-input-001.json', 'journey-input-002.json', 'journey-output-001.json'},
+        'NO_LATER_OR_UNCERTAIN_PROTECTION_PHASE')
+    for label, code in [('007-owner-create', 0), ('008-owner-protect', 1)]:
+        need(read_json(ROOT/'captures'/label/'result.json') == {'exit_code': code}, 'EXACT_ORIGINAL_OWNER_PHASE_RESULTS')
+    need((ROOT/'captures/007-owner-create/stdout').read_bytes() == b'{"owners":3,"status":"OWNERS_AWAITING_REAL_PROTECTION"}\n'
+         and (ROOT/'captures/008-owner-protect/stdout').read_bytes() == b''
+         and (ROOT/'captures/008-owner-protect/stderr').read_bytes() == b'PNDR_SETUP_PROTECT stage=OUTGOING_PROTECTION class=RECOVERY_NOT_AUTHORIZED_OR_GUARDED\nINVALID_REMOTE_EVIDENCE\n',
+         'EXACT_ORIGINAL_PROTECTION_EVIDENCE_REFUSAL')
+    for index, stage, height in [(1, 'create', 2), (2, 'protect', 11)]:
+        need(read_json(ROOT/'captures'/f'journey-input-{index:03}.json') == {
+            'height': height, 'owner': 2, 'restored': False, 'request': None,
+            'payout_nullifier': None, 'transaction': None, 'receive': False}, 'EXACT_ORIGINAL_OWNER_INPUTS')
+        row = read_json(ROOT/'captures'/('007-owner-create' if index == 1 else '008-owner-protect')/'process.json')
+        need(row['argv'] == [roles['wallet']['path'], 'dpos-journey', stage,
+             str(ROOT/'captures'/f'journey-input-{index:03}.json'), str(ROOT/'captures'/f'journey-output-{index:03}.json')],
+             'ORIGINAL_OWNER_WALLET_EXECUTABLE')
+    for name in ('result.json', 'recovery', 'offline-owner', 'original-owner-offline.json', 'guarded-interruption.json',
+                 'restore-result.json', 'wallet-repair-selection-01.json', 'execution-outcome-protection-repair-01.json'):
+        need(not os.path.lexists(ROOT/name), 'NO_LATER_OWNER_OR_REPAIR_STATE')
+    for name in ('saved-recovery', 'public-cards'):
+        path = ROOT/name
+        need(path.is_dir() and not path.is_symlink() and not any(path.iterdir()), 'NO_SAVED_KIT_OR_PUBLIC_CARD_YET')
+    for name in ('p', 'q', 'r'):
+        owner = ROOT/'w'/name
+        for directory in ('wallet', 'keyring', 'public-pages'):
+            path = owner/directory
+            need(path.is_dir() and not path.is_symlink() and any(path.iterdir()), 'ORIGINAL_OWNER_PRIVATE_STATE_REQUIRED')
+        for path in ('protection-ready', 'receive-bundle', 'change-bundle', 'recovery-kit'):
+            need(not os.path.lexists(owner/path), 'OWNER_PROTECTION_NOT_COMPLETED')
+        if name != 'p':
+            need(not os.path.lexists(owner/'history-trust') and not os.path.lexists(owner/'protection-context'),
+                 'EXACT_FIRST_OWNER_PROTECTION_FAILURE')
+        for namespace in ('sa', 'sb', 'ra', 'rb'):
+            provider = ROOT/name/namespace
+            need((provider/'seed').is_file() and (provider/'config').is_file()
+                 and (provider/'db').is_dir() and any((provider/'db').iterdir()), 'ORIGINAL_PROVIDER_STATE_REQUIRED')
+    paths = ['service-a', 'service-b', 'domain-a', 'domain-b', 'session-a', 'session-b', 'session-c',
+             'funding-origin', 'provider-plan', 'provider-setup-plan', 'provider-setup-inputs', 'identities.json',
+             'w/p/history-trust', 'w/p/protection-context']
+    paths += [f'w/{name}/{path}' for name in ('p', 'q', 'r') for path in
+              ('original', 'identity-ready', 'recovery-backend', 'receive-key.cipher', 'change-key.cipher',
+               'setup-command', 'setup-secrets', 'owner-authorities')]
+    paths += [f'{name}/{path}' for name in ('p', 'q', 'r') for path in
+              ('archive-worker-pin', 'bootstrap-ready', 'enrollment', 'original', 'original-kit-binding',
+               'original-recovery-kit', 'own-receive-enrollment', 'own-receive-original', 'recipient-original',
+               'sender-original', 'writer-context')]
+    paths += [f'{name}/{namespace}/{path}' for name in ('p', 'q', 'r')
+              for namespace in ('sa', 'sb', 'ra', 'rb') for path in ('seed', 'config')]
+    need(hashlib.sha256(encoded({path: retained_sha(ROOT/path) for path in paths})).hexdigest()
+         == 'a300829156c8eff201ca463b7c484217b7b564fbf366f701925219ba0385d78a',
+         'ORIGINAL_OWNER_AND_PROVIDER_AUTHORITIES_REQUIRED')
+    provider = read_json(ROOT/'captures/providers/process.json')
+    need(provider == {'pid': 2593345, 'argv': [roles['provider']['path'], '--local-current', str(ROOT/'provider-plan')]}
+         and read_json(ROOT/'execution-outcome-node-repair-02.json')['owned_children'] == [{'pid': provider['pid'], 'exit_code': 0}],
+         'ORIGINAL_PROVIDER_EXITED_CLEANLY')
+    proc = Path('/proc')/str(provider['pid'])
+    try:
+        fields = (proc/'stat').read_text().rsplit(')', 1)[1].split()
+        need(fields[0] == 'Z' or (proc/'cmdline').read_bytes().split(b'\0')[:-1] != [arg.encode() for arg in provider['argv']],
+             'ORIGINAL_PROVIDER_STILL_RUNNING')
+    except FileNotFoundError:
+        pass
+    retained_clock()
+
+
+def continue_initial_protection(args):
+    roles = retained_runtime_roles(args)
+    require_initial_protection_failure(roles)
+    roles = select_protection_wallet(roles)
+    capture = Capture()
+    capture.ordinal = 8
+    journey = None
+    success = False
+    error = None
+    try:
+        original_lab, run = load_lab().reopen_dpos_i5_selected_node(ROOT/'native')
+        journey = Journey(capture, original_lab, run, roles)
+        journey.counter = 2
+        outcome = journey.execute(_resume_initial_protection=_INITIAL_PROTECTION_CONTINUATION)
+        save(ROOT/'result.json', outcome)
+        success = True
+        return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+    except BaseException as caught:
+        error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+        raise
+    finally:
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-protection-repair-01.json')
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
@@ -740,6 +939,8 @@ def main():
             result = continue_bound_initialization(args)
         elif args.action == 'resume-node-admission':
             result = continue_repaired_node(args)
+        elif args.action == 'resume-initial-protection':
+            result = continue_initial_protection(args)
         else:
             result, _, _ = preflight(args.artifact_build, scale=args.window_scale_seconds)
     print(encoded(result).decode(), end='')

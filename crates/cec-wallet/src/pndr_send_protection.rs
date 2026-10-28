@@ -115,7 +115,7 @@ impl Obligation {
             return Err(Error::Incomplete);
         }
         let mut roles = BTreeSet::new();
-        let mut bytes = if capacity == Capacity::S28LocalV1 {
+        let mut bytes = if capacity.is_extended_local() {
             let mut bytes = b"PNDRS17-OBLIGATION\x05".to_vec();
             bytes.extend(capacity.identity());
             bytes
@@ -170,7 +170,7 @@ impl Obligation {
             bytes.extend(n.digest);
             bytes.extend(n.length.to_be_bytes());
             bytes.extend(n.generation.to_be_bytes());
-            if capacity == Capacity::S28LocalV1 {
+            if capacity.is_extended_local() {
                 bytes.extend((n.ancestors.len() as u16).to_be_bytes());
                 for a in &n.ancestors {
                     bytes.extend((*a as u16).to_be_bytes());
@@ -435,7 +435,7 @@ fn verify_scope(
         || s.sets.is_empty()
         || s.sets.len() > capacity.max_sets()
         || s.objects.len()
-            > if matches!(s.scope, Scope::Recipient(_)) && capacity != Capacity::S28LocalV1 {
+            > if matches!(s.scope, Scope::Recipient(_)) && !capacity.is_extended_local() {
                 3
             } else {
                 capacity.max_members()
@@ -965,7 +965,7 @@ pub(crate) fn coordinator_route_request(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
-    if !matches!(op, 21 | 34 | 35) || (route == [0; 32] && capacity != Capacity::S28LocalV1) {
+    if !matches!(op, 21 | 34 | 35) || (route == [0; 32] && !capacity.is_extended_local()) {
         return Err(Error::Authority);
     }
     let mut request = route.to_vec();
@@ -1004,7 +1004,7 @@ impl<'a> EvidenceReader<'a> {
         self.take(32)?.try_into().map_err(|_| Error::Incomplete)
     }
     fn count(&mut self, capacity: Capacity) -> Result<usize> {
-        if capacity == Capacity::S28LocalV1 {
+        if capacity.is_extended_local() {
             Ok(
                 u16::from_be_bytes(self.take(2)?.try_into().map_err(|_| Error::Incomplete)?)
                     as usize,
@@ -1065,17 +1065,17 @@ fn decode_evidence_scopes(
 ) -> Result<[ProviderEvidence; 2]> {
     if enrollments.len() != 4
         || (sender_only
-            && (pair.capacity != Capacity::S28LocalV1
+            && (!pair.capacity.is_extended_local()
                 || challenges[0] != [0; 32]
                 || challenges[2] != [0; 32]))
     {
         return Err(Error::Domain);
     }
-    if pair.capacity == Capacity::S28LocalV1 && raw.len() > S28Local::MAX_INVENTORY_BYTES {
+    if pair.capacity.is_extended_local() && raw.len() > S28Local::MAX_INVENTORY_BYTES {
         return Err(Error::Incomplete);
     }
     let mut r = EvidenceReader { bytes: raw, at: 0 };
-    if pair.capacity == Capacity::S28LocalV1 {
+    if pair.capacity.is_extended_local() {
         r.tag(b"PNDRS17CV\x02")?;
         if r.id()? != pair.capacity.identity() {
             return Err(Error::Domain);
@@ -1124,7 +1124,7 @@ fn decode_evidence_scopes(
             }
             let count = r.count(pair.capacity)?;
             if count
-                > if scope == 0 && pair.capacity != Capacity::S28LocalV1 {
+                > if scope == 0 && !pair.capacity.is_extended_local() {
                     3
                 } else {
                     pair.capacity.max_members()
@@ -1169,8 +1169,12 @@ pub(crate) fn coordinator_request_for_capacity(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
+    if capacity == Capacity::DposI5LocalV1 && op == 43 {
+        // All-copy provider replacement/migration remains outside I5.
+        return Err(Error::Domain);
+    }
     if matches!(op, 40..=42)
-        && (capacity != Capacity::S28LocalV1
+        && (!capacity.is_extended_local()
             || match op {
                 40 | 42 => !body.is_empty(),
                 // Native binding, arrangement, writer epoch, session and
@@ -1184,12 +1188,21 @@ pub(crate) fn coordinator_request_for_capacity(
     {
         return Err(Error::Incomplete);
     }
-    cec_abci::pndr_transport::UnixTransport::new(endpoint).map_err(|_| Error::Authority)?;
-    if capacity == Capacity::S28LocalV1 {
+    if capacity == Capacity::DposI5LocalV1 {
+        cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_archive_codec(
+            endpoint,
+            capacity,
+            cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
+        )
+    } else {
+        cec_abci::pndr_transport::UnixTransport::new(endpoint)
+    }
+    .map_err(|_| Error::Authority)?;
+    if capacity.is_extended_local() {
         crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(endpoint)
             .map_err(|_| Error::Authority)?;
     }
-    let request_limit = if capacity == Capacity::S28LocalV1 {
+    let request_limit = if capacity.is_extended_local() {
         S28Local::MAX_INVENTORY_BYTES
     } else {
         ((3 + capacity.max_members()) * (65536 + 6) + 1).max(8 * 1024 * 1024)
@@ -1214,7 +1227,8 @@ pub(crate) fn coordinator_request_for_capacity(
         coordinator_admit_budget(budget)?;
         coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
     } else if matches!(op, 40..=42)
-        || capacity == Capacity::S28LocalV1 && matches!(op, 43 | 45 | 46)
+        || capacity == Capacity::S28LocalV1 && op == 43
+        || capacity.is_extended_local() && matches!(op, 45 | 46)
     {
         let budget = coordinator_remaining_budget(timeout)?;
         let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
@@ -1311,7 +1325,7 @@ pub(crate) fn coordinator_upload_only(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<()> {
-    if !matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1) {
+    if capacity != Capacity::S18LabV1 && !capacity.is_extended_local() {
         return Err(Error::Domain);
     }
     check_upload_only_ack(&coordinator_request_for_capacity(
@@ -1328,9 +1342,9 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // Keep the established native-publication budget; legacy stays unchanged.
     std::time::Duration::from_secs(if capacity == Capacity::S28LocalV1 && op == 43 {
         7200
-    } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
+    } else if (capacity == Capacity::S18LabV1 || capacity.is_extended_local())
         && (matches!(op, 18 | 21 | 32 | 34 | 44)
-            || capacity == Capacity::S28LocalV1 && matches!(op, 35 | 40))
+            || capacity.is_extended_local() && matches!(op, 35 | 40))
     {
         600
     } else {
@@ -1509,7 +1523,7 @@ fn coordinator_exchange_with_deadline(
     })?;
     let n = usize::try_from(u64::from_be_bytes(len)).map_err(|_| Error::Authority)?;
     // Includes both domains, recipient objects, sender closure, and bounded catalog/set metadata.
-    let response_limit = if capacity == Capacity::S28LocalV1 {
+    let response_limit = if capacity.is_extended_local() {
         match op {
             // Five authenticated namespace proofs and exact selected service
             // enrollment; no archive/catalog object inventory in this reply.
@@ -1815,7 +1829,7 @@ mod evidence_wire_tests {
             [84; 32],
         ];
         let mut enrollments = Vec::new();
-        let mut raw = if capacity == Capacity::S28LocalV1 {
+        let mut raw = if capacity.is_extended_local() {
             let mut raw = b"PNDRS17CV\x02".to_vec();
             raw.extend(capacity.identity());
             raw
@@ -1823,7 +1837,7 @@ mod evidence_wire_tests {
             b"PNDRS17CV\x01".to_vec()
         };
         fn count(raw: &mut Vec<u8>, n: usize, capacity: Capacity) {
-            if capacity == Capacity::S28LocalV1 {
+            if capacity.is_extended_local() {
                 raw.extend((n as u16).to_be_bytes());
             } else {
                 raw.push(n as u8);
@@ -1937,7 +1951,7 @@ mod evidence_wire_tests {
     }
 
     #[test]
-    fn sender_only_and_empty_output_obligations_bind_exact_real_notes() {
+    fn dpos_i5_and_s28_sender_only_obligations_bind_exact_real_notes() {
         let nodes = [
             Role::RecoveryKey,
             Role::FinancialArchive,
@@ -1962,6 +1976,8 @@ mod evidence_wire_tests {
             nodes,
         };
         let empty_id = empty.identity_for_capacity(Capacity::S28LocalV1).unwrap();
+        let i5_empty_id = empty.identity_for_capacity(Capacity::DposI5LocalV1).unwrap();
+        assert_ne!(empty_id, i5_empty_id);
         let mut one = empty.clone();
         one.nodes.push(Dependency {
             scope: Scope::Sender,
@@ -1978,7 +1994,10 @@ mod evidence_wire_tests {
             digest: [6; 32],
         });
         let one_id = one.identity_for_capacity(Capacity::S28LocalV1).unwrap();
+        let i5_one_id = one.identity_for_capacity(Capacity::DposI5LocalV1).unwrap();
         assert_ne!(empty_id, one_id);
+        assert_ne!(i5_empty_id, i5_one_id);
+        assert_ne!(one_id, i5_one_id);
         let mut changed = one.clone();
         changed.outputs[0].index = 1;
         assert_ne!(
@@ -2072,7 +2091,65 @@ mod evidence_wire_tests {
     }
 
     #[test]
-    fn s28_recipient_aliases_preserve_signed_readbacks_and_exact_obligation() {
+    fn dpos_i5_inventory_identity_counts_and_old_format_refusal() {
+        let (raw, pair, enrollments, challenges) =
+            packet_for_capacity(1501, Capacity::DposI5LocalV1, [4, 300]);
+        let decoded = decode_evidence(&raw, &pair, &enrollments, &challenges).unwrap();
+        assert_eq!(decoded[0].scopes[0].objects.len(), 4);
+        assert_eq!(decoded[0].scopes[1].objects.len(), 300);
+        let mut wrong_identity = raw.clone();
+        let identity_at = b"PNDRS17CV\x02".len();
+        wrong_identity[identity_at..identity_at + 32]
+            .copy_from_slice(&Capacity::S28LocalV1.identity());
+        assert!(decode_evidence(&wrong_identity, &pair, &enrollments, &challenges).is_err());
+        let mut wrong_challenge = challenges;
+        wrong_challenge[1][0] ^= 1;
+        assert!(decode_evidence(&raw, &pair, &enrollments, &wrong_challenge).is_err());
+        let (v1, _, _, _) = packet_for_capacity(1501, Capacity::S18LabV1, [3, 3]);
+        assert!(decode_evidence(&v1, &pair, &enrollments, &challenges).is_err());
+        // Parsing the selected format never grants unsigned fixture authority.
+        let obligation = Obligation {
+            command: [1; 32],
+            candidate: [2; 32],
+            local_state: [3; 32],
+            outputs: vec![],
+            nodes: vec![],
+        };
+        assert!(verify_scope(
+            &decoded[0].scopes[0],
+            &obligation,
+            120,
+            160,
+            Capacity::DposI5LocalV1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn dpos_i5_migration_refuses_without_endpoint_and_preserves_budget() {
+        assert_eq!(
+            coordinator_request_for_capacity(
+                std::path::Path::new("/absent/dpos-i5-coordinator.sock"),
+                43,
+                &[],
+                Capacity::DposI5LocalV1,
+            ),
+            Err(Error::Domain)
+        );
+        assert_eq!(
+            coordinator_timeout(43, Capacity::DposI5LocalV1),
+            std::time::Duration::from_secs(120)
+        );
+        for op in [18, 21, 24, 32, 34, 35, 40, 41, 42, 44, 45, 46] {
+            assert_eq!(
+                coordinator_timeout(op, Capacity::DposI5LocalV1),
+                coordinator_timeout(op, Capacity::S28LocalV1)
+            );
+        }
+    }
+
+    #[test]
+    fn dpos_i5_and_s28_recipient_aliases_preserve_signed_readbacks_and_exact_obligation() {
         use ed25519_dalek::{Signer, SigningKey};
         fn sign(key: &SigningKey, prefix: &[u8], kind: u8, body: &[u8]) -> Vec<u8> {
             let mut message = prefix.to_vec();
@@ -2120,9 +2197,9 @@ mod evidence_wire_tests {
             scope.head = head;
             scope.events = vec![event];
         }
-        fn fixture() -> (ScopeEvidence, Obligation) {
+        fn fixture(capacity: Capacity) -> (ScopeEvidence, Obligation) {
             let (raw, pair, enrollments, challenges) =
-                packet_for_capacity(1501, Capacity::S28LocalV1, [4, 1]);
+                packet_for_capacity(1501, capacity, [4, 1]);
             let mut providers = decode_evidence(&raw, &pair, &enrollments, &challenges).unwrap();
             let mut scope = providers[0].scopes.remove(0);
             let payloads = [b"key".as_slice(), b"key", b"note", b"note"];
@@ -2182,41 +2259,48 @@ mod evidence_wire_tests {
         }
         // Component scope verification with real service/catalog signatures;
         // this does not construct complete two-provider protection or release.
-        let (scope, obligation) = fixture();
-        assert!(verify_scope(&scope, &obligation, 120, 160, Capacity::S28LocalV1).is_ok());
-        assert!(verify_scope(&scope, &obligation, 120, 160, Capacity::S18LabV1).is_err());
-        for case in 0..6 {
-            let (mut scope, obligation) = fixture();
-            match case {
-                0 => {
-                    scope.objects.remove(0);
-                } // One alias still supplies key bytes, but not the full signed set.
-                1 => {
-                    scope.objects.retain(|(_, bytes)| bytes != b"note");
+        for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
+            let (scope, obligation) = fixture(capacity);
+            assert!(verify_scope(&scope, &obligation, 120, 160, capacity).is_ok());
+            assert!(verify_scope(&scope, &obligation, 120, 160, Capacity::S18LabV1).is_err());
+            for case in 0..6 {
+                let (mut scope, obligation) = fixture(capacity);
+                match case {
+                    0 => {
+                        scope.objects.remove(0);
+                    } // One alias still supplies key bytes, but not the full signed set.
+                    1 => {
+                        scope.objects.retain(|(_, bytes)| bytes != b"note");
+                    }
+                    2 => {
+                        let (association, bytes) = &mut scope.objects[1];
+                        *bytes = b"unknown-fourth-content".to_vec();
+                        association[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        association[36..68].copy_from_slice(&hash(bytes));
+                    }
+                    3 => {
+                        *scope.sets[0].receipt.last_mut().unwrap() ^= 1;
+                        catalog(&mut scope);
+                    }
+                    4 => {
+                        *scope.head.last_mut().unwrap() ^= 1;
+                    }
+                    _ => {
+                        scope.objects[0].1[0] ^= 1;
+                    }
                 }
-                2 => {
-                    let (association, bytes) = &mut scope.objects[1];
-                    *bytes = b"unknown-fourth-content".to_vec();
-                    association[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
-                    association[36..68].copy_from_slice(&hash(bytes));
-                }
-                3 => {
-                    *scope.sets[0].receipt.last_mut().unwrap() ^= 1;
-                    catalog(&mut scope);
-                }
-                4 => {
-                    *scope.head.last_mut().unwrap() ^= 1;
-                }
-                _ => {
-                    scope.objects[0].1[0] ^= 1;
-                }
+                assert!(verify_scope(&scope, &obligation, 120, 160, capacity).is_err());
             }
-            assert!(verify_scope(&scope, &obligation, 120, 160, Capacity::S28LocalV1).is_err());
         }
         for (capacity, count, accepted) in [
             (
                 Capacity::S28LocalV1,
                 Capacity::S28LocalV1.max_members() + 1,
+                false,
+            ),
+            (
+                Capacity::DposI5LocalV1,
+                Capacity::DposI5LocalV1.max_members() + 1,
                 false,
             ),
             (Capacity::Legacy, 4, false),
