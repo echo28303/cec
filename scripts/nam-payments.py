@@ -967,8 +967,10 @@ class Journey:
             return coordinator_available(record)
         # Reopening retained signed history can include a pending publication.
         # This is only the supervisor's availability window; protocol deadlines
-        # and the authenticated startup checks retain their own bounds.
-        self.until(ready, bool, 'PROVIDER_ENDPOINT_STARTUP', seconds=300)
+        # and the authenticated startup checks retain their own bounds. Retained
+        # inventory and key validation can together exceed five minutes; an
+        # exited provider or failed clock still aborts immediately in until().
+        self.until(ready, bool, 'PROVIDER_ENDPOINT_STARTUP', seconds=900)
 
     def phase_unless_complete(self, name, marker, height=1):
         if not (ROOT/marker).exists():
