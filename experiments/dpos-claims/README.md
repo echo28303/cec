@@ -1,9 +1,11 @@
 # DPoS S04 effective-authority and bounded claim components
 
-The current [I3 scheduled-exit contract](I3-CONTRACT.md) connects genuine owner
+The current [I4 exact-backing contract](I4-CONTRACT.md) connects genuine owner
 intent, the existing H+2 scheduler, one bounded-unit accountant and later private
-realization of the recorded exit. It supports the declared fixed-cohort,
-whole-atomic power domain; native/durable/PNDR integration remains NOT_RUN.
+realization of the recorded exit. Owner-approved S04-P01 uses exact stake/minimum
+comparisons, followed by one aggregate whole-CEC power projection. The retained
+[I3 contract](I3-CONTRACT.md) records its earlier whole-role domain;
+native/durable/PNDR integration remains NOT_RUN.
 
 The retained [I2 bounded-unit contract](I2-CONTRACT.md) describes the full-range
 authenticated I1 bridge, Q4096 accounting, exact owned carry, approved liability
@@ -37,16 +39,16 @@ locked45T, future-unissued800T and claim representations do not add stake to the
 4T bonded fixture. There is no constructor accepting a desired validator vector.
 The additional small selected-fixture constructor is test-only.
 
-Initial/routine selection share one comparator: exact positive whole-backed power,
+Initial/routine selection share one comparator: exact eligible bonded backing,
 then eligible currently effective incumbent on a tie, then stable pool ID; up to32
 from the complete bounded funded candidate set. Aggregation, per-entry i64,
 1Q supply and pinned CometBFT total bounds are checked. The existing `Funded`
-interface requires each pool's self-bond and delegation
-aggregates separately integral; unsupported snapshots refuse without rounding,
-even when their combined backing is whole. Exact ownership fractions remain
-retained. This component restriction does not select production precision or
-whole-backed projection/carry rules. Component power uses precision0 independently
-of tokens.
+interface represents S03/genesis whole-atom inputs. The joined I4 accountant
+supplies exact pool backing and role units directly, checks B*U>=M*Q*S, ranks
+before projecting, and emits floor(B/Q) once per selected pool. Projection never
+changes backing or ownership. The retained historical Fraction fixtures still
+require their original whole-role snapshots; they are not the joined I4 path.
+Component power uses precision0 independently of tokens.
 
 Selected `ComponentBlock` DATA bind network, plan context, contiguous height,
 block identity, previous state, distinct maturity-time DATA and ordered event IDs

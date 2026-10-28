@@ -5,7 +5,9 @@
 //! selected historical component bookkeeping; I3 uses the bounded I2 accountant.
 use crate::genesis_plan::{InitializationPlan, PlanTrust, Role};
 use crate::i2_value::Units;
-use crate::registry::{self, ENGINE_MAX_TOTAL_POWER, Funded, Lifecycle, Registry, SignedRequest};
+use crate::registry::{
+    self, ENGINE_MAX_TOTAL_POWER, ExactStake, Funded, Lifecycle, Registry, SignedRequest,
+};
 use crate::{Id, Reject, Result, digest};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -295,7 +297,7 @@ pub trait Accounting: Clone + PartialEq + Eq {
     fn begin_block(&mut self, _height: u64, _time: u64) -> Result<()> {
         Ok(())
     }
-    fn funded(&self) -> Result<BTreeMap<Id, Funded>>;
+    fn funded(&self) -> Result<BTreeMap<Id, ExactStake>>;
     fn position(&self, id: Id) -> Result<Position>;
     fn reward_positions(&self, roster: &Roster) -> Vec<Id>;
     fn pending_ids(&self) -> Vec<Id>;
@@ -323,8 +325,11 @@ pub trait Accounting: Clone + PartialEq + Eq {
 }
 
 impl Accounting for Economy {
-    fn funded(&self) -> Result<BTreeMap<Id, Funded>> {
-        Economy::funded(self)
+    fn funded(&self) -> Result<BTreeMap<Id, ExactStake>> {
+        Economy::funded(self)?
+            .into_iter()
+            .map(|(pool, value)| Ok((pool, value.exact()?)))
+            .collect()
     }
     fn position(&self, id: Id) -> Result<Position> {
         self.positions.get(&id).cloned().ok_or(Reject::State)
@@ -890,7 +895,7 @@ impl<E: Accounting> Reducer<E> {
         }
         economy.conserved()?;
         let members = registry
-            .select_initial(&economy.funded()?)?
+            .select_exact_with_incumbents(&economy.funded()?, &BTreeSet::new())?
             .into_iter()
             .map(|s| {
                 Ok(Member {
@@ -938,7 +943,7 @@ impl<E: Accounting> Reducer<E> {
     pub(crate) fn applied_transition(&self, height: u64) -> Option<Id> {
         self.accepted.get(&height).map(|(id, _)| *id)
     }
-    /// I3 optional-domain preflight. Use the SAME accountant/selector on a
+    /// Optional-domain preflight. Use the SAME accountant/selector on a
     /// disposable projection, honoring every emitted batch before later queued
     /// requests. No projected receipt becomes an applied transition or authority.
     pub(crate) fn check_exit_domain(&self) -> Result<()> {
@@ -950,7 +955,7 @@ impl<E: Accounting> Reducer<E> {
             .map(|m| m.pool)
             .collect();
         self.registry
-            .select_with_incumbents(&projected.funded()?, &incumbents)?;
+            .select_exact_with_incumbents(&projected.funded()?, &incumbents)?;
         let source = self.state_binding();
         for update in self.scheduled.values() {
             update.effective_at.checked_add(1).ok_or(Reject::Bounds)?;
@@ -962,7 +967,7 @@ impl<E: Accounting> Reducer<E> {
                 update.transition,
             )?;
             self.registry
-                .select_with_incumbents(&projected.funded()?, &incumbents)?;
+                .select_exact_with_incumbents(&projected.funded()?, &incumbents)?;
         }
         let pending = projected.pending_ids();
         if !pending.is_empty() {
@@ -979,7 +984,7 @@ impl<E: Accounting> Reducer<E> {
             effective.checked_add(1).ok_or(Reject::Bounds)?;
             projected.settle(&pending, effective, self.time, source, source)?;
             self.registry
-                .select_with_incumbents(&projected.funded()?, &incumbents)?;
+                .select_exact_with_incumbents(&projected.funded()?, &incumbents)?;
         }
         Ok(())
     }
@@ -1221,7 +1226,9 @@ impl<E: Accounting> Reducer<E> {
                 projected.settle(&operations, effective, b.maturity_time, b.state, id)?;
                 let funded = projected.funded()?;
                 let incumbents = reward.members.iter().map(|m| m.pool).collect();
-                let selected = self.registry.select_with_incumbents(&funded, &incumbents)?;
+                let selected = self
+                    .registry
+                    .select_exact_with_incumbents(&funded, &incumbents)?;
                 let members = selected
                     .into_iter()
                     .map(|s| {

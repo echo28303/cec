@@ -12,7 +12,7 @@ fn field(n: u64) -> FieldBytes {
 }
 
 #[test]
-fn s04_i3_request_constraints_unit_reservation_and_projection_bounds() {
+fn s04_i3_request_constraints_and_terminal_capacity() {
     let secret = Fp::from(77);
     let c = input(metadata(), 6, 5);
     let id = c
@@ -77,17 +77,6 @@ fn s04_i3_request_constraints_unit_reservation_and_projection_bounds() {
             );
         }
     }
-    for n in [0, 1, 4_000_000_000_000, cec_nam::supply::TOTAL_CEC as u64] {
-        let p = Pool::new(atoms(n), atoms(n)).unwrap();
-        assert_eq!(native_role_atoms(p, atoms(n)).unwrap(), u128::from(n));
-    }
-    let p = Pool::new(atoms(1), u(2)).unwrap();
-    assert!(native_role_atoms(p, u(1)).is_err()); // no silent fractional vote rounding
-    assert_eq!(native_role_atoms(p, u(2)), Ok(1)); // aggregate role is integral
-    assert_eq!(
-        native_role_atoms(Pool::new(u(MAX), u(MAX)).unwrap(), u(MAX)),
-        Ok(cec_nam::supply::TOTAL_CEC)
-    );
 }
 
 fn block(s: &Bridge, height: u64, time: u64, events: Vec<Event>) -> ComponentBlock {
@@ -159,6 +148,41 @@ fn claim(w: &Witness, i: usize) -> Claim {
 #[test]
 #[ignore = "fresh genuine owner request and offline effective-exit/late-realization sequence"]
 fn s04_i3_genuine_active_partial_then_full_exit() {
+    genuine_active_partial_then_full_exit(false);
+}
+
+#[test]
+#[ignore = "genuine fractional exits, tiny optional exit, and late owner realization"]
+fn s04_i4_genuine_fractional_partial_full_and_one_quantum_exit() {
+    genuine_active_partial_then_full_exit(true);
+}
+
+// Keep the original I3 8/8/7 regression and I4 domain extension on one actual
+// initializer/owner/scheduler journey. Each test derives its artifacts only once.
+fn genuine_active_partial_then_full_exit(fractional: bool) {
+    let rewards = if fractional { [1, 1, 1] } else { [8, 8, 7] };
+    let source = rewards.iter().sum();
+    let partial_assets = if fractional {
+        u(2_048_000_000_001_024)
+    } else {
+        atoms(500_000_000_002)
+    };
+    let full_assets = if fractional {
+        u(2_048_000_000_001_609)
+    } else {
+        atoms(500_000_000_003)
+    };
+    let operator_backing = if fractional {
+        u(12_288_000_000_009_655)
+    } else {
+        atoms(3_000_000_000_018)
+    };
+    let snapshot_power = if fractional {
+        3_500_000_000_000
+    } else {
+        3_500_000_000_007
+    };
+    let final_power = i64::try_from(operator_backing.get() / Q).unwrap();
     let start = Instant::now();
     let nam = cec_nam::proof::Artifacts::derive().unwrap();
     println!("I3 NAM setup_ms={}", start.elapsed().as_millis());
@@ -217,7 +241,7 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
         &f.plan,
         effective::EpochClock { initial_height: 1 },
         Some(selected.clone()),
-        23,
+        source,
     )
     .unwrap();
     assert_eq!(
@@ -233,7 +257,7 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
             &wrong_plan,
             effective::EpochClock { initial_height: 1 },
             None,
-            23
+            source
         )
         .is_err()
     );
@@ -247,10 +271,29 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
             &f.plan,
             effective::EpochClock { initial_height: 1 },
             None,
-            23
+            source
         )
         .is_err()
     );
+    // The joined source snapshot must reject malformed role attribution and
+    // asset funding before it can supply authenticated selection inputs.
+    if fractional {
+        let good = s.book().clone();
+        let mut bad_roles = good.clone();
+        bad_roles.roles.insert(
+            (pool, 2),
+            s.role_units(pool, Role::Delegation)
+                .checked_sub(u(1))
+                .unwrap(),
+        );
+        assert!(bad_roles.funded().is_err());
+        assert!(bad_roles.conserved().is_err());
+        let mut bad_funding = good.clone();
+        bad_funding.claims.source_assets =
+            bad_funding.claims.source_assets.checked_add(u(1)).unwrap();
+        assert!(bad_funding.conserved().is_err());
+        assert!(s.book() == &good);
+    }
     let artifacts = Artifacts::derive().unwrap();
     println!(
         "I3 profile={}",
@@ -261,6 +304,42 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
     );
     for (i, o, t) in &artifacts.setup {
         println!("I3 setup {i}->{o} ms={}", t.as_millis());
+    }
+    if fractional {
+        // Independently funded 4M reward DATA uses the real joined accountant.
+        // This branch has no owner operation and requires no extra claim proof.
+        let mut reward_only = Bridge::new(
+            &f.genesis,
+            f.trust,
+            &f.plan,
+            effective::EpochClock { initial_height: 1 },
+            None,
+            4_000_000,
+        )
+        .unwrap();
+        advance(&mut reward_only, &artifacts, 239, 0);
+        let unfunded = block(&reward_only, 240, 1_000, vec![reward(85, pool, 4_000_001)]);
+        refused_block(&mut reward_only, &artifacts, &unfunded);
+        let (_, h) = apply(
+            &mut reward_only,
+            &artifacts,
+            1_000,
+            vec![reward(86, pool, 4_000_000)],
+        );
+        let frozen = h.update.unwrap();
+        assert_eq!(frozen.roster().members()[0].power, 4_000_004_000_000);
+        assert_eq!(
+            reward_only.pool(pool).unwrap().backing,
+            atoms(4_000_004_000_000)
+        );
+        assert_eq!(reward_only.asset_totals().4, Units::ZERO);
+        apply(&mut reward_only, &artifacts, 1_001, vec![]);
+        assert_eq!(reward_only.scheduled().get(&242).unwrap(), &frozen);
+        apply(&mut reward_only, &artifacts, 1_002, vec![]);
+        assert_eq!(
+            reward_only.roster(242).unwrap().members()[0].power,
+            4_000_004_000_000
+        );
     }
     let operator_adoption = s
         .adoption(f.selected_entitlement, f.selected_secret())
@@ -297,32 +376,47 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
     let assessed = selected.exposures[0].history;
     s.record_liability(assessed, u(1)).unwrap();
     let before_request = s.clone();
-    // Coherent private requests outside the qualified power/selection envelope
-    // refuse during host preflight, before cryptographic admission or reservation.
-    for (c, key, quantity, expected) in [
-        (&active, secret, u(1), Reject::Bounds),
-        (
+    if fractional {
+        genuine_one_quantum_exit(s.clone(), &artifacts, &active, secret, pool);
+    }
+    // The whole operator exit still violates the independent nonempty-roster
+    // domain. This is host preflight evidence, with a coherent private relation.
+    let w = s
+        .request_witness(
             &operator_claim,
             f.selected_secret(),
             operator_claim.metadata.units,
-            Reject::State,
-        ),
-    ] {
-        let w = s.request_witness(c, key, quantity).unwrap();
-        assert!(mock(&w));
-        let evidence = Evidence {
-            statement: w.statement,
-            proof: vec![0], // nonempty frame reaches host preflight, not a valid proof
-        };
-        let b = block(
-            &s,
-            239,
-            8_999_000,
-            vec![Bridge::request_event(&evidence).unwrap()],
-        );
-        assert_eq!(s.apply_block(&artifacts, &b), Err(expected));
-        assert!(s == before_request);
-    }
+        )
+        .unwrap();
+    assert!(mock(&w));
+    let evidence = Evidence {
+        statement: w.statement,
+        proof: vec![0],
+    };
+    let b = block(
+        &s,
+        239,
+        8_999_000,
+        vec![Bridge::request_event(&evidence).unwrap()],
+    );
+    assert_eq!(s.apply_block(&artifacts, &b), Err(Reject::State));
+    assert!(s == before_request);
+    // A different private key cannot authorize the initialized owner's claim.
+    let thief = s
+        .request_witness(&active, f.selected_secret(), atoms(500_000_000_000))
+        .unwrap();
+    assert!(!mock(&thief));
+    let bad = Evidence {
+        statement: thief.statement,
+        proof: vec![0],
+    };
+    let b = block(
+        &s,
+        239,
+        8_999_000,
+        vec![Bridge::request_event(&bad).unwrap()],
+    );
+    refused_block(&mut s, &artifacts, &b);
     let request = s
         .request_witness(&active, secret, atoms(500_000_000_000))
         .unwrap();
@@ -332,10 +426,17 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
     let pending = claim(&request, 1);
     let request_event = Bridge::request_event(&e).unwrap();
     let request_block = block(&s, 239, 8_999_000, vec![request_event.clone()]);
-    let mut bad_reward = request_block.clone();
-    bad_reward.events.push(reward(89, pool, 1));
-    assert_eq!(s.apply_block(&artifacts, &bad_reward), Err(Reject::Bounds));
-    assert!(s == before_request);
+    // A funded reward1 is now accepted even before the snapshot. A cloned
+    // branch keeps the main arithmetic trace on the declared 1/1/1 rewards.
+    if fractional {
+        let mut small = request_block.clone();
+        small.events.push(reward(89, pool, 1));
+        let mut branch = s.clone();
+        branch.apply_block(&artifacts, &small).unwrap();
+        assert_eq!(branch.pool(pool).unwrap().backing, atoms(4_000_000_000_001));
+        assert_eq!(branch.pending_count(), 1);
+        assert!(s == before_request);
+    }
     // Preview validates everything but cannot create a finalized reservation.
     let preview = s.prepare(&artifacts, &request_block).unwrap();
     assert!(s == before_request);
@@ -363,6 +464,8 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
     }
     assert!(s.reducer.apply_selected_block(&request_block).is_err());
     assert!(s == before_request);
+    // Mutation cases above protect context/proof integrity. They do not claim
+    // stale proofs exercise host arithmetic; genuine competing requests below do.
     let actual = s.apply_block(&artifacts, &request_block).unwrap();
     assert_eq!(actual, preview);
     assert_eq!(s.pending_count(), 1);
@@ -408,44 +511,80 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
     );
     assert!(s == old);
     let mut blocks = vec![request_block];
-    let (b, h) = apply(&mut s, &artifacts, 8_999_100, vec![reward(90, pool, 8)]);
+    let (b, h) = apply(
+        &mut s,
+        &artifacts,
+        8_999_100,
+        vec![reward(90, pool, rewards[0])],
+    );
     blocks.push(b);
     let frozen = h.update.unwrap();
     assert_eq!(frozen.effective_at, 242);
-    assert_eq!(frozen.roster().members()[0].power, 3_500_000_000_007);
-    let bad_reward = block(&s, 241, 8_999_200, vec![reward(89, pool, 1)]);
-    let protected = s.clone();
-    assert_eq!(s.apply_block(&artifacts, &bad_reward), Err(Reject::Bounds));
-    assert!(s == protected);
-    let (b, _) = apply(&mut s, &artifacts, 8_999_200, vec![reward(91, pool, 8)]);
+    assert_eq!(frozen.roster().members()[0].power, snapshot_power);
+    let (b, _) = apply(
+        &mut s,
+        &artifacts,
+        8_999_200,
+        vec![reward(91, pool, rewards[1])],
+    );
     blocks.push(b);
     assert!(s.result(request_id).is_none());
-    assert_eq!(s.pool(pool).unwrap().backing, atoms(4_000_000_000_016));
+    assert_eq!(
+        s.pool(pool).unwrap().backing,
+        atoms(4_000_000_000_000 + rewards[0] + rewards[1])
+    );
     assert_eq!(s.scheduled().get(&242).unwrap(), &frozen);
     // Owner is offline: actual E settlement needs no new owner proof.
-    let (b, outcome) = apply(&mut s, &artifacts, 9_000_000, vec![reward(92, pool, 7)]);
+    let (b, outcome) = apply(
+        &mut s,
+        &artifacts,
+        9_000_000,
+        vec![reward(92, pool, rewards[2])],
+    );
     blocks.push(b);
     let result = s.result(request_id).unwrap().clone();
-    assert_eq!(result.metadata.units, atoms(500_000_000_002));
-    assert_eq!(result.quote_backing, atoms(4_000_000_000_016));
+    assert_eq!(result.metadata.units, partial_assets);
+    assert_eq!(
+        result.quote_backing,
+        atoms(4_000_000_000_000 + rewards[0] + rewards[1])
+    );
     assert_eq!(
         result
             .quote_backing
             .checked_sub(result.metadata.units)
             .unwrap(),
-        atoms(3_500_000_000_014)
+        atoms(4_000_000_000_000 + rewards[0] + rewards[1])
+            .checked_sub(partial_assets)
+            .unwrap()
     );
     assert_eq!(result.metadata.maturity_seconds, 9_604_800);
-    assert_eq!(s.pool(pool).unwrap().backing, atoms(3_500_000_000_021));
     assert_eq!(
-        s.role_atoms(pool, Role::SelfBond).unwrap(),
-        3_000_000_000_018
+        s.pool(pool).unwrap().backing,
+        atoms(4_000_000_000_000 + source)
+            .checked_sub(partial_assets)
+            .unwrap()
     );
-    assert_eq!(
-        s.role_atoms(pool, Role::Delegation).unwrap(),
-        500_000_000_003
+    assert_role_value(
+        &s,
+        pool,
+        Role::SelfBond,
+        if fractional {
+            (42_000_000_000_033, 14)
+        } else {
+            (3_000_000_000_018, 1)
+        },
     );
-    assert_eq!(s.roster(242).unwrap().members()[0].power, 3_500_000_000_007);
+    assert_role_value(
+        &s,
+        pool,
+        Role::Delegation,
+        if fractional {
+            (14_000_000_000_011, 28)
+        } else {
+            (500_000_000_003, 1)
+        },
+    );
+    assert_eq!(s.roster(242).unwrap().members()[0].power, snapshot_power);
     assert_eq!(s.pending_count(), 0);
     assert!(outcome.reward_positions.contains(&role_id(pool, 2)));
     // The same genuine request also qualifies a separate maximum-time selected
@@ -563,38 +702,73 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
                 LiabilityAllocation {
                     history: e.history,
                     assessed: if positive { u(1) } else { Units::ZERO },
-                    due: if positive { u(Q) } else { Units::ZERO },
-                    paid: if positive { u(Q) } else { Units::ZERO },
+                    due: if positive && !fractional {
+                        u(Q)
+                    } else {
+                        Units::ZERO
+                    },
+                    paid: if positive && !fractional {
+                        u(Q)
+                    } else {
+                        Units::ZERO
+                    },
                 }
             })
             .collect(),
     };
+    // This is explicit selected owner-allocation DATA against a positive
+    // recorded assessment. Omitting that assessment cannot default debt to zero.
+    if fractional {
+        assert!(receipt.allocations.iter().any(|a| a.assessed == u(1)));
+        assert!(
+            receipt
+                .allocations
+                .iter()
+                .all(|a| a.due == Units::ZERO && a.paid == Units::ZERO)
+        );
+        let old = s.clone();
+        let mut missing = receipt.clone();
+        missing
+            .allocations
+            .iter_mut()
+            .for_each(|a| a.assessed = Units::ZERO);
+        assert!(s.settlement_witness(&exiting, secret, &missing).is_err());
+        assert!(s == old);
+    }
     let settled = s.settlement_witness(&exiting, secret, &receipt).unwrap();
     let e = proof(&artifacts, &settled, "approved-owner-debt-DATA");
     s.admit_settlement(&artifacts, &e, &receipt).unwrap();
     let settled_claim = claim(&settled, 0);
     let (m, payout) = s.redeem_metadata(&settled_claim.metadata).unwrap();
-    assert_eq!(payout, 500_000_000_001);
+    assert_eq!(
+        payout,
+        if fractional {
+            500_000_000_000
+        } else {
+            500_000_000_001
+        }
+    );
     let redeem = s
         .continuation(&[settled_claim], secret, vec![m], Action::Redeem, payout)
         .unwrap();
     let e = proof(&artifacts, &redeem, "redeem-at-original-maturity-DATA");
     s.admit_claim(&artifacts, &e).unwrap();
     let first_carry = claim(&redeem, 0);
+    assert_eq!(
+        first_carry.metadata.units,
+        if fractional { u(1024) } else { Units::ZERO }
+    );
     advance(&mut s, &artifacts, 479, 9_604_800);
     let (_, h) = apply(&mut s, &artifacts, 9_999_998, vec![]);
-    assert_eq!(
-        h.update.unwrap().roster().members()[0].power,
-        3_000_000_000_018
-    );
+    assert_eq!(h.update.unwrap().roster().members()[0].power, final_power);
     apply(&mut s, &artifacts, 9_999_999, vec![]);
     apply(&mut s, &artifacts, 10_000_000, vec![]);
     let full_result = s.result(full_id).unwrap().clone();
-    assert_eq!(full_result.metadata.units, atoms(500_000_000_003));
+    assert_eq!(full_result.metadata.units, full_assets);
     assert_eq!(full_result.metadata.maturity_seconds, 10_604_800);
     assert_eq!(s.role_units(pool, Role::Delegation), Units::ZERO);
-    assert_eq!(s.pool(pool).unwrap().backing, atoms(3_000_000_000_018));
-    assert_eq!(s.roster(482).unwrap().members()[0].power, 3_000_000_000_018);
+    assert_eq!(s.pool(pool).unwrap().backing, operator_backing);
+    assert_eq!(s.roster(482).unwrap().members()[0].power, final_power);
     apply(&mut s, &artifacts, 10_600_000, vec![]);
     let full_late = s
         .realization_witness(&full_pending, secret, &full_result)
@@ -631,17 +805,28 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
     assert!(s.redeem_metadata(&zero_claim.metadata).is_err());
     apply(&mut s, &artifacts, 10_604_800, vec![]);
     let (m, payout) = s.redeem_metadata(&zero_claim.metadata).unwrap();
-    assert_eq!(payout, 500_000_000_003);
+    assert_eq!(
+        payout,
+        if fractional {
+            500_000_000_000
+        } else {
+            500_000_000_003
+        }
+    );
     let redeem = s
         .continuation(&[zero_claim], secret, vec![m], Action::Redeem, payout)
         .unwrap();
     let e = proof(&artifacts, &redeem, "full-successor-redemption-DATA");
     s.admit_claim(&artifacts, &e).unwrap();
     let second_carry = claim(&redeem, 0);
+    assert_eq!(
+        second_carry.metadata.units,
+        if fractional { u(1609) } else { Units::ZERO }
+    );
     let (m, payout) =
         Harness::merge_metadata(&first_carry.metadata, &second_carry.metadata).unwrap();
     assert_eq!(payout, 0);
-    assert_eq!(m.units, Units::ZERO);
+    assert_eq!(m.units, if fractional { u(2633) } else { Units::ZERO });
     let merge = s
         .continuation(
             &[first_carry, second_carry],
@@ -656,12 +841,25 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
     assert_eq!(
         s.asset_totals(),
         (
-            u128::from(atoms(3_000_000_000_018).get()),
-            Units::ZERO,
-            atoms(1_000_000_000_004),
-            atoms(1),
+            u128::from(operator_backing.get()),
+            if fractional { u(2633) } else { Units::ZERO },
+            atoms(if fractional {
+                1_000_000_000_000
+            } else {
+                1_000_000_000_004
+            }),
+            if fractional { Units::ZERO } else { atoms(1) },
             Units::ZERO
         )
+    );
+    let (backing, held, released, sink, remaining_source) = s.asset_totals();
+    assert_eq!(
+        backing
+            + u128::from(held.get())
+            + u128::from(released.get())
+            + u128::from(sink.get())
+            + u128::from(remaining_source.get()),
+        u128::from(atoms(4_000_000_000_000 + source).get())
     );
     assert!(f.genesis.partition().state_bytes() == initial_rights);
     assert!(
@@ -671,7 +869,155 @@ fn s04_i3_genuine_active_partial_then_full_exit() {
             .iter()
             .all(|e| !e.consumed)
     );
+    if fractional {
+        println!(
+            "I4 joined PASS: actual initialized3T/1T rewards1/1/1 partial_reserve_quanta=2048000000001024 full_reserve_quanta=2048000000001609 carries=1024+1609=2633 released_DATA=1T sink_DATA=0 operator_backing_quanta=12288000000009655; native/durable/PNDR NOT_RUN"
+        );
+    } else {
+        println!(
+            "I3 joined PASS: claim_proofs=13 initializer_owner_proofs=2 accepted_claim_effects=12 effective_reservations=2 partial_R239_H240_E242 full_R244_H480_E482 request_effects=2 duplicate_effects=0 released_DATA=1T+4 sink_DATA=1 operator_backing=3T+18 funded_reward_DATA=23 retained_carry=0; native/durable/PNDR NOT_RUN"
+        );
+    }
+}
+
+fn assert_role_value(s: &Bridge, pool: Id, role: Role, expected: (u128, u128)) {
+    let (numerator, denominator) = s.role_value(pool, role).unwrap();
+    assert_eq!(
+        numerator.checked_mul(expected.1).unwrap(),
+        denominator.checked_mul(expected.0).unwrap()
+    );
+}
+
+// This optional branch spends the actual attached 1T successor. Both selected
+// history bases equal its units, so a one-quantum split is exactly representable.
+// It reuses the initializer/artifacts and preserves required history attachment.
+fn genuine_one_quantum_exit(
+    mut s: Bridge,
+    artifacts: &Artifacts,
+    owned: &Claim,
+    secret: Fp,
+    pool: Id,
+) {
+    assert_eq!(owned.metadata.exposures.len(), 2);
+    assert!(
+        owned
+            .metadata
+            .exposures
+            .iter()
+            .all(|e| e.basis == owned.metadata.units)
+    );
+    let initial = s.pool(pool).unwrap();
+    advance(&mut s, artifacts, 238, 20);
+    let request = s.request_witness(owned, secret, u(1)).unwrap();
+    let evidence = proof(
+        artifacts,
+        &request,
+        "one-quantum-from-actual-attached-successor",
+    );
+    let request_id = evidence.statement.nullifiers[0].bytes();
+    let retained = claim(&request, 0);
+    let pending = claim(&request, 1);
+    assert_eq!(
+        retained.metadata.units,
+        owned.metadata.units.checked_sub(u(1)).unwrap()
+    );
+    let before_request = s.clone();
+    let (request_block, _) = apply(
+        &mut s,
+        artifacts,
+        8_999_000,
+        vec![Bridge::request_event(&evidence).unwrap()],
+    );
+    assert_eq!(s.pending_count(), 1);
+    assert_eq!(s.pool(pool).unwrap(), initial); // pending units remain backed
+    let (_, outcome) = apply(&mut s, artifacts, 8_999_100, vec![reward(93, pool, 1)]);
+    let frozen = outcome.update.unwrap();
+    assert_eq!(frozen.effective_at, 242);
+    assert_eq!(frozen.roster().members()[0].power, 4_000_000_000_000);
+    assert_role_value(&s, pool, Role::SelfBond, (12_000_000_000_003, 4));
+    assert_role_value(&s, pool, Role::Delegation, (4_000_000_000_001, 4));
+    let projected = s.pool(pool).unwrap().exit(u(1)).unwrap();
+    assert_eq!(projected.1, u(1));
+    assert_eq!(projected.0.backing.get() / Q, 4_000_000_000_000);
+    apply(&mut s, artifacts, 8_999_200, vec![reward(94, pool, 1)]);
+    assert_eq!(s.scheduled().get(&242).unwrap(), &frozen);
+    assert!(s.result(request_id).is_none());
+    assert_eq!(s.pending_count(), 1);
+    assert_eq!(s.pool(pool).unwrap().supply, initial.supply);
+    // No owner proof or presence at E, and no recurring fractional deferral.
+    apply(&mut s, artifacts, 9_000_000, vec![]);
+    let result = s.result(request_id).unwrap().clone();
+    assert_eq!(s.pending_count(), 0);
+    assert_eq!(result.effective_height, 242);
+    assert_eq!(result.effective_seconds, 9_000_000);
+    assert_eq!(result.metadata.maturity_seconds, 9_604_800);
+    assert_eq!(result.requested_units, u(1));
+    assert_eq!(result.metadata.units, u(1));
+    assert_eq!(
+        result.quote_backing,
+        initial.backing.checked_add(atoms(2)).unwrap()
+    );
+    assert_eq!(
+        s.pool(pool).unwrap().backing,
+        initial
+            .backing
+            .checked_add(atoms(2))
+            .unwrap()
+            .checked_sub(u(1))
+            .unwrap()
+    );
+    assert_eq!(
+        s.pool(pool).unwrap().supply,
+        initial.supply.checked_sub(u(1)).unwrap()
+    );
+    assert_eq!(
+        s.role_units(pool, Role::Delegation),
+        retained.metadata.units
+    );
+    assert_eq!(s.roster(242).unwrap().members()[0].power, 4_000_000_000_000);
+    let after_effective = s.clone();
+    s.apply_block(artifacts, &request_block).unwrap();
+    assert!(s == after_effective);
+    let mut conflict = request_block.clone();
+    conflict.maturity_time += 1;
+    refused_block(&mut s, artifacts, &conflict);
+    // An initial-state replay authorizes the same actual retained successor.
+    let mut replay = before_request;
+    replay.apply_block(artifacts, &request_block).unwrap();
+    assert_eq!(replay.pending_count(), 1);
+    apply(&mut s, artifacts, 9_600_000, vec![]);
+    let old = s.clone();
+    assert!(s.realization_witness(&retained, secret, &result).is_err());
+    let mut substituted = result.clone();
+    substituted.metadata.units = u(2);
+    assert!(
+        s.realization_witness(&pending, secret, &substituted)
+            .is_err()
+    );
+    assert!(s == old);
+    let late = s.realization_witness(&pending, secret, &result).unwrap();
+    let evidence = proof(
+        artifacts,
+        &late,
+        "one-quantum-late-realization-original-price-time",
+    );
+    let assets = s.asset_totals();
+    s.admit_realization(artifacts, &evidence, &result).unwrap();
+    assert_eq!(s.asset_totals(), assets);
+    let exiting = claim(&late, 0);
+    assert_eq!(exiting.metadata.maturity_seconds, 9_604_800);
+    assert_eq!(exiting.metadata.units, u(1));
+    assert!(exiting.metadata.exposures.iter().all(|e| e.basis == u(1)));
+    assert!(s.redeem_metadata(&exiting.metadata).is_err());
+    let old = s.clone();
+    assert!(s.admit_realization(artifacts, &evidence, &result).is_err());
+    assert!(s == old);
+    apply(&mut s, artifacts, 9_604_800, vec![]);
+    // Maturity does not erase the two histories or their selected assessment.
+    // Main journey below separately proves settlement/redemption/owned carries.
+    assert!(s.redeem_metadata(&exiting.metadata).is_err());
+    assert_eq!(s.asset_totals().1, u(1));
     println!(
-        "I3 joined PASS: claim_proofs=13 initializer_owner_proofs=2 accepted_claim_effects=12 effective_reservations=2 partial_R239_H240_E242 full_R244_H480_E482 request_effects=2 duplicate_effects=0 released_DATA=1T+4 sink_DATA=1 operator_backing=3T+18 funded_reward_DATA=23 retained_carry=0; native/durable/PNDR NOT_RUN"
+        "I4 one-quantum PASS: actual attached successor with exact history bases, R239/H240/E242, H/H+1 reward1, reserve=1quanta, late realization, original maturity=9604800, retained owner reserve=1quanta, unresolved liability still holds; native/durable/PNDR NOT_RUN"
     );
 }

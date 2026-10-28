@@ -5,7 +5,7 @@ use crate::{
     effective::{
         self, Accounting, ComponentBlock, Event, Fraction, Outcome, Position, Reducer, Roster,
     },
-    registry::{Funded, Registry},
+    registry::{ExactStake, Registry},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -76,22 +76,6 @@ fn role_id(pool: Id, role: u8) -> Id {
 fn statement_id(s: &Statement) -> Result<Id> {
     Ok(digest(b"DPoS/I3/owner-exit-intent/v1", &[&s.encode()?]))
 }
-fn native_role_atoms(p: Pool, units: Units) -> Result<u128> {
-    Pool::new(p.backing, p.supply)?;
-    if units > p.supply {
-        return Err(Reject::Bounds);
-    }
-    if p.supply == Units::ZERO {
-        return Ok(0);
-    }
-    let numerator = u128::from(p.backing.get()) * u128::from(units.get());
-    let denominator = u128::from(p.supply.get()) * u128::from(Q);
-    if numerator % denominator != 0 {
-        return Err(Reject::Bounds);
-    }
-    Ok(numerator / denominator)
-}
-
 fn requested_outputs(input: &Metadata, units: Units, request: Id) -> Result<Vec<Metadata>> {
     if !input.class.is_shares() || units == Units::ZERO || units > input.units || request == [0; 32]
     {
@@ -157,32 +141,23 @@ impl Book {
         self.requests.insert(event.id, request);
         Ok(())
     }
-    fn exact_role_atoms(&self, pool: Id, units: Units) -> Result<u128> {
-        let p = self.claims.pools.get(&pool).ok_or(Reject::Context)?;
-        native_role_atoms(*p, units)
-    }
 }
 impl Accounting for Book {
     fn begin_block(&mut self, _height: u64, time: u64) -> Result<()> {
         self.claims.observe_time(u128::from(time))
     }
-    fn funded(&self) -> Result<BTreeMap<Id, Funded>> {
+    fn funded(&self) -> Result<BTreeMap<Id, ExactStake>> {
         self.claims
             .pools
-            .keys()
-            .map(|pool| {
+            .iter()
+            .map(|(pool, p)| {
                 Ok((
                     *pool,
-                    Funded {
-                        self_bond: self.exact_role_atoms(
-                            *pool,
-                            *self.roles.get(&(*pool, 1)).unwrap_or(&Units::ZERO),
-                        )?,
-                        delegation: self.exact_role_atoms(
-                            *pool,
-                            *self.roles.get(&(*pool, 2)).unwrap_or(&Units::ZERO),
-                        )?,
-                    },
+                    ExactStake::new(
+                        *p,
+                        *self.roles.get(&(*pool, 1)).unwrap_or(&Units::ZERO),
+                        *self.roles.get(&(*pool, 2)).unwrap_or(&Units::ZERO),
+                    )?,
                 ))
             })
             .collect()
@@ -483,9 +458,26 @@ impl Bridge {
             .copied()
             .unwrap_or(Units::ZERO)
     }
-    pub fn role_atoms(&self, pool: Id, role: Role) -> Result<u128> {
-        self.book()
-            .exact_role_atoms(pool, self.role_units(pool, role))
+    /// Exact public display ratio in native atoms, never an integer vote input
+    /// or a financial claim representation. B,U,S<=MAX bound n<2^124,d<2^74.
+    pub fn role_value(&self, pool: Id, role: Role) -> Result<(u128, u128)> {
+        let p = self.pool(pool)?;
+        ExactStake::new(
+            p,
+            self.role_units(pool, Role::SelfBond),
+            self.role_units(pool, Role::Delegation),
+        )?;
+        if p.supply == Units::ZERO {
+            return Ok((0, 1));
+        }
+        Ok((
+            u128::from(p.backing.get())
+                .checked_mul(u128::from(self.role_units(pool, role).get()))
+                .ok_or(Reject::Bounds)?,
+            u128::from(p.supply.get())
+                .checked_mul(u128::from(Q))
+                .ok_or(Reject::Bounds)?,
+        ))
     }
     pub fn asset_totals(&self) -> (u128, Units, Units, Units, Units) {
         let (b, h, r, p) = self.book().claims.asset_totals();
@@ -646,7 +638,7 @@ impl Bridge {
         if replay {
             return Ok(outcome);
         }
-        // Unsupported whole-power/empty-roster inputs refuse before becoming
+        // Unsupported funding/clock/empty-roster inputs refuse before becoming
         // binding. No candidate reservation/result is published until ALL actual
         // owner proofs verify. This is staged accounting, never a verified flag.
         next.reducer.check_exit_domain()?;

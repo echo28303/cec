@@ -302,6 +302,237 @@ mod tests {
             "S03_SELECTION_PASS33 eligible+underfloor; exact positive power; stable ties top32; overflow/empty/weak/unsupported/padding refused; owner opening absent from public registry bytes"
         );
     }
+
+    fn exact(backing: u64, supply: u64, operator: u64) -> ExactStake {
+        use crate::i2_value::{Pool, Units};
+        ExactStake::new(
+            Pool::new(Units::new(backing).unwrap(), Units::new(supply).unwrap()).unwrap(),
+            Units::new(operator).unwrap(),
+            Units::new(supply - operator).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn s04_i4_exact_minimum_full_bounds_and_single_projection() {
+        use crate::i2_value::{MAX, Pool, Q, Units};
+        let cap = cec_nam::supply::TOTAL_CEC as u64;
+        assert_eq!(
+            u128::from(MAX) * u128::from(MAX),
+            16777216000000000000000000000000000000
+        );
+        assert!(u128::from(MAX) * u128::from(MAX) < (1_u128 << 124));
+        assert!(u128::from(MAX) * u128::from(Q) < (1_u128 << 74));
+        for (backing, eligible) in [(10 * Q - 1, false), (10 * Q, true), (10 * Q + 1, true)] {
+            assert_eq!(exact(backing, Q, Q).meets_minimum(10), Ok(eligible));
+        }
+        // Operator value is exactly M +/- 1/Q even with delegated ownership.
+        for (backing, eligible) in [(20 * Q - 2, false), (20 * Q, true), (20 * Q + 2, true)] {
+            assert_eq!(exact(backing, 2 * Q, Q).meets_minimum(10), Ok(eligible));
+        }
+        let grown = exact(
+            4_000_000_000_001 * Q,
+            4_000_000_000_000 * Q,
+            3_000_000_000_000 * Q,
+        );
+        assert_eq!(grown.power(), 4_000_000_000_001);
+        assert_eq!(grown.meets_minimum(3_000_000_000_000), Ok(true));
+        assert_eq!(grown.meets_minimum(3_000_000_000_001), Ok(false));
+        // Repartitioning units never changes total power. No separate role floor.
+        assert_eq!(
+            grown.power(),
+            exact(grown.backing().get(), MAX, MAX / 2).power()
+        );
+        for minimum in [1, cap] {
+            assert_eq!(exact(MAX, MAX, MAX).meets_minimum(minimum), Ok(true));
+        }
+        for minimum in [cap + 1, u64::MAX] {
+            assert_eq!(exact(MAX, MAX, MAX).meets_minimum(minimum), Ok(false));
+        }
+        assert_eq!(exact(MAX, MAX, MAX - 1).meets_minimum(cap), Ok(false));
+        assert_eq!(exact(MAX, 1, 1).meets_minimum(cap), Ok(true));
+        assert_eq!(exact(0, 0, 0).meets_minimum(1), Ok(false));
+        assert_eq!(exact(0, MAX, MAX).meets_minimum(1), Ok(false));
+        assert_eq!(exact(1, MAX, MAX).meets_minimum(1), Ok(false));
+        assert_eq!(exact(Q, MAX, MAX).meets_minimum(1), Ok(true));
+        let malformed = Pool {
+            backing: Units::new(1).unwrap(),
+            supply: Units::ZERO,
+        };
+        assert_eq!(
+            ExactStake::new(malformed, Units::ZERO, Units::ZERO),
+            Err(Reject::Bounds)
+        );
+        let full = Pool::new(Units::new(MAX).unwrap(), Units::new(MAX).unwrap()).unwrap();
+        assert_eq!(
+            ExactStake::new(full, Units::new(MAX).unwrap(), Units::new(1).unwrap()),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(
+            ExactStake::new(full, Units::new(MAX - 1).unwrap(), Units::ZERO),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(Units::decode(&(MAX + 1).to_le_bytes()), Err(Reject::Bounds));
+        assert_eq!(
+            Funded {
+                self_bond: u128::MAX,
+                delegation: 1
+            }
+            .exact(),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(
+            Funded {
+                self_bond: u128::from(cap),
+                delegation: 1
+            }
+            .exact(),
+            Err(Reject::Bounds)
+        );
+    }
+
+    #[test]
+    fn s04_i4_rank_exact_backing_before_power_and_exact_ties() {
+        use crate::i2_value::{MAX, Q};
+        let mut reg = registry();
+        let mut funding = BTreeMap::new();
+        for n in 1..=33 {
+            let r = request(n);
+            let pool = r.pool;
+            reg.apply(&signed(r, n, n + 100)).unwrap();
+            funding.insert(pool, exact(10 * Q + 1, Q, Q));
+        }
+        let ids = funding.keys().copied().collect::<Vec<_>>();
+        let high = ids[32];
+        let incumbents = BTreeSet::from([ids[31]]);
+        let before = reg.clone();
+        funding.insert(high, exact(11 * Q - 1, Q, Q));
+        let selected = reg
+            .select_exact_with_incumbents(&funding, &incumbents)
+            .unwrap();
+        assert_eq!(selected.len(), 32);
+        assert_eq!(
+            selected[0],
+            Selected {
+                pool: high,
+                power: 10
+            }
+        );
+        assert_eq!(selected[1].pool, ids[31]);
+        assert!(selected.iter().all(|s| s.power == 10));
+        assert!(!selected.iter().any(|s| s.pool == ids[30]));
+        let exact_sum: u128 = selected
+            .iter()
+            .map(|s| u128::from(funding[&s.pool].backing().get()))
+            .sum();
+        let powers: u128 = selected.iter().map(|s| s.power).sum();
+        assert!(exact_sum - powers * u128::from(Q) < 32 * u128::from(Q));
+        let reversed = funding.iter().rev().map(|(p, v)| (*p, *v)).collect();
+        assert_eq!(
+            reg.select_exact_with_incumbents(&reversed, &incumbents)
+                .unwrap(),
+            selected
+        );
+        assert!(reg == before);
+        funding.insert(high, exact(10 * Q + 1, Q, Q));
+        let ties = reg
+            .select_exact_with_incumbents(&funding, &incumbents)
+            .unwrap();
+        assert_eq!(ties[0].pool, ids[31]);
+        assert_eq!(ties[1].pool, ids[0]);
+        assert!(!ties.iter().any(|s| s.pool == high));
+        let stable = reg
+            .select_exact_with_incumbents(&funding, &BTreeSet::new())
+            .unwrap();
+        assert_eq!(stable.iter().map(|s| s.pool).collect::<Vec<_>>(), ids[..32]);
+        // All supplied backing is bounded, even an ineligible/excluded record.
+        reg.records.get_mut(&high).unwrap().paused = true;
+        let before = reg.clone();
+        let overflow = BTreeMap::from([(ids[0], exact(MAX, MAX, MAX)), (high, exact(1, 1, 1))]);
+        assert_eq!(
+            reg.select_exact_with_incumbents(&overflow, &incumbents),
+            Err(Reject::Bounds)
+        );
+        assert!(reg == before);
+    }
+
+    #[test]
+    fn s04_i4_minimum_and_status_refusals_leave_registry_unchanged() {
+        use crate::i2_value::{MAX, Q};
+        let mut reg = registry();
+        let mut r = request(1);
+        r.self_bond_minimum = 11;
+        let pool = r.pool;
+        reg.apply(&signed(r, 1, 101)).unwrap();
+        assert_eq!(
+            reg.select_exact_with_incumbents(
+                &BTreeMap::from([(pool, exact(MAX, MAX, MAX))]),
+                &BTreeSet::new()
+            ),
+            Ok(vec![Selected {
+                pool,
+                power: cec_nam::supply::TOTAL_CEC
+            }])
+        );
+        for (backing, selected) in [(11 * Q - 1, false), (11 * Q, true), (11 * Q + 1, true)] {
+            let before = reg.clone();
+            let result = reg.select_exact_with_incumbents(
+                &BTreeMap::from([(pool, exact(backing, Q, Q))]),
+                &BTreeSet::new(),
+            );
+            assert_eq!(result.is_ok(), selected);
+            assert!(reg == before);
+        }
+        for status in 0..4 {
+            let mut excluded = reg.clone();
+            let record = excluded.records.get_mut(&pool).unwrap();
+            match status {
+                0 => record.paused = true,
+                1 => record.retired = true,
+                2 => record.jailed = true,
+                _ => record.tombstoned = true,
+            }
+            let before = excluded.clone();
+            assert_eq!(
+                excluded.select_exact_with_incumbents(
+                    &BTreeMap::from([(pool, exact(MAX, MAX, MAX))]),
+                    &BTreeSet::new()
+                ),
+                Err(Reject::State)
+            );
+            assert!(excluded == before);
+        }
+        reg.records.get_mut(&pool).unwrap().self_bond_minimum = u64::MAX;
+        assert_eq!(
+            reg.select_exact_with_incumbents(
+                &BTreeMap::from([(pool, exact(MAX, MAX, MAX))]),
+                &BTreeSet::new()
+            ),
+            Err(Reject::State)
+        );
+    }
+
+    #[test]
+    fn s04_i4_fixed_units_residual_backing_monotone() {
+        use crate::i2_value::{MAX, Pool, Units};
+        for supply in [1, 2, 3, 17, MAX] {
+            for removed in [1, supply / 2 + 1, supply] {
+                let mut previous = 0;
+                for backing in [0, 1, 2, 3, 17, MAX - 1, MAX] {
+                    let p = Pool::new(Units::new(backing).unwrap(), Units::new(supply).unwrap())
+                        .unwrap();
+                    let (left, exit) = p.exit(Units::new(removed).unwrap()).unwrap();
+                    let numerator = u128::from(backing) * u128::from(supply - removed);
+                    let denominator = u128::from(supply);
+                    let ceil = numerator / denominator + u128::from(numerator % denominator != 0);
+                    assert_eq!(u128::from(left.backing.get()), ceil);
+                    assert!(left.backing.get() >= previous);
+                    assert_eq!(left.backing.checked_add(exit), Ok(p.backing));
+                    previous = left.backing.get();
+                }
+            }
+        }
+    }
 }
 
 /// Pool-specific private opening of the public financial-authority commitment.
@@ -491,22 +722,84 @@ impl Record {
         !self.retired && !self.tombstoned
     }
     pub fn eligible(&self, funded: Funded, protocol_floor: u64) -> bool {
-        !self.paused
+        funded
+            .exact()
+            .and_then(|stake| self.eligible_exact(stake, protocol_floor))
+            .unwrap_or(false)
+    }
+    fn eligible_exact(&self, stake: ExactStake, protocol_floor: u64) -> Result<bool> {
+        Ok(!self.paused
             && !self.retired
             && !self.jailed
             && !self.tombstoned
             && protocol_floor > 0
-            && funded.self_bond >= u128::from(self.self_bond_minimum.max(protocol_floor))
-            && funded
-                .self_bond
-                .checked_add(funded.delegation)
-                .is_some_and(|p| p > 0)
+            && stake.meets_minimum(self.self_bond_minimum.max(protocol_floor))?)
     }
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Funded {
     pub self_bond: u128,
     pub delegation: u128,
+}
+impl Funded {
+    /// S03/genesis whole-atom inputs enter the same exact selector. The joined
+    /// accountant supplies its actual B/S and role units directly instead.
+    pub(crate) fn exact(self) -> Result<ExactStake> {
+        use crate::i2_value::{Pool, Units};
+        let operator =
+            Units::from_atoms(u64::try_from(self.self_bond).map_err(|_| Reject::Bounds)?)?;
+        let delegated =
+            Units::from_atoms(u64::try_from(self.delegation).map_err(|_| Reject::Bounds)?)?;
+        let total = operator.checked_add(delegated)?;
+        ExactStake::new(Pool::new(total, total)?, operator, delegated)
+    }
+}
+
+/// Read-only exact selection input. Private fields ensure the selector cannot
+/// receive a caller's rounded role values or an unchecked ownership attribution.
+/// This is a view of the accountant's pool, never another monetary balance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactStake {
+    pool: crate::i2_value::Pool,
+    operator: crate::i2_value::Units,
+}
+impl ExactStake {
+    pub fn new(
+        pool: crate::i2_value::Pool,
+        operator: crate::i2_value::Units,
+        delegated: crate::i2_value::Units,
+    ) -> Result<Self> {
+        crate::i2_value::Pool::new(pool.backing, pool.supply)?;
+        if operator.checked_add(delegated)? != pool.supply {
+            return Err(Reject::Bounds);
+        }
+        Ok(Self { pool, operator })
+    }
+    pub fn backing(self) -> crate::i2_value::Units {
+        self.pool.backing
+    }
+    pub fn meets_minimum(self, minimum: u64) -> Result<bool> {
+        use crate::i2_value::{Q, Units};
+        // M above CAP is unattainable; reject eligibility before M*Q*S.
+        // B,U,S <= MAX=CAP*Q <2^62, so both remaining products <2^124.
+        if self.pool.supply == Units::ZERO
+            || self.pool.backing == Units::ZERO
+            || u128::from(minimum) > cec_nam::supply::TOTAL_CEC
+        {
+            return Ok(false);
+        }
+        let attributed = u128::from(self.pool.backing.get())
+            .checked_mul(u128::from(self.operator.get()))
+            .ok_or(Reject::Bounds)?;
+        let required = u128::from(minimum)
+            .checked_mul(u128::from(Q))
+            .and_then(|v| v.checked_mul(u128::from(self.pool.supply.get())))
+            .ok_or(Reject::Bounds)?;
+        Ok(attributed >= required)
+    }
+    pub fn power(self) -> u128 {
+        u128::from(self.pool.backing.get() / crate::i2_value::Q)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selected {
@@ -806,34 +1099,46 @@ impl Registry {
         funded: &BTreeMap<Id, Funded>,
         incumbents: &BTreeSet<Id>,
     ) -> Result<Vec<Selected>> {
+        let exact = funded
+            .iter()
+            .map(|(pool, value)| Ok((*pool, value.exact()?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        self.select_exact_with_incumbents(&exact, incumbents)
+    }
+    /// S04-P01: rank exact B, then project floor(B/Q) once per selected pool.
+    /// Role attribution affects only the exact operator-minimum predicate.
+    pub fn select_exact_with_incumbents(
+        &self,
+        funded: &BTreeMap<Id, ExactStake>,
+        incumbents: &BTreeSet<Id>,
+    ) -> Result<Vec<Selected>> {
         let mut selected = vec![];
-        let mut backed = 0u128;
+        let mut backed = crate::i2_value::Units::ZERO;
         for (pool, value) in funded {
             let record = self.get(pool)?;
-            let power = value
-                .self_bond
-                .checked_add(value.delegation)
-                .ok_or(Reject::Bounds)?;
             // Check all supplied backing, including excluded/unselected pools.
-            backed = backed.checked_add(power).ok_or(Reject::Bounds)?;
-            if power > i64::MAX as u128 || backed > cec_nam::supply::TOTAL_CEC {
-                return Err(Reject::Bounds);
-            }
-            if record.eligible(*value, self.protocol_floor) {
-                selected.push(Selected { pool: *pool, power });
+            backed = backed.checked_add(value.backing())?;
+            if record.eligible_exact(*value, self.protocol_floor)? {
+                selected.push((*pool, *value));
             }
         }
         selected.sort_by(|a, b| {
-            b.power
-                .cmp(&a.power)
-                .then_with(|| {
-                    incumbents
-                        .contains(&b.pool)
-                        .cmp(&incumbents.contains(&a.pool))
-                })
-                .then_with(|| a.pool.cmp(&b.pool))
+            b.1.backing()
+                .cmp(&a.1.backing())
+                .then_with(|| incumbents.contains(&b.0).cmp(&incumbents.contains(&a.0)))
+                .then_with(|| a.0.cmp(&b.0))
         });
         selected.truncate(32);
+        let selected = selected
+            .into_iter()
+            .map(|(pool, stake)| {
+                let power = stake.power();
+                if power == 0 || power > i64::MAX as u128 {
+                    return Err(Reject::Bounds);
+                }
+                Ok(Selected { pool, power })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let total = selected.iter().try_fold(0u128, |total, entry| {
             total.checked_add(entry.power).ok_or(Reject::Bounds)
         })?;
