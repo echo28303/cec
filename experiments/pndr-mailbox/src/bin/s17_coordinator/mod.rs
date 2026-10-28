@@ -1995,12 +1995,13 @@ impl Driver {
                         self.sender.pair.capacity,
                     )
                 })?;
-                plans.push((members, sets, slot));
+                plans.push((members, sets, slot, catalog, planned));
             }
             drop(preflight_scope);
             stage = "PLAN_CLOSURE";
             let mut closures = Vec::new();
-            for (domain, (mut members, mut sets, slot)) in plans.iter().cloned().enumerate() {
+            for (domain, (members, sets, slot, _, planned)) in plans.iter().enumerate() {
+                let (mut members, mut sets, slot) = (members.clone(), sets.clone(), *slot);
                 let mut new = Vec::new();
                 for (batch, chunk) in blobs.chunks(8).enumerate() {
                     l::need(
@@ -2017,13 +2018,7 @@ impl Driver {
                             bytes,
                         )?);
                     }
-                    let proposal = self.sender.proposed_set(
-                        &dir,
-                        domain,
-                        batch,
-                        slot,
-                        chunk.iter().map(|bytes| bytes.len() as u32).collect(),
-                    )?;
+                    let proposal = &planned[batch];
                     let mut reference = [0; 64];
                     reference[..32].copy_from_slice(&proposal.0);
                     reference[32..].copy_from_slice(&proposal.1);
@@ -2032,9 +2027,7 @@ impl Driver {
                 added_upload[domain].members.extend(new.iter().cloned());
                 let root = encode_association(&new[0]);
                 members.extend(new.iter().map(encode_association));
-                let proposal =
-                    self.sender
-                        .proposed_set(&dir, domain, 127, 2, vec![control_length])?;
+                let proposal = planned.last().ok_or(Error::Denied)?;
                 let mut reference = [0; 64];
                 reference[..32].copy_from_slice(&proposal.0);
                 reference[32..].copy_from_slice(&proposal.1);
@@ -2094,8 +2087,37 @@ impl Driver {
             // selection and the complete statement is durable before first reserve.
             stage = "REQUEST_TIMES";
             self.prepare_native_request_times(&dir, &blobs)?;
+            // Bind the actual sealed members to both already checked complete
+            // domain plans before any upload. Only fresh control length may be
+            // below its prospective allocation; all original IDs/terms persist.
+            let mut protection_plans = Vec::with_capacity(2);
+            for (domain, (_, _, slot, catalog, planned)) in plans.into_iter().enumerate() {
+                let mut checked = Vec::with_capacity(planned.len());
+                for (batch, members) in added_upload[domain].members.chunks(8).enumerate() {
+                    checked.push(self.sender.native_protection_plan(
+                        &dir,
+                        domain,
+                        batch,
+                        slot,
+                        &catalog,
+                        &planned[batch],
+                        members,
+                    )?);
+                }
+                let control_member = self.planned_native_member(&dir, domain, 127, 2, &control)?;
+                checked.push(self.sender.native_protection_plan(
+                    &dir,
+                    domain,
+                    127,
+                    2,
+                    &catalog,
+                    planned.last().ok_or(Error::Denied)?,
+                    std::slice::from_ref(&control_member),
+                )?);
+                protection_plans.push((slot, checked));
+            }
             stage = "PROTECT";
-            for (domain, (_, _, slot)) in plans.into_iter().enumerate() {
+            for (domain, (slot, plans)) in protection_plans.into_iter().enumerate() {
                 added_upload[domain].members.clear();
                 for (batch, chunk) in blobs.chunks(8).enumerate() {
                     let first = batch * 8;
@@ -2118,7 +2140,14 @@ impl Driver {
                             publication::test_barrier(&dir, "upload")?;
                         }
                     }
-                    let reference = self.sender.protect(&dir, domain, batch, slot, &members)?;
+                    let reference = self.sender.protect_preflighted(
+                        &dir,
+                        domain,
+                        batch,
+                        slot,
+                        &members,
+                        &plans[batch],
+                    )?;
                     added_upload[domain].members.extend(members);
                     self.retain_native_protection(
                         &dir,
@@ -2134,9 +2163,14 @@ impl Driver {
                 if statement.native.command_kind == 2 && domain == 1 {
                     publication::test_barrier(&dir, "kind2-control")?;
                 }
-                let reference =
-                    self.sender
-                        .protect(&dir, domain, 127, 2, std::slice::from_ref(&member))?;
+                let reference = self.sender.protect_preflighted(
+                    &dir,
+                    domain,
+                    127,
+                    2,
+                    std::slice::from_ref(&member),
+                    plans.last().ok_or(Error::Denied)?,
+                )?;
                 l::need(statement.closure[domain].sets.last() == Some(&reference))?;
                 added_upload[domain].members.push(member);
                 self.retain_native_protection(

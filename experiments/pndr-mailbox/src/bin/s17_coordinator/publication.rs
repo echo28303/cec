@@ -1851,8 +1851,8 @@ mod tests {
 
     #[test]
     #[ignore = "explicit fresh S19 owner-private component directory required"]
-    fn interrupted_upload_recovers_signed_receipts_after_provider_reopen_without_recharge(
-    ) -> Result<()> {
+    fn interrupted_upload_recovers_signed_receipts_after_provider_reopen_without_recharge()
+    -> Result<()> {
         let parent =
             PathBuf::from(std::env::var_os("CEC_PNDR_S19_PRIVATE_DIR").ok_or(Error::Denied)?);
         l::need(l::is_s19_path(&parent))?;
@@ -1899,11 +1899,19 @@ mod tests {
         coordinator.private_dir(&coordinator.work)?;
         let operation = coordinator.work.join("native-1");
         coordinator.private_dir(&operation)?;
+        let renew = coordinator.services[0]
+            .funded
+            .iter()
+            .find(|cap| cap.fields().right == 3)
+            .ok_or(Error::Denied)?
+            .clone();
+        // Use the fixture's genuinely granted renewal identity for this set.
+        coordinator.stable(&operation.join("set-0-0"), &renew.fields().set_request)?;
         let first = vec![37; 8192];
         let second = vec![43; 4096];
         let server = Provider::open(&provider_root, &clock)?;
-        let member = coordinator.deposit(&operation, 0, 0, 0, &first)?;
-        let reference = coordinator.protect(&operation, 0, 0, 0, std::slice::from_ref(&member))?;
+        let member = coordinator.deposit(&operation, 0, 0, 2, &first)?;
+        let reference = coordinator.protect(&operation, 0, 0, 2, std::slice::from_ref(&member))?;
         server.close()?;
         let before = counts(&provider_root, &clock)?;
         l::need(before[0] == 1 && before[5] == 1)?;
@@ -1920,10 +1928,50 @@ mod tests {
         )
         .map_err(|_| Error::StorageUnavailable)?;
         let server = Provider::open(&provider_root, &clock)?;
-        let resumed = coordinator.deposit(&operation, 0, 0, 0, &first)?;
+        let prefix = coordinator.catalog(0)?;
+        let proposed = coordinator.proposed_set(&operation, 0, 0, 2, vec![first.len() as u32])?;
+        l::schedule_preflight_for_capacity(&prefix, std::slice::from_ref(&proposed), 0, capacity)?;
+        let mut plan = coordinator.native_protection_plan(
+            &operation,
+            0,
+            0,
+            2,
+            &prefix,
+            &proposed,
+            std::slice::from_ref(&member),
+        )?;
+        for field in 0..3 {
+            let mut changed = proposed.clone();
+            match field {
+                0 => changed.0[0] ^= 1,
+                1 => changed.1[0] ^= 1,
+                _ => changed.2[0] += 1,
+            }
+            l::need(
+                coordinator
+                    .native_protection_plan(
+                        &operation,
+                        0,
+                        0,
+                        2,
+                        &prefix,
+                        &changed,
+                        std::slice::from_ref(&member),
+                    )
+                    .is_err(),
+            )?;
+        }
+        let resumed = coordinator.deposit(&operation, 0, 0, 2, &first)?;
         l::need(resumed == member)?;
         l::need(
-            coordinator.protect(&operation, 0, 0, 0, std::slice::from_ref(&resumed))? == reference,
+            coordinator.protect_preflighted(
+                &operation,
+                0,
+                0,
+                2,
+                std::slice::from_ref(&resumed),
+                &plan,
+            )? == reference,
         )?;
         l::need(
             l::read(&operation.join("receipt-0-00"), p::RECEIPT_LEN)?
@@ -1934,20 +1982,83 @@ mod tests {
                 == l::read(&operation.join("lost-reply-protected"), a::MAX_PROTECTED)?,
         )?;
         // Cached evidence authenticates exact content, associations and members.
-        l::need(coordinator.deposit(&operation, 0, 0, 0, &second).is_err())?;
+        l::need(coordinator.deposit(&operation, 0, 0, 2, &second).is_err())?;
         let mut foreign = resumed.clone();
         foreign.digest = [93; 32];
         l::need(
             coordinator
-                .protect(&operation, 0, 0, 0, &[foreign])
+                .protect_preflighted(&operation, 0, 0, 2, &[foreign.clone()], &plan)
                 .is_err(),
         )?;
+        let original_until = plan.fields.until;
+        plan.fields.until += 1;
+        l::need(
+            coordinator
+                .protect_preflighted(&operation, 0, 0, 2, std::slice::from_ref(&resumed), &plan)
+                .is_err(),
+        )?;
+        plan.fields.until = original_until;
+        // The service, independently of the local plan, also refuses changed
+        // members/term under this original exact PROTECT identity.
+        let sponsor = coordinator.services[0]
+            .funded
+            .iter()
+            .find(|cap| cap.fields().right == 2 && cap.fields().grant == proposed.0)
+            .ok_or(Error::Denied)?;
+        l::need(matches!(
+            coordinator.ten(
+                0,
+                3,
+                sponsor,
+                proposed.1,
+                &a::protect_body(original_until, &[foreign])?,
+            ),
+            Err(Error::ImmutableConflict)
+        ))?;
+        l::need(matches!(
+            coordinator.ten(
+                0,
+                3,
+                sponsor,
+                proposed.1,
+                &a::protect_body(original_until + 1, std::slice::from_ref(&resumed))?,
+            ),
+            Err(Error::ImmutableConflict)
+        ))?;
         server.close()?;
         l::need(counts(&provider_root, &clock)? == before)?;
         // Only the missing continuation consumes a new finite reservation/set.
         let server = Provider::open(&provider_root, &clock)?;
-        let next = coordinator.deposit(&operation, 0, 1, 0, &second)?;
-        coordinator.protect(&operation, 0, 1, 0, &[next])?;
+        let prefix = coordinator.catalog(0)?;
+        let next_proposed =
+            coordinator.proposed_set(&operation, 0, 1, 0, vec![second.len() as u32])?;
+        l::schedule_preflight_for_capacity(
+            &prefix,
+            std::slice::from_ref(&next_proposed),
+            1,
+            capacity,
+        )?;
+        let request = coordinator.id(&operation.join("request-0-08"))?;
+        let next_member = a::Association {
+            object: request,
+            request,
+            length: second.len() as u32,
+            digest: p::hash(&second, &coordinator.m),
+            grant: coordinator.services[0].puts[0].grant().id,
+            generation: 1,
+        };
+        let next_plan = coordinator.native_protection_plan(
+            &operation,
+            0,
+            1,
+            0,
+            &prefix,
+            &next_proposed,
+            std::slice::from_ref(&next_member),
+        )?;
+        let next = coordinator.deposit(&operation, 0, 8, 0, &second)?;
+        l::need(next == next_member)?;
+        coordinator.protect_preflighted(&operation, 0, 1, 0, &[next], &next_plan)?;
         server.close()?;
         let after = counts(&provider_root, &clock)?;
         l::need(
@@ -1957,8 +2068,86 @@ mod tests {
                 && after[7] == before[7] + second.len() as u64
                 && after[8] > before[8],
         )?;
+        let server = Provider::open(&provider_root, &clock)?;
+        let original = a::Protected::verify(
+            &l::read(&operation.join("protected-0-0"), a::MAX_PROTECTED)?,
+            &coordinator.services[0].enrollment.pin,
+            &plan.fields,
+            &coordinator.m,
+        )?;
+        coordinator.ten(
+            0,
+            4,
+            &renew,
+            l::random()?,
+            &a::renew_body(
+                proposed.0,
+                proposed.1,
+                original.body_identity(&coordinator.m),
+                original_until + 80,
+            ),
+        )?;
+        server.close()?;
+        let after_renewal = counts(&provider_root, &clock)?;
+        let server = Provider::open(&provider_root, &clock)?;
+        let prefix = coordinator.catalog(0)?;
+        l::need(prefix.renewal_count() == 1)?;
+        l::schedule_preflight_for_capacity(&prefix, std::slice::from_ref(&proposed), 0, capacity)?;
+        let renewed_plan = coordinator.native_protection_plan(
+            &operation,
+            0,
+            0,
+            2,
+            &prefix,
+            &proposed,
+            std::slice::from_ref(&resumed),
+        )?;
+        std::fs::rename(
+            operation.join("protected-0-0"),
+            operation.join("before-renewal"),
+        )
+        .map_err(|_| Error::StorageUnavailable)?;
+        l::need(
+            coordinator
+                .protect_preflighted(
+                    &operation,
+                    0,
+                    0,
+                    2,
+                    std::slice::from_ref(&resumed),
+                    &renewed_plan,
+                )
+                .is_err(),
+        )?;
+        l::need(
+            coordinator
+                .protect(&operation, 0, 0, 2, std::slice::from_ref(&resumed))
+                .is_err(),
+        )?;
+        l::need(!operation.join("protected-0-0").exists())?;
+        server.close()?;
+        l::need(counts(&provider_root, &clock)? == after_renewal)?;
+        // Non-S28 recovery may use its exact retained receipt after expiry to
+        // finish an already signed decision. Only S28 requires current timing.
+        std::fs::rename(
+            operation.join("before-renewal"),
+            operation.join("protected-0-0"),
+        )
+        .map_err(|_| Error::StorageUnavailable)?;
+        std::fs::write(&clock, original_until.to_be_bytes())
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(
+            coordinator.protect_preflighted(
+                &operation,
+                0,
+                0,
+                2,
+                std::slice::from_ref(&resumed),
+                &renewed_plan,
+            )? == reference,
+        )?;
         eprintln!(
-            "S23_UPLOAD_RESUME_COMPONENT=PASS exact_receipts=true provider_reopens=2 duplicate_reservations=0 duplicate_sets=0 duplicate_charge=0"
+            "S23_UPLOAD_RESUME_COMPONENT=PASS exact_receipts=true native_preflight=true renewed_refused=true retained_expired_recovery=true duplicate_reservations=0 duplicate_sets=0 duplicate_charge=0"
         );
         Ok(())
     }

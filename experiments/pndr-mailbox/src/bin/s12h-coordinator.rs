@@ -316,6 +316,16 @@ fn pause_exchange(
         }
     }
 }
+// Call-local native upload plan, derived from the already authenticated whole-
+// archive preflight. It grants no admission authority and never survives a call.
+struct NativeProtectionPlan {
+    dir: PathBuf,
+    domain: usize,
+    batch: usize,
+    slot: usize,
+    fields: a::ProtectedFields,
+    latest: Option<a::Protected>,
+}
 struct Coordinator {
     // Explicit S13 owner adapter; legacy construction always leaves this absent.
     s13: Option<s13::OwnerContext>,
@@ -2388,14 +2398,71 @@ impl Coordinator {
         )?;
         Ok(a::Association::from_receipt(&verified))
     }
-    fn protect(
+    fn native_protection_plan(
+        &self,
+        dir: &Path,
+        i: usize,
+        batch: usize,
+        slot: usize,
+        prefix: &c::VerifiedCatalogPrefix,
+        proposed: &(p::Id, p::Id, Vec<u32>),
+        members: &[a::Association],
+    ) -> Result<NativeProtectionPlan> {
+        let fields = self.protection_fields(dir, i, batch, slot, members)?;
+        l::need(
+            (fields.original_grant, fields.original_request) == (proposed.0, proposed.1)
+                && members.len() == proposed.2.len()
+                && !members.is_empty()
+                && members.len() <= 8
+                && (batch < 127 || batch == 127 && members.len() == 1),
+        )?;
+        for (offset, (member, length)) in members.iter().zip(&proposed.2).enumerate() {
+            let ordinal = if batch == 127 {
+                127
+            } else {
+                batch * 8 + offset
+            };
+            let request = self.id(&dir.join(format!("request-{i}-{ordinal:02}")))?;
+            l::need(
+                member.object == request
+                    && member.request == request
+                    && member.grant == self.services[i].puts[slot].grant().id
+                    && member.generation == 1
+                    && member.length > 0
+                    && if batch == 127 {
+                        // Fresh control sealing may use less than the already
+                        // checked prospective control allocation.
+                        member.length <= *length
+                    } else {
+                        member.length == *length
+                    },
+            )?;
+        }
+        let latest = prefix
+            .retained_sets()
+            .iter()
+            .find(|set| {
+                set.fields().original_grant == fields.original_grant
+                    && set.fields().original_request == fields.original_request
+            })
+            .cloned();
+        Ok(NativeProtectionPlan {
+            dir: dir.to_path_buf(),
+            domain: i,
+            batch,
+            slot,
+            fields,
+            latest,
+        })
+    }
+    fn protection_fields(
         &self,
         dir: &Path,
         i: usize,
         batch: usize,
         slot: usize,
         members: &[a::Association],
-    ) -> Result<[u8; 64]> {
+    ) -> Result<a::ProtectedFields> {
         let service = &self.services[i];
         let sponsor = service
             .funded
@@ -2403,9 +2470,6 @@ impl Coordinator {
             .find(|c| c.fields().right == 2 && c.fields().stage == service.puts[slot].grant().id)
             .ok_or(Error::Denied)?;
         let q = self.id(&dir.join(format!("set-{i}-{batch}")))?;
-        let mut reference = [0; 64];
-        reference[..32].copy_from_slice(&sponsor.fields().grant);
-        reference[32..].copy_from_slice(&q);
         let time = dir.join(format!("set-time-{i}-{batch}"));
         if !time.exists() {
             l::write(&time, &self.now()?.to_be_bytes())?;
@@ -2438,7 +2502,7 @@ impl Coordinator {
                 .ok_or(Error::Invalid)?
         };
         let until = s17::current_local::retention_until(&self.work, dir, i, batch, until)?;
-        let fields = a::ProtectedFields {
+        Ok(a::ProtectedFields {
             namespace: service.enrollment.namespace,
             account: service.enrollment.account,
             policy: service.enrollment.policy,
@@ -2455,7 +2519,61 @@ impl Coordinator {
             units,
             step: 0,
             members,
-        };
+        })
+    }
+    fn protect(
+        &self,
+        dir: &Path,
+        i: usize,
+        batch: usize,
+        slot: usize,
+        members: &[a::Association],
+    ) -> Result<[u8; 64]> {
+        self.protect_checked(dir, i, batch, slot, members, None)
+    }
+    fn protect_preflighted(
+        &self,
+        dir: &Path,
+        i: usize,
+        batch: usize,
+        slot: usize,
+        members: &[a::Association],
+        plan: &NativeProtectionPlan,
+    ) -> Result<[u8; 64]> {
+        self.protect_checked(dir, i, batch, slot, members, Some(plan))
+    }
+    fn protect_checked(
+        &self,
+        dir: &Path,
+        i: usize,
+        batch: usize,
+        slot: usize,
+        members: &[a::Association],
+        plan: Option<&NativeProtectionPlan>,
+    ) -> Result<[u8; 64]> {
+        let fields = self.protection_fields(dir, i, batch, slot, members)?;
+        if let Some(plan) = plan {
+            l::need(
+                plan.dir == dir
+                    && plan.domain == i
+                    && plan.batch == batch
+                    && plan.slot == slot
+                    && plan.fields == fields,
+            )?;
+        }
+        let service = &self.services[i];
+        let sponsor = service
+            .funded
+            .iter()
+            .find(|cap| {
+                cap.fields().right == 2 && cap.fields().stage == service.puts[slot].grant().id
+            })
+            .ok_or(Error::Denied)?;
+        let q = fields.original_request;
+        let until = fields.until;
+        let mut reference = [0; 64];
+        reference[..32].copy_from_slice(&fields.original_grant);
+        reference[32..].copy_from_slice(&q);
         self.stable(
             &dir.join(format!("expected-{i}-{batch}")),
             &fields.expected_body(&service.enrollment.pin)?,
@@ -2482,6 +2600,13 @@ impl Coordinator {
         let receipt_path = dir.join(format!("protected-{i}-{batch}"));
         let response = if receipt_path.exists() {
             l::read(&receipt_path, a::MAX_PROTECTED)?.to_vec()
+        } else if let Some(plan) = plan {
+            if let Some(latest) = &plan.latest {
+                // The authenticated preflight exposes the latest renewal, not
+                // just the original S10 result. Preserve its exact refusal.
+                verify_protection(latest.bytes())?;
+            }
+            self.ten(i, 3, sponsor, q, &a::protect_body(until, &fields.members)?)?
         } else {
             let prefix = self.catalog(i)?;
             if let Some(retained) = prefix.retained_sets().iter().find(|set| {
