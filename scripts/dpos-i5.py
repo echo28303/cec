@@ -28,7 +28,7 @@ RUNTIME_ROLES = frozenset(('engine', 'helper', 'engine_guard', 'generator', 'nod
 MAX_JSON = 4 * 1024 * 1024
 HEX = re.compile(r'[0-9a-f]{64}')
 # Appointed only after independent review of the clean wallet-only build.
-REVIEWED_WALLET_SELECTION_SHA256 = None
+REVIEWED_WALLET_SELECTION_SHA256 = '6fba71dc3290afae04d4e6727bc079bf3584fe33223b736a57152eb1c52ee4a2'
 _INITIAL_PROTECTION_CONTINUATION = object()
 
 
