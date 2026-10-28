@@ -2330,6 +2330,7 @@ impl Store {
         let domain = scope.domain;
         let mut state = scope.initial.clone();
         let mut transactions = BTreeMap::new();
+        let mut local_records = Vec::new();
         let mut expected_keys = BTreeSet::new();
         if scope.arrangement.is_none() {
             expected_keys.insert(MARKER.to_vec());
@@ -2413,6 +2414,10 @@ impl Store {
             }
             expected_keys.insert(scope.row(b'i', Some(&s.request)));
             let phases = [wire::PREPARED_A, wire::PREPARED_B, 0, 0, 0];
+            // These exact rows are authenticated once in this immutable audit.
+            // Reuse their records for chain checks and local replay below;
+            // publication_audit still compares all physical and expected keys.
+            let mut records: [Option<Record>; 5] = std::array::from_fn(|_| None);
             for (index, id) in tx.records.iter().enumerate() {
                 if *id == ZERO {
                     continue;
@@ -2443,17 +2448,16 @@ impl Store {
                     },
                 ))?;
                 expected_keys.insert(scope.row(b'y', Some(id)));
+                records[index] = Some(r);
             }
             for (index, previous) in [(1, 0), (3, 2), (4, 3)] {
-                if tx.records[index] != ZERO {
-                    let r = self.publication_record_in(&tx.records[index], pair, scope)?;
+                if let Some(r) = &records[index] {
                     if r.fields().peer_record != tx.records[previous] {
                         return Err(Error::IntegrityFailure);
                     }
                 }
             }
-            if tx.records[2] != ZERO {
-                let r = self.publication_record_in(&tx.records[2], pair, scope)?;
+            if let Some(r) = &records[2] {
                 if r.fields().peer_record
                     != tx.records[if r.fields().phase == wire::COMMIT {
                         1
@@ -2465,9 +2469,7 @@ impl Store {
                 }
             }
             for (old, new) in [(0, 2), (2, 4), (1, 3)] {
-                if tx.records[old] != ZERO && tx.records[new] != ZERO {
-                    let a = self.publication_record_in(&tx.records[old], pair, scope)?;
-                    let b = self.publication_record_in(&tx.records[new], pair, scope)?;
+                if let (Some(a), Some(b)) = (&records[old], &records[new]) {
                     if b.fields().previous != a.identity()
                         || a.fields().revision.checked_add(1) != Some(b.fields().revision)
                     {
@@ -2475,11 +2477,18 @@ impl Store {
                     }
                 }
             }
+            local_records.extend(
+                records
+                    .into_iter()
+                    .flatten()
+                    .filter(|record| record.fields().domain as usize == domain),
+            );
             transactions.insert(id, (s, tx));
             it.next();
         }
         it.status().map_err(|_| Error::IntegrityFailure)?;
-        for r in self.publication_local_records_in(pair, domain, scope)? {
+        local_records.sort_by_key(|record| record.fields().revision);
+        for r in local_records {
             let (s, tx) = transactions
                 .get(&r.fields().statement)
                 .ok_or(Error::IntegrityFailure)?;
@@ -3443,6 +3452,127 @@ mod historical_audit_tests {
             payloads.push(payload);
         }
         Ok((store, closures, payloads, enrollment, credentials))
+    }
+    #[test]
+    fn publication_audit_reuses_signed_records_but_rechecks_rows_and_replay() -> Result<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = Temp(std::env::temp_dir().join(format!(
+            "cec-publication-audit-records-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix),
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let metrics = Arc::new(Metrics::default());
+        let (a, ac, _, ae, a_credentials) =
+            fixture_with_credentials(&root.0.join("a"), metrics.clone(), 17)?;
+        let (b, bc, _, be, b_credentials) =
+            fixture_with_credentials(&root.0.join("b"), metrics.clone(), 18)?;
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [1; 160],
+            domains: [&ae, &be].map(|e| wire::Domain {
+                service: *e.pin.service(),
+                key: *e.pin.public_key(),
+                enrollment: e.identity(&metrics),
+            }),
+        };
+        a.enroll_publication(&pair, 0, ZERO)?;
+        b.enroll_publication(&pair, 1, ZERO)?;
+        let closure = [ac[2].clone(), bc[2].clone()];
+        let statement = Statement {
+            capacity: pair.capacity,
+            pair: checked(pair.identity())?,
+            request: [61; 32],
+            kind: wire::PUBLISH,
+            generation: ae.lane.writer_generation,
+            session: ae.lane.writer_session,
+            native: wire::NativeBinding {
+                parent: ZERO,
+                head: [62; 32],
+                private_manifest: [63; 32],
+                public_record: [64; 32],
+                command: [65; 32],
+                command_kind: 1,
+                archive_digest: [66; 32],
+                archive_length: 64,
+            },
+            intents: closure.each_ref().map(|c| *c.members.last().unwrap()),
+            closure,
+            expected: [[0; 112]; 2],
+            next_session: ZERO,
+            next_grants: [ZERO; 2],
+        };
+        let id = checked(statement.identity())?;
+        let prepared_a = a.publication_prepare(&a_credentials.writer, &statement, None)?;
+        let prepared_b =
+            b.publication_prepare(&b_credentials.writer, &statement, Some(&prepared_a))?;
+        let decision = a.publication_decide(&a_credentials.writer, id, Some(&prepared_b), true)?;
+        let resolved =
+            b.publication_resolve(&b_credentials.recovery, &statement, &prepared_a, &decision)?;
+        let settled = a.publication_settle(&a_credentials.recovery, id, &resolved)?;
+        checked(wire::Committed::verify(
+            &pair,
+            statement,
+            [
+                prepared_a.bytes(),
+                prepared_b.bytes(),
+                decision.bytes(),
+                resolved.bytes(),
+                settled.bytes(),
+            ],
+        ))?;
+
+        let _guard = a.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        a.audit_inner()?;
+        a.audit_inner()?;
+        let scope = a.publication_scope()?;
+        let record_key = scope.row(b'y', Some(&prepared_a.identity()));
+        let original_record = a.required(&record_key, RECORD_LEN)?;
+        let mut malformed = original_record.clone();
+        *malformed.last_mut().ok_or(Error::Invalid)? ^= 1;
+        a.db.put_opt(&record_key, malformed, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(a.audit_inner().is_err());
+        a.db.put_opt(&record_key, original_record, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        a.audit_inner()?;
+
+        // A genuine signed but unreferenced row must remain an integrity error
+        // even though replay now consumes the transaction's checked records.
+        let mut fields = prepared_a.fields().clone();
+        fields.request = [81; 32];
+        let mut orphan = checked(fields.body())?;
+        orphan.extend(
+            SigningKey::from_bytes(&[17; 32])
+                .sign(&wire::signature_message(&orphan))
+                .to_bytes(),
+        );
+        let orphan = checked(Record::parse(&orphan, &pair))?;
+        let orphan_key = scope.row(b'y', Some(&orphan.identity()));
+        a.db.put_opt(&orphan_key, orphan.bytes(), &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(matches!(a.audit_inner(), Err(Error::IntegrityFailure)));
+        a.db.delete_opt(&orphan_key, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        a.audit_inner()?;
+
+        let state_key = scope.row(b'w', None);
+        let original_state = a.required(&state_key, 208)?;
+        let mut changed = State::parse(&original_state)?;
+        changed.revision += 1;
+        a.db.put_opt(&state_key, changed.encode(), &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(matches!(a.audit_inner(), Err(Error::IntegrityFailure)));
+        a.db.put_opt(&state_key, original_state, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        a.audit_inner()?;
+        Ok(())
     }
     #[test]
     fn s28_publication_reply_survives_work_but_not_incomplete_ingress() -> Result<()> {

@@ -733,7 +733,7 @@ fn restore_inventory_mode(
         return if current_startup {
             s19::discover_current_startup(driver, inventory)
         } else if complete_retry {
-            s19::discover_current_complete(driver)
+            s19::discover_current_complete(driver, Some(inventory))
         } else {
             s19::discover(driver).map(|_| ())
         };

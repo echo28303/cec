@@ -258,7 +258,7 @@ fn remaining(deadline: Instant, metrics: &Metrics) -> Result<Duration> {
     }
     Ok(d)
 }
-fn read_deadline(
+pub(crate) fn read_deadline(
     stream: &mut UnixStream,
     mut bytes: &mut [u8],
     deadline: Instant,
@@ -285,7 +285,7 @@ fn read_deadline(
     }
     Ok(())
 }
-fn write_deadline(
+pub(crate) fn write_deadline(
     stream: &mut UnixStream,
     mut bytes: &[u8],
     deadline: Instant,

@@ -1831,9 +1831,15 @@ fn complete_terminal_retry(
 }
 /// Same-owner post-reconciliation strict inventory: no pending exception.
 /// Every original decode/closure/ancestry/fresh-CURRENT check still executes.
-pub(super) fn discover_current_complete(driver: &mut Driver) -> Result<()> {
+pub(super) fn discover_current_complete(
+    driver: &mut Driver,
+    inventory: Option<StartupSenderInventory>,
+) -> Result<()> {
     let mut stage = 0;
-    discover_at(driver, &mut stage, None, true, None, None)
+    // The caller may have just collected the complete authenticated inventory
+    // while deciding which discovery path applies. Consume that same-call
+    // result; later requests still collect a new physical/catalog inventory.
+    discover_at(driver, &mut stage, None, true, inventory, None)
         .inspect_err(|error| {
             eprintln!(
                 "S28_STRICT_DISCOVERY_FAIL stage={stage} class={}",
@@ -1850,7 +1856,7 @@ pub(super) fn discover_current_complete(driver: &mut Driver) -> Result<()> {
 pub(super) fn discover_s30_original_pending(driver: &mut Driver) -> Result<()> {
     let run = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     l::need(s30::is_root(&run) && driver.sender.work == run.join("p/send"))?;
-    discover_current_complete(driver)?;
+    discover_current_complete(driver, None)?;
     let current = driver.sender.current()?;
     certificate(&driver.sender.pair, &current)?;
     l::need(current.statement.kind == w::PUBLISH && driver.publication_serial > 0)?;
