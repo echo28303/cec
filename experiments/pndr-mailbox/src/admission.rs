@@ -1087,10 +1087,11 @@ pub(super) struct HistoricalProtectionAudit {
     ledger: Ledger,
 }
 impl HistoricalProtectionAudit {
-    pub(super) fn catalog_sources(
-        &self,
-        associations: &super::AuditedAssociations,
-    ) -> Result<Vec<(u8, Vec<u8>)>> {
+    pub(super) fn catalog_sources<'a>(
+        &'a self,
+        associations: &'a super::AuditedAssociations,
+    ) -> Result<Vec<super::catalog::CatalogSource<'a>>> {
+        use super::catalog::CatalogSource;
         let mut records = Vec::new();
         for row in self
             .ledger
@@ -1101,13 +1102,13 @@ impl HistoricalProtectionAudit {
             let (receipt, _) = associations
                 .get(&row.ticket.fields.object)
                 .ok_or(Error::IntegrityFailure)?;
-            records.push((1, receipt.bytes().to_vec()));
+            records.push(CatalogSource::Object(receipt));
         }
         for row in self.ledger.sets.values() {
-            records.push((2, row.bytes().to_vec()));
+            records.push(CatalogSource::Protection(row));
         }
         for row in self.ledger.renewals.values() {
-            records.push((3, row.bytes().to_vec()));
+            records.push(CatalogSource::Renewal(row));
         }
         Ok(records)
     }
