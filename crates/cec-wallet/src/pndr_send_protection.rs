@@ -629,8 +629,17 @@ impl EscapeAuthority for NativeEscapeAuthority<'_> {
         {
             return Err(Error::Changed);
         }
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         self.authority
             .commit_escape(intent)
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!(
+                    "PNDR_RELEASE_REFUSAL stage=ESCAPE_AUTHORITY error={_error:?} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            })
             .map_err(|_| Error::Authority)
     }
 }

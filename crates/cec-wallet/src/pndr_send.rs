@@ -1387,9 +1387,24 @@ impl WalletV2 {
     ) -> Result<CheckedRelease> {
         use crate::pndr_send_protection::{Role, Scope as ProtectedScope};
         use sha2::{Digest, Sha256};
-        self.pndr_context(view)?;
-        self.store.check_native_writable()?;
-        self.store.audit_pndr_send()?;
+        macro_rules! release_stage {
+            ($stage:literal, $result:expr) => {
+                $result.inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!(concat!("PNDR_RELEASE_REFUSAL stage=", $stage));
+                })?
+            };
+        }
+        macro_rules! release_refuse {
+            ($stage:literal) => {{
+                #[cfg(test)]
+                eprintln!(concat!("PNDR_RELEASE_REFUSAL stage=", $stage));
+                return Err(WalletError::RecoveryGuarded);
+            }};
+        }
+        release_stage!("WALLET_CONTEXT", self.pndr_context(view));
+        release_stage!("WRITER", self.store.check_native_writable());
+        release_stage!("SEND_AUDIT", self.store.audit_pndr_send());
         let row = self
             .store
             .pndr_outbox(&command)?
@@ -1398,10 +1413,12 @@ impl WalletV2 {
             .store
             .pndr_send_request(&command)?
             .ok_or(WalletError::Artifact)?;
-        let frames = self
-            .store
-            .pndr_frames(&command)?
-            .ok_or(WalletError::RecoveryGuarded)?;
+        let frames =
+            release_stage!("FRAMES", self.store.pndr_frames(&command)).ok_or_else(|| {
+                #[cfg(test)]
+                eprintln!("PNDR_RELEASE_REFUSAL stage=FRAMES_MISSING");
+                WalletError::RecoveryGuarded
+            })?;
         let intent = self.store.intent_data(&command)?;
         if view.applied(&row.tx).map_err(history)?.is_some() {
             return Err(WalletError::TerminalOperation);
@@ -1426,7 +1443,7 @@ impl WalletV2 {
                     .lock_data(nf)?
                     .is_none_or(|l| l.original != row.tx || l.current_child.is_some())
             {
-                return Err(WalletError::RecoveryGuarded);
+                release_refuse!("INPUT_RESERVATION");
             }
         }
         let candidate: Id = Sha256::digest(&row.bytes).into();
@@ -1439,7 +1456,7 @@ impl WalletV2 {
                 .pair_identity()
                 .map_err(|_| WalletError::RecoveryGuarded)?
         {
-            return Err(WalletError::RecoveryGuarded);
+            release_refuse!("PAIR");
         }
         for (scope, directory, arrangement, policy) in request
             .legs
@@ -1459,14 +1476,17 @@ impl WalletV2 {
                 request.sender_receiving_policy,
             )))
         {
-            let enrolled = protection
-                .contact_references(scope)
-                .map_err(|_| WalletError::RecoveryGuarded)?;
+            let enrolled = release_stage!(
+                "CONTACT_REFERENCES",
+                protection
+                    .contact_references(scope)
+                    .map_err(|_| WalletError::RecoveryGuarded)
+            );
             if enrolled.directory != directory
                 || enrolled.arrangement != arrangement
                 || enrolled.policy != policy
             {
-                return Err(WalletError::RecoveryGuarded);
+                release_refuse!("CONTACT_BINDING");
             }
         }
         let obligation = protection.obligation();
@@ -1477,7 +1497,7 @@ impl WalletV2 {
             || archive.candidate() != candidate
             || archive.local_state() != local_state
         {
-            return Err(WalletError::RecoveryGuarded);
+            release_refuse!("OBLIGATION_ARCHIVE_BINDING");
         }
         let mut expected_frames = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
@@ -1521,7 +1541,7 @@ impl WalletV2 {
                         || binding.digest != expected.2
                 })
         {
-            return Err(WalletError::RecoveryGuarded);
+            release_refuse!("OUTPUT_BINDING");
         }
         for (scope, role, digest, length, generation) in &expected_frames {
             if obligation
@@ -1537,7 +1557,7 @@ impl WalletV2 {
                 .count()
                 != 1
             {
-                return Err(WalletError::RecoveryGuarded);
+                release_refuse!("NOTE_MEMBERSHIP");
             }
         }
         for node in obligation.nodes.iter().filter(|n| n.role == Role::Note) {
@@ -1548,7 +1568,7 @@ impl WalletV2 {
                 node.length,
                 node.generation,
             )) {
-                return Err(WalletError::RecoveryGuarded);
+                release_refuse!("EXTRA_NOTE");
             }
         }
         for (index, (digest, object)) in archive
@@ -1562,7 +1582,7 @@ impl WalletV2 {
             } else {
                 Role::FinancialArchive
             };
-            if obligation
+            let matches = obligation
                 .nodes
                 .iter()
                 .filter(|n| {
@@ -1571,10 +1591,11 @@ impl WalletV2 {
                         && n.digest == *digest
                         && n.length == object.len() as u32
                 })
-                .count()
-                != 1
-            {
-                return Err(WalletError::RecoveryGuarded);
+                .count();
+            if matches != 1 {
+                #[cfg(test)]
+                eprintln!("PNDR_RELEASE_REFUSAL archive_index={index} matches={matches}");
+                release_refuse!("ARCHIVE_MEMBER_COUNT");
             }
         }
         for (scope, locator, raw) in request
@@ -1606,29 +1627,41 @@ impl WalletV2 {
                 .count()
                 != 1
             {
-                return Err(WalletError::RecoveryGuarded);
+                release_refuse!("RECOVERY_KEY_MEMBERSHIP");
             }
         }
         // No serialized preparation or remembered allow flag can substitute for
         // freshly challenged current shared writer/publication context.
-        self.store.check_joint_selection(view.selection_hash())?;
+        release_stage!(
+            "SELECTION",
+            self.store.check_joint_selection(view.selection_hash())
+        );
         let native_selection = view.selection_hash();
         let native_generation = self.store.generation();
-        let (publication, generation, session) = native
-            .escape_context(native_selection)
-            .map_err(|_| WalletError::RecoveryGuarded)?;
-        let escape = protection
-            .escape_intent(native_selection, publication, generation, session)
-            .map_err(|_| WalletError::RecoveryGuarded)?;
-        let decision = authority
-            .commit_escape(protection, &escape)
-            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let (publication, generation, session) =
+            native.escape_context(native_selection).map_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_RELEASE_REFUSAL stage=NATIVE_CONTEXT error={_error:?}");
+                WalletError::RecoveryGuarded
+            })?;
+        let escape = release_stage!(
+            "ESCAPE_INTENT",
+            protection
+                .escape_intent(native_selection, publication, generation, session)
+                .map_err(|_| WalletError::RecoveryGuarded)
+        );
+        let decision = release_stage!(
+            "COMMIT_ESCAPE",
+            authority
+                .commit_escape(protection, &escape)
+                .map_err(|_| WalletError::RecoveryGuarded)
+        );
         if decision.intent() != &escape
             || decision.recorded_at() < request.checked_at
             || decision.recorded_at() >= request.recipient_until()?
             || decision.recorded_at() >= request.sender_until
         {
-            return Err(WalletError::RecoveryGuarded);
+            release_refuse!("DECISION_BINDING_OR_TIME");
         }
         if self.store.generation() != native_generation {
             return Err(WalletError::JournalRollback);
