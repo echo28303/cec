@@ -1790,10 +1790,14 @@ class Run:
     def guard_path(self, operator: dict) -> Path:
         return self.path / "native-signing-guards" / (operator["operator_id"] + ".json")
 
-    def save_native_guard(self, operator: dict, state: dict, engine_may_have_signed: bool, event: str) -> None:
-        atomic_json(self.guard_path(operator), {"schema": "cec-native-signing-guard-v0", "run_id": self.manifest["run_id"],
+    def save_native_guard(self, operator: dict, state: dict, engine_may_have_signed: bool, event: str, *, create_only: bool = False) -> None:
+        payload = {"schema": "cec-native-signing-guard-v0", "run_id": self.manifest["run_id"],
                     "manifest_sha256": self.manifest_hash, "operator_id": operator["operator_id"], "state": state,
-                    "engine_may_have_signed": engine_may_have_signed, "event": event})
+                    "engine_may_have_signed": engine_may_have_signed, "event": event}
+        if create_only:
+            write_new(self.guard_path(operator), encoded(payload))
+        else:
+            atomic_json(self.guard_path(operator), payload)
 
     def native_preflight(self, operator: dict) -> dict:
         require(self.manifest.get("native_signing_guard_version") == 1, "NATIVE_SIGNING_GUARD_REQUIRED")
@@ -2264,6 +2268,454 @@ def freeze_checkpoint_helper(run):
     load_checkpoint_helper(target)
 
 
+def _current_local_topology(plan):
+    """Selected profile topology, shared before keys and at permit emission."""
+    count = plan.get("validator_count")
+    return type(count) is int and count in ((1,) if type(plan.get("dpos_i5")) is dict else (4, 9))
+
+
+def _finish_initialization_tail(run, plan, generated, native_roster, nodes, binaries, commands,
+                                input_bytes, genesis_hash, reference, profile_command, *,
+                                native_proxies=None, private_api_root=None, run_type=None,
+                                source_revision=None, completion_note=None, observed_native_guard=None):
+    """One permit/manifest tail shared by fresh init and the exact bound I5 repair."""
+    run_id = read_json(run / "RUN-SENTINEL.json")["run_id"]
+    pndr_local = plan.get("pndr_local_authorization") is True
+    dpos_i5 = type(plan.get("dpos_i5")) is dict
+    generator = str(run / binaries["generator"]["file"])
+    if pndr_local:
+        require(_current_local_topology(plan)
+                and len(generated["validators"]) == len(nodes) == len(native_roster)
+                == plan["validator_count"], "PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED")
+        authorization_nodes = []
+        for public, node, native in zip(generated["validators"], nodes, native_roster):
+            configuration = run / "validators" / node["operator_id"] / "comet-home/config/config.toml"
+            authorization_nodes.append({
+                "cec_public_key_hex": public["cec_public_key_hex"],
+                "comet_public_key_hex": public["comet_public_key_hex"],
+                "transport_peer_id": public["libp2p_peer_id"],
+                "engine_node_id": node["engine_node_id"],
+                "api_address": node["api_address"], "abci_address": node["abci_address"],
+                "engine_rpc": node["engine_rpc"], "engine_p2p_address": native["engine_p2p"],
+                "transport_address": public["listen_multiaddress"],
+                "engine_config_path": str(configuration),
+                "engine_config_sha256_hex": digest(configuration),
+            })
+        authorization = {
+            "schema_version": "cec-dpos-i5-local-network-authorization-v1" if dpos_i5 else "cec-nam-local-network-authorization-v1", "run_id": run_id,
+            "network_id_hex": generated["network_id_hex"], "config_hash_hex": generated["config_hash_hex"],
+            "genesis_hash_hex": generated["genesis_hash_hex"], "engine_genesis_sha256_hex": genesis_hash,
+            "proof_profile_id_hex": generated["profile_id_hex"],
+            "genesis_artifact_hex": generated["genesis_artifact_hex"],
+            "resource_policy_id_hex": generated["resource_policy_id_hex"],
+            "descriptor_id_hex": generated["descriptor_id_hex"], "nodes": authorization_nodes,
+        }
+        # The ledger's strict CJ decoder accepts canonical bytes only.
+        write_new(run / "pndr-local-authorization.json", json.dumps(
+            authorization, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+    # NAM owners were enrolled before generation; their runtime configuration
+    # is supplied by the owner integration rather than a predecessor wallet DTO.
+    public_files = ["RUN-SENTINEL.json", "network-descriptor.json", "nam-genesis.bin", "generated-public.json",
+                    "key-possession.json", "app-state.json", "engine-genesis.json", "capacity-report.json",
+                    "resource-policy.json", "cpu-envelope.json"]
+    public_files += [str(p.relative_to(run)) for p in sorted((run / "profile").iterdir())]
+    public_files += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes for name in ["genesis.json", "config.toml"]]
+    public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
+    if pndr_local:
+        public_files.append("pndr-local-authorization.json")
+    if dpos_i5:
+        public_files += ["dpos-genesis-prepared.json", "dpos-genesis-pop-request.json",
+                         "dpos-genesis-pop-result.json", "dpos-genesis-output.json"]
+    if native_proxies is not None:
+        public_files.append("native-peer-proxies.json")
+    immutable = public_files + ["input-plan.json", "normalized-plan.json", "generation-request.json", "resolved-network-input.json"]
+    immutable += ["bin/cec_checkpoints.py", "engine-guard-candidate.json", "artifact-build.json"] + [f"validators/{n['operator_id']}/native-provisioning.json" for n in nodes]
+    immutable += [n["node_config"] for n in nodes]
+    immutable += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes
+                  for name in ["priv_validator_key.json", "node_key.json"]]
+    immutable += [str(p.relative_to(run)) for p in sorted((run / "wallet-configs").iterdir())]
+    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
+    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
+    manifest = {"schema": "cec-lab-manifest-v0", "run_id": run_id, "canonical_path": str(run),
+        "sentinel_sha256": digest(run / "RUN-SENTINEL.json"), "engine_genesis_sha256": genesis_hash,
+        "config_hash_hex": generated["config_hash_hex"], "profile_id_hex": generated["profile_id_hex"], "mode": plan["mode"],
+        "binaries": binaries, "validators": nodes, "resources": plan["local"], "public_files": public_files,
+        "immutable_files_sha256": {name: digest(run / name) for name in immutable},
+        "code_commit": source_revision or git.stdout.strip(), "dirty_tree": [] if source_revision else dirty.stdout.splitlines(), "commands": commands,
+        "wallet_protection": "NAM owner enrollment is retained separately; generator receives public owner commitments only",
+        "plan_source_sha256": hashlib.sha256(input_bytes).hexdigest(), "driver_sha256": reference["driver_sha256"]}
+    if completion_note is not None:
+        public_files.append("initializer-tail-completion.json")
+        immutable.append("initializer-tail-completion.json")
+        manifest["immutable_files_sha256"]["initializer-tail-completion.json"] = digest(run / "initializer-tail-completion.json")
+        manifest["initializer_completion"] = completion_note
+    manifest["network_id_hex"] = generated_network_identity(run, manifest)
+    if pndr_local:
+        manifest["pndr_local_authorization"] = "pndr-local-authorization.json"
+    if private_api_root is not None:
+        manifest["private_api_unix_root"] = str(private_api_root)
+    manifest["native_signing_guard_version"] = 1
+    manifest["guarded_engine"] = guarded_engine_provenance(dpos_i5)
+    if native_proxies is not None:
+        manifest["native_peer_proxies"] = native_proxies
+    write_new(run / "manifest.json", encoded(manifest))
+    write_new(run / "manifest.sha256", (digest(run / "manifest.json") + "\n").encode())
+    write_new(run / "operation.lock", b"")
+    write_new(run / "processes.json", encoded({"run_id": run_id, "manifest_sha256": digest(run / "manifest.json"), "processes": []}))
+    verified_run = (run_type or Run)(run)
+    # Reuse this initializer's actual pre-key compiled query, never data
+    # supplied by a client or persisted in the manifest. The frozen image
+    # must be the same independently pinned bytes before transferring it.
+    require(verified_run.binary_sha256("generator") == profile_command["binary_sha256"],
+            "PROFILE_IDENTITY_BINARY_CHANGED")
+    frozen_generator = Path(verified_run.binary("generator"))
+    frozen_metadata = frozen_generator.stat()
+    verified_run._compiled_profile_identity = (
+        (str(frozen_generator.resolve(strict=True)), profile_command["binary_sha256"], None, None),
+        (frozen_metadata.st_dev, frozen_metadata.st_ino, frozen_metadata.st_size, frozen_metadata.st_mtime_ns),
+        reference,
+    )
+    # This still performs the held image byte/identity, material, source,
+    # driver, context and selected local-authorization checks.
+    verified_run.require_active_profile()
+    for operator in nodes:
+        if observed_native_guard is None:
+            verified_run.save_native_guard(operator, verified_run.native_state(operator), False, "fresh_native_identity")
+        else:
+            Run.save_native_guard(verified_run, operator, observed_native_guard, False, "fresh_native_identity", create_only=True)
+    command([generator, "__validate", str(run)], run / "logs/final-genesis-validation.log", 120, plan["local"]["proof_workers"])
+    for name in immutable + ["manifest.json", "manifest.sha256"]:
+        (run / name).chmod(immutable_file_mode(name, nodes))
+    result = {"status": "INITIALIZED", "run_directory": str(run), "run_id": run_id,
+            "config_hash_hex": generated["config_hash_hex"], "mode": plan["mode"], "validators": len(nodes),
+            "wallet_names": generated["wallet_names"]}
+    result["guarded_engine"] = guarded_engine_provenance(dpos_i5)
+    return result, verified_run
+
+
+# One diagnosed, owner-authorized stopped initialization. These identities are
+# fixed from its original bindings, never supplied by a continuation request.
+_DPOS_I5_BOUND_SOURCE = "3f0ab203cf976a79b3ea311d307341af11858c92"
+_DPOS_I5_BOUND_RUNTIME = "326215e1cce04d2f62cb3dc2f229f89da94de2c0a6e539c378891f0c49506f3d"
+_DPOS_I5_BOUND_WORKERS = "27598a481e24924876dd5feaf0cecd3d54b0589a601171dd59cfbc184c1bc3cb"
+_DPOS_I5_BOUND_DRIVER = "f2783d19095803a36442700894ac0ca6157e873563d39d163de654753a6ac7e4"
+_DPOS_I5_BOUND_GENERATOR = "d4d958d8c0798a733e2e85b1e2508e694cebd89af1ec2615968de90b37dc5e52"
+_DPOS_I5_BOUND_RUN_ID = "f707c04f21984727b7eaf12f6a2c321f"
+_DPOS_I5_BOUND_PUBLIC = {
+    'guarded-engine-provenance.json': '4f81a36550cdb1a19410df24c1408ce6101d9b2b96272a7c9481fb149ed774fb',
+    'engine-guard-candidate.json': 'e986b4867382e1c5f9ec7193c7d2848995f94b89f3e5f7168829af299417efba',
+    'original-engine-lock.json': 'e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097',
+    'RUN-SENTINEL.json': '83238327aae67f881b738dcb2fde21cc23e777906927b15e41f23708a53190f2',
+    'artifact-build.json': 'bb70c00c053a6cc743c70d9435df2abb3d63625b4be59ecd6664b1748ccad1af',
+    'input-plan.json': '533162c9aa66ef1994afccbb214d43e9078fee836965eae49f0d2c62e2e9e260',
+    'normalized-plan.json': 'd1d985beb427d5b3e5146e3898c289bc20301b637191741851af31d92f7c166b',
+    'generation-request.json': 'a33099c228984d47545574572e7f61b89822cbfb4cfd32acc030a1deffb4304a',
+    'resolved-network-input.json': '2a8bebc10985ebb131c4439ccb0ee95a6f9e77f333612cf0d08def4f4d58799c',
+    'network-descriptor.json': '9e919619953e4b8957f08b673d8f13fbc397c645ae805f5483903e723246ad2a',
+    'generated-public.json': '3886bb4e9006ede4150ab70842ae830aedb91910a06193ed610392373c69e23e',
+    'nam-genesis.bin': '6cb82f54f61b12c58aca7a98aeb10e66e682b4ae9367bb0be0db5a09d8142c2a',
+    'app-state.json': 'f925aa34f9e7d2e52be23046dc44cbf8f962aca2c4be538fa78b5ee4ad49dc48',
+    'engine-genesis.json': 'b96bd38ad9db2bb69eb9683db514e59125a397a87673234356de66ad5539a816',
+    'key-possession.json': '1a675f7095f1b62c95be444cb2ef24a6449b4aec369a0190261dd1869bb25eb2',
+    'capacity-report.json': '06bcfb3f89118674c9d0279b0b597b14debdaafbd07fdb8557be259631886ddf',
+    'resource-policy.json': 'b287987209d8f4558558b1e413a8c3e7bcf2b75c01af9d3240398f495fb1a558',
+    'cpu-envelope.json': '3e69edf81309c17bfee03b2d9b5a6b6954d6dc78f6062271daca92f572dafa92',
+    'validators/v000/native-provisioning.json': 'e8f8320b37d2dea0b1705b0fe9cae80c958ea8d9d33307a10352e8c417b24589',
+    'validators/v000/node.json': '7d5c26dc958c37e3c60b03e1a1e6d29003209f82370a839eccd18670cbe2f860',
+    'validators/v000/comet-home/config/config.toml': '2a85e82a1b02b251e84861544000f932e7f32f16c2564ec1162d1840493f9a81',
+    'validators/v000/comet-home/config/genesis.json': 'b96bd38ad9db2bb69eb9683db514e59125a397a87673234356de66ad5539a816',
+    'profile/initialization-trust.json': '2577192278c6aed3f8b71b52bf2f99d8977a0141548adfc08201d6c0c595c4c1',
+    'profile/nam-parameters.bin': 'e1fb29749c7bd0870768044d5329b4e293cb2d44dae24db2554605427b19d0dd',
+    'profile/nam-verifier.bin': 'baff51d3b8ed141199d5aaa15c8bcce1da4ae910491cb537dcfdbed995a4173d',
+    'profile/Cargo.lock': '965cc830c78e2101b7c34881da4ad1666f9eb3705153e3ded10c49ecd3e27323',
+    'dpos-genesis-prepared.json': '1e5388d1e6b5a101f32ab9443ee255443d6c95cf0c76f1ef214be66ea7dc92ab',
+    'dpos-genesis-pop-request.json': 'c6a2c4f512c0794a19a609eda153be391f1c8c0087fa80b238f49dc0179b957d',
+    'dpos-genesis-pop-result.json': '614d2d1480bfcc31ad73a48cc9cd0ad82ed5ab643f524671ea24a54e3ff4d03f',
+    'dpos-genesis-output.json': '0ad1399b2f6c8e402e138a79007254ffc098e0bca9d1b9c52cd2e948a3f42d1f',
+    'logs/profile-identity.log': 'f06b93513d2190415a043ca0a462a134a7bda3acbfe29307aac6d9028927904e',
+    'logs/generator.log': 'c2fb14e9fc42d6335758da2f0319d4d9c9ad783363e634a2c385c5187b5e82d9',
+    'logs/v000-guard-bind.log': 'bcf4e399e4ba69dd819501f34f4bf5b5364336526394f1eb64204cd2039cc6be',
+    '../runtime.json': '0f4ce18f2a048134a2c442cb1593c51a80c3e169568fe11c7b011971c7e56fe6',
+    '../identities.json': 'c354692587271b97b9e61504b16e78b3f4f7f0c480dc4c8f88f2785d746de675',
+    '../plan.json': '533162c9aa66ef1994afccbb214d43e9078fee836965eae49f0d2c62e2e9e260',
+    '../prospective-plan.json': 'e06bc4cf0e9dec3ce6776a7518424751c24cb4cf836e6af61090233655c66617',
+    '../execution-outcome.json': '8f75eb644bded3b7c2889b1a9907c8b280f98d3a4c86bb952f09acc2cee3c7d6',
+    'INIT-FAILED.json': '9a26a5118c7fda8b4ed8c2d5ce9afd5d8e3cac783166d36d40d6699c38d7ae0f',
+    'FINANCIAL-INITIALIZATION-ENTERED.json': 'b0091913bc87597d3534efa42adbfa7609fbfcf1d8215a25b2e49c63a3b393b7',
+}
+
+
+def complete_dpos_i5_bound_initialization(run: Path):
+    """Finish only the original stopped PoP/BOUND initialization, never replay it.
+
+    The frozen generator/driver keep their original compiled source identity.
+    Existing private files are fingerprinted and locked, never parsed or changed.
+    The ordinary strict Run/profile validation owns admission after the tail.
+    """
+    expected = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01/native")
+    run = Path(run)
+    require(run == expected and run.resolve(strict=True) == expected
+            and ROOT == expected.parents[4], "DPOS_I5_BOUND_COMPLETION_EXACT_ROOT")
+    private(run, True)
+    for name in ("pndr-local-authorization.json", "manifest.json", "manifest.sha256", "operation.lock",
+                 "processes.json", "initializer-tail-completion.json", "logs/final-genesis-validation.log",
+                 "native-signing-guards/v000.json"):
+        require(not os.path.lexists(run / name), "DPOS_I5_BOUND_COMPLETION_REQUIRES_ABSENT_TAIL")
+    for directory in ("native-signing-guards", "metrics", "evidence", "public-history", "wallet-configs", "wallets", "keyrings"):
+        private(run / directory, True)
+        require(not any((run / directory).iterdir()), "DPOS_I5_BOUND_COMPLETION_NO_NATIVE_EXECUTION")
+    require({path.name for path in (run / "validators").iterdir()} == {"v000"}
+            and {path.name for path in (run / "validators/v000/comet-home/data").iterdir()}
+            == {"priv_validator_state.json"}, "DPOS_I5_BOUND_COMPLETION_PRISTINE_NATIVE_LAYOUT")
+
+    def check_original_public():
+        for relative, expected_hash in _DPOS_I5_BOUND_PUBLIC.items():
+            path = run / relative
+            require(path.resolve(strict=True) == Path(os.path.abspath(path))
+                    and not path.is_symlink(), "DPOS_I5_BOUND_COMPLETION_PUBLIC_PATH")
+            private(path)
+            require(digest(path) == expected_hash, "DPOS_I5_BOUND_COMPLETION_ORIGINAL_BINDING_CHANGED")
+    check_original_public()
+    expected_top = {name.split("/", 1)[0] for name in _DPOS_I5_BOUND_PUBLIC if not name.startswith("../")}
+    expected_top.update({"bin", "evidence", "keyrings", "logs", "metrics", "native-signing-guards", "profile", "public-history", "validators", "wallet-configs", "wallets"})
+    require({path.name for path in run.iterdir()} == expected_top,
+            "DPOS_I5_BOUND_COMPLETION_UNKNOWN_NATIVE_ENTRY")
+    require({path.name for path in (run / "validators/v000/native-guard").iterdir()} == {"journal.bin", "owner.lock"}
+            and {path.name for path in (run / "profile").iterdir()} == {"Cargo.lock", "initialization-trust.json", "nam-parameters.bin", "nam-verifier.bin"},
+            "DPOS_I5_BOUND_COMPLETION_UNKNOWN_PRIVATE_OR_PROFILE_ENTRY")
+    sentinel = read_json(run / "RUN-SENTINEL.json")
+    require(sentinel["schema"] == "cec-lab-run-v0" and sentinel["run_id"] == _DPOS_I5_BOUND_RUN_ID
+            and sentinel["canonical_path"] == str(expected), "DPOS_I5_BOUND_COMPLETION_SENTINEL")
+    artifact_binding = read_json(run / "artifact-build.json")
+    store_path = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store")
+    require(artifact_binding["schema"] == "cec-run-artifact-build-v1"
+            and artifact_binding["store"] == str(store_path)
+            and artifact_binding["build_id"] == _DPOS_I5_BOUND_RUNTIME,
+            "DPOS_I5_BOUND_COMPLETION_ARTIFACT_BINDING")
+    required_roles = {"engine", "helper", "engine_guard", "generator", "node", "wallet", "driver", "artifact_helper"}
+    require(set(artifact_binding["roles"]) == required_roles
+            and artifact_binding["roles"]["driver"]["sha256"] == _DPOS_I5_BOUND_DRIVER
+            and artifact_binding["roles"]["generator"]["sha256"] == _DPOS_I5_BOUND_GENERATOR,
+            "DPOS_I5_BOUND_COMPLETION_ORIGINAL_EXECUTABLES")
+    # Only already-pinned executable source may provide Store/Run validation.
+    def frozen_module(name, path, expected_hash):
+        require(path.resolve(strict=True) == path and not path.is_symlink()
+                and digest(path) == expected_hash, "DPOS_I5_BOUND_COMPLETION_FROZEN_SOURCE")
+        raw = path.read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == expected_hash, "DPOS_I5_BOUND_COMPLETION_FROZEN_SOURCE")
+        module = types.ModuleType(name)
+        module.__file__ = str(path)
+        sys.modules[name] = module
+        previous_repository = os.environ.get("CEC_LAB_REPOSITORY")
+        os.environ["CEC_LAB_REPOSITORY"] = str(ROOT)
+        try:
+            exec(compile(raw, str(path), "exec"), module.__dict__)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+        finally:
+            if previous_repository is None:
+                os.environ.pop("CEC_LAB_REPOSITORY", None)
+            else:
+                os.environ["CEC_LAB_REPOSITORY"] = previous_repository
+        return module
+    artifacts = frozen_module("cec_dpos_i5_bound_artifacts", run / "bin/cec_artifacts.py",
+                              artifact_binding["roles"]["artifact_helper"]["sha256"])
+    store = artifacts.Store(store_path, create=False)
+    selected, original_build = store.select(_DPOS_I5_BOUND_RUNTIME)
+    require(selected == _DPOS_I5_BOUND_RUNTIME and original_build["roles"] == artifact_binding["roles"],
+            "DPOS_I5_BOUND_COMPLETION_FIXED_BUILD")
+    provenance = original_build["provenance"]
+    require(provenance["schema"] == "cec-dpos-i5-build-provenance-v1"
+            and provenance["source_revision"] == _DPOS_I5_BOUND_SOURCE and provenance["source_dirty"] is False
+            and provenance["source_tree"] == "7d104b30bc723d671dd0cce33ddf9ecb57928759"
+            and provenance["compiled_profile"]["driver_sha256"] == _DPOS_I5_BOUND_DRIVER,
+            "DPOS_I5_BOUND_COMPLETION_ORIGINAL_SOURCE")
+    committed_driver = subprocess.run(["git", "show", _DPOS_I5_BOUND_SOURCE + ":scripts/cec-lab"],
+        cwd=ROOT, check=True, capture_output=True, timeout=30).stdout
+    require(hashlib.sha256(committed_driver).hexdigest() == _DPOS_I5_BOUND_DRIVER,
+            "DPOS_I5_BOUND_COMPLETION_COMMITTED_DRIVER")
+    filenames = {"engine": "cometbft", "helper": "cec-engine-observer", "engine_guard": "cec-engine-guard",
+                 "generator": "cec-lab", "node": "cec-node", "wallet": "cec-wallet",
+                 "driver": "cec-lab-driver.py", "artifact_helper": "cec_artifacts.py"}
+    require({path.name for path in (run / "bin").iterdir()} == set(filenames.values()) | {"cec_checkpoints.py"},
+            "DPOS_I5_BOUND_COMPLETION_UNKNOWN_EXECUTABLE")
+    binaries = {}
+    for role, filename in filenames.items():
+        row = original_build["roles"][role]
+        path = run / "bin" / filename
+        require(not path.is_symlink() and path.is_file() and path.stat().st_mode & 0o222 == 0
+                and path.stat().st_size == row["bytes"] and digest(path) == row["sha256"]
+                and os.path.samefile(path, store.object(row["sha256"])),
+                "DPOS_I5_BOUND_COMPLETION_FROZEN_EXECUTABLE_CHANGED")
+        binaries[role] = {"file": "bin/" + filename, "sha256": row["sha256"],
+                          "source": str(store.object(row["sha256"]))}
+    _, worker_build = store.select(_DPOS_I5_BOUND_WORKERS)
+    runtime = read_json(run.parent / "runtime.json")
+    require(runtime["schema"] == "cec-dpos-i5-runtime-v1"
+            and runtime["native_directory"] == str(run)
+            and runtime["runtime_build"] == _DPOS_I5_BOUND_RUNTIME
+            and runtime["worker_build"] == _DPOS_I5_BOUND_WORKERS
+            and set(worker_build["roles"]) == {"provider", "archive", "envelope", "seal", "contact", "verifier", "current_discovery"}
+            and runtime["roles"] == {name: {"path": str(store.object(row["sha256"])), "sha256_hex": row["sha256"]}
+                for name, row in {**original_build["roles"], **worker_build["roles"]}.items()},
+            "DPOS_I5_BOUND_COMPLETION_ORIGINAL_RUNTIME")
+    frozen = frozen_module("cec_dpos_i5_original_lab", run / "bin/cec-lab-driver.py", _DPOS_I5_BOUND_DRIVER)
+    require(frozen.ROOT == ROOT, "DPOS_I5_BOUND_COMPLETION_FROZEN_CHECKOUT")
+    plan = read_json(run / "normalized-plan.json")
+    request = read_json(run / "generation-request.json")
+    identities = read_json(run.parent / "identities.json")
+    require(read_json(run / "input-plan.json") == read_json(run.parent / "plan.json") == plan
+            and read_json(run / "resolved-network-input.json") == plan
+            and request["schema"] == "cec-lab-generation-request-v0"
+            and request["run_directory"] == str(run) and request["plan"] == plan
+            and plan["validator_count"] == 1 and plan["pndr_local_authorization"] is True
+            and type(plan.get("dpos_i5")) is dict and plan["mode"] == "cec"
+            and plan["nam_owners"] == identities["owners"]
+            and plan["nam_admission_key_hex"] == identities["admission_key_hex"],
+            "DPOS_I5_BOUND_COMPLETION_PLANS_AND_OWNERS")
+    reference = provenance["compiled_profile"]
+    generated = frozen.require_generated_profile(run, reference)
+    profile_hashes = frozen.profile_artifact_hashes(run / "profile", run / "profile/Cargo.lock")
+    require(profile_hashes == reference["artifact_sha256"], "DPOS_I5_BOUND_COMPLETION_PROFILE_BYTES")
+    public = generated["validators"]
+    require(len(public) == len(request["validators"]) == 1 and public[0]["operator_id"] == "v000",
+            "DPOS_I5_BOUND_COMPLETION_ROSTER")
+    directory = run / "validators/v000"
+    home, guard = directory / "comet-home", directory / "native-guard"
+    cfg = read_json(directory / "node.json")
+    engine_cfg = tomllib.loads((home / "config/config.toml").read_text())
+    native_roster = [{"operator_id": "v000", "engine_node_id": cfg["engine_node_id"],
+                      "engine_rpc": cfg["engine_rpc"], "engine_p2p": engine_cfg["p2p"]["laddr"].removeprefix("tcp://")}]
+    native_source_roster(native_roster)
+    routes = [{"peer_id": v["libp2p_peer_id"], "address": v["listen_multiaddress"]} for v in public]
+    genesis_hash = digest(run / "engine-genesis.json")
+    expected_cfg = frozen.fresh_node_config(run, _DPOS_I5_BOUND_RUN_ID, request["validators"][0], native_roster,
+        plan["local"], genesis_hash, generated["config_hash_hex"], routes)
+    expected_cfg["pndr_local_authorization"] = str(run / "pndr-local-authorization.json")
+    require(cfg == expected_cfg, "DPOS_I5_BOUND_COMPLETION_NODE_CONFIGURATION")
+    genesis = read_json(run / "engine-genesis.json", MAX_APPLICATION_FRAME)
+    require(genesis["app_state"] == read_json(run / "app-state.json", MAX_APPLICATION_FRAME)
+            and genesis["chain_id"] == generated["chain_id"] and genesis["initial_height"] == "1"
+            and len(genesis["validators"]) == 1 and genesis["validators"][0]["power"] == "4000000000000"
+            and base64.b64decode(genesis["validators"][0]["pub_key"]["value"], validate=True).hex()
+                == public[0]["comet_public_key_hex"], "DPOS_I5_BOUND_COMPLETION_NATIVE_GENESIS")
+    provisioning = read_json(directory / "native-provisioning.json")
+    pop_request = read_json(run / "dpos-genesis-pop-request.json")
+    pop_result = read_json(run / "dpos-genesis-pop-result.json")
+    require(provisioning["public_identity"] == read_json(run / "logs/v000-guard-provision.log")
+            and provisioning["public_identity"]["public_key_hex"] == public[0]["comet_public_key_hex"]
+                == request["validators"][0]["comet_public_key_hex"] == pop_request["registration"]["consensus_hex"] == pop_result["public_key_hex"]
+            and provisioning["public_identity"]["node_id"] == cfg["engine_node_id"]
+            and pop_request["context_hex"] == pop_result["context_hex"]
+            and read_json(run / "logs/generator.log") == generated,
+            "DPOS_I5_BOUND_COMPLETION_ORIGINAL_IDENTITIES_AND_POP")
+    require(provisioning["schema"] == "cec-lab-native-provisioning-v0"
+            and provisioning["run_id"] == _DPOS_I5_BOUND_RUN_ID and provisioning["operator_id"] == "v000"
+            and provisioning["original_initializer_retained_identity"] is True
+            and provisioning["genesis_sha256"] == genesis_hash
+            and provisioning["native_config_sha256"] == digest(home / "config/config.toml")
+            and read_json(run / "logs/v000-guard-bind.log") == {"schema": "cec-native-guard-bind-v0", "status": "BOUND", "run_id": _DPOS_I5_BOUND_RUN_ID},
+            "DPOS_I5_BOUND_COMPLETION_ORIGINAL_BOUND_PROVISIONING")
+    before, after_pop, bound = (provisioning[name] for name in ("files_before_genesis_pop", "files_before_initializer", "bound_files"))
+    require(set(before) == set(after_pop) == set(bound)
+            == {"validator_key", "node_key", "initial_state", "guard_journal", "guard_owner_lock"}
+            and all(before[k] == after_pop[k] == bound[k] for k in before if k != "guard_journal")
+            and before["guard_journal"]["bytes"] < after_pop["guard_journal"]["bytes"] < bound["guard_journal"]["bytes"]
+            and bound["initial_state"]["sha256"] == "2b1da002d8717cb909a2af354caf9ddf2b3e125ada6531858cdcb90adec83f6b",
+            "DPOS_I5_BOUND_COMPLETION_PRISTINE_PERSISTED_HISTORY")
+    nodes = [{"operator_id": "v000", "node_config": "validators/v000/node.json", "engine_home": "validators/v000/comet-home",
+              "api_address": cfg["api_address"], "abci_address": cfg["abci_address"], "engine_rpc": cfg["engine_rpc"],
+              "engine_node_id": cfg["engine_node_id"], "native_guard_directory": "validators/v000/native-guard"}]
+    paths = {"validator_key": home / "config/priv_validator_key.json", "node_key": home / "config/node_key.json",
+             "initial_state": home / "data/priv_validator_state.json", "guard_journal": guard / "journal.bin", "guard_owner_lock": guard / "owner.lock"}
+    with contextlib.ExitStack() as held:
+        # Lock the original files only; absence never creates a substitute.
+        for path in (guard / "owner.lock", paths["validator_key"], directory / "identity/cec-continuity.bin", directory / "cec-data/LOCK"):
+            private(path)
+            descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stream = held.enter_context(os.fdopen(descriptor, "r+b"))
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def check_actual_bound_files():
+            for name, path in paths.items():
+                private(path)
+                info = path.stat()
+                require({"sha256": digest(path), "device": info.st_dev, "inode": info.st_ino, "bytes": info.st_size} == bound[name],
+                        "DPOS_I5_BOUND_COMPLETION_PRIVATE_FINGERPRINT_CHANGED")
+        check_actual_bound_files()
+        census = artifacts.process_references(run, [(row["device"], row["inode"]) for row in bound.values()])
+        related_unreadable = []
+        private_inodes = {(row["device"], row["inode"]) for row in bound.values()}
+        for pid in census["unreadable_pids"]:
+            proc = Path("/proc") / str(pid)
+            links = [proc / "cwd", proc / "exe"]
+            try:
+                links.extend((proc / "fd").iterdir())
+            except OSError:
+                pass
+            visible_reference = False
+            for link in links:
+                try:
+                    target = link.readlink()
+                    if target.is_absolute() and (target == run or run in target.parents):
+                        visible_reference = True
+                    info = link.stat()
+                    if (info.st_dev, info.st_ino) in private_inodes:
+                        visible_reference = True
+                except OSError:
+                    pass
+            if visible_reference:
+                related_unreadable.append(pid)
+        require(not census["active_pids"] and not related_unreadable,
+                "DPOS_I5_BOUND_COMPLETION_CONFLICTING_PROCESS")
+        ports = [cfg["api_address"], cfg["abci_address"], cfg["engine_rpc"], native_roster[0]["engine_p2p"],
+                 "127.0.0.1:" + public[0]["listen_multiaddress"].rsplit("/", 1)[1]]
+        require(len(set(ports)) == 5, "DPOS_I5_BOUND_COMPLETION_DISTINCT_PORTS")
+        for address in ports:
+            host, port = address.rsplit(":", 1)
+            require(host == "127.0.0.1" and 0 < int(port) <= 65535, "DPOS_I5_BOUND_COMPLETION_LOOPBACK_PORT")
+            listener = held.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            listener.bind((host, int(port)))
+        # A fresh read-only compiled query establishes the reusable in-memory
+        # profile result; persisted JSON never appoints a verifier or cache.
+        reference, profile_command, _ = frozen.reference_profile_identity(Path(binaries["generator"]["source"]), _DPOS_I5_BOUND_GENERATOR)
+        require(reference == provenance["compiled_profile"], "DPOS_I5_BOUND_COMPLETION_COMPILED_PROFILE")
+        check_original_public()
+        check_actual_bound_files()
+        helper_path = ROOT / "scripts/cec-lab"
+        require(Path(__file__).resolve() == helper_path, "DPOS_I5_BOUND_COMPLETION_MAINTAINED_HELPER")
+        helper_revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+            capture_output=True, text=True, timeout=15).stdout.strip()
+        helper_diff = subprocess.run(["git", "diff", "--binary", "HEAD", "--", "scripts/cec-lab"], cwd=ROOT,
+            check=True, capture_output=True, timeout=15).stdout
+        completion = {"schema": "cec-dpos-i5-initializer-tail-completion-v1", "run_id": _DPOS_I5_BOUND_RUN_ID,
+            "original_source_revision": _DPOS_I5_BOUND_SOURCE, "original_runtime_build": _DPOS_I5_BOUND_RUNTIME,
+            "original_worker_build": _DPOS_I5_BOUND_WORKERS, "original_driver_sha256": _DPOS_I5_BOUND_DRIVER,
+            "original_generator_sha256": _DPOS_I5_BOUND_GENERATOR, "completion_helper_revision": helper_revision,
+            "completion_helper_sha256": digest(helper_path), "completion_helper_dirty": bool(helper_diff),
+            "completion_helper_tracked_diff_sha256": hashlib.sha256(helper_diff).hexdigest(), "completed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "retained_failed_initialization_sha256": digest(run / "INIT-FAILED.json"),
+            "process_observation": {"scope": "exact retained native paths/inodes; original identity locks and all five bound ports held",
+                "visible_run_references": 0, "unrelated_unreadable_process_count": len(census["unreadable_pids"]),
+                "visibility_limitation": "unrelated unreadable processes were not certified absent; no host-wide service-absence claim"},
+            "original_public_sha256": _DPOS_I5_BOUND_PUBLIC,
+            "scope": "missing permit/manifest tail only; original PoP/BOUND, genesis proofs and failure retained; no native launch"}
+        write_new(run / "initializer-tail-completion.json", encoded(completion))
+        native_guard = {"height": 0, "round": 0, "step": 0, "state_sha256": bound["initial_state"]["sha256"],
+            "key_sha256": bound["validator_key"]["sha256"],
+            "validation": "original pristine bound-file fingerprint equality; no private key or journal payload parsed by completion",
+            "private_journal": {"sha256": bound["guard_journal"]["sha256"], "bytes": bound["guard_journal"]["bytes"]},
+            "journal_validation": "original retained PoP/BOUND hash and length; native guard verifies private records before signing"}
+        result, validated = _finish_initialization_tail(run, plan, generated, native_roster, nodes, binaries,
+            [{**profile_command, "scope": "initializer-tail read-only compiled profile validation"}],
+            (run / "input-plan.json").read_bytes(), genesis_hash, reference, profile_command,
+            run_type=frozen.Run, source_revision=_DPOS_I5_BOUND_SOURCE, completion_note=completion,
+            observed_native_guard=native_guard)
+        check_actual_bound_files()
+        result["initializer_completion"] = completion
+        return result, frozen, validated
+
+
 def initialize(args) -> dict:
     # Only the maintained source may initialize new runs. Frozen drivers are
     # replay/lifecycle inputs and must not become an alternate copy workflow.
@@ -2299,6 +2751,7 @@ def initialize(args) -> dict:
     plan, plan_command = validated_local_plan(Path(args.generator), profile_command["binary_sha256"],
                                               source, input_bytes)
     dpos_i5 = type(plan.get("dpos_i5")) is dict
+    require(not plan.get("pndr_local_authorization") or _current_local_topology(plan), "PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED")
     candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None), dpos_i5=dpos_i5)
     resource_policy = load_policy(getattr(args, "resource_config", None))
     expected_policy = vars(args).get("expected_resource_policy")
@@ -2577,105 +3030,10 @@ def initialize(args) -> dict:
                           "api_address": config["api_address"], "abci_address": config["abci_address"], "engine_rpc": config["engine_rpc"],
                           "engine_node_id": node_ids[index]})
             nodes[-1]["native_guard_directory"] = f"validators/{name}/native-guard"
-        if pndr_local:
-            require(plan["validator_count"] in (4, 9)
-                    and len(generated["validators"]) == len(nodes) == len(native_roster)
-                    == plan["validator_count"], "PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED")
-            authorization_nodes = []
-            for public, node, native in zip(generated["validators"], nodes, native_roster):
-                configuration = run / "validators" / node["operator_id"] / "comet-home/config/config.toml"
-                authorization_nodes.append({
-                    "cec_public_key_hex": public["cec_public_key_hex"],
-                    "comet_public_key_hex": public["comet_public_key_hex"],
-                    "transport_peer_id": public["libp2p_peer_id"],
-                    "engine_node_id": node["engine_node_id"],
-                    "api_address": node["api_address"], "abci_address": node["abci_address"],
-                    "engine_rpc": node["engine_rpc"], "engine_p2p_address": native["engine_p2p"],
-                    "transport_address": public["listen_multiaddress"],
-                    "engine_config_path": str(configuration),
-                    "engine_config_sha256_hex": digest(configuration),
-                })
-            authorization = {
-                "schema_version": "cec-dpos-i5-local-network-authorization-v1" if dpos_i5 else "cec-nam-local-network-authorization-v1", "run_id": run_id,
-                "network_id_hex": generated["network_id_hex"], "config_hash_hex": generated["config_hash_hex"],
-                "genesis_hash_hex": generated["genesis_hash_hex"], "engine_genesis_sha256_hex": genesis_hash,
-                "proof_profile_id_hex": generated["profile_id_hex"],
-                "genesis_artifact_hex": generated["genesis_artifact_hex"],
-                "resource_policy_id_hex": generated["resource_policy_id_hex"],
-                "descriptor_id_hex": generated["descriptor_id_hex"], "nodes": authorization_nodes,
-            }
-            # The ledger's strict CJ decoder accepts canonical bytes only.
-            write_new(run / "pndr-local-authorization.json", json.dumps(
-                authorization, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
-        # NAM owners were enrolled before generation; their runtime configuration
-        # is supplied by the owner integration rather than a predecessor wallet DTO.
-        public_files = ["RUN-SENTINEL.json", "network-descriptor.json", "nam-genesis.bin", "generated-public.json",
-                        "key-possession.json", "app-state.json", "engine-genesis.json", "capacity-report.json",
-                        "resource-policy.json", "cpu-envelope.json"]
-        public_files += [str(p.relative_to(run)) for p in sorted((run / "profile").iterdir())]
-        public_files += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes for name in ["genesis.json", "config.toml"]]
-        public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
-        if pndr_local:
-            public_files.append("pndr-local-authorization.json")
-        if dpos_i5:
-            public_files += ["dpos-genesis-prepared.json", "dpos-genesis-pop-request.json",
-                             "dpos-genesis-pop-result.json", "dpos-genesis-output.json"]
-        if native_proxies is not None:
-            public_files.append("native-peer-proxies.json")
-        immutable = public_files + ["input-plan.json", "normalized-plan.json", "generation-request.json", "resolved-network-input.json"]
-        immutable += ["bin/cec_checkpoints.py", "engine-guard-candidate.json", "artifact-build.json"] + [f"validators/{n['operator_id']}/native-provisioning.json" for n in nodes]
-        immutable += [n["node_config"] for n in nodes]
-        immutable += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes
-                      for name in ["priv_validator_key.json", "node_key.json"]]
-        immutable += [str(p.relative_to(run)) for p in sorted((run / "wallet-configs").iterdir())]
-        git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
-        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
-        manifest = {"schema": "cec-lab-manifest-v0", "run_id": run_id, "canonical_path": str(run),
-            "sentinel_sha256": digest(run / "RUN-SENTINEL.json"), "engine_genesis_sha256": genesis_hash,
-            "config_hash_hex": generated["config_hash_hex"], "profile_id_hex": generated["profile_id_hex"], "mode": plan["mode"],
-            "binaries": binaries, "validators": nodes, "resources": plan["local"], "public_files": public_files,
-            "immutable_files_sha256": {name: digest(run / name) for name in immutable},
-            "code_commit": git.stdout.strip(), "dirty_tree": dirty.stdout.splitlines(), "commands": commands,
-            "wallet_protection": "NAM owner enrollment is retained separately; generator receives public owner commitments only",
-            "plan_source_sha256": hashlib.sha256(input_bytes).hexdigest(), "driver_sha256": digest(Path(__file__))}
-        manifest["network_id_hex"] = generated_network_identity(run, manifest)
-        if pndr_local:
-            manifest["pndr_local_authorization"] = "pndr-local-authorization.json"
-        if private_api_root is not None:
-            manifest["private_api_unix_root"] = str(private_api_root)
-        manifest["native_signing_guard_version"] = 1
-        manifest["guarded_engine"] = guarded_engine_provenance(dpos_i5)
-        if native_proxies is not None:
-            manifest["native_peer_proxies"] = native_proxies
-        write_new(run / "manifest.json", encoded(manifest))
-        write_new(run / "manifest.sha256", (digest(run / "manifest.json") + "\n").encode())
-        write_new(run / "operation.lock", b"")
-        write_new(run / "processes.json", encoded({"run_id": run_id, "manifest_sha256": digest(run / "manifest.json"), "processes": []}))
-        verified_run = Run(run)
-        # Reuse this initializer's actual pre-key compiled query, never data
-        # supplied by a client or persisted in the manifest. The frozen image
-        # must be the same independently pinned bytes before transferring it.
-        require(verified_run.binary_sha256("generator") == profile_command["binary_sha256"],
-                "PROFILE_IDENTITY_BINARY_CHANGED")
-        frozen_generator = Path(verified_run.binary("generator"))
-        frozen_metadata = frozen_generator.stat()
-        verified_run._compiled_profile_identity = (
-            (str(frozen_generator.resolve(strict=True)), profile_command["binary_sha256"], None, None),
-            (frozen_metadata.st_dev, frozen_metadata.st_ino, frozen_metadata.st_size, frozen_metadata.st_mtime_ns),
-            reference,
-        )
-        # This still performs the held image byte/identity, material, source,
-        # driver, context and selected local-authorization checks.
-        verified_run.require_active_profile()
-        for operator in nodes:
-            verified_run.save_native_guard(operator, verified_run.native_state(operator), False, "fresh_native_identity")
-        command([generator, "__validate", str(run)], run / "logs/final-genesis-validation.log", 120, plan["local"]["proof_workers"])
-        for name in immutable + ["manifest.json", "manifest.sha256"]:
-            (run / name).chmod(immutable_file_mode(name, nodes))
-        result = {"status": "INITIALIZED", "run_directory": str(run), "run_id": run_id,
-                "config_hash_hex": generated["config_hash_hex"], "mode": plan["mode"], "validators": len(nodes),
-                "wallet_names": generated["wallet_names"]}
-        result["guarded_engine"] = guarded_engine_provenance(dpos_i5)
+        result, _ = _finish_initialization_tail(
+            run, plan, generated, native_roster, nodes, binaries, commands,
+            input_bytes, genesis_hash, reference, profile_command,
+            native_proxies=native_proxies, private_api_root=private_api_root)
         return result
     except BaseException as error:
         atomic_json(run / "INIT-FAILED.json", {"status": "FAIL", "error_type": type(error).__name__,

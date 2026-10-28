@@ -362,6 +362,31 @@ class Journey:
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
                    bool, 'AUTHENTICATED_PROVIDER_STARTUP', 900)
 
+    def take_original_owner_offline(self):
+        # Preserve the original device data at an unpassed cold location. Restore
+        # receives only its saved kit/card and the authenticated service/history
+        # endpoints; its old wallet, keyring and public view are unavailable.
+        cold = ROOT/'offline-owner'
+        private_dir(cold)
+        private_dir(cold/'r')
+        records = []
+        for name in ('wallet', 'keyring', 'public-pages'):
+            source, retained = ROOT/'w/r'/name, cold/'r'/name
+            info = source.lstat()
+            need(stat.S_ISDIR(info.st_mode) and not source.is_symlink()
+                 and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+                 and not os.path.lexists(retained), 'EXACT_INACTIVE_ORIGINAL_OWNER')
+            os.rename(source, retained)
+            records.append({'name': name, 'device': info.st_dev, 'inode': info.st_ino})
+        for parent in (ROOT/'w/r', cold/'r'):
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        save(ROOT/'original-owner-offline.json', {'status': 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE',
+             'preserved_inodes': records, 'restoration_receives_cold_path': False})
+
     def execute(self):
         self.run.start()
         self.until(self.height, lambda height: height >= 2, 'INITIAL_NATIVE_HISTORY')
@@ -380,6 +405,7 @@ class Journey:
         adoption = self.operation(config, {'op': 'adopt', 'entitlement': entitlements[0]['identity_hex']})
         request = self.operation(config, {'op': 'request', 'claim': adoption['planned']['outputs'][0],
                                          'units': 2048000000000001}, confirm=False)
+        self.take_original_owner_offline()
         # No owner command follows submission until original-kit restore. Native
         # observation never opens the original owner or supplies private claims.
         request_id = request['planned']['inputs'][0]
@@ -516,32 +542,110 @@ def execute(args):
         error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
         raise
     finally:
-        stopped = None
-        cleanup_errors = []
-        if journey is not None:
-            try:
-                stopped = journey.run.stop()
-            except BaseException as cleanup_error:
-                cleanup_errors.append(type(cleanup_error).__name__)
-            finally:
-                journey.stop_clock.set()
-                if journey.clock_thread is not None:
-                    journey.clock_thread.join(timeout=5)
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome.json')
+
+
+def stop_owned_journey(capture, journey, success, error, outcome_path):
+    stopped = None
+    cleanup_errors = []
+    if journey is not None:
         try:
-            processes = capture.stop()
+            stopped = journey.run.stop()
         except BaseException as cleanup_error:
-            processes = None
             cleanup_errors.append(type(cleanup_error).__name__)
-        save(ROOT/'execution-outcome.json', {'success': success, 'error': error,
-            'native_stop': stopped, 'owned_children': processes,
-            'cleanup_errors': cleanup_errors,
-            'real_clock_error': None if journey is None else journey.clock_error,
-            'retained_same_journey': True, 'automatic_retry_authorized': False})
-        need(not cleanup_errors, 'OWNED_PROCESS_CLEANUP_INCOMPLETE')
+        finally:
+            journey.stop_clock.set()
+            if journey.clock_thread is not None:
+                journey.clock_thread.join(timeout=5)
+    try:
+        processes = capture.stop()
+    except BaseException as cleanup_error:
+        processes = None
+        cleanup_errors.append(type(cleanup_error).__name__)
+    save(outcome_path, {'success': success, 'error': error,
+        'native_stop': stopped, 'owned_children': processes,
+        'cleanup_errors': cleanup_errors,
+        'real_clock_error': None if journey is None else journey.clock_error,
+        'retained_same_journey': True, 'automatic_retry_authorized': False})
+    need(not cleanup_errors, 'OWNED_PROCESS_CLEANUP_INCOMPLETE')
+
+
+
+def continue_bound_initialization(args):
+    """One diagnosed prelaunch tail; never reenter the financial initializer."""
+    runtime_id = '326215e1cce04d2f62cb3dc2f229f89da94de2c0a6e539c378891f0c49506f3d'
+    worker_id = '27598a481e24924876dd5feaf0cecd3d54b0589a601171dd59cfbc184c1bc3cb'
+    need(CHECKOUT == CANONICAL_CHECKOUT and CHECKOUT.resolve() == CHECKOUT
+         and args.artifact_build == runtime_id and args.worker_build == worker_id
+         and args.window_scale_seconds == 60, 'EXACT_ORIGINAL_INITIALIZATION_CONTINUATION')
+    private_dir(ROOT)
+    need(read_json(ROOT/'prospective-plan.json') == journey_plan(60), 'ORIGINAL_PROSPECTIVE_PLAN')
+    original = read_json(ROOT/'execution-outcome.json')
+    need(original == {'success': False, 'error': 'PHASE_FAILED_SEE_PRIVATE_CAPTURE',
+         'native_stop': None, 'owned_children': [], 'cleanup_errors': [],
+         'real_clock_error': None, 'retained_same_journey': True,
+         'automatic_retry_authorized': False}, 'EXACT_STOPPED_PRELAUNCH_FAILURE')
+    labels = {'001-identities', '002-compiled-profile', '003-initialize'}
+    need({p.name for p in (ROOT/'captures').iterdir() if p.is_dir()} == labels,
+         'NO_LATER_OR_UNCERTAIN_OWNER_PHASE')
+    for label, code in [('001-identities', 0), ('002-compiled-profile', 0), ('003-initialize', 1)]:
+        need(read_json(ROOT/'captures'/label/'result.json') == {'exit_code': code},
+             'ORIGINAL_INITIALIZATION_PHASE_RESULTS')
+    failure = b''
+    for name in ('stdout', 'stderr'):
+        path = ROOT/'captures/003-initialize'/name
+        need(path.is_file() and not path.is_symlink() and path.stat().st_size <= MAX_JSON,
+             'ORIGINAL_INITIALIZATION_ERROR_CAPTURE')
+        failure += path.read_bytes()
+    need(json.loads(failure) == {'status': 'FAIL', 'error': 'PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED'},
+         'EXACT_TOPOLOGY_REFUSAL_REQUIRED')
+    for name in ('service-origin.json', 'clock', 'provider-plan', 'saved-recovery', 'recovery',
+                 'result.json', 'execution-outcome-continuation-01.json'):
+        need(not os.path.lexists(ROOT/name), 'PRELAUNCH_CONTINUATION_ONLY')
+    for role in ('p', 'q', 'r'):
+        need(not os.path.lexists(ROOT/'w'/role/'setup-command')
+             and not os.path.lexists(ROOT/'w'/role/'identity-ready'), 'OWNER_NOT_YET_ENROLLED')
+    artifacts = artifact_module()
+    store = artifacts.Store(create=False)
+    need(store.root == Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store'),
+         'CANONICAL_ARTIFACT_STORE_REQUIRED')
+    _, runtime = store.select(runtime_id)
+    _, workers = store.select(worker_id)
+    need(set(runtime['roles']) == RUNTIME_ROLES
+         and set(workers['roles']) == {'provider', 'archive', 'envelope', 'seal', 'contact', 'verifier', 'current_discovery'},
+         'EXACT_ORIGINAL_ARTIFACT_ROLES')
+    roles = {name: {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+             for name, row in {**runtime['roles'], **workers['roles']}.items()}
+    need(read_json(ROOT/'runtime.json') == {'schema': 'cec-dpos-i5-runtime-v1',
+         'native_directory': str(ROOT/'native'), 'runtime_build': runtime_id,
+         'worker_build': worker_id, 'roles': roles}, 'ORIGINAL_RUNTIME_BINDING')
+    capture = Capture()
+    capture.ordinal = 3
+    journey = None
+    success = False
+    error = None
+    try:
+        completion, original_lab, run = load_lab().complete_dpos_i5_bound_initialization(ROOT/'native')
+        capture.ordinal += 1
+        folder = ROOT/'captures'/'004-initializer-tail'
+        private_dir(folder)
+        save(folder/'result.json', {'exit_code': 0, 'completion': completion})
+        run.enforce_workload_envelope()
+        journey = Journey(capture, original_lab, run, roles)
+        outcome = journey.execute()
+        save(ROOT/'result.json', outcome)
+        success = True
+        return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+    except BaseException as caught:
+        error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+        raise
+    finally:
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-continuation-01.json')
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
@@ -554,6 +658,8 @@ def main():
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)
+        elif args.action == 'resume-initialization':
+            result = continue_bound_initialization(args)
         else:
             result, _, _ = preflight(args.artifact_build, scale=args.window_scale_seconds)
     print(encoded(result).decode(), end='')
