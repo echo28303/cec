@@ -2724,6 +2724,8 @@ _DPOS_I5_REVIEWED_NODE_SELECTION_SHA256 = "51fc89239937c50c990eae8bdbafae9197a6d
 # selection02 may continue its exact stopped application-assembly failure.
 _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256 = "a547869979a49c4c213bc0cf5e63d00941bb3368df1ece202f7ca1fcac3c5113"
 _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256 = "6c497f0a364556c6b996e15d42901a352fb269379535dcd6d1deb259e8730075"
+_DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256 = None
+_DPOS_I5_REVIEWED_GUARD_CANDIDATE01_SHA256 = None
 _DPOS_I5_COMPLETED_MANIFEST_SHA256 = "2b7c07cc593f0aadd11e6938f1b93cfa8bccfd543bdbb606750f6ed953975b52"
 _DPOS_I5_ORIGINAL_PERMIT_SHA256 = "29b3b325f3a3e9cb7ab16d7196976375cd52e9a51388fc6b43b37c3c39311735"
 
@@ -2852,19 +2854,54 @@ def _dpos_i5_selected_node_adapter(original, run, selected, predecessor, manifes
         require(node_image["file"] is not None and image(os.fstat(node_image["file"].fileno())) == node_image["image"]
                 and image(node_path.stat()) == node_image["image"] and not node_path.is_symlink()
                 and digest(selection_path) == selection_sha, "DPOS_I5_SELECTED_NODE_IMAGE_CHANGED")
+    def selected_guard(owner):
+        guard = getattr(owner, "_dpos_i5_selected_guard", None)
+        if guard is not None:
+            require(image(os.fstat(guard["file"].fileno())) == image(guard["path"].stat()) == guard["image"]
+                    and not guard["path"].is_symlink()
+                    and digest(run / "guard-repair-selection-01.json") == _DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256,
+                    "DPOS_I5_SELECTED_GUARD_IMAGE_CHANGED")
+        return guard
 
     class SelectedNodeRun(original.Run):
         def binary(self, name):
             if name == "node":
                 check_node_image()
                 return str(node_path)
+            if name == "engine_guard":
+                guard = selected_guard(self)
+                if guard is not None:
+                    return str(guard["path"])
             return super().binary(name)
         def binary_sha256(self, name):
             if name == "node":
                 check_node_image()
                 return selected["node_sha256"]
+            if name == "engine_guard":
+                guard = selected_guard(self)
+                if guard is not None:
+                    return guard["value"]["guard_sha256"]
             return super().binary_sha256(name)
         def check_process(self, record):
+            if record.get("kind") == "engine":
+                guard = selected_guard(self)
+                if guard is not None:
+                    original_guard = str(run / manifest["binaries"]["engine_guard"]["file"])
+                    require(record.get("executable") in (original_guard, str(guard["path"])), "DPOS_I5_GUARD_PROCESS_EXECUTABLE")
+                    if record.get("executable") == original_guard:
+                        require(record.get("terminal") == "STOPPED_PIDFD_EXIT_OBSERVED", "DPOS_I5_ORIGINAL_GUARD_MUST_REMAIN_STOPPED")
+                    else:
+                        expected = {"guard_selection_sha256": _DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256,
+                                    "guard_binary_sha256": guard["value"]["guard_sha256"],
+                                    "guard_artifact_build": guard["value"]["guard_build_id"],
+                                    "guard_source_revision": guard["value"]["source_revision"],
+                                    "guard_candidate_sha256": guard["value"]["candidate_lock_sha256"]}
+                        require(all(record.get(key) == value for key, value in expected.items()), "DPOS_I5_GUARD_PROCESS_PROVENANCE")
+                        running = super().check_process(record)
+                        if running:
+                            actual = (Path("/proc") / str(record["pid"]) / "exe").stat()
+                            require((actual.st_dev, actual.st_ino) == guard["image"][:2], "DPOS_I5_GUARD_PROCESS_IMAGE")
+                        return running
             if record.get("kind") == "node":
                 require(record.get("executable") in (original_node, str(node_path)) or record.get("executable") in retired,
                         "DPOS_I5_NODE_PROCESS_EXECUTABLE")
@@ -2890,12 +2927,21 @@ def _dpos_i5_selected_node_adapter(original, run, selected, predecessor, manifes
                     return running
             return super().check_process(record)
         def save_processes(self, processes):
+            guard = selected_guard(self)
             for record in processes:
                 if record.get("kind") == "node" and record.get("executable") == str(node_path):
                     context = {"node_selection_sha256": selection_sha, "node_binary_sha256": selected["node_sha256"],
                                "node_artifact_build": selected["node_build_id"], "node_source_revision": selected["source_revision"]}
                     require(all(name not in record or record[name] == value for name, value in context.items()),
                             "DPOS_I5_NODE_PROCESS_PROVENANCE_CHANGED")
+                    record.update(context)
+                if guard is not None and record.get("kind") == "engine" and record.get("executable") == str(guard["path"]):
+                    context = {"guard_selection_sha256": _DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256,
+                               "guard_binary_sha256": guard["value"]["guard_sha256"],
+                               "guard_artifact_build": guard["value"]["guard_build_id"],
+                               "guard_source_revision": guard["value"]["source_revision"],
+                               "guard_candidate_sha256": guard["value"]["candidate_lock_sha256"]}
+                    require(all(key not in record or record[key] == value for key, value in context.items()), "DPOS_I5_GUARD_PROCESS_PROVENANCE_CHANGED")
                     record.update(context)
             return super().save_processes(processes)
 
@@ -2993,29 +3039,40 @@ def _dpos_i5_stopped_node_context(run, adapted, manifest, previous_node_path):
                 "1aac188d5304f3f64a8d8f0272708fa7bd16b22f12c44488e44022af5f3c699d", 4,
                 "f3331c016e1e81c92b6374cc6a19eabf0e8af72401dd862cbb1a7dc60ec40642",
                 104127, "d354f1dd02ff0af90f26c11de0faf717af81710d6ea2c5d9cfc981886156a38b",
-                ("MANIFEST-000020", "000008.sst", "000009.sst", "000010.sst", "000019.log")),
+                ("MANIFEST-000020", "000008.sst", "000009.sst", "000010.sst", "000019.log"),
+                "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36", "STOPPED_PIDFD_EXIT_OBSERVED"),
             "c0c739b004881c6281f4dbd27fdb5f265d96b38b7d2704a6981962f6b16632ba": (
                 "execution-outcome-protection-repair-01.json", "e8f84fb3e72b393cea1aa269f33b80a832eba6837e1b6aa3aa698ec427a1b21d",
                 "b5ec2723d8fe78ef225150d0702621543b9d8027277e7aa225e7db3843e0754e", 6,
                 "233776c97c75bb3c36684a94b21a7d77c97ed86c00eb8afa560de96c034e074f",
                 578103, "c05a939caca3d0732ba868e87fd9eb82a237512dad181684b2a153092b024c83",
-                ("MANIFEST-000028", "000008.sst", "000009.sst", "000010.sst", "000023.sst", "000024.sst", "000025.sst", "000026.sst", "000027.log")),
+                ("MANIFEST-000028", "000008.sst", "000009.sst", "000010.sst", "000023.sst", "000024.sst", "000025.sst", "000026.sst", "000027.log"),
+                "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36", "STOPPED_PIDFD_EXIT_OBSERVED"),
             "8334f2948a90818d677820f89afb431ea7d5302786b5873f257dc320f8a4a8da": (
                 "execution-outcome-adoption-repair-01.json", "47579fb9aae6589a29a3e8fd0ab15a8b4f380dcceeb7b3a482616c3c1096665e",
                 "a0e1ada3dc8088de3042244e8fab3e4e0d98fa3fc5c55d27056b7dcaa005a3b1", 8,
                 "5ea55e66e54c8565bb1fa5e36c285c4d65d9e9e6995f0dbd691e2b042f6b566e",
                 1764841, "426a090ec3c2c79c2659416f93fc04729d78c56507054353be8b1ea4e2001dab",
-                ("MANIFEST-000036", "000008.sst", "000009.sst", "000010.sst", "000023.sst", "000024.sst", "000025.sst", "000026.sst", "000031.sst", "000032.sst", "000033.sst", "000034.sst", "000035.log")),
+                ("MANIFEST-000036", "000008.sst", "000009.sst", "000010.sst", "000023.sst", "000024.sst", "000025.sst", "000026.sst", "000031.sst", "000032.sst", "000033.sst", "000034.sst", "000035.log"),
+                "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36", "STOPPED_PIDFD_EXIT_OBSERVED"),
             "77cb56d7a3117b8baaff70faa195bbb9b2107ad7bb227799aba0ea4fe0c5b647": (
                 "execution-outcome-adoption-reconciliation-01.json", "65a0db4eaedd27993e02888b9bd9c5dc352b6546cf327ab524612043530b434e",
                 "27eb6c5588995b2406347285aad365d597af67bba0b450b4519e12a584657c4f", 10,
                 "11c97427b4873ebfd4294c4ffb0a576101877b3ac60339ac80c957985c1979e6",
                 3988277, "65e6517cb4137c6c1335297bdcd2fe0d18ee21ded566f12e19379c49a118f356",
-                ("MANIFEST-000044", "000009.sst", "000025.sst", "000026.sst", "000033.sst", "000034.sst", "000041.sst", "000042.sst", "000043.log", "000047.sst", "000048.sst")),
+                ("MANIFEST-000044", "000009.sst", "000025.sst", "000026.sst", "000033.sst", "000034.sst", "000041.sst", "000042.sst", "000043.log", "000047.sst", "000048.sst"),
+                "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36", "STOPPED_PIDFD_EXIT_OBSERVED"),
+            "b71d57bb5522842e0e8d3d2510bcdb490b0862a345e0137da2850556666dd2fa": (
+                "execution-outcome-adoption-confirmation-01.json", "ff71bbda8402618247970a2d8d9a1d4f0d0ce9ed92f990a8b6debaf4f7fafada",
+                "b622a595f3d540afe6facb0f9d91f13b4687cebe28ade6e5b03857a4ddd909c8", 12,
+                "bae5cf0d636cba9857e48f77413e5e728d82147f02d1afb70206a056dbe8792f",
+                5298315, "8f1ce37da3e167a077b7c73571253e741b62f492d743256d6269aacc8adb0eb4",
+                ("MANIFEST-000063", "000009.sst", "000025.sst", "000026.sst", "000033.sst", "000034.sst", "000041.sst", "000042.sst", "000047.sst", "000048.sst", "000051.sst", "000052.sst", "000053.sst", "000054.sst", "000055.sst", "000056.sst", "000057.sst", "000058.sst", "000059.sst", "000060.sst", "000061.sst", "000062.log"),
+                "aa0adc61857a378a34dceb768a61d13c710ca5d0032a97e1b9c296e6d6683c83", "NOT_RUNNING_EXIT_UNOBSERVED"),
         }
         case = stopped_cases.get(digest(run / "processes.json"))
         require(case is not None, "DPOS_I5_REOPEN_KNOWN_ORIGINAL_STOPPED_CASE")
-        outcome, outcome_sha, guard_sha, count, engine_log_sha, continuity_bytes, continuity_sha, database_files = case
+        outcome, outcome_sha, guard_sha, count, engine_log_sha, continuity_bytes, continuity_sha, database_files, node_log_sha, node_terminal = case
         require(digest(run.parent / outcome) == outcome_sha
                 and digest(run.parent / "execution-outcome-node-repair-02.json") == "cc0252dfc8114356c5f0e272bc2cb39b0f6385472a6451af29c43b46a9ea64ab"
                 and digest(run / "native-signing-guards/v000.json") == guard_sha,
@@ -3027,8 +3084,10 @@ def _dpos_i5_stopped_node_context(run, adapted, manifest, previous_node_path):
                 and records[-2]["executable"] == str(previous_node_path)
                 and records[-2]["argv"] == [str(previous_node_path), "--config", str(run / "validators/v000/node.json")]
                 and records[-1]["argv"] == adapted.launch_arguments(manifest["validators"][0], "engine")
-                and all(record["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED" for record in records[2:])
-                and digest(run / records[-2]["log"]) == "4d82003f82046c90084c33a9e79e503882586c754d6630cd0645c9e061030c36"
+                and all(record["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED" for record in records[2:-2])
+                and records[-1]["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED"
+                and records[-2]["terminal"] == node_terminal
+                and digest(run / records[-2]["log"]) == node_log_sha
                 and digest(run / records[-1]["log"]) == engine_log_sha,
                 "DPOS_I5_REOPEN_ACTUAL_SELECTED_PROCESSES")
         for previous in records:
@@ -3062,8 +3121,8 @@ def _dpos_i5_stopped_node_context(run, adapted, manifest, previous_node_path):
         yield
 
 
-def _reopen_dpos_i5_installed_node(run: Path, selection_number):
-    """Reopen only the installed reviewed node02 or node03, with retained history."""
+def _open_dpos_i5_installed_node_image(run: Path, selection_number):
+    """Validate original Run and hold only the exact installed node image."""
     run = Path(run)
     require(type(selection_number) is int and selection_number in (2, 3), "DPOS_I5_EXACT_INSTALLED_NODE")
     selection_sha = _DPOS_I5_REVIEWED_NODE_SELECTION02_SHA256 if selection_number == 2 else _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256
@@ -3076,7 +3135,9 @@ def _reopen_dpos_i5_installed_node(run: Path, selection_number):
         require(digest(run / "node-repair-preflight-02.json") == "cb6a40975d5728842674345b20e2803dca50e3eb62e789dea65e8bd3889052fe",
                 "DPOS_I5_REOPEN_ORIGINAL_PREFLIGHT")
     else:
-        require(digest(run / "processes.json") == "77cb56d7a3117b8baaff70faa195bbb9b2107ad7bb227799aba0ea4fe0c5b647",
+        require(digest(run / "processes.json") in (
+                    "77cb56d7a3117b8baaff70faa195bbb9b2107ad7bb227799aba0ea4fe0c5b647",
+                    "b71d57bb5522842e0e8d3d2510bcdb490b0862a345e0137da2850556666dd2fa"),
                 "DPOS_I5_REOPEN_NODE03_EXACT_STOPPED_HISTORY")
     node_path = run / "bin" / ("cec-node-i5-" + selected["node_sha256"])
     require(node_path.is_file() and not node_path.is_symlink()
@@ -3089,13 +3150,22 @@ def _reopen_dpos_i5_installed_node(run: Path, selection_number):
         require(node_image["image"][2] == selected["node_bytes"]
                 and node_image["image"][5] & 0o777 == 0o500
                 and adapted.binary("node") == str(node_path), "DPOS_I5_REOPEN_NODE_IMAGE")
-        with _dpos_i5_stopped_node_context(run, adapted, manifest, node_path):
-            adapted.require_active_profile()  # One normal startup validation, reused by its original Run.
-            require(adapted.binary("node") == str(node_path), "DPOS_I5_REOPEN_FINAL_NODE_IMAGE")
     except BaseException:
         node_file.close()
         raise
     adapted._dpos_i5_selected_node_file = node_file
+    return original, store, adapted, node_path
+
+
+def _reopen_dpos_i5_installed_node(run: Path, selection_number):
+    original, _, adapted, node_path = _open_dpos_i5_installed_node_image(run, selection_number)
+    try:
+        with _dpos_i5_stopped_node_context(Path(run), adapted, adapted.manifest, node_path):
+            adapted.require_active_profile()
+            require(adapted.binary("node") == str(node_path), "DPOS_I5_REOPEN_FINAL_NODE_IMAGE")
+    except BaseException:
+        adapted._dpos_i5_selected_node_file.close()
+        raise
     return original, adapted
 
 
@@ -3135,6 +3205,122 @@ def select_dpos_i5_preloaded_node(run: Path, reviewed_selection: dict):
             node_file.close()
         raise
     adapted._dpos_i5_selected_node_file = node_file
+    return original, adapted
+
+
+def select_dpos_i5_repaired_guard(run: Path, reviewed_selection: dict):
+    """Attach only the reviewed guard repair after original Run/guard/history validation."""
+    run = Path(run)
+    require(ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source")
+            and run == ROOT / ".local/CEC-DPoS/S04-I5/run-01/native" and run.resolve(strict=True) == run,
+            "DPOS_I5_GUARD_REPAIR_EXACT_ROOT")
+    require(all(type(pin) is str and re.fullmatch(r"[0-9a-f]{64}", pin) for pin in
+                (_DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256, _DPOS_I5_REVIEWED_GUARD_CANDIDATE01_SHA256)),
+            "DPOS_I5_REVIEWED_GUARD_REPAIR_PINS_REQUIRED")
+    fields = {"schema", "run_id", "original_manifest_sha256", "original_permit_sha256", "original_runtime_build",
+              "node_selection_sha256", "wallet_selection_sha256", "prior_outcome_sha256", "original_guard_candidate_sha256",
+              "original_guard_binary_sha256", "guard_build_id", "guard_sha256", "guard_bytes", "candidate_lock_sha256",
+              "source_revision", "source_tree", "source_expected"}
+    require(type(reviewed_selection) is dict and set(reviewed_selection) == fields
+            and hashlib.sha256(encoded(reviewed_selection)).hexdigest() == _DPOS_I5_REVIEWED_GUARD_SELECTION01_SHA256,
+            "DPOS_I5_REVIEWED_GUARD_REPAIR_METADATA")
+    selected = json.loads(encoded(reviewed_selection), object_pairs_hook=pairs)
+    require(selected["schema"] == "cec-dpos-i5-guard-repair-selection-v1"
+            and selected["run_id"] == _DPOS_I5_BOUND_RUN_ID
+            and selected["original_manifest_sha256"] == _DPOS_I5_COMPLETED_MANIFEST_SHA256
+            and selected["original_permit_sha256"] == _DPOS_I5_ORIGINAL_PERMIT_SHA256
+            and selected["original_runtime_build"] == _DPOS_I5_BOUND_RUNTIME
+            and selected["node_selection_sha256"] == digest(run / "node-repair-selection-03.json") == _DPOS_I5_REVIEWED_NODE_SELECTION03_SHA256
+            and selected["wallet_selection_sha256"] == digest(run.parent / "wallet-repair-selection-04.json") == "7331eba7b99e3c5a7404976731251c9d163f6c62f0327595521a42b10fd67c27"
+            and selected["prior_outcome_sha256"] == digest(run.parent / "execution-outcome-adoption-confirmation-01.json") == "ff71bbda8402618247970a2d8d9a1d4f0d0ce9ed92f990a8b6debaf4f7fafada"
+            and selected["original_guard_candidate_sha256"] == digest(run / "engine-guard-candidate.json") == DPOS_I5_GUARD_CANDIDATE_SHA256
+            and selected["original_guard_binary_sha256"] == DPOS_I5_GUARD_BINARY_SHA256
+            and selected["candidate_lock_sha256"] == _DPOS_I5_REVIEWED_GUARD_CANDIDATE01_SHA256
+            and digest(run / "processes.json") == "b71d57bb5522842e0e8d3d2510bcdb490b0862a345e0137da2850556666dd2fa"
+            and type(selected["guard_bytes"]) is int and 0 < selected["guard_bytes"] <= 2 * 1024**3
+            and all(type(selected[name]) is str and re.fullmatch(r"[0-9a-f]{64}", selected[name]) for name in ("guard_build_id", "guard_sha256"))
+            and all(type(selected[name]) is str and re.fullmatch(r"[0-9a-f]{40}", selected[name]) for name in ("source_revision", "source_tree")),
+            "DPOS_I5_GUARD_REPAIR_ORIGINAL_CONTEXT")
+    names = ("files.go", "journal.go", "guard.go", "provider.go", "main.go", "genesis_pop.go",
+             "sync_protocol.go", "sync_control.go", "sync_socket.go", "sync_lifecycle.go", "sync_native.go",
+             "native_storage.go", "native_storage_protocol.go", "guard_test.go", "genesis_pop_test.go",
+             "sync_protocol_test.go", "sync_control_test.go", "sync_socket_test.go", "sync_lifecycle_test.go",
+             "sync_native_test.go", "native_storage_test.go", "sync_native_logging_test.go")
+    require(type(selected["source_expected"]) is dict
+            and set(selected["source_expected"]) == {"tools/engine-guard/" + name for name in names}
+            and all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) for value in selected["source_expected"].values()),
+            "DPOS_I5_GUARD_REPAIR_SOURCE_SET")
+    candidate_path = ROOT / ".local/dpos-i5-guard-candidate-01.json"
+    require(candidate_path.is_file() and not candidate_path.is_symlink() and candidate_path.resolve(strict=True) == candidate_path,
+            "DPOS_I5_GUARD_REPAIR_CANDIDATE_PATH")
+    candidate = read_json(candidate_path, 65536)
+    original_candidate = read_json(run / "engine-guard-candidate.json", 65536)
+    original_lock = read_json(run / "original-engine-lock.json")
+    require(digest(candidate_path) == _DPOS_I5_REVIEWED_GUARD_CANDIDATE01_SHA256
+            and candidate.get("schema") == "cec-native-engine-guard-candidate-v0" and candidate.get("status") == "COMPONENT_TESTS_PASS"
+            and candidate.get("binary_sha256") == selected["guard_sha256"] != selected["original_guard_binary_sha256"]
+            and candidate.get("upstream_commit") == GUARD_UPSTREAM_COMMIT
+            and candidate.get("original_engine_lock_sha256") == digest(run / "original-engine-lock.json") == GUARD_ORIGINAL_LOCK_SHA256
+            and candidate.get("go_toolchain") == original_lock["go_toolchain"]
+            and candidate.get("go_mod_sha256") == original_lock["engine"]["go_mod_sha256"]
+            and candidate.get("go_sum_sha256") == original_lock["engine"]["go_sum_sha256"]
+            and candidate.get("native_sync_control") == GUARD_NATIVE_SYNC_CONTROL
+            and candidate.get("native_storage_observation") == GUARD_NATIVE_STORAGE_OBSERVATION
+            and candidate["native_storage_observation"]["read_only"] is True
+            and candidate.get("source_sha256") == {name: selected["source_expected"]["tools/engine-guard/" + name] for name in names}
+            and all(candidate["source_sha256"][name] == original_candidate["source_sha256"][name]
+                    for name in names if name not in ("sync_control.go", "sync_control_test.go")),
+            "DPOS_I5_GUARD_REPAIR_CANDIDATE_CONTEXT")
+    tree = subprocess.run(["git", "rev-parse", selected["source_revision"] + "^{tree}"], cwd=ROOT,
+                          check=True, capture_output=True, text=True, timeout=15).stdout.strip()
+    require(tree == selected["source_tree"], "DPOS_I5_GUARD_REPAIR_COMMITTED_TREE")
+    subprocess.run(["git", "merge-base", "--is-ancestor", "88b21d2585e7a020cc9fd74f4a4412cb62a82b7b", selected["source_revision"]],
+                   cwd=ROOT, check=True, capture_output=True, timeout=15)
+    for name, expected in sorted(selected["source_expected"].items()):
+        raw = subprocess.run(["git", "show", selected["source_revision"] + ":" + name], cwd=ROOT,
+                             check=True, capture_output=True, timeout=15).stdout
+        require(hashlib.sha256(raw).hexdigest() == expected, "DPOS_I5_GUARD_REPAIR_COMMITTED_SOURCE")
+    selection_path = run / "guard-repair-selection-01.json"
+    retained_candidate = run / "guard-repair-candidate-01.json"
+    guard_path = run / "bin" / ("cec-engine-guard-i5-" + selected["guard_sha256"])
+    require(not any(os.path.lexists(path) for path in (selection_path, retained_candidate, guard_path)), "DPOS_I5_GUARD_REPAIR_APPEND_ONLY")
+    original, store, adapted, node_path = _open_dpos_i5_installed_node_image(run, 3)
+    guard_file = None
+    try:
+        build_id, build = store.select(selected["guard_build_id"])
+        require(build_id == selected["guard_build_id"] and set(build["roles"]) == {"engine_guard"}
+                and build["roles"]["engine_guard"] == {"sha256": selected["guard_sha256"], "bytes": selected["guard_bytes"]},
+                "DPOS_I5_GUARD_REPAIR_EXACT_ROLE")
+        provenance = build["provenance"]
+        require(type(provenance) is dict and provenance.get("schema") == "cec-dpos-i5-guard-repair-build-v1"
+                and provenance.get("source_dirty") is False
+                and all(provenance.get(name) == selected[name] for name in fields - {"schema", "guard_build_id", "guard_sha256", "guard_bytes"}),
+                "DPOS_I5_GUARD_REPAIR_BUILD_PROVENANCE")
+        # Original Run construction above used the original guard. Validate the
+        # original stopped argv and retain its identity locks before attachment.
+        with _dpos_i5_stopped_node_context(run, adapted, adapted.manifest, node_path):
+            adapted.require_active_profile()
+            require(getattr(adapted, "_dpos_i5_selected_guard", None) is None, "DPOS_I5_GUARD_REPAIR_SINGLE_ATTACHMENT")
+            store.materialize(selected["guard_sha256"], guard_path, selected["guard_bytes"])
+            guard_file = guard_path.open("rb")
+            def image(info):
+                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_uid)
+            guard_image = image(os.fstat(guard_file.fileno()))
+            require(image(guard_path.stat()) == guard_image and guard_image[2] == selected["guard_bytes"]
+                    and guard_image[5] & 0o777 == 0o500, "DPOS_I5_GUARD_REPAIR_IMMUTABLE_IMAGE")
+            write_new(retained_candidate, candidate_path.read_bytes())
+            write_new(selection_path, encoded(selected))
+            retained_candidate.chmod(0o400)
+            selection_path.chmod(0o400)
+            require(digest(retained_candidate) == selected["candidate_lock_sha256"], "DPOS_I5_GUARD_REPAIR_RETAINED_CANDIDATE")
+            adapted._dpos_i5_selected_guard = {"value": selected, "file": guard_file, "image": guard_image, "path": guard_path}
+            require(adapted.binary("engine_guard") == str(guard_path) and adapted.binary_sha256("engine_guard") == selected["guard_sha256"]
+                    and adapted.binary("node") == str(node_path), "DPOS_I5_GUARD_REPAIR_ATTACHED_ROLES")
+    except BaseException:
+        if guard_file is not None:
+            guard_file.close()
+        adapted._dpos_i5_selected_node_file.close()
+        raise
     return original, adapted
 
 

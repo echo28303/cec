@@ -6,13 +6,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	cfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
@@ -29,6 +32,148 @@ type syncTestNative struct {
 	now     time.Time
 	syncing bool
 	healthy bool
+}
+
+// Genuine fresh PoP, durable bind and journal reopen; the in-memory native
+// snapshot below is still only a control-component fixture, not finality.
+func syncI5Fixture(t *testing.T) (*syncTestNative, *types.GenesisDoc, *guard) {
+	t.Helper()
+	options, request := genesisPopFixture(t)
+	if _, err := signGenesisPop(options.Home, options.GuardDirectory, request); err != nil {
+		t.Fatal(err)
+	}
+	options.RunID, options.CECConfigHash = strings.Repeat("01", 16), strings.Repeat("02", 32)
+	configuration := cfg.DefaultConfig().SetRoot(options.Home)
+	configuration.P2P.ListenAddress = "tcp://127.0.0.1:28656"
+	configuration.P2P.PexReactor = false
+	configuration.RPC.ListenAddress = "tcp://127.0.0.1:28657"
+	configuration.ProxyApp = "tcp://127.0.0.1:28658"
+	cfg.WriteConfigFile(filepath.Join(options.Home, "config", "config.toml"), configuration)
+	descriptor := syncEncodeTest(t, map[string]interface{}{
+		"schema_version": "cec-network-dpos-i5-local-v1", "genesis_artifact": strings.Repeat("03", 32), "profile_id": strings.Repeat("04", 32),
+		"consensus_limits": map[string]interface{}{}, "resource_policy": map[string]interface{}{},
+		"roster": []map[string]interface{}{{"cec_public_key_hex": strings.Repeat("05", 32), "comet_public_key_hex": request.Registration.Consensus, "transport_peer_id": "component-only"}},
+		"staking": map[string]interface{}{"initial_height": 1, "protocol_minimum": 1_000_000, "trust_seconds": 300, "evidence_seconds": 360,
+			"unbonding_seconds": 420, "local_profile_hex": "355016fdfc09e9f46c95edfc167ff0375e28a48204e1982f4724cc691a62c807"},
+	})
+	app := syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor),
+		"nam_genesis_hex": "00", "config_hash_hex": options.CECConfigHash})
+	public, _ := hex.DecodeString(request.Registration.Consensus)
+	genesis := types.GenesisDoc{GenesisTime: time.Date(2026, 10, 28, 0, 0, 0, 0, time.UTC), ChainID: "cec0-" + options.CECConfigHash[:40],
+		InitialHeight: 1, ConsensusParams: types.DefaultConsensusParams(), Validators: []types.GenesisValidator{{PubKey: ed25519.PubKey(public), Power: 4_000_000_000_000}}, AppState: app}
+	path := filepath.Join(options.Home, "config", "genesis.json")
+	if err := genesis.SaveAs(path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readFile(path, false, 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.GenesisSHA256 = sha(raw)
+	if err = bindFresh(options); err != nil {
+		t.Fatal(err)
+	}
+	g := openTest(t, options)
+	checked, expected, err := validatedGenesis(options.Home, g.id, options)
+	if err != nil || expected != *g.bound {
+		t.Fatal("original bound genesis was not retained", err)
+	}
+	key, err := dposI5SyncKey(checked, expected, g.id, g.genesisPopIntent, g.genesisPopResult)
+	if err != nil || !bytes.Equal(key, public) {
+		t.Fatal("original I5 control context refused", err)
+	}
+	fixture := syncNativeFixture(t, 1)
+	set := types.NewValidatorSet([]*types.Validator{types.NewValidator(ed25519.PubKey(public), genesis.Validators[0].Power)})
+	fixture.state.ChainID = genesis.ChainID
+	fixture.state.Validators, fixture.state.NextValidators, fixture.state.LastValidators = set, set.Copy(), set.Copy()
+	fixture.control.chainID, fixture.control.validatorHash, fixture.control.i5Key = genesis.ChainID, set.Hash(), key
+	fixture.control.context = syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: g.id.NodeID}
+	return fixture, checked, g
+}
+
+func TestSyncI5OriginalPowerTransitionsRemainOperationalOnly(t *testing.T) {
+	fixture, _, _ := syncI5Fixture(t)
+	control := fixture.control
+	request := syncRequest{Context: control.context, Command: "status", RequestID: strings.Repeat("88", 16)}
+	status := func() syncResponse { return control.evaluate(request, control.ownerUID, fixture.now.Add(time.Second)) }
+	for _, powers := range [][2]int64{{4_000_000_000_000, 4_000_960_000_000}, {4_000_960_000_000, 4_000_960_000_000}, {4_000_960_000_000, 3_500_960_000_000}} {
+		fixture.state.Validators.Validators[0].VotingPower = powers[0]
+		fixture.state.NextValidators.Validators[0].VotingPower = powers[1]
+		if reply := status(); reply.Outcome != "STATUS" || reply.Code != "OK" {
+			t.Fatal("same-key current/next power transition refused", reply.Outcome, reply.Code)
+		}
+	}
+	originalKey := control.i5Key
+	control.i5Key = nil
+	if reply := status(); reply.Outcome != "REFUSED" || reply.Code != "LOCAL_STATE_CONTEXT" {
+		t.Fatal("ordinary NAM accepted changed genesis powers")
+	}
+	control.i5Key = originalKey
+	for _, power := range []int64{0, -1, types.MaxTotalVotingPower + 1} {
+		fixture.state.NextValidators.Validators[0].VotingPower = power
+		if reply := status(); reply.Outcome != "REFUSED" || reply.Code != "LOCAL_STATE_CONTEXT" {
+			t.Fatal("invalid next power accepted")
+		}
+	}
+	fixture.state.NextValidators = fixture.state.Validators.Copy()
+	other := types.NewValidatorSet([]*types.Validator{types.NewValidator(ed25519.GenPrivKey().PubKey(), 1)})
+	fixture.state.NextValidators = other
+	if reply := status(); reply.Outcome != "REFUSED" || reply.Code != "LOCAL_STATE_CONTEXT" {
+		t.Fatal("new consensus key accepted")
+	}
+	fixture.state.NextValidators = fixture.state.Validators.Copy()
+	request.Context.CECConfigHash = strings.Repeat("99", 32)
+	if reply := status(); reply.Outcome != "REFUSED" || reply.Code != "IDENTITY_OR_SESSION" {
+		t.Fatal("foreign request context accepted")
+	}
+	control.hasPeers = true
+	if control.verifyHint(fixture.state, []byte("{}"), fixture.now.Add(time.Second)) {
+		t.Fatal("I5 status widened sole-validator catch-up")
+	}
+	if control.pending != nil || len(control.tickets) != 0 {
+		t.Fatal("status created a native lifecycle ticket")
+	}
+}
+
+func TestSyncI5RequiresOriginalProfileAndCompletedPossession(t *testing.T) {
+	_, genesis, g := syncI5Fixture(t)
+	key := func(genesis *types.GenesisDoc, bound binding, result *genesisPopResult) error {
+		_, err := dposI5SyncKey(genesis, bound, g.id, g.genesisPopIntent, result)
+		return err
+	}
+	if key(genesis, *g.bound, nil) == nil {
+		t.Fatal("missing completed possession accepted")
+	}
+	wrong := *g.genesisPopResult
+	wrong.Signature = strings.Repeat("00", 64)
+	if key(genesis, *g.bound, &wrong) == nil {
+		t.Fatal("false possession accepted")
+	}
+	bound := *g.bound
+	bound.CECConfigHash = strings.Repeat("99", 32)
+	if key(genesis, bound, g.genesisPopResult) == nil {
+		t.Fatal("foreign bound configuration accepted")
+	}
+	var wrapper map[string]string
+	if err := json.Unmarshal(genesis.AppState, &wrapper); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, _ := hex.DecodeString(wrapper["network_descriptor_hex"])
+	for _, replacement := range [][2]string{
+		{"355016fdfc09e9f46c95edfc167ff0375e28a48204e1982f4724cc691a62c807", strings.Repeat("00", 32)},
+		{"cec-network-dpos-i5-local-v1", "cec-network-nam-v1"},
+		{g.id.PublicKey, strings.Repeat("99", 32)},
+	} {
+		changed := *genesis
+		wrapper["network_descriptor_hex"] = hex.EncodeToString(bytes.Replace(descriptor, []byte(replacement[0]), []byte(replacement[1]), 1))
+		changed.AppState = syncEncodeTest(t, wrapper)
+		if key(&changed, *g.bound, g.genesisPopResult) == nil {
+			t.Fatal("foreign profile or native member accepted")
+		}
+	}
+	if selected, err := dposI5SyncKey(genesis, *g.bound, g.id, nil, nil); err != nil || selected != nil {
+		t.Fatal("absent original possession selected I5")
+	}
 }
 
 func syncNativeFixture(t *testing.T, count int) *syncTestNative {

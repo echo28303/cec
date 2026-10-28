@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -41,6 +42,7 @@ type nativeSyncControl struct {
 	nonce         string
 	chainID       string
 	validatorHash []byte
+	i5Key         []byte
 	parameters    types.ConsensusParams
 	hasPeers      bool
 	snapshot      func() syncNativeSnapshot
@@ -78,10 +80,15 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 		return nil, errors.New("native sync guard unavailable")
 	}
 	id, retained := g.id, *g.bound
+	possession, result := g.genesisPopIntent, g.genesisPopResult
 	g.mu.Unlock()
 	genesis, expected, err := validatedGenesis(options.Home, id, options)
 	if err != nil || retained != expected {
 		return nil, errors.New("native sync frozen context refused")
+	}
+	i5Key, err := dposI5SyncKey(genesis, expected, id, possession, result)
+	if err != nil {
+		return nil, err
 	}
 	configuration, err := loadConfiguration(options.Home)
 	if err != nil || checkConfiguration(configuration, options.Home) != nil {
@@ -102,7 +109,7 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 	control := &nativeSyncControl{
 		context:  syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: id.NodeID},
 		ownerUID: uint32(os.Geteuid()), nonce: hex.EncodeToString(nonce[:]), chainID: genesis.ChainID,
-		validatorHash: types.NewValidatorSet(validators).Hash(), parameters: *genesis.ConsensusParams,
+		validatorHash: types.NewValidatorSet(validators).Hash(), i5Key: i5Key, parameters: *genesis.ConsensusParams,
 		hasPeers: strings.TrimSpace(configuration.P2P.PersistentPeers) != "", now: time.Now, tickets: make(chan *syncRestartTicket, 1),
 	}
 	control.snapshot = func() syncNativeSnapshot {
@@ -122,10 +129,97 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 	return control, nil
 }
 
+// Only the original hash-bound genesis and completed mandatory PoP journal can
+// select this operational profile. Native consensus supplies the evolving power;
+// the unchanged Rust application verifies each native block against committed
+// CEC authority. This selector neither admits money nor supplies a validator set.
+func dposI5SyncKey(genesis *types.GenesisDoc, bound binding, id identity, possession *genesisPopRequest, result *genesisPopResult) ([]byte, error) {
+	if possession == nil && result == nil {
+		return nil, nil // Ordinary NAM retains its exact static genesis hashes.
+	}
+	refused := errors.New("native sync I5 original context refused")
+	if possession == nil || result == nil || genesis == nil || len(genesis.Validators) != 1 ||
+		!lowerHex(bound.CECConfigHash, 32) || genesis.ChainID != bound.ChainID ||
+		genesis.ChainID != "cec0-"+bound.CECConfigHash[:40] {
+		return nil, refused
+	}
+	var wrapper struct {
+		Schema     string `json:"schema_version"`
+		Descriptor string `json:"network_descriptor_hex"`
+		Genesis    string `json:"nam_genesis_hex"`
+		Config     string `json:"config_hash_hex"`
+	}
+	if strictJSON(genesis.AppState, &wrapper) != nil || wrapper.Schema != "cec-engine-app-state-nam-v1" ||
+		wrapper.Config != bound.CECConfigHash || len(wrapper.Descriptor) == 0 || len(wrapper.Descriptor) > 2*1024*1024 ||
+		!lowerHex(wrapper.Descriptor, len(wrapper.Descriptor)/2) || len(wrapper.Genesis) == 0 ||
+		!lowerHex(wrapper.Genesis, len(wrapper.Genesis)/2) {
+		return nil, refused
+	}
+	raw, err := hex.DecodeString(wrapper.Descriptor)
+	if err != nil {
+		return nil, refused
+	}
+	var descriptor struct {
+		Schema    string          `json:"schema_version"`
+		Genesis   string          `json:"genesis_artifact"`
+		Profile   string          `json:"profile_id"`
+		Limits    json.RawMessage `json:"consensus_limits"`
+		Resources json.RawMessage `json:"resource_policy"`
+		Roster    []struct {
+			CEC       string `json:"cec_public_key_hex"`
+			Consensus string `json:"comet_public_key_hex"`
+			Peer      string `json:"transport_peer_id"`
+		} `json:"roster"`
+		Staking struct {
+			Initial   uint64 `json:"initial_height"`
+			Minimum   uint64 `json:"protocol_minimum"`
+			Trust     uint64 `json:"trust_seconds"`
+			Evidence  uint64 `json:"evidence_seconds"`
+			Unbonding uint64 `json:"unbonding_seconds"`
+			Profile   string `json:"local_profile_hex"`
+		} `json:"staking"`
+	}
+	if strictJSON(raw, &descriptor) != nil || descriptor.Schema != "cec-network-dpos-i5-local-v1" ||
+		descriptor.Staking.Initial != 1 || descriptor.Staking.Profile != "355016fdfc09e9f46c95edfc167ff0375e28a48204e1982f4724cc691a62c807" ||
+		len(descriptor.Roster) != 1 || descriptor.Roster[0].Consensus != id.PublicKey ||
+		!lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) {
+		return nil, refused
+	}
+	validator := genesis.Validators[0]
+	if validator.PubKey == nil || validator.PubKey.Type() != "ed25519" ||
+		hex.EncodeToString(validator.PubKey.Bytes()) != id.PublicKey || result.PublicKey != id.PublicKey ||
+		result.Schema != "cec-dpos-i5-genesis-pop-result-v1" || result.Context != possession.Context {
+		return nil, refused
+	}
+	message, err := genesisPopMessage(*possession, id.PublicKey)
+	request, _ := json.Marshal(possession)
+	signature, decodeErr := hex.DecodeString(result.Signature)
+	if err != nil || decodeErr != nil || result.RequestSHA256 != sha(request) ||
+		!ed25519.Verify(validator.PubKey.Bytes(), message, signature) {
+		return nil, refused
+	}
+	return append([]byte(nil), validator.PubKey.Bytes()...), nil
+}
+
+func (c *nativeSyncControl) validI5Set(set *types.ValidatorSet) bool {
+	if len(c.i5Key) != ed25519.PublicKeySize || set == nil || len(set.Validators) != 1 || set.ValidateBasic() != nil {
+		return false
+	}
+	validator := set.Validators[0]
+	return validator.PubKey.Type() == "ed25519" && bytes.Equal(validator.PubKey.Bytes(), c.i5Key) &&
+		validator.VotingPower > 0 && validator.VotingPower <= types.MaxTotalVotingPower
+}
+
 func (c *nativeSyncControl) validState(state sm.State) bool {
+	validAuthority := false
+	if len(c.i5Key) != 0 {
+		validAuthority = c.validI5Set(state.Validators) && c.validI5Set(state.NextValidators)
+	} else if state.Validators != nil && state.NextValidators != nil {
+		validAuthority = bytes.Equal(state.Validators.Hash(), c.validatorHash) && bytes.Equal(state.NextValidators.Hash(), c.validatorHash)
+	}
 	return state.ChainID == c.chainID && state.InitialHeight == 1 && state.LastBlockHeight >= 0 && state.LastBlockHeight < math.MaxInt64 &&
 		state.Validators != nil && state.NextValidators != nil && len(state.Validators.Validators) >= 1 && len(state.Validators.Validators) <= 1024 &&
-		bytes.Equal(state.Validators.Hash(), c.validatorHash) && bytes.Equal(state.NextValidators.Hash(), c.validatorHash) &&
+		validAuthority &&
 		reflect.DeepEqual(state.ConsensusParams, c.parameters) && len(state.AppHash) == 32
 }
 

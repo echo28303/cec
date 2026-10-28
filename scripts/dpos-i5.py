@@ -36,6 +36,7 @@ _INITIAL_PROTECTION_CONTINUATION = object()
 _INITIAL_ADOPTION_CONTINUATION = object()
 _ADOPTION_RECONCILIATION_CONTINUATION = object()
 _ADOPTION_CONFIRMATION_CONTINUATION = object()
+_GUARD_REPAIR_CONFIRMATION_CONTINUATION = object()
 ORIGINAL_ADOPTION_PLAN = 'd460af1fb83ea296e2507aa4cc27560cd77a750833808752e0e28dc2b52ddbd5'
 ORIGINAL_ADOPTION_TX = 'd1388a4ff5888ab3e68acb965880a4ca60e6560092c42b1ed7010d45a09db1e4'
 ORIGINAL_ADOPTION_CANDIDATE_SHA256 = 'f7367eea41add9414ea15b417e6ada2eecbddef0085ea76812a27097a562ba84'
@@ -356,6 +357,10 @@ class Journey:
         observation = self.until(lambda: self.api('get_payment_status', tx_id_hex=transaction),
             lambda row: row.get('status') == 'CHECKPOINTED', 'CLAIM_NATIVE_INCLUSION')
         height = observation['checkpoint_height']
+        if not confirm:
+            # Promptly make the original device unavailable. Public collection
+            # and authenticated confirmation follow from the clean owner later.
+            return {'planned': planned, 'transaction': transaction, 'height': height, 'confirmed': None}
         self.until(self.height, lambda tip: tip >= height+1, 'CLAIM_NATIVE_FOLLOW_ON')
         current = self.current()
         result = None
@@ -409,16 +414,33 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01')), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01')), 'EXACT_PROVIDER_CAPTURE_LABEL')
         label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
                    bool, 'AUTHENTICATED_PROVIDER_STARTUP', 900)
 
-    def take_original_owner_offline(self):
+    def take_original_owner_offline(self, effective):
         # Preserve the original device data at an unpassed cold location. Restore
         # receives only its saved kit/card and the authenticated service/history
         # endpoints; its old wallet, keyring and public view are unavailable.
+        terminal = []
+        for folder in sorted((ROOT/'captures').iterdir()):
+            if not re.fullmatch(r'\d+-(owner|claim)-.+', folder.name):
+                continue
+            result, process = read_json(folder/'result.json'), read_json(folder/'process.json')
+            need(type(result.get('exit_code')) is int, 'ORIGINAL_OWNER_COMMAND_NOT_TERMINAL')
+            proc = Path('/proc')/str(process['pid'])
+            try:
+                fields = (proc/'stat').read_text().rsplit(')', 1)[1].split()
+                argv = (proc/'cmdline').read_bytes().split(b'\0')[:-1]
+                need(fields[0] == 'Z' or argv != [arg.encode() for arg in process['argv']],
+                     'ORIGINAL_OWNER_COMMAND_STILL_RUNNING')
+            except FileNotFoundError:
+                pass
+            terminal.append({'capture': folder.name, 'exit_code': result['exit_code']})
+        need(terminal and terminal[-1]['capture'].endswith('-claim-submit')
+             and terminal[-1]['exit_code'] == 0, 'ORIGINAL_REQUEST_SUBMIT_TERMINAL')
         cold = ROOT/'offline-owner'
         private_dir(cold)
         private_dir(cold/'r')
@@ -437,8 +459,35 @@ class Journey:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-        save(ROOT/'original-owner-offline.json', {'status': 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE',
-             'preserved_inodes': records, 'restoration_receives_cold_path': False})
+        observation = {'status': 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE', 'preserved_inodes': records,
+                       'restoration_receives_cold_path': False, 'terminal_owner_commands': terminal,
+                       'scheduled_effective_height': effective, 'native_after_rename': None}
+        try:
+            operator = self.run.manifest['validators'][0]
+            engine = self.run.latest(self.run.processes(), operator['operator_id'], 'engine')
+            need(engine is not None and self.run.check_process(engine), 'ORIGINAL_NATIVE_ENGINE_NOT_RUNNING')
+            request = urllib.request.Request(f'http://{operator["engine_rpc"]}/status')
+            with self.lab.OPENER.open(request, timeout=10) as response:
+                raw = response.read(MAX_JSON+1)
+            need(0 < len(raw) <= MAX_JSON, 'NATIVE_STATUS_BOUND')
+            status = json.loads(raw)['result']
+            info, sync = status['node_info'], status['sync_info']
+            height = int(sync['latest_block_height'])
+            observation['native_after_rename'] = {'height': height, 'block_hash': sync['latest_block_hash'],
+                'native_time': sync['latest_block_time'], 'chain_id': info['network'], 'node_id': info['id'],
+                'status_sha256': hashlib.sha256(raw).hexdigest(), 'engine_pid': engine['pid'],
+                'engine_executable': engine['executable']}
+            need(info['network'] == read_json(ROOT/'native/generated-public.json')['chain_id']
+                 and info['id'] == operator['engine_node_id'] and sync['catching_up'] is False
+                 and str(height) == sync['latest_block_height'] and 0 < height < effective <= 4096
+                 and type(sync['latest_block_hash']) is str and re.fullmatch(r'[0-9A-Fa-f]{64}', sync['latest_block_hash'])
+                 and self.run.check_process(engine), 'ORIGINAL_DEVICE_NOT_OBSERVED_BEFORE_E')
+        except BaseException as error:
+            observation['observation_error'] = str(error) if isinstance(error, Refused) else type(error).__name__
+            save(ROOT/'original-owner-offline.json', observation)
+            raise
+        save(ROOT/'original-owner-offline.json', observation)
+        return observation
 
     def reconcile_adoption(self, config):
         planned = read_json(ROOT/'captures/014-claim-adopt/stdout')
@@ -521,19 +570,23 @@ class Journey:
 
     def execute(self, *, _resume=None):
         need(_resume is None or _resume is _INITIAL_PROTECTION_CONTINUATION or _resume is _INITIAL_ADOPTION_CONTINUATION
-             or _resume is _ADOPTION_RECONCILIATION_CONTINUATION or _resume is _ADOPTION_CONFIRMATION_CONTINUATION,
+             or _resume is _ADOPTION_RECONCILIATION_CONTINUATION or _resume is _ADOPTION_CONFIRMATION_CONTINUATION
+             or _resume is _GUARD_REPAIR_CONFIRMATION_CONTINUATION,
              'EXACT_ORIGINAL_JOURNEY_CONTINUATION_ONLY')
         resume = _resume is not None
         adoption_resume = _resume is _INITIAL_ADOPTION_CONTINUATION
         reconcile = _resume is _ADOPTION_RECONCILIATION_CONTINUATION
-        confirm_only = _resume is _ADOPTION_CONFIRMATION_CONTINUATION
+        guard_repair = _resume is _GUARD_REPAIR_CONFIRMATION_CONTINUATION
+        confirm_only = _resume is _ADOPTION_CONFIRMATION_CONTINUATION or guard_repair
         self.run.start()
         self.until(self.height, lambda height: height >= 2, 'INITIAL_NATIVE_HISTORY')
         self.clock(resume=resume)
         if not resume:
             self.phase('create')
         provider_label = None
-        if confirm_only:
+        if guard_repair:
+            provider_label = 'providers-guard-repair-01'
+        elif confirm_only:
             provider_label = 'providers-confirmation-01'
         elif reconcile:
             provider_label = 'providers-reconciliation-01'
@@ -563,12 +616,17 @@ class Journey:
             adoption = self.operation(config, {'op': 'adopt', 'entitlement': entitlements[0]['identity_hex']})
         request = self.operation(config, {'op': 'request', 'claim': adoption['planned']['outputs'][0],
                                          'units': 2048000000000001}, confirm=False)
-        self.take_original_owner_offline()
+        parameters = read_json(ROOT/'prospective-plan.json')['native']
+        initial, epoch = parameters['initial_height'], parameters['epoch_blocks']
+        need(type(request['height']) is int and initial <= request['height'] <= 4096, 'FINITE_REQUEST_INCLUSION_HINT')
+        # Same initial-height/epoch rule as staking::is_snapshot. The original
+        # plan is pinned at entry; actual request and E are authenticated below.
+        snapshot = ((request['height']-initial+1+epoch-1)//epoch)*epoch+initial-1
+        effective = snapshot+2
+        offline = self.take_original_owner_offline(effective)
         # No owner command follows submission until original-kit restore. Native
         # observation never opens the original owner or supplies private claims.
         request_id = request['planned']['inputs'][0]
-        snapshot = ((request['height']+239)//240)*240
-        effective = snapshot+2
         self.until(self.height, lambda height: height >= effective+1, 'ACTUAL_H_PLUS_TWO_EXIT')
         before = self.current()
         stop = self.run.stop()
@@ -580,6 +638,8 @@ class Journey:
         _, restored_config = self.phase('config', restored=True)
         self.owner(restored_config, {'op': 'sync', 'height': self.current()})
         recovered_request = self.owner(restored_config, {'op': 'confirm', 'plan': request['planned']['plan']})
+        need(recovered_request['transaction'] == request['transaction']
+             and recovered_request['height'] == request['height'], 'AUTHENTICATED_ORIGINAL_REQUEST_INCLUSION')
         observed, _ = self.phase('status', restored=True, request=request_id)
         result = observed['exit_result']
         need(result is not None and result['effective_height'] == effective
@@ -606,6 +666,14 @@ class Journey:
         recipient, _ = self.phase('status', owner=1, height=final_height, transaction=onward['transaction'])
         replay = self.capture.call('authenticated-replay', [self.run.binary('generator'), '__replay', ROOT/'native', ROOT/'history', final_height], 1800)
         need(replay['status'] == 'VERIFIED_SIGNED_FULL_REPLAY', 'FINAL_SIGNED_REPLAY')
+        observed_native = offline['native_after_rename']
+        block = read_json(ROOT/'history'/f'block-{observed_native["height"]}.json')
+        if 'result' in block:
+            block = block['result']
+        need(block['block_id']['hash'].lower() == observed_native['block_hash'].lower()
+             and int(block['block']['header']['height']) == observed_native['height'] < effective
+             and block['block']['header']['chain_id'] == observed_native['chain_id'],
+             'SIGNED_REPLAY_BINDS_BEFORE_E_NATIVE_OBSERVATION')
         payment = sender['payment']
         need(payment is not None and payment['ordinary_transfer'] is True and payment['fee'] == 7
              and payment['nullifiers'] == [payout] and len(payment['outputs']) == 2,
@@ -637,6 +705,7 @@ class Journey:
         need(0 < empty < final_height, 'ACTUAL_EMPTY_AND_NONEMPTY_REWARDED_BLOCKS')
         return {'schema': 'cec-dpos-i5-native-journey-result-v1', 'status': 'NATIVE_JOURNEY_EXECUTED',
                 'request_height': request['height'], 'snapshot_height': snapshot, 'effective_height': effective,
+                'original_owner_offline': offline,
                 'immutable_exit': result, 'adoption': adoption, 'request': request, 'recovered_request': recovered_request,
                 'realization': realization, 'closure': closure, 'redemption': redemption,
                 'onward': onward, 'sender': sender, 'recipient': recipient, 'replay': replay,
@@ -878,9 +947,10 @@ def continue_repaired_node(args):
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-node-repair-02.json')
 
 
-def _select_repaired_wallet(roles, selection_number):
+def _select_repaired_wallet(roles, selection_number, *, _reuse_confirmation=False):
     """Only the four fixed reviewed wallet selections; original roles remain."""
     need(type(selection_number) is int and selection_number in (1, 2, 3, 4), 'EXACT_ORIGINAL_WALLET_SELECTION')
+    need(_reuse_confirmation is False or (_reuse_confirmation is True and selection_number == 4), 'EXACT_INSTALLED_CONFIRMATION_WALLET_ONLY')
     if selection_number == 1:
         pin = REVIEWED_WALLET_SELECTION_SHA256
         prior_outcome = 'execution-outcome-node-repair-02.json'
@@ -902,7 +972,7 @@ def _select_repaired_wallet(roles, selection_number):
         prior_outcome_sha = '65a0db4eaedd27993e02888b9bd9c5dc352b6546cf327ab524612043530b434e'
         ancestor = '4be1194f9904f1611f3a35a57544e1ce1fcd6e6f'
     need(type(pin) is str and HEX.fullmatch(pin), 'REVIEWED_PROTECTION_WALLET_PIN_REQUIRED')
-    selected = read_json(CHECKOUT/'.local'/f'dpos-i5-wallet-selection-{selection_number:02}.json')
+    selected = read_json(ROOT/'wallet-repair-selection-04.json' if _reuse_confirmation else CHECKOUT/'.local'/f'dpos-i5-wallet-selection-{selection_number:02}.json')
     fields = {'schema', 'run_id', 'original_runtime_build', 'original_worker_build',
               'original_runtime_sha256', 'node_selection_sha256', 'prior_outcome_sha256',
               'source_revision', 'source_tree', 'source_expected', 'wallet_build_id',
@@ -971,7 +1041,8 @@ def _select_repaired_wallet(roles, selection_number):
         raw = subprocess.run(['git', 'show', selected['source_revision']+':'+path], cwd=CHECKOUT,
                              check=True, capture_output=True, timeout=15).stdout
         need(hashlib.sha256(raw).hexdigest() == selected['source_expected'][path], 'PROTECTION_WALLET_COMMITTED_SOURCE')
-    save(ROOT/f'wallet-repair-selection-{selection_number:02}.json', selected)
+    if not _reuse_confirmation:
+        save(ROOT/f'wallet-repair-selection-{selection_number:02}.json', selected)
     current_roles = {**roles, 'wallet': {'path': str(store.object(selected['wallet_sha256'])),
                                       'sha256_hex': selected['wallet_sha256']}}
     return current_roles
@@ -991,6 +1062,10 @@ def select_reconciliation_wallet(roles):
 
 def select_confirmation_wallet(roles):
     return _select_repaired_wallet(roles, 4)
+
+
+def reopen_confirmation_wallet(roles):
+    return _select_repaired_wallet(roles, 4, _reuse_confirmation=True)
 
 
 def _original_identity_authority_paths():
@@ -1268,8 +1343,9 @@ def continue_adoption_reconciliation(args):
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-adoption-reconciliation-01.json')
 
 
-def require_included_adoption_sync_failure(roles):
-    """The original corrected send is consumed; only its confirmation may resume."""
+def _require_original_confirmation_state(roles, *, startup_failed):
+    """Only the two exact original confirmation stop cases; the send is consumed."""
+    need(type(startup_failed) is bool, 'EXACT_ORIGINAL_CONFIRMATION_STOP_CASE')
     bindings = {
         'execution-outcome-adoption-reconciliation-01.json': '65a0db4eaedd27993e02888b9bd9c5dc352b6546cf327ab524612043530b434e',
         'native/processes.json': '77cb56d7a3117b8baaff70faa195bbb9b2107ad7bb227799aba0ea4fe0c5b647',
@@ -1285,6 +1361,14 @@ def require_included_adoption_sync_failure(roles):
         'captures/020-claim-sync/stderr': 'fc617d088a2a21453b05ebcdaf0b642d56b59db0c8b3656b1248fb7d5310e2bc',
         'captures/journey-output-005.json': 'b92fa3e4fa95abd19dfd795f4d8ba579463107d91bf727ec3036e72caae01c0b',
     }
+    if startup_failed:
+        bindings.update({
+            'execution-outcome-adoption-confirmation-01.json': 'ff71bbda8402618247970a2d8d9a1d4f0d0ce9ed92f990a8b6debaf4f7fafada',
+            'native/processes.json': 'b71d57bb5522842e0e8d3d2510bcdb490b0862a345e0137da2850556666dd2fa',
+            'native/native-signing-guards/v000.json': 'b622a595f3d540afe6facb0f9d91f13b4687cebe28ade6e5b03857a4ddd909c8',
+            'wallet-repair-selection-04.json': REVIEWED_WALLET_SELECTION04_SHA256,
+            'clock': 'e53c5ce063180229af9ba6cfe0aa7aedcc59590580f1394f45dc5270aa7f8437',
+        })
     need(all(retained_sha(ROOT/path) == expected for path, expected in bindings.items()),
          'EXACT_CONSUMED_SEND_AND_COMPLETED_HISTORY_FAILURE')
     labels = {'001-identities', '002-compiled-profile', '003-initialize', '004-initializer-tail',
@@ -1328,9 +1412,19 @@ def require_included_adoption_sync_failure(roles):
     need(hashlib.sha256(encoded({path: retained_sha(ROOT/path) for path in _original_checked_protection_paths()})).hexdigest()
          == '8b4c806cdac8165374c1be29e180a5ca83a0604527b89751b34de34fa8db5363',
          'ORIGINAL_CHECKED_KITS_AND_AUTHORITIES_REQUIRED')
-    for name in ('result.json', 'recovery', 'offline-owner', 'original-owner-offline.json', 'guarded-interruption.json',
-                 'restore-result.json', 'wallet-repair-selection-04.json', 'adoption-reconciliation-confirmed-01.json',
-                 'execution-outcome-adoption-confirmation-01.json'):
+    absent = ['result.json', 'recovery', 'offline-owner', 'original-owner-offline.json', 'guarded-interruption.json',
+              'restore-result.json', 'adoption-reconciliation-confirmed-01.json']
+    if startup_failed:
+        absent += ['execution-outcome-guard-repair-01.json', 'native/guard-repair-selection-01.json', 'native/guard-repair-candidate-01.json']
+        stopped = read_json(ROOT/'execution-outcome-adoption-confirmation-01.json')
+        need(stopped['error'] == 'LabError' and stopped['success'] is False
+             and stopped['native_stop'] == {'status': 'STOPPED', 'history_preserved': True, 'process_records': 12,
+                                           'run_id': 'f707c04f21984727b7eaf12f6a2c321f'}
+             and stopped['owned_children'] == [] and stopped['cleanup_errors'] == [] and stopped['real_clock_error'] is None,
+             'ORIGINAL_READINESS_FAILURE_BEFORE_OWNER_PROVIDER_CLOCK')
+    else:
+        absent += ['wallet-repair-selection-04.json', 'execution-outcome-adoption-confirmation-01.json']
+    for name in absent:
         need(not os.path.lexists(ROOT/name), 'NO_LATER_ORIGINAL_CLAIM_OR_CONFIRMATION')
     provider = read_json(ROOT/'captures/providers-reconciliation-01/process.json')
     need(provider == {'pid': 2718459, 'argv': [roles['provider']['path'], '--local-current', str(ROOT/'provider-plan')]}
@@ -1339,20 +1433,40 @@ def require_included_adoption_sync_failure(roles):
     need(retained_clock() >= 1793216204, 'ORIGINAL_POST_INCLUSION_CLOCK_HIGH_WATER')
 
 
-def continue_adoption_confirmation(args):
+def require_included_adoption_sync_failure(roles):
+    _require_original_confirmation_state(roles, startup_failed=False)
+
+
+def require_guard_readiness_failure(roles):
+    _require_original_confirmation_state(roles, startup_failed=True)
+
+
+def _continue_original_confirmation(args, *, guard_repair):
     roles = retained_runtime_roles(args)
-    require_included_adoption_sync_failure(roles)
-    roles = select_confirmation_wallet(roles)
+    if guard_repair:
+        require_guard_readiness_failure(roles)
+        roles = reopen_confirmation_wallet(roles)
+        selection = read_json(CHECKOUT/'.local/dpos-i5-guard-selection-01.json')
+        outcome_path = ROOT/'execution-outcome-guard-repair-01.json'
+    else:
+        require_included_adoption_sync_failure(roles)
+        roles = select_confirmation_wallet(roles)
+        outcome_path = ROOT/'execution-outcome-adoption-confirmation-01.json'
     capture = Capture()
     capture.ordinal = 20
     journey = None
     success = False
     error = None
     try:
-        original_lab, run = load_lab().reopen_dpos_i5_preloaded_node(ROOT/'native')
+        lab = load_lab()
+        if guard_repair:
+            original_lab, run = lab.select_dpos_i5_repaired_guard(ROOT/'native', selection)
+        else:
+            original_lab, run = lab.reopen_dpos_i5_preloaded_node(ROOT/'native')
         journey = Journey(capture, original_lab, run, roles)
         journey.counter = 14
-        outcome = journey.execute(_resume=_ADOPTION_CONFIRMATION_CONTINUATION)
+        token = _GUARD_REPAIR_CONFIRMATION_CONTINUATION if guard_repair else _ADOPTION_CONFIRMATION_CONTINUATION
+        outcome = journey.execute(_resume=token)
         save(ROOT/'result.json', outcome)
         success = True
         return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
@@ -1360,13 +1474,21 @@ def continue_adoption_confirmation(args):
         error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
         raise
     finally:
-        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-adoption-confirmation-01.json')
+        stop_owned_journey(capture, journey, success, error, outcome_path)
+
+
+def continue_adoption_confirmation(args):
+    return _continue_original_confirmation(args, guard_repair=False)
+
+
+def continue_guarded_adoption_confirmation(args):
+    return _continue_original_confirmation(args, guard_repair=True)
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
@@ -1391,6 +1513,8 @@ def main():
             result = continue_adoption_reconciliation(args)
         elif args.action == 'resume-adoption-confirmation':
             result = continue_adoption_confirmation(args)
+        elif args.action == 'resume-guarded-adoption-confirmation':
+            result = continue_guarded_adoption_confirmation(args)
         else:
             result, _, _ = preflight(args.artifact_build, scale=args.window_scale_seconds)
     print(encoded(result).decode(), end='')

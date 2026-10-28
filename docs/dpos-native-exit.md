@@ -75,6 +75,15 @@ Same-key power changes retain every existing signing intent and obligation.
 Incomplete prior-authority delivery remains held and is not emitted as a current
 vote; cross-epoch completion of that unfinished delivery is not qualified here.
 
+The native guard's operational STATUS accepts changing positive bounded powers
+only for the original sole I5 consensus key. Selection requires the hash-bound
+original genesis/profile and its completed mandatory PoP/BIND journal. Ordinary
+NAM retains exact genesis power hashes and the existing signed catch-up checks.
+STATUS supplies no financial authority: native finalization and signed replay
+independently bind actual current/next validator hashes to authenticated staking
+powers, and CEC receipts retain historical weighted quorum verification. Runtime
+readiness separately requires the actual committed CEC height and app hash.
+
 Redemption atomically consumes the actual exit lineage, debits its reserve,
 appends the proof-bound ordinary native note and preserves any owner-controlled
 carry. Required private outputs must be protected before financial release.
