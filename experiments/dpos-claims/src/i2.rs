@@ -1,4 +1,7 @@
 //! Finite ownership-unit experiment, never native admission or another ledger.
+#[path = "i3.rs"]
+pub mod i3;
+
 pub use crate::i2_proof::Artifacts;
 use crate::{
     Reject, Result,
@@ -27,6 +30,7 @@ pub enum Class {
     Exit = 4,
     Mature = 5,
     Resolved = 6,
+    Reserved = 7,
 }
 impl Class {
     pub fn is_shares(self) -> bool {
@@ -87,8 +91,9 @@ impl Exposure {
         }
     }
 }
-/// Share classes use ownership units. Exit uses asset quanta. Mature contains
-/// only the same owner's freely mergeable carry strictly below one native atom.
+/// Share and Reserved classes use ownership units. Reserved units are bound to
+/// one accepted request. Exit uses asset quanta. Mature contains only the same
+/// owner's freely mergeable carry strictly below one native atom.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Metadata {
     pub pool: Id,
@@ -97,6 +102,7 @@ pub struct Metadata {
     pub units: Units,
     pub effective_height: u64,
     pub maturity_seconds: u128,
+    pub reservation: Id,
     pub exposures: Vec<Exposure>,
 }
 impl Metadata {
@@ -104,7 +110,9 @@ impl Metadata {
         if self.pool == [0; 32]
             || self.effective_height == 0
             || self.exposures.len() > MAX_HISTORIES
-            || (self.class.is_shares() && (self.units == Units::ZERO || self.maturity_seconds != 0))
+            || ((self.class.is_shares() || self.class == Class::Reserved)
+                && (self.units == Units::ZERO || self.maturity_seconds != 0))
+            || ((self.class == Class::Reserved) != (self.reservation != [0; 32]))
             || (matches!(self.class, Class::Exit | Class::Resolved) && self.maturity_seconds == 0)
             || (self.class == Class::Mature
                 && (self.units.get() >= Q
@@ -114,7 +122,7 @@ impl Metadata {
         {
             return Err(Reject::Bounds);
         }
-        let mut b = b"DPI2M\x02".to_vec();
+        let mut b = b"DPI2M\x03".to_vec();
         b.extend(self.pool);
         b.push(match self.role {
             Role::SelfBond => 1,
@@ -124,6 +132,7 @@ impl Metadata {
         b.extend(self.units.encode());
         b.extend(self.effective_height.to_le_bytes());
         b.extend(self.maturity_seconds.to_le_bytes());
+        b.extend(self.reservation);
         b.push(self.exposures.len() as u8);
         let mut previous = None;
         for e in &self.exposures {
@@ -147,14 +156,14 @@ impl Metadata {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 73 || &b[..6] != b"DPI2M\x02" {
+        if b.len() < 105 || &b[..6] != b"DPI2M\x03" {
             return Err(Reject::Encoding);
         }
-        let count = b[72] as usize;
-        if count > MAX_HISTORIES || b.len() != 73 + 64 * count {
+        let count = b[104] as usize;
+        if count > MAX_HISTORIES || b.len() != 105 + 64 * count {
             return Err(Reject::Encoding);
         }
-        let exposures = b[73..]
+        let exposures = b[105..]
             .chunks_exact(64)
             .map(|e| {
                 Ok(Exposure {
@@ -180,11 +189,13 @@ impl Metadata {
                 4 => Class::Exit,
                 5 => Class::Mature,
                 6 => Class::Resolved,
+                7 => Class::Reserved,
                 _ => return Err(Reject::Encoding),
             },
             units: Units::decode(&b[40..48])?,
             effective_height: u64::from_le_bytes(b[48..56].try_into().unwrap()),
             maturity_seconds: u128::from_le_bytes(b[56..72].try_into().unwrap()),
+            reservation: b[72..104].try_into().unwrap(),
             exposures,
         };
         if value.encode()? != b {
@@ -193,14 +204,17 @@ impl Metadata {
         Ok(value)
     }
     pub fn identity(&self) -> Result<Id> {
-        Ok(digest(b"DPoS/I2/unit-public-facts/v2", &[&self.encode()?]))
+        Ok(digest(b"DPoS/I2/unit-public-facts/v3", &[&self.encode()?]))
     }
-    /// Terminal append budget: each additional history, full exit, approved
-    /// liability resolution, redemption, and eventual mature-carry merge.
+    /// Terminal append budget: each additional history, full exit request,
+    /// realization, approved liability resolution, redemption, and eventual
+    /// mature-carry merge.
     /// Mature merges free two/use one reserve.
     pub fn reserved_slots(&self) -> u32 {
         if self.class.is_shares() {
-            (MAX_HISTORIES - self.exposures.len()) as u32 + 4
+            (MAX_HISTORIES - self.exposures.len()) as u32 + 5
+        } else if self.class == Class::Reserved {
+            4
         } else if self.class == Class::Exit {
             3
         } else if self.class == Class::Resolved {
@@ -253,6 +267,8 @@ pub enum Action {
     Redeem = 5,
     Merge = 6,
     Settle = 7,
+    RequestExit = 8,
+    RealizeExit = 9,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Statement {
@@ -277,8 +293,10 @@ impl Statement {
         let valid = match self.action {
             Action::Adopt => shape == (0, 1),
             Action::Split => shape == (1, 2),
-            Action::AttachSelectedHistory => matches!(shape, (1, 1) | (1, 2)),
-            Action::Exit | Action::Redeem | Action::Settle => shape == (1, 1),
+            Action::AttachSelectedHistory | Action::RequestExit => {
+                matches!(shape, (1, 1) | (1, 2))
+            }
+            Action::Exit | Action::Redeem | Action::Settle | Action::RealizeExit => shape == (1, 1),
             Action::Merge => shape == (2, 1),
         };
         if !valid
@@ -336,7 +354,7 @@ impl Statement {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPI2S\x02".to_vec();
+        let mut b = b"DPI2S\x03".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -364,7 +382,7 @@ impl Statement {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 208 || b.len() > 1024 || &b[..6] != b"DPI2S\x02" {
+        if b.len() < 208 || b.len() > 1024 || &b[..6] != b"DPI2S\x03" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {
@@ -375,6 +393,8 @@ impl Statement {
             5 => Action::Redeem,
             6 => Action::Merge,
             7 => Action::Settle,
+            8 => Action::RequestExit,
+            9 => Action::RealizeExit,
             _ => return Err(Reject::Encoding),
         };
         let ni = if action == Action::Adopt {
@@ -412,7 +432,7 @@ impl Statement {
                     .unwrap(),
             ) as usize;
             offset += 2;
-            if len > 201 {
+            if len > 233 {
                 return Err(Reject::Bounds);
             }
             metadata.push(Metadata::decode(
@@ -590,6 +610,8 @@ pub struct Harness {
     held_assets: Units,
     released_assets: Units,
     penalty_assets: Units,
+    source_assets: Units,
+    allocated_source: Units,
     observed_seconds: u128,
     reserved: u32,
     liabilities: BTreeMap<Id, Units>,
@@ -634,7 +656,7 @@ impl Harness {
             .collect::<Result<BTreeMap<_, _>>>()?;
         let reserved = u32::try_from(genesis.partition().entitlements().len())
             .map_err(|_| Reject::Bounds)?
-            .checked_mul(7)
+            .checked_mul(8)
             .ok_or(Reject::Bounds)?;
         if reserved as usize > MAX_CLAIMS {
             return Err(Reject::Bounds);
@@ -648,7 +670,7 @@ impl Harness {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Self {
+        let h = Self {
             binding,
             profile: Artifacts::profile(),
             genesis: genesis.clone(),
@@ -661,11 +683,15 @@ impl Harness {
             held_assets: Units::ZERO,
             released_assets: Units::ZERO,
             penalty_assets: Units::ZERO,
+            source_assets: Units::ZERO,
+            allocated_source: Units::ZERO,
             observed_seconds: 0,
             reserved,
             liabilities,
             exit_contexts: BTreeMap::new(),
-        })
+        };
+        h.check_assets()?;
+        Ok(h)
     }
     pub fn binding(&self) -> Id {
         self.binding
@@ -683,6 +709,48 @@ impl Harness {
             self.penalty_assets,
         )
     }
+    /// The joined component may allocate a bounded reward source from the
+    /// authenticated liquid partition. It is separate from bonded backing and
+    /// can only transfer existing assets inside this fixed envelope.
+    fn check_assets(&self) -> Result<()> {
+        let totals = self.genesis.partition().totals();
+        let liquid = totals
+            .liquid
+            .checked_mul(u128::from(Q))
+            .ok_or(Reject::Bounds)?;
+        let expected = totals
+            .bonded
+            .checked_mul(u128::from(Q))
+            .and_then(|n| n.checked_add(u128::from(self.allocated_source.get())))
+            .ok_or(Reject::Bounds)?;
+        if u128::from(self.allocated_source.get()) > liquid
+            || self.source_assets > self.allocated_source
+            || expected > u128::from(MAX)
+        {
+            return Err(Reject::Bounds);
+        }
+        let mut total = 0u128;
+        for pool in self.pools.values() {
+            Pool::new(pool.backing, pool.supply)?;
+            total = total
+                .checked_add(u128::from(pool.backing.get()))
+                .ok_or(Reject::Bounds)?;
+        }
+        for assets in [
+            self.held_assets,
+            self.released_assets,
+            self.penalty_assets,
+            self.source_assets,
+        ] {
+            total = total
+                .checked_add(u128::from(assets.get()))
+                .ok_or(Reject::Bounds)?;
+        }
+        if total != expected {
+            return Err(Reject::Bounds);
+        }
+        Ok(())
+    }
     pub fn checkpoint(&self) -> Id {
         let mut b = vec![];
         b.extend((self.pools.len() as u32).to_le_bytes());
@@ -694,6 +762,8 @@ impl Harness {
         b.extend(self.held_assets.encode());
         b.extend(self.released_assets.encode());
         b.extend(self.penalty_assets.encode());
+        b.extend(self.source_assets.encode());
+        b.extend(self.allocated_source.encode());
         b.extend(self.observed_seconds.to_le_bytes());
         b.push(u8::from(self.selected.is_some()));
         if let Some(s) = &self.selected {
@@ -722,7 +792,7 @@ impl Harness {
             b.extend(c.effective_power.to_le_bytes());
             b.push(u8::from(c.emitted_backing_commitment));
         }
-        digest(b"DPoS/I2/selected-unit-checkpoint/v2", &[&self.binding, &b])
+        digest(b"DPoS/I2/selected-unit-checkpoint/v3", &[&self.binding, &b])
     }
     pub fn initial_metadata(&self, id: Id) -> Result<Metadata> {
         let e = self.entitlement(id)?;
@@ -733,6 +803,7 @@ impl Harness {
             units: Units::from_atoms(e.amount)?,
             effective_height: self.effective_height,
             maturity_seconds: 0,
+            reservation: [0; 32],
             exposures: vec![],
         })
     }
@@ -825,6 +896,30 @@ impl Harness {
         payout_atoms: u64,
         selected: Option<&Settlement>,
     ) -> Result<Witness> {
+        let w = self.continuation_unchecked(
+            inputs,
+            secret,
+            outputs,
+            action,
+            payout_atoms,
+            self.checkpoint(),
+        )?;
+        self.check_claim_context(&w.statement, self.checkpoint())?;
+        self.check_accounting(&w.statement, selected)?;
+        Ok(w)
+    }
+    /// Builds private membership and ownership inputs only. The caller must
+    /// validate its action-specific public accounting before using the witness;
+    /// admission still requires current context and a genuine proof.
+    fn continuation_unchecked(
+        &self,
+        inputs: &[Claim],
+        secret: Fp,
+        outputs: Vec<Metadata>,
+        action: Action,
+        payout_atoms: u64,
+        checkpoint: Id,
+    ) -> Result<Witness> {
         if inputs.is_empty() || inputs.len() > 2 || action == Action::Adopt {
             return Err(Reject::Encoding);
         }
@@ -853,7 +948,7 @@ impl Harness {
         let statement = Statement {
             binding: self.binding,
             profile: self.profile,
-            checkpoint: self.checkpoint(),
+            checkpoint,
             action,
             entitlement: [0; 32],
             genesis_owner: FieldBytes::from_field(Fp::ZERO),
@@ -871,7 +966,7 @@ impl Harness {
                 .collect::<Result<_>>()?,
             payout_atoms,
         };
-        self.check_accounting(&statement, selected)?;
+        statement.fields()?;
         Ok(Witness {
             secret,
             inputs: inputs.to_vec(),
@@ -1074,9 +1169,41 @@ impl Harness {
         }
         resolve_allocations(input, &selected.allocations)
     }
-    fn check_accounting(&self, s: &Statement, settlement: Option<&Settlement>) -> Result<()> {
+    /// Shared claim consumer boundary. The joined reducer supplies its own
+    /// authenticated component checkpoint; this method never treats it as
+    /// authority for the requested economic effect.
+    fn check_claim_context(&self, s: &Statement, expected_checkpoint: Id) -> Result<()> {
         s.fields()?;
+        if s.binding != self.binding || s.profile != self.profile {
+            return Err(Reject::Context);
+        }
         if s.action == Action::Adopt {
+            if self.consumed_entitlements.contains(&s.entitlement) {
+                return Err(Reject::Conflict);
+            }
+        } else if s
+            .nullifiers
+            .iter()
+            .any(|nf| self.spent.contains(&nf.bytes()))
+        {
+            return Err(Reject::Conflict);
+        }
+        if s.checkpoint != expected_checkpoint {
+            return Err(Reject::Context);
+        }
+        if s.action == Action::Adopt {
+            let old = self.entitlement(s.entitlement)?;
+            if old.owner != s.genesis_owner
+                || self.initial_metadata(s.entitlement)? != s.outputs[0].1
+            {
+                return Err(Reject::Context);
+            }
+            return Ok(());
+        }
+        let root = NoteTree::new(&self.commitments)
+            .map_err(|_| Reject::State)?
+            .root();
+        if s.root != root {
             return Err(Reject::State);
         }
         for input in &s.inputs {
@@ -1089,6 +1216,13 @@ impl Harness {
             {
                 return Err(Reject::Authorization);
             }
+        }
+        Ok(())
+    }
+    fn check_accounting(&self, s: &Statement, settlement: Option<&Settlement>) -> Result<()> {
+        s.fields()?;
+        if s.action == Action::Adopt {
+            return Err(Reject::State);
         }
         let input = &s.inputs[0];
         let outputs = s.outputs.iter().map(|(_, m)| m).collect::<Vec<_>>();
@@ -1152,6 +1286,7 @@ impl Harness {
                 }
             }
             Action::Adopt => unreachable!(),
+            Action::RequestExit | Action::RealizeExit => return Err(Reject::Authorization),
         }
         Ok(())
     }
@@ -1178,43 +1313,53 @@ impl Harness {
         e: &Evidence,
         settlement: Option<&Settlement>,
     ) -> Result<()> {
+        self.admit_selected_at(a, e, settlement, self.checkpoint())
+    }
+    fn admit_selected_at(
+        &mut self,
+        a: &Artifacts,
+        e: &Evidence,
+        settlement: Option<&Settlement>,
+        expected_checkpoint: Id,
+    ) -> Result<()> {
         let s = &e.statement;
-        s.fields()?;
-        if s.binding != self.binding || s.profile != self.profile {
-            return Err(Reject::Context);
-        }
-        if s.action == Action::Adopt {
-            if self.consumed_entitlements.contains(&s.entitlement) {
-                return Err(Reject::Conflict);
-            }
-        } else if s
-            .nullifiers
-            .iter()
-            .any(|nf| self.spent.contains(&nf.bytes()))
-        {
-            return Err(Reject::Conflict);
-        }
-        if s.checkpoint != self.checkpoint() {
-            return Err(Reject::Context);
-        }
-        if s.action == Action::Adopt {
-            let old = self.entitlement(s.entitlement)?;
-            if old.owner != s.genesis_owner
-                || self.initial_metadata(s.entitlement)? != s.outputs[0].1
-            {
-                return Err(Reject::Context);
-            }
-        } else {
-            let root = NoteTree::new(&self.commitments)
-                .map_err(|_| Reject::State)?
-                .root();
-            if s.root != root {
-                return Err(Reject::State);
-            }
+        self.check_claim_context(s, expected_checkpoint)?;
+        if s.action != Action::Adopt {
             self.check_accounting(s, settlement)?;
         }
+        let mut next = self.clone();
+        next.append_claims(s)?;
+        if s.action == Action::Exit {
+            let input = &s.inputs[0];
+            let (pool, assets) = next.pools[&input.pool].exit(input.units)?;
+            next.pools.insert(input.pool, pool);
+            next.held_assets = next.held_assets.checked_add(assets)?;
+        }
+        if matches!(s.action, Action::Redeem | Action::Merge) {
+            let paid = Units::from_atoms(s.payout_atoms)?;
+            next.held_assets = next.held_assets.checked_sub(paid)?;
+            next.released_assets = next.released_assets.checked_add(paid)?;
+        }
+        if s.action == Action::Settle {
+            let (_, paid) = self.resolution_metadata(
+                &s.inputs[0],
+                s.nullifiers[0],
+                settlement.ok_or(Reject::Authorization)?,
+            )?;
+            next.held_assets = next.held_assets.checked_sub(paid)?;
+            next.penalty_assets = next.penalty_assets.checked_add(paid)?;
+        }
+        next.check_assets()?;
+        a.verify(e)?;
+        *self = next;
+        Ok(())
+    }
+    /// Append and mark consumption only on the caller's transactional clone,
+    /// after context/accounting checks. This does not authorize any action or
+    /// verify a proof; the caller commits its clone only after both succeed.
+    fn append_claims(&mut self, s: &Statement) -> Result<()> {
         let freed = if s.action == Action::Adopt {
-            7
+            8
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
         };
@@ -1239,49 +1384,8 @@ impl Harness {
         let mut next = self.commitments.clone();
         next.extend(s.outputs.iter().map(|(cm, _)| *cm));
         NoteTree::new(&next).map_err(|_| Reject::Conflict)?;
-        let mut pools = self.pools.clone();
-        let mut held = self.held_assets;
-        let mut released = self.released_assets;
-        let mut penalty = self.penalty_assets;
-        if s.action == Action::Exit {
-            let input = &s.inputs[0];
-            let (pool, assets) = pools[&input.pool].exit(input.units)?;
-            pools.insert(input.pool, pool);
-            held = held.checked_add(assets)?;
-        }
-        if matches!(s.action, Action::Redeem | Action::Merge) {
-            let paid = Units::from_atoms(s.payout_atoms)?;
-            held = held.checked_sub(paid)?;
-            released = released.checked_add(paid)?;
-        }
-        if s.action == Action::Settle {
-            let (_, paid) = self.resolution_metadata(
-                &s.inputs[0],
-                s.nullifiers[0],
-                settlement.ok_or(Reject::Authorization)?,
-            )?;
-            held = held.checked_sub(paid)?;
-            penalty = penalty.checked_add(paid)?;
-        }
-        let total: u128 = pools
-            .values()
-            .map(|p| u128::from(p.backing.get()))
-            .sum::<u128>()
-            + u128::from(held.get())
-            + u128::from(released.get())
-            + u128::from(penalty.get());
-        if total != self.genesis.partition().totals().bonded * u128::from(Q)
-            || total > u128::from(MAX)
-        {
-            return Err(Reject::Bounds);
-        }
-        a.verify(e)?;
         self.commitments = next;
         self.reserved = reserved;
-        self.pools = pools;
-        self.held_assets = held;
-        self.released_assets = released;
-        self.penalty_assets = penalty;
         if s.action == Action::Adopt {
             self.consumed_entitlements.insert(s.entitlement);
         } else {

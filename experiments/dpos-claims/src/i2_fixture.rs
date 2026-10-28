@@ -27,6 +27,7 @@ pub(super) struct Fixture {
     pub(super) trust: Trust,
     pub(super) selected_entitlement: Id,
     pub(super) selected_pool: Id,
+    pub(super) plan: gp::Plan,
     original_secrets: [(FieldBytes, Fp); 3],
 }
 
@@ -200,6 +201,7 @@ impl Fixture {
             trust,
             selected_entitlement,
             selected_pool,
+            plan,
             original_secrets,
         })
     }

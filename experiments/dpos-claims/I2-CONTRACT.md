@@ -1,5 +1,11 @@
 # I2 bounded ownership units and authenticated genesis bridge
 
+This records the executed I2 version2 boundary at source7df8e3c. The current
+[I3 contract](I3-CONTRACT.md) extends the candidate with version3 reservation
+metadata and scheduler-derived individual exits. The Q4096 economics below
+remain applicable; the closed-pool ExitContext is retained I2 fixture coverage,
+not authorization in the joined I3 path.
+
 This is the current S04-I2 engineering candidate under the owner's continuation:
 CEC staking uses bounded ownership units and deterministic finite precision,
 with exact assets, recorded units, historical liability and safe exits. It

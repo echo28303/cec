@@ -1,6 +1,11 @@
 # DPoS S04 effective-authority and bounded claim components
 
-The current [I2 bounded-unit contract](I2-CONTRACT.md) describes the full-range
+The current [I3 scheduled-exit contract](I3-CONTRACT.md) connects genuine owner
+intent, the existing H+2 scheduler, one bounded-unit accountant and later private
+realization of the recorded exit. It supports the declared fixed-cohort,
+whole-atomic power domain; native/durable/PNDR integration remains NOT_RUN.
+
+The retained [I2 bounded-unit contract](I2-CONTRACT.md) describes the full-range
 authenticated I1 bridge, Q4096 accounting, exact owned carry, approved liability
 resolution and private consuming relation under the owner's finite-precision
 continuation. The [original rational contract](history/I2-RATIONAL-CONTRACT.md)

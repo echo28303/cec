@@ -51,9 +51,11 @@ fn statement_shape(s: &Statement) -> Result<(usize, usize)> {
             | Action::AttachSelectedHistory
             | Action::Exit
             | Action::Redeem
-            | Action::Settle,
+            | Action::Settle
+            | Action::RequestExit,
             (1, 1 | 2),
         ) => Ok(shape),
+        (Action::RealizeExit, (1, 1)) => Ok(shape),
         _ => Err(Reject::Encoding),
     }
 }
@@ -167,7 +169,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
             if limb {
                 c.range(&mut l, &cell, 128)?;
             } else if i == 6 {
-                c.range(&mut l, &cell, 3)?;
+                c.range(&mut l, &cell, 4)?;
             } else if i == 7 {
                 c.range(&mut l, &cell, 64)?;
             }
@@ -303,12 +305,16 @@ pub struct Artifacts {
 impl Artifacts {
     pub fn profile() -> Id {
         digest(
-            b"DPoS/I2/compiled-private-association/v2",
+            b"DPoS/I2/compiled-private-association/v3",
             &[
-                b"units-v2:0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:profile256:checkpoint256:action3:payout64:origin256:meta256:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
+                b"units-Q4096/metadata-v3:0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:profile256:checkpoint256:action4:payout64:origin256:meta256:reservation-bound:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
                 include_bytes!("i2.rs"),
+                include_bytes!("lib.rs"),
                 include_bytes!("i2_value.rs"),
                 include_bytes!("i2_proof.rs"),
+                include_bytes!("i3.rs"),
+                include_bytes!("effective.rs"),
+                include_bytes!("registry.rs"),
                 include_bytes!("gadget.rs"),
                 include_bytes!("../Cargo.toml"),
                 include_bytes!("../Cargo.lock"),
@@ -437,6 +443,7 @@ fn keygen_witness<const INPUTS: usize, const OUTPUTS: usize>(
         units: crate::i2_value::Units::from_atoms(1)?,
         effective_height: 1,
         maturity_seconds: 0,
+        reservation: [0; 32],
         exposures: vec![],
     };
     let binding = [4; 32];

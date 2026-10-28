@@ -20,7 +20,7 @@ fn u(n: u64) -> Units {
 fn field(n: u64) -> FieldBytes {
     FieldBytes::from_field(Fp::from(n))
 }
-fn metadata() -> Metadata {
+pub(crate) fn metadata() -> Metadata {
     Metadata {
         pool: [9; 32],
         role: Role::SelfBond,
@@ -28,6 +28,7 @@ fn metadata() -> Metadata {
         units: Units::from_atoms(3_000_000_000_000).unwrap(),
         effective_height: 12,
         maturity_seconds: 0,
+        reservation: [0; 32],
         exposures: vec![],
     }
 }
@@ -44,7 +45,7 @@ fn refresh(w: &mut Witness) {
         })
         .collect();
 }
-fn mock(w: &Witness) -> bool {
+pub(crate) fn mock(w: &Witness) -> bool {
     macro_rules! run {
         ($i:expr,$o:expr) => {{
             let c = Relation::<$i, $o>::new(w).unwrap();
@@ -62,7 +63,7 @@ fn mock(w: &Witness) -> bool {
         _ => panic!("unsupported fixture shape"),
     }
 }
-fn synthetic(
+pub(crate) fn synthetic(
     action: Action,
     inputs: Vec<Claim>,
     outputs: Vec<Metadata>,
@@ -122,7 +123,7 @@ fn synthetic(
     refresh(&mut w);
     w
 }
-fn input(m: Metadata, rho: u64, origin: u8) -> Claim {
+pub(crate) fn input(m: Metadata, rho: u64, origin: u8) -> Claim {
     Claim {
         owner: FieldBytes::from_field(note::owner_hash(Fp::from(77))),
         origin: [origin; 32],
@@ -253,14 +254,33 @@ fn s04_i2_units_canonical_codecs_and_terminal_reservations() {
         Harness::split_metadata(&metadata(), u(13)).unwrap(),
         0,
     );
-    for w in [a, c] {
+    let mut reserved = metadata();
+    reserved.class = Class::Reserved;
+    reserved.reservation = [17; 32];
+    let request = synthetic(
+        Action::RequestExit,
+        vec![input(metadata(), 6, 5)],
+        vec![reserved.clone()],
+        0,
+    );
+    let mut exited = reserved.clone();
+    exited.class = Class::Exit;
+    exited.maturity_seconds = 605800;
+    exited.reservation = [0; 32];
+    let realization = synthetic(
+        Action::RealizeExit,
+        vec![input(reserved.clone(), 8, 5)],
+        vec![exited],
+        0,
+    );
+    for w in [a, c, request, realization] {
         let bytes = w.statement.encode().unwrap();
         assert!(Statement::decode(&bytes).unwrap() == w.statement);
         let mut bad = bytes.clone();
         bad.push(0);
         assert!(Statement::decode(&bad).is_err());
         bad = bytes.clone();
-        bad[5] = 1;
+        bad[5] = 2; // The old canonical format has no compatibility reader.
         assert!(Statement::decode(&bad).is_err());
         bad = bytes.clone();
         bad[175..207].fill(255);
@@ -274,6 +294,7 @@ fn s04_i2_units_canonical_codecs_and_terminal_reservations() {
         Class::Exit,
         Class::Resolved,
         Class::Mature,
+        Class::Reserved,
     ] {
         let mut m = metadata();
         m.class = class;
@@ -284,36 +305,68 @@ fn s04_i2_units_canonical_codecs_and_terminal_reservations() {
         if class == Class::Mature {
             m.units = u(Q - 1);
         }
+        if class == Class::Reserved {
+            m.reservation = [17; 32];
+        }
         assert!(Metadata::decode(&m.encode().unwrap()).unwrap() == m);
     }
     let mut bad = metadata().encode().unwrap();
-    bad[5] = 1;
+    bad[5] = 2;
     assert!(Metadata::decode(&bad).is_err());
     bad = metadata().encode().unwrap();
-    bad[72] = 255;
+    bad[104] = 255;
     assert!(Metadata::decode(&bad).is_err());
     bad = metadata().encode().unwrap();
     bad[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(Metadata::decode(&bad).is_err());
+    for case in 0..4 {
+        let mut invalid = reserved.clone();
+        match case {
+            0 => invalid.reservation = [0; 32],
+            1 => invalid.units = Units::ZERO,
+            2 => invalid.maturity_seconds = 1,
+            _ => invalid.class = Class::Pending,
+        }
+        assert!(invalid.encode().is_err());
+    }
+    let mut max = metadata();
+    max.exposures = vec![
+        Exposure::new([1; 32], max.units),
+        Exposure::new([2; 32], max.units),
+    ];
+    assert_eq!(max.encode().unwrap().len(), 233);
+    let largest = synthetic(
+        Action::Split,
+        vec![input(max.clone(), 6, 5)],
+        Harness::split_metadata(&max, u(13)).unwrap(),
+        0,
+    )
+    .statement;
+    let bytes = largest.encode().unwrap();
+    assert_eq!(bytes.len(), 1009);
+    assert!(Statement::decode(&bytes).unwrap() == largest);
     // Every mandatory shape's used+reserved change is nonpositive. Check even
     // when unrelated positions consume ALL remaining capacity. Optional split
     // cannot consume these terminal reservations.
     for histories in 0..=2 {
-        let r = 6 - histories;
+        let r = 7 - histories;
+        assert!(1 + 4 <= r); // Shares -> Reserved.
         assert!(1 + 3 <= r);
         if histories == 0 {
-            assert!(1 + 4 <= r);
+            assert!(1 + 5 <= r); // Attach both selected histories.
         }
         for used in 0..=MAX_CLAIMS - r {
             let reserve = MAX_CLAIMS - used;
-            assert!(used + 1 + reserve - r + 3 <= MAX_CLAIMS);
+            assert!(used + 1 + reserve - r + 4 <= MAX_CLAIMS);
         }
     }
+    assert_eq!(1 + 3, 4); // Reserved -> Exit.
     assert_eq!(1 + 2, 3); // Exit -> Resolved.
     assert_eq!(1 + 1, 2); // Resolved -> Mature, or two Mature -> one.
-    assert_eq!(1 + 6, 7); // authenticated genesis right -> reserved share claim.
-    assert!(2 + 6 + 6 > 6); // optional split never borrows terminal capacity.
-    for (old, outputs) in [(3, vec![2]), (2, vec![1]), (2, vec![1])] {
+    assert_eq!(1 + 7, 8); // authenticated genesis right -> reserved share claim.
+    assert!(2 + 7 + 7 > 7); // optional split never borrows terminal capacity.
+    assert!(2 + 4 + 5 > 5); // optional partial request must fund its retained share.
+    for (old, outputs) in [(4, vec![3]), (3, vec![2]), (2, vec![1]), (2, vec![1])] {
         for used in 0..=MAX_CLAIMS - old {
             let reserve = MAX_CLAIMS - used;
             assert!(

@@ -1,6 +1,10 @@
 //! Authenticated candidate preparation. No balance, engine scheduler or jail-evidence verifier.
 //! Component limits are explicit test policy, not approved mainnet parameters.
 use crate::{AUTH_TAG, AUTH_TREE_TAG, FieldBytes, Id, Reject, Result, digest, note};
+use cec_nam::{
+    genesis::{Genesis, Trust},
+    genesis_partition as gp,
+};
 use ed25519_dalek::Signature;
 use ff::Field;
 use pasta_curves::Fp;
@@ -437,6 +441,27 @@ pub struct SignedRequest {
     pub consensus_pop: [u8; 64],
 }
 #[derive(Clone, PartialEq, Eq)]
+enum FinancialAuthority {
+    /// Retained S03/S02 fixture authority; never synthesized for I1 pools.
+    Prototype(FinancialMapping),
+    /// Exact public I1 owner and full 256-bit canonical commitment.
+    Genesis { owner: FieldBytes, commitment: Id },
+}
+impl FinancialAuthority {
+    fn owner(&self) -> FieldBytes {
+        match self {
+            Self::Prototype(mapping) => mapping.owner(),
+            Self::Genesis { owner, .. } => *owner,
+        }
+    }
+    fn mapping(&self) -> Result<FinancialMapping> {
+        match self {
+            Self::Prototype(mapping) => Ok(mapping.clone()),
+            Self::Genesis { .. } => Err(Reject::Authorization),
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
 pub struct Record {
     pub pool: Id,
     pub operator: Id,
@@ -451,13 +476,13 @@ pub struct Record {
     pub retired: bool,
     pub jailed: bool,
     pub tombstoned: bool,
-    financial: FinancialMapping,
+    financial: FinancialAuthority,
     accepted: Id,
     lifecycle_sequence: u32,
 }
 impl Record {
-    pub fn financial_root(&self) -> FieldBytes {
-        self.financial.root()
+    pub fn financial_root(&self) -> Result<FieldBytes> {
+        Ok(self.financial.mapping()?.root())
     }
     pub(crate) fn financial_owner(&self) -> FieldBytes {
         self.financial.owner()
@@ -542,6 +567,97 @@ impl Registry {
             used_consensus: BTreeSet::new(),
         })
     }
+    /// Import only independently authenticated I1 facts. The retained Plan is
+    /// matched to the already authenticated partition's plan identity so its
+    /// protocol floor and finalizer are not fresh caller-appointed authority.
+    /// No initializer, signature verifier, owner artifacts or S03 mapping is
+    /// recreated. Later native lifecycle evidence is outside this constructor.
+    pub(crate) fn from_authenticated_genesis(
+        genesis: &Genesis,
+        trusted: &Trust,
+        plan: &gp::Plan,
+        context: Id,
+    ) -> Result<Self> {
+        if genesis.artifact_identity() != trusted.artifact
+            || genesis.context().proof != trusted.proof
+            || genesis.context().policy != trusted.policy
+            || !genesis.partition().is_dpos()
+        {
+            return Err(Reject::Context);
+        }
+        const PREFIX: &[u8] = b"NAM-GENESIS-RIGHTS1";
+        let state = genesis.partition().state_bytes();
+        let offset = PREFIX.len() + 1;
+        let encoded = plan.encode().map_err(|_| Reject::Encoding)?;
+        let plan_id = cec_nam::digest(b"NAM/DPoS/genesis-plan/v1", &[&encoded]);
+        if state.get(..PREFIX.len()) != Some(PREFIX)
+            || state.get(PREFIX.len()) != Some(&1)
+            || state.get(offset..offset + 32) != Some(plan_id.as_slice())
+            || plan.config.network != genesis.allocations().bootstrap().network
+        {
+            return Err(Reject::Context);
+        }
+        let mut registry = Self::new(
+            plan.config.network,
+            context,
+            plan.config.finalizer,
+            plan.config.protocol_self_bond_minimum,
+        )?;
+        let mut funded = BTreeMap::new();
+        let mut expected = Vec::new();
+        for pool in genesis.partition().pools() {
+            let r = &pool.registration;
+            let commitment = gp::financial_commitment(r.pool, r.financial_owner);
+            let accepted = digest(
+                b"CEC/DPoS/I3/accepted-I1-registration/v1",
+                &[&trusted.artifact, &plan_id, &r.pool, &commitment],
+            );
+            let record = Record {
+                pool: r.pool,
+                operator: r.operator,
+                consensus: r.consensus,
+                initial_commission: r.initial_commission,
+                commission: r.commission,
+                maximum_commission: r.maximum_commission,
+                self_bond_minimum: r.self_bond_minimum,
+                metadata: r.metadata.clone(),
+                sequence: r.sequence,
+                paused: r.paused,
+                retired: r.retired,
+                jailed: false,
+                tombstoned: false,
+                financial: FinancialAuthority::Genesis {
+                    owner: r.financial_owner,
+                    commitment,
+                },
+                accepted,
+                lifecycle_sequence: 0,
+            };
+            if registry.records.insert(r.pool, record).is_some()
+                || !registry.used_consensus.insert(r.consensus)
+            {
+                return Err(Reject::Conflict);
+            }
+            funded.insert(
+                r.pool,
+                Funded {
+                    self_bond: pool.self_bond,
+                    delegation: pool.delegation,
+                },
+            );
+            if pool.selected {
+                expected.push(Selected {
+                    pool: r.pool,
+                    power: pool.power,
+                });
+            }
+        }
+        expected.sort_by(|a, b| b.power.cmp(&a.power).then_with(|| a.pool.cmp(&b.pool)));
+        if registry.select_initial(&funded)? != expected {
+            return Err(Reject::Context);
+        }
+        Ok(registry)
+    }
     pub fn context(&self) -> Id {
         self.context
     }
@@ -552,9 +668,18 @@ impl Registry {
         self.records.get(pool).ok_or(Reject::State)
     }
     pub(crate) fn financial_mapping(&self, pool: &Id) -> Result<FinancialMapping> {
-        Ok(self.get(pool)?.financial.clone())
+        self.get(pool)?.financial.mapping()
     }
     pub fn apply(&mut self, signed: &SignedRequest) -> Result<()> {
+        // I1 registrations use their maintained authorization domains. Import
+        // grants selection over that fixed cohort, not S03 administration.
+        if self
+            .records
+            .values()
+            .any(|r| matches!(&r.financial, FinancialAuthority::Genesis { .. }))
+        {
+            return Err(Reject::Authorization);
+        }
         let r = &signed.request;
         let bytes = r.bytes()?;
         if r.network != self.network
@@ -589,7 +714,7 @@ impl Registry {
             if r.operator != old.operator
                 || r.initial_commission != old.initial_commission
                 || r.self_bond_minimum < old.self_bond_minimum
-                || r.financial != old.financial
+                || FinancialAuthority::Prototype(r.financial.clone()) != old.financial
                 || r.maximum_commission > old.maximum_commission
             {
                 return Err(Reject::Authorization);
@@ -638,7 +763,7 @@ impl Registry {
             retired: r.retired,
             jailed,
             tombstoned,
-            financial: r.financial.clone(),
+            financial: FinancialAuthority::Prototype(r.financial.clone()),
             accepted,
             lifecycle_sequence,
         };
@@ -647,6 +772,13 @@ impl Registry {
         Ok(())
     }
     pub fn lifecycle(&mut self, event: &Lifecycle) -> Result<()> {
+        if self
+            .records
+            .values()
+            .any(|r| matches!(&r.financial, FinancialAuthority::Genesis { .. }))
+        {
+            return Err(Reject::Authorization);
+        }
         if event.network != self.network || event.context != self.context {
             return Err(Reject::Context);
         }

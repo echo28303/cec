@@ -1,8 +1,10 @@
 //! S04 selected-component DATA and in-memory scheduling. No native finality,
 //! monetary authorization, persistence, signer fencing or production certificate.
-//! Exact fractions describe selected entitlement bookkeeping only; they are never
-//! encoded using S02's narrow claim proof. S01's construction remains PROPOSED.
+//! The shared scheduler owns timing and emitted authority, while its accounting
+//! backend owns the only monetary state. The default Fraction backend remains
+//! selected historical component bookkeeping; I3 uses the bounded I2 accountant.
 use crate::genesis_plan::{InitializationPlan, PlanTrust, Role};
+use crate::i2_value::Units;
 use crate::registry::{self, ENGINE_MAX_TOTAL_POWER, Funded, Lifecycle, Registry, SignedRequest};
 use crate::{Id, Reject, Result, digest};
 use std::collections::{BTreeMap, BTreeSet};
@@ -275,7 +277,7 @@ enum Pending {
     },
 }
 #[derive(Clone, PartialEq, Eq)]
-struct Economy {
+pub struct Economy {
     positions: BTreeMap<Id, Position>,
     pools: BTreeMap<Id, Pool>,
     pending: BTreeMap<Id, Pending>,
@@ -283,6 +285,120 @@ struct Economy {
     liquid: Fraction,
     locked: Fraction,
     issued: u128,
+}
+
+/// The bounded accounting boundary used by the existing scheduler. All methods
+/// operate on one backend; a projection is only a disposable clone. Fraction
+/// quantities are legacy command views, not permission for an I3 backend to
+/// store rational balances: I3 admits only checked integer ownership units.
+pub trait Accounting: Clone + PartialEq + Eq {
+    fn begin_block(&mut self, _height: u64, _time: u64) -> Result<()> {
+        Ok(())
+    }
+    fn funded(&self) -> Result<BTreeMap<Id, Funded>>;
+    fn position(&self, id: Id) -> Result<Position>;
+    fn reward_positions(&self, roster: &Roster) -> Vec<Id>;
+    fn pending_ids(&self) -> Vec<Id>;
+    fn has_outgoing(&self, position: Id) -> bool;
+    fn settle(
+        &mut self,
+        ids: &[Id],
+        height: u64,
+        time: u64,
+        source_state: Id,
+        transition: Id,
+    ) -> Result<()>;
+    fn queue_outgoing(
+        &mut self,
+        id: Id,
+        position: Id,
+        shares: Fraction,
+        destination: Option<Id>,
+    ) -> Result<()>;
+    fn queue_deposit(&mut self, id: Id, pool: Id, role: Role, amount: Fraction) -> Result<()>;
+    fn net_reward(&mut self, pool: Id, amount: Fraction) -> Result<()>;
+    fn conserved(&self) -> Result<()>;
+    fn bytes(&self) -> Vec<u8>;
+    fn initial_ids(&self) -> BTreeSet<Id>;
+}
+
+impl Accounting for Economy {
+    fn funded(&self) -> Result<BTreeMap<Id, Funded>> {
+        Economy::funded(self)
+    }
+    fn position(&self, id: Id) -> Result<Position> {
+        self.positions.get(&id).cloned().ok_or(Reject::State)
+    }
+    fn reward_positions(&self, roster: &Roster) -> Vec<Id> {
+        self.positions
+            .iter()
+            .filter_map(|(id, p)| roster.contains(p.pool).then_some(*id))
+            .collect()
+    }
+    fn pending_ids(&self) -> Vec<Id> {
+        self.pending.keys().copied().collect()
+    }
+    fn has_outgoing(&self, position: Id) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::Outgoing { position: old, .. } if *old == position))
+    }
+    fn settle(
+        &mut self,
+        ids: &[Id],
+        height: u64,
+        time: u64,
+        _source_state: Id,
+        _transition: Id,
+    ) -> Result<()> {
+        Economy::settle(self, ids, height, time)
+    }
+    fn queue_outgoing(
+        &mut self,
+        id: Id,
+        position: Id,
+        shares: Fraction,
+        destination: Option<Id>,
+    ) -> Result<()> {
+        self.pending.insert(
+            id,
+            Pending::Outgoing {
+                position,
+                shares,
+                destination,
+            },
+        );
+        Ok(())
+    }
+    fn queue_deposit(&mut self, id: Id, pool: Id, role: Role, amount: Fraction) -> Result<()> {
+        let amount_atoms = amount.positive_atoms()?;
+        self.liquid = self.liquid.sub(amount)?;
+        self.pending.insert(
+            id,
+            Pending::Deposit {
+                pool,
+                role,
+                amount: amount_atoms,
+            },
+        );
+        Ok(())
+    }
+    fn net_reward(&mut self, pool: Id, amount: Fraction) -> Result<()> {
+        amount.positive_atoms()?;
+        self.liquid = self.liquid.sub(amount)?;
+        let p = self.pools.get_mut(&pool).ok_or(Reject::State)?;
+        p.backing = p.backing.add(amount)?;
+        Ok(())
+    }
+    fn conserved(&self) -> Result<()> {
+        Economy::conserved(self)
+    }
+    fn bytes(&self) -> Vec<u8> {
+        Economy::bytes(self)
+    }
+    fn initial_ids(&self) -> BTreeSet<Id> {
+        self.positions.keys().copied().collect()
+    }
 }
 impl Economy {
     fn value(&self, id: Id) -> Result<Fraction> {
@@ -483,6 +599,15 @@ pub enum Operation {
         position: Id,
         shares: Fraction,
     },
+    /// Canonical owner intent is part of the event identity. Proof bytes are
+    /// bounded witness data; only a transactional authorization hook may admit
+    /// this operation. The backend must require its actually verified intent.
+    AuthorizedExit {
+        position: Id,
+        units: Units,
+        statement: Vec<u8>,
+        proof: Vec<u8>,
+    },
     Redelegate {
         position: Id,
         shares: Fraction,
@@ -531,6 +656,26 @@ impl Event {
                 b.push(4);
                 b.extend(position);
                 shares.bytes(b);
+            }
+            Operation::AuthorizedExit {
+                position,
+                units,
+                statement,
+                proof,
+            } => {
+                if statement.is_empty()
+                    || statement.len() > 1024
+                    || proof.is_empty()
+                    || proof.len() > 65536
+                    || *units == Units::ZERO
+                {
+                    return Err(Reject::Bounds);
+                }
+                b.push(7);
+                b.extend(position);
+                b.extend(units.encode());
+                b.extend((statement.len() as u16).to_le_bytes());
+                b.extend(statement);
             }
             Operation::Redelegate {
                 position,
@@ -593,13 +738,13 @@ pub struct Outcome {
     pub update: Option<Scheduled>,
 }
 #[derive(Clone, PartialEq, Eq)]
-pub struct Reducer {
+pub struct Reducer<E: Accounting = Economy> {
     registry: Registry,
     context: Id,
     clock: EpochClock,
     height: u64,
     time: u64,
-    economy: Economy,
+    economy: E,
     scheduled: BTreeMap<u64, Scheduled>,
     history: BTreeMap<u64, Roster>,
     accepted: BTreeMap<u64, (Id, Outcome)>,
@@ -607,7 +752,7 @@ pub struct Reducer {
     example_admissions: BTreeSet<Id>,
     obligations: BTreeSet<Id>,
 }
-impl Reducer {
+impl Reducer<Economy> {
     pub fn from_plan(
         plan: &InitializationPlan,
         trust: &PlanTrust,
@@ -678,40 +823,7 @@ impl Reducer {
             registry.get(&pool)?;
             economy.insert(id, pool, role, Fraction::atoms(amount))?;
         }
-        economy.conserved()?;
-        let selection = registry.select_initial(&economy.funded()?)?;
-        let members = selection
-            .into_iter()
-            .map(|s| {
-                Ok(Member {
-                    pool: s.pool,
-                    key: registry.get(&s.pool)?.consensus,
-                    power: i64::try_from(s.power).map_err(|_| Reject::Bounds)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let roster = Roster::new(
-            registry.network(),
-            context,
-            clock.initial_height,
-            context,
-            members,
-        )?;
-        let initial_ids = economy.positions.keys().copied().collect();
-        Ok(Self {
-            registry,
-            context,
-            clock,
-            height: clock.initial_height - 1,
-            time: 0,
-            economy,
-            scheduled: BTreeMap::new(),
-            history: BTreeMap::from([(clock.initial_height, roster)]),
-            accepted: BTreeMap::new(),
-            event_ids: initial_ids,
-            example_admissions: BTreeSet::new(),
-            obligations: BTreeSet::new(),
-        })
+        Self::from_accounting(registry, context, clock, economy)
     }
     #[cfg(test)]
     pub(crate) fn selected_fixture(
@@ -739,20 +851,8 @@ impl Reducer {
     pub(crate) fn fixture_position(pool: Id, r: Role) -> Id {
         digest(b"S04/test-only/position", &[&pool, &[role(r)]])
     }
-    pub fn context(&self) -> Id {
-        self.context
-    }
-    pub fn height(&self) -> u64 {
-        self.height
-    }
-    pub fn registry(&self) -> &Registry {
-        &self.registry
-    }
     pub fn positions(&self) -> &BTreeMap<Id, Position> {
         &self.economy.positions
-    }
-    pub fn pending_count(&self) -> usize {
-        self.economy.pending.len()
     }
     pub fn exited(&self, id: Id) -> Option<&Exited> {
         self.economy.exits.get(&id)
@@ -765,6 +865,129 @@ impl Reducer {
     }
     pub fn total_shares(&self, pool: Id) -> Result<Fraction> {
         Ok(self.economy.pools.get(&pool).ok_or(Reject::State)?.shares)
+    }
+    pub fn deferred_power(&self, pool: Id) -> Result<Fraction> {
+        let r = self.roster_internal(self.height)?;
+        let p = r
+            .members
+            .iter()
+            .find(|x| x.pool == pool)
+            .ok_or(Reject::State)?
+            .power as u128;
+        self.backing(pool)?.sub(Fraction::atoms(p))
+    }
+}
+impl<E: Accounting> Reducer<E> {
+    pub(crate) fn from_accounting(
+        registry: Registry,
+        context: Id,
+        clock: EpochClock,
+        economy: E,
+    ) -> Result<Self> {
+        clock.first_snapshot()?;
+        if context == [0; 32] {
+            return Err(Reject::Context);
+        }
+        economy.conserved()?;
+        let members = registry
+            .select_initial(&economy.funded()?)?
+            .into_iter()
+            .map(|s| {
+                Ok(Member {
+                    pool: s.pool,
+                    key: registry.get(&s.pool)?.consensus,
+                    power: i64::try_from(s.power).map_err(|_| Reject::Bounds)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let roster = Roster::new(
+            registry.network(),
+            context,
+            clock.initial_height,
+            context,
+            members,
+        )?;
+        let initial_ids = economy.initial_ids();
+        Ok(Self {
+            registry,
+            context,
+            clock,
+            height: clock.initial_height - 1,
+            time: 0,
+            economy,
+            scheduled: BTreeMap::new(),
+            history: BTreeMap::from([(clock.initial_height, roster)]),
+            accepted: BTreeMap::new(),
+            event_ids: initial_ids,
+            example_admissions: BTreeSet::new(),
+            obligations: BTreeSet::new(),
+        })
+    }
+    pub(crate) fn accounting(&self) -> &E {
+        &self.economy
+    }
+    pub(crate) fn accounting_mut(&mut self) -> &mut E {
+        &mut self.economy
+    }
+    pub fn context(&self) -> Id {
+        self.context
+    }
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+    pub(crate) fn applied_transition(&self, height: u64) -> Option<Id> {
+        self.accepted.get(&height).map(|(id, _)| *id)
+    }
+    /// I3 optional-domain preflight. Use the SAME accountant/selector on a
+    /// disposable projection, honoring every emitted batch before later queued
+    /// requests. No projected receipt becomes an applied transition or authority.
+    pub(crate) fn check_exit_domain(&self) -> Result<()> {
+        let mut projected = self.economy.clone();
+        let incumbents = self
+            .roster_internal(self.height)?
+            .members
+            .iter()
+            .map(|m| m.pool)
+            .collect();
+        self.registry
+            .select_with_incumbents(&projected.funded()?, &incumbents)?;
+        let source = self.state_binding();
+        for update in self.scheduled.values() {
+            update.effective_at.checked_add(1).ok_or(Reject::Bounds)?;
+            projected.settle(
+                &update.operations,
+                update.effective_at,
+                self.time,
+                source,
+                update.transition,
+            )?;
+            self.registry
+                .select_with_incumbents(&projected.funded()?, &incumbents)?;
+        }
+        let pending = projected.pending_ids();
+        if !pending.is_empty() {
+            let first = self.clock.first_snapshot()?;
+            let snapshot = if self.height < first {
+                first
+            } else {
+                let epochs = (self.height - first) / EPOCH_BLOCKS + 1;
+                first
+                    .checked_add(epochs.checked_mul(EPOCH_BLOCKS).ok_or(Reject::Bounds)?)
+                    .ok_or(Reject::Bounds)?
+            };
+            let effective = EpochClock::activation(snapshot)?;
+            effective.checked_add(1).ok_or(Reject::Bounds)?;
+            projected.settle(&pending, effective, self.time, source, source)?;
+            self.registry
+                .select_with_incumbents(&projected.funded()?, &incumbents)?;
+        }
+        Ok(())
+    }
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+    pub fn pending_count(&self) -> usize {
+        self.economy.pending_ids().len()
     }
     pub fn history(&self) -> &BTreeMap<u64, Roster> {
         &self.history
@@ -844,16 +1067,6 @@ impl Reducer {
         }
         Ok(r)
     }
-    pub fn deferred_power(&self, pool: Id) -> Result<Fraction> {
-        let r = self.roster_internal(self.height)?;
-        let p = r
-            .members
-            .iter()
-            .find(|x| x.pool == pool)
-            .ok_or(Reject::State)?
-            .power as u128;
-        self.backing(pool)?.sub(Fraction::atoms(p))
-    }
     /// Preview performs all checks against a clone and leaves every queue and
     /// committed field untouched. It is not a finalized state transition.
     pub fn prepare(&self, b: &ComponentBlock) -> Result<Outcome> {
@@ -861,6 +1074,25 @@ impl Reducer {
         copy.apply_selected_block(b)
     }
     pub fn apply_selected_block(&mut self, b: &ComponentBlock) -> Result<Outcome> {
+        if b.events
+            .iter()
+            .any(|e| matches!(&e.operation, Operation::AuthorizedExit { .. }))
+        {
+            return Err(Reject::Authorization);
+        }
+        self.apply_selected_block_with(b, |_, _, _, _| Ok(()))
+    }
+    /// Changes only the cloned backend after ordinary block/replay checks.
+    /// The I3 hook stages checked canonical intent; its enclosing transaction
+    /// verifies every owner proof before publishing the candidate reducer.
+    pub(crate) fn apply_selected_block_with<F>(
+        &mut self,
+        b: &ComponentBlock,
+        mut hook: F,
+    ) -> Result<Outcome>
+    where
+        F: FnMut(&mut E, &Event, u64, u64) -> Result<()>,
+    {
         let id = b.identity()?;
         if let Some((old, outcome)) = self.accepted.get(&b.height) {
             return if *old == id {
@@ -870,11 +1102,14 @@ impl Reducer {
             };
         }
         let mut next = self.clone();
-        let outcome = next.apply_new(b, id)?;
+        let outcome = next.apply_new(b, id, &mut hook)?;
         *self = next;
         Ok(outcome)
     }
-    fn apply_new(&mut self, b: &ComponentBlock, id: Id) -> Result<Outcome> {
+    fn apply_new<F>(&mut self, b: &ComponentBlock, id: Id, hook: &mut F) -> Result<Outcome>
+    where
+        F: FnMut(&mut E, &Event, u64, u64) -> Result<()>,
+    {
         if b.network != self.registry.network()
             || b.context != self.context
             || b.state != self.state_binding()
@@ -887,20 +1122,16 @@ impl Reducer {
         {
             return Err(Reject::Conflict);
         }
+        self.economy.begin_block(b.height, b.maturity_time)?;
         // Apply emitted authority before H+2 reward selection; no current-registry
         // eligibility recheck may cancel an already emitted normal transition.
         if let Some(update) = self.scheduled.remove(&b.height) {
             self.economy
-                .settle(&update.operations, b.height, b.maturity_time)?;
+                .settle(&update.operations, b.height, b.maturity_time, b.state, id)?;
             self.history.insert(b.height, update.roster);
         }
         let reward = self.roster_internal(b.height)?.clone();
-        let reward_positions = self
-            .economy
-            .positions
-            .iter()
-            .filter_map(|(id, p)| reward.contains(p.pool).then_some(*id))
-            .collect();
+        let reward_positions = self.economy.reward_positions(&reward);
         let previous = if b.height > self.clock.initial_height {
             Some(self.roster_internal(b.height - 1)?.id())
         } else {
@@ -911,6 +1142,7 @@ impl Reducer {
             if e.id == [0; 32] || !self.event_ids.insert(e.id) {
                 return Err(Reject::Conflict);
             }
+            hook(&mut self.economy, e, b.height, b.maturity_time)?;
             match &e.operation {
                 Operation::Registration(s) => self.registry.apply(s)?,
                 Operation::SecurityRemoval(s) => {
@@ -921,20 +1153,22 @@ impl Reducer {
                     if !self.registry.get(pool)?.accepts_delegation() {
                         return Err(Reject::State);
                     }
-                    let n = amount.positive_atoms()?;
-                    self.economy.liquid = self.economy.liquid.sub(*amount)?;
-                    self.economy.pending.insert(
-                        e.id,
-                        Pending::Deposit {
-                            pool: *pool,
-                            role: *role,
-                            amount: n,
-                        },
-                    );
+                    self.economy.queue_deposit(e.id, *pool, *role, *amount)?;
                 }
                 Operation::Exit { position, shares } => {
-                    self.request_outgoing(e.id, *position, *shares, None, b, &reward)?
+                    self.request_outgoing(e.id, *position, *shares, None, b, id, &reward)?
                 }
+                Operation::AuthorizedExit {
+                    position, units, ..
+                } => self.request_outgoing(
+                    e.id,
+                    *position,
+                    Fraction::atoms(u128::from(units.get())),
+                    None,
+                    b,
+                    id,
+                    &reward,
+                )?,
                 Operation::Redelegate {
                     position,
                     shares,
@@ -945,14 +1179,7 @@ impl Reducer {
                     }
                     // Self-bond is operator-specific; moving it cannot silently
                     // claim self-bond authority at another registered pool.
-                    if self
-                        .economy
-                        .positions
-                        .get(position)
-                        .ok_or(Reject::State)?
-                        .role
-                        == Role::SelfBond
-                    {
+                    if self.economy.position(*position)?.role == Role::SelfBond {
                         return Err(Reject::Authorization);
                     }
                     self.request_outgoing(
@@ -961,6 +1188,7 @@ impl Reducer {
                         *shares,
                         Some(*destination),
                         b,
+                        id,
                         &reward,
                     )?;
                 }
@@ -969,9 +1197,7 @@ impl Reducer {
                     if !reward.contains(*pool) {
                         return Err(Reject::Authorization);
                     }
-                    self.economy.liquid = self.economy.liquid.sub(*amount)?;
-                    let p = self.economy.pools.get_mut(pool).ok_or(Reject::State)?;
-                    p.backing = p.backing.add(*amount)?;
+                    self.economy.net_reward(*pool, *amount)?;
                 }
             }
         }
@@ -987,13 +1213,12 @@ impl Reducer {
                     .collect();
                 let operations: Vec<_> = self
                     .economy
-                    .pending
-                    .keys()
-                    .filter(|x| !reserved.contains(*x))
-                    .copied()
+                    .pending_ids()
+                    .into_iter()
+                    .filter(|x| !reserved.contains(x))
                     .collect();
                 let mut projected = self.economy.clone();
-                projected.settle(&operations, effective, b.maturity_time)?;
+                projected.settle(&operations, effective, b.maturity_time, b.state, id)?;
                 let funded = projected.funded()?;
                 let incumbents = reward.members.iter().map(|m| m.pool).collect();
                 let selected = self.registry.select_with_incumbents(&funded, &incumbents)?;
@@ -1064,19 +1289,15 @@ impl Reducer {
         shares: Fraction,
         destination: Option<Id>,
         b: &ComponentBlock,
+        transition: Id,
         current: &Roster,
     ) -> Result<()> {
-        let p = self.economy.positions.get(&position).ok_or(Reject::State)?;
+        let p = self.economy.position(position)?;
         if shares == Fraction::ZERO {
             return Err(Reject::Bounds);
         }
         p.shares.sub(shares)?;
-        if self
-            .economy
-            .pending
-            .values()
-            .any(|p| matches!(p,Pending::Outgoing{position:x,..} if *x==position))
-        {
+        if self.economy.has_outgoing(position) {
             return Err(Reject::Conflict);
         }
         // Amended30C.1: a finalized, emitted future activation commits this
@@ -1085,16 +1306,11 @@ impl Reducer {
         // do not consume committed backing or invent an expedited ordinary update.
         let inactive = !current.contains(p.pool)
             && !self.scheduled.values().any(|s| s.roster.contains(p.pool));
-        self.economy.pending.insert(
-            id,
-            Pending::Outgoing {
-                position,
-                shares,
-                destination,
-            },
-        );
+        self.economy
+            .queue_outgoing(id, position, shares, destination)?;
         if inactive && destination.is_none() {
-            self.economy.settle(&[id], b.height, b.maturity_time)?;
+            self.economy
+                .settle(&[id], b.height, b.maturity_time, b.state, transition)?;
         }
         Ok(())
     }

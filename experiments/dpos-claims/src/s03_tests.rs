@@ -62,7 +62,7 @@ fn genuine_registry_to_funded_claim() {
     let (w, _, change) = state
         .prepare_funding(opening, secret, tree.membership(0).unwrap(), 7, true)
         .unwrap();
-    assert_eq!(w.0.public[15], record.financial_root().field());
+    assert_eq!(w.0.public[15], record.financial_root().unwrap().field());
     assert_eq!(change.amount, 393);
     assert_eq!(w.0.public[8], nf.field());
     let other_secret = Fp::from(8);
