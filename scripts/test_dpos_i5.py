@@ -16,6 +16,40 @@ spec.loader.exec_module(driver)
 
 
 class PlanTests(unittest.TestCase):
+    def test_cold_node_observation_requires_stopped_prefix_and_real_abci_before_engine(self):
+        class Run:
+            manifest={'validators':[{'abci_address':'127.0.0.1:12345'}]}
+            def __init__(self, active=False): self.calls=[];self.active=active
+            def lock(self): return contextlib.nullcontext()
+            def require_reference_signing(self): self.calls.append('signing-check')
+            def processes(self): return [{'existing':True}] if self.active else []
+            def check_process(self, record): return True
+            def enforce_workload_envelope(self): self.calls.append('cpu-envelope')
+            def _prepare_s28_node(self, records): self.calls.append('prepare-original-node')
+            def native_preflight(self, operator): self.calls.append('native-guard')
+            def spawn(self, operator, kind, records):
+                self.calls.append('spawn-'+kind)
+                return {'pid':12345,'start_ticks':'42'}
+        previous=driver.ROOT
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                driver.ROOT=Path(temporary).resolve()
+                run=Run()
+                with mock.patch.object(driver,'cold_node_sample',return_value={'cpu_ticks':1}), mock.patch.object(driver.socket,'create_connection',return_value=contextlib.nullcontext()) as port:
+                    driver.observe_retained_cold_node(run)
+                self.assertEqual(run.calls,['signing-check','cpu-envelope','prepare-original-node','native-guard','spawn-node'])
+                port.assert_called_once()
+                result=driver.read_json(driver.ROOT/'native-coldstart-observation-result-01.json')
+                self.assertEqual(result['status'],'ORIGINAL_ABCI_SOCKET_OPEN')
+                self.assertEqual(result['watchdog_seconds'],300)
+                self.assertFalse(result['engine_started_during_observation'])
+                self.assertFalse(result['financial_service_proof_height_limits_changed'])
+                active=Run(active=True)
+                with self.assertRaisesRegex(driver.Refused,'COLD_NODE_REQUIRES_STOPPED_PREFIX'):
+                    driver.observe_retained_cold_node(active)
+                self.assertEqual(active.calls,['signing-check'])
+        finally: driver.ROOT=previous
+
     def test_recovered_action_reaches_only_its_distinct_dispatch(self):
         args = ['dpos-i5.py', 'resume-r1-recovered', '--artifact-build', 'component-test']
         with mock.patch.object(sys, 'argv', args), mock.patch.object(driver, 'continue_r1_recovered', return_value={'component': True}) as action, contextlib.redirect_stdout(io.StringIO()):
@@ -24,6 +58,9 @@ class PlanTests(unittest.TestCase):
         with mock.patch.object(sys, 'argv', ['dpos-i5.py', 'resume-r1-unsealed', '--artifact-build', 'component-test']), mock.patch.object(driver, 'continue_r1_unsealed', return_value={'component': True}) as unsealed, contextlib.redirect_stdout(io.StringIO()):
             driver.main()
         unsealed.assert_called_once()
+        with mock.patch.object(sys, 'argv', ['dpos-i5.py', 'resume-r1-coldstart', '--artifact-build', 'component-test']), mock.patch.object(driver, 'continue_r1_unsealed', return_value={'component': True}) as cold, contextlib.redirect_stdout(io.StringIO()):
+            driver.main()
+        self.assertTrue(cold.call_args.kwargs['coldstart'])
 
     def test_reused_restored_snapshot_prefetches_same_height_with_corrected_owner(self):
         class Capture:
@@ -80,10 +117,11 @@ class PlanTests(unittest.TestCase):
                 journey.providers(resume=True, label='providers-r1-recovered')
                 journey.provider_server = {'path': '/corrected-server'}
                 journey.providers(resume=True, label='providers-r1-unsealed')
-                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered', 'providers-r1-unsealed'])
+                journey.providers(resume=True, label='providers-r1-coldstart')
+                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart'])
                 with self.assertRaisesRegex(driver.Refused, 'EXACT_PROVIDER_CAPTURE_LABEL'):
                     journey.providers(resume=True, label='providers-r1-unreviewed')
-                self.assertEqual(len(capture.labels), 3)
+                self.assertEqual(len(capture.labels), 4)
         finally:
             driver.ROOT = previous
 

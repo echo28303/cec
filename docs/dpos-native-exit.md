@@ -146,3 +146,10 @@ no writer authority; full signed inventory, saved FENCE successor credentials,
 fresh CURRENT and exact request bytes are required. Failed redemption Sync
 retains the original proof, candidate and locks; only original Confirm can
 record the redeemed note after exact pending-publication recovery.
+
+For the retained R1 cold-node observation, one managed node may take up to
+300 seconds to open its original ABCI socket while CPU/RSS/I/O counters are
+recorded. The original 75-second startup failure remains retained. No engine
+starts during observation; actual socket readiness precedes the unchanged frozen
+Run.start guard and health checks. This explicit operational watchdog leaves
+financial, service, proof and native-height limits unchanged.
