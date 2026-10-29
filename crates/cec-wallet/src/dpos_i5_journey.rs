@@ -25,12 +25,51 @@ use std::{
 };
 const ROOT: &str = crate::dpos_owner::RUN_ROOT;
 const OWNERS: [&str; 3] = ["p", "q", "r"];
-type Check<T> = Result<T, String>;
-fn ck<T, E>(value: Result<T, E>, code: &str) -> Check<T> {
-    value.map_err(|_| code.to_owned())
+// Error labels are static; diagnostics never format an underlying input error.
+type Check<T> = Result<T, &'static str>;
+fn ck<T, E>(value: Result<T, E>, code: &'static str) -> Check<T> {
+    value.map_err(|_| code)
 }
-fn need(value: bool, code: &str) -> Check<()> {
-    if value { Ok(()) } else { Err(code.to_owned()) }
+fn need(value: bool, code: &'static str) -> Check<()> {
+    if value { Ok(()) } else { Err(code) }
+}
+fn exact_redeemed_funding(snapshot: &Value, nf: [u8; 32]) -> Check<()> {
+    let eligible = snapshot["notes"]
+        .as_array()
+        .ok_or("I5_NOTES")?
+        .iter()
+        .filter(|note| {
+            note["asset"] == hex::encode(cec_nam::note::NATIVE)
+                && note["eligible"] == true
+                && note["spent"] == false
+        })
+        .collect::<Vec<_>>();
+    let exact = eligible.len() == 1 && eligible[0]["nullifier"] == hex::encode(nf);
+    eprintln!(
+        "DPOS_I5_FUNDING eligible_native_notes={} exact_redeemed_note={exact}",
+        eligible.len()
+    );
+    need(exact, "I5_EXACT_REDEEMED_FUNDING")
+}
+const FUNDING_METADATA_FIELDS: [&str; 9] = [
+    "active_ordinary",
+    "seed_only_guard",
+    "contradiction_guard",
+    "sender_own_workflow_contact",
+    "sender_own_history",
+    "sender_change_workflow_contact",
+    "sender_change_history",
+    "recipient_q_workflow_contact",
+    "recipient_q_history",
+];
+fn funding_probe_report(height: u64, metadata: &Value) -> Check<Value> {
+    let mut report = json!({"status":"ONWARD_FUNDING_CHECKED","height":height,
+        "eligible_native_notes":1,"exact_redeemed_note":true,"actor_started":false,
+        "financial_steps":0});
+    for key in FUNDING_METADATA_FIELDS {
+        report[key] = metadata[key].as_bool().ok_or("I5_FUNDING_METADATA")?.into();
+    }
+    Ok(report)
 }
 fn id(value: &str) -> Check<[u8; 32]> {
     ck(cec_api::id(value), "I5_ID")
@@ -552,7 +591,7 @@ impl Journey {
             )?;
         }
         if restored && material.join("replacement-bootstrap").exists() {
-            return Err("I5_CHANGED_PROVIDER_REPLACEMENT_UNSUPPORTED".into());
+            return Err("I5_CHANGED_PROVIDER_REPLACEMENT_UNSUPPORTED");
         }
         Ok(result)
     }
@@ -615,7 +654,7 @@ impl Journey {
                         "I5_ORIGINAL_TRUST_WRITE",
                     )?;
                 }
-                Err(_) => return Err("I5_ORIGINAL_TRUST_METADATA".into()),
+                Err(_) => return Err("I5_ORIGINAL_TRUST_METADATA"),
             }
             let services: ServiceSettings = ck(
                 serde_json::from_value(self.settings(n, false, false, true)?),
@@ -737,7 +776,19 @@ impl Journey {
             )?;
             action(&client, &actor)
         })();
+        if let Err(code) = &result {
+            eprintln!("DPOS_I5_ACTOR stage=ACTION class={code}");
+        }
         let report = ck(actor.stop(), "I5_OWNER_STOP")?;
+        if let Some(class) = report.terminal_error {
+            eprintln!(
+                "DPOS_I5_ACTOR stage=TERMINAL class={class} backend_stage={} wallet_class={} proof_jobs={} network_jobs={}",
+                report.terminal_stage.unwrap_or("none"),
+                report.terminal_wallet_error.unwrap_or("none"),
+                report.proof_jobs_started,
+                report.network_jobs_started
+            );
+        }
         need(report.terminal_error.is_none(), "I5_OWNER_TERMINAL")?;
         result
     }
@@ -846,7 +897,7 @@ impl Journey {
             "original_inputs":report.original_inputs,"writer_context":report.writer_context,"available_received":report.available_received}),
         )
     }
-    fn snapshot(&self, input: &Input) -> Check<Value> {
+    fn snapshot(&self, input: &Input, inspect_funding: bool) -> Check<Value> {
         let config = self.config(input)?;
         let path = self.root.join(format!(
             "inspect-{}-{}-{}.json",
@@ -867,19 +918,75 @@ impl Journey {
             save(&path, &config)?;
         }
         let mut owner = ck(dpos_i5_native::open(&path), "I5_OPEN_PUBLISHED")?;
-        ck(
-            owner.dpos_command(crate::dpos_owner::Command::Sync {
-                height: input.height,
-            }),
-            "I5_SYNC",
-        )?;
+        if inspect_funding {
+            // A diagnostic observes the already protected view. Refuse rather
+            // than downloading or publishing a new authenticated suffix.
+            need(
+                owner.view.height() == input.height,
+                "I5_FUNDING_CURRENT_PROTECTED_HEIGHT",
+            )?;
+        } else {
+            ck(
+                owner.dpos_command(crate::dpos_owner::Command::Sync {
+                    height: input.height,
+                }),
+                "I5_SYNC",
+            )?;
+        }
+        let funding_metadata = if inspect_funding {
+            let (status, _, _) = ck(owner.wallet.runtime_status(), "I5_FUNDING_RUNTIME_STATUS")?;
+            let mut metadata = json!({"active_ordinary":status.active_ordinary != 0,
+                "seed_only_guard":status.seed_only_guard,"contradiction_guard":status.contradiction_guard});
+            // Presence DATA only. Own/change roots do not require an explicit
+            // workflow trust entry; normal current-policy checks are unchanged.
+            for (workflow_key, history_key, n, change) in [
+                (
+                    "sender_own_workflow_contact",
+                    "sender_own_history",
+                    input.owner,
+                    false,
+                ),
+                (
+                    "sender_change_workflow_contact",
+                    "sender_change_history",
+                    input.owner,
+                    true,
+                ),
+                (
+                    "recipient_q_workflow_contact",
+                    "recipient_q_history",
+                    1,
+                    false,
+                ),
+            ] {
+                let root = id(&self.card(n, change)?.0)?;
+                metadata[workflow_key] = ck(
+                    owner.wallet.store.pndr_workflow_contact(&root),
+                    "I5_FUNDING_CONTACT_TRUST",
+                )?
+                .is_some()
+                .into();
+                metadata[history_key] = ck(
+                    owner.wallet.store.pndr_contact(&root),
+                    "I5_FUNDING_CONTACT_HISTORY",
+                )?
+                .is_some()
+                .into();
+            }
+            Some(metadata)
+        } else {
+            None
+        };
         let mut rows = Vec::new();
         for note in ck(owner.wallet.store.nam_notes(None, 32), "I5_NOTES")? {
             let opening = ck(note.opening(), "I5_OPENING")?;
-            let eligible = owner
-                .wallet
-                .pndr_eligible(&mut owner.view, note.nullifier)
-                .is_ok();
+            let eligibility = owner.wallet.pndr_eligible(&mut owner.view, note.nullifier);
+            if input.payout_nullifier.as_deref() == Some(hex::encode(note.nullifier).as_str()) {
+                if let Err(error) = &eligibility {
+                    eprintln!("DPOS_I5_FUNDING stage=ELIGIBILITY class={error}");
+                }
+            }
+            let eligible = eligibility.is_ok();
             rows.push(json!({"nullifier":hex::encode(note.nullifier),"commitment":hex::encode(note.commitment),"origin":hex::encode(note.origin),"position":note.position,
                 "asset":hex::encode(opening.asset),"amount":opening.amount,"eligible":eligible,"spent":ck(owner.view.spend(&note.nullifier),"I5_SPEND")?.is_some()}));
         }
@@ -916,17 +1023,19 @@ impl Journey {
                 }
             }
         }
-        Ok(
-            json!({"height":owner.view.height(),"state_hash":hex::encode(owner.view.state_hash()),"native_seconds":state.seconds(),"native_nanos":state.nanos(),
+        let mut snapshot = json!({"height":owner.view.height(),"state_hash":hex::encode(owner.view.state_hash()),"native_seconds":state.seconds(),"native_nanos":state.nanos(),
             "notes":rows,"claims":ck(owner.dpos_command(crate::dpos_owner::Command::Status),"I5_CLAIMS")?,"exit_result":result,
             "staking":{"backing_quanta":d.backing.get(),"reserve_quanta":d.held_reserve.get(),"paid_native_quanta":d.paid_native.to_string(),
                 "funded_rewards_quanta":d.funded_rewards.to_string(),"operator_units":d.operator_units.get(),"delegator_units":d.delegator_units.get(),
                 "supply_units":state.pool().supply.get(),"claim_count":d.claim_count,"reserved_slots":d.reserved_slots,"evidence_complete":matches!(d.evidence,cec_ledger::staking::EvidenceStatus::Complete)},
             "native_supply":{"genesis_issued":native.genesis_issued.to_string(),"future_issued":native.future_issued.to_string(),"burned":native.burned.to_string(),"eligible_rewards":native.eligible_rewards.to_string()},
-            "payment":payment,"collected_fees_atomic":ck(owner.view.collected_fees(),"I5_FEES")?.to_string()}),
-        )
+            "payment":payment,"collected_fees_atomic":ck(owner.view.collected_fees(),"I5_FEES")?.to_string()});
+        if let Some(metadata) = funding_metadata {
+            snapshot["funding_metadata"] = metadata;
+        }
+        Ok(snapshot)
     }
-    fn send(&self, input: &Input) -> Check<Value> {
+    fn onward_funding(&self, input: &Input, inspect_funding: bool) -> Check<([u8; 32], Value)> {
         need(
             input.owner == 2 && input.restored,
             "I5_ONWARD_RESTORED_OWNER",
@@ -935,26 +1044,28 @@ impl Journey {
             .payout_nullifier
             .as_deref()
             .ok_or("I5_REDEEMED_NOTE_REQUIRED")?)?;
-        let before = self.snapshot(input)?;
-        let eligible = before["notes"]
-            .as_array()
-            .ok_or("I5_NOTES")?
-            .iter()
-            .filter(|n| {
-                n["asset"] == hex::encode(cec_nam::note::NATIVE)
-                    && n["eligible"] == true
-                    && n["spent"] == false
-            })
-            .collect::<Vec<_>>();
-        need(
-            eligible.len() == 1 && eligible[0]["nullifier"] == hex::encode(nf),
-            "I5_EXACT_REDEEMED_FUNDING",
-        )?;
+        let before = self.snapshot(input, inspect_funding)?;
+        exact_redeemed_funding(&before, nf)?;
+        Ok((nf, before))
+    }
+    fn check_onward_funding(&self, input: &Input) -> Check<Value> {
+        // No actor, quote, command or delivery. Published open still checks live
+        // PNDR authority; an already selected height avoids a new history turn.
+        let (_, before) = self.onward_funding(input, true)?;
+        funding_probe_report(
+            before["height"].as_u64().ok_or("I5_FUNDING_HEIGHT")?,
+            &before["funding_metadata"],
+        )
+    }
+    fn send(&self, input: &Input) -> Check<Value> {
+        let (nf, _) = self.onward_funding(input, false)?;
         self.actor(input,|client,actor| {
             let legs=vec![PaymentLeg {root_hex:self.card(1,false)?.0,asset_hex:hex::encode(cec_nam::note::NATIVE),amount:100}];
             let command=Command::Quote {legs:legs.clone(),fee:7,memo:"I5 exact redeemed native note".into(),request_id:None};
-            let response=ck(client.contact_payment(command.clone()),"I5_ONWARD_QUOTE")?;need(response.valid_for(&command),"I5_ONWARD_QUOTE_BINDING")?;
-            let Response::Quote {quote}=response else {return Err("I5_ONWARD_QUOTE_KIND".into())};
+            let response=ck(client.contact_payment(command.clone()).inspect_err(|error| {
+                eprintln!("DPOS_I5_QUOTE class={error}");
+            }),"I5_ONWARD_QUOTE")?;need(response.valid_for(&command),"I5_ONWARD_QUOTE_BINDING")?;
+            let Response::Quote {quote}=response else {return Err("I5_ONWARD_QUOTE_KIND")};
             let command_id=ck(client.new_contact_command_id(),"I5_ONWARD_COMMAND")?;
             let retained=ck(client.retain_contact_confirmation(command_id.clone(),quote),"I5_ONWARD_INTENT")?;
             save(&self.root.join("onward-intent.json"),&json!({"command":command_id,"local_request_id":retained.local_request_id(),"request_sha256":retained.request_sha256_hex(),"exact_input_nullifier":hex::encode(nf),"fee":7,"recipient_amount":100}))?;
@@ -996,34 +1107,98 @@ impl Journey {
                 std::thread::sleep(Duration::from_millis(250));
             }
         })?;
-        self.snapshot(input)
+        self.snapshot(input, false)
     }
 }
 pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
-    need(
-        input.is_absolute() && output.is_absolute() && output.starts_with(ROOT),
-        "I5_PHASE_PATH",
-    )?;
-    let input: Input = read(input)?;
-    need(
-        input.owner < 3 && input.height > 0 && input.height <= 4096,
-        "I5_PHASE_CONTEXT",
-    )?;
-    let run = Journey::load()?;
-    let result = match stage {
-        "create" => run.create(),
-        "protect" => run.protect(),
-        "inventory" => run.dependency_inventory(input.owner, "before-loss"),
-        "config" => run.config(&input),
-        "contacts" => run.contacts(&input),
-        "restore" => run.restore(),
-        "status" => run.snapshot(&input),
-        "send" => run.send(&input),
-        "receive" => run.receive(&input),
-        _ => Err("I5_PHASE_STAGE".into()),
-    }?;
-    save(output, &result)?;
-    Ok(result)
+    (|| {
+        need(
+            input.is_absolute() && output.is_absolute() && output.starts_with(ROOT),
+            "I5_PHASE_PATH",
+        )?;
+        let input: Input = read(input)?;
+        need(
+            input.owner < 3 && input.height > 0 && input.height <= 4096,
+            "I5_PHASE_CONTEXT",
+        )?;
+        let run = Journey::load()?;
+        let result = match stage {
+            "create" => run.create(),
+            "protect" => run.protect(),
+            "inventory" => run.dependency_inventory(input.owner, "before-loss"),
+            "config" => run.config(&input),
+            "contacts" => run.contacts(&input),
+            "restore" => run.restore(),
+            "status" => run.snapshot(&input, false),
+            "check-onward-funding" => run.check_onward_funding(&input),
+            "send" => run.send(&input),
+            "receive" => run.receive(&input),
+            _ => Err("I5_PHASE_STAGE"),
+        }?;
+        save(output, &result)?;
+        Ok(result)
+    })()
+    .inspect_err(|code| eprintln!("DPOS_I5_FAILURE stage={code}"))
+}
+
+#[cfg(test)]
+#[test]
+fn onward_funding_probe_projects_only_closed_booleans_and_counts() {
+    let mut metadata = json!({});
+    for key in FUNDING_METADATA_FIELDS {
+        metadata[key] = false.into();
+    }
+    metadata["nullifier"] = "PRIVATE_NOTE_SENTINEL".into();
+    metadata["notes"] = json!([{"opening":"PRIVATE_OPENING_SENTINEL"}]);
+    let report = funding_probe_report(1231, &metadata).unwrap();
+    assert_eq!(
+        report.as_object().unwrap().len(),
+        FUNDING_METADATA_FIELDS.len() + 6
+    );
+    assert_eq!(report["height"], 1231);
+    assert_eq!(report["actor_started"], false);
+    assert_eq!(report["financial_steps"], 0);
+    for key in FUNDING_METADATA_FIELDS {
+        assert_eq!(report[key], false);
+    }
+    let encoded = serde_json::to_string(&report).unwrap();
+    assert!(!encoded.contains("PRIVATE_"));
+    assert!(!encoded.contains("nullifier"));
+    assert!(!encoded.contains("opening"));
+    metadata["sender_own_history"] = "PRIVATE_ERROR_SENTINEL".into();
+    assert_eq!(
+        funding_probe_report(1231, &metadata),
+        Err("I5_FUNDING_METADATA")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn onward_funding_probe_keeps_exact_unspent_single_note_guard() {
+    // DATA-only guard coverage; no note, witness or spend authority is minted.
+    let target = [0xa5; 32];
+    let note = json!({"asset":hex::encode(cec_nam::note::NATIVE),
+        "nullifier":hex::encode(target),"eligible":true,"spent":false});
+    let before = json!({"notes":[note]});
+    assert_eq!(exact_redeemed_funding(&before, target), Ok(()));
+    for change in 0..4 {
+        let mut altered = before.clone();
+        match change {
+            0 => altered["notes"][0]["nullifier"] = hex::encode([0x5a; 32]).into(),
+            1 => altered["notes"][0]["spent"] = true.into(),
+            2 => altered["notes"][0]["eligible"] = false.into(),
+            3 => {
+                let mut other = altered["notes"][0].clone();
+                other["nullifier"] = hex::encode([0x5a; 32]).into();
+                altered["notes"].as_array_mut().unwrap().push(other);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            exact_redeemed_funding(&altered, target),
+            Err("I5_EXACT_REDEEMED_FUNDING")
+        );
+    }
 }
 
 #[cfg(test)]
