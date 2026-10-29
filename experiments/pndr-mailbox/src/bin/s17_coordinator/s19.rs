@@ -1533,6 +1533,250 @@ mod startup_pending_tests {
     }
 
     #[test]
+    #[ignore = "authorized fresh I5 R1 published service certificates/capabilities read-only; no services"]
+    fn i5_restored_published_writer_authenticates_existing_successor_without_minting() -> Result<()>
+    {
+        let root = Path::new(l::PRIVATE_DPOS_I5).join("r");
+        let work = root.join("send");
+        let dir = work.join("native-16");
+        let enrollment = l::read(&root.join("enrollment"), 16384)?;
+        let mut reader = l::Cursor::new(&enrollment);
+        reader.tag(b"PNDRS17EN\x01")?;
+        let pair = checked(w::Pair::parse_for_capacity(
+            reader.blob(4096)?,
+            w::Capacity::DposI5LocalV1,
+        ))?;
+        let paths = [
+            root.join("enrollment"),
+            root.join("sa/config"),
+            root.join("sb/config"),
+            work.join("fence/committed"),
+            work.join("recovered-writer-0"),
+            work.join("recovered-writer-1"),
+            work.join("recovered-writer-scope-2"),
+            work.join("writer-scope-2"),
+            dir.join("committed"),
+            dir.join("native-binding"),
+            dir.join("writer-0"),
+            dir.join("writer-1"),
+        ];
+        let snapshot = || -> Result<Vec<p::Id>> {
+            paths
+                .iter()
+                .map(|path| {
+                    Ok(p::hash(
+                        &l::read(path, pair.capacity.max_body())?,
+                        &Metrics::default(),
+                    ))
+                })
+                .collect()
+        };
+        let before = snapshot()?;
+        let current = v::Transaction::parse(
+            &l::read(&dir.join("committed"), pair.capacity.max_body())?,
+            &pair,
+        )?;
+        let fence = v::Transaction::parse(
+            &l::read(&work.join("fence/committed"), pair.capacity.max_body())?,
+            &pair,
+        )?;
+        let binding = checked(w::NativeBinding::parse(&l::read(
+            &dir.join("native-binding"),
+            201,
+        )?))?;
+        let frame = |transactions: &[&v::Transaction]| -> Result<Vec<u8>> {
+            let mut raw =
+                discovery_response_prefix(pair.capacity, &current.encode()?, transactions.len())?;
+            for transaction in transactions {
+                l::blob(&mut raw, &transaction.encode()?)?;
+            }
+            Ok(raw)
+        };
+        // Real retained full certificates exercise the narrow context gate.
+        // This prefix is DATA only: no fresh provider inventory is claimed here.
+        let discovery = frame(&[&fence, &current])?;
+        let proof = check_i5_published_writer_context(
+            &work, &pair, &current, &current, &binding, &fence, &discovery,
+        )?;
+        let mut writers = [(0, [0; 32], [0; 32]); 2];
+        for domain in 0..2 {
+            let config = l::read(
+                &root.join(["sa/config", "sb/config"][domain]),
+                j::MAX_CONFIG12,
+            )?;
+            let mut outer = l::Cursor::new(&config);
+            outer.tag(b"PNDRJ12F\x01")?;
+            outer.blob(j::MAX_CONFIG12)?;
+            let journal = outer.blob(j::MAX_CONFIG12)?;
+            outer.end()?;
+            l::need(journal.len() == 444 + 3 * j::CAP_LEN12)?;
+            let pin = p::Pin::new(
+                pair.original[..32].try_into().map_err(|_| Error::Invalid)?,
+                pair.domains[domain].key,
+                &Metrics::default(),
+            )?;
+            let enrolled = j::Enrollment::parse(&journal[..444], &pin, &Metrics::default())?;
+            l::need(enrolled.identity(&Metrics::default()) == pair.domains[domain].enrollment)?;
+            let original = j::Capability12::parse(
+                &journal[444..444 + j::CAP_LEN12],
+                &pin,
+                &Metrics::default(),
+            )?;
+            let saved = l::read(
+                &work.join(format!("recovered-writer-{domain}")),
+                j::CAP_LEN12,
+            )?;
+            let latest = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+            let writer = i5_bare_writer(
+                &enrolled,
+                &proof,
+                domain,
+                &saved,
+                &latest,
+                Some(&original),
+                &Metrics::default(),
+            )?;
+            i5_bare_writer(
+                &enrolled,
+                &proof,
+                domain,
+                &saved,
+                &latest,
+                Some(&writer),
+                &Metrics::default(),
+            )?;
+            let fields = writer.fields();
+            writers[domain] = (fields.generation, fields.session, fields.grant);
+            for missing in [&[][..], &saved[..saved.len() - 1]] {
+                assert!(
+                    i5_bare_writer(
+                        &enrolled,
+                        &proof,
+                        domain,
+                        missing,
+                        missing,
+                        Some(&original),
+                        &Metrics::default()
+                    )
+                    .is_err()
+                );
+                assert!(
+                    i5_bare_writer(
+                        &enrolled,
+                        &proof,
+                        domain,
+                        &saved,
+                        missing,
+                        Some(&original),
+                        &Metrics::default()
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                i5_bare_writer(
+                    &enrolled,
+                    &proof,
+                    1 - domain,
+                    &saved,
+                    &latest,
+                    Some(&original),
+                    &Metrics::default()
+                )
+                .is_err()
+            );
+        }
+        assert!(publication::s26_successor_fence_matches(
+            &work,
+            &proof,
+            fence.statement.native.head,
+            writers
+        ));
+        let scope = i5_bare_writer_scope(&pair, &proof)?;
+        for name in ["recovered-writer-scope-2", "writer-scope-2"] {
+            assert!(l::read(&work.join(name), 4096)?.as_slice() == scope);
+        }
+        let mut wrong = binding.clone();
+        wrong.archive_digest[0] ^= 1;
+        assert!(
+            check_i5_published_writer_context(
+                &work, &pair, &current, &current, &wrong, &fence, &discovery
+            )
+            .is_err()
+        );
+        let mut incomplete = v::Transaction {
+            statement: current.statement.clone(),
+            records: current.records.clone(),
+        };
+        incomplete.records.pop();
+        assert!(
+            check_i5_published_writer_context(
+                &work,
+                &pair,
+                &incomplete,
+                &current,
+                &binding,
+                &fence,
+                &discovery
+            )
+            .is_err()
+        );
+        let mut wrong = v::Transaction {
+            statement: current.statement.clone(),
+            records: current.records.clone(),
+        };
+        wrong.statement.session[0] ^= 1;
+        assert!(
+            check_i5_published_writer_context(
+                &work, &pair, &wrong, &current, &binding, &fence, &discovery
+            )
+            .is_err()
+        );
+        assert!(
+            check_i5_published_writer_context(
+                &work, &pair, &current, &wrong, &binding, &fence, &discovery
+            )
+            .is_err()
+        );
+        let mut foreign = pair.clone();
+        foreign.original[0] ^= 1;
+        assert!(
+            check_i5_published_writer_context(
+                &work, &foreign, &current, &current, &binding, &fence, &discovery
+            )
+            .is_err()
+        );
+        for transactions in [vec![&current], vec![&fence, &fence]] {
+            assert!(
+                check_i5_published_writer_context(
+                    &work,
+                    &pair,
+                    &current,
+                    &current,
+                    &binding,
+                    &fence,
+                    &frame(&transactions)?
+                )
+                .is_err()
+            );
+        }
+        for wrong in [
+            root.join("other/send"),
+            Path::new(l::PRIVATE_DPOS_I5).join("q/send"),
+            PathBuf::from(format!("{}/./send", root.display())),
+        ] {
+            assert!(
+                check_i5_published_writer_context(
+                    &wrong, &pair, &current, &current, &binding, &fence, &discovery
+                )
+                .is_err()
+            );
+        }
+        assert!(snapshot()? == before);
+        Ok(())
+    }
+
+    #[test]
     fn i5_bare_signed_complete_inventory_keeps_history_fence_and_pending_serial() -> Result<()> {
         let (pair, template) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, false)?;
         let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
@@ -2237,7 +2481,7 @@ pub(super) fn discover_current_startup(
     };
     let quarantined = pending.as_ref().filter(|_| quarantined_parent.is_some());
     let mut stage = 0;
-    discover_at(
+    let discovery = discover_at(
         driver,
         &mut stage,
         pending.as_ref().filter(|_| quarantined.is_none()),
@@ -2252,6 +2496,20 @@ pub(super) fn discover_current_startup(
             *error as u8
         );
     })?;
+    if pending.is_none()
+        && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+        && driver.sender.work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
+    {
+        let current = driver.sender.current()?;
+        certificate(&driver.sender.pair, &current)?;
+        let original = &driver.sender.services[0].enrollment.lane;
+        if current.statement.kind == w::PUBLISH
+            && (current.statement.generation != original.writer_generation
+                || current.statement.session != original.writer_session)
+        {
+            restore_i5_published_writer(driver, &current, &discovery)?;
+        }
+    }
     if let Some(pending) = pending {
         let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
         let current = driver.sender.current()?;
@@ -2277,6 +2535,148 @@ pub(super) fn discover_current_startup(
         driver.startup_pending = Some(pending);
     }
     Ok(())
+}
+
+// This is called only after complete authenticated startup inventory with no
+// pending operation. The original in-memory writer cannot authorize a later
+// PUBLISH; reuse only the already issued successor of the retained exact FENCE.
+fn check_i5_published_writer_context(
+    work: &Path,
+    pair: &w::Pair,
+    current: &v::Transaction,
+    latest: &v::Transaction,
+    binding: &w::NativeBinding,
+    fence: &v::Transaction,
+    discovery: &[u8],
+) -> Result<w::Committed> {
+    l::need(
+        pair.capacity == w::Capacity::DposI5LocalV1
+            && work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+            && current.records.len() == 5
+            && fence.records.len() == 5,
+    )?;
+    certificate(pair, current)?;
+    let proof = certificate(pair, fence)?;
+    let parent = proof.statement();
+    l::need(
+        parent.kind == w::FENCE
+            && parent.native.parent == parent.native.head
+            && current.statement.kind == w::PUBLISH
+            && current.statement.native.head != parent.native.head
+            && current.statement.generation
+                == parent.generation.checked_add(1).ok_or(Error::Invalid)?
+            && current.statement.session == parent.next_session
+            && current.statement.native == *binding
+            && latest.encode()? == current.encode()?,
+    )?;
+    // discover_at already authenticated every catalog/control/certificate and
+    // reconstructed complete native ancestry. Require this exact FENCE in that
+    // call's verified prefix, not merely a separately signed local certificate.
+    let mut response = l::Cursor::new(discovery);
+    response.tag(b"PNDRS19RD\x03")?;
+    l::need(
+        response.array::<32>()? == pair.capacity.identity()
+            && response.blob(pair.capacity.max_body())? == current.encode()?,
+    )?;
+    let count = usize::from(u16::from_be_bytes(response.array()?));
+    l::need(count > 0 && count <= pair.capacity.max_transactions())?;
+    let retained = fence.encode()?;
+    let mut found = 0;
+    for _ in 0..count {
+        if response.blob(pair.capacity.max_body())? == retained {
+            found += 1;
+        }
+    }
+    l::need(found == 1)?;
+    Ok(proof)
+}
+
+fn restore_i5_published_writer(
+    driver: &mut Driver,
+    current: &v::Transaction,
+    discovery: &[u8],
+) -> Result<()> {
+    l::need(
+        driver.sender.s13.is_none()
+            && driver.startup_pending.is_none()
+            && driver.publication_serial > 0
+            && driver.publication_serial <= w::S28Local::MAX_PUBLICATIONS as u64,
+    )?;
+    let dir = driver
+        .sender
+        .work
+        .join(format!("native-{}", driver.publication_serial));
+    let latest = v::Transaction::parse(
+        &l::read(
+            &dir.join("committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?,
+        &driver.sender.pair,
+    )?;
+    let binding = checked(w::NativeBinding::parse(&l::read(
+        &dir.join("native-binding"),
+        201,
+    )?))?;
+    let fence = v::Transaction::parse(
+        &l::read(
+            &driver.sender.work.join("fence/committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?,
+        &driver.sender.pair,
+    )?;
+    let proof = check_i5_published_writer_context(
+        &driver.sender.work,
+        &driver.sender.pair,
+        current,
+        &latest,
+        &binding,
+        &fence,
+        discovery,
+    )?;
+    let mut writers = [(0, [0; 32], [0; 32]); 2];
+    for domain in 0..2 {
+        let service = &driver.sender.services[domain];
+        let saved = l::read(
+            &driver
+                .sender
+                .work
+                .join(format!("recovered-writer-{domain}")),
+            j::CAP_LEN12,
+        )?;
+        let retained = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+        let writer = i5_bare_writer(
+            &service.enrollment,
+            &proof,
+            domain,
+            &saved,
+            &retained,
+            service.writer.as_ref(),
+            &driver.sender.m,
+        )?;
+        let fields = writer.fields();
+        writers[domain] = (fields.generation, fields.session, fields.grant);
+    }
+    l::need(publication::s26_successor_fence_matches(
+        &driver.sender.work,
+        &proof,
+        proof.statement().native.head,
+        writers,
+    ))?;
+    let scope = i5_bare_writer_scope(&driver.sender.pair, &proof)?;
+    for name in ["recovered-writer-scope", "writer-scope"] {
+        l::need(
+            l::read(
+                &driver.sender.work.join(format!("{name}-{}", writers[0].0)),
+                4096,
+            )?
+            .as_slice()
+                == scope,
+        )?;
+    }
+    driver.sender.install_writer(&proof)?;
+    let after = driver.sender.current()?;
+    certificate(&driver.sender.pair, &after)?;
+    l::need(after.encode()? == current.encode()?)
 }
 
 fn i5_bare_names(names: &std::collections::BTreeSet<String>) -> bool {

@@ -120,12 +120,15 @@ fn r1_runtime_roles(
             stage,
             "resume-restore-r1"
                 | "resume-restore-r1-history"
+                | "resume-restore-r1-published"
                 | "config"
                 | "status"
                 | "send"
                 | "receive"
         ) && (stage != "resume-restore-r1-history"
             || selection["repair_stage"] == "retained-history-data")
+            && (stage != "resume-restore-r1-published"
+                || selection["repair_stage"] == "owned-published-restore")
             && selection["schema"] == "cec-dpos-i5-r1-successor-selection-v1"
             && selection["run_id"] == *run_id
             && run_id == "c722be6738b24f25ab61583bb9d8d6f1"
@@ -190,7 +193,34 @@ impl Journey {
             "I5_RUNTIME",
         )?;
         let prior_selection_path = root.join("r1-successor-selection.json");
-        let history_path = root.join("r1-history-selection.json");
+        let published_path = root.join("r1-published-selection.json");
+        let (history_path, published_repair) = match std::fs::symlink_metadata(&published_path) {
+            Ok(_) => {
+                let prior = ck(
+                    setup::read(&root.join("r1-history-selection.json"), 1024 * 1024),
+                    "I5_R1_HISTORY_SELECTION",
+                )?;
+                let selection: Value = read(&published_path)?;
+                need(
+                    hex::encode(Sha256::digest(prior))
+                        == "ea93fe697069885ac02830f6a70f4f21aa4f15f2fe77e63b757ed987a9e6fa6d"
+                        && selection["prior_history_selection_sha256"]
+                            == "ea93fe697069885ac02830f6a70f4f21aa4f15f2fe77e63b757ed987a9e6fa6d"
+                        && selection["prior_history_continuation_sha256"]
+                            == "730b9c99779cd417e6d72b0506d29e7826ebbdc94862c3a0c032e98478df5a1a",
+                    "I5_R1_PUBLISHED_SELECTION_CHAIN",
+                )?;
+                (published_path, true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                need(
+                    matches!(std::fs::symlink_metadata(root.join("r1-published-continuation.json")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "I5_R1_PUBLISHED_SELECTION_REQUIRED",
+                )?;
+                (root.join("r1-history-selection.json"), false)
+            }
+            Err(_) => return Err("I5_R1_PUBLISHED_SELECTION".into()),
+        };
         let (entry_path, history_repair) = match std::fs::symlink_metadata(&history_path) {
             Ok(_) => {
                 let prior = ck(
@@ -259,7 +289,9 @@ impl Journey {
                         && selection["prior_continuation_sha256"]
                             == "af9c7a58b70e9a6ce41765ec90543fa62b129ef4f74e447b52bf6698f96338b2"
                         && selection["prior_outcome_sha256"]
-                            == if history_repair {
+                            == if published_repair {
+                                "f0df10f73f5b24a80b0f98ec06d4f6acde8c05f394aad1e03769f71a20d358e2"
+                            } else if history_repair {
                                 "fd2fa71269acdb05c3598f8ed1747921d8be047cc4bcdd9a6fe5c6b0538d790a"
                             } else if entry_repair {
                                 "3f830d11510f50bae8cdfb1be33f89b8680fc7002c2b48be6748979679435bbf"
@@ -267,7 +299,9 @@ impl Journey {
                                 "c776eb8f4105098304b2a3c3171d159be293cc0719f0a741bf80194790a26288"
                             }
                         && selection["repair_stage"]
-                            == if history_repair {
+                            == if published_repair {
+                                "owned-published-restore"
+                            } else if history_repair {
                                 "retained-history-data"
                             } else if entry_repair {
                                 "coordinator-entry"
@@ -304,7 +338,12 @@ impl Journey {
             )?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 need(
-                    !matches!(stage, "resume-restore-r1" | "resume-restore-r1-history"),
+                    !matches!(
+                        stage,
+                        "resume-restore-r1"
+                            | "resume-restore-r1-history"
+                            | "resume-restore-r1-published"
+                    ),
                     "I5_R1_SUCCESSOR_SELECTION_REQUIRED",
                 )?;
                 runtime["roles"].clone()
@@ -947,6 +986,7 @@ impl Journey {
             4 => "recovery/kit-check-resume-04",
             5 => "recovery/kit-check-r1-successor",
             6 => "recovery/kit-check-r1-history",
+            7 => "recovery/kit-check-r1-published",
             _ => return Err("I5_RESTORE_CHECKING_WORKSPACE".into()),
         };
         let resume_existing = check != 0;
@@ -993,7 +1033,7 @@ impl Journey {
             timeout_seconds: 7200,
         };
         let refusal_record = json!({"status":"EXPECTED_REFUSAL","scope":"required original-kit preflight","writer_created":false,"credit_created":false,"original_saved_kit_retained":true});
-        if matches!(check, 5 | 6) {
+        if matches!(check, 5 | 6 | 7) {
             let destination = &request.destination;
             need(
                 setup::read(
@@ -1247,6 +1287,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         "resume-restore-04" => run.restore(4),
         "resume-restore-r1" => run.restore(5),
         "resume-restore-r1-history" => run.restore(6),
+        "resume-restore-r1-published" => run.restore(7),
         "status" => run.snapshot(&input),
         "send" => run.send(&input),
         "receive" => run.receive(&input),
@@ -1301,6 +1342,7 @@ fn r1_corrective_roles_keep_original_context_and_refuse_extra_roles() {
         "restore",
         "resume-restore-03",
         "resume-restore-r1-history",
+        "resume-restore-r1-published",
     ] {
         assert!(
             r1_runtime_roles(
@@ -1321,6 +1363,30 @@ fn r1_corrective_roles_keep_original_context_and_refuse_extra_roles() {
             "resume-restore-r1-history"
         )
         .is_ok()
+    );
+    let mut published_selection = selection.clone();
+    published_selection["repair_stage"] = json!("owned-published-restore");
+    assert!(
+        r1_runtime_roles(
+            &original,
+            &published_selection,
+            "original",
+            "manifest",
+            &run_id,
+            "resume-restore-r1-published"
+        )
+        .is_ok()
+    );
+    assert!(
+        r1_runtime_roles(
+            &original,
+            &history_selection,
+            "original",
+            "manifest",
+            &run_id,
+            "resume-restore-r1-published"
+        )
+        .is_err()
     );
     for key in [
         "run_id",

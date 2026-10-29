@@ -135,6 +135,12 @@ class PlanTests(unittest.TestCase):
             driver._validate_r1_postfence_shape(history_labels-{'019-owner-resume-restore-r1'}, pending,
                 [True]*8, startup_repair=True, entry_repair=True, history_repair=True)
         self.assertNotEqual(driver._r1_continuation_names(True, True), driver._r1_continuation_names(True, True, True))
+        published_labels = history_labels | {'providers-r1-history', '020-owner-resume-restore-r1-history'}
+        driver._validate_r1_postfence_shape(published_labels, None, [True]*8,
+            startup_repair=True, entry_repair=True, history_repair=True, published_repair=True)
+        with self.assertRaises(driver.Refused):
+            driver._validate_r1_postfence_shape(published_labels, pending, [True]*8,
+                startup_repair=True, entry_repair=True, history_repair=True, published_repair=True)
 
     def test_r1_clock_keeps_its_original_interval_and_refuses_rewind_or_expiry(self):
         origin = {'unix_seconds': 1793238372, 'source': 'actual system UTC seconds'}
@@ -165,6 +171,11 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(driver.Refused):
             driver._validate_r1_clock(origin, 1793253928, 1793238391, 1793253930,
                 startup_repair=True, entry_repair=True, history_repair=True)
+        self.assertEqual(driver._validate_r1_clock(origin, 1793255405, 1793238391, 1793255406,
+            startup_repair=True, entry_repair=True, history_repair=True, published_repair=True), (1793255405, end))
+        with self.assertRaises(driver.Refused):
+            driver._validate_r1_clock(origin, 1793255404, 1793238391, 1793255406,
+                startup_repair=True, entry_repair=True, history_repair=True, published_repair=True)
 
 
 if __name__ == '__main__':

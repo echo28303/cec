@@ -81,6 +81,15 @@ DATA or current RPC. Loss makes the entire original owner directory unavailable;
 recovery receives only original saved materials, authenticated services and
 permitted public initialization data. The original BLOCKED run is unchanged.
 
+An interrupted R1 restoration can finish its already-published owner state only
+under the saved FENCE's exact successor epoch and session, with the signed FENCE
+and current PUBLISH in authenticated history. The maintained opener still checks
+the selected head or exact retained WAL, replay, complete private state and fresh
+provider currentness. The incomplete marker remains until discovery, import,
+disk reopen and eligibility checks finish; resumption never creates another FENCE.
+Imported receiving and change discovery capabilities remain the original kit's
+bytes and are authenticated against their original service scopes before use.
+
 Before the first kit export, I5 protects HistoryTrust v2 containing the original
 genesis, compiled proof, policy and descriptor pins, plus the canonical original
 local permit. Clean restore uses those protected independent pins. A v1 kit may

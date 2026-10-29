@@ -108,11 +108,12 @@ def retained_clock():
     return previous
 
 
-def _validate_r1_clock(origin, previous, funding_origin, now, *, startup_repair=False, entry_repair=False, history_repair=False):
-    need((not entry_repair or startup_repair) and (not history_repair or entry_repair), 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
+def _validate_r1_clock(origin, previous, funding_origin, now, *, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False):
+    need((not entry_repair or startup_repair) and (not history_repair or entry_repair)
+         and (not published_repair or history_repair), 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
     need(origin == {'unix_seconds': 1793238372, 'source': 'actual system UTC seconds'}
          and funding_origin == 1793238391 and type(previous) is type(now) is int
-         and (1793253929 if history_repair else (1793253020 if entry_repair else (1793241124 if startup_repair else 1793239040))) <= previous <= now < origin['unix_seconds']+604800-1,
+         and (1793255405 if published_repair else (1793253929 if history_repair else (1793253020 if entry_repair else (1793241124 if startup_repair else 1793239040)))) <= previous <= now < origin['unix_seconds']+604800-1,
          'R1_RETAINED_CLOCK_OR_ORIGINAL_FUNDING_HORIZON')
     # Preserve the initial service-origin interval, which ends nineteen seconds
     # before the actual original funding interval. Signed service checks remain
@@ -120,9 +121,10 @@ def _validate_r1_clock(origin, previous, funding_origin, now, *, startup_repair=
     return previous, origin['unix_seconds']+604800-1
 
 
-def retained_r1_clock(*, startup_repair=False, entry_repair=False, history_repair=False):
+def retained_r1_clock(*, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False):
     hashes = {**_R1_POSTFENCE_HASHES, **(_R1_STARTUP_HASHES if startup_repair else {}),
-              **(_R1_ENTRY_HASHES if entry_repair else {}), **(_R1_HISTORY_HASHES if history_repair else {})}
+              **(_R1_ENTRY_HASHES if entry_repair else {}), **(_R1_HISTORY_HASHES if history_repair else {}),
+              **(_R1_PUBLISHED_HASHES if published_repair else {})}
     need(ROOT == CANONICAL_CHECKOUT/'.local/CEC-DPoS/S04-I5/run-r1-01'
          and all(retained_sha(ROOT/name) == hashes[name]
                  for name in ('service-origin.json', 'clock', 'funding-origin')),
@@ -132,7 +134,7 @@ def retained_r1_clock(*, startup_repair=False, entry_repair=False, history_repai
     return _validate_r1_clock(read_json(ROOT/'service-origin.json'),
         int.from_bytes((ROOT/'clock').read_bytes(), 'big'),
         int.from_bytes((ROOT/'funding-origin').read_bytes(), 'big'), int(time.time()),
-        startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair)
+        startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair, published_repair=published_repair)
 
 
 def credential_bytes(path):
@@ -424,7 +426,7 @@ class Journey:
         save(path, {'height': height, 'owner': owner, 'restored': restored,
                     'request': request, 'payout_nullifier': payout, 'transaction': transaction,
                     'receive': owner == 1 or stage == 'contacts'})
-        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target], 7200 if stage in ('restore', 'resume-restore', 'resume-restore-02', 'resume-restore-03', 'resume-restore-04', 'resume-restore-r1', 'resume-restore-r1-history') else 2400)
+        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target], 7200 if stage in ('restore', 'resume-restore', 'resume-restore-02', 'resume-restore-03', 'resume-restore-04', 'resume-restore-r1', 'resume-restore-r1-history', 'resume-restore-r1-published') else 2400)
         return read_json(target), target
 
     def owner(self, config, command):
@@ -453,12 +455,13 @@ class Journey:
             result = self.owner(config, {'op': 'confirm', 'plan': planned['plan']})
         return {'planned': planned, 'transaction': transaction, 'height': height, 'confirmed': result}
 
-    def clock(self, *, resume=False, r1=False, startup_repair=False, entry_repair=False, history_repair=False):
+    def clock(self, *, resume=False, r1=False, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False):
         need((not r1 or resume) and (not startup_repair or r1)
-             and (not entry_repair or startup_repair) and (not history_repair or entry_repair), 'R1_RETAINS_EXISTING_CLOCK_ONLY')
+             and (not entry_repair or startup_repair) and (not history_repair or entry_repair)
+             and (not published_repair or history_repair), 'R1_RETAINS_EXISTING_CLOCK_ONLY')
         funding_deadline = 1793209284+604800-1
         if r1:
-            origin, funding_deadline = retained_r1_clock(startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair)
+            origin, funding_deadline = retained_r1_clock(startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair, published_repair=published_repair)
         elif resume:
             origin = retained_clock()
         else:
@@ -503,7 +506,7 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor', 'providers-r1-startup', 'providers-r1-entry', 'providers-r1-history')), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor', 'providers-r1-startup', 'providers-r1-entry', 'providers-r1-history', 'providers-r1-published')), 'EXACT_PROVIDER_CAPTURE_LABEL')
         label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
@@ -851,7 +854,7 @@ class Journey:
         return result
 
     def finish_after_request(self, adoption, request, request_id, snapshot, effective, offline, *, restore_stage='restore'):
-        need(restore_stage in ('restore', 'resume-restore', 'resume-restore-02', 'resume-restore-03', 'resume-restore-04', 'resume-restore-r1', 'resume-restore-r1-history'), 'EXACT_ORIGINAL_RESTORE_STAGE')
+        need(restore_stage in ('restore', 'resume-restore', 'resume-restore-02', 'resume-restore-03', 'resume-restore-04', 'resume-restore-r1', 'resume-restore-r1-history', 'resume-restore-r1-published'), 'EXACT_ORIGINAL_RESTORE_STAGE')
         self.phase(restore_stage, output=ROOT/'restore-result.json')
         _, restored_config = self.phase('config', restored=True)
         self.owner(restored_config, {'op': 'sync', 'height': self.current()})
@@ -1151,9 +1154,31 @@ _R1_HISTORY_HASHES = {
 }
 
 
-def _r1_continuation_names(startup_repair, entry_repair=False, history_repair=False):
-    need((not entry_repair or startup_repair) and (not history_repair or entry_repair), 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
-    label = 'r1-history' if history_repair else ('r1-entry' if entry_repair else ('r1-startup' if startup_repair else 'r1-successor'))
+_R1_PUBLISHED_HASHES = {
+    'clock': 'c53c72b4344148eddd88687b05a83996f32c478838f487047bbd5b63c99a8e22',
+    'native/processes.json': '5b421460fd86653e231eb09944ab7cbf755d3b74d393d66dacc018c40dd001ae',
+    'native/native-signing-guards/v000.json': '5c66b1dbafb202b72736e844a5c73bd5c02c7426e8619528e49815a6b82cfa05',
+    'r1-history-selection.json': 'ea93fe697069885ac02830f6a70f4f21aa4f15f2fe77e63b757ed987a9e6fa6d',
+    'r1-history-continuation.json': '730b9c99779cd417e6d72b0506d29e7826ebbdc94862c3a0c032e98478df5a1a',
+    'execution-outcome-r1-history-01.json': 'f0df10f73f5b24a80b0f98ec06d4f6acde8c05f394aad1e03769f71a20d358e2',
+    'captures/providers-r1-history/stderr': '02ef37e5b75131e44fb9bc9ec29adbb93d7d8b4d5a9a97841b88f325e1c093eb',
+    'captures/providers-r1-history/process.json': '2834d106991edab4d8ea0389575dc8f738a26de14180eb33f0bc026aeb64f05f',
+    'captures/020-owner-resume-restore-r1-history/stderr': '32ad4d5fa850161138a7dd3de00819611702d77487e9dc0e95d667a33e56db40',
+    'captures/020-owner-resume-restore-r1-history/process.json': '53850ddbcac45d0fef3201cd22ef037c330a064950f14062ae35b6ec4c777133',
+    'captures/020-owner-resume-restore-r1-history/result.json': '1b2f5a083325c33035cb246dcb6ceb08b00a036dfd9bf30e39aa76843a88af4f',
+    'recovery/r/restored/keyring/current-head': '5ebe73eaa9b2af66ed6c08dc15ba3d0ac6d1f716d70ff82aec65adec6af4b319',
+    'r/send/native-15/committed': '2bf84742a9871681b7c81780f23248251a44d77e5493a2d05f4a379b958a8e00',
+    'r/send/native-16/committed': '6fb238affb5bfaca6e82f4bc0188a3dde5f8f0c66df54052926d2e43e46ec9f3',
+    'r/send/native-16/native-binding': '9d22265feafed3457116ce53bbb3fe27f8c9da73e84854e43c73d4459c612204',
+    'r/send/native-16/archive': 'ecf31d23ed5b2bde7ede34e9989e815b21e9200448bbe271a9ed212bc43d76c9',
+    'r/send/native-16/descriptor': '9490246ec7152b98e47df21215e14f81474dad9e15f030ef2b474b5eba98d63e',
+}
+
+
+def _r1_continuation_names(startup_repair, entry_repair=False, history_repair=False, published_repair=False):
+    need((not entry_repair or startup_repair) and (not history_repair or entry_repair)
+         and (not published_repair or history_repair), 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
+    label = 'r1-published' if published_repair else ('r1-history' if history_repair else ('r1-entry' if entry_repair else ('r1-startup' if startup_repair else 'r1-successor')))
     return label, f'{label}-selection.json', f'{label}-continuation.json', f'execution-outcome-{label}-01.json'
 
 
@@ -1166,7 +1191,7 @@ def _check_r1_provider_entrypoint(path):
          and probe.stderr == b'S17_MAILBOX_DRIVER FAIL 2\n', 'R1_EXACT_S17_PROVIDER_ENTRYPOINT')
 
 
-def _validate_r1_postfence_shape(capture_labels, pending_names, absent, *, startup_repair=False, entry_repair=False, history_repair=False):
+def _validate_r1_postfence_shape(capture_labels, pending_names, absent, *, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False):
     expected = {'providers'} | {f'{n:03}-{label}' for n, label in enumerate((
         'identities', 'compiled-profile', 'initialize', 'r1-preprovision-completion', 'owner-create',
         'owner-protect', 'owner-contacts', 'owner-config', 'claim-adopt', 'claim-prove', 'claim-submit',
@@ -1180,11 +1205,14 @@ def _validate_r1_postfence_shape(capture_labels, pending_names, absent, *, start
     if history_repair:
         need(entry_repair, 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
         expected.update(('providers-r1-entry', '019-owner-resume-restore-r1'))
-    need(capture_labels == expected and pending_names == _R1_PENDING_NAMES and all(absent),
+    if published_repair:
+        need(history_repair, 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
+        expected.update(('providers-r1-history', '020-owner-resume-restore-r1-history'))
+    need(capture_labels == expected and (pending_names is None if published_repair else pending_names == _R1_PENDING_NAMES) and all(absent),
          'EXACT_R1_POST_FENCE_FAILURE_ONLY')
 
 
-def prepare_r1_successor(args, *, startup_repair=False, entry_repair=False, history_repair=False):
+def prepare_r1_successor(args, *, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False):
     """Read-only admission of this one stopped pending publication and two roles."""
     need(CHECKOUT == CANONICAL_CHECKOUT and ROOT.name == 'run-r1-01'
          and args.artifact_build == 'ccacafbf676fa3d1e16d012fb960c1d5f5d20b21d80c6ad7182bc854621ecc6c'
@@ -1192,24 +1220,30 @@ def prepare_r1_successor(args, *, startup_repair=False, entry_repair=False, hist
          and args.window_scale_seconds == 60 and args.successor_build is not None,
          'EXACT_R1_SUCCESSOR_CONTINUATION')
     hashes = {**_R1_POSTFENCE_HASHES, **(_R1_STARTUP_HASHES if startup_repair else {}),
-              **(_R1_ENTRY_HASHES if entry_repair else {}), **(_R1_HISTORY_HASHES if history_repair else {})}
+              **(_R1_ENTRY_HASHES if entry_repair else {}), **(_R1_HISTORY_HASHES if history_repair else {}),
+              **(_R1_PUBLISHED_HASHES if published_repair else {})}
     need(all(retained_sha(ROOT/name) == digest for name, digest in hashes.items()),
          'R1_POST_FENCE_RETAINED_BYTES')
-    retained_clock_seconds, funding_deadline = retained_r1_clock(startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair)
-    label, selection_name, continuation_name, outcome_name = _r1_continuation_names(startup_repair, entry_repair, history_repair)
-    checking_workspace = 'recovery/kit-check-r1-history' if history_repair else 'recovery/kit-check-r1-successor'
+    retained_clock_seconds, funding_deadline = retained_r1_clock(startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair, published_repair=published_repair)
+    label, selection_name, continuation_name, outcome_name = _r1_continuation_names(startup_repair, entry_repair, history_repair, published_repair)
+    checking_workspace = 'recovery/kit-check-r1-published' if published_repair else ('recovery/kit-check-r1-history' if history_repair else 'recovery/kit-check-r1-successor')
+    if published_repair:
+        # Controller admission only; signed CURRENT/local/WAL/replay/private
+        # binding is independently established by the maintained restore path.
+        need({p.name for p in (ROOT/'r/send').glob('native-*')} == {f'native-{i}' for i in range(1,17)},
+             'R1_EXACT_COMPLETED_PUBLICATION_PREFIX')
     _validate_r1_postfence_shape(
         {p.name for p in (ROOT/'captures').iterdir() if p.is_dir()},
-        {p.name for p in (ROOT/'r/send/native-15').iterdir()},
+        None if published_repair else {p.name for p in (ROOT/'r/send/native-15').iterdir()},
         [not os.path.lexists(ROOT/name) for name in ('w/r', 'result.json', 'restore-result.json',
             selection_name, continuation_name, 'recovery/r/restore-complete',
-            checking_workspace, outcome_name)], startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair)
+            checking_workspace, outcome_name)], startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair, published_repair=published_repair)
     need(read_json(ROOT/'captures/018-owner-restore/result.json') == {'exit_code': 1}, 'R1_CAPTURE018_RETAINED_FAIL')
     parent = (ROOT/'r/send/native-15/parent-committed').read_bytes()
     need(parent == (ROOT/'recovery/r/same-pair-fence').read_bytes(), 'R1_EXACT_RETAINED_FENCE_PARENT')
-    prior_outcome = ('execution-outcome-r1-entry-01.json' if history_repair else
+    prior_outcome = ('execution-outcome-r1-history-01.json' if published_repair else ('execution-outcome-r1-entry-01.json' if history_repair else
         ('execution-outcome-r1-startup-01.json' if entry_repair else
-        ('execution-outcome-r1-successor-01.json' if startup_repair else 'execution-outcome-r1-preprovision-01.json')))
+        ('execution-outcome-r1-successor-01.json' if startup_repair else 'execution-outcome-r1-preprovision-01.json'))))
     outcome = read_json(ROOT/prior_outcome)
     need(outcome['native_stop']['status'] == 'STOPPED' and outcome['cleanup_errors'] == []
          and outcome['real_clock_error'] is None
@@ -1238,8 +1272,8 @@ def prepare_r1_successor(args, *, startup_repair=False, entry_repair=False, hist
          and build['provenance'].get('focused_checks') == 'PASS'
          and build['provenance'].get('bounded_review') == 'PASS', 'R1_REVIEWED_COMMITTED_CORRECTIVE_ROLES')
     if startup_repair:
-        need(build['provenance'].get('repair_stage') == ('retained-history-data' if history_repair else ('coordinator-entry' if entry_repair else 'bare-history-startup'))
-             and build['provenance'].get('prior_correction') == ('d6328ead84f90da394eb54ff886be62b39eb7e2dd8df551f74dbb3a60deeb1bc' if history_repair else ('2e8f38daf30ad01cff82941f8c03a1c04614fa66060a55d2a0185d1087781491' if entry_repair else '965b7f28daab0f71f2ff3d550aba918c273e074292a56999a23e61621d54f704')),
+        need(build['provenance'].get('repair_stage') == ('owned-published-restore' if published_repair else ('retained-history-data' if history_repair else ('coordinator-entry' if entry_repair else 'bare-history-startup')))
+             and build['provenance'].get('prior_correction') == ('79dc238c63eb42f452590c2bf6b31a2b6e29ec77f0e478401089a872dbaf52b3' if published_repair else ('d6328ead84f90da394eb54ff886be62b39eb7e2dd8df551f74dbb3a60deeb1bc' if history_repair else ('2e8f38daf30ad01cff82941f8c03a1c04614fa66060a55d2a0185d1087781491' if entry_repair else '965b7f28daab0f71f2ff3d550aba918c273e074292a56999a23e61621d54f704'))),
              'R1_SOURCE_BOUND_STARTUP_CORRECTION')
     original = read_json(ROOT/'runtime.json')['roles']
     replacements = {name: {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
@@ -1276,13 +1310,17 @@ def prepare_r1_successor(args, *, startup_repair=False, entry_repair=False, hist
         selection.update({'repair_stage': 'retained-history-data',
             'prior_entry_selection_sha256': _R1_HISTORY_HASHES['r1-entry-selection.json'],
             'prior_entry_continuation_sha256': _R1_HISTORY_HASHES['r1-entry-continuation.json']})
+    if published_repair:
+        selection.update({'repair_stage': 'owned-published-restore',
+            'prior_history_selection_sha256': _R1_PUBLISHED_HASHES['r1-history-selection.json'],
+            'prior_history_continuation_sha256': _R1_PUBLISHED_HASHES['r1-history-continuation.json']})
     return selection, frozen, run
 
 
-def continue_r1_successor(args, *, startup_repair=False, entry_repair=False, history_repair=False):
-    selection, frozen, run = prepare_r1_successor(args, startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair)
-    label, selection_name, continuation_name, outcome_name = _r1_continuation_names(startup_repair, entry_repair, history_repair)
-    capture = Capture(); capture.ordinal = 19 if history_repair else 18
+def continue_r1_successor(args, *, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False):
+    selection, frozen, run = prepare_r1_successor(args, startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair, published_repair=published_repair)
+    label, selection_name, continuation_name, outcome_name = _r1_continuation_names(startup_repair, entry_repair, history_repair, published_repair)
+    capture = Capture(); capture.ordinal = 20 if published_repair else (19 if history_repair else 18)
     journey = None; success = False; error = None
     # Exclusive append-only records precede any service launch. The failed WAL
     # and capture018 are never removed, selected afresh, or copied from the loss.
@@ -1295,10 +1333,10 @@ def continue_r1_successor(args, *, startup_repair=False, entry_repair=False, his
         try:
             roles = {**selection['original_roles'], **selection['replacement_roles']}
             run.enforce_workload_envelope()
-            journey = Journey(capture, frozen, run, roles); journey.counter = 15 if history_repair else 14
+            journey = Journey(capture, frozen, run, roles); journey.counter = 16 if published_repair else (15 if history_repair else 14)
             run.start(); journey.until(journey.height, lambda height: height >= 258, 'RETAINED_POST_EXIT_NATIVE_HISTORY')
-            journey.clock(resume=True, r1=True, startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair)
-            journey.providers(resume=True, label='providers-r1-history' if history_repair else ('providers-r1-entry' if entry_repair else ('providers-r1-startup' if startup_repair else 'providers-r1-successor')))
+            journey.clock(resume=True, r1=True, startup_repair=startup_repair, entry_repair=entry_repair, history_repair=history_repair, published_repair=published_repair)
+            journey.providers(resume=True, label='providers-r1-published' if published_repair else ('providers-r1-history' if history_repair else ('providers-r1-entry' if entry_repair else ('providers-r1-startup' if startup_repair else 'providers-r1-successor'))))
             adoption = {'planned': read_json(ROOT/'captures/009-claim-adopt/stdout'),
                 'transaction': read_json(ROOT/'captures/010-claim-prove/stdout')['transaction'],
                 'confirmed': read_json(ROOT/'captures/013-claim-confirm/stdout')}
@@ -1313,7 +1351,7 @@ def continue_r1_successor(args, *, startup_repair=False, entry_repair=False, his
             offline = read_json(ROOT/'original-owner-offline.json')
             need(snapshot+2 == offline['scheduled_effective_height'], 'UNCHANGED_ORIGINAL_EXIT_SCHEDULE')
             outcome = journey.finish_after_request(adoption, request, request['planned']['inputs'][0], snapshot,
-                snapshot+2, offline, restore_stage='resume-restore-r1-history' if history_repair else 'resume-restore-r1')
+                snapshot+2, offline, restore_stage='resume-restore-r1-published' if published_repair else ('resume-restore-r1-history' if history_repair else 'resume-restore-r1'))
             save(ROOT/'result.json', outcome); success = True
             return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
         except BaseException as caught:
@@ -2603,7 +2641,7 @@ def continue_original_history02(args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--successor-build')
@@ -2614,7 +2652,7 @@ def main():
     if args.action == 'plan':
         result = journey_plan(args.window_scale_seconds)
     else:
-        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data'), 'R1_OLD_CONTINUATIONS_DISABLED')
+        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published'), 'R1_OLD_CONTINUATIONS_DISABLED')
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)
@@ -2628,6 +2666,8 @@ def main():
             result = continue_r1_successor(args, startup_repair=True, entry_repair=True)
         elif args.action == 'resume-r1-history-data':
             result = continue_r1_successor(args, startup_repair=True, entry_repair=True, history_repair=True)
+        elif args.action == 'resume-r1-published':
+            result = continue_r1_successor(args, startup_repair=True, entry_repair=True, history_repair=True, published_repair=True)
         elif args.action == 'resume-initialization':
             result = continue_bound_initialization(args)
         elif args.action == 'resume-node-admission':
