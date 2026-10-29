@@ -1047,30 +1047,40 @@ fn recipient_funding_root<'a>(
 }
 
 pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
-    l::need(j5(&driver.sender.work) && upload_only(&driver.sender.work, &driver.recipient.work))?;
+    use preflight::Stage;
+    preflight::at(Stage::WorkflowHeader, || {
+        l::need(j5(&driver.sender.work) && upload_only(&driver.sender.work, &driver.recipient.work))
+    })?;
     let mut request = l::Cursor::new(body);
     let expanded = driver.sender.pair.capacity.is_extended_local();
     let sender_only = driver.active_route == Some([0; 32]);
-    let stage = workflow_header(&mut request, body, driver.sender.pair.capacity, sender_only)?;
-    let remaining = usize::from(request.byte()?);
-    l::need(
-        stage != WorkflowStage::SignedPendingProtected
-            || remaining == w::S28Local::MAX_SEND_PUBLICATIONS,
-    )?;
-    let recipient_key = u32::from_be_bytes(request.array()?);
-    let sender_key = u32::from_be_bytes(request.array()?);
-    let until = u64::from_be_bytes(request.array()?);
-    let reserve = u64::from_be_bytes(request.array()?);
-    let recipient_outputs = usize::from(request.byte()?);
-    let sender_outputs = usize::from(request.byte()?);
-    l::need(
-        recipient_outputs + sender_outputs <= 7
-            && if sender_only {
-                recipient_key == 0 && recipient_outputs == 0
-            } else {
-                recipient_outputs > 0
-            },
-    )?;
+    let stage = preflight::at(Stage::WorkflowHeader, || {
+        workflow_header(&mut request, body, driver.sender.pair.capacity, sender_only)
+    })?;
+    let remaining = usize::from(preflight::at(Stage::WorkflowHeader, || request.byte())?);
+    preflight::at(Stage::WorkflowHeader, || {
+        l::need(
+            stage != WorkflowStage::SignedPendingProtected
+                || remaining == w::S28Local::MAX_SEND_PUBLICATIONS,
+        )
+    })?;
+    let recipient_key =
+        u32::from_be_bytes(preflight::at(Stage::WorkflowHeader, || request.array())?);
+    let sender_key = u32::from_be_bytes(preflight::at(Stage::WorkflowHeader, || request.array())?);
+    let until = u64::from_be_bytes(preflight::at(Stage::WorkflowHeader, || request.array())?);
+    let reserve = u64::from_be_bytes(preflight::at(Stage::WorkflowHeader, || request.array())?);
+    let recipient_outputs = usize::from(preflight::at(Stage::WorkflowHeader, || request.byte())?);
+    let sender_outputs = usize::from(preflight::at(Stage::WorkflowHeader, || request.byte())?);
+    preflight::at(Stage::WorkflowHeader, || {
+        l::need(
+            recipient_outputs + sender_outputs <= 7
+                && if sender_only {
+                    recipient_key == 0 && recipient_outputs == 0
+                } else {
+                    recipient_outputs > 0
+                },
+        )
+    })?;
     let completed = if stage.reuses_delivery() {
         let mut groups = [Vec::new(), Vec::new()];
         for (index, (group, outputs)) in groups
@@ -1082,87 +1092,97 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 continue;
             }
             for _ in 0..=outputs {
-                group.push(request.array()?);
+                group.push(preflight::at(Stage::WorkflowHeader, || request.array())?);
             }
         }
         Some(groups)
     } else {
         None
     };
-    request.end()?;
-    l::need(
-        (1..=if driver.sender.pair.capacity.is_extended_local() {
-            w::S28Local::MAX_SEND_PUBLICATIONS
+    preflight::at(Stage::WorkflowHeader, || request.end())?;
+    preflight::at(Stage::WorkflowBudget, || {
+        l::need(
+            (1..=if driver.sender.pair.capacity.is_extended_local() {
+                w::S28Local::MAX_SEND_PUBLICATIONS
+            } else {
+                6
+            })
+                .contains(&remaining)
+                && driver.publication_serial + remaining as u64
+                    <= publication_limit(&driver.sender.work)
+                && reserve >= 32768,
+        )
+    })?;
+    let run = preflight::at(Stage::WorkflowOwnerKeyBinding, || {
+        l::current_local_root(&driver.sender.work).ok_or(Error::Denied)
+    })?;
+    let (receive, change, selected_origin) = preflight::at(Stage::WorkflowOwnerKeyBinding, || {
+        Ok(if driver.replacement.is_some() {
+            let (receive, change, origin) =
+                s30::workflow_keys(driver, completed.as_ref().map(|digests| &digests[0][0]))?;
+            (receive, change, Some(origin))
         } else {
-            6
-        })
-            .contains(&remaining)
-            && driver.publication_serial + remaining as u64
-                <= publication_limit(&driver.sender.work)
-            && reserve >= 32768,
-    )?;
-    let run = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
-    let (receive, change, selected_origin) = if driver.replacement.is_some() {
-        let (receive, change, origin) =
-            s30::workflow_keys(driver, completed.as_ref().map(|digests| &digests[0][0]))?;
-        (receive, change, Some(origin))
-    } else {
-        let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
-        let owner = ["p", "q", "r"]
-            .iter()
-            .position(|name| driver.sender.work == run.join(name).join("send"))
-            .ok_or(Error::Denied)?;
-        let target = if sender_only {
-            owner
-        } else if driver.active_route.is_some() {
-            plan.owners
+            let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
+            let owner = ["p", "q", "r"]
                 .iter()
-                .position(|candidate| {
-                    l::read(&candidate.original, 160).is_ok_and(|raw| {
-                        raw.as_slice() == driver.recipient.pair.original.as_slice()
+                .position(|name| driver.sender.work == run.join(name).join("send"))
+                .ok_or(Error::Denied)?;
+            let target = if sender_only {
+                owner
+            } else if driver.active_route.is_some() {
+                plan.owners
+                    .iter()
+                    .position(|candidate| {
+                        l::read(&candidate.original, 160).is_ok_and(|raw| {
+                            raw.as_slice() == driver.recipient.pair.original.as_slice()
+                        })
                     })
-                })
-                .ok_or(Error::Denied)?
-        } else {
-            owner + 1
-        };
-        l::need(target < plan.owners.len())?;
-        let receive = if sender_only {
-            Vec::new()
-        } else {
-            l::read(&plan.owners[target].receive, 65536)?.to_vec()
-        };
-        let change = l::read(&plan.owners[owner].change, 65536)?.to_vec();
-        l::need(
-            driver.sender.pair.original.as_slice()
-                == l::read(&plan.owners[owner].original, 160)?.as_slice(),
-        )?;
-        if completed.is_some() && !sender_only {
+                    .ok_or(Error::Denied)?
+            } else {
+                owner + 1
+            };
+            l::need(target < plan.owners.len())?;
+            let receive = if sender_only {
+                Vec::new()
+            } else {
+                l::read(&plan.owners[target].receive, 65536)?.to_vec()
+            };
+            let change = l::read(&plan.owners[owner].change, 65536)?.to_vec();
             l::need(
-                driver.recipient.pair.original.as_slice()
-                    == l::read(&plan.owners[target].original, 160)?.as_slice(),
+                driver.sender.pair.original.as_slice()
+                    == l::read(&plan.owners[owner].original, 160)?.as_slice(),
             )?;
-        }
-        let origin = if expanded {
-            Some(u64::from_be_bytes(
-                l::read(&run.join("funding-origin"), 8)?
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Invalid)?,
-            ))
-        } else {
-            None
-        };
-        (receive, change, origin)
-    };
-    l::need(receive.len() == recipient_key as usize && change.len() == sender_key as usize)?;
+            if completed.is_some() && !sender_only {
+                l::need(
+                    driver.recipient.pair.original.as_slice()
+                        == l::read(&plan.owners[target].original, 160)?.as_slice(),
+                )?;
+            }
+            let origin = if expanded {
+                Some(u64::from_be_bytes(
+                    l::read(&run.join("funding-origin"), 8)?
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Invalid)?,
+                ))
+            } else {
+                None
+            };
+            (receive, change, origin)
+        })
+    })?;
+    preflight::at(Stage::WorkflowOwnerKeyBinding, || {
+        l::need(receive.len() == recipient_key as usize && change.len() == sender_key as usize)
+    })?;
     if let Some(digests) = &completed {
-        l::need(
-            (sender_only || digests[0][0] == p::hash(&receive, &driver.sender.m))
-                && digests[1][0] == p::hash(&change, &driver.sender.m),
-        )?;
+        preflight::at(Stage::WorkflowOwnerKeyBinding, || {
+            l::need(
+                (sender_only || digests[0][0] == p::hash(&receive, &driver.sender.m))
+                    && digests[1][0] == p::hash(&change, &driver.sender.m),
+            )
+        })?;
     }
-    let now = driver.sender.now()?;
+    let now = preflight::at(Stage::WorkflowClock, || driver.sender.now())?;
     let mut response = if expanded {
         let mut b = match stage {
             WorkflowStage::Checkpointed => b"PNDRCURRENTCAPR\x03".to_vec(),
@@ -1204,104 +1224,137 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         );
     }
     for domain in 0..2 {
-        let sender = driver.sender.catalog(domain)?;
+        let sender = preflight::at(Stage::WorkflowSenderCatalog(domain), || {
+            driver.sender.catalog(domain)
+        })?;
         let recipient = if sender_only {
             None
         } else {
-            Some(driver.recipient.catalog(domain)?)
+            Some(preflight::at(
+                Stage::WorkflowRecipientCatalog(domain),
+                || driver.recipient.catalog(domain),
+            )?)
         };
         if driver.replacement.is_some() {
-            s30::checked_stages(
-                driver,
-                &sender,
-                recipient.as_ref().ok_or(Error::Denied)?,
-                until,
-            )?;
+            preflight::at(Stage::WorkflowRetainedStages(domain), || {
+                s30::checked_stages(
+                    driver,
+                    &sender,
+                    recipient.as_ref().ok_or(Error::Denied)?,
+                    until,
+                )
+            })?;
         } else {
-            checked_stages(driver, &sender, recipient.as_ref(), domain)?;
+            preflight::at(Stage::WorkflowRetainedStages(domain), || {
+                checked_stages(driver, &sender, recipient.as_ref(), domain)
+            })?;
         }
         if let Some(digests) = &completed {
             if let Some(recipient) = &recipient {
+                preflight::at(Stage::WorkflowRecipientOutputs(domain), || {
+                    preflight::completed_outputs(
+                        recipient,
+                        &driver.recipient.services[domain].put,
+                        &digests[0],
+                        recipient_key,
+                        now,
+                        until,
+                        driver.active_route.is_none(),
+                    )
+                })?;
+            }
+            preflight::at(Stage::WorkflowSenderOutputs(domain), || {
                 preflight::completed_outputs(
-                    recipient,
-                    &driver.recipient.services[domain].put,
-                    &digests[0],
-                    recipient_key,
+                    &sender,
+                    &driver.sender.services[domain].puts[0],
+                    &digests[1],
+                    sender_key,
                     now,
                     until,
-                    driver.active_route.is_none(),
-                )?;
-            }
-            preflight::completed_outputs(
-                &sender,
-                &driver.sender.services[domain].puts[0],
-                &digests[1],
-                sender_key,
-                now,
-                until,
-                false,
-            )?;
+                    false,
+                )
+            })?;
         } else if let Some(recipient) = &recipient {
             if driver.active_route.is_some() {
-                preflight::fresh_recipient_with_history(
-                    recipient,
-                    p::hash(&receive, &driver.sender.m),
-                    recipient_key,
-                )?;
+                preflight::at(Stage::WorkflowRecipientOutputs(domain), || {
+                    preflight::fresh_recipient_with_history(
+                        recipient,
+                        p::hash(&receive, &driver.sender.m),
+                        recipient_key,
+                    )
+                })?;
             } else {
-                preflight::fresh_current_recipient(
-                    recipient,
-                    p::hash(&receive, &driver.sender.m),
-                    recipient_key,
-                )?;
+                preflight::at(Stage::WorkflowRecipientOutputs(domain), || {
+                    preflight::fresh_current_recipient(
+                        recipient,
+                        p::hash(&receive, &driver.sender.m),
+                        recipient_key,
+                    )
+                })?;
             }
         }
         let service = &driver.sender.services[domain];
         let query = l::random()?;
-        let observed = driver.sender.call(
-            domain,
-            v::OBSERVE,
-            &service.read,
-            query,
-            &v::observe_body(0, checked(driver.sender.pair.identity())?),
-        )?;
-        let observation = v::Observation::parse(&observed, &driver.sender.pair)?;
-        let snapshot = checked(w::Snapshot::verify(
-            &observation.snapshot,
-            &driver.sender.pair,
-            query,
-            domain as u8,
-        ))?;
-        l::need(snapshot.fields().pending == [0; 32])?;
-        let root = driver.sender.work.parent().ok_or(Error::Denied)?;
-        let policy = if driver.replacement.is_some() {
-            s30::funding_policy(driver, false, domain)?
-        } else {
-            l::original_funding_policy(
-                &root.join(if domain == 0 { "sa" } else { "sb" }),
-                &service.catalog,
-            )?
-        };
+        let observed = preflight::at(Stage::WorkflowObserve(domain), || {
+            driver.sender.call(
+                domain,
+                v::OBSERVE,
+                &service.read,
+                query,
+                &v::observe_body(0, checked(driver.sender.pair.identity())?),
+            )
+        })?;
+        let observation = preflight::at(Stage::WorkflowSnapshot(domain), || {
+            v::Observation::parse(&observed, &driver.sender.pair)
+        })?;
+        let snapshot = preflight::at(Stage::WorkflowSnapshot(domain), || {
+            checked(w::Snapshot::verify(
+                &observation.snapshot,
+                &driver.sender.pair,
+                query,
+                domain as u8,
+            ))
+        })?;
+        preflight::at(Stage::WorkflowSnapshot(domain), || {
+            l::need(snapshot.fields().pending == [0; 32])
+        })?;
+        let root = preflight::at(Stage::WorkflowSenderPolicy(domain), || {
+            driver.sender.work.parent().ok_or(Error::Denied)
+        })?;
+        let policy = preflight::at(Stage::WorkflowSenderPolicy(domain), || {
+            Ok(if driver.replacement.is_some() {
+                s30::funding_policy(driver, false, domain)?
+            } else {
+                l::original_funding_policy(
+                    &root.join(if domain == 0 { "sa" } else { "sb" }),
+                    &service.catalog,
+                )?
+            })
+        })?;
         if let Some(origin) = selected_origin {
-            l::need(policy.origin()? == origin)?;
+            preflight::at(Stage::WorkflowSenderPolicy(domain), || {
+                l::need(policy.origin()? == origin)
+            })?;
         }
-        let report = preflight::project_current(
-            &service.catalog,
-            &service.puts,
-            &service.funded,
-            &sender,
-            &policy,
-            now,
-            until,
-            reserve,
-            remaining,
-            sender_key,
-            true,
-            stream_limit(&driver.sender.work),
-            stage.reuses_delivery(),
-            sender_outputs,
-            &driver.sender.m,
-        )?;
+        let report = preflight::at(Stage::WorkflowProjectSender(domain), || {
+            preflight::project_current(
+                &service.catalog,
+                &service.puts,
+                &service.funded,
+                &sender,
+                &policy,
+                now,
+                until,
+                reserve,
+                remaining,
+                sender_key,
+                true,
+                stream_limit(&driver.sender.work),
+                stage.reuses_delivery(),
+                sender_outputs,
+                &driver.sender.m,
+            )
+        })?;
         for value in report {
             response.extend(value.to_be_bytes());
         }
@@ -1312,37 +1365,43 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
             continue;
         };
         let service = &driver.recipient.services[domain];
-        let policy = if driver.replacement.is_some() {
-            s30::funding_policy(driver, true, domain)?
-        } else {
-            // The outgoing peer can use another owner's receive namespace.
-            // Its original endpoint selects the config; its signed catalog
-            // still authenticates that config's exact digest and funding scope.
-            let policy_root =
-                recipient_funding_root(&run, service, &driver.recipient.pair, domain)?;
-            l::original_funding_policy(policy_root, &service.catalog)?
-        };
+        let policy = preflight::at(Stage::WorkflowRecipientPolicy(domain), || {
+            Ok(if driver.replacement.is_some() {
+                s30::funding_policy(driver, true, domain)?
+            } else {
+                // The outgoing peer can use another owner's receive namespace.
+                // Its original endpoint selects the config; its signed catalog
+                // still authenticates that config's exact digest and funding scope.
+                let policy_root =
+                    recipient_funding_root(&run, service, &driver.recipient.pair, domain)?;
+                l::original_funding_policy(policy_root, &service.catalog)?
+            })
+        })?;
         let permissions = [service.stage.clone(), service.sponsor.clone()];
         if let Some(origin) = selected_origin {
-            l::need(policy.origin()? == origin)?;
+            preflight::at(Stage::WorkflowRecipientPolicy(domain), || {
+                l::need(policy.origin()? == origin)
+            })?;
         }
-        let report = preflight::project_current(
-            &service.catalog,
-            std::slice::from_ref(&service.put),
-            &permissions,
-            &recipient,
-            &policy,
-            now,
-            until,
-            reserve,
-            remaining,
-            recipient_key,
-            false,
-            stream_limit(&driver.sender.work),
-            stage.reuses_delivery(),
-            recipient_outputs,
-            &driver.recipient.m,
-        )?;
+        let report = preflight::at(Stage::WorkflowProjectRecipient(domain), || {
+            preflight::project_current(
+                &service.catalog,
+                std::slice::from_ref(&service.put),
+                &permissions,
+                &recipient,
+                &policy,
+                now,
+                until,
+                reserve,
+                remaining,
+                recipient_key,
+                false,
+                stream_limit(&driver.sender.work),
+                stage.reuses_delivery(),
+                recipient_outputs,
+                &driver.recipient.m,
+            )
+        })?;
         for value in report {
             response.extend(value.to_be_bytes());
         }

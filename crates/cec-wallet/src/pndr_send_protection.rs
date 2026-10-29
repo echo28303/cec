@@ -1397,7 +1397,6 @@ impl std::io::Write for CoordinatorDeadlineStream {
         std::io::Write::flush(&mut self.inner)
     }
 }
-#[cfg(test)]
 fn coordinator_exchange_io_failure(
     op: u8,
     body: &[u8],
@@ -1444,22 +1443,24 @@ fn coordinator_exchange_with_deadline(
 ) -> Result<Vec<u8>> {
     use std::io::{Read, Write};
     let timeout = Some(budget);
-    #[cfg(test)]
+    let diagnostic = cfg!(test)
+        || (capacity == Capacity::DposI5LocalV1 && op == 45 && body.get(32) == Some(&35));
     let setup_started = std::time::Instant::now();
     stream
         .set_read_timeout(timeout)
         .and_then(|_| stream.set_write_timeout(timeout))
         .map_err(|_error| {
-            #[cfg(test)]
-            coordinator_exchange_io_failure(
-                op,
-                body,
-                "SET_TIMEOUT",
-                &_error,
-                setup_started,
-                budget,
-                None,
-            );
+            if diagnostic {
+                coordinator_exchange_io_failure(
+                    op,
+                    body,
+                    "SET_TIMEOUT",
+                    &_error,
+                    setup_started,
+                    budget,
+                    None,
+                );
+            }
             Error::Authority
         })?;
     let started = std::time::Instant::now();
@@ -1468,11 +1469,19 @@ fn coordinator_exchange_with_deadline(
         deadline: absolute.then(|| started + budget),
         write_deadline: absolute.then(|| started + budget.min(std::time::Duration::from_secs(10))),
     };
-    #[cfg(test)]
     let exchange_deadline = stream.deadline;
-    #[cfg(test)]
     let io_failure = |stage, error: &std::io::Error| {
-        coordinator_exchange_io_failure(op, body, stage, error, started, budget, exchange_deadline);
+        if diagnostic {
+            coordinator_exchange_io_failure(
+                op,
+                body,
+                stage,
+                error,
+                started,
+                budget,
+                exchange_deadline,
+            );
+        }
     };
     stream
         .write_all(b"PNDR-NATIVE-COORD-v1\n")
@@ -1480,7 +1489,6 @@ fn coordinator_exchange_with_deadline(
         .and_then(|_| stream.write_all(&(body.len() as u64).to_be_bytes()))
         .and_then(|_| stream.write_all(body))
         .map_err(|_error| {
-            #[cfg(test)]
             io_failure("WRITE_REQUEST", &_error);
             Error::Authority
         })?;
@@ -1488,13 +1496,11 @@ fn coordinator_exchange_with_deadline(
         .inner
         .shutdown(std::net::Shutdown::Write)
         .map_err(|_error| {
-            #[cfg(test)]
             io_failure("SHUTDOWN_WRITE", &_error);
             Error::Authority
         })?;
     let mut magic = [0; b"PNDR-NATIVE-COORD-RESULT-v1\n".len()];
     stream.read_exact(&mut magic).map_err(|error| {
-        #[cfg(test)]
         io_failure("READ_MAGIC", &error);
         if op == 32
             && matches!(
@@ -1507,21 +1513,31 @@ fn coordinator_exchange_with_deadline(
         Error::Authority
     })?;
     if &magic != b"PNDR-NATIVE-COORD-RESULT-v1\n" {
+        if diagnostic {
+            eprintln!(
+                "PNDR_COORDINATOR_FRAME_FAILURE wire_op={op} stage=READ_MAGIC class=INVALID_MAGIC"
+            );
+        }
         return Err(Error::Authority);
     }
     let mut status = [0];
     let mut len = [0; 8];
     stream.read_exact(&mut status).map_err(|_error| {
-        #[cfg(test)]
         io_failure("READ_STATUS", &_error);
         Error::Authority
     })?;
     stream.read_exact(&mut len).map_err(|_error| {
-        #[cfg(test)]
         io_failure("READ_LENGTH", &_error);
         Error::Authority
     })?;
-    let n = usize::try_from(u64::from_be_bytes(len)).map_err(|_| Error::Authority)?;
+    let n = usize::try_from(u64::from_be_bytes(len)).map_err(|_| {
+        if diagnostic {
+            eprintln!(
+                "PNDR_COORDINATOR_FRAME_FAILURE wire_op={op} stage=READ_LENGTH class=LENGTH_NOT_REPRESENTABLE"
+            );
+        }
+        Error::Authority
+    })?;
     // Includes both domains, recipient objects, sender closure, and bounded catalog/set metadata.
     let response_limit = if capacity.is_extended_local() {
         match op {
@@ -1541,10 +1557,14 @@ fn coordinator_exchange_with_deadline(
             .max(16 * 1024 * 1024)
     };
     if status[0] != 0 || n > response_limit {
-        if op == 45 && body.get(32) == Some(&35) {
-            #[cfg(test)]
+        if diagnostic && op == 45 && body.get(32) == Some(&35) {
             eprintln!(
-                "PNDR_CAPACITY stage=6 remote_status={} response_bytes={n}",
+                "PNDR_CAPACITY stage=6 phase={} remote_status={} response_bytes={n} response_limit={response_limit}",
+                if status[0] != 0 {
+                    "REMOTE_STATUS"
+                } else {
+                    "FRAME_BOUND"
+                },
                 status[0]
             );
         }
@@ -1560,17 +1580,20 @@ fn coordinator_exchange_with_deadline(
     }
     let mut raw = vec![0; n];
     stream.read_exact(&mut raw).map_err(|_error| {
-        #[cfg(test)]
         io_failure("READ_BODY", &_error);
         Error::Authority
     })?;
     let mut extra = [0];
     if stream.read(&mut extra).map_err(|_error| {
-        #[cfg(test)]
         io_failure("READ_EOF", &_error);
         Error::Authority
     })? != 0
     {
+        if diagnostic {
+            eprintln!(
+                "PNDR_COORDINATOR_FRAME_FAILURE wire_op={op} stage=READ_EOF class=TRAILING_BYTES"
+            );
+        }
         return Err(Error::Authority);
     }
     Ok(raw)

@@ -2618,6 +2618,10 @@ impl Driver {
         tx.encode()
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        let capacity_diagnostic = self.sender.pair.capacity == w::Capacity::DposI5LocalV1
+            && op == 45
+            && body.get(32) == Some(&35);
+        let _capacity_scope = capacity_diagnostic.then(preflight::Scope::enter);
         let timed = self.replacement.is_none()
             && l::current_local_root(&self.sender.work).is_some_and(|root| s30::is_root(&root));
         let started = Instant::now();
@@ -2627,7 +2631,13 @@ impl Driver {
                 pending.is_i5_bare_history(&self.sender.work, self.sender.pair.capacity)
                     || pending.is_i5_unsealed_history(&self.sender.work, self.sender.pair.capacity)
             });
-        let result = self.handle_inner(op, body);
+        let result = if capacity_diagnostic {
+            preflight::at(preflight::Stage::RoutedCapacity, || {
+                self.handle_inner(op, body)
+            })
+        } else {
+            self.handle_inner(op, body)
+        };
         let core_ms = started.elapsed().as_millis();
         let started = Instant::now();
         // Observations keep their fresh authentication/readback. Exact object
