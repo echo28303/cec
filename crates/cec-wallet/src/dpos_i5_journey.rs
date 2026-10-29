@@ -107,6 +107,46 @@ fn pin(path: &Path) -> Check<PinnedFile> {
         sha256_hex: hex::encode(Sha256::digest(ck(std::fs::read(path), "I5_PIN")?)),
     })
 }
+fn r1_runtime_roles(
+    original: &Value,
+    selection: &Value,
+    original_sha256: &str,
+    manifest_sha256: &str,
+    run_id: &Value,
+    stage: &str,
+) -> Check<Value> {
+    need(
+        matches!(
+            stage,
+            "resume-restore-r1" | "config" | "status" | "send" | "receive"
+        ) && selection["schema"] == "cec-dpos-i5-r1-successor-selection-v1"
+            && selection["run_id"] == *run_id
+            && run_id == "c722be6738b24f25ab61583bb9d8d6f1"
+            && selection["original_runtime_sha256"] == original_sha256
+            && selection["manifest_sha256"] == manifest_sha256
+            && selection["original_roles"] == *original
+            && selection["replacement_roles"]
+                .as_object()
+                .is_some_and(|roles| {
+                    roles.len() == 2
+                        && roles.contains_key("provider")
+                        && roles.contains_key("wallet")
+                }),
+        "I5_R1_SUCCESSOR_SELECTION",
+    )?;
+    let mut roles = original.clone();
+    for name in ["provider", "wallet"] {
+        let replacement = &selection["replacement_roles"][name];
+        let pinned: PinnedFile = ck(serde_json::from_value(replacement.clone()), "I5_R1_ROLE")?;
+        need(
+            replacement != &original[name],
+            "I5_R1_CORRECTIVE_ROLE_REQUIRED",
+        )?;
+        ck(pinned.worker(), "I5_R1_ROLE_PIN")?;
+        roles[name] = replacement.clone();
+    }
+    Ok(roles)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -131,7 +171,7 @@ struct Journey {
     genesis: Arc<ApplicationGenesis>,
 }
 impl Journey {
-    fn load() -> Check<Self> {
+    fn load(stage: &str) -> Check<Self> {
         let root = PathBuf::from(ROOT);
         ck(setup::private_directory(&root), "I5_ROOT")?;
         let native = root.join("native");
@@ -142,7 +182,31 @@ impl Journey {
                 && runtime["native_directory"].as_str() == native.to_str(),
             "I5_RUNTIME",
         )?;
-        let roles = runtime["roles"].clone();
+        let selection_path = root.join("r1-successor-selection.json");
+        let roles = match std::fs::symlink_metadata(&selection_path) {
+            Ok(_) => r1_runtime_roles(
+                &runtime["roles"],
+                &read(&selection_path)?,
+                &hex::encode(Sha256::digest(ck(
+                    setup::read(&root.join("runtime.json"), 1024 * 1024),
+                    "I5_RUNTIME",
+                )?)),
+                &hex::encode(Sha256::digest(ck(
+                    setup::read(&native.join("manifest.json"), 1024 * 1024),
+                    "I5_MANIFEST",
+                )?)),
+                &manifest["run_id"],
+                stage,
+            )?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                need(
+                    stage != "resume-restore-r1",
+                    "I5_R1_SUCCESSOR_SELECTION_REQUIRED",
+                )?;
+                runtime["roles"].clone()
+            }
+            Err(_) => return Err("I5_R1_SUCCESSOR_SELECTION".into()),
+        };
         let helper: PinnedFile = ck(serde_json::from_value(roles["helper"].clone()), "I5_HELPER")?;
         ck(helper.worker(), "I5_HELPER_PIN")?;
         let profile = ck(
@@ -777,6 +841,7 @@ impl Journey {
             2 => "recovery/kit-check-resume-02",
             3 => "recovery/kit-check-resume-03",
             4 => "recovery/kit-check-resume-04",
+            5 => "recovery/kit-check-r1-successor",
             _ => return Err("I5_RESTORE_CHECKING_WORKSPACE".into()),
         };
         let resume_existing = check != 0;
@@ -823,7 +888,25 @@ impl Journey {
             timeout_seconds: 7200,
         };
         let refusal_record = json!({"status":"EXPECTED_REFUSAL","scope":"required original-kit preflight","writer_created":false,"credit_created":false,"original_saved_kit_retained":true});
-        if matches!(check, 3 | 4) {
+        if check == 5 {
+            let destination = &request.destination;
+            need(
+                setup::read(
+                    &destination.join("restored/keyring/pndr-restore-incomplete"),
+                    64,
+                )
+                .is_ok_and(|raw| raw.as_slice() == b"CEC-OWNER-RESTORE-INCOMPLETE\n")
+                    && setup::read(&destination.join("writer-context"), 40)
+                        .is_ok_and(|raw| raw.len() == 40)
+                    && setup::read(&destination.join("same-pair-fence"), 65536)
+                        .is_ok_and(|raw| !raw.is_empty())
+                    && matches!(std::fs::symlink_metadata(destination.join("restore-complete")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                    && read::<Value>(&self.root.join("missing-kit-refusal.json"))?
+                        == refusal_record
+                    && matches!(std::fs::symlink_metadata(&request.kit.workspace), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                "I5_R1_POST_FENCE_RETAINED_ONLY",
+            )?;
+        } else if matches!(check, 3 | 4) {
             // Phase recognition is DATA only. The maintained restore path must
             // still authenticate the original kit, guarded archive, history and
             // current provider epoch before obtaining writer authority.
@@ -1045,7 +1128,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         input.owner < 3 && input.height > 0 && input.height <= 4096,
         "I5_PHASE_CONTEXT",
     )?;
-    let run = Journey::load()?;
+    let run = Journey::load(stage)?;
     let result = match stage {
         "create" => run.create(),
         "protect" => run.protect(),
@@ -1057,6 +1140,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         "resume-restore-02" => run.restore(2),
         "resume-restore-03" => run.restore(3),
         "resume-restore-04" => run.restore(4),
+        "resume-restore-r1" => run.restore(5),
         "status" => run.snapshot(&input),
         "send" => run.send(&input),
         "receive" => run.receive(&input),
@@ -1064,6 +1148,81 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
     }?;
     save(output, &result)?;
     Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn r1_corrective_roles_keep_original_context_and_refuse_extra_roles() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!(
+        "cec-i5-r1-role-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let mut replacements = json!({});
+    for name in ["provider", "wallet"] {
+        let path = root.join(name);
+        std::fs::write(&path, name).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        replacements[name] = serde_json::to_value(pin(&path).unwrap()).unwrap();
+    }
+    let original = json!({"provider":{"old":1},"wallet":{"old":2},"helper":{"unchanged":3}});
+    let run_id = json!("c722be6738b24f25ab61583bb9d8d6f1");
+    let selection = json!({"schema":"cec-dpos-i5-r1-successor-selection-v1", "run_id":run_id,
+        "original_runtime_sha256":"original", "manifest_sha256":"manifest",
+        "original_roles":original, "replacement_roles":replacements});
+    let roles = r1_runtime_roles(
+        &original,
+        &selection,
+        "original",
+        "manifest",
+        &run_id,
+        "resume-restore-r1",
+    )
+    .unwrap();
+    assert_eq!(roles["helper"], original["helper"]);
+    assert_eq!(
+        roles["provider"],
+        selection["replacement_roles"]["provider"]
+    );
+    for stage in ["create", "protect", "restore", "resume-restore-03"] {
+        assert!(
+            r1_runtime_roles(
+                &original, &selection, "original", "manifest", &run_id, stage
+            )
+            .is_err()
+        );
+    }
+    for key in [
+        "run_id",
+        "original_runtime_sha256",
+        "manifest_sha256",
+        "original_roles",
+    ] {
+        let mut wrong = selection.clone();
+        wrong[key] = json!("changed");
+        assert!(
+            r1_runtime_roles(&original, &wrong, "original", "manifest", &run_id, "config").is_err()
+        );
+    }
+    let mut extra = selection.clone();
+    extra["replacement_roles"]["helper"] = replacements["wallet"].clone();
+    assert!(
+        r1_runtime_roles(&original, &extra, "original", "manifest", &run_id, "config").is_err()
+    );
+    let mut corrupt = selection.clone();
+    corrupt["replacement_roles"]["wallet"]["sha256_hex"] = json!(hex::encode([0; 32]));
+    assert!(
+        r1_runtime_roles(
+            &original, &corrupt, "original", "manifest", &run_id, "config"
+        )
+        .is_err()
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(test)]

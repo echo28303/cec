@@ -108,6 +108,29 @@ def retained_clock():
     return previous
 
 
+def _validate_r1_clock(origin, previous, funding_origin, now):
+    need(origin == {'unix_seconds': 1793238372, 'source': 'actual system UTC seconds'}
+         and funding_origin == 1793238391 and type(previous) is type(now) is int
+         and 1793239040 <= previous <= now < origin['unix_seconds']+604800-1,
+         'R1_RETAINED_CLOCK_OR_ORIGINAL_FUNDING_HORIZON')
+    # Preserve the initial service-origin interval, which ends nineteen seconds
+    # before the actual original funding interval. Signed service checks remain
+    # separate in the maintained provider/owner paths.
+    return previous, origin['unix_seconds']+604800-1
+
+
+def retained_r1_clock():
+    need(ROOT == CANONICAL_CHECKOUT/'.local/CEC-DPoS/S04-I5/run-r1-01'
+         and all(retained_sha(ROOT/name) == _R1_POSTFENCE_HASHES[name]
+                 for name in ('service-origin.json', 'clock', 'funding-origin')),
+         'R1_ORIGINAL_CLOCK_BINDINGS')
+    need((ROOT/'clock').stat().st_size == (ROOT/'funding-origin').stat().st_size == 8
+         and not os.path.lexists(ROOT/'clock-next'), 'R1_NO_UNCERTAIN_CLOCK_UPDATE')
+    return _validate_r1_clock(read_json(ROOT/'service-origin.json'),
+        int.from_bytes((ROOT/'clock').read_bytes(), 'big'),
+        int.from_bytes((ROOT/'funding-origin').read_bytes(), 'big'), int(time.time()))
+
+
 def credential_bytes(path):
     path = Path(path); info = path.lstat()
     need(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode) and not path.is_symlink()
@@ -397,7 +420,7 @@ class Journey:
         save(path, {'height': height, 'owner': owner, 'restored': restored,
                     'request': request, 'payout_nullifier': payout, 'transaction': transaction,
                     'receive': owner == 1 or stage == 'contacts'})
-        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target], 7200 if stage in ('restore', 'resume-restore', 'resume-restore-02', 'resume-restore-03', 'resume-restore-04') else 2400)
+        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target], 7200 if stage in ('restore', 'resume-restore', 'resume-restore-02', 'resume-restore-03', 'resume-restore-04', 'resume-restore-r1') else 2400)
         return read_json(target), target
 
     def owner(self, config, command):
@@ -426,8 +449,12 @@ class Journey:
             result = self.owner(config, {'op': 'confirm', 'plan': planned['plan']})
         return {'planned': planned, 'transaction': transaction, 'height': height, 'confirmed': result}
 
-    def clock(self, *, resume=False):
-        if resume:
+    def clock(self, *, resume=False, r1=False):
+        need(not r1 or resume, 'R1_RETAINS_EXISTING_CLOCK_ONLY')
+        funding_deadline = 1793209284+604800-1
+        if r1:
+            origin, funding_deadline = retained_r1_clock()
+        elif resume:
             origin = retained_clock()
         else:
             origin = int(time.time())
@@ -437,7 +464,7 @@ class Journey:
             now = int(time.time())
             need(now >= previous, 'REAL_CLOCK_REWIND')
             if resume:
-                need(now < 1793209284+604800-1, 'ORIGINAL_SERVICE_FUNDING_EXPIRED')
+                need(now < funding_deadline, 'ORIGINAL_SERVICE_FUNDING_EXPIRED')
             temporary = ROOT/'clock-next'
             put(temporary, now.to_bytes(8, 'big'))
             os.replace(temporary, ROOT/'clock')
@@ -471,7 +498,7 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02')), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor')), 'EXACT_PROVIDER_CAPTURE_LABEL')
         label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
@@ -819,7 +846,7 @@ class Journey:
         return result
 
     def finish_after_request(self, adoption, request, request_id, snapshot, effective, offline, *, restore_stage='restore'):
-        need(restore_stage in ('restore', 'resume-restore', 'resume-restore-02', 'resume-restore-03', 'resume-restore-04'), 'EXACT_ORIGINAL_RESTORE_STAGE')
+        need(restore_stage in ('restore', 'resume-restore', 'resume-restore-02', 'resume-restore-03', 'resume-restore-04', 'resume-restore-r1'), 'EXACT_ORIGINAL_RESTORE_STAGE')
         self.phase(restore_stage, output=ROOT/'restore-result.json')
         _, restored_config = self.phase('config', restored=True)
         self.owner(restored_config, {'op': 'sync', 'height': self.current()})
@@ -1049,6 +1076,151 @@ def continue_r1_preprovision(args):
         raise
     finally:
         stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-r1-preprovision-01.json')
+
+
+_R1_POSTFENCE_HASHES = {
+    'service-origin.json': 'a7d57fbebf0a5f5ce8696221d6e0cdf4efc5cec98011e8065d632827815e69c5',
+    'clock': 'b457da7ea4e48f165fa0f05cead5dfe67496c438ea579ac403f778edcf5db259',
+    'funding-origin': 'ba80c3f4c1cc0505b51d73b7a0b8b8e4ddf705b74f0efcd5d3fd48583911b4df',
+    'runtime.json': 'a13e3111b3ffc75e9f5a78a4ae6cecd8ad30b782a64427cd02221a83dcbbaaec',
+    'execution-outcome-r1-preprovision-01.json': 'b0038b2f32197fa12fa62e1c8f5f2fc931f0daf6eef0a35279bf22a11e432a90',
+    'native/manifest.json': 'e6dc4053b353cff8c7d5c843882eab108b66ee7e1f1dab5af1079c0795564656',
+    'native/processes.json': '82d75cc567017c77863b406eb30dbbc319703732101a1a6c45ccfc9b948ac8d5',
+    'native/native-signing-guards/v000.json': '7a37e1990f2c9aba6779f2b827b16ff5dce82d66c5285ef94012cb3fc9bd68bc',
+    'captures/018-owner-restore/stderr': '7e2e23734ef4ada5c0f662a78ec4483e18e3bd38d6b034f4fd2686cf999ff8f0',
+    'captures/018-owner-restore/process.json': 'b93ee2bb5c573a7628de08e7f5ae612473dc8cf0efbfebba3c5300b47de9e76d',
+    'captures/providers/stderr': '0df225558f30b119c7939122577f836c3cc101f94da63e0aedb36577b7b6126c',
+    'original-owner-offline.json': '7e8f4f762a4e4e85c6354e78c0b95486525e02eef4496aa02f623c92cac51444',
+    'original-public-bindings': '32f8d61c17f3df211bf998977cd6e10f380a488b468d1bbdbd2dd50a7ea4ddde',
+    'recovery/r/same-pair-fence': 'df0baf386e85c9f89d36927c0c877d70b01e01b2bdf05d33128a48524c9ba1a5',
+    'recovery/r/writer-context': '550245af21c33d6024516aee2442c95c4c74a124b64fdfeb92d40be391a2546e',
+    'recovery/r/restored/keyring/current-head': '9b7c1d8ecbdd46709f26f1f0a045b252aa4e81be782546f539f9e73643b992e2',
+    'recovery/r/restored/keyring/pndr-restore-incomplete': '3f1530ce23ba3504eadc2291d9d52008d3450786bd98a5b07d1f8b8fd0d5888b',
+    'recovery/r/restored/keyring/pndr-prepared-history-9b7c1d8ecbdd46709f26f1f0a045b252aa4e81be782546f539f9e73643b992e2': '8769226641c07b00c6e06881968c4d38a764301f477dce6c24399bade921fa80',
+    'r/send/native-15/native-binding': 'd8b3b9cf1a1a1c8c9bd89ceea0d75037e626aa93689263b5c74e8ebcc5d8dbc3',
+    'r/send/native-15/archive': '90908d5214de09d047d360dea46500ebbc2a52e8ad74be8207c9ef4dd12f57ba',
+    'r/send/native-15/descriptor': '9dd6338825e8bb4bfde7fd9341d44e519585c5023174afa72a9b48e9f3cf72e5',
+}
+_R1_PENDING_NAMES = {'archive', 'capsule', 'descriptor', 'native-binding', 'parent-committed',
+    'restored-archive', 'restored-descriptor', 'stream', 'writer-0', 'writer-1'} | {
+    f'owner-{role}.{suffix}' for role in (2, 3) for suffix in ('exit', 'request', 'stderr', 'stdout')}
+
+
+def _validate_r1_postfence_shape(capture_labels, pending_names, absent):
+    expected = {'providers'} | {f'{n:03}-{label}' for n, label in enumerate((
+        'identities', 'compiled-profile', 'initialize', 'r1-preprovision-completion', 'owner-create',
+        'owner-protect', 'owner-contacts', 'owner-config', 'claim-adopt', 'claim-prove', 'claim-submit',
+        'claim-sync', 'claim-confirm', 'claim-request', 'claim-prove', 'claim-submit', 'owner-inventory',
+        'owner-restore'), 1)}
+    need(capture_labels == expected and pending_names == _R1_PENDING_NAMES and all(absent),
+         'EXACT_R1_POST_FENCE_FAILURE_ONLY')
+
+
+def prepare_r1_successor(args):
+    """Read-only admission of this one stopped pending publication and two roles."""
+    need(CHECKOUT == CANONICAL_CHECKOUT and ROOT.name == 'run-r1-01'
+         and args.artifact_build == 'ccacafbf676fa3d1e16d012fb960c1d5f5d20b21d80c6ad7182bc854621ecc6c'
+         and args.worker_build == '987db8bf15bbea4a050cc72e88e49c845fb33d2933d923925f4ee48fb6a9fa80'
+         and args.window_scale_seconds == 60 and args.successor_build is not None,
+         'EXACT_R1_SUCCESSOR_CONTINUATION')
+    need(all(retained_sha(ROOT/name) == digest for name, digest in _R1_POSTFENCE_HASHES.items()),
+         'R1_POST_FENCE_RETAINED_BYTES')
+    retained_clock_seconds, funding_deadline = retained_r1_clock()
+    _validate_r1_postfence_shape(
+        {p.name for p in (ROOT/'captures').iterdir() if p.is_dir()},
+        {p.name for p in (ROOT/'r/send/native-15').iterdir()},
+        [not os.path.lexists(ROOT/name) for name in ('w/r', 'result.json', 'restore-result.json',
+            'r1-successor-selection.json', 'r1-successor-continuation.json', 'recovery/r/restore-complete',
+            'recovery/kit-check-r1-successor', 'execution-outcome-r1-successor-01.json')])
+    need(read_json(ROOT/'captures/018-owner-restore/result.json') == {'exit_code': 1}, 'R1_CAPTURE018_RETAINED_FAIL')
+    parent = (ROOT/'r/send/native-15/parent-committed').read_bytes()
+    need(parent == (ROOT/'recovery/r/same-pair-fence').read_bytes(), 'R1_EXACT_RETAINED_FENCE_PARENT')
+    outcome = read_json(ROOT/'execution-outcome-r1-preprovision-01.json')
+    need(outcome['native_stop']['status'] == 'STOPPED' and outcome['cleanup_errors'] == []
+         and outcome['real_clock_error'] is None and all(p['exit_code'] == 0 for p in outcome['owned_children']),
+         'R1_ALL_OWNED_SERVICES_STOPPED')
+    consumed = read_json(R1_CONSUMED)
+    need(consumed['fixture_root'] == str(ROOT) and consumed['source_revision'] == 'f868184c7e9165e050f567578312d5bf85bf6907',
+         'R1_ORIGINAL_FIXTURE_RETAINED')
+    store = artifact_module().Store(create=False)
+    _, build = store.select(args.successor_build)
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=CHECKOUT, text=True).strip()
+    tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=CHECKOUT, text=True).strip()
+    need(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=CHECKOUT)
+         and set(build['roles']) == {'provider', 'wallet'}
+         and build['provenance'].get('schema') == 'cec-dpos-i5-r1-successor-build-v1'
+         and build['provenance'].get('source_revision') == revision
+         and build['provenance'].get('source_tree') == tree
+         and build['provenance'].get('source_dirty') is False
+         and build['provenance'].get('original_runtime') == args.artifact_build
+         and build['provenance'].get('original_workers') == args.worker_build
+         and build['provenance'].get('focused_checks') == 'PASS'
+         and build['provenance'].get('bounded_review') == 'PASS', 'R1_REVIEWED_COMMITTED_CORRECTIVE_ROLES')
+    original = read_json(ROOT/'runtime.json')['roles']
+    replacements = {name: {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+                    for name, row in build['roles'].items()}
+    need(all(replacements[name] != original[name] for name in replacements), 'R1_ONLY_CORRECTIVE_ROLES')
+    lab = load_lab()
+    frozen = lab._load_dpos_i5_frozen_module('cec_dpos_i5_r1_successor_original_lab',
+        ROOT/'native/bin/cec-lab-driver.py', 'a4af3d635b4a27f0ae2bed9c3e7129641cf476316f3d65729cded8127c2aef5c')
+    run = frozen.Run(ROOT/'native')
+    processes = run.processes()
+    need(run.manifest['run_id'] == 'c722be6738b24f25ab61583bb9d8d6f1'
+         and all(not run.check_process(record) for record in processes), 'R1_IDENTICAL_STOPPED_NATIVE_CONTEXT')
+    refs = artifact_module().process_references(ROOT, [])
+    need(not refs['active_pids'], 'R1_OWNED_PREFIX_MUST_BE_STOPPED')
+    selection = {'schema': 'cec-dpos-i5-r1-successor-selection-v1', 'run_id': run.manifest['run_id'],
+        'original_runtime_sha256': retained_sha(ROOT/'runtime.json'), 'manifest_sha256': run.manifest_hash,
+        'original_roles': original, 'replacement_roles': replacements,
+        'source_revision': revision, 'source_tree': tree, 'artifact_build': args.successor_build,
+        'prior_outcome_sha256': retained_sha(ROOT/'execution-outcome-r1-preprovision-01.json'),
+        'helper_sha256': retained_sha(CHECKOUT/'scripts/dpos-i5.py'),
+        'original_clock_origin_sha256': _R1_POSTFENCE_HASHES['service-origin.json'],
+        'retained_clock_sha256': _R1_POSTFENCE_HASHES['clock'],
+        'retained_clock_seconds': retained_clock_seconds, 'original_funding_deadline': funding_deadline}
+    return selection, frozen, run
+
+
+def continue_r1_successor(args):
+    selection, frozen, run = prepare_r1_successor(args)
+    capture = Capture(); capture.ordinal = 18
+    journey = None; success = False; error = None
+    # Exclusive append-only records precede any service launch. The failed WAL
+    # and capture018 are never removed, selected afresh, or copied from the loss.
+    with (ROOT/'r1-successor-completion.lock').open('xb') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        save(ROOT/'r1-successor-selection.json', selection)
+        save(ROOT/'r1-successor-continuation.json', {'schema': 'cec-dpos-i5-r1-same-publication-continuation-v1',
+            'run_id': selection['run_id'], 'selection_sha256': retained_sha(ROOT/'r1-successor-selection.json'),
+            'original_fixture_consumption_sha256': retained_sha(R1_CONSUMED), 'created_unix_seconds': int(time.time())})
+        try:
+            roles = {**selection['original_roles'], **selection['replacement_roles']}
+            run.enforce_workload_envelope()
+            journey = Journey(capture, frozen, run, roles); journey.counter = 14
+            run.start(); journey.until(journey.height, lambda height: height >= 258, 'RETAINED_POST_EXIT_NATIVE_HISTORY')
+            journey.clock(resume=True, r1=True); journey.providers(resume=True, label='providers-r1-successor')
+            adoption = {'planned': read_json(ROOT/'captures/009-claim-adopt/stdout'),
+                'transaction': read_json(ROOT/'captures/010-claim-prove/stdout')['transaction'],
+                'confirmed': read_json(ROOT/'captures/013-claim-confirm/stdout')}
+            adoption['height'] = adoption['confirmed']['height']
+            tx = read_json(ROOT/'captures/015-claim-prove/stdout')['transaction']
+            observed = journey.until(lambda: journey.api('get_payment_status', tx_id_hex=tx),
+                lambda row: row.get('status') == 'CHECKPOINTED', 'RETAINED_ORIGINAL_REQUEST_INCLUSION_HINT')
+            request = {'planned': read_json(ROOT/'captures/014-claim-request/stdout'),
+                'transaction': tx, 'height': observed['checkpoint_height'], 'confirmed': None}
+            plan = read_json(ROOT/'prospective-plan.json')['native']; initial, epoch = plan['initial_height'], plan['epoch_blocks']
+            snapshot = ((request['height']-initial+1+epoch-1)//epoch)*epoch+initial-1
+            offline = read_json(ROOT/'original-owner-offline.json')
+            need(snapshot+2 == offline['scheduled_effective_height'], 'UNCHANGED_ORIGINAL_EXIT_SCHEDULE')
+            outcome = journey.finish_after_request(adoption, request, request['planned']['inputs'][0], snapshot,
+                snapshot+2, offline, restore_stage='resume-restore-r1')
+            save(ROOT/'result.json', outcome); success = True
+            return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+        except BaseException as caught:
+            error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+            raise
+        finally:
+            stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-r1-successor-01.json')
 
 
 def retained_runtime_roles(args):
@@ -2331,9 +2503,10 @@ def continue_original_history02(args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
+    parser.add_argument('--successor-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
     parser.add_argument('--window-scale-seconds', type=int, default=60,
                         help='prospective exact 5:6:7 ratio; default 300/360/420 actual seconds')
@@ -2341,12 +2514,14 @@ def main():
     if args.action == 'plan':
         result = journey_plan(args.window_scale_seconds)
     else:
-        need(args.action in ('run', 'preflight', 'resume-r1-preprovision'), 'R1_OLD_CONTINUATIONS_DISABLED')
+        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor'), 'R1_OLD_CONTINUATIONS_DISABLED')
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)
         elif args.action == 'resume-r1-preprovision':
             result = continue_r1_preprovision(args)
+        elif args.action == 'resume-r1-successor':
+            result = continue_r1_successor(args)
         elif args.action == 'resume-initialization':
             result = continue_bound_initialization(args)
         elif args.action == 'resume-node-admission':

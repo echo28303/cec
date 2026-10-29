@@ -99,6 +99,39 @@ class PlanTests(unittest.TestCase):
                      and isinstance(node.value, str) and '/CEC-DPoS/S04-I5/' in node.value}
             self.assertEqual(paths, {'.local/CEC-DPoS/S04-I5/run-r1-01/native'})
 
+    def test_r1_postfence_continuation_refuses_later_or_uncertain_publication(self):
+        labels = {'providers'} | {f'{n:03}-{label}' for n, label in enumerate((
+            'identities', 'compiled-profile', 'initialize', 'r1-preprovision-completion', 'owner-create',
+            'owner-protect', 'owner-contacts', 'owner-config', 'claim-adopt', 'claim-prove', 'claim-submit',
+            'claim-sync', 'claim-confirm', 'claim-request', 'claim-prove', 'claim-submit', 'owner-inventory',
+            'owner-restore'), 1)}
+        pending = driver._R1_PENDING_NAMES
+        driver._validate_r1_postfence_shape(labels, pending, [True]*8)
+        for changed in (labels | {'019-owner-resume-restore-r1'}, labels-{'018-owner-restore'}):
+            with self.assertRaises(driver.Refused):
+                driver._validate_r1_postfence_shape(changed, pending, [True]*8)
+        for changed in (pending | {'statement'}, pending | {'committed'}, pending | {'request-0-00'}, pending-{'writer-1'}):
+            with self.assertRaises(driver.Refused):
+                driver._validate_r1_postfence_shape(labels, changed, [True]*8)
+        with self.assertRaises(driver.Refused):
+            driver._validate_r1_postfence_shape(labels, pending, [True, False])
+
+    def test_r1_clock_keeps_its_original_interval_and_refuses_rewind_or_expiry(self):
+        origin = {'unix_seconds': 1793238372, 'source': 'actual system UTC seconds'}
+        previous, end = driver._validate_r1_clock(origin, 1793239040, 1793238391, 1793239041)
+        self.assertEqual(previous, 1793239040)
+        self.assertEqual(end, origin['unix_seconds']+604800-1)
+        self.assertLess(end, 1793238391+604800)
+        for old, now in [(1793239039, 1793239041), (1793239040, 1793239039),
+                         (1793239040, end), (1793239040, end+1)]:
+            with self.assertRaises(driver.Refused):
+                driver._validate_r1_clock(origin, old, 1793238391, now)
+        for changed in ({**origin, 'unix_seconds': 1793209284}, {**origin, 'source': 'reset'}):
+            with self.assertRaises(driver.Refused):
+                driver._validate_r1_clock(changed, 1793239040, 1793238391, 1793239041)
+        with self.assertRaises(driver.Refused):
+            driver._validate_r1_clock(origin, 1793239040, 1793238392, 1793239041)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1306,22 +1306,27 @@ fn checked_committed_replay(
 
 fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     if capacity == w::Capacity::DposI5LocalV1 {
-        return false;
+        return work == Path::new(l::PRIVATE_DPOS_I5).join("r/send");
     }
     s26::j6(work)
         || (capacity == w::Capacity::S28LocalV1
             && l::current_local_root(work).is_some_and(|root| {
                 (s30::is_root(&root)
-                    && ["recovery/q/send", "recovery/r/send"].iter()
+                    && ["recovery/q/send", "recovery/r/send"]
+                        .iter()
                         .any(|name| work == root.join(name)))
                     || (root == Path::new(l::PRIVATE_S30)
-                        && ["recovery/q/arrangement-2/send", "recovery/r/arrangement-2/send"].iter()
-                            .any(|name| work == root.join(name)))
+                        && [
+                            "recovery/q/arrangement-2/send",
+                            "recovery/r/arrangement-2/send",
+                        ]
+                        .iter()
+                        .any(|name| work == root.join(name)))
             }))
 }
 
 /// A complete authenticated FENCE authorizes exactly its declared successor.
-/// Only the S26 or current S30 restored owner's service may use this parent;
+/// Only the S26, current S30 or exact current I5 restored service uses this parent;
 /// other retained paths keep their original signed-FENCE refusal behavior.
 pub(super) fn s26_successor_fence_matches(
     work: &Path,
@@ -1608,6 +1613,78 @@ mod successor_tests {
     }
 
     #[test]
+    fn authenticated_i5_successor_requires_exact_service_epoch_grants_and_head() {
+        let (pair, statement, raw) = signed_fence_for_capacity(w::Capacity::DposI5LocalV1);
+        let proof =
+            w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
+                .unwrap();
+        let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
+        let parent = statement.native.head;
+        let writers = [
+            (2, statement.next_session, statement.next_grants[0]),
+            (2, statement.next_session, statement.next_grants[1]),
+        ];
+        assert!(s26_successor_fence_matches(&work, &proof, parent, writers));
+        for domain in 0..2 {
+            for generation in [statement.generation, 3] {
+                let mut wrong = writers;
+                wrong[domain].0 = generation;
+                assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+            }
+            let mut wrong = writers;
+            wrong[domain].1 = statement.session;
+            assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+            wrong = writers;
+            wrong[domain].2 = statement.next_grants[1 - domain];
+            assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+        }
+        assert!(!s26_successor_fence_matches(
+            &work, &proof, [99; 32], writers
+        ));
+        for name in ["p/send", "q/send", "recovery/r/send", "r/recv"] {
+            assert!(!s26_successor_fence_matches(
+                &Path::new(l::PRIVATE_DPOS_I5).join(name),
+                &proof,
+                parent,
+                writers
+            ));
+        }
+        assert!(!s26_successor_fence_matches(
+            &Path::new(l::PRIVATE_DPOS_I5)
+                .parent()
+                .unwrap()
+                .join("run-01/r/send"),
+            &proof,
+            parent,
+            writers
+        ));
+        for index in 0..5 {
+            let mut tampered = raw.clone();
+            tampered[index][100] ^= 1;
+            assert!(
+                w::Committed::verify(
+                    &pair,
+                    statement.clone(),
+                    tampered.each_ref().map(Vec::as_slice)
+                )
+                .is_err()
+            );
+        }
+        let mut foreign = pair.clone();
+        foreign.original[0] ^= 1;
+        assert!(
+            w::Committed::verify(
+                &foreign,
+                statement.clone(),
+                raw.each_ref().map(Vec::as_slice)
+            )
+            .is_err()
+        );
+        assert!(!successor_fence_work(&work, w::Capacity::S28LocalV1));
+        assert!(!successor_fence_work(&work, w::Capacity::S18LabV1));
+    }
+
+    #[test]
     fn authenticated_s30_successor_requires_restored_path_and_exact_writer() {
         let (pair, statement, raw) = signed_fence_for_capacity(w::Capacity::S28LocalV1);
         let proof =
@@ -1730,12 +1807,14 @@ mod successor_tests {
         let (pair, statement, raw) = signed_fence();
         let mut changed = raw.clone();
         changed[4].pop();
-        assert!(w::Committed::verify(
-            &pair,
-            statement.clone(),
-            changed.each_ref().map(Vec::as_slice)
-        )
-        .is_err());
+        assert!(
+            w::Committed::verify(
+                &pair,
+                statement.clone(),
+                changed.each_ref().map(Vec::as_slice)
+            )
+            .is_err()
+        );
         let mut changed = statement.clone();
         changed.native.head = [99; 32];
         changed.native.parent = changed.native.head;
@@ -1854,8 +1933,8 @@ mod tests {
 
     #[test]
     #[ignore = "explicit fresh S19 owner-private component directory required"]
-    fn interrupted_upload_recovers_signed_receipts_after_provider_reopen_without_recharge(
-    ) -> Result<()> {
+    fn interrupted_upload_recovers_signed_receipts_after_provider_reopen_without_recharge()
+    -> Result<()> {
         let parent =
             PathBuf::from(std::env::var_os("CEC_PNDR_S19_PRIVATE_DIR").ok_or(Error::Denied)?);
         l::need(l::is_s19_path(&parent))?;
