@@ -10,7 +10,7 @@ use crate::{
     pndr_recovery_kit::{
         ArchiveWorkerPin, KitCheckRequest, KitTrust, RecoveryFactor, TransportMode,
     },
-    runtime_client::{ClientError, RuntimeClient},
+    runtime_client::{ClientError, RetainedCommand, RuntimeClient},
 };
 use cec_abci::genesis::ApplicationGenesis;
 use serde::{Deserialize, Serialize};
@@ -1594,22 +1594,162 @@ impl Journey {
             save(&self.root.join("onward-intent.json"),&json!({"command":command_id,"local_request_id":retained.local_request_id(),"request_sha256":retained.request_sha256_hex(),"exact_input_nullifier":hex::encode(nf),"fee":7,"recipient_amount":100}))?;
             ck(client.deliver_once(&retained),"I5_ONWARD_RELEASE")?;
             let end=Instant::now()+Duration::from_secs(1800);
-            loop {need(!actor.is_finished() && Instant::now()<end,"I5_ONWARD_OBSERVATION_DEADLINE")?;
-                if let Ok(reply)=client.query_original(&retained) {if let Some(Response::Operation {operation})=reply.contact_payment {
-                    need(operation.legs==legs && operation.fee==Some(7),"I5_ONWARD_OPERATION_BINDING")?;
-                    if let Some(tx)=operation.transaction_id_hex {
-                        let address=ck(self.manifest["validators"][0]["api_address"].as_str().ok_or("I5_API")?.parse(),"I5_API")?;
+            self.observe_onward(client,actor,&retained,nf,&legs,end,false)
+        })
+    }
+    fn observe_onward(
+        &self,
+        client: &RuntimeClient,
+        actor: &OwnerRuntimeHandle,
+        retained: &RetainedCommand,
+        nf: [u8; 32],
+        legs: &[PaymentLeg],
+        end: Instant,
+        stop_on_invalid_binding: bool,
+    ) -> Check<Value> {
+        let command_id = retained.command_id().ok_or("I5_ONWARD_COMMAND")?;
+        loop {
+            need(
+                !actor.is_finished() && Instant::now() < end,
+                "I5_ONWARD_OBSERVATION_DEADLINE",
+            )?;
+            let reply = match client.query_original(retained) {
+                Ok(reply) => Some(reply),
+                Err(
+                    ClientError::Context
+                    | ClientError::Invalid
+                    | ClientError::PrivatePath
+                    | ClientError::PrivateFile
+                    | ClientError::Io,
+                ) if stop_on_invalid_binding => return Err("I5_ONWARD_ORIGINAL_BINDING"),
+                Err(_) => None,
+            };
+            if let Some(reply) = reply {
+                if let Some(Response::Operation { operation }) = reply.contact_payment {
+                    need(
+                        operation.legs.as_slice() == legs && operation.fee == Some(7),
+                        "I5_ONWARD_OPERATION_BINDING",
+                    )?;
+                    if let Some(tx) = operation.transaction_id_hex {
+                        let address = ck(
+                            self.manifest["validators"][0]["api_address"]
+                                .as_str()
+                                .ok_or("I5_API")?
+                                .parse(),
+                            "I5_API",
+                        )?;
                         // A retained candidate already has a transaction ID. Keep
                         // its actor alive through protection and actual dispatch.
                         // This node response is a wake-up hint; the following
                         // signed replay establishes financial inclusion.
-                        if let Ok(reply)=cec_api::http::post_blocking(address,&cec_api::Request::GetPaymentStatus {tx_id_hex:tx.clone()},65536,Duration::from_secs(3)) {
-                            if reply.into_result().is_ok_and(|data|data["status"]=="CHECKPOINTED") {
-                                return Ok(json!({"transaction":tx,"command":command_id,"exact_input_nullifier":hex::encode(nf),"scope":"node_hint_authenticated_receipt_follows"}));
+                        if let Ok(reply) = cec_api::http::post_blocking(
+                            address,
+                            &cec_api::Request::GetPaymentStatus {
+                                tx_id_hex: tx.clone(),
+                            },
+                            65536,
+                            Duration::from_secs(3),
+                        ) {
+                            if reply
+                                .into_result()
+                                .is_ok_and(|data| data["status"] == "CHECKPOINTED")
+                            {
+                                return Ok(
+                                    json!({"transaction":tx,"command":command_id,"exact_input_nullifier":hex::encode(nf),"scope":"node_hint_authenticated_receipt_follows"}),
+                                );
                             }
                         }
-                    }}}
-                std::thread::sleep(Duration::from_millis(250));}
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    fn continue_onward(&self, input: &Input) -> Check<Value> {
+        need(
+            input.owner == 2 && input.restored && (1452..=4096).contains(&input.height),
+            "I5_ONWARD_CONTINUE_CONTEXT",
+        )?;
+        let original: Input = read(&self.root.join("captures/journey-input-036.json"))?;
+        need(
+            original.height == 1231
+                && original.owner == input.owner
+                && original.restored == input.restored
+                && original.payout_nullifier == input.payout_nullifier
+                && original.request == input.request
+                && original.transaction == input.transaction
+                && original.receive == input.receive,
+            "I5_ONWARD_ORIGINAL_CONTEXT",
+        )?;
+        let nf = id(original
+            .payout_nullifier
+            .as_deref()
+            .ok_or("I5_REDEEMED_NOTE_REQUIRED")?)?;
+        let saved: Value = read(&self.root.join("onward-intent.json"))?;
+        let command = saved["command"]
+            .as_str()
+            .ok_or("I5_ONWARD_ORIGINAL_COMMAND")?;
+        let request_sha = saved["request_sha256"]
+            .as_str()
+            .ok_or("I5_ONWARD_ORIGINAL_REQUEST")?;
+        need(
+            crate::pndr_api::hex_id(command, 32)
+                && saved["local_request_id"] == command
+                && saved["exact_input_nullifier"] == hex::encode(nf)
+                && saved["fee"] == 7
+                && saved["recipient_amount"] == 100,
+            "I5_ONWARD_ORIGINAL_INTENT",
+        )?;
+        let clientdir = self.root.join("recovery/r/client");
+        let socket = self.root.join("owner-2.sock");
+        let context = ck(
+            setup::read(&clientdir.join("context.json"), 4096),
+            "I5_ONWARD_ORIGINAL_CLIENT",
+        )?;
+        need(
+            context.as_slice()
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clientdir),
+                    "I5_ONWARD_ORIGINAL_CLIENT",
+                )?
+                .as_slice(),
+            "I5_ONWARD_ORIGINAL_CLIENT",
+        )?;
+        // Reconnect metadata is not signing authority. The existing actor and
+        // ordinary Continue own current journal, lock, policy and dispatch checks.
+        // In particular, do not reopen/snapshot or Sync the stale original height.
+        self.actor(input, |client, actor| {
+            let retained = ck(client.load(command), "I5_ONWARD_ORIGINAL_RETAINED")?;
+            need(
+                retained.command_id() == Some(command)
+                    && retained.local_request_id() == command
+                    && retained.request_sha256_hex() == request_sha,
+                "I5_ONWARD_ORIGINAL_REQUEST",
+            )?;
+            let legs = vec![PaymentLeg {
+                root_hex: self.card(1, false)?.0,
+                asset_hex: hex::encode(cec_nam::note::NATIVE),
+                amount: 100,
+            }];
+            // One absolute observation end includes the one Continue. Its API
+            // validates the original attempted receipt before any IPC; neither
+            // this call nor subsequent queries replace the request or receipt.
+            let end = Instant::now() + Duration::from_secs(1800);
+            match client.continue_original_contact_payment(&retained) {
+                Ok(_)
+                | Err(
+                    ClientError::UnknownQueryOriginal
+                    | ClientError::Deferred
+                    | ClientError::RuntimeRefused,
+                ) => {}
+                Err(error) => {
+                    eprintln!("DPOS_I5_CONTINUE class={error}");
+                    return Err("I5_ONWARD_CONTINUE_BINDING");
+                }
+            }
+            // A missing/deferred/refused reply can follow admission. Keep the
+            // actor alive and query only this original ID; never Continue again.
+            self.observe_onward(client, actor, &retained, nf, &legs, end, true)
         })
     }
     fn receive(&self, input: &Input) -> Check<Value> {
@@ -1658,6 +1798,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             "check-onward-preparation" => run.check_onward_preparation(&input),
             "check-onward-capacity" => run.check_onward_capacity(&input),
             "send" => run.send(&input),
+            "continue-onward" => run.continue_onward(&input),
             "receive" => run.receive(&input),
             _ => Err("I5_PHASE_STAGE"),
         }?;

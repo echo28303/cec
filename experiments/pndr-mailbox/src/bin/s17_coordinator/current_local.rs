@@ -805,6 +805,26 @@ fn checked_stages(
         .chain(recipient.map(|prefix| (&driver.recipient.work, prefix)));
     for (work, prefix) in scopes {
         let mut count = 0;
+        // An installed successor requires its complete retained binding even
+        // when every recovery filename has disappeared since startup.
+        let successor = work == &driver.sender.work
+            && driver.sender.services.iter().any(|service| {
+                service.writer.as_ref().is_some_and(|writer| {
+                    *writer.fields()
+                        != cap_fields(
+                            &service.enrollment,
+                            j::WRITER,
+                            service.enrollment.lane.writer_generation,
+                            service.enrollment.lane.writer_session,
+                            service.enrollment.lane.writer_grant,
+                        )
+                })
+            });
+        let mut recovered = if successor {
+            Some(s19::checked_i5_recovered_entries(driver, prefix, domain)?)
+        } else {
+            None
+        };
         for entry in std::fs::read_dir(work).map_err(|_| Error::StorageUnavailable)? {
             count += 1;
             l::need(
@@ -820,6 +840,21 @@ fn checked_stages(
                 .file_name()
                 .into_string()
                 .map_err(|_| Error::Invalid)?;
+            if work == &driver.sender.work
+                && (name == "fence"
+                    || name.starts_with("recovered-writer-")
+                    || name.starts_with("writer-scope-"))
+            {
+                if recovered.is_none() {
+                    recovered = Some(s19::checked_i5_recovered_entries(driver, prefix, domain)?);
+                }
+                l::need(
+                    recovered
+                        .as_ref()
+                        .is_some_and(|names| names.contains(&name)),
+                )?;
+                continue;
+            }
             pndr_mailbox::private_root(&entry.path())?;
             if name == "admitted-delivery" && driver.active_route.is_some() {
                 multi_routes::check_command_directories(&entry.path())?;
