@@ -788,6 +788,11 @@ impl Journey {
                 report.proof_jobs_started,
                 report.network_jobs_started
             );
+        } else {
+            eprintln!(
+                "DPOS_I5_ACTOR stage=STOP proof_jobs={} network_jobs={}",
+                report.proof_jobs_started, report.network_jobs_started
+            );
         }
         need(report.terminal_error.is_none(), "I5_OWNER_TERMINAL")?;
         result
@@ -1057,6 +1062,45 @@ impl Journey {
             &before["funding_metadata"],
         )
     }
+    fn check_onward_quote(&self, input: &Input) -> Check<Value> {
+        need(input.height == 1231, "I5_QUOTE_PROBE_HEIGHT")?;
+        let (_, before) = self.onward_funding(input, true)?;
+        need(
+            before["funding_metadata"]["active_ordinary"] == false
+                && before["funding_metadata"]["seed_only_guard"] == false
+                && before["funding_metadata"]["contradiction_guard"] == false,
+            "I5_QUOTE_PROBE_GUARDED_OR_ACTIVE",
+        )?;
+        self.actor(input, |client, _| {
+            let status_observed = match client.status_details() {
+                Ok(status) => {
+                    eprintln!(
+                        "DPOS_I5_QUOTE stage=STATUS observed=true verified_height={} private_scan_height={} pending_commands={} paused={} seed_only_guard={} contradiction_guard={}",
+                        status.verified_height, status.private_scan_height, status.pending_commands,
+                        status.paused, status.seed_only_guard, status.contradiction_guard
+                    );
+                    true
+                }
+                Err(error) => {
+                    eprintln!("DPOS_I5_QUOTE stage=STATUS observed=false class={error}");
+                    false
+                }
+            };
+            let command = Command::Quote {
+                legs: vec![PaymentLeg { root_hex: self.card(1, false)?.0,
+                    asset_hex: hex::encode(cec_nam::note::NATIVE), amount: 100 }],
+                fee: 7, memo: "I5 exact redeemed native note".into(), request_id: None,
+            };
+            let response = ck(client.contact_payment(command.clone()).inspect_err(|error| {
+                eprintln!("DPOS_I5_QUOTE class={error}");
+            }), "I5_ONWARD_QUOTE")?;
+            need(response.valid_for(&command), "I5_ONWARD_QUOTE_BINDING")?;
+            let Response::Quote { .. } = response else { return Err("I5_ONWARD_QUOTE_KIND") };
+            Ok(json!({"status":"ONWARD_QUOTE_CHECKED","height":input.height,
+                "status_observed":status_observed,"quote_calls":1,"new_commands":0,
+                "retained":false,"delivered":false}))
+        })
+    }
     fn send(&self, input: &Input) -> Check<Value> {
         let (nf, _) = self.onward_funding(input, false)?;
         self.actor(input,|client,actor| {
@@ -1131,6 +1175,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             "restore" => run.restore(),
             "status" => run.snapshot(&input, false),
             "check-onward-funding" => run.check_onward_funding(&input),
+            "check-onward-quote" => run.check_onward_quote(&input),
             "send" => run.send(&input),
             "receive" => run.receive(&input),
             _ => Err("I5_PHASE_STAGE"),
