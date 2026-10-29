@@ -76,6 +76,15 @@ have no conversion or fallback. The original software-kit container is unchanged
 it authenticates enrollment/factors/bootstrap trust, while its services supply
 the current complete archive. Retained old kits and archives are not upgraded.
 
+Metadata frames follow the current producer's canonical order: rooted private
+selection, public replay record, public descriptor, then public-source manifest.
+Each entry's identity and bound come from the selected head and validated replay
+record through the shared Joint metadata contract. A valid public replay record
+can exceed 1 MiB; the archive must use its existing record bound instead of a
+blanket 1 MiB metadata limit. This does not raise the whole-archive, source,
+profile, ciphertext or service quotas. Frame hashes, contexts, roots and full
+private/native audits remain required.
+
 Current source bounds are 48 MiB/block, 4 MiB/commit, 1 MiB/validator, 1 MiB
 manifest, at most 3*4096 source references, and 64 MiB total source bytes. The
 profile's existing lower native-height, archive, ciphertext, object-count and

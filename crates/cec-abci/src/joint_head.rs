@@ -447,6 +447,158 @@ pub fn validate_rooted_private_data(
     Ok(private)
 }
 
+/// The four current archive metadata roles, in the producer's canonical order.
+/// This describes bounded DATA only; it cannot create replay or writer authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveMetadataRole {
+    RootedPrivate,
+    ReplayRecord,
+    PublicDescriptor,
+    RecoveryManifest,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveMetadataFrame {
+    pub role: ArchiveMetadataRole,
+    pub sha256: Hash,
+    pub max_bytes: usize,
+}
+
+/// Incremental current-format DATA validation. Identify each frame before its
+/// body allocation; the record binds the later descriptor and manifest IDs.
+/// No caller assertions can select a different role's larger read allowance.
+pub struct ArchiveMetadataLayout {
+    selected: Vec<u8>,
+    head: Head,
+    record: Option<ReplayRecord>,
+    history: Option<crate::recovery_history::Manifest>,
+    next: usize,
+}
+impl ArchiveMetadataLayout {
+    pub const FRAMES: usize = 4;
+
+    pub fn new(selected: &[u8]) -> Result<Self> {
+        let head: Head = decode(
+            selected.strip_prefix(JOINT).ok_or(Error::Codec)?,
+            MAX_HEAD - JOINT.len(),
+        )?;
+        if head.version != 2 || head.private_kind != 2 {
+            return Err(Error::Codec);
+        }
+        if head.private_closure == [0; 32]
+            || head.public_record == [0; 32]
+            || head.private_closure == head.public_record
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            selected: selected.to_vec(),
+            head,
+            record: None,
+            history: None,
+            next: 0,
+        })
+    }
+
+    pub fn frame(&self, index: usize) -> Result<ArchiveMetadataFrame> {
+        let (role, sha256, max_bytes) = match index {
+            0 => (
+                ArchiveMetadataRole::RootedPrivate,
+                self.head.private_closure,
+                MAX_HEAD,
+            ),
+            1 => (
+                ArchiveMetadataRole::ReplayRecord,
+                self.head.public_record,
+                MAX_RECORD,
+            ),
+            2 => (
+                ArchiveMetadataRole::PublicDescriptor,
+                self.record.as_ref().ok_or(Error::Codec)?.closure,
+                MAX_DESCRIPTOR,
+            ),
+            3 => (
+                ArchiveMetadataRole::RecoveryManifest,
+                self.record.as_ref().ok_or(Error::Codec)?.public_history,
+                crate::recovery_history::MANIFEST_CAP,
+            ),
+            _ => return Err(Error::Codec),
+        };
+        Ok(ArchiveMetadataFrame {
+            role,
+            sha256,
+            max_bytes,
+        })
+    }
+
+    pub fn accept(&mut self, index: usize, id: Hash, bytes: &[u8]) -> Result<()> {
+        if index != self.next {
+            return Err(Error::Codec);
+        }
+        let frame = self.frame(index)?;
+        if id != frame.sha256 {
+            return Err(Error::Corrupt);
+        }
+        if bytes.is_empty() || bytes.len() > frame.max_bytes {
+            return Err(Error::Limit);
+        }
+        if hash(bytes) != id {
+            return Err(Error::Corrupt);
+        }
+        match frame.role {
+            ArchiveMetadataRole::RootedPrivate => {
+                validate_rooted_private_data(
+                    &self.selected,
+                    bytes,
+                    &self.head.context,
+                    self.head.wallet,
+                )?;
+            }
+            ArchiveMetadataRole::ReplayRecord => {
+                let record: ReplayRecord = decode(bytes, MAX_RECORD)?;
+                record.validate()?;
+                if record.context != self.head.context || record.wallet != self.head.wallet {
+                    return Err(Error::Foreign);
+                }
+                if record.public_kind != 2 {
+                    return Err(Error::Codec);
+                }
+                let ids = [
+                    self.head.private_closure,
+                    self.head.public_record,
+                    record.closure,
+                    record.public_history,
+                ];
+                if ids.iter().any(|id| *id == [0; 32])
+                    || ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id))
+                {
+                    return Err(Error::Corrupt);
+                }
+                self.record = Some(record);
+            }
+            ArchiveMetadataRole::PublicDescriptor => {
+                if bytes != self.record.as_ref().ok_or(Error::Codec)?.paged_descriptor {
+                    return Err(Error::Corrupt);
+                }
+            }
+            ArchiveMetadataRole::RecoveryManifest => {
+                self.history = Some(checked_history_manifest(
+                    self.record.as_ref().ok_or(Error::Codec)?,
+                    bytes,
+                )?);
+            }
+        }
+        self.next += 1;
+        Ok(())
+    }
+
+    pub fn history(&self) -> Result<&crate::recovery_history::Manifest> {
+        if self.next != Self::FRAMES {
+            return Err(Error::Codec);
+        }
+        self.history.as_ref().ok_or(Error::Codec)
+    }
+}
+
 /// Only the crate-private factory consuming actual CompletedReplay constructs
 /// this opaque candidate. It binds the verified previous protected record,
 /// previous height/app hash, all intermediate header previous-state linkages,
@@ -1140,6 +1292,11 @@ impl OpenedJointHead {
             Selected::Joint(head, record) => (head, record),
             _ => return Err(Error::InitializationRequired),
         };
+        if head.private_kind == 2 && record.public_kind == 2 {
+            let out = self.current_metadata_objects(&self.selected_bytes)?;
+            self.check_current()?;
+            return Ok(out);
+        }
         let private_limit = if head.private_kind == 2 {
             MAX_HEAD
         } else {
@@ -1167,6 +1324,18 @@ impl OpenedJointHead {
         }
         self.check_current()?;
         Ok(out)
+    }
+    fn current_metadata_objects(&self, selected: &[u8]) -> Result<Vec<(Hash, Vec<u8>)>> {
+        let mut layout = ArchiveMetadataLayout::new(selected)?;
+        let mut objects = Vec::with_capacity(ArchiveMetadataLayout::FRAMES);
+        for index in 0..ArchiveMetadataLayout::FRAMES {
+            let frame = layout.frame(index)?;
+            let bytes = self.read_object(frame.sha256, frame.max_bytes)?;
+            layout.accept(index, frame.sha256, &bytes)?;
+            objects.push((frame.sha256, bytes));
+        }
+        layout.history()?;
+        Ok(objects)
     }
     pub fn public_history_inventory(&self) -> Result<crate::recovery_history::Manifest> {
         self.check_current()?;
@@ -1245,45 +1414,9 @@ impl OpenedJointHead {
             Selected::Joint(head, _) if head.private_kind == 2 => head,
             _ => return Err(Error::InitializationRequired),
         };
-        let private_bytes = self.read_object(head.private_closure, MAX_HEAD)?;
-        let private: RootedPrivateSelection = decode(&private_bytes, MAX_HEAD)?;
-        if private.generation != head.generation
-            || private.source_selection_sha != head.previous_head
-            || private.wallet != head.wallet
-            || private.context != head.context
-            || private.manifest_cipher_len == 0
-            || private.manifest_cipher_len > MAX_OBJECT
-            || private.rooted_manifest_commitment == [0; 32]
-        {
-            return Err(Error::Corrupt);
-        }
-        let public_bytes = self.read_object(head.public_record, MAX_RECORD)?;
-        let record: ReplayRecord = decode(&public_bytes, MAX_RECORD)?;
-        record.validate()?;
-        if record.wallet != head.wallet || record.context != head.context {
-            return Err(Error::Foreign);
-        }
-        if record.public_kind != 2 {
-            return Err(Error::Codec);
-        }
-        let descriptor = self.read_object(record.closure, MAX_DESCRIPTOR)?;
-        if descriptor != record.paged_descriptor {
-            return Err(Error::Corrupt);
-        }
-        let history_bytes =
-            self.read_object(record.public_history, crate::recovery_history::MANIFEST_CAP)?;
-        checked_history_manifest(&record, &history_bytes)?;
-        let mut objects = Vec::with_capacity(4);
-        for item in [
-            (head.private_closure, private_bytes),
-            (head.public_record, public_bytes),
-            (record.closure, descriptor),
-            (record.public_history, history_bytes),
-        ] {
-            if !objects.iter().any(|(id, _)| *id == item.0) {
-                objects.push(item);
-            }
-        }
+        let objects = self.current_metadata_objects(&selected)?;
+        let private =
+            validate_rooted_private_data(&selected, &objects[0].1, &head.context, head.wallet)?;
         self.check_current()?;
         Ok((selected, private, objects))
     }
@@ -2170,31 +2303,36 @@ impl OpenedJointHead {
             archive_digest: [0; 32],
             archive_length: 0,
         };
-        let mut metadata = Vec::with_capacity(4);
-        let private_limit = if head.private_kind == 2 {
-            MAX_HEAD
+        let metadata = if head.private_kind == 2 && record.public_kind == 2 {
+            self.current_metadata_objects(&encoded)?
         } else {
-            MAX_CLOSURE
-        };
-        let public_limit = if record.public_kind == 2 {
-            MAX_DESCRIPTOR
-        } else {
-            MAX_CLOSURE
-        };
-        for (id, limit) in [
-            (head.private_closure, private_limit),
-            (head.public_record, MAX_RECORD),
-            (record.closure, public_limit),
-        ]
-        .into_iter()
-        .chain(
-            (record.public_kind == 2)
-                .then_some((record.public_history, crate::recovery_history::MANIFEST_CAP)),
-        ) {
-            if !metadata.iter().any(|(seen, _)| *seen == id) {
-                metadata.push((id, self.read_object(id, limit)?));
+            let mut metadata = Vec::with_capacity(4);
+            let private_limit = if head.private_kind == 2 {
+                MAX_HEAD
+            } else {
+                MAX_CLOSURE
+            };
+            let public_limit = if record.public_kind == 2 {
+                MAX_DESCRIPTOR
+            } else {
+                MAX_CLOSURE
+            };
+            for (id, limit) in [
+                (head.private_closure, private_limit),
+                (head.public_record, MAX_RECORD),
+                (record.closure, public_limit),
+            ]
+            .into_iter()
+            .chain(
+                (record.public_kind == 2)
+                    .then_some((record.public_history, crate::recovery_history::MANIFEST_CAP)),
+            ) {
+                if !metadata.iter().any(|(seen, _)| *seen == id) {
+                    metadata.push((id, self.read_object(id, limit)?));
+                }
             }
-        }
+            metadata
+        };
         let prepared = PreparedPublication {
             source: self.selected_hash,
             authority_epoch: match &self.publication {
@@ -3782,6 +3920,78 @@ mod tests {
         };
         opened.install(head, record).unwrap();
         opened
+    }
+    #[test]
+    fn typed_metadata_layout_binds_current_roles_and_rehashed_context_roots() {
+        let fixture = Fixture::new();
+        let opened = initialized_rooted_backup_fixture(&fixture);
+        let selected = opened.selected_head_bytes().unwrap();
+        let metadata = opened.selected_backup_objects().unwrap();
+        let before = retained_history_files(&opened);
+        let mut layout = ArchiveMetadataLayout::new(&selected).unwrap();
+        assert!(layout.frame(2).is_err());
+        assert!(layout.history().is_err());
+        assert!(layout.accept(1, metadata[1].0, &metadata[1].1).is_err());
+        for (index, (role, limit)) in [
+            (ArchiveMetadataRole::RootedPrivate, MAX_HEAD),
+            (ArchiveMetadataRole::ReplayRecord, MAX_RECORD),
+            (ArchiveMetadataRole::PublicDescriptor, MAX_DESCRIPTOR),
+            (
+                ArchiveMetadataRole::RecoveryManifest,
+                crate::recovery_history::MANIFEST_CAP,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = layout.frame(index).unwrap();
+            assert_eq!((frame.role, frame.max_bytes), (role, limit));
+            assert_eq!(frame.sha256, metadata[index].0);
+            layout
+                .accept(index, frame.sha256, &metadata[index].1)
+                .unwrap();
+        }
+        assert_eq!(layout.history().unwrap().height, 3);
+        assert!(layout.accept(4, [0; 32], b"extra").is_err());
+        let head: Head = decode(&selected[JOINT.len()..], MAX_HEAD - JOINT.len()).unwrap();
+        let record: ReplayRecord = decode(&metadata[1].1, MAX_RECORD).unwrap();
+        for change in 0..5 {
+            let mut bad_record = record.clone();
+            let mut bad_metadata = metadata.clone();
+            match change {
+                0 => bad_record.wallet[0] ^= 1,
+                1 => bad_record.context.network[0] ^= 1,
+                2 => bad_record.state_roots[0].root[0] ^= 1,
+                3 | 4 => {
+                    let mut manifest = layout.history().unwrap().clone();
+                    if change == 3 {
+                        manifest.context.network[0] ^= 1;
+                    } else {
+                        manifest.engine_genesis[0] ^= 1;
+                    }
+                    let raw = manifest.encode().unwrap();
+                    bad_record.public_history = hash(&raw);
+                    bad_metadata[3] = (hash(&raw), raw);
+                }
+                _ => unreachable!(),
+            }
+            let raw = canonical(&bad_record, MAX_RECORD).unwrap();
+            bad_metadata[1] = (hash(&raw), raw);
+            let bad_head = Head {
+                public_record: bad_metadata[1].0,
+                ..head.clone()
+            };
+            let mut bad_selected = JOINT.to_vec();
+            bad_selected.extend(canonical(&bad_head, MAX_HEAD - JOINT.len()).unwrap());
+            let mut refused = ArchiveMetadataLayout::new(&bad_selected).unwrap();
+            let result = bad_metadata
+                .iter()
+                .enumerate()
+                .try_for_each(|(index, (id, bytes))| refused.accept(index, *id, bytes));
+            assert!(result.is_err(), "rehashed context/root case {change}");
+        }
+        assert_eq!(opened.selected_head_bytes().unwrap(), selected);
+        assert_eq!(retained_history_files(&opened), before);
     }
     #[test]
     fn current_descriptor_ingress_rejects_unsupported_rehashed_data_before_selection() {

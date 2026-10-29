@@ -149,7 +149,10 @@ the flag supplies no authority and never replaces signature or history checks.
 
 Current Joint replay record v5 binds a complete original-public-source manifest;
 Joint export v3 streams its typed block/commit/transition-validator objects along
-with four metadata objects and encrypted private ancestry. Recovery reconstructs
+with four metadata objects and encrypted private ancestry. Metadata uses the
+shared Joint type and identity bounds in canonical private-selection, replay-record,
+public-descriptor, public-source-manifest order; a replay record may exceed 1 MiB
+within the unchanged total archive and profile bounds. Recovery reconstructs
 the exact evidence root from those original bytes through unchanged native/CEC
 verification. Old incomplete records/exports refuse without conversion. The
 software-kit bootstrap container is unchanged, and old kits are not upgraded.
