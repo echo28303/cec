@@ -131,6 +131,201 @@ fn preparation_probe_report(
     }
     Ok(report)
 }
+fn capacity_probe_guard(preparation: &Value) -> Check<()> {
+    need(
+        preparation["status"] == "ONWARD_PREPARATION_CHECKED"
+            && preparation["height"] == 1452
+            && preparation["private_generation"] == 38
+            && preparation["input_count"] == 1
+            && preparation["financial_steps"] == 0,
+        "I5_CAPACITY_PREPARATION_CONTEXT",
+    )?;
+    for (keys, expected) in [
+        (
+            &[
+                "original_request_bound",
+                "workflow_present",
+                "send_request_present",
+                "intent_present",
+                "intent_prepared",
+                "exact_redeemed_input",
+                "input_lock_matches_original",
+                "attempted_receipt_present",
+                "active_ordinary",
+            ][..],
+            true,
+        ),
+        (
+            &[
+                "intent_proved",
+                "proof_dispatch_record",
+                "signed_outbox_present",
+                "complete_delivery_frames",
+                "initial_protection",
+                "seed_only_guard",
+                "contradiction_guard",
+                "actor_started",
+            ][..],
+            false,
+        ),
+    ] {
+        for key in keys {
+            need(
+                preparation[*key].as_bool() == Some(expected),
+                "I5_CAPACITY_PREPARATION_GUARDED",
+            )?;
+        }
+    }
+    Ok(())
+}
+fn capacity_error_class(error: &crate::WalletError) -> &'static str {
+    use crate::WalletError;
+    match error {
+        WalletError::Address => "address",
+        WalletError::Network => "network",
+        WalletError::Artifact => "artifact",
+        WalletError::NotSynchronized => "not_synchronized",
+        WalletError::History => "history",
+        WalletError::Receipt => "receipt",
+        WalletError::Request => "request",
+        WalletError::Crypto => "crypto",
+        WalletError::Note => "note",
+        WalletError::Insufficient => "insufficient",
+        WalletError::Consolidation => "consolidation",
+        WalletError::Arithmetic => "arithmetic",
+        WalletError::Limit => "limit",
+        WalletError::Io => "io",
+        WalletError::Permissions => "permissions",
+        WalletError::Busy => "busy",
+        WalletError::Encryption => "encryption",
+        WalletError::JournalRollback => "journal_rollback",
+        WalletError::PersistenceUncertain => "persistence_uncertain",
+        WalletError::Entropy => "entropy",
+        WalletError::UnknownOperation => "unknown_operation",
+        WalletError::RecoveryGuarded => "recovery_guarded",
+        WalletError::TerminalOperation => "terminal_operation",
+    }
+}
+fn capacity_probe_report(
+    result: &crate::Result<crate::pndr_owner_services::WorkflowCapacityPreflight>,
+    selected: [u8; 32],
+    before: [u8; 32],
+    after: [u8; 32],
+) -> Check<Value> {
+    need(before == after, "I5_CAPACITY_JOURNAL_CHANGED")?;
+    let service_covered = result.as_ref().is_ok_and(|capacity| {
+        capacity
+            .service_prepaid
+            .iter()
+            .zip(&capacity.service_charge_upper)
+            .all(|(prepaid, charge)| *prepaid > 0 && charge <= prepaid)
+    });
+    if let Ok(capacity) = result {
+        need(
+            capacity.service_credit_authorization_verified
+                && service_covered
+                && capacity.admitted_head == Some(selected)
+                && capacity.admission_commitment.is_some(),
+            "I5_CAPACITY_ADMISSION_BINDING",
+        )?;
+    }
+    let mut report = json!({"status":"ONWARD_CAPACITY_CHECKED","height":1452,
+        "private_generation":38,"journal_unchanged":true,"capacity_calls":1,
+        "capacity_pass":result.is_ok(),"capacity_error_class":"none",
+        "service_credit_authorization_verified":false,"all_service_credit_covered":service_covered,
+        "actor_started":false,"financial_steps":0});
+    match result {
+        Ok(capacity) => {
+            report["service_credit_authorization_verified"] =
+                capacity.service_credit_authorization_verified.into();
+            report["native_publications_observed"] = capacity.native_publications_observed.into();
+            report["native_publications_planned"] = capacity.native_publications_planned.into();
+            report["sender_members_upper"] = capacity.sender_members_upper.into();
+            report["sender_sets_upper"] = capacity.sender_sets_upper.into();
+            report["sender_bytes_upper"] = capacity.sender_bytes_upper.into();
+            report["recipient_members"] = capacity.recipient_members.into();
+            report["recipient_bytes"] = capacity.recipient_bytes.into();
+            report["completion_reserve"] = capacity.completion_reserve.into();
+        }
+        Err(error) => report["capacity_error_class"] = capacity_error_class(error).into(),
+    }
+    Ok(report)
+}
+fn preparation_fingerprint(
+    owner: &mut crate::CurrentWallet,
+    native: [u8; 32],
+    payout: [u8; 32],
+) -> Check<[u8; 32]> {
+    let head = ck(owner.wallet.store.joint_head(), "I5_CAPACITY_HEAD")?;
+    let selected = ck(head.selected_head_bytes(), "I5_CAPACITY_HEAD")?;
+    let request = ck(
+        owner.wallet.store.pndr_send_request(&native),
+        "I5_CAPACITY_REQUEST",
+    )?;
+    let state = ck(
+        owner.wallet.store.intent_state(&native),
+        "I5_CAPACITY_INTENT",
+    )?;
+    let intent = ck(
+        owner.wallet.store.intent_data(&native),
+        "I5_CAPACITY_INTENT",
+    )?;
+    let lock = ck(owner.wallet.store.lock_data(&payout), "I5_CAPACITY_LOCK")?;
+    let dispatch = ck(
+        owner.wallet.pndr_owner_proof_dispatched(native),
+        "I5_CAPACITY_DISPATCH",
+    )?;
+    let outbox = ck(
+        owner.wallet.store.pndr_outbox(&native),
+        "I5_CAPACITY_OUTBOX",
+    )?;
+    let frames = ck(
+        owner.wallet.store.pndr_frames(&native),
+        "I5_CAPACITY_FRAMES",
+    )?;
+    let protection = ck(
+        owner.wallet.store.pndr_workflow_initial_protection(&native),
+        "I5_CAPACITY_PROTECTION",
+    )?;
+    let (status, wallet, generation) = ck(owner.wallet.runtime_status(), "I5_CAPACITY_STATUS")?;
+    let context = owner.view.context();
+    let bytes = zeroize::Zeroizing::new(ck(
+        serde_json::to_vec(&(
+            selected,
+            generation,
+            (
+                context.network,
+                context.config,
+                context.profile,
+                owner.view.genesis_hash(),
+                owner.view.height(),
+                owner.view.state_hash(),
+                owner.view.selection_hash(),
+            ),
+            (
+                request, state, intent, lock, dispatch, outbox, frames, protection,
+            ),
+            (
+                wallet,
+                status.network,
+                status.profile,
+                status.fee,
+                status.observed_floor,
+                status.private_floor,
+                status.seed_only_guard,
+                status.contradiction_guard,
+                status.active_ordinary,
+                status.active_recovery,
+                status.operation_count,
+                status.receipt_count,
+                status.intent_count,
+                status.synchronizing,
+            ),
+        )),
+        "I5_CAPACITY_FINGERPRINT",
+    )?);
+    Ok(Sha256::digest(bytes.as_slice()).into())
+}
 fn id(value: &str) -> Check<[u8; 32]> {
     ck(cec_api::id(value), "I5_ID")
 }
@@ -1162,6 +1357,19 @@ impl Journey {
         })
     }
     fn check_onward_preparation(&self, input: &Input) -> Check<Value> {
+        self.open_onward_preparation(input)
+            .map(|(_, _, _, _, report)| report)
+    }
+    fn open_onward_preparation(
+        &self,
+        input: &Input,
+    ) -> Check<(
+        crate::CurrentWallet,
+        crate::pndr_owner_services::PndrOwnerServices,
+        [u8; 32],
+        [u8; 32],
+        Value,
+    )> {
         need(
             input.owner == 2 && input.restored && input.height == 1231,
             "I5_PREPARATION_CONTEXT",
@@ -1171,7 +1379,10 @@ impl Journey {
             read::<Value>(&path)? == self.config(input)?,
             "I5_PREPARATION_CONFIGURATION_CHANGED",
         )?;
-        let mut owner = ck(dpos_i5_native::open(&path), "I5_PREPARATION_OPEN")?;
+        let (mut owner, services) = ck(
+            dpos_i5_native::open_with_services(&path),
+            "I5_PREPARATION_OPEN",
+        )?;
         need(
             owner.view.height() >= input.height,
             "I5_PREPARATION_CURRENT_PROTECTED_HEIGHT",
@@ -1330,7 +1541,7 @@ impl Journey {
             Err(_) => return Err("I5_PREPARATION_RECEIPT"),
         };
         let (status, _, generation) = ck(owner.wallet.runtime_status(), "I5_PREPARATION_STATUS")?;
-        preparation_probe_report(
+        let report = preparation_probe_report(
             protected_height,
             generation,
             input_count,
@@ -1345,7 +1556,29 @@ impl Journey {
                 "attempted_receipt_present":receipt_present,"active_ordinary":status.active_ordinary != 0,
                 "seed_only_guard":status.seed_only_guard,"contradiction_guard":status.contradiction_guard,
             }),
-        )
+        )?;
+        Ok((owner, services, native, payout, report))
+    }
+    fn check_onward_capacity(&self, input: &Input) -> Check<Value> {
+        let (mut owner, services, native, payout, preparation) =
+            self.open_onward_preparation(input)?;
+        capacity_probe_guard(&preparation)?;
+        let (status, _, _) = ck(owner.wallet.runtime_status(), "I5_CAPACITY_STATUS")?;
+        need(!status.synchronizing, "I5_CAPACITY_SYNCHRONIZING")?;
+        let selected = ck(
+            ck(owner.wallet.store.joint_head(), "I5_CAPACITY_HEAD")?.selection_hash(),
+            "I5_CAPACITY_HEAD",
+        )?;
+        let before = preparation_fingerprint(&mut owner, native, payout)?;
+        // The single existing preflight reads/projections may refuse. Neither
+        // success nor refusal queues any financial work or reserves new credit.
+        let result = services.preflight_full_workflow(
+            &mut owner.wallet,
+            native,
+            services.send_publication_bound(),
+        );
+        let after = preparation_fingerprint(&mut owner, native, payout)?;
+        capacity_probe_report(&result, selected, before, after)
     }
     fn send(&self, input: &Input) -> Check<Value> {
         let (nf, _) = self.onward_funding(input, false)?;
@@ -1423,6 +1656,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             "check-onward-funding" => run.check_onward_funding(&input),
             "check-onward-quote" => run.check_onward_quote(&input),
             "check-onward-preparation" => run.check_onward_preparation(&input),
+            "check-onward-capacity" => run.check_onward_capacity(&input),
             "send" => run.send(&input),
             "receive" => run.receive(&input),
             _ => Err("I5_PHASE_STAGE"),
@@ -1431,6 +1665,96 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         Ok(result)
     })()
     .inspect_err(|code| eprintln!("DPOS_I5_FAILURE stage={code}"))
+}
+
+#[cfg(test)]
+#[test]
+fn onward_capacity_probe_refuses_changed_preparation_and_dispatch() {
+    let preparation = json!({"status":"ONWARD_PREPARATION_CHECKED","height":1452,
+        "private_generation":38,"input_count":1,"financial_steps":0,
+        "original_request_bound":true,"workflow_present":true,"send_request_present":true,
+        "intent_present":true,"intent_prepared":true,"exact_redeemed_input":true,
+        "input_lock_matches_original":true,"attempted_receipt_present":true,"active_ordinary":true,
+        "intent_proved":false,"proof_dispatch_record":false,"signed_outbox_present":false,
+        "complete_delivery_frames":false,"initial_protection":false,"seed_only_guard":false,
+        "contradiction_guard":false,"actor_started":false});
+    assert_eq!(capacity_probe_guard(&preparation), Ok(()));
+    for (key, value) in [
+        ("height", json!(1453)),
+        ("private_generation", json!(39)),
+        ("input_count", json!(2)),
+        ("intent_prepared", json!(false)),
+        ("input_lock_matches_original", json!(false)),
+        ("proof_dispatch_record", json!(true)),
+        ("signed_outbox_present", json!(true)),
+        ("seed_only_guard", json!(true)),
+        ("actor_started", json!(true)),
+    ] {
+        let mut changed = preparation.clone();
+        changed[key] = value;
+        assert!(capacity_probe_guard(&changed).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn onward_capacity_probe_reports_refusal_only_after_unchanged_journal() {
+    let selected = [0xa5; 32];
+    let fingerprint = [0x11; 32];
+    let refusal = Err(crate::WalletError::Limit);
+    let report = capacity_probe_report(&refusal, selected, fingerprint, fingerprint).unwrap();
+    assert_eq!(report["status"], "ONWARD_CAPACITY_CHECKED");
+    assert_eq!(report["capacity_pass"], false);
+    assert_eq!(report["capacity_error_class"], "limit");
+    assert_eq!(report["service_credit_authorization_verified"], false);
+    assert_eq!(report["all_service_credit_covered"], false);
+    assert_eq!(report["actor_started"], false);
+    assert_eq!(report["financial_steps"], 0);
+    assert_eq!(report.as_object().unwrap().len(), 11);
+    assert_eq!(
+        capacity_probe_report(&refusal, selected, fingerprint, [0x22; 32]),
+        Err("I5_CAPACITY_JOURNAL_CHANGED")
+    );
+    let mut capacity = Ok(crate::pndr_owner_services::WorkflowCapacityPreflight {
+        admitted_head: Some(selected),
+        admission_commitment: Some([0xbb; 32]),
+        native_publications_observed: 10,
+        native_publications_planned: 42,
+        sender_members_upper: 676,
+        sender_sets_upper: 128,
+        sender_bytes_upper: 100000,
+        recipient_members: 2,
+        recipient_bytes: 4096,
+        completion_reserve: 32768,
+        service_credit_authorization_verified: true,
+        service_prepaid: [987654321; 4],
+        service_charge_upper: [123456789; 4],
+    });
+    let report = capacity_probe_report(&capacity, selected, fingerprint, fingerprint).unwrap();
+    assert_eq!(report["capacity_pass"], true);
+    assert_eq!(report["all_service_credit_covered"], true);
+    assert_eq!(report["native_publications_planned"], 42);
+    assert_eq!(report.as_object().unwrap().len(), 19);
+    let encoded = serde_json::to_string(&report).unwrap();
+    for forbidden in [
+        "admitted_head",
+        "admission_commitment",
+        "a5a5",
+        "bbbb",
+        "nullifier",
+        "witness",
+        "service_prepaid",
+        "service_charge_upper",
+        "987654321",
+        "123456789",
+    ] {
+        assert!(!encoded.contains(forbidden));
+    }
+    capacity.as_mut().unwrap().admitted_head = Some([0xa6; 32]);
+    assert_eq!(
+        capacity_probe_report(&capacity, selected, fingerprint, fingerprint),
+        Err("I5_CAPACITY_ADMISSION_BINDING")
+    );
 }
 
 #[cfg(test)]

@@ -24,6 +24,12 @@ fn id(value: &str) -> crate::Result<[u8; 32]> {
 /// Open an already published original or restored owner through its ordinary
 /// service configuration. A failure never falls back to unpublished/local data.
 pub(crate) fn open(configuration: &Path) -> crate::Result<CurrentWallet> {
+    open_with_services(configuration).map(|(owner, _)| owner)
+}
+/// Retain this same opener's service instance for a bounded nonfinancial check.
+pub(crate) fn open_with_services(
+    configuration: &Path,
+) -> crate::Result<(CurrentWallet, PndrOwnerServices)> {
     let raw = secret_store::read_private(configuration, 128 * 1024)?;
     let config: OwnerRuntimeConfig =
         serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
@@ -234,12 +240,15 @@ pub(crate) fn open(configuration: &Path) -> crate::Result<CurrentWallet> {
         proof_threads: 2,
         swap_clock_uncertainty_seconds: None,
     };
-    Ok(CurrentWallet {
-        wallet,
-        view,
-        config: cli,
-        genesis,
-    })
+    Ok((
+        CurrentWallet {
+            wallet,
+            view,
+            config: cli,
+            genesis,
+        },
+        services,
+    ))
 }
 pub fn run(configuration: &Path, command: &Path) -> std::result::Result<Outcome, CliError> {
     if !configuration.is_absolute() || !command.is_absolute() {
