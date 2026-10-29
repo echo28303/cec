@@ -130,3 +130,10 @@ The maintained claim relation and Q4096 arithmetic live in `cec-nam::dpos` and
 the funded state machine in `cec-ledger::staking`. The historical experiment
 reuses the promoted arithmetic; its retained I2/I3/I4 fixture models are not
 imported by the native admission, owner or ledger paths.
+
+A restored I5 claim owner retains its own original history cache. Claim Sync
+retrieves only the requested missing suffix through the maintained runtime
+history downloader and holds its cache lease through authenticated replay.
+The requested height is never a finality assertion, and no controller cache
+is copied into recovery. Rewind, failed retrieval and invalid replay refuse;
+one absolute 1800-second invocation bound covers retrieval and selection.

@@ -12,6 +12,66 @@ spec.loader.exec_module(driver)
 
 
 class PlanTests(unittest.TestCase):
+    def test_reused_restored_snapshot_prefetches_same_height_with_corrected_owner(self):
+        class Capture:
+            def __init__(self):
+                self.calls = []
+            def call(self, label, argv, timeout):
+                self.calls.append((label, argv))
+                if label == 'owner-status':
+                    driver.save(argv[-1], {'status': 'component-only'})
+                return {'height': 459} if label == 'claim-sync' else {}
+        previous = driver.ROOT
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                driver.ROOT = Path(temporary).resolve()
+                (driver.ROOT/'captures').mkdir()
+                capture = Capture()
+                journey = driver.Journey(capture, None, None,
+                    {'wallet': {'path': '/unchanged-journey'}}, claim_wallet={'path': '/corrected-owner'})
+                journey.restored_config = driver.ROOT/'restored-config.json'
+                journey.counter = 19
+                journey.phase('status', restored=True, height=459)
+                self.assertEqual([row[0] for row in capture.calls], ['claim-sync', 'owner-status'])
+                self.assertEqual([row[1][0] for row in capture.calls], ['/corrected-owner', '/unchanged-journey'])
+                self.assertEqual(driver.read_json(driver.ROOT/'captures/claim-input-020.json'), {'op': 'sync', 'height': 459})
+                self.assertEqual(driver.read_json(driver.ROOT/'captures/journey-input-021.json')['height'], 459)
+                journey.restored_config = None
+                with self.assertRaisesRegex(driver.Refused, 'R1_RESTORED_CONFIG_BEFORE_SNAPSHOT'):
+                    journey.phase('send', restored=True, height=460)
+                self.assertEqual(len(capture.calls), 2)
+        finally:
+            driver.ROOT = previous
+
+    def test_recovered_provider_label_is_exact_and_resume_only(self):
+        # A diagnosed missing allowlist entry must fail before native startup.
+        # No service is opened: only the controller's actual plan/label seam runs.
+        class Capture:
+            def __init__(self):
+                self.labels = []
+            def spawn(self, label, argv):
+                self.labels.append(label)
+                return None
+        previous = driver.ROOT
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                driver.ROOT = Path(temporary).resolve()
+                capture = Capture()
+                roles = {'wallet': {'path': '/unused-wallet'},
+                         'provider': {'path': '/unused-provider'},
+                         'archive': {'path': '/unused-archive', 'sha256_hex': '01'*32}}
+                journey = driver.Journey(capture, None, None, roles)
+                journey.until = lambda *args: None
+                journey.providers()
+                (driver.ROOT/'provider-setup-plan').write_bytes((driver.ROOT/'provider-plan').read_bytes())
+                journey.providers(resume=True, label='providers-r1-recovered')
+                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered'])
+                with self.assertRaisesRegex(driver.Refused, 'EXACT_PROVIDER_CAPTURE_LABEL'):
+                    journey.providers(resume=True, label='providers-r1-unreviewed')
+                self.assertEqual(len(capture.labels), 2)
+        finally:
+            driver.ROOT = previous
+
     def test_real_partition_and_fractional_request(self):
         plan = driver.journey_plan()
         amounts = plan['genesis_atoms']

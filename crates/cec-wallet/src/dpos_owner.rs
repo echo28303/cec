@@ -121,7 +121,43 @@ impl CurrentWallet {
         match command {
             Command::Status => self.dpos_status(),
             Command::Sync { height } => {
-                self.advance_to(&cec_crypto::NativeCrypto::new(), height, None)?;
+                if height < self.view.height() {
+                    return Err(WalletError::History);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+                let config = crate::runtime_history::HistoryConfig {
+                    address: self.config.api_address,
+                    private_network: None,
+                    cache: self.config.history_cache.clone(),
+                    request_timeout: std::time::Duration::from_secs(30),
+                };
+                while self.view.height() < height {
+                    let after = self.view.height();
+                    // The restored owner has its own protected prefix. Fetch
+                    // only new DATA into that cache; never borrow controller
+                    // history or replace its original evidence transcript.
+                    let downloaded = crate::runtime_history::download_suffix_budgeted(
+                        &config,
+                        after,
+                        (height - after).min(crate::runtime_history::MAX_TURN),
+                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        deadline,
+                        None,
+                    )
+                    .map_err(|_| WalletError::History)?;
+                    if downloaded.target_height <= after || downloaded.target_height > height {
+                        return Err(WalletError::History);
+                    }
+                    // Keep the downloader's cache lease until the unchanged
+                    // native verifier and sole wallet select this exact suffix.
+                    self.advance_to_until(
+                        &cec_crypto::NativeCrypto::new(),
+                        downloaded.target_height,
+                        None,
+                        deadline,
+                    )?;
+                    drop(downloaded);
+                }
                 Ok(json!({"height":self.view.height()}))
             }
             Command::Prove { plan } => {
