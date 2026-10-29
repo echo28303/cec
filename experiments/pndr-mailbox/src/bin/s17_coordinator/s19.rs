@@ -495,6 +495,9 @@ pub(super) struct StartupPendingNative {
     statement: Option<w::Statement>,
     binding: w::NativeBinding,
     descriptor: Vec<u8>,
+    // Exact sealed DATA seen before a statement existed. It is owner-opened
+    // separately, never converted into a statement or provider obligation.
+    pre_statement: Option<PreStatementData>,
     intent: Vec<u8>,
     control: p::Id,
 }
@@ -814,6 +817,244 @@ fn bare_pending_entry_allowed(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|name| ["native-binding", "descriptor", "archive"].contains(&name))
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreStatementStage {
+    Bare,
+    Writers(usize),
+    Sealed,
+    Opened,
+    ParentBound,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreStatementData {
+    stage: PreStatementStage,
+    sealed: Option<[p::Id; 2]>,
+}
+
+fn pre_statement_stage(dir: &Path) -> Result<PreStatementStage> {
+    let mut names = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(dir).map_err(|_| Error::StorageUnavailable)? {
+        let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+        l::need(
+            names.len() < 18
+                && entry
+                    .file_type()
+                    .map_err(|_| Error::StorageUnavailable)?
+                    .is_file(),
+        )?;
+        names.insert(entry.file_name().into_string().map_err(|_| Error::Denied)?);
+    }
+    if names.len() == 3
+        && names
+            .iter()
+            .all(|name| bare_pending_entry_allowed(std::ffi::OsStr::new(name)))
+    {
+        return Ok(PreStatementStage::Bare);
+    }
+    // These are exact resumable boundaries in native_publish_selected, not an
+    // allowlist whose arbitrary subsets could hide an interrupted owner job.
+    let mut expected = ["native-binding", "descriptor", "archive"]
+        .map(str::to_owned)
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    for domain in 0..2 {
+        expected.insert(format!("writer-{domain}"));
+        if names == expected {
+            return Ok(PreStatementStage::Writers(domain + 1));
+        }
+    }
+    for name in [
+        "capsule",
+        "stream",
+        "owner-2.request",
+        "owner-2.exit",
+        "owner-2.stdout",
+        "owner-2.stderr",
+    ] {
+        expected.insert(name.to_owned());
+    }
+    if names == expected {
+        return Ok(PreStatementStage::Sealed);
+    }
+    for name in [
+        "restored-archive",
+        "restored-descriptor",
+        "owner-3.request",
+        "owner-3.exit",
+        "owner-3.stdout",
+        "owner-3.stderr",
+    ] {
+        expected.insert(name.to_owned());
+    }
+    if names == expected {
+        return Ok(PreStatementStage::Opened);
+    }
+    expected.insert("parent-committed".to_owned());
+    l::need(names == expected)?;
+    Ok(PreStatementStage::ParentBound)
+}
+
+fn check_staging_writer(
+    raw: &[u8],
+    enrollment: &j::Enrollment,
+    parent: &w::Statement,
+    metrics: &Metrics,
+) -> Result<()> {
+    let writer = j::Capability12::parse(raw, &enrollment.pin, metrics)?;
+    let fields = writer.fields();
+    l::need(
+        parent.capacity == w::Capacity::S28LocalV1
+            && parent.kind == w::PUBLISH
+            && *fields
+                == cap_fields(
+                    enrollment,
+                    j::WRITER,
+                    parent.generation,
+                    parent.session,
+                    fields.grant,
+                ),
+    )
+}
+
+// invoke_owner may create a missing capture. Discovery only reads the exact
+// completed original capture; a fresh owner-open below uses a validation copy.
+fn check_staging_owner(driver: &Driver, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
+    let mut plan = b"PNDRS17A\x06".to_vec();
+    plan.push(role);
+    path_blob(&mut plan, &driver.sender.original)?;
+    path_blob(&mut plan, &driver.owner_backend)?;
+    let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+    for leaf in [
+        "enrollment",
+        "original-recovery-kit",
+        "sa/config",
+        "sb/config",
+    ] {
+        path_blob(&mut plan, &root.join(leaf))?;
+    }
+    for path in paths {
+        path_blob(&mut plan, path)?;
+    }
+    let name = format!("owner-{role}");
+    l::need(l::read(&dir.join(format!("{name}.request")), 8192)?.as_slice() == plan)?;
+    child_exit_success(&l::read(&dir.join(format!("{name}.exit")), 64)?)?;
+    l::need(
+        l::read(&dir.join(format!("{name}.stderr")), 4096)?.is_empty()
+            && l::read(&dir.join(format!("{name}.stdout")), 4096)?.as_slice()
+                == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes(),
+    )
+}
+
+fn sealed_data_identity(capsule: &[u8], stream: &[u8], metrics: &Metrics) -> [p::Id; 2] {
+    [p::hash(capsule, metrics), p::hash(stream, metrics)]
+}
+
+fn retained_pre_statement_seal(
+    driver: &Driver,
+    serial: u64,
+    dir: &Path,
+    parent: &w::Statement,
+    parent_bytes: &[u8],
+    descriptor: &[u8],
+    archive: &[u8],
+) -> Result<PreStatementData> {
+    let stage = pre_statement_stage(dir)?;
+    if stage == PreStatementStage::Bare {
+        return Ok(PreStatementData {
+            stage,
+            sealed: None,
+        });
+    }
+    l::need(current_nam_sender(&driver.sender.work) && serial > 1)?;
+    let writers = match stage {
+        PreStatementStage::Writers(count) => count,
+        _ => 2,
+    };
+    for domain in 0..writers {
+        let service = &driver.sender.services[domain];
+        let raw = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+        check_staging_writer(&raw, &service.enrollment, parent, &driver.sender.m)?;
+        l::need(
+            raw.as_slice()
+                == l::read(
+                    &driver
+                        .sender
+                        .work
+                        .join(format!("native-{}/writer-{domain}", serial - 1)),
+                    j::CAP_LEN12,
+                )?
+                .as_slice()
+                && service
+                    .writer
+                    .as_ref()
+                    .is_none_or(|writer| writer.bytes() == raw.as_slice()),
+        )?;
+    }
+    if matches!(stage, PreStatementStage::Writers(_)) {
+        return Ok(PreStatementData {
+            stage,
+            sealed: None,
+        });
+    }
+    let capsule = l::read(&dir.join("capsule"), 5623)?;
+    let stream = l::read(
+        &dir.join("stream"),
+        current_local::sealed_limit(driver.sender.pair.capacity),
+    )?;
+    l::need(
+        !capsule.is_empty()
+            && !stream.is_empty()
+            && stream.len() <= driver.native_stream_limit()? as usize,
+    )?;
+    check_staging_owner(
+        driver,
+        dir,
+        2,
+        &[
+            &dir.join("descriptor"),
+            &dir.join("archive"),
+            &dir.join("capsule"),
+            &dir.join("stream"),
+        ],
+    )?;
+    if matches!(
+        stage,
+        PreStatementStage::Opened | PreStatementStage::ParentBound
+    ) {
+        check_staging_owner(
+            driver,
+            dir,
+            3,
+            &[
+                &dir.join("capsule"),
+                &dir.join("stream"),
+                &dir.join("restored-archive"),
+                &dir.join("restored-descriptor"),
+            ],
+        )?;
+        l::need(
+            l::read(
+                &dir.join("restored-archive"),
+                current_local::raw_limit(parent.capacity),
+            )?
+            .as_slice()
+                == archive
+                && l::read(&dir.join("restored-descriptor"), 24576)?.as_slice() == descriptor,
+        )?;
+    }
+    if stage == PreStatementStage::ParentBound {
+        l::need(
+            l::read(&dir.join("parent-committed"), parent.capacity.max_body())?.as_slice()
+                == parent_bytes,
+        )?;
+    }
+    Ok(PreStatementData {
+        stage,
+        sealed: Some(sealed_data_identity(&capsule, &stream, &driver.sender.m)),
+    })
+}
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
     load_startup_pending_at(driver, false)
 }
@@ -879,16 +1120,12 @@ fn load_startup_pending_at(
                 .try_exists()
                 .map_err(|_| Error::StorageUnavailable)?
         {
-            let (parent, _) = predecessor.as_ref().ok_or(Error::MissingObject)?;
+            let (parent, parent_bytes) = predecessor.as_ref().ok_or(Error::MissingObject)?;
             l::need(bare_pending_parent_matches(
                 &binding,
                 parent,
                 checked(driver.sender.pair.identity())?,
             ))?;
-            for entry in std::fs::read_dir(&dir).map_err(|_| Error::StorageUnavailable)? {
-                let entry = entry.map_err(|_| Error::StorageUnavailable)?;
-                l::need(bare_pending_entry_allowed(&entry.file_name()))?;
-            }
             let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
             let archive = l::read(
                 &dir.join("archive"),
@@ -898,12 +1135,22 @@ fn load_startup_pending_at(
                 archive.len() as u64 == binding.archive_length
                     && p::hash(&archive, &driver.sender.m) == binding.archive_digest,
             )?;
+            let pre_statement = retained_pre_statement_seal(
+                driver,
+                serial,
+                &dir,
+                parent,
+                parent_bytes,
+                &descriptor,
+                &archive,
+            )?;
             pending = Some(StartupPendingNative {
                 serial,
                 reconciled: false,
                 statement: None,
                 binding,
                 descriptor,
+                pre_statement: Some(pre_statement),
                 intent: Vec::new(),
                 control: [0; 32],
             });
@@ -954,6 +1201,7 @@ fn load_startup_pending_at(
             binding,
             statement: Some(statement),
             descriptor,
+            pre_statement: None,
             intent: l::read(
                 &dir.join("intent"),
                 driver.sender.pair.capacity.max_statement(),
@@ -1082,6 +1330,237 @@ mod startup_pending_tests {
             .collect::<Result<Vec<_>>>()?;
         Ok((pair, v::Transaction { statement, records }))
     }
+
+    #[test]
+    fn nam_pre_statement_staging_keeps_exact_resumable_prefixes_and_refuses_effects() -> Result<()>
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        // Public synthetic file names only. Crypto authentication is performed
+        // by the genuine owner opener after this structural classification.
+        let dir = std::env::temp_dir().join(format!(
+            "cec-nam-pre-statement-{}-{}",
+            std::process::id(),
+            hex_id(&l::random()?),
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let fixture = Fixture(dir);
+        let dir = &fixture.0;
+        let add = |name: &str| {
+            std::fs::write(dir.join(name), b"public component fixture")
+                .map_err(|_| Error::StorageUnavailable)
+        };
+        for name in ["native-binding", "descriptor", "archive"] {
+            add(name)?;
+        }
+        assert_eq!(pre_statement_stage(dir)?, PreStatementStage::Bare);
+        add("writer-1")?;
+        assert!(pre_statement_stage(dir).is_err());
+        std::fs::remove_file(dir.join("writer-1")).map_err(|_| Error::StorageUnavailable)?;
+        for domain in 0..2 {
+            add(&format!("writer-{domain}"))?;
+            assert_eq!(
+                pre_statement_stage(dir)?,
+                PreStatementStage::Writers(domain + 1)
+            );
+        }
+        // An owner request without its completed seal cannot be retried by
+        // invoke_owner. Preserve and refuse it rather than fabricate a result.
+        add("owner-2.request")?;
+        assert!(pre_statement_stage(dir).is_err());
+        for name in [
+            "capsule",
+            "stream",
+            "owner-2.exit",
+            "owner-2.stdout",
+            "owner-2.stderr",
+        ] {
+            add(name)?;
+        }
+        assert_eq!(pre_statement_stage(dir)?, PreStatementStage::Sealed);
+        for effect in [
+            "statement",
+            "intent",
+            "control",
+            "publication-request",
+            "archive-slot-0",
+            "request-0-00",
+            "set-0-0",
+            "ticket-0-00",
+            "receipt-0-00",
+            "protected-0-0",
+            "committed",
+            "unknown",
+        ] {
+            add(effect)?;
+            assert!(
+                pre_statement_stage(dir).is_err(),
+                "unexpected effect {effect}"
+            );
+            std::fs::remove_file(dir.join(effect)).map_err(|_| Error::StorageUnavailable)?;
+        }
+        std::fs::remove_file(dir.join("stream")).map_err(|_| Error::StorageUnavailable)?;
+        assert!(pre_statement_stage(dir).is_err());
+        add("stream")?;
+        add("owner-3.request")?;
+        assert!(pre_statement_stage(dir).is_err());
+        for name in [
+            "restored-archive",
+            "restored-descriptor",
+            "owner-3.exit",
+            "owner-3.stdout",
+            "owner-3.stderr",
+        ] {
+            add(name)?;
+        }
+        assert_eq!(pre_statement_stage(dir)?, PreStatementStage::Opened);
+        add("parent-committed")?;
+        assert_eq!(pre_statement_stage(dir)?, PreStatementStage::ParentBound);
+        assert_eq!(
+            std::fs::read_dir(dir)
+                .map_err(|_| Error::StorageUnavailable)?
+                .count(),
+            18
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nam_pre_statement_staging_binds_signed_parent_epoch_and_exact_data() -> Result<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let (pair, parent) = signed_terminal_kind(0, false, 2)?;
+        certificate(&pair, &parent)?;
+        let metrics = Metrics::default();
+        let key = SigningKey::from_bytes(&[41; 32]);
+        let enrollment = j::Enrollment {
+            pin: p::Pin::new([9; 32], key.verifying_key().to_bytes(), &metrics)?,
+            namespace: [71; 32],
+            account: [72; 32],
+            policy: [73; 32],
+            lane: j::LaneFields {
+                lane: [74; 32],
+                config: [75; 32],
+                writer_generation: parent.statement.generation,
+                writer_session: parent.statement.session,
+                writer_grant: [76; 32],
+                read_grant: [77; 32],
+                recovery_grant: [78; 32],
+            },
+            base_digest: [79; 32],
+        };
+        // Real provider-domain capability signatures. The fixture signer stays
+        // inside this test; no Store, provider service or wallet state is opened.
+        let signed_writer = |generation: u64, session: p::Id| {
+            let mut raw = b"PNDRJ12C\x01".to_vec();
+            for id in [
+                enrollment.pin.network(),
+                enrollment.pin.service(),
+                &enrollment.namespace,
+                &enrollment.account,
+                &enrollment.policy,
+                &enrollment.lane.lane,
+                &enrollment.lane.config,
+                &enrollment.lane.writer_grant,
+                &session,
+            ] {
+                raw.extend(id);
+            }
+            raw.extend(generation.to_be_bytes());
+            raw.push(j::WRITER);
+            let mut message = b"CEC-PNDR-S12E-AUTH\x01".to_vec();
+            message.push(1);
+            message.extend((raw.len() as u32).to_be_bytes());
+            message.extend(&raw);
+            raw.extend(key.sign(&message).to_bytes());
+            raw
+        };
+        let raw = signed_writer(parent.statement.generation, parent.statement.session);
+        check_staging_writer(&raw, &enrollment, &parent.statement, &metrics)?;
+        for changed in [
+            signed_writer(parent.statement.generation + 1, parent.statement.session),
+            signed_writer(parent.statement.generation, [80; 32]),
+        ] {
+            j::Capability12::parse(&changed, &enrollment.pin, &metrics)?;
+            assert!(
+                check_staging_writer(&changed, &enrollment, &parent.statement, &metrics).is_err()
+            );
+        }
+        let mut substituted = raw;
+        *substituted.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(
+            check_staging_writer(&substituted, &enrollment, &parent.statement, &metrics).is_err()
+        );
+        let archive = b"retained-archive";
+        let descriptor = b"retained-descriptor";
+        let capsule = b"public synthetic capsule";
+        let stream = b"public synthetic stream";
+        let mut binding = parent.statement.native.clone();
+        binding.parent = binding.head;
+        binding.head = [81; 32];
+        binding.private_manifest = [82; 32];
+        binding.command_kind = 1;
+        binding.archive_length = archive.len() as u64;
+        binding.archive_digest = p::hash(archive, &metrics);
+        let pending = StartupPendingNative {
+            serial: 55,
+            reconciled: false,
+            statement: None,
+            binding,
+            descriptor: descriptor.to_vec(),
+            pre_statement: Some(PreStatementData {
+                stage: PreStatementStage::ParentBound,
+                sealed: Some(sealed_data_identity(capsule, stream, &metrics)),
+            }),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        let work = Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send");
+        pending.check_uncommitted_parent(&work, &pair, &parent)?;
+        let mut wrong_parent = pending.clone();
+        wrong_parent.binding.parent = [83; 32];
+        assert!(
+            wrong_parent
+                .check_uncommitted_parent(&work, &pair, &parent)
+                .is_err()
+        );
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, descriptor)?;
+        request.extend((archive.len() as u64).to_be_bytes());
+        request.extend(archive);
+        pending.check_request(&request)?;
+        *request.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(pending.check_request(&request).is_err());
+        let expected = pending.pre_statement.as_ref().ok_or(Error::Invalid)?.sealed;
+        assert!(
+            expected
+                != Some(sealed_data_identity(
+                    b"substituted capsule",
+                    stream,
+                    &metrics
+                ))
+        );
+        assert!(
+            expected
+                != Some(sealed_data_identity(
+                    capsule,
+                    b"substituted stream",
+                    &metrics
+                ))
+        );
+        assert!(
+            StartupPendingNative::matching(Some(&pending), &parent.statement, &[], &[]).is_none()
+        );
+        Ok(())
+    }
+
     #[test]
     fn nam_bare_pending_requires_signed_history_parent_exact_request_and_no_effects() -> Result<()>
     {
@@ -1101,6 +1580,7 @@ mod startup_pending_tests {
             statement: None,
             binding,
             descriptor: b"retained-descriptor".to_vec(),
+            pre_statement: None,
             intent: Vec::new(),
             control: [0; 32],
         };
@@ -1280,6 +1760,7 @@ mod startup_pending_tests {
             binding: statement.native.clone(),
             statement: Some(statement),
             descriptor: b"retained-descriptor".to_vec(),
+            pre_statement: None,
             intent: Vec::new(),
             control: [64; 32],
         };
@@ -1475,6 +1956,7 @@ mod startup_pending_tests {
             binding: statement.native.clone(),
             statement: Some(statement),
             descriptor: b"retained-descriptor".to_vec(),
+            pre_statement: None,
             intent: Vec::new(),
             control: [64; 32],
         };
@@ -1566,6 +2048,7 @@ mod startup_pending_tests {
             statement: Some(statement.clone()),
             binding: statement.native.clone(),
             descriptor: b"retained-descriptor".to_vec(),
+            pre_statement: None,
             intent: intent.to_vec(),
             control: p::hash(control, &Metrics::default()),
         };
@@ -1592,6 +2075,7 @@ mod startup_pending_tests {
             statement: None,
             binding: statement.native.clone(),
             descriptor: pending.descriptor.clone(),
+            pre_statement: None,
             intent: Vec::new(),
             control: [0; 32],
         };
@@ -1817,7 +2301,7 @@ pub(super) fn discover_current_startup(
         let pending = pending.ok_or(Error::Denied)?;
         l::need(current_nam_sender(&driver.sender.work))?;
         let mut stage = 0;
-        // Bare DATA cannot explain a catalog control or complete a publication.
+        // Pre-statement DATA cannot explain a control or complete a publication.
         // Authenticate only the already completed prefix before quarantining it.
         discover_at(
             driver,
@@ -1869,8 +2353,20 @@ pub(super) fn discover_current_startup(
                 && archive.len() as u64 == pending.binding.archive_length
                 && p::hash(&archive, &driver.sender.m) == pending.binding.archive_digest,
         )?;
-        // As in S30, owner-open only a separate validation copy. The prospective
-        // directory keeps exactly its three original files and gains no effects.
+        l::need(
+            Some(retained_pre_statement_seal(
+                driver,
+                pending.serial,
+                &dir,
+                &current.statement,
+                &current.encode()?,
+                &descriptor,
+                &archive,
+            )?) == pending.pre_statement,
+        )?;
+        // Owner-open only a separate validation copy. Sealed staging must open
+        // its exact retained ciphertext, rather than sealing a replacement.
+        // The prospective directory keeps every original file and no effects.
         let validation = driver.publication_validation_dir()?;
         driver
             .sender
@@ -1878,6 +2374,18 @@ pub(super) fn discover_current_startup(
         driver
             .sender
             .stable(&validation.join("archive"), &archive)?;
+        if let Some(expected) = pending.pre_statement.as_ref().and_then(|data| data.sealed) {
+            let capsule = l::read(&dir.join("capsule"), 5623)?;
+            let stream = l::read(
+                &dir.join("stream"),
+                current_local::sealed_limit(driver.sender.pair.capacity),
+            )?;
+            l::need(sealed_data_identity(&capsule, &stream, &driver.sender.m) == expected)?;
+            driver
+                .sender
+                .stable(&validation.join("capsule"), &capsule)?;
+            driver.sender.stable(&validation.join("stream"), &stream)?;
+        }
         driver.prepare_native_archive(&validation, &descriptor, &archive)?;
         let selected = driver.sender.current()?;
         pending.check_uncommitted_parent(&driver.sender.work, &driver.sender.pair, &selected)?;
