@@ -621,34 +621,22 @@ pub(crate) fn advance_completed(
         check_completed(&mut wallet.store, genesis, &completed),
     )?;
     history_stage("BEGIN_UPDATE", wallet.store.begin_coherent_update())?;
-    if let Err(error) = stage_public_effects(&mut wallet.store, genesis, completed, pages) {
-        #[cfg(all(test, feature = "pndr-send-candidate"))]
-        {
-            // Fixed classes only; retain the original stage failure even if
-            // the conservative abort below must report an uncertain journal.
-            let class = match error {
-                WalletError::History => "TERMINAL_STAGE_HISTORY",
-                WalletError::JournalRollback => "TERMINAL_STAGE_JOURNAL",
-                WalletError::RecoveryGuarded => "TERMINAL_STAGE_GUARDED",
-                WalletError::PersistenceUncertain => "TERMINAL_STAGE_PERSISTENCE",
-                WalletError::Limit => "TERMINAL_STAGE_CAPACITY",
-                WalletError::Io => "TERMINAL_STAGE_IO",
-                WalletError::Permissions => "TERMINAL_STAGE_PERMISSIONS",
-                WalletError::Artifact => "TERMINAL_STAGE_ARTIFACT",
-                WalletError::NotSynchronized => "TERMINAL_STAGE_NOT_SYNCHRONIZED",
-                WalletError::Busy => "TERMINAL_STAGE_BUSY",
-                _ => "TERMINAL_STAGE_OTHER",
-            };
-            eprintln!("S17_NATIVE_TEST FAIL {class}");
-        }
+    if let Err(error) = history_stage(
+        "STAGE_PUBLIC_EFFECTS",
+        stage_public_effects(&mut wallet.store, genesis, completed, pages),
+    ) {
         // abort_coherent_update validates the actual selected head; an uncertain
         // publication stays a hard failure and cannot be reported as rollback.
         return finish_failed_update(error, wallet.store.abort_coherent_update());
     }
     history_stage(
         "VIEW_RESTORE",
-        VerifiedIncremental::restore(genesis, wallet.store.joint_head()?, pages)
-            .map_err(|_| WalletError::History),
+        VerifiedIncremental::restore(
+            genesis,
+            history_stage("VIEW_HEAD", wallet.store.joint_head())?,
+            pages,
+        )
+        .map_err(|_| WalletError::History),
     )
 }
 
@@ -1035,6 +1023,30 @@ fn history_recovery_deadline(deadline: Option<Instant>) -> Result<()> {
 }
 
 #[cfg(feature = "pndr-recovery-candidate")]
+fn history_reopen_joint_failure(stage: &'static str, error: &cec_abci::joint_head::Error) {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        use cec_abci::joint_head::Error;
+        let class = match error {
+            Error::Io => "IO",
+            Error::Permissions => "PERMISSIONS",
+            Error::Busy => "BUSY",
+            Error::Codec => "CODEC",
+            Error::Limit => "LIMIT",
+            Error::Foreign => "FOREIGN",
+            Error::Stale => "STALE",
+            Error::Corrupt => "CORRUPT",
+            Error::InitializationRequired => "INITIALIZATION_REQUIRED",
+            Error::Poisoned => "POISONED",
+            Error::Unsupported => "UNSUPPORTED",
+        };
+        eprintln!("S23_HISTORY_REOPEN stage={stage} class={class}");
+    }
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    let _ = (stage, error);
+}
+
+#[cfg(feature = "pndr-recovery-candidate")]
 fn reopen_publication_with_history_inner(
     indexed: &Path,
     keyring: &Path,
@@ -1058,11 +1070,20 @@ fn reopen_publication_with_history_inner(
         context.clone(),
         wallet,
         authority.clone(),
-    ) {
+    )
+    .inspect_err(|error| history_reopen_joint_failure("OPEN_PUBLICATION", error))
+    {
         Ok(head) => {
-            let store = WalletStore::open_joint(indexed, head)?;
-            let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
-                .map_err(|_| WalletError::History)?;
+            let store = history_stage("OPEN_INDEX", WalletStore::open_joint(indexed, head))?;
+            let view = history_stage(
+                "OPEN_VIEW",
+                VerifiedIncremental::restore(
+                    genesis,
+                    history_stage("OPEN_VIEW_HEAD", store.joint_head())?,
+                    paths.pages,
+                )
+                .map_err(|_| WalletError::History),
+            )?;
             history_recovery_deadline(deadline)?;
             return Ok((WalletV2::from_store(store), view));
         }
@@ -1077,12 +1098,15 @@ fn reopen_publication_with_history_inner(
         wallet,
         authority,
     )
+    .inspect_err(|error| history_reopen_joint_failure("RECOVERY_OPEN", error))
     .map_err(|_| WalletError::JournalRollback)?;
     let parent = recovery
         .parent_snapshot()
+        .inspect_err(|error| history_reopen_joint_failure("RECOVERY_PARENT", error))
         .map_err(|_| WalletError::JournalRollback)?;
     let target = recovery
         .target_snapshot()
+        .inspect_err(|error| history_reopen_joint_failure("RECOVERY_TARGET", error))
         .map_err(|_| WalletError::JournalRollback)?;
     let (overlay, target_reader) = IndexedStore::history_overlay_pair(&recovery)?;
     let mut store = WalletStore::history_overlay_store(overlay)?;
@@ -1120,10 +1144,7 @@ fn reopen_publication_with_history_inner(
     store.finish_history_overlay(&mut completed, target_reader, &context, wallet)?;
     history_recovery_deadline(deadline)?;
     let head = recovery.finish(completed).map_err(|error| {
-        #[cfg(feature = "pndr-local-network-candidate")]
-        eprintln!("S23_HISTORY_REOPEN stage=FINISH_PUBLICATION class={error:?}");
-        #[cfg(not(feature = "pndr-local-network-candidate"))]
-        let _ = error;
+        history_reopen_joint_failure("FINISH_PUBLICATION", &error);
         WalletError::JournalRollback
     })?;
     let store = WalletStore::open_joint(indexed, head)?;

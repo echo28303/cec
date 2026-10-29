@@ -65,6 +65,9 @@ class PlanTests(unittest.TestCase):
             driver.main()
         self.assertTrue(terminal.call_args.kwargs['coldstart'])
         self.assertTrue(terminal.call_args.kwargs['terminal'])
+        with mock.patch.object(sys, 'argv', ['dpos-i5.py', 'resume-r1-wallet-boundary', '--artifact-build', 'component-test']), mock.patch.object(driver, 'continue_r1_wallet_boundary', return_value={'component': True}) as diagnostic, contextlib.redirect_stdout(io.StringIO()):
+            driver.main()
+        diagnostic.assert_called_once()
 
     def test_reused_restored_snapshot_prefetches_same_height_with_corrected_owner(self):
         class Capture:
@@ -123,12 +126,74 @@ class PlanTests(unittest.TestCase):
                 journey.providers(resume=True, label='providers-r1-unsealed')
                 journey.providers(resume=True, label='providers-r1-coldstart')
                 journey.providers(resume=True, label='providers-r1-terminal')
-                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart', 'providers-r1-terminal'])
+                journey.providers(resume=True, label='providers-r1-wallet-boundary')
+                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart', 'providers-r1-terminal', 'providers-r1-wallet-boundary'])
                 with self.assertRaisesRegex(driver.Refused, 'EXACT_PROVIDER_CAPTURE_LABEL'):
                     journey.providers(resume=True, label='providers-r1-unreviewed')
-                self.assertEqual(len(capture.labels), 5)
+                self.assertEqual(len(capture.labels), 6)
         finally:
             driver.ROOT = previous
+
+    def test_wallet_boundary_keeps_closed049_and_stopped21_guard(self):
+        labels = {f'{i:03}-older' for i in range(1, 46)} | {
+            '046-owner-config', '047-claim-sync', '048-claim-confirm', '049-claim-sync',
+            'providers', 'providers-r1-successor', 'providers-r1-startup', 'providers-r1-entry',
+            'providers-r1-history', 'providers-r1-published', 'providers-r1-recovered',
+            'providers-r1-coldstart', 'providers-r1-terminal'}
+        outcome = {'automatic_retry_authorized': False, 'cleanup_errors': [],
+            'error': 'PHASE_FAILED_SEE_PRIVATE_CAPTURE', 'native_stop': {'history_preserved': True,
+            'process_records': 21, 'run_id': 'c722be6738b24f25ab61583bb9d8d6f1', 'status': 'STOPPED'},
+            'owned_children': [{'exit_code': 0, 'pid': 3225311}], 'real_clock_error': None,
+            'retained_same_journey': True, 'success': False}
+        driver._validate_wallet_boundary_prefix(labels, outcome)
+        for wrong in [labels | {'050-owner-config'}, labels-{'048-claim-confirm'},
+                      labels | {'providers-r1-unreviewed'}]:
+            with self.assertRaises(driver.Refused): driver._validate_wallet_boundary_prefix(wrong, outcome)
+        for wrong in [{**outcome, 'cleanup_errors': ['uncertain']},
+                      {**outcome, 'native_stop': {**outcome['native_stop'], 'process_records': 22}},
+                      {**outcome, 'native_stop': {**outcome['native_stop'], 'status': 'RUNNING'}}]:
+            with self.assertRaises(driver.Refused): driver._validate_wallet_boundary_prefix(labels, wrong)
+        with self.assertRaisesRegex(driver.Refused, 'EXACT_OBSERVED_STARTUP_SLOT'):
+            driver.observe_retained_cold_node(None, observation='03')
+        with self.assertRaisesRegex(driver.Refused, 'EXACT_OBSERVED_STARTUP_SLOT'):
+            driver.observe_retained_cold_node(None, observation='04', wallet_boundary=True)
+
+    def test_wallet_boundary_runs_two_syncs_then_stops_without_financial_commands(self):
+        class Run:
+            def enforce_workload_envelope(self): pass
+            def start(self): pass
+        class Journey:
+            fail = False
+            def __init__(self, *args, **kwargs): self.calls=[]; instances.append(self)
+            def height(self): return 1385
+            def until(self, action, predicate, code): self.assertion = predicate(action())
+            def clock(self, **kwargs): self.clock_options = kwargs
+            def providers(self, **kwargs): self.provider_options = kwargs
+            def phase(self, stage, **kwargs):
+                self.calls.append((stage, kwargs)); return {}, driver.ROOT/'config'
+            def owner(self, config, command):
+                self.calls.append(dict(command))
+                if self.fail and command['height'] == 1766: raise driver.Refused('COMPONENT_BOUNDARY_FAILURE')
+                return {'height': command['height']}
+        previous = driver.ROOT
+        try:
+            for fail in [False, True]:
+                with tempfile.TemporaryDirectory() as temporary:
+                    driver.ROOT=Path(temporary).resolve(); instances=[]; Journey.fail=fail
+                    selection={'run_id':'component','journey_roles':{},'claim_wallet':{},'provider_server':{}}
+                    with mock.patch.object(driver,'prepare_r1_wallet_boundary',return_value=(selection,None,Run())), mock.patch.object(driver,'Journey',Journey), mock.patch.object(driver,'observe_retained_cold_node') as observed, mock.patch.object(driver,'stop_owned_journey') as stopped:
+                        if fail:
+                            with self.assertRaisesRegex(driver.Refused,'COMPONENT_BOUNDARY_FAILURE'):
+                                driver.continue_r1_wallet_boundary(None)
+                        else:
+                            self.assertFalse(driver.continue_r1_wallet_boundary(None)['native_acceptance_claimed'])
+                        observed.assert_called_once_with(mock.ANY, observation='03', wallet_boundary=True)
+                        self.assertEqual(stopped.call_args.args[2], not fail)
+                        self.assertEqual(instances[0].calls, [('config', {'restored':True,'height':1385}),
+                            {'op':'sync','height':1385}, {'op':'sync','height':1766}])
+                        self.assertEqual(instances[0].provider_options, {'resume':True,'label':'providers-r1-wallet-boundary'})
+                        with self.assertRaises(FileExistsError): driver.continue_r1_wallet_boundary(None)
+        finally: driver.ROOT=previous
 
     def test_real_partition_and_fractional_request(self):
         plan = driver.journey_plan()

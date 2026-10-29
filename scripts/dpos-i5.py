@@ -83,11 +83,12 @@ def read_json(path):
     return json.loads(path.read_bytes(), object_pairs_hook=pairs)
 
 
-def retained_sha(path):
+def retained_sha(path, *, allow_empty=False):
     path = Path(path)
     info = path.lstat()
     need(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode)
-         and info.st_uid == os.getuid() and 0 < info.st_size <= MAX_JSON,
+         and info.st_uid == os.getuid() and (0 < info.st_size or allow_empty and info.st_size == 0)
+         and info.st_size <= MAX_JSON,
          'RETAINED_FILE_REQUIRED')
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -469,12 +470,15 @@ class Journey:
             result = self.owner(config, {'op': 'confirm', 'plan': planned['plan']})
         return {'planned': planned, 'transaction': transaction, 'height': height, 'confirmed': result}
 
-    def clock(self, *, resume=False, r1=False, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False, recovered_repair=False, unsealed_repair=False, terminal_repair=False):
+    def clock(self, *, resume=False, r1=False, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False, recovered_repair=False, unsealed_repair=False, terminal_repair=False, wallet_boundary=False):
         need((not terminal_repair or unsealed_repair) and (not unsealed_repair or recovered_repair) and (not recovered_repair or published_repair) and (not r1 or resume) and (not startup_repair or r1)
              and (not entry_repair or startup_repair) and (not history_repair or entry_repair)
              and (not published_repair or history_repair), 'R1_RETAINS_EXISTING_CLOCK_ONLY')
+        need(not wallet_boundary or (r1 and resume), 'WALLET_BOUNDARY_RETAINS_ORIGINAL_CLOCK')
         funding_deadline = 1793209284+604800-1
-        if unsealed_repair:
+        if wallet_boundary:
+            origin, funding_deadline = retained_r1_wallet_boundary_clock()
+        elif unsealed_repair:
             origin, funding_deadline = retained_r1_unsealed_clock(terminal=terminal_repair)
         elif recovered_repair:
             origin, funding_deadline = retained_r1_recovered_clock()
@@ -524,7 +528,7 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor', 'providers-r1-startup', 'providers-r1-entry', 'providers-r1-history', 'providers-r1-published', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart', 'providers-r1-terminal')), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor', 'providers-r1-startup', 'providers-r1-entry', 'providers-r1-history', 'providers-r1-published', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart', 'providers-r1-terminal', 'providers-r1-wallet-boundary')), 'EXACT_PROVIDER_CAPTURE_LABEL')
         label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.provider_server['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
@@ -1605,9 +1609,14 @@ def cold_node_sample(pid, start_ticks):
             'rss_kib':rss,'read_bytes':io.get('read_bytes',0),'write_bytes':io.get('write_bytes',0)}
 
 
-def observe_retained_cold_node(run, *, observation="01"):
+def observe_retained_cold_node(run, *, observation="01", wallet_boundary=False):
     """One original managed node; no engine starts until real ABCI readiness."""
-    need(observation in ('01','02'), 'EXACT_OBSERVED_STARTUP_SLOT')
+    need((observation in ('01','02') and not wallet_boundary)
+         or (observation == '03' and wallet_boundary), 'EXACT_OBSERVED_STARTUP_SLOT')
+    if wallet_boundary:
+        need(ROOT == CANONICAL_CHECKOUT/'.local/CEC-DPoS/S04-I5/run-r1-01'
+             and run.manifest['run_id'] == 'c722be6738b24f25ab61583bb9d8d6f1',
+             'EXACT_WALLET_BOUNDARY_OBSERVATION')
     operators=run.manifest['validators']
     need(len(operators)==1, 'EXACT_ONE_I5_COLD_NODE')
     operator=operators[0];host,port=operator['abci_address'].rsplit(':',1)
@@ -1805,6 +1814,175 @@ def continue_r1_unsealed(args, *, coldstart=False, terminal=False):
             raise
         finally:
             stop_owned_journey(capture,journey,success,error,ROOT/f'execution-outcome-{label}-01.json')
+
+
+_R1_WALLET_BOUNDARY_HASHES = {
+    'native/processes.json': 'ef81ac63173329e2500cbda17c2ec962519dd3b15c4b6b32a6a766793b1e13ff',
+    'native/native-signing-guards/v000.json': '142b0671d7df31e4bc09c9f7b6f1bf7c8ad119f7b04956892f34ce370465a9db',
+    'clock': 'a0715a1ee5f71e05d3b7b3d416444df2f59027c5215fd4f1658b6ef5219ef457',
+    'r1-terminal-selection.json': '7990ee97d16b031283402d8f34df2431701b986038241ed34d755dbe470d9647',
+    'r1-terminal-continuation.json': 'add025e277769c089b1542414b963e1c88d126b52f3da371e4f0daf72bf3436e',
+    'execution-outcome-r1-terminal-01.json': '75b9ffa619de8ae9e229edbaaeccd005dc1877903a41cbc852b076f70bbe7307',
+    'captures/claim-input-045.json': 'b4bb402712a4bb32ceaca691b2ab181274abac4261e8dfa48e313f7880156ea9',
+    'captures/048-claim-confirm/stdout': '900e45578d3fdb14c3aecee578289dfd37af6126f39ba2010e2daf634e335e66',
+    'captures/048-claim-confirm/result.json': 'd24219f6de94b955cf36d25bd2aca88e2d35eef45b9317b7083f55ec8fe9653c',
+    'captures/048-claim-confirm/process.json': '6bb6b36628c6115f975c54b75aee28bafe1090185035156d74329254e9aa5185',
+    'captures/049-claim-sync/stdout': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    'captures/049-claim-sync/stderr': '258af8d5f87617878f347814c1f8289bee194354d7beef73b3c0f1675bb764b8',
+    'captures/049-claim-sync/process.json': '685bc52ad0877870e87c83f2e0aef40953962cc1ddfe803f0bcc271fe90f0ced',
+    'captures/049-claim-sync/result.json': '1b2f5a083325c33035cb246dcb6ceb08b00a036dfd9bf30e39aa76843a88af4f',
+    'r/send/native-34/native-binding': '7bac2675d8ed317a9467ccf9f404add1b5a89adc617dd5141d941b6bc358c0b5',
+    'r/send/native-34/descriptor': 'dc3d8c2ff4e56bf6c2a8fd67556da392b74e37d07e2affc38e9757696721522c',
+    'r/send/native-34/committed': '71c40a8120c87d46db4bf3d501db23ef736c1e082c5981d2166ff870a0a5296b',
+    'recovery/r/restored/keyring/current-head': '7de6d86b027374af8c52b9f9decdecd278762d969f076c3d38a71c49cb386064',
+    'publication-verifier-0a490c9c3f27257c70240172fa71fe96/archive-check-566811967ace4fb898222d80e9b3022a.status': 'c305d066eac81c3330c8d6636de49a43f9a4d52baecaa2b9f76c52d109cc8665',
+}
+_R1_WALLET_BOUNDARY_COMMANDS = ({'op': 'sync', 'height': 1385}, {'op': 'sync', 'height': 1766})
+
+
+def retained_r1_wallet_boundary_clock():
+    for name, digest in {'clock': _R1_WALLET_BOUNDARY_HASHES['clock'],
+                         'service-origin.json': _R1_POSTFENCE_HASHES['service-origin.json'],
+                         'funding-origin': _R1_POSTFENCE_HASHES['funding-origin']}.items():
+        need(retained_sha(ROOT/name) == digest, 'R1_WALLET_BOUNDARY_ORIGINAL_CLOCK')
+    need(not os.path.lexists(ROOT/'clock-next'), 'R1_NO_UNCERTAIN_CLOCK_UPDATE')
+    previous = int.from_bytes((ROOT/'clock').read_bytes(), 'big')
+    need(previous == 1793277473, 'R1_WALLET_BOUNDARY_CLOSED_HIGHWATER')
+    return _validate_r1_clock(read_json(ROOT/'service-origin.json'), previous,
+        int.from_bytes((ROOT/'funding-origin').read_bytes(), 'big'), int(time.time()),
+        startup_repair=True, entry_repair=True, history_repair=True, published_repair=True)
+
+
+def _validate_wallet_boundary_prefix(captures, outcome):
+    numbered = {name for name in captures if name[:3].isdigit()}
+    need(len(numbered) == 49 and {int(name[:3]) for name in numbered} == set(range(1, 50))
+         and {name for name in numbered if int(name[:3]) >= 46} == {
+             '046-owner-config', '047-claim-sync', '048-claim-confirm', '049-claim-sync'},
+         'R1_WALLET_BOUNDARY_CLOSED049_ONLY')
+    need(captures-numbered == {'providers', 'providers-r1-successor', 'providers-r1-startup',
+         'providers-r1-entry', 'providers-r1-history', 'providers-r1-published',
+         'providers-r1-recovered', 'providers-r1-coldstart', 'providers-r1-terminal'},
+         'R1_WALLET_BOUNDARY_NO_UNREVIEWED_PROVIDER_CAPTURE')
+    need(outcome == {'automatic_retry_authorized': False, 'cleanup_errors': [],
+        'error': 'PHASE_FAILED_SEE_PRIVATE_CAPTURE', 'native_stop': {'history_preserved': True,
+        'process_records': 21, 'run_id': 'c722be6738b24f25ab61583bb9d8d6f1', 'status': 'STOPPED'},
+        'owned_children': [{'exit_code': 0, 'pid': 3225311}], 'real_clock_error': None,
+        'retained_same_journey': True, 'success': False}, 'R1_WALLET_BOUNDARY_EXACT_CLEAN_STOP')
+
+
+def prepare_r1_wallet_boundary(args):
+    """One stopped Sync049 diagnosis; retained byte pins provide no authority."""
+    need(CHECKOUT == CANONICAL_CHECKOUT and ROOT == CANONICAL_CHECKOUT/'.local/CEC-DPoS/S04-I5/run-r1-01'
+         and args.artifact_build == 'ccacafbf676fa3d1e16d012fb960c1d5f5d20b21d80c6ad7182bc854621ecc6c'
+         and args.worker_build == '987db8bf15bbea4a050cc72e88e49c845fb33d2933d923925f4ee48fb6a9fa80'
+         and args.successor_build is not None and args.window_scale_seconds == 60, 'EXACT_R1_WALLET_BOUNDARY_ONLY')
+    hashes = {**_R1_WALLET_BOUNDARY_HASHES, **{name: _R1_POSTFENCE_HASHES[name] for name in (
+        'runtime.json', 'native/manifest.json', 'original-public-bindings', 'original-owner-offline.json')}}
+    need(all(retained_sha(ROOT/name, allow_empty=name.endswith('/stdout')) == digest
+             for name, digest in hashes.items()), 'R1_WALLET_BOUNDARY_RETAINED_IDENTITIES')
+    _validate_wallet_boundary_prefix({p.name for p in (ROOT/'captures').iterdir() if p.is_dir()},
+                                    read_json(ROOT/'execution-outcome-r1-terminal-01.json'))
+    need({p.name for p in (ROOT/'r/send').glob('native-*')} == {f'native-{i}' for i in range(1, 35)},
+         'R1_WALLET_BOUNDARY_ORIGINAL34_ONLY')
+    label = 'r1-wallet-boundary'
+    need(all(not os.path.lexists(ROOT/name) for name in ('w/r', 'onward-intent.json', 'result.json',
+        f'{label}-selection.json', f'{label}-continuation.json', f'{label}-completion.lock', f'{label}-result.json',
+        f'execution-outcome-{label}-01.json', 'captures/providers-r1-wallet-boundary',
+        'native-coldstart-observation-03.jsonl', 'native-coldstart-observation-result-03.json',
+        'captures/journey-input-046.json', 'captures/journey-output-046.json',
+        'captures/claim-input-047.json', 'captures/claim-input-048.json')), 'R1_WALLET_BOUNDARY_ONE_USE_NO_ONWARD')
+    need(read_json(ROOT/'captures/claim-input-045.json') == _R1_WALLET_BOUNDARY_COMMANDS[1]
+         and read_json(ROOT/'captures/049-claim-sync/result.json')['exit_code'] == 1
+         and all(read_json(ROOT/f'captures/{name}/result.json')['exit_code'] == 0 for name in (
+             '046-owner-config', '047-claim-sync', '048-claim-confirm')), 'R1_EXACT_ORIGINAL_SYNC049')
+    confirmed = read_json(ROOT/'captures/048-claim-confirm/stdout')
+    need(confirmed['transaction'] == read_json(ROOT/'captures/043-claim-prove/stdout')['transaction']
+         and confirmed['height'] == 1384 and confirmed['payout_atoms'] == 500120500000
+         and type(confirmed['payout_nullifier']) is str and HEX.fullmatch(confirmed['payout_nullifier']),
+         'R1_ORIGINAL_REDEMPTION_CONFIRMED_NO_REPROOF')
+    binding = (ROOT/'r/send/native-34/native-binding').read_bytes()
+    need(len(binding) == 201 and binding[160] == 1 and binding[32:64].hex()
+         == hashes['recovery/r/restored/keyring/current-head'], 'R1_SELECTED_ORIGINAL_PRIVATE_CONFIRM34')
+    clock, end = retained_r1_wallet_boundary_clock()
+    store = artifact_module().Store(create=False)
+    need(store.root == Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store'), 'CANONICAL_ARTIFACT_STORE_REQUIRED')
+    prior = read_json(ROOT/'r1-terminal-selection.json')
+    provider_build = '35cde9f50feaaa523d177984fa07b2921905393e3c40b61278ecfe303b4fd758'
+    _, provider = store.select(provider_build)
+    row = provider['roles']['provider']
+    server = {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+    need(prior['artifact_build'] == provider_build and set(provider['roles']) == {'provider'}
+         and server == prior['provider_server'] and row['sha256']
+         == 'e433b27a23e036db73c9fd87c922c2bbc91b286cd8144356a006db2483c2c557', 'R1_BYTE_EXACT_TERMINAL_PROVIDER')
+    _, build = store.select(args.successor_build)
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=CHECKOUT, text=True).strip()
+    tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=CHECKOUT, text=True).strip()
+    p = build['provenance']
+    need(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=CHECKOUT)
+         and set(build['roles']) == {'wallet'} and p.get('schema') == 'cec-dpos-i5-r1-wallet-boundary-build-v1'
+         and p.get('source_revision') == revision and p.get('source_tree') == tree and p.get('source_dirty') is False
+         and p.get('original_runtime') == args.artifact_build and p.get('original_workers') == args.worker_build
+         and p.get('retained_provider_build') == provider_build
+         and p.get('prior_terminal_selection_sha256') == hashes['r1-terminal-selection.json']
+         and p.get('repair_stage') == 'sync049-fixed-stage-attribution'
+         and p.get('diagnostic_commands') == list(_R1_WALLET_BOUNDARY_COMMANDS)
+         and p.get('focused_checks') == p.get('bounded_review') == 'PASS', 'R1_REVIEWED_COMMITTED_DIAGNOSTIC_WALLET')
+    row = build['roles']['wallet']
+    wallet = {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+    need(wallet != prior['claim_wallet'], 'R1_NEW_DIAGNOSTIC_CLAIM_ROLE_ONLY')
+    # These two directly executed original roles are checked once at startup.
+    for name in ('wallet', 'provider'):
+        role = prior['journey_roles'][name]
+        need(str(store.verify(role['sha256_hex'])) == role['path'], 'R1_UNCHANGED_JOURNEY_CLIENT_ROLE')
+    frozen = load_lab()._load_dpos_i5_frozen_module('cec_dpos_i5_r1_boundary_original_lab',
+        ROOT/'native/bin/cec-lab-driver.py', 'a4af3d635b4a27f0ae2bed9c3e7129641cf476316f3d65729cded8127c2aef5c')
+    run = frozen.Run(ROOT/'native')
+    records = run.processes()
+    need(run.manifest['run_id'] == prior['run_id'] == 'c722be6738b24f25ab61583bb9d8d6f1'
+         and len(records) == 21 and all(not run.check_process(record) for record in records)
+         and not artifact_module().process_references(ROOT, [])['active_pids'], 'R1_WALLET_BOUNDARY_STOPPED_SAME_NATIVE')
+    return {'schema': 'cec-dpos-i5-r1-wallet-boundary-selection-v1', 'run_id': prior['run_id'],
+        'source_revision': revision, 'source_tree': tree, 'artifact_build': args.successor_build,
+        'journey_roles': prior['journey_roles'], 'claim_wallet': wallet, 'provider_server': server,
+        'retained_hashes': hashes, 'retained_clock_seconds': clock, 'original_funding_deadline': end,
+        'helper_sha256': retained_sha(CHECKOUT/'scripts/dpos-i5.py'),
+        'diagnostic_commands': list(_R1_WALLET_BOUNDARY_COMMANDS)}, frozen, run
+
+
+def continue_r1_wallet_boundary(args):
+    selection, frozen, run = prepare_r1_wallet_boundary(args)
+    capture = Capture(); capture.ordinal = 49
+    journey = None; success = False; error = None
+    label = 'r1-wallet-boundary'
+    with (ROOT/f'{label}-completion.lock').open('xb') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        save(ROOT/f'{label}-selection.json', selection)
+        save(ROOT/f'{label}-continuation.json', {'schema': 'cec-dpos-i5-r1-wallet-boundary-continuation-v1',
+            'run_id': selection['run_id'], 'selection_sha256': retained_sha(ROOT/f'{label}-selection.json'),
+            'prior_terminal_consumption_sha256': _R1_WALLET_BOUNDARY_HASHES['r1-terminal-continuation.json'],
+            'created_unix_seconds': int(time.time())})
+        try:
+            run.enforce_workload_envelope()
+            journey = Journey(capture, frozen, run, selection['journey_roles'],
+                claim_wallet=selection['claim_wallet'], provider_server=selection['provider_server'])
+            journey.counter = 45
+            observe_retained_cold_node(run, observation='03', wallet_boundary=True)
+            run.start(); journey.until(journey.height, lambda h: h >= 1385, 'RETAINED_REDEEM_NATIVE_HISTORY')
+            journey.clock(resume=True, r1=True, wallet_boundary=True)
+            journey.providers(resume=True, label='providers-r1-wallet-boundary')
+            _, config = journey.phase('config', restored=True, height=1385)
+            for command in _R1_WALLET_BOUNDARY_COMMANDS:
+                need(journey.owner(config, command) == {'height': command['height']}, 'R1_DIAGNOSTIC_EXACT_SYNC_HEIGHT')
+            result = {'status': 'WALLET_BOUNDARY_DIAGNOSTIC_COMPLETED',
+                'commands': list(_R1_WALLET_BOUNDARY_COMMANDS), 'new_financial_operations': 0,
+                'native_acceptance_claimed': False}
+            save(ROOT/f'{label}-result.json', result); success = True
+            return result
+        except BaseException as caught:
+            error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+            raise
+        finally:
+            stop_owned_journey(capture, journey, success, error, ROOT/f'execution-outcome-{label}-01.json')
 
 
 def retained_runtime_roles(args):
@@ -3087,7 +3265,7 @@ def continue_original_history02(args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered', 'resume-r1-unsealed', 'resume-r1-coldstart', 'resume-r1-terminal', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered', 'resume-r1-unsealed', 'resume-r1-coldstart', 'resume-r1-terminal', 'resume-r1-wallet-boundary', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--successor-build')
@@ -3098,7 +3276,7 @@ def main():
     if args.action == 'plan':
         result = journey_plan(args.window_scale_seconds)
     else:
-        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered', 'resume-r1-unsealed', 'resume-r1-coldstart', 'resume-r1-terminal'), 'R1_OLD_CONTINUATIONS_DISABLED')
+        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered', 'resume-r1-unsealed', 'resume-r1-coldstart', 'resume-r1-terminal', 'resume-r1-wallet-boundary'), 'R1_OLD_CONTINUATIONS_DISABLED')
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)
@@ -3114,6 +3292,8 @@ def main():
             result = continue_r1_successor(args, startup_repair=True, entry_repair=True, history_repair=True)
         elif args.action == 'resume-r1-terminal':
             result = continue_r1_unsealed(args, coldstart=True, terminal=True)
+        elif args.action == 'resume-r1-wallet-boundary':
+            result = continue_r1_wallet_boundary(args)
         elif args.action == 'resume-r1-coldstart':
             result = continue_r1_unsealed(args, coldstart=True)
         elif args.action == 'resume-r1-unsealed':

@@ -6982,7 +6982,10 @@ pub(crate) fn history_stage<T>(stage: &'static str, result: Result<T>) -> Result
 }
 
 pub(crate) fn history_failure(stage: &'static str, error: &WalletError) {
-    #[cfg(all(test, feature = "pndr-send-candidate"))]
+    #[cfg(any(
+        feature = "pndr-local-network-candidate",
+        all(test, feature = "pndr-send-candidate")
+    ))]
     {
         let class = match error {
             WalletError::History => "HISTORY",
@@ -6995,11 +6998,17 @@ pub(crate) fn history_failure(stage: &'static str, error: &WalletError) {
             WalletError::Artifact => "ARTIFACT",
             WalletError::NotSynchronized => "NOT_SYNCHRONIZED",
             WalletError::Busy => "BUSY",
+            WalletError::Note => "NOTE",
+            WalletError::Network => "NETWORK",
+            WalletError::Crypto => "CRYPTO",
             _ => "OTHER",
         };
         eprintln!("S23_HISTORY_STAGE stage={stage} class={class}");
     }
-    #[cfg(not(all(test, feature = "pndr-send-candidate")))]
+    #[cfg(not(any(
+        feature = "pndr-local-network-candidate",
+        all(test, feature = "pndr-send-candidate")
+    )))]
     let _ = (stage, error);
 }
 
