@@ -55,7 +55,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const DPOS_I5_RUN: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r1-01";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r2-01";
 fn extended_local_codec(codec: ArchiveCodec) -> bool {
     matches!(
         codec,
