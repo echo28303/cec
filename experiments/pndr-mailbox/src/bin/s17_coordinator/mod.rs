@@ -1,7 +1,7 @@
 //! S17's finite owner-local join. Provider children host both independently
 //! granted owner namespaces; all writes still cross the actual mailbox API.
 use super::*;
-use pndr_mailbox::{Node, store::Store};
+use pndr_mailbox::{store::Store, Node};
 use std::{
     fs::{File, OpenOptions},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
@@ -1843,7 +1843,13 @@ impl Driver {
             self.sender
                 .stable(&dir.join("native-binding"), &binding.encode())?;
             self.sender.stable(&dir.join("descriptor"), descriptor)?;
-            self.sender.stable(&dir.join("archive"), archive)?;
+            stage = "EXACT_ARCHIVE";
+            current_local::stable_native_archive(
+                &dir.join("archive"),
+                archive,
+                self.sender.pair.capacity,
+            )?;
+            stage = "EXACT_BINDING";
             self.retain_native_writer(&dir)?;
             let mut added_upload: [Upload; 2] = std::array::from_fn(|_| Upload {
                 members: vec![],
@@ -2619,6 +2625,7 @@ impl Driver {
             && body.is_empty()
             && self.startup_pending.as_ref().is_some_and(|pending| {
                 pending.is_i5_bare_history(&self.sender.work, self.sender.pair.capacity)
+                    || pending.is_i5_unsealed_history(&self.sender.work, self.sender.pair.capacity)
             });
         let result = self.handle_inner(op, body);
         let core_ms = started.elapsed().as_millis();
@@ -2680,6 +2687,12 @@ impl Driver {
         if let Some(pending) = self.startup_pending.as_ref() {
             match op {
                 1 | 2 => (), // Only authenticated observation/current reads.
+                32 if body.is_empty()
+                    && pending
+                        .is_i5_unsealed_history(&self.sender.work, self.sender.pair.capacity) =>
+                {
+                    return s19::discover_i5_unsealed_current(self);
+                }
                 32 if body.is_empty()
                     && pending.is_i5_bare_history(&self.sender.work, self.sender.pair.capacity) =>
                 {

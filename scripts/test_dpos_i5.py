@@ -21,6 +21,9 @@ class PlanTests(unittest.TestCase):
         with mock.patch.object(sys, 'argv', args), mock.patch.object(driver, 'continue_r1_recovered', return_value={'component': True}) as action, contextlib.redirect_stdout(io.StringIO()):
             driver.main()
         action.assert_called_once()
+        with mock.patch.object(sys, 'argv', ['dpos-i5.py', 'resume-r1-unsealed', '--artifact-build', 'component-test']), mock.patch.object(driver, 'continue_r1_unsealed', return_value={'component': True}) as unsealed, contextlib.redirect_stdout(io.StringIO()):
+            driver.main()
+        unsealed.assert_called_once()
 
     def test_reused_restored_snapshot_prefetches_same_height_with_corrected_owner(self):
         class Capture:
@@ -38,7 +41,7 @@ class PlanTests(unittest.TestCase):
                 (driver.ROOT/'captures').mkdir()
                 capture = Capture()
                 journey = driver.Journey(capture, None, None,
-                    {'wallet': {'path': '/unchanged-journey'}}, claim_wallet={'path': '/corrected-owner'})
+                    {'wallet': {'path': '/unchanged-journey'}, 'provider': {'path': '/unchanged-client'}}, claim_wallet={'path': '/corrected-owner'})
                 journey.restored_config = driver.ROOT/'restored-config.json'
                 journey.counter = 19
                 journey.phase('status', restored=True, height=459)
@@ -75,10 +78,12 @@ class PlanTests(unittest.TestCase):
                 journey.providers()
                 (driver.ROOT/'provider-setup-plan').write_bytes((driver.ROOT/'provider-plan').read_bytes())
                 journey.providers(resume=True, label='providers-r1-recovered')
-                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered'])
+                journey.provider_server = {'path': '/corrected-server'}
+                journey.providers(resume=True, label='providers-r1-unsealed')
+                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered', 'providers-r1-unsealed'])
                 with self.assertRaisesRegex(driver.Refused, 'EXACT_PROVIDER_CAPTURE_LABEL'):
                     journey.providers(resume=True, label='providers-r1-unreviewed')
-                self.assertEqual(len(capture.labels), 2)
+                self.assertEqual(len(capture.labels), 3)
         finally:
             driver.ROOT = previous
 

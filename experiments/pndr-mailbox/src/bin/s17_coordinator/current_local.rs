@@ -42,6 +42,22 @@ pub(super) fn raw_limit(cap: w::Capacity) -> usize {
         4 * 1024 * 1024
     }
 }
+pub(super) fn stable_native_archive(
+    path: &Path,
+    bytes: &[u8],
+    capacity: w::Capacity,
+) -> Result<()> {
+    let limit = raw_limit(capacity);
+    // Refuse before allocating durable state. Re-entry keeps the original
+    // transcript, including an archive retained before a failed readback.
+    l::need(!bytes.is_empty() && bytes.len() <= limit)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => l::write(path, bytes)?,
+        Err(_) => return Err(Error::StorageUnavailable),
+    }
+    l::need(l::read(path, limit)?.as_slice() == bytes)
+}
 pub(super) fn sealed_limit(cap: w::Capacity) -> usize {
     if cap.is_extended_local() {
         w::S28Local::SEALED_ARCHIVE_BYTES as usize
@@ -1985,6 +2001,87 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_archive_stable_io_uses_existing_capacity_and_preserves_exact_bytes() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Path::new(l::PRIVATE_DPOS_I5)
+            .join(format!(".native-archive-io-test-{}", hex_id(&l::random()?)));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let _scratch = Scratch(directory.clone());
+        let cap = w::Capacity::DposI5LocalV1;
+        let bytes = vec![0x5a; 7_302_997];
+        assert!(bytes.len() > 6 * 1024 * 1024 && bytes.len() <= raw_limit(cap));
+
+        let path = directory.join("archive");
+        stable_native_archive(&path, &bytes, cap)?;
+        let before = std::fs::metadata(&path).map_err(|_| Error::StorageUnavailable)?;
+        stable_native_archive(&path, &bytes, cap)?;
+        let after = std::fs::metadata(&path).map_err(|_| Error::StorageUnavailable)?;
+        assert_eq!(
+            (
+                before.dev(),
+                before.ino(),
+                before.len(),
+                before.mtime(),
+                before.mtime_nsec()
+            ),
+            (
+                after.dev(),
+                after.ino(),
+                after.len(),
+                after.mtime(),
+                after.mtime_nsec()
+            )
+        );
+        assert_eq!(l::read(&path, raw_limit(cap))?.as_slice(), bytes.as_slice());
+
+        let mut changed = bytes.clone();
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        assert!(stable_native_archive(&path, &changed, cap).is_err());
+        assert!(stable_native_archive(&path, &bytes, w::Capacity::S18LabV1).is_err());
+        assert_eq!(l::read(&path, raw_limit(cap))?.as_slice(), bytes.as_slice());
+        let refused = directory.join("refused-archive");
+        assert!(stable_native_archive(&refused, &bytes, w::Capacity::S18LabV1).is_err());
+        assert!(stable_native_archive(&refused, &[], cap).is_err());
+        let over_limit = vec![0; raw_limit(cap) + 1];
+        assert!(stable_native_archive(&refused, &over_limit, cap).is_err());
+        assert!(stable_native_archive(&path, &over_limit, cap).is_err());
+        assert!(
+            !refused
+                .try_exists()
+                .map_err(|_| Error::StorageUnavailable)?
+        );
+        let after_refusals = std::fs::metadata(&path).map_err(|_| Error::StorageUnavailable)?;
+        assert_eq!(
+            (
+                before.dev(),
+                before.ino(),
+                before.len(),
+                before.mtime(),
+                before.mtime_nsec()
+            ),
+            (
+                after_refusals.dev(),
+                after_refusals.ino(),
+                after_refusals.len(),
+                after_refusals.mtime(),
+                after_refusals.mtime_nsec()
+            )
+        );
+        assert_eq!(l::read(&path, raw_limit(cap))?.as_slice(), bytes.as_slice());
+        Ok(())
+    }
     #[test]
     fn i5_original_expected_public_pins_require_exact_pre_loss_contract() {
         let mut raw = b"CEC-DPOS-I5-ORIGINAL-PUBLIC-BINDINGS-v1\0".to_vec();

@@ -137,3 +137,12 @@ history downloader and holds its cache lease through authenticated replay.
 The requested height is never a finality assertion, and no controller cache
 is copied into recovery. Rewind, failed retrieval and invalid replay refuse;
 one absolute 1800-second invocation bound covers retrieval and selection.
+
+Native archive retention uses the already declared capacity bound, including
+archives above the inherited small reader ceiling. An exact unsealed I5 history
+candidate remains quarantined as DATA until its unchanged durable wallet intent
+is replayed and the ordinary publication completes. Its three-file prefix grants
+no writer authority; full signed inventory, saved FENCE successor credentials,
+fresh CURRENT and exact request bytes are required. Failed redemption Sync
+retains the original proof, candidate and locks; only original Confirm can
+record the redeemed note after exact pending-publication recovery.

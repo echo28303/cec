@@ -486,6 +486,8 @@ pub(super) fn discovered_upload(
 pub(super) struct StartupPendingNative {
     pub(super) serial: u64,
     pub(super) reconciled: bool,
+    // Derived only from the exact three-file pre-seal phase at startup.
+    unsealed: bool,
     // None is an exact pre-statement binding. It carries no protected or
     // committed obligation claim, including the one retained I5 history prefix.
     statement: Option<w::Statement>,
@@ -499,12 +501,42 @@ impl StartupPendingNative {
         capacity == w::Capacity::DposI5LocalV1
             && work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
             && self.serial == 15
+            && !self.unsealed
             && self.statement.is_none()
             && self.binding.command_kind == 2
             && self.binding.parent != [0; 32]
             && self.binding.head != self.binding.parent
             && self.intent.is_empty()
             && self.control == [0; 32]
+    }
+
+    pub(super) fn is_i5_unsealed_history(&self, work: &Path, capacity: w::Capacity) -> bool {
+        capacity == w::Capacity::DposI5LocalV1
+            && work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
+            && self.serial > 1
+            && self.unsealed
+            && self.serial <= w::S28Local::MAX_PUBLICATIONS as u64
+            && self.statement.is_none()
+            && self.binding.command_kind == 2
+            && self.binding.parent != [0; 32]
+            && self.binding.head != self.binding.parent
+            && self.intent.is_empty()
+            && self.control == [0; 32]
+    }
+
+    fn check_i5_unsealed_parent(
+        &self,
+        work: &Path,
+        pair: &w::Pair,
+        current: &v::Transaction,
+    ) -> Result<()> {
+        l::need(self.is_i5_unsealed_history(work, pair.capacity) && current.records.len() == 5)?;
+        let proof = certificate(pair, current)?;
+        l::need(i5_unsealed_parent_matches(
+            &self.binding,
+            proof.statement(),
+            checked(pair.identity())?,
+        ))
     }
 
     fn check_i5_bare_parent(
@@ -821,6 +853,20 @@ fn bare_pending_parent_matches(
         && binding.public_record == parent.native.public_record
         && binding.private_manifest != parent.native.private_manifest
 }
+fn i5_unsealed_parent_matches(
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    parent.capacity == w::Capacity::DposI5LocalV1
+        && parent.kind == w::PUBLISH
+        && parent.pair == pair
+        && binding.command_kind == 2
+        && binding.parent == parent.native.head
+        && binding.head != binding.parent
+        && binding.public_record != parent.native.public_record
+        && binding.private_manifest != parent.native.private_manifest
+}
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
     load_startup_pending_at(driver, false)
 }
@@ -911,6 +957,7 @@ fn load_startup_pending_at(
             pending = Some(StartupPendingNative {
                 serial,
                 reconciled: false,
+                unsealed: false,
                 statement: None,
                 binding,
                 descriptor,
@@ -927,14 +974,24 @@ fn load_startup_pending_at(
                 .try_exists()
                 .map_err(|_| Error::StorageUnavailable)?
         {
-            check_i5_bare_files(&dir)?;
+            let names = i5_pending_file_names(&dir)?;
+            let unsealed = i5_unsealed_names(&names);
+            l::need(unsealed || i5_bare_names(&names))?;
             let (parent, _) = predecessor.as_ref().ok_or(Error::MissingObject)?;
-            l::need(
-                serial == 15
-                    && parent.native.head == binding.parent
-                    && parent.native.public_record != binding.public_record
-                    && parent.native.private_manifest != binding.private_manifest,
-            )?;
+            if unsealed {
+                l::need(i5_unsealed_parent_matches(
+                    &binding,
+                    parent,
+                    checked(driver.sender.pair.identity())?,
+                ))?;
+            } else {
+                l::need(
+                    serial == 15
+                        && parent.native.head == binding.parent
+                        && parent.native.public_record != binding.public_record
+                        && parent.native.private_manifest != binding.private_manifest,
+                )?;
+            }
             let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
             let archive = l::read(
                 &dir.join("archive"),
@@ -947,13 +1004,18 @@ fn load_startup_pending_at(
             let retained = StartupPendingNative {
                 serial,
                 reconciled: false,
+                unsealed,
                 statement: None,
                 binding,
                 descriptor,
                 intent: Vec::new(),
                 control: [0; 32],
             };
-            l::need(retained.is_i5_bare_history(&driver.sender.work, driver.sender.pair.capacity))?;
+            l::need(if unsealed {
+                retained.is_i5_unsealed_history(&driver.sender.work, driver.sender.pair.capacity)
+            } else {
+                retained.is_i5_bare_history(&driver.sender.work, driver.sender.pair.capacity)
+            })?;
             pending = Some(retained);
             continue;
         }
@@ -999,6 +1061,7 @@ fn load_startup_pending_at(
         pending = Some(StartupPendingNative {
             serial,
             reconciled: false,
+            unsealed: false,
             binding,
             statement: Some(statement),
             descriptor,
@@ -1153,6 +1216,72 @@ mod startup_pending_tests {
         Ok(v::Transaction { statement, records })
     }
     #[test]
+    fn i5_unsealed_history_requires_signed_publish_parent_and_exact_request() -> Result<()> {
+        let (pair, current) = signed_terminal_for(10, false, w::Capacity::DposI5LocalV1, false)?;
+        let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
+        let mut binding = current.statement.native.clone();
+        binding.parent = current.statement.native.head;
+        binding.head = [61; 32];
+        binding.public_record = [62; 32];
+        binding.private_manifest = [63; 32];
+        binding.command_kind = 2;
+        let pending = StartupPendingNative {
+            serial: 33,
+            reconciled: false,
+            unsealed: true,
+            statement: None,
+            binding,
+            descriptor: b"retained-descriptor".to_vec(),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        pending.check_i5_unsealed_parent(&work, &pair, &current)?;
+        pending.check_uncommitted_serial(32)?;
+        assert!(pending.check_uncommitted_serial(31).is_err());
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend(16u64.to_be_bytes());
+        request.extend(b"retained-archive");
+        pending.check_request(&request)?;
+        for at in [0, 201 + 4, request.len() - 1] {
+            let mut wrong = request.clone();
+            wrong[at] ^= 1;
+            assert!(pending.check_request(&wrong).is_err());
+        }
+        for field in 0..6 {
+            let mut wrong = pending.clone();
+            match field {
+                0 => wrong.binding.parent = [1; 32],
+                1 => wrong.binding.public_record = current.statement.native.public_record,
+                2 => wrong.binding.private_manifest = current.statement.native.private_manifest,
+                3 => wrong.binding.command_kind = 1,
+                4 => wrong.intent = vec![1],
+                _ => wrong.control = [1; 32],
+            }
+            assert!(wrong
+                .check_i5_unsealed_parent(&work, &pair, &current)
+                .is_err());
+        }
+        assert!(!pending.is_i5_unsealed_history(&work, w::Capacity::S28LocalV1));
+        assert!(!pending
+            .is_i5_unsealed_history(&Path::new(l::PRIVATE_DPOS_I5).join("p/send"), pair.capacity));
+        let (fence_pair, fence) = signed_terminal_for(10, false, w::Capacity::DposI5LocalV1, true)?;
+        assert!(pending
+            .check_i5_unsealed_parent(&work, &fence_pair, &fence)
+            .is_err());
+        let names = ["archive", "descriptor", "native-binding"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(i5_unsealed_names(&names));
+        for name in ["statement", "writer-0", "request-0-00", "committed"] {
+            let mut wrong = names.clone();
+            wrong.insert(name.to_owned());
+            assert!(!i5_unsealed_names(&wrong));
+        }
+        Ok(())
+    }
+    #[test]
     fn i5_bare_history_requires_signed_current_fence_and_exact_unallocated_request() -> Result<()> {
         let (pair, current) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
         let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
@@ -1165,6 +1294,7 @@ mod startup_pending_tests {
         let pending = StartupPendingNative {
             serial: 15,
             reconciled: false,
+            unsealed: false,
             statement: None,
             binding: binding.clone(),
             descriptor: b"retained-descriptor".to_vec(),
@@ -1870,6 +2000,7 @@ mod startup_pending_tests {
         let mut pending = StartupPendingNative {
             serial: 15,
             reconciled: false,
+            unsealed: false,
             statement: None,
             binding: fence.native.clone(),
             descriptor: b"retained-descriptor".to_vec(),
@@ -2115,6 +2246,7 @@ mod startup_pending_tests {
         let pending = StartupPendingNative {
             serial: 55,
             reconciled: false,
+            unsealed: false,
             binding: statement.native.clone(),
             statement: Some(statement),
             descriptor: b"retained-descriptor".to_vec(),
@@ -2202,6 +2334,7 @@ mod startup_pending_tests {
         let pending = StartupPendingNative {
             serial: 15,
             reconciled: false,
+            unsealed: false,
             statement: Some(statement.clone()),
             binding: statement.native.clone(),
             descriptor: b"retained-descriptor".to_vec(),
@@ -2228,6 +2361,7 @@ mod startup_pending_tests {
         let bare = StartupPendingNative {
             serial: pending.serial,
             reconciled: false,
+            unsealed: false,
             statement: None,
             binding: statement.native.clone(),
             descriptor: pending.descriptor.clone(),
@@ -2451,6 +2585,14 @@ pub(super) fn discover_current_startup(
     let pending = load_startup_pending(driver)?;
     if let Some(pending) = pending
         .as_ref()
+        .filter(|p| p.is_i5_unsealed_history(&driver.sender.work, driver.sender.pair.capacity))
+    {
+        discover_i5_unsealed_at(driver, pending, inventory)?;
+        driver.startup_pending = Some(pending.clone());
+        return Ok(());
+    }
+    if let Some(pending) = pending
+        .as_ref()
         .filter(|p| p.is_i5_bare_history(&driver.sender.work, driver.sender.pair.capacity))
     {
         discover_i5_bare_at(driver, pending, inventory)?;
@@ -2598,7 +2740,10 @@ fn restore_i5_published_writer(
 ) -> Result<()> {
     l::need(
         driver.sender.s13.is_none()
-            && driver.startup_pending.is_none()
+            && driver.startup_pending.as_ref().is_none_or(|pending| {
+                pending.is_i5_unsealed_history(&driver.sender.work, driver.sender.pair.capacity)
+                    && pending.binding.parent == current.statement.native.head
+            })
             && driver.publication_serial > 0
             && driver.publication_serial <= w::S28Local::MAX_PUBLICATIONS as u64,
     )?;
@@ -2702,7 +2847,14 @@ fn i5_bare_names(names: &std::collections::BTreeSet<String>) -> bool {
     }
     *names == expected
 }
-fn check_i5_bare_files(dir: &Path) -> Result<()> {
+fn i5_unsealed_names(names: &std::collections::BTreeSet<String>) -> bool {
+    *names
+        == ["archive", "descriptor", "native-binding"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+}
+fn i5_pending_file_names(dir: &Path) -> Result<std::collections::BTreeSet<String>> {
     pndr_mailbox::private_root(dir)?;
     let mut names = std::collections::BTreeSet::new();
     for entry in std::fs::read_dir(dir).map_err(|_| Error::StorageUnavailable)? {
@@ -2716,7 +2868,10 @@ fn check_i5_bare_files(dir: &Path) -> Result<()> {
         names.insert(entry.file_name().into_string().map_err(|_| Error::Denied)?);
         l::need(names.len() <= 18)?;
     }
-    l::need(i5_bare_names(&names))
+    Ok(names)
+}
+fn check_i5_bare_files(dir: &Path) -> Result<()> {
+    l::need(i5_bare_names(&i5_pending_file_names(dir)?))
 }
 
 fn i5_bare_writer_scope(pair: &w::Pair, proof: &w::Committed) -> Result<Vec<u8>> {
@@ -2796,6 +2951,64 @@ fn i5_bare_writer(
 
 // Fresh complete inventory is shared by startup and the guarded restorer's
 // read. A local prefix never supplies a statement or a completion certificate.
+fn discover_i5_unsealed_at(
+    driver: &mut Driver,
+    pending: &StartupPendingNative,
+    inventory: StartupSenderInventory,
+) -> Result<Vec<u8>> {
+    let dir = driver
+        .sender
+        .work
+        .join(format!("native-{}", pending.serial));
+    l::need(i5_unsealed_names(&i5_pending_file_names(&dir)?))?;
+    let descriptor = l::read(&dir.join("descriptor"), 24576)?;
+    let archive = l::read(
+        &dir.join("archive"),
+        current_local::raw_limit(driver.sender.pair.capacity),
+    )?;
+    l::need(
+        checked(w::NativeBinding::parse(&l::read(
+            &dir.join("native-binding"),
+            201,
+        )?))?
+            == pending.binding
+            && descriptor.as_slice() == pending.descriptor
+            && archive.len() as u64 == pending.binding.archive_length
+            && p::hash(&archive, &driver.sender.m) == pending.binding.archive_digest,
+    )?;
+    // There is no control, ciphertext, request or statement to reconcile. Fetch
+    // and authenticate the complete committed inventory without retaining a
+    // terminal or treating these three DATA files as a protected publication.
+    let mut stage = 0;
+    let response = discover_at(driver, &mut stage, None, true, true, Some(inventory), None)
+        .inspect_err(|error| {
+            eprintln!(
+                "I5_UNSEALED_HISTORY_DISCOVERY stage={stage} class={}",
+                *error as u8
+            )
+        })?;
+    pending.check_uncommitted_serial(driver.publication_serial)?;
+    let current = driver.sender.current()?;
+    pending.check_i5_unsealed_parent(&driver.sender.work, &driver.sender.pair, &current)?;
+    // Full ancestry and the existing saved FENCE successor, credentials and
+    // scopes establish the writer. No credential or epoch is created here.
+    restore_i5_published_writer(driver, &current, &response)?;
+    let after = driver.sender.current()?;
+    pending.check_i5_unsealed_parent(&driver.sender.work, &driver.sender.pair, &after)?;
+    l::need(after.encode()? == current.encode()?)?;
+    Ok(response)
+}
+
+pub(super) fn discover_i5_unsealed_current(driver: &mut Driver) -> Result<Vec<u8>> {
+    let pending = driver.startup_pending.clone().ok_or(Error::Denied)?;
+    l::need(
+        pending.is_i5_unsealed_history(&driver.sender.work, driver.sender.pair.capacity)
+            && !pending.reconciled,
+    )?;
+    let inventory = StartupSenderInventory::read(driver)?;
+    discover_i5_unsealed_at(driver, &pending, inventory)
+}
+
 fn discover_i5_bare_at(
     driver: &mut Driver,
     pending: &StartupPendingNative,
