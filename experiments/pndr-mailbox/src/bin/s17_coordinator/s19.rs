@@ -486,8 +486,8 @@ pub(super) fn discovered_upload(
 pub(super) struct StartupPendingNative {
     pub(super) serial: u64,
     pub(super) reconciled: bool,
-    // None is an original S30 owner's exact local binding before any provider
-    // statement exists. It carries no protected or committed obligation claim.
+    // None is an exact pre-statement binding. It carries no protected or
+    // committed obligation claim, including the one retained I5 history prefix.
     statement: Option<w::Statement>,
     binding: w::NativeBinding,
     descriptor: Vec<u8>,
@@ -495,6 +495,38 @@ pub(super) struct StartupPendingNative {
     control: p::Id,
 }
 impl StartupPendingNative {
+    pub(super) fn is_i5_bare_history(&self, work: &Path, capacity: w::Capacity) -> bool {
+        capacity == w::Capacity::DposI5LocalV1
+            && work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
+            && self.serial == 15
+            && self.statement.is_none()
+            && self.binding.command_kind == 2
+            && self.binding.parent != [0; 32]
+            && self.binding.head != self.binding.parent
+            && self.intent.is_empty()
+            && self.control == [0; 32]
+    }
+
+    fn check_i5_bare_parent(
+        &self,
+        work: &Path,
+        pair: &w::Pair,
+        current: &v::Transaction,
+    ) -> Result<w::Committed> {
+        l::need(self.is_i5_bare_history(work, pair.capacity) && current.records.len() == 5)?;
+        let proof = certificate(pair, current)?;
+        let parent = proof.statement();
+        l::need(
+            parent.kind == w::FENCE
+                && parent.pair == checked(pair.identity())?
+                && parent.native.head == self.binding.parent
+                && parent.native.parent == self.binding.parent
+                && parent.native.public_record != self.binding.public_record
+                && parent.native.private_manifest != self.binding.private_manifest,
+        )?;
+        Ok(proof)
+    }
+
     fn matching<'a>(
         pending: Option<&'a Self>,
         statement: &w::Statement,
@@ -887,6 +919,44 @@ fn load_startup_pending_at(
             });
             continue;
         }
+        if !original_s30_binding
+            && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+            && driver.sender.work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
+            && !dir
+                .join("statement")
+                .try_exists()
+                .map_err(|_| Error::StorageUnavailable)?
+        {
+            check_i5_bare_files(&dir)?;
+            let (parent, _) = predecessor.as_ref().ok_or(Error::MissingObject)?;
+            l::need(
+                serial == 15
+                    && parent.native.head == binding.parent
+                    && parent.native.public_record != binding.public_record
+                    && parent.native.private_manifest != binding.private_manifest,
+            )?;
+            let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
+            let archive = l::read(
+                &dir.join("archive"),
+                current_local::raw_limit(driver.sender.pair.capacity),
+            )?;
+            l::need(
+                archive.len() as u64 == binding.archive_length
+                    && p::hash(&archive, &driver.sender.m) == binding.archive_digest,
+            )?;
+            let retained = StartupPendingNative {
+                serial,
+                reconciled: false,
+                statement: None,
+                binding,
+                descriptor,
+                intent: Vec::new(),
+                control: [0; 32],
+            };
+            l::need(retained.is_i5_bare_history(&driver.sender.work, driver.sender.pair.capacity))?;
+            pending = Some(retained);
+            continue;
+        }
         let statement = checked(w::Statement::parse_for_capacity(
             &l::read(
                 &dir.join("statement"),
@@ -981,13 +1051,21 @@ mod startup_pending_tests {
         }
     }
     fn signed_terminal(offset: u64, abort: bool) -> Result<(w::Pair, v::Transaction)> {
-        use ed25519_dalek::{Signer, SigningKey};
+        signed_terminal_for(offset, abort, w::Capacity::S28LocalV1, false)
+    }
+    fn signed_terminal_for(
+        offset: u64,
+        abort: bool,
+        capacity: w::Capacity,
+        fence: bool,
+    ) -> Result<(w::Pair, v::Transaction)> {
+        use ed25519_dalek::SigningKey;
         let keys = [
             SigningKey::from_bytes(&[41; 32]),
             SigningKey::from_bytes(&[42; 32]),
         ];
         let pair = w::Pair {
-            capacity: w::Capacity::S28LocalV1,
+            capacity,
             original: [9; 160],
             domains: std::array::from_fn(|domain| w::Domain {
                 service: [domain as u8 + 1; 32],
@@ -996,6 +1074,14 @@ mod startup_pending_tests {
             }),
         };
         let mut statement = statement();
+        statement.capacity = capacity;
+        if fence {
+            statement.kind = w::FENCE;
+            statement.native.parent = statement.native.head;
+            statement.native.command_kind = 3;
+            statement.next_session = [31; 32];
+            statement.next_grants = [[32; 32], [33; 32]];
+        }
         statement.pair = checked(pair.identity())?;
         statement.intents = [[11; 140], [12; 140]];
         statement.closure = std::array::from_fn(|domain| w::Closure {
@@ -1003,6 +1089,20 @@ mod startup_pending_tests {
             members: vec![statement.intents[domain]],
             sets: vec![[domain as u8 + 20; 64]],
         });
+        let transaction = signed_statement(&pair, statement, offset, abort)?;
+        Ok((pair, transaction))
+    }
+    fn signed_statement(
+        pair: &w::Pair,
+        statement: w::Statement,
+        offset: u64,
+        abort: bool,
+    ) -> Result<v::Transaction> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let keys = [
+            SigningKey::from_bytes(&[41; 32]),
+            SigningKey::from_bytes(&[42; 32]),
+        ];
         let phases = if abort {
             [
                 w::PREPARED_A,
@@ -1048,9 +1148,526 @@ mod startup_pending_tests {
         }
         let records = raw
             .iter()
-            .map(|raw| checked(w::Record::parse(raw, &pair)))
+            .map(|raw| checked(w::Record::parse(raw, pair)))
             .collect::<Result<Vec<_>>>()?;
-        Ok((pair, v::Transaction { statement, records }))
+        Ok(v::Transaction { statement, records })
+    }
+    #[test]
+    fn i5_bare_history_requires_signed_current_fence_and_exact_unallocated_request() -> Result<()> {
+        let (pair, current) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
+        let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
+        let mut binding = current.statement.native.clone();
+        binding.parent = current.statement.native.head;
+        binding.head = [61; 32];
+        binding.public_record = [62; 32];
+        binding.private_manifest = [63; 32];
+        binding.command_kind = 2;
+        let pending = StartupPendingNative {
+            serial: 15,
+            reconciled: false,
+            statement: None,
+            binding: binding.clone(),
+            descriptor: b"retained-descriptor".to_vec(),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        pending.check_i5_bare_parent(&work, &pair, &current)?;
+        pending.check_uncommitted_serial(14)?;
+        let mut request = binding.encode().to_vec();
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend(16u64.to_be_bytes());
+        request.extend(b"retained-archive");
+        pending.check_request(&request)?;
+        for index in [0, 201 + 4, request.len() - 1] {
+            let mut wrong = request.clone();
+            wrong[index] ^= 1;
+            assert!(pending.check_request(&wrong).is_err());
+        }
+        let tailed = [request.as_slice(), b"tail"].concat();
+        for wrong in [&request[..request.len() - 1], tailed.as_slice()] {
+            assert!(pending.check_request(wrong).is_err());
+        }
+        let mut wrong = v::Transaction {
+            statement: current.statement.clone(),
+            records: current.records.clone(),
+        };
+        wrong.statement.next_session[0] ^= 1;
+        assert!(pending.check_i5_bare_parent(&work, &pair, &wrong).is_err());
+        let mut wrong = v::Transaction {
+            statement: current.statement.clone(),
+            records: current.records.clone(),
+        };
+        wrong.records.pop();
+        assert!(pending.check_i5_bare_parent(&work, &pair, &wrong).is_err());
+        let mut wrong = v::Transaction {
+            statement: current.statement.clone(),
+            records: current.records.clone(),
+        };
+        wrong.records.push(wrong.records[0].clone());
+        assert!(pending.check_i5_bare_parent(&work, &pair, &wrong).is_err());
+        let mut wrong = pending.clone();
+        wrong.binding.parent[0] ^= 1;
+        assert!(wrong.check_i5_bare_parent(&work, &pair, &current).is_err());
+        let mut wrong_pair = pair.clone();
+        wrong_pair.original[0] ^= 1;
+        assert!(
+            pending
+                .check_i5_bare_parent(&work, &wrong_pair, &current)
+                .is_err()
+        );
+        let (publish_pair, publish) =
+            signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, false)?;
+        assert!(
+            pending
+                .check_i5_bare_parent(&work, &publish_pair, &publish)
+                .is_err()
+        );
+        for name in ["p/send", "q/send", "recovery/r/send"] {
+            assert!(
+                !pending
+                    .is_i5_bare_history(&Path::new(l::PRIVATE_DPOS_I5).join(name), pair.capacity)
+            );
+        }
+        assert!(!pending.is_i5_bare_history(&work, w::Capacity::S28LocalV1));
+        for serial in [0, 14, 16] {
+            let mut wrong = pending.clone();
+            wrong.serial = serial;
+            assert!(!wrong.is_i5_bare_history(&work, pair.capacity));
+        }
+        let mut names = [
+            "archive",
+            "capsule",
+            "descriptor",
+            "native-binding",
+            "parent-committed",
+            "restored-archive",
+            "restored-descriptor",
+            "stream",
+            "writer-0",
+            "writer-1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+        for role in [2, 3] {
+            for suffix in ["exit", "request", "stderr", "stdout"] {
+                names.insert(format!("owner-{role}.{suffix}"));
+            }
+        }
+        assert!(i5_bare_names(&names));
+        for name in [
+            "statement",
+            "intent",
+            "request-0-00",
+            "archive-slot-0",
+            "committed",
+        ] {
+            let mut wrong = names.clone();
+            wrong.insert(name.into());
+            assert!(!i5_bare_names(&wrong));
+        }
+        names.remove("writer-1");
+        assert!(!i5_bare_names(&names));
+        Ok(())
+    }
+
+    fn bare_writer_enrollment(domain: usize) -> Result<j::Enrollment> {
+        use ed25519_dalek::SigningKey;
+        let key = SigningKey::from_bytes(&[41 + domain as u8; 32]);
+        Ok(j::Enrollment {
+            pin: p::Pin::new([9; 32], key.verifying_key().to_bytes(), &Metrics::default())?,
+            namespace: [71 + domain as u8; 32],
+            account: [73; 32],
+            policy: [74; 32],
+            lane: j::LaneFields {
+                lane: [75; 32],
+                config: [76; 32],
+                writer_session: [77; 32],
+                writer_grant: [78; 32],
+                read_grant: [79; 32],
+                recovery_grant: [80; 32],
+                writer_generation: 1,
+            },
+            base_digest: [81; 32],
+        })
+    }
+    fn signed_bare_writer(
+        domain: usize,
+        enrollment: &j::Enrollment,
+        fields: &j::CapabilityFields,
+    ) -> Result<Vec<u8>> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let mut raw = b"PNDRJ12C\x01".to_vec();
+        for id in [
+            enrollment.pin.network(),
+            enrollment.pin.service(),
+            &fields.namespace,
+            &fields.account,
+            &fields.policy,
+            &fields.lane,
+            &fields.config,
+            &fields.grant,
+            &fields.session,
+        ] {
+            raw.extend(id);
+        }
+        raw.extend(fields.generation.to_be_bytes());
+        raw.push(fields.right);
+        l::need(raw.len() == j::CAP_BODY)?;
+        let mut message = b"CEC-PNDR-S12E-AUTH\x01".to_vec();
+        message.push(1);
+        message.extend((raw.len() as u32).to_be_bytes());
+        message.extend(&raw);
+        raw.extend(
+            SigningKey::from_bytes(&[41 + domain as u8; 32])
+                .sign(&message)
+                .to_bytes(),
+        );
+        Ok(raw)
+    }
+    #[test]
+    fn i5_bare_retained_writers_require_signed_successor_and_exact_scope() -> Result<()> {
+        let (pair, current) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
+        let proof = certificate(&pair, &current)?;
+        let scope = i5_bare_writer_scope(&pair, &proof)?;
+        let mut reader = l::Cursor::new(&scope);
+        reader.tag(b"PNDR-S12H-WRITER-SCOPE-v1\n")?;
+        assert_eq!(reader.array::<32>()?, checked(pair.identity())?);
+        assert_eq!(u64::from_be_bytes(reader.array()?), 2);
+        assert_eq!(reader.array::<32>()?, current.statement.next_session);
+        for index in [4, 3] {
+            assert_eq!(
+                u64::from_be_bytes(reader.array()?),
+                current.records[index].fields().revision
+            );
+            assert_eq!(reader.array::<32>()?, current.records[index].identity());
+        }
+        reader.end()?;
+        let mut foreign = pair.clone();
+        foreign.original[0] ^= 1;
+        assert!(i5_bare_writer_scope(&foreign, &proof).is_err());
+        let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
+        let mut writers = [(0, [0; 32], [0; 32]); 2];
+        for domain in 0..2 {
+            let enrollment = bare_writer_enrollment(domain)?;
+            let fields = cap_fields(
+                &enrollment,
+                j::WRITER,
+                2,
+                current.statement.next_session,
+                current.statement.next_grants[domain],
+            );
+            let raw = signed_bare_writer(domain, &enrollment, &fields)?;
+            let verified = i5_bare_writer(
+                &enrollment,
+                &proof,
+                domain,
+                &raw,
+                &raw,
+                None,
+                &Metrics::default(),
+            )?;
+            let original_fields = cap_fields(
+                &enrollment,
+                j::WRITER,
+                enrollment.lane.writer_generation,
+                enrollment.lane.writer_session,
+                enrollment.lane.writer_grant,
+            );
+            let original_raw = signed_bare_writer(domain, &enrollment, &original_fields)?;
+            let original =
+                j::Capability12::parse(&original_raw, &enrollment.pin, &Metrics::default())?;
+            for existing in [&original, &verified] {
+                i5_bare_writer(
+                    &enrollment,
+                    &proof,
+                    domain,
+                    &raw,
+                    &raw,
+                    Some(existing),
+                    &Metrics::default(),
+                )?;
+            }
+            for field in 0..9 {
+                let mut wrong = original_fields.clone();
+                match field {
+                    0 => wrong.namespace[0] ^= 1,
+                    1 => wrong.account[0] ^= 1,
+                    2 => wrong.policy[0] ^= 1,
+                    3 => wrong.lane[0] ^= 1,
+                    4 => wrong.config[0] ^= 1,
+                    5 => wrong.grant[0] ^= 1,
+                    6 => wrong.session[0] ^= 1,
+                    7 => wrong.generation += 10,
+                    _ => {
+                        wrong.right = j::READ;
+                        wrong.generation = 0;
+                        wrong.session = [0; 32];
+                    }
+                }
+                let wrong_raw = signed_bare_writer(domain, &enrollment, &wrong)?;
+                let wrong =
+                    j::Capability12::parse(&wrong_raw, &enrollment.pin, &Metrics::default())?;
+                assert!(
+                    i5_bare_writer(
+                        &enrollment,
+                        &proof,
+                        domain,
+                        &raw,
+                        &raw,
+                        Some(&wrong),
+                        &Metrics::default()
+                    )
+                    .is_err()
+                );
+            }
+            writers[domain] = (
+                verified.fields().generation,
+                verified.fields().session,
+                verified.fields().grant,
+            );
+            for field in 0..9 {
+                let mut wrong = fields.clone();
+                match field {
+                    0 => wrong.namespace[0] ^= 1,
+                    1 => wrong.account[0] ^= 1,
+                    2 => wrong.policy[0] ^= 1,
+                    3 => wrong.lane[0] ^= 1,
+                    4 => wrong.config[0] ^= 1,
+                    5 => wrong.grant[0] ^= 1,
+                    6 => wrong.session[0] ^= 1,
+                    7 => wrong.generation += 1,
+                    _ => {
+                        wrong.right = j::READ;
+                        wrong.generation = 0;
+                        wrong.session = [0; 32];
+                    }
+                }
+                let wrong = signed_bare_writer(domain, &enrollment, &wrong)?;
+                assert!(
+                    i5_bare_writer(
+                        &enrollment,
+                        &proof,
+                        domain,
+                        &wrong,
+                        &wrong,
+                        None,
+                        &Metrics::default()
+                    )
+                    .is_err()
+                );
+            }
+            let mut tampered = raw.clone();
+            *tampered.last_mut().ok_or(Error::Invalid)? ^= 1;
+            assert!(
+                i5_bare_writer(
+                    &enrollment,
+                    &proof,
+                    domain,
+                    &tampered,
+                    &tampered,
+                    None,
+                    &Metrics::default()
+                )
+                .is_err()
+            );
+            for missing in [&[][..], &raw[..raw.len() - 1]] {
+                assert!(
+                    i5_bare_writer(
+                        &enrollment,
+                        &proof,
+                        domain,
+                        missing,
+                        missing,
+                        None,
+                        &Metrics::default()
+                    )
+                    .is_err()
+                );
+                assert!(
+                    i5_bare_writer(
+                        &enrollment,
+                        &proof,
+                        domain,
+                        &raw,
+                        missing,
+                        None,
+                        &Metrics::default()
+                    )
+                    .is_err()
+                );
+            }
+            let foreign = bare_writer_enrollment(1 - domain)?;
+            assert!(
+                i5_bare_writer(
+                    &foreign,
+                    &proof,
+                    domain,
+                    &raw,
+                    &raw,
+                    None,
+                    &Metrics::default()
+                )
+                .is_err()
+            );
+            assert!(
+                i5_bare_writer(
+                    &enrollment,
+                    &proof,
+                    1 - domain,
+                    &raw,
+                    &raw,
+                    None,
+                    &Metrics::default()
+                )
+                .is_err()
+            );
+        }
+        assert!(publication::s26_successor_fence_matches(
+            &work,
+            &proof,
+            current.statement.native.head,
+            writers
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn i5_bare_signed_complete_inventory_keeps_history_fence_and_pending_serial() -> Result<()> {
+        let (pair, template) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, false)?;
+        let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
+        let mut maps: [std::collections::BTreeMap<[u8; 140], Vec<u8>>; 2] = Default::default();
+        let mut rows = Vec::new();
+        let mut transactions = Vec::new();
+        let mut previous: Option<w::Statement> = None;
+        for serial in 1..=14u8 {
+            let mut statement = template.statement.clone();
+            statement.request = [serial; 32];
+            statement.native.parent = previous.as_ref().map_or([0; 32], |s| s.native.head);
+            statement.native.head = [serial; 32];
+            statement.native.private_manifest = [serial + 20; 32];
+            statement.native.public_record = [serial + 40; 32];
+            statement.native.command_kind = if serial == 1 { 3 } else { 2 };
+            let capsule = [b"PNDRS12R\x28".as_slice(), &[serial]].concat();
+            let stream = vec![serial; 19];
+            let control = [b"PNDRS12V\x28".as_slice(), &[serial]].concat();
+            for domain in 0..2 {
+                let mut members = previous
+                    .as_ref()
+                    .map_or(Vec::new(), |s| s.closure[domain].members.clone());
+                let mut associations = Vec::new();
+                for (ordinal, bytes) in [&capsule, &stream, &control].into_iter().enumerate() {
+                    let association = encode_association(&a::Association {
+                        object: [serial * 3 + ordinal as u8; 32],
+                        length: bytes.len() as u32,
+                        digest: p::hash(bytes, &Metrics::default()),
+                        grant: [domain as u8 + 1; 32],
+                        generation: 1,
+                        request: [serial * 3 + ordinal as u8; 32],
+                    });
+                    maps[domain].insert(association, bytes.clone());
+                    members.push(association);
+                    associations.push(association);
+                }
+                statement.intents[domain] = associations[2];
+                statement.closure[domain] = w::Closure {
+                    root: associations[0],
+                    members,
+                    sets: vec![[serial; 64]],
+                };
+            }
+            let transaction =
+                signed_statement(&pair, statement.clone(), u64::from(serial) * 3, false)?;
+            let proof = certificate(&pair, &transaction)?;
+            rows.push((proof.records()[4].fields().revision, statement.clone()));
+            transactions.push(transaction);
+            previous = Some(statement);
+        }
+        let mut fence = previous.ok_or(Error::Invalid)?;
+        fence.request = [91; 32];
+        fence.kind = w::FENCE;
+        fence.native.parent = fence.native.head;
+        fence.next_session = [92; 32];
+        fence.next_grants = [[93; 32], [94; 32]];
+        let control = b"PNDRS12V\x28fence".to_vec();
+        for domain in 0..2 {
+            let association = encode_association(&a::Association {
+                object: [95; 32],
+                length: control.len() as u32,
+                digest: p::hash(&control, &Metrics::default()),
+                grant: [domain as u8 + 1; 32],
+                generation: 1,
+                request: [95; 32],
+            });
+            maps[domain].insert(association, control.clone());
+            fence.intents[domain] = association;
+            fence.closure[domain].members.push(association);
+        }
+        let current = signed_statement(&pair, fence.clone(), 60, false)?;
+        certificate(&pair, &current)?;
+        rows.push((current.records[4].fields().revision, fence.clone()));
+        // The real discovery shortcut checks identical complete certificates
+        // in both domains before rebuilding the full authenticated inventory.
+        for transaction in transactions.iter().chain(std::iter::once(&current)) {
+            let peer = v::Transaction::parse(&transaction.encode()?, &pair)?;
+            assert!(complete_terminal_retry(
+                &pair,
+                &transaction.statement,
+                transaction,
+                &peer
+            )?);
+        }
+        rows.reverse();
+        let (copies, completed) = s26::native_inventory(&work, &pair, &fence, &rows, &maps)?;
+        assert_eq!(completed, 14);
+        assert_eq!(copies.len(), 14 * 3 + 1);
+        assert_eq!(copies.iter().filter(|(kind, _)| *kind == 0).count(), 14);
+        assert_eq!(copies.last(), Some(&(2, control)));
+        let mut pending = StartupPendingNative {
+            serial: 15,
+            reconciled: false,
+            statement: None,
+            binding: fence.native.clone(),
+            descriptor: b"retained-descriptor".to_vec(),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        pending.binding.parent = fence.native.head;
+        pending.binding.head = [96; 32];
+        pending.binding.public_record = [97; 32];
+        pending.binding.private_manifest = [98; 32];
+        pending.binding.command_kind = 2;
+        pending.check_i5_bare_parent(&work, &pair, &current)?;
+        pending.check_uncommitted_serial(completed)?;
+        for serial in [completed - 1, completed + 1] {
+            assert!(pending.check_uncommitted_serial(serial).is_err());
+        }
+        // The unallocated candidate supplies no statement/control and cannot
+        // remove a physical member or hide an incomplete committed predecessor.
+        assert!(StartupPendingNative::matching(Some(&pending), &fence, b"", b"").is_none());
+        let mut missing = maps.clone();
+        missing[1].remove(&transactions[0].statement.closure[1].root);
+        assert!(s26::native_inventory(&work, &pair, &fence, &rows, &missing).is_err());
+        let mut tampered = maps.clone();
+        tampered[0]
+            .get_mut(&transactions[0].statement.closure[0].root)
+            .ok_or(Error::Invalid)?[0] ^= 1;
+        assert!(s26::native_inventory(&work, &pair, &fence, &rows, &tampered).is_err());
+        let mut incomplete = v::Transaction::parse(&current.encode()?, &pair)?;
+        incomplete.records.pop();
+        assert!(!complete_terminal_retry(
+            &pair,
+            &fence,
+            &current,
+            &incomplete
+        )?);
+        let mut foreign = pair.clone();
+        foreign.original[0] ^= 1;
+        assert!(s26::native_inventory(&work, &foreign, &fence, &rows, &maps).is_err());
+        assert!(
+            s26::native_inventory(&work, &pair, &fence, &rows[..rows.len() - 1], &maps).is_err()
+        );
+        Ok(())
     }
     #[test]
     fn complete_retry_requires_two_identical_full_signed_certificates() -> Result<()> {
@@ -1588,6 +2205,14 @@ pub(super) fn discover_current_startup(
     inventory: StartupSenderInventory,
 ) -> Result<()> {
     let pending = load_startup_pending(driver)?;
+    if let Some(pending) = pending
+        .as_ref()
+        .filter(|p| p.is_i5_bare_history(&driver.sender.work, driver.sender.pair.capacity))
+    {
+        discover_i5_bare_at(driver, pending, inventory)?;
+        driver.startup_pending = Some(pending.clone());
+        return Ok(());
+    }
     let quarantined_parent = match pending.as_ref() {
         // Every positive GET stays on the existing strict materialized path.
         // Only an undecided NAM history candidate can be separated as DATA.
@@ -1617,6 +2242,7 @@ pub(super) fn discover_current_startup(
         &mut stage,
         pending.as_ref().filter(|_| quarantined.is_none()),
         true,
+        false,
         Some(inventory),
         quarantined,
     )
@@ -1651,6 +2277,276 @@ pub(super) fn discover_current_startup(
         driver.startup_pending = Some(pending);
     }
     Ok(())
+}
+
+fn i5_bare_names(names: &std::collections::BTreeSet<String>) -> bool {
+    let mut expected = [
+        "archive",
+        "capsule",
+        "descriptor",
+        "native-binding",
+        "parent-committed",
+        "restored-archive",
+        "restored-descriptor",
+        "stream",
+        "writer-0",
+        "writer-1",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<std::collections::BTreeSet<_>>();
+    for role in [2, 3] {
+        for suffix in ["exit", "request", "stderr", "stdout"] {
+            expected.insert(format!("owner-{role}.{suffix}"));
+        }
+    }
+    *names == expected
+}
+fn check_i5_bare_files(dir: &Path) -> Result<()> {
+    pndr_mailbox::private_root(dir)?;
+    let mut names = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(dir).map_err(|_| Error::StorageUnavailable)? {
+        let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+        l::need(
+            entry
+                .file_type()
+                .map_err(|_| Error::StorageUnavailable)?
+                .is_file(),
+        )?;
+        names.insert(entry.file_name().into_string().map_err(|_| Error::Denied)?);
+        l::need(names.len() <= 18)?;
+    }
+    l::need(i5_bare_names(&names))
+}
+
+fn i5_bare_writer_scope(pair: &w::Pair, proof: &w::Committed) -> Result<Vec<u8>> {
+    let statement = proof.statement();
+    l::need(
+        statement.capacity == pair.capacity
+            && statement.kind == w::FENCE
+            && statement.pair == checked(pair.identity())?,
+    )?;
+    let mut floors = [(0, [0; 32]); 2];
+    for record in proof.records() {
+        let domain = record.fields().domain as usize;
+        if record.fields().revision > floors[domain].0 {
+            floors[domain] = (record.fields().revision, record.identity());
+        }
+    }
+    let mut raw = b"PNDR-S12H-WRITER-SCOPE-v1\n".to_vec();
+    raw.extend(checked(pair.identity())?);
+    raw.extend(
+        statement
+            .generation
+            .checked_add(1)
+            .ok_or(Error::Invalid)?
+            .to_be_bytes(),
+    );
+    raw.extend(statement.next_session);
+    for (revision, cut) in floors {
+        raw.extend(revision.to_be_bytes());
+        raw.extend(cut);
+    }
+    Ok(raw)
+}
+
+fn i5_bare_writer(
+    enrollment: &j::Enrollment,
+    proof: &w::Committed,
+    domain: usize,
+    saved: &[u8],
+    retained: &[u8],
+    existing: Option<&j::Capability12>,
+    metrics: &Metrics,
+) -> Result<j::Capability12> {
+    l::need(domain < 2 && saved == retained)?;
+    let writer = j::Capability12::parse(saved, &enrollment.pin, metrics)?;
+    l::need(
+        *writer.fields()
+            == cap_fields(
+                enrollment,
+                j::WRITER,
+                proof
+                    .statement()
+                    .generation
+                    .checked_add(1)
+                    .ok_or(Error::Invalid)?,
+                proof.statement().next_session,
+                proof.statement().next_grants[domain],
+            ),
+    )?;
+    if let Some(existing) = existing {
+        // Assembly starts with the authenticated original enrollment writer.
+        // It may be replaced only by the separately verified exact successor.
+        let existing = j::Capability12::parse(existing.bytes(), &enrollment.pin, metrics)?;
+        l::need(
+            existing.bytes() == saved
+                || *existing.fields()
+                    == cap_fields(
+                        enrollment,
+                        j::WRITER,
+                        enrollment.lane.writer_generation,
+                        enrollment.lane.writer_session,
+                        enrollment.lane.writer_grant,
+                    ),
+        )?;
+    }
+    Ok(writer)
+}
+
+// Fresh complete inventory is shared by startup and the guarded restorer's
+// read. A local prefix never supplies a statement or a completion certificate.
+fn discover_i5_bare_at(
+    driver: &mut Driver,
+    pending: &StartupPendingNative,
+    inventory: StartupSenderInventory,
+) -> Result<Vec<u8>> {
+    let dir = driver
+        .sender
+        .work
+        .join(format!("native-{}", pending.serial));
+    check_i5_bare_files(&dir)?;
+    // install_writer's S13 branch uses other credential names. This exact
+    // original-enrollment seam must never reach its credential-creation path.
+    l::need(driver.sender.s13.is_none())?;
+    let current = driver.sender.current()?;
+    let proof = pending.check_i5_bare_parent(&driver.sender.work, &driver.sender.pair, &current)?;
+    l::need(
+        l::read(
+            &dir.join("parent-committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?
+        .as_slice()
+            == current.encode()?,
+    )?;
+    // No credential minting is permitted by this seam. Authenticate both
+    // existing saved copies before the ordinary idempotent installation.
+    let mut writers = [(0, [0; 32], [0; 32]); 2];
+    for domain in 0..2 {
+        let service = &driver.sender.services[domain];
+        let saved = l::read(
+            &driver
+                .sender
+                .work
+                .join(format!("recovered-writer-{domain}")),
+            j::CAP_LEN12,
+        )?;
+        let retained = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+        let writer = i5_bare_writer(
+            &service.enrollment,
+            &proof,
+            domain,
+            &saved,
+            &retained,
+            service.writer.as_ref(),
+            &driver.sender.m,
+        )?;
+        let fields = writer.fields();
+        writers[domain] = (fields.generation, fields.session, fields.grant);
+    }
+    l::need(publication::s26_successor_fence_matches(
+        &driver.sender.work,
+        &proof,
+        pending.binding.parent,
+        writers,
+    ))?;
+    let scope = i5_bare_writer_scope(&driver.sender.pair, &proof)?;
+    for name in ["recovered-writer-scope", "writer-scope"] {
+        l::need(
+            l::read(
+                &driver.sender.work.join(format!("{name}-{}", writers[0].0)),
+                4096,
+            )?
+            .as_slice()
+                == scope,
+        )?;
+    }
+    driver.sender.install_writer(&proof)?;
+    let descriptor = l::read(&dir.join("descriptor"), 24576)?;
+    let archive = l::read(
+        &dir.join("archive"),
+        current_local::raw_limit(driver.sender.pair.capacity),
+    )?;
+    l::need(
+        checked(w::NativeBinding::parse(&l::read(
+            &dir.join("native-binding"),
+            201,
+        )?))?
+            == pending.binding
+            && descriptor.as_slice() == pending.descriptor
+            && archive.len() as u64 == pending.binding.archive_length
+            && p::hash(&archive, &driver.sender.m) == pending.binding.archive_digest
+            && l::read(&dir.join("restored-descriptor"), 24576)?.as_slice()
+                == descriptor.as_slice()
+            && l::read(
+                &dir.join("restored-archive"),
+                current_local::raw_limit(driver.sender.pair.capacity),
+            )?
+            .as_slice()
+                == archive.as_slice(),
+    )?;
+    let capsule = l::read(&dir.join("capsule"), 5623)?;
+    let stream = l::read(
+        &dir.join("stream"),
+        current_local::sealed_limit(driver.sender.pair.capacity),
+    )?;
+    l::need(!capsule.is_empty() && !stream.is_empty())?;
+    for bytes in std::iter::once(capsule.as_slice())
+        .chain(stream.chunks(current_local::chunk_bytes(driver.sender.pair.capacity)))
+    {
+        // Both complete signed catalogs were fetched before this call. Any
+        // prospective ciphertext already admitted takes the stricter path.
+        l::need(
+            !inventory
+                .fetched
+                .iter()
+                .flatten()
+                .any(|old| old.as_slice() == bytes),
+        )?;
+    }
+    let validation = driver.publication_validation_dir()?;
+    driver.invoke_owner(
+        &validation,
+        3,
+        &[
+            &dir.join("capsule"),
+            &dir.join("stream"),
+            &validation.join("archive"),
+            &validation.join("descriptor"),
+        ],
+    )?;
+    l::need(
+        l::read(
+            &validation.join("archive"),
+            current_local::raw_limit(driver.sender.pair.capacity),
+        )?
+        .as_slice()
+            == archive.as_slice()
+            && l::read(&validation.join("descriptor"), 24576)?.as_slice() == descriptor.as_slice(),
+    )?;
+    let mut stage = 0;
+    let response = discover_at(driver, &mut stage, None, true, true, Some(inventory), None)
+        .inspect_err(|error| {
+            eprintln!(
+                "I5_BARE_HISTORY_DISCOVERY stage={stage} class={}",
+                *error as u8
+            )
+        })?;
+    pending.check_uncommitted_serial(driver.publication_serial)?;
+    let after = driver.sender.current()?;
+    pending.check_i5_bare_parent(&driver.sender.work, &driver.sender.pair, &after)?;
+    l::need(after.encode()? == current.encode()?)?;
+    Ok(response)
+}
+
+pub(super) fn discover_i5_bare_current(driver: &mut Driver) -> Result<Vec<u8>> {
+    let pending = driver.startup_pending.clone().ok_or(Error::Denied)?;
+    l::need(
+        pending.is_i5_bare_history(&driver.sender.work, driver.sender.pair.capacity)
+            && !pending.reconciled,
+    )?;
+    let inventory = StartupSenderInventory::read(driver)?;
+    discover_i5_bare_at(driver, &pending, inventory)
 }
 
 // This is a no-op retry check, never currentness or missing-state repair.
@@ -1714,7 +2610,7 @@ fn complete_terminal_retry(
 /// Every original decode/closure/ancestry/fresh-CURRENT check still executes.
 pub(super) fn discover_current_complete(driver: &mut Driver) -> Result<()> {
     let mut stage = 0;
-    discover_at(driver, &mut stage, None, true, None, None)
+    discover_at(driver, &mut stage, None, true, false, None, None)
         .inspect_err(|error| {
             eprintln!(
                 "S28_STRICT_DISCOVERY_FAIL stage={stage} class={}",
@@ -1822,7 +2718,7 @@ pub(super) fn discover_s30_original_pending(driver: &mut Driver) -> Result<()> {
 /// No current command/head/object list is supplied by the launching controller.
 pub(super) fn discover(d: &mut Driver) -> Result<Vec<u8>> {
     let mut stage = 0u8;
-    discover_at(d, &mut stage, None, false, None, None).inspect_err(|error| {
+    discover_at(d, &mut stage, None, false, false, None, None).inspect_err(|error| {
         let class = match error {
             Error::Invalid => "INVALID",
             Error::Denied => "DENIED",
@@ -2000,6 +2896,7 @@ fn discover_at(
     stage: &mut u8,
     startup_pending: Option<&StartupPendingNative>,
     same_owner_complete_retry: bool,
+    complete_read_only: bool,
     inventory: Option<StartupSenderInventory>,
     quarantined_data: Option<&StartupPendingNative>,
 ) -> Result<Vec<u8>> {
@@ -2015,6 +2912,14 @@ fn discover_at(
             || current_local_path(&d.sender.work),
     )?;
     l::need(inventory.is_none() || same_owner_complete_retry)?;
+    l::need(
+        !complete_read_only
+            || (same_owner_complete_retry
+                && startup_pending.is_none()
+                && quarantined_data.is_none()
+                && d.sender.pair.capacity == w::Capacity::DposI5LocalV1
+                && d.sender.work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")),
+    )?;
     l::need(
         quarantined_data.is_none() || (same_owner_complete_retry && startup_pending.is_none()),
     )?;
@@ -2216,6 +3121,10 @@ fn discover_at(
         } else {
             false
         };
+        // Bare I5 discovery may observe only a fully settled physical prefix.
+        // A missing/partial terminal proof cannot trigger reconciliation or a
+        // RETAIN_TERMINAL write while the exact candidate is quarantined DATA.
+        l::need(!complete_read_only || complete_retry)?;
         let transaction = if complete_retry {
             retained
         } else {

@@ -182,7 +182,37 @@ impl Journey {
                 && runtime["native_directory"].as_str() == native.to_str(),
             "I5_RUNTIME",
         )?;
-        let selection_path = root.join("r1-successor-selection.json");
+        let prior_selection_path = root.join("r1-successor-selection.json");
+        let startup_selection_path = root.join("r1-startup-selection.json");
+        let selection_path = match std::fs::symlink_metadata(&startup_selection_path) {
+            Ok(_) => {
+                let prior = ck(
+                    setup::read(&prior_selection_path, 1024 * 1024),
+                    "I5_R1_PRIOR_SELECTION",
+                )?;
+                let selection: Value = read(&startup_selection_path)?;
+                let prior_sha = hex::encode(Sha256::digest(&prior));
+                need(
+                    prior_sha == "df02122386d7b0eb7a9002d0211f8091c525c52c7f296200b0ab2ab794eedda2"
+                        && selection["prior_selection_sha256"] == prior_sha
+                        && selection["prior_continuation_sha256"]
+                            == "af9c7a58b70e9a6ce41765ec90543fa62b129ef4f74e447b52bf6698f96338b2"
+                        && selection["prior_outcome_sha256"]
+                            == "c776eb8f4105098304b2a3c3171d159be293cc0719f0a741bf80194790a26288"
+                        && selection["repair_stage"] == "bare-history-startup",
+                    "I5_R1_STARTUP_SELECTION_CHAIN",
+                )?;
+                startup_selection_path
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                need(
+                    matches!(std::fs::symlink_metadata(root.join("r1-startup-continuation.json")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "I5_R1_STARTUP_SELECTION_REQUIRED",
+                )?;
+                prior_selection_path
+            }
+            Err(_) => return Err("I5_R1_STARTUP_SELECTION".into()),
+        };
         let roles = match std::fs::symlink_metadata(&selection_path) {
             Ok(_) => r1_runtime_roles(
                 &runtime["roles"],

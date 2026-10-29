@@ -453,7 +453,9 @@ fn native_archive_slot(
 fn upload_object_limit(capacity: w::Capacity) -> usize {
     match capacity {
         w::Capacity::Legacy => 54,
-        w::Capacity::S18LabV1 | w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => 3 + capacity.max_members(),
+        w::Capacity::S18LabV1 | w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
+            3 + capacity.max_members()
+        }
     }
 }
 fn upload_object_count_allowed(capacity: w::Capacity, count: usize) -> bool {
@@ -613,7 +615,9 @@ fn control_bytes(capacity: w::Capacity) -> u64 {
     match capacity {
         w::Capacity::Legacy => 38980,
         w::Capacity::S18LabV1 => 61129,
-        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => w::S28Local::CONTROL_SEALED_BYTES as u64,
+        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
+            w::S28Local::CONTROL_SEALED_BYTES as u64
+        }
     }
 }
 
@@ -621,7 +625,9 @@ fn control_plain_bytes(capacity: w::Capacity) -> usize {
     match capacity {
         w::Capacity::Legacy => 32768,
         w::Capacity::S18LabV1 => 51200,
-        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => w::S28Local::CONTROL_PLAINTEXT_BYTES,
+        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
+            w::S28Local::CONTROL_PLAINTEXT_BYTES
+        }
     }
 }
 
@@ -2609,6 +2615,11 @@ impl Driver {
         let timed = self.replacement.is_none()
             && l::current_local_root(&self.sender.work).is_some_and(|root| s30::is_root(&root));
         let started = Instant::now();
+        let bare_i5_discovery = op == 32
+            && body.is_empty()
+            && self.startup_pending.as_ref().is_some_and(|pending| {
+                pending.is_i5_bare_history(&self.sender.work, self.sender.pair.capacity)
+            });
         let result = self.handle_inner(op, body);
         let core_ms = started.elapsed().as_millis();
         let started = Instant::now();
@@ -2619,12 +2630,14 @@ impl Driver {
         // fresh coverage and the durable, writer-fenced ESCAPE decision; it adds
         // no object/receipt/publication obligation for this hook to retain.
         // Unknown operations retain by default.
-        let retention =
-            if result.is_ok() && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37 | 45 | 46) {
-                s30::retain_live_associations(self)
-            } else {
-                Ok(())
-            };
+        let retention = if result.is_ok()
+            && !bare_i5_discovery
+            && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37 | 45 | 46)
+        {
+            s30::retain_live_associations(self)
+        } else {
+            Ok(())
+        };
         let hook_ms = started.elapsed().as_millis();
         let started = Instant::now();
         let inventory: Result<()> = (|| {
@@ -2667,6 +2680,11 @@ impl Driver {
         if let Some(pending) = self.startup_pending.as_ref() {
             match op {
                 1 | 2 => (), // Only authenticated observation/current reads.
+                32 if body.is_empty()
+                    && pending.is_i5_bare_history(&self.sender.work, self.sender.pair.capacity) =>
+                {
+                    return s19::discover_i5_bare_current(self);
+                }
                 3 => {
                     pending.check_request(body)?;
                     let serial = pending.serial;
