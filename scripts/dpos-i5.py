@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One isolated I5 native journey; maintained components own money and authority."""
+"""One isolated R3 I5 native journey; maintained components own money and authority."""
 from __future__ import annotations
 
 import argparse
@@ -21,12 +21,12 @@ from datetime import datetime
 import sys
 
 CHECKOUT = Path(__file__).resolve().parents[1]
-ROOT = CHECKOUT / '.local/CEC-DPoS/S04-I5/run-r2-01'
+ROOT = CHECKOUT / '.local/CEC-DPoS/S04-I5/run-r3-01'
 CANONICAL_CHECKOUT = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source')
-OWNER_DECISION = CHECKOUT / '.local/dpos-i5-r2-owner-decision-01.json'
-OWNER_DECISION_SHA256 = '4197290a95b891382464b03e606eaddae8cab6f03a3a01f60ce0a8a91f02821b'
-REVIEW_GATE = CHECKOUT / '.local/dpos-i5-r2-reviewed.json'
-CONSUMED = CHECKOUT / '.local/dpos-i5-r2-fixture-consumed.json'
+OWNER_DECISION = CHECKOUT / '.local/dpos-i5-r3-owner-decision-01.json'
+OWNER_DECISION_SHA256 = 'e885d28da20491e33a53dc98ad61ed9822d30504a52fa233f2401b84289ad876'
+REVIEW_GATE = CHECKOUT / '.local/dpos-i5-r3-reviewed.json'
+CONSUMED = CHECKOUT / '.local/dpos-i5-r3-fixture-consumed.json'
 RUNTIME_ROLES = frozenset(('engine', 'helper', 'engine_guard', 'generator', 'node',
                            'wallet', 'driver', 'artifact_helper'))
 WORKER_ROLES = frozenset(('provider', 'archive', 'envelope', 'seal', 'contact',
@@ -80,7 +80,7 @@ def windows(scale):
 
 
 def journey_plan(scale=60):
-    """Public prospective parameters; no selected heights, times or settlements."""
+    """Public prospective R3 parameters; no selected heights, times or settlements."""
     return {
         'schema': 'cec-dpos-i5-journey-plan-v1', 'root': str(ROOT),
         'native': {'validator_count': 1, 'initial_height': 1, 'epoch_blocks': 240,
@@ -117,9 +117,9 @@ def artifact_module():
 
 
 def owner_decision():
-    need(retained_sha(OWNER_DECISION) == OWNER_DECISION_SHA256, 'EXACT_R2_OWNER_DECISION')
+    need(retained_sha(OWNER_DECISION) == OWNER_DECISION_SHA256, 'EXACT_R3_OWNER_DECISION')
     decision = read_json(OWNER_DECISION)
-    need(decision.get('schema') == 'cec-dpos-i5-r2-owner-decision-v1'
+    need(decision.get('schema') == 'cec-dpos-i5-r3-owner-decision-v1'
          and decision.get('fixture_root') == str(ROOT)
          and decision.get('authorized_fresh_fixtures') == 1
          and decision.get('fixture_allowance_consumed') is False
@@ -128,7 +128,7 @@ def owner_decision():
          and decision.get('loopback_synthetic_only') is True
          and decision.get('same_profile_quotas_and_native_height_limits') is True
          and decision.get('time_windows_seconds') == {'trust': 300, 'evidence': 360, 'unbonding': 420},
-         'R2_OWNER_DECISION_SCOPE')
+         'R3_OWNER_DECISION_SCOPE')
     return decision
 
 
@@ -210,7 +210,7 @@ def preflight(runtime_build, worker_build, engine_guard_candidate, *, scale=60):
          'EXACT_RETAINED_CHECKOUT_REQUIRED')
     plan = journey_plan(scale)
     need(not os.path.lexists(ROOT), 'ONE_FRESH_JOURNEY_ROOT_REQUIRED')
-    need(not os.path.lexists(CONSUMED), 'ONE_R2_FIXTURE_ALLOWANCE_ALREADY_CONSUMED')
+    need(not os.path.lexists(CONSUMED), 'ONE_R3_FIXTURE_ALLOWANCE_ALREADY_CONSUMED')
     check_fresh_ancestors()
     decision = owner_decision()
     need(runtime_build is not None and worker_build is not None and engine_guard_candidate is not None,
@@ -245,7 +245,7 @@ def preflight(runtime_build, worker_build, engine_guard_candidate, *, scale=60):
          'ARTIFACT_BUILD_GUARD_BINDING')
     profile, configuration = prospective_configuration(lab, store, runtime, plan)
     check_provider_entrypoint(store.object(workers['roles']['provider']['sha256']))
-    result = {'schema': 'cec-dpos-i5-r2-preflight-v1', 'status': 'PREFLIGHT_ONLY',
+    result = {'schema': 'cec-dpos-i5-r3-preflight-v1', 'status': 'PREFLIGHT_ONLY',
               'runtime_build': build_id, 'worker_build': worker_id, 'source_revision': revision,
               'owner_decision_sha256': OWNER_DECISION_SHA256, 'plan': plan, 'profile': profile,
               'configuration': configuration, 'native_started': False, 'proofs_generated': 0}
@@ -255,7 +255,7 @@ def preflight(runtime_build, worker_build, engine_guard_candidate, *, scale=60):
 def consume_fixture(preflight):
     gate_sha = retained_sha(REVIEW_GATE)
     gate = read_json(REVIEW_GATE)
-    need(gate.get('schema') == 'cec-dpos-i5-r2-reviewed-v1'
+    need(gate.get('schema') == 'cec-dpos-i5-r3-reviewed-v1'
          and gate.get('review') == gate.get('focused_checks') == 'PASS'
          and gate.get('source_revision') == preflight['source_revision']
          and gate.get('runtime_build') == preflight['runtime_build']
@@ -268,7 +268,7 @@ def consume_fixture(preflight):
     owner_decision()
     need(not os.path.lexists(ROOT), 'ONE_FRESH_JOURNEY_ROOT_REQUIRED')
     check_fresh_ancestors()
-    save(CONSUMED, {'schema': 'cec-dpos-i5-r2-fixture-consumed-v1',
+    save(CONSUMED, {'schema': 'cec-dpos-i5-r3-fixture-consumed-v1',
                    'source_revision': preflight['source_revision'], 'review_gate_sha256': gate_sha,
                    'owner_decision_sha256': OWNER_DECISION_SHA256,
                    'runtime_build': preflight['runtime_build'], 'worker_build': preflight['worker_build'],

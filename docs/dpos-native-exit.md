@@ -134,7 +134,7 @@ disposition. A released integer, manually imported opening or genesis-funded
 replacement is insufficient evidence.
 
 The maintained entry point is `python3 scripts/dpos-i5.py`. It owns one selected
-root, `.local/CEC-DPoS/S04-I5/run-r2-01`, and coordinates maintained native, owner,
+root, `.local/CEC-DPoS/S04-I5/run-r3-01`, and coordinates maintained native, owner,
 provider, replay and immutable-artifact interfaces. It does not implement a
 second accountant, scheduler, writer, clock or wallet. Retained failures and
 uncertain submissions stay attached to that original journey; a restart does
@@ -146,7 +146,7 @@ The current driver exposes `plan`, `preflight` and `run`. A run requires the
 exact owner decision and reviewed source/runtime/worker gate, then durably
 consumes one fixture allowance before creating identities or native state.
 Coherent role sets pin the primary archive verifier from first enrollment.
-Historical run-01 and run-r1-01 retain their original artifacts, histories and
+Historical run-01, run-r1-01 and run-r2-01 retain their original artifacts, histories and
 outcomes. The DPoS node readiness watchdog is 300 seconds; financial, service,
 proof and consensus limits retain their existing contracts.
 

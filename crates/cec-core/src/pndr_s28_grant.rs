@@ -686,7 +686,7 @@ pub fn verify_s28_endpoint_files(endpoint: &std::path::Path) -> Result<Authority
 pub fn verify_local_endpoint_files(endpoint: &std::path::Path, expected_capacity: Id) -> Result<AuthoritySummary> {
     need(expected_capacity == L::identity() || expected_capacity == DposI5Local::identity())?;
     let root = s28_endpoint_root(endpoint)?;
-    let i5_root = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r2-01");
+    let i5_root = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01");
     let i5 = root.parent().is_some_and(|parent| parent.as_os_str() == i5_root.as_os_str());
     need(i5 == (expected_capacity == DposI5Local::identity()))?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
@@ -712,7 +712,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         }
     }
     for run in [
-        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r2-01",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -829,13 +829,13 @@ mod tests {
     #[test]
     fn endpoint_selection_accepts_only_exact_current_role_socket_names() {
         let i5 = std::path::Path::new(
-            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r2-01",
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
         );
         for role in ["p", "q", "r"] {
             let root = i5.join(role);
             assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
         }
-        for run in ["run-01", "run-r1-01"] {
+        for run in ["run-01", "run-r1-01", "run-r2-01"] {
             let old = i5.parent().unwrap().join(run).join("p/c.sock");
             assert!(s28_endpoint_root(&old).is_err());
         }

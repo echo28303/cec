@@ -27,7 +27,7 @@ pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_NAM_S07: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 pub const PRIVATE_NAM_S08: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 pub const PRIVATE_NAM_S08_SECOND: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
-pub const PRIVATE_DPOS_I5: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r2-01";
+pub const PRIVATE_DPOS_I5: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
 pub const PRIVATE_S30: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
@@ -2552,6 +2552,7 @@ mod current_local_policy_tests {
         for path in [
             root.parent().unwrap().join("run-01/p/sa"),
             root.parent().unwrap().join("run-r1-01/p/sa"),
+            root.parent().unwrap().join("run-r2-01/p/sa"),
             root.parent().unwrap().join("run-02/p/sa"),
             PathBuf::from(format!("{PRIVATE_DPOS_I5}-extra/p/sa")),
             PathBuf::from(format!("{PRIVATE_DPOS_I5}/p/./sa")),

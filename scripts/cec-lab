@@ -1043,7 +1043,7 @@ class Run:
         for relative, expected in self.manifest["immutable_files_sha256"].items():
             require(digest(immutable_file(self.path, relative)) == expected, "IMMUTABLE_ARTIFACT_CHANGED")
         self._dpos_i5 = type(read_json(immutable_file(self.path, "normalized-plan.json")).get("dpos_i5")) is dict
-        require(not self._dpos_i5 or self.path == ROOT / ".local/CEC-DPoS/S04-I5/run-r2-01/native", "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
+        require(not self._dpos_i5 or self.path == ROOT / ".local/CEC-DPoS/S04-I5/run-r3-01/native", "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
         self.require_network_identity()
         require(self.manifest.get("native_signing_guard_version") == 1,
                 "NATIVE_SIGNING_GUARD_REQUIRED")
@@ -2395,7 +2395,7 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
     engine = str(run / binaries["engine"]["file"])
     pndr_local = plan.get("pndr_local_authorization") is True
     dpos_i5 = type(plan.get("dpos_i5")) is dict
-    require(not dpos_i5 or run == ROOT / ".local/CEC-DPoS/S04-I5/run-r2-01/native",
+    require(not dpos_i5 or run == ROOT / ".local/CEC-DPoS/S04-I5/run-r3-01/native",
             "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
     require(not pndr_local or not native_peer_proxies,
             "PNDR_LOCAL_DIRECT_NATIVE_ROUTES_REQUIRED")
@@ -2621,7 +2621,7 @@ def initialize(args) -> dict:
     plan, plan_command = validated_local_plan(Path(args.generator), profile_command["binary_sha256"],
                                               source, input_bytes)
     dpos_i5 = type(plan.get("dpos_i5")) is dict
-    require(not dpos_i5 or Path(args.run_dir).absolute() == ROOT / ".local/CEC-DPoS/S04-I5/run-r2-01/native",
+    require(not dpos_i5 or Path(args.run_dir).absolute() == ROOT / ".local/CEC-DPoS/S04-I5/run-r3-01/native",
             "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
     require(not plan.get("pndr_local_authorization") or _current_local_topology(plan), "PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED")
     candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None), dpos_i5=dpos_i5)

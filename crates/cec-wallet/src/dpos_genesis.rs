@@ -20,7 +20,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const ROOT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r2-01";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 type Check<T> = Result<T, String>;
 fn ck<T, E>(value: Result<T, E>, code: &str) -> Check<T> {
     value.map_err(|_| code.to_owned())

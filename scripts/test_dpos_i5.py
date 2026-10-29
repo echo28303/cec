@@ -30,7 +30,7 @@ class CurrentJourneyTests(unittest.TestCase):
         self.assertEqual(plan['native']['maximum_height'], 4096)
         self.assertEqual(plan['onward'], {'recipient_atoms': 100, 'fee_atoms': 7})
         self.assertEqual(driver.windows(60), {'trust_seconds': 300, 'evidence_seconds': 360, 'unbonding_seconds': 420})
-        self.assertEqual(driver.ROOT.name, 'run-r2-01')
+        self.assertEqual(driver.ROOT.name, 'run-r3-01')
         for scale in (False, 0, 1, 59, 61, 86400, 60.0, '60'):
             with self.assertRaisesRegex(driver.Refused, 'OWNER_AUTHORIZED_TIME_WINDOWS'):
                 driver.journey_plan(scale)
@@ -72,12 +72,12 @@ class CurrentJourneyTests(unittest.TestCase):
             marker = root/'consumed'
             marker.write_bytes(b'{}')
             with mock.patch.object(driver, 'ROOT', root/'absent'), mock.patch.object(driver, 'CONSUMED', marker), mock.patch.object(driver, 'artifact_module') as artifacts:
-                with self.assertRaisesRegex(driver.Refused, 'ONE_R2_FIXTURE_ALLOWANCE_ALREADY_CONSUMED'):
+                with self.assertRaisesRegex(driver.Refused, 'ONE_R3_FIXTURE_ALLOWANCE_ALREADY_CONSUMED'):
                     driver.preflight('runtime', 'workers', Path('/unused'))
                 artifacts.assert_not_called()
 
     def test_owner_decision_is_exact_and_has_one_fresh_scope(self):
-        decision = {'schema': 'cec-dpos-i5-r2-owner-decision-v1', 'fixture_root': str(driver.ROOT),
+        decision = {'schema': 'cec-dpos-i5-r3-owner-decision-v1', 'fixture_root': str(driver.ROOT),
             'authorized_fresh_fixtures': 1, 'fixture_allowance_consumed': False, 'fresh_fixture_created': False,
             'repaired_verifier_from_first_enrollment': True, 'loopback_synthetic_only': True,
             'same_profile_quotas_and_native_height_limits': True,
@@ -85,12 +85,14 @@ class CurrentJourneyTests(unittest.TestCase):
         with mock.patch.object(driver, 'retained_sha', return_value=driver.OWNER_DECISION_SHA256), mock.patch.object(driver, 'read_json', return_value=decision):
             self.assertEqual(driver.owner_decision(), decision)
             for key, value in [('authorized_fresh_fixtures', 2), ('fresh_fixture_created', True),
-                               ('repaired_verifier_from_first_enrollment', False), ('fixture_root', '/old-root')]:
+                               ('repaired_verifier_from_first_enrollment', False), ('fixture_root', '/old-root'),
+                               ('fixture_root', str(driver.ROOT).replace('run-r3-01', 'run-r2-01')),
+                               ('schema', 'cec-dpos-i5-r2-owner-decision-v1')]:
                 with mock.patch.object(driver, 'read_json', return_value={**decision, key: value}):
-                    with self.assertRaisesRegex(driver.Refused, 'R2_OWNER_DECISION_SCOPE'):
+                    with self.assertRaisesRegex(driver.Refused, 'R3_OWNER_DECISION_SCOPE'):
                         driver.owner_decision()
         with mock.patch.object(driver, 'retained_sha', return_value='00'*32), mock.patch.object(driver, 'read_json') as read:
-            with self.assertRaisesRegex(driver.Refused, 'EXACT_R2_OWNER_DECISION'):
+            with self.assertRaisesRegex(driver.Refused, 'EXACT_R3_OWNER_DECISION'):
                 driver.owner_decision()
             read.assert_not_called()
 
@@ -184,7 +186,7 @@ class CurrentJourneyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as held:
             checkout = Path(temporary).resolve()
             (checkout/'.local').mkdir()
-            root = checkout/'.local/run-r2-01'
+            root = checkout/'.local/run-r3-01'
             consumed = checkout/'.local/consumed'
             gate_path = checkout/'.local/review'
             held.enter_context(mock.patch.object(driver, 'CHECKOUT', checkout))
@@ -194,7 +196,7 @@ class CurrentJourneyTests(unittest.TestCase):
             held.enter_context(mock.patch.object(driver, 'owner_decision', return_value={}))
             result = {'source_revision': 'source', 'runtime_build': 'rt', 'worker_build': 'wk',
                       'configuration': {'normalized_template_sha256': 'normalized'}}
-            gate = {'schema': 'cec-dpos-i5-r2-reviewed-v1', 'review': 'PASS', 'focused_checks': 'PASS',
+            gate = {'schema': 'cec-dpos-i5-r3-reviewed-v1', 'review': 'PASS', 'focused_checks': 'PASS',
                 'source_revision': 'source', 'runtime_build': 'rt', 'worker_build': 'wk', 'fixture_root': str(root),
                 'owner_decision_sha256': driver.OWNER_DECISION_SHA256,
                 'controller_sha256': hashlib.sha256(Path(driver.__file__).read_bytes()).hexdigest(),
@@ -218,7 +220,7 @@ class CurrentJourneyTests(unittest.TestCase):
         for failed in (False, True):
             with self.subTest(failed=failed), tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as held:
                 checkout = Path(temporary).resolve(); (checkout/'.local').mkdir()
-                root = checkout/'.local/CEC-DPoS/S04-I5/run-r2-01'
+                root = checkout/'.local/CEC-DPoS/S04-I5/run-r3-01'
                 marker = checkout/'.local/consumed'
                 held.enter_context(mock.patch.object(driver, 'CHECKOUT', checkout))
                 held.enter_context(mock.patch.object(driver, 'ROOT', root))
@@ -314,18 +316,18 @@ class CurrentJourneyTests(unittest.TestCase):
             target = checkout/'.local/target'; target.mkdir(mode=0o700)
             (checkout/'.local/CEC-DPoS').symlink_to(target)
             held.enter_context(mock.patch.object(driver, 'CHECKOUT', checkout))
-            held.enter_context(mock.patch.object(driver, 'ROOT', checkout/'.local/CEC-DPoS/S04-I5/run-r2-01'))
+            held.enter_context(mock.patch.object(driver, 'ROOT', checkout/'.local/CEC-DPoS/S04-I5/run-r3-01'))
             with self.assertRaisesRegex(driver.Refused, 'CANONICAL_OWNED_LOCAL_ANCESTOR'):
                 driver.check_fresh_ancestors()
 
-    def test_all_three_live_initializer_guards_have_exact_r2_root(self):
+    def test_all_three_live_initializer_guards_have_exact_r3_root(self):
         tree = ast.parse(Path(__file__).with_name('cec-lab').read_text())
         observed = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value == 'DPOS_I5_EXACT_FRESH_ROOT_REQUIRED':
                 paths = {item.value for item in ast.walk(node.args[0]) if isinstance(item, ast.Constant) and isinstance(item.value, str) and 'CEC-DPoS/' in item.value}
                 observed.append(paths)
-        self.assertEqual(observed, [{'.local/CEC-DPoS/S04-I5/run-r2-01/native'}]*3)
+        self.assertEqual(observed, [{'.local/CEC-DPoS/S04-I5/run-r3-01/native'}]*3)
         names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
         self.assertNotIn('complete_dpos_i5_r1_preprovision', names)
         self.assertNotIn('complete_dpos_i5_bound_initialization', names)
