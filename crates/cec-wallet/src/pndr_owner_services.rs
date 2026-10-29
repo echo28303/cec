@@ -2630,11 +2630,7 @@ impl PndrOwnerServices {
                     eprintln!("PNDR_CAPACITY stage=CAPACITY_ORIGIN_DECODE class=DECODE");
                 }
             })?;
-            if origin
-                .checked_add(S28Local::FUNDED_SECONDS)
-                .and_then(|n| n.checked_sub(1))
-                != Some(self.config.required_until)
-            {
+            if !checked_s28_funding_coverage(origin, self.config.required_until) {
                 if dpos_diagnostic {
                     eprintln!("PNDR_CAPACITY stage=CAPACITY_ORIGIN class=ARTIFACT");
                 }
@@ -4503,6 +4499,15 @@ fn inventory_count(decoder: &mut pndr_recovery::Decoder<'_>, capacity: Capacity)
     }
 }
 
+// The original requested term can be shorter than the signed funding window.
+// Preserve the existing one-second margin without requiring equal start times.
+fn checked_s28_funding_coverage(original_origin: u64, original_required_until: u64) -> bool {
+    original_origin
+        .checked_add(S28Local::FUNDED_SECONDS)
+        .and_then(|until| until.checked_sub(1))
+        .is_some_and(|until| original_required_until <= until)
+}
+
 fn checked_s28_admission_time(origin: u64, requested: u64, reported: u64, observed: u64) -> bool {
     origin > 0
         && origin <= requested
@@ -4973,6 +4978,22 @@ mod current_local_capacity_tests {
         );
         assert!(budget.sender_bytes_upper <= S28Local::PROTECTED_BYTES);
         assert!(workflow_capacity_budget(ArchiveCodec::S28LocalV1, boundary + 1).is_err());
+        // Actual public I5 origins: service 1793293660, funding 19 seconds later.
+        let original_origin = 1_793_293_679;
+        let original_required_until = 1_793_898_459;
+        assert!(checked_s28_funding_coverage(
+            original_origin,
+            original_required_until
+        ));
+        assert!(checked_s28_funding_coverage(original_origin, 1_793_898_478));
+        assert!(!checked_s28_funding_coverage(
+            original_origin,
+            1_793_898_479
+        ));
+        assert!(!checked_s28_funding_coverage(
+            u64::MAX,
+            original_required_until
+        ));
         assert!(checked_s28_admission_time(100, 101, 103, 104));
         assert!(!checked_s28_admission_time(100, 103, 102, 104));
         assert!(!checked_s28_admission_time(100, 101, 105, 104));
