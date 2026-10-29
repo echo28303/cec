@@ -10,7 +10,10 @@ use crate::{
     pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
     runtime_client::{ClientError, RuntimeClient},
     runtime_ipc::ResponseStatus,
-    wallet_store::pndr_workflow_store::OwnerAuthorizedProofRecovery,
+    wallet_store::pndr_workflow_store::{
+        OwnerAuthorizedProofRecovery, ROTATION_RECOVERY_COMMAND, ROTATION_RECOVERY_NATIVE,
+        ROTATION_RECOVERY_REQUEST,
+    },
     wallet_v2::WalletV2,
 };
 use cec_abci::{genesis::ApplicationGenesis, incremental::VerifiedIncremental};
@@ -88,6 +91,52 @@ impl Drop for TestEnvironment {
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 const SUPPLY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 const FRESH_SUPPLY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
+
+// Proposal/evidence names are distinct from the historical Mint-C disposition.
+// No decision or prospective attempt is manufactured by this adapter.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotationRecoveryProposal {
+    schema: String,
+    command: String,
+    native_command: String,
+    request_sha256: String,
+    files: std::collections::BTreeMap<String, String>,
+    failed_actor_sha256: String,
+    proof_seconds: u64,
+    attempt_seconds: u64,
+}
+#[derive(serde::Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum RotationRecoveryAuthorization {
+    OneExactRotationResignAcceptingPriorSigningUncertainty,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotationRecoveryDecision {
+    schema: String,
+    proposal_sha256: String,
+    authorization: RotationRecoveryAuthorization,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotationRecoveryAttempt {
+    schema: String,
+    command: String,
+    native_command: String,
+    request_sha256: String,
+    proposal_sha256: String,
+    decision_sha256: String,
+    boot_id: String,
+    issued_monotonic_ns: u64,
+    deadline_monotonic_ns: u64,
+    proof_seconds: u64,
+    attempt_seconds: u64,
+    owner_build_id: String,
+    owner_executable_sha256: String,
+    original_verifier_sha256: String,
+    supplemental_verifier_sha256: String,
+}
 fn supply_root(root: &Path) -> bool {
     [SUPPLY_ROOT, FRESH_SUPPLY_ROOT]
         .into_iter()
@@ -3323,6 +3372,286 @@ impl Run {
         )?;
         Ok(grant)
     }
+    fn supply_rotation_recovery(
+        &self,
+        target: u64,
+        deadline: Instant,
+    ) -> Check<OwnerAuthorizedProofRecovery> {
+        need(
+            self.root == Path::new(FRESH_SUPPLY_ROOT)
+                && target == 30
+                && Instant::now() < deadline
+                && std::env::var_os("CEC_NAM_ROTATION_RECOVERY_ATTEMPT").map(PathBuf::from)
+                    == Some(
+                        self.root
+                            .join("owner-authorized-rotation7-recovery-attempt.json"),
+                    ),
+            "EXACT_ROTATION_RECOVERY_SCOPE",
+        )?;
+        let proposal_raw = read(
+            &self
+                .root
+                .join("owner-authorized-rotation7-recovery-proposal.json"),
+            65536,
+        )?;
+        let proposal: RotationRecoveryProposal = ck(
+            serde_json::from_slice(&proposal_raw),
+            "ROTATION_RECOVERY_PROPOSAL",
+        )?;
+        need(
+            proposal.schema == "cec-nam-exact-rotation7-recovery-proposal-v1"
+                && proposal.command == ROTATION_RECOVERY_COMMAND
+                && proposal.native_command == ROTATION_RECOVERY_NATIVE
+                && proposal.request_sha256 == ROTATION_RECOVERY_REQUEST
+                && proposal.proof_seconds == 1800
+                && proposal.attempt_seconds == 7200,
+            "EXACT_ROTATION_RECOVERY_PROPOSAL",
+        )?;
+        let files = [
+            ("runtime.json", None),
+            (
+                "supply-operation-7.json",
+                Some("b6136e2cad8712698570d606ccdccfa92e9e39fcc444cc30fa24820794f3ff72"),
+            ),
+            (
+                "supply-diagnose-7-before.json",
+                Some("cd9a5a59fbb14c342c2183a70e49b7325b5f4bc10a258efd471e67fe1d0a3865"),
+            ),
+            (
+                "captures/supply-submit-7/process.json",
+                Some("302fbbf495e8ebe506324094f059f8e0380c6133a9c619fe75d26f75d2d7b9af"),
+            ),
+            (
+                "captures/supply-submit-7/stdout",
+                Some("91f777bc0ff16071fa2badde2f3a4977a04af48443034c09ed68fbf89bca9336"),
+            ),
+            (
+                "captures/supply-submit-7/stderr",
+                Some("03e534d7c0a52f84ba166e169ad6340773d398211518651d1a5c0c6964022227"),
+            ),
+            (
+                "captures/supply-submit-7/native-ready-parent.json",
+                Some("5aa5abaf96cf33acc802d2db58dc63814f29adbef3ec89478d4fd83558af7b5c"),
+            ),
+        ];
+        need(
+            proposal.files.len() == files.len() + 2,
+            "ROTATION_RECOVERY_EXACT_EVIDENCE_FILES",
+        )?;
+        for (name, fixed) in files {
+            let actual = hex::encode(Sha256::digest(read(&self.root.join(name), 65536)?));
+            need(
+                proposal.files.get(name) == Some(&actual)
+                    && fixed.is_none_or(|expected| actual == expected),
+                "ROTATION_RECOVERY_ORIGINAL_EVIDENCE_CHANGED",
+            )?;
+        }
+        let stopped = read(
+            Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-checks/nam-staging-provider-readiness-03-stop.json",
+            ),
+            65536,
+        )?;
+        let stop_sha = hex::encode(Sha256::digest(&stopped));
+        let manifest_sha = hex::encode(Sha256::digest(ck(
+            std::fs::read(self.native.join("manifest.json")),
+            "ROTATION_RECOVERY_MANIFEST",
+        )?));
+        need(
+            stop_sha == "f285f12ff726710a8dfdd652aac83091dc24154c30662ffdaa62b04be233e09f"
+                && proposal.files.get("readiness-stop") == Some(&stop_sha)
+                && proposal.files.get("native-manifest") == Some(&manifest_sha),
+            "ROTATION_RECOVERY_CLEAN_STOP_AND_MANIFEST",
+        )?;
+        let original: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("supply-operation-7.json"), 65536)?),
+            "ROTATION_RECOVERY_ORIGINAL",
+        )?;
+        need(
+            original["stage"] == 7
+                && original["command"] == ROTATION_RECOVERY_COMMAND
+                && original["local_request_id"] == ROTATION_RECOVERY_COMMAND
+                && original["request_sha256"] == ROTATION_RECOVERY_REQUEST
+                && original["supply"]
+                    == ck(
+                        serde_json::to_value(self.supply_request(7)?),
+                        "ROTATION_RECOVERY_APPROVAL",
+                    )?,
+            "ROTATION_RECOVERY_EXACT_RETAINED_APPROVAL",
+        )?;
+        let failed: Value = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("captures/supply-submit-7/process.json"),
+                65536,
+            )?),
+            "ROTATION_RECOVERY_FAILED_PROCESS",
+        )?;
+        let failed_executable = Path::new(
+            failed["argv"][0]
+                .as_str()
+                .ok_or("ROTATION_RECOVERY_FAILED_EXECUTABLE")?,
+        );
+        need(
+            pin(failed_executable)?.sha256_hex == proposal.failed_actor_sha256,
+            "ROTATION_RECOVERY_FAILED_EXECUTABLE_CHANGED",
+        )?;
+        let proposal_sha = hex::encode(Sha256::digest(&proposal_raw));
+        let decision_raw = read(
+            &self
+                .root
+                .join("owner-authorized-rotation7-recovery-decision.json"),
+            65536,
+        )?;
+        let decision: RotationRecoveryDecision = ck(
+            serde_json::from_slice(&decision_raw),
+            "ROTATION_RECOVERY_FRESH_OWNER_DECISION",
+        )?;
+        need(
+            decision.schema == "cec-nam-exact-rotation7-recovery-decision-v1"
+                && decision.proposal_sha256 == proposal_sha
+                && decision.authorization == RotationRecoveryAuthorization::OneExactRotationResignAcceptingPriorSigningUncertainty,
+            "ROTATION_RECOVERY_FRESH_EXACT_OWNER_AUTHORIZATION",
+        )?;
+        let decision_sha = hex::encode(Sha256::digest(&decision_raw));
+        let attempt_raw = read(
+            &self
+                .root
+                .join("owner-authorized-rotation7-recovery-attempt.json"),
+            65536,
+        )?;
+        let attempt: RotationRecoveryAttempt = ck(
+            serde_json::from_slice(&attempt_raw),
+            "ROTATION_RECOVERY_PROSPECTIVE_ATTEMPT",
+        )?;
+        let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                && clock.tv_sec >= 0
+                && clock.tv_nsec >= 0,
+            "ROTATION_RECOVERY_MONOTONIC",
+        )?;
+        let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+        let inherited: u64 = std::env::var("CEC_NAM_NATIVE_READY_DEADLINE_NS")
+            .map_err(|_| "ROTATION_RECOVERY_PARENT")?
+            .parse()
+            .map_err(|_| "ROTATION_RECOVERY_PARENT")?;
+        let boot = ck(
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+            "ROTATION_RECOVERY_BOOT",
+        )?;
+        let actual = pin(&ck(
+            std::env::current_exe(),
+            "ROTATION_RECOVERY_EXECUTABLE",
+        )?)?;
+        hash(&attempt.owner_build_id)?;
+        let selected: Value = ck(
+            serde_json::from_slice(&read(
+                &self
+                    .root
+                    .join(format!("owner-selection-{}.json", attempt.owner_build_id)),
+                65536,
+            )?),
+            "ROTATION_RECOVERY_SELECTED_OWNER",
+        )?;
+        need(
+            attempt.schema == "cec-nam-exact-rotation7-recovery-attempt-v1"
+                && attempt.command == ROTATION_RECOVERY_COMMAND
+                && attempt.native_command == ROTATION_RECOVERY_NATIVE
+                && attempt.request_sha256 == ROTATION_RECOVERY_REQUEST
+                && attempt.proposal_sha256 == proposal_sha
+                && attempt.decision_sha256 == decision_sha
+                && attempt.boot_id == boot.trim()
+                && attempt.proof_seconds == 1800
+                && attempt.attempt_seconds == 7200
+                && attempt.issued_monotonic_ns.checked_add(7_200_000_000_000)
+                    == Some(attempt.deadline_monotonic_ns)
+                && u128::from(attempt.issued_monotonic_ns) <= now
+                && now < u128::from(attempt.deadline_monotonic_ns)
+                && attempt.deadline_monotonic_ns == inherited
+                && attempt.owner_executable_sha256 == actual.sha256_hex
+                && selected["owner_build_id"] == attempt.owner_build_id
+                && selected["wallet_test"]["sha256_hex"] == actual.sha256_hex
+                && selected["wallet_test"]["path"].as_str() == actual.path.to_str()
+                && selected["original_runtime_sha256"].as_str()
+                    == proposal.files.get("runtime.json").map(String::as_str)
+                && selected["native_manifest_sha256"] == manifest_sha
+                && self.roles["verifier"]["sha256_hex"] == attempt.original_verifier_sha256
+                && self.input["roles"]["verifier"]["sha256_hex"]
+                    == attempt.original_verifier_sha256
+                && self.roles["supplemental_verifier"]["sha256_hex"]
+                    == attempt.supplemental_verifier_sha256
+                && attempt.original_verifier_sha256 != attempt.supplemental_verifier_sha256,
+            "ROTATION_RECOVERY_EXACT_PARENT_AND_SELECTED_ARTIFACTS",
+        )?;
+        let clients = self.owner(0).join("client");
+        let socket = self.root.join("owner-0.sock");
+        need(
+            read(&clients.join("context.json"), 4096)?
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clients),
+                    "ROTATION_RECOVERY_CLIENT_CONTEXT",
+                )?,
+            "ROTATION_RECOVERY_EXISTING_CLIENT_CONTEXT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &clients),
+            "ROTATION_RECOVERY_CLIENT",
+        )?;
+        let retained = ck(
+            client.load(ROTATION_RECOVERY_COMMAND),
+            "ROTATION_RECOVERY_RETAINED_CLIENT",
+        )?;
+        need(
+            retained.command_id() == Some(ROTATION_RECOVERY_COMMAND)
+                && retained.request_sha256_hex() == ROTATION_RECOVERY_REQUEST,
+            "ROTATION_RECOVERY_RETAINED_REQUEST_BINDING",
+        )?;
+        let mut owner = self.published(0, &self.config(0, target, true)?)?;
+        need(
+            owner.view.height() == target,
+            "ROTATION_RECOVERY_AUTHENTICATED_HEIGHT",
+        )?;
+        let command = ck(
+            hex::decode(ROTATION_RECOVERY_COMMAND),
+            "ROTATION_RECOVERY_COMMAND",
+        )?
+        .try_into()
+        .map_err(|_| "ROTATION_RECOVERY_COMMAND_LENGTH")?;
+        let binding = ck(
+            owner
+                .wallet
+                .store
+                .pndr_owner_recovery_binding(command, hash(ROTATION_RECOVERY_NATIVE)?),
+            "ROTATION_RECOVERY_EXACT_UNSIGNED_PREPARATION",
+        )?;
+        let mut evidence = Sha256::new();
+        evidence.update(b"CEC-NAM-EXACT-ROTATION7-RECOVERY-EVIDENCE-AND-ATTEMPT\x01");
+        evidence.update(&proposal_raw);
+        evidence.update(&attempt_raw);
+        let grant = OwnerAuthorizedProofRecovery {
+            binding,
+            request_sha256: hash(ROTATION_RECOVERY_REQUEST)?,
+            native_manifest_sha256: hash(&manifest_sha)?,
+            owner_decision_sha256: hash(&decision_sha)?,
+            evidence_sha256: evidence.finalize().into(),
+            failed_actor_sha256: hash(&proposal.failed_actor_sha256)?,
+            recovery_actor_sha256: hash(&actual.sha256_hex)?,
+        };
+        ck(
+            owner
+                .wallet
+                .store
+                .pndr_owner_recovery_check_unconsumed(&grant),
+            "ROTATION_RECOVERY_UNCONSUMED_EXACT_PREPARATION",
+        )?;
+        save(
+            &self
+                .root
+                .join("owner-authorized-rotation7-recovery-grant.json"),
+            &grant,
+        )?;
+        Ok(grant)
+    }
     fn supply_stage(&self, stage: usize, target: u64, submit: bool) -> Check {
         self.supply_stage_inner(stage, target, submit, false)
     }
@@ -3353,10 +3682,15 @@ impl Run {
         ))?;
         let recovery = if recover {
             need(
-                stage == 2 && submit && gated,
+                matches!(stage, 2 | 7) && submit && gated,
                 "OWNER_RECOVERY_EXACT_FIRST_PROOF_PHASE",
             )?;
-            Some(self.supply_owner_recovery(target, deadline.ok_or("OWNER_RECOVERY_PARENT")?)?)
+            let deadline = deadline.ok_or("OWNER_RECOVERY_PARENT")?;
+            Some(if stage == 7 {
+                self.supply_rotation_recovery(target, deadline)?
+            } else {
+                self.supply_owner_recovery(target, deadline)?
+            })
         } else {
             None
         };
@@ -4191,6 +4525,7 @@ fn native_two_payment_phase() {
             ),
             "supply-holder-observe" => run.observe(1, target, &format!("supply-holder-{target}")),
             "supply-recover-2" => run.supply_stage_inner(2, target, true, true),
+            "supply-recover-7" => run.supply_stage_inner(7, target, true, true),
             name if name.starts_with("supply-prepare-") => run.supply_stage(
                 name.trim_start_matches("supply-prepare-")
                     .parse()

@@ -20,9 +20,29 @@ const PROOF_DISPATCH: &[u8] = b"s25-proof-dispatch/";
 const PROOF_DISPATCH_DOMAIN: &str = "CEC-PNDR-S25-OWNER-PROOF-DISPATCH-v1";
 const OWNER_RECOVERY: &[u8] = b"nam-owner-authorized-proof-recovery/";
 const OWNER_RECOVERY_DOMAIN: &str = "CEC-NAM-OWNER-AUTHORIZED-RECOVERY-CONSUMED-v1";
+pub(crate) const ROTATION_RECOVERY_COMMAND: &str = "cfc4740bc9c41ebc24d075b3e9b4b1f7";
+pub(crate) const ROTATION_RECOVERY_NATIVE: &str =
+    "06aa4c12a272f258c00a02074e113f3fca1e3da2e0bad0eca188c2dc5b47dfc8";
+pub(crate) const ROTATION_RECOVERY_REQUEST: &str =
+    "bebed9aaff9304236d57415bd7392390d470f4acdd04f5567ea265ede19653c6";
 const UPLOAD_PREFIX: usize = 209 + 2048;
 const RETAINED: &[u8] = b"p/s25-workflow/";
 const PAGE: usize = 32;
+
+fn exact_rotation_recovery(command: [u8; 16], native: Id) -> bool {
+    hex::encode(command) == ROTATION_RECOVERY_COMMAND
+        && hex::encode(native) == ROTATION_RECOVERY_NATIVE
+}
+
+fn owner_recovery_kind_allowed(
+    kind: &cec_nam::operation::Kind,
+    command: [u8; 16],
+    native: Id,
+) -> bool {
+    matches!(kind, cec_nam::operation::Kind::Mint { .. })
+        || (matches!(kind, cec_nam::operation::Kind::Rotate { .. })
+            && exact_rotation_recovery(command, native))
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +139,10 @@ impl OwnerAuthorizedProofRecovery {
                 self.recovery_actor_sha256,
             ]
             .contains(&[0; 32])
+            || ((hex::encode(self.binding.command) == ROTATION_RECOVERY_COMMAND
+                || hex::encode(self.binding.native_command) == ROTATION_RECOVERY_NATIVE)
+                && (!exact_rotation_recovery(self.binding.command, self.binding.native_command)
+                    || hex::encode(self.request_sha256) != ROTATION_RECOVERY_REQUEST))
         {
             return Err(WalletError::Request);
         }
@@ -543,7 +567,7 @@ impl WalletStore {
             || saved.command != native
             || saved.local_command != command
             || saved.supply.as_ref() != operation.supply()
-            || !matches!(saved.kind()?, cec_nam::operation::Kind::Mint { .. })
+            || !owner_recovery_kind_allowed(&saved.kind()?, command, native)
             || !saved.matches_intent(&intent)?
             || !self.pndr_workflow_proof_dispatched(&native)?
         {
@@ -1809,6 +1833,13 @@ mod tests {
     use super::*;
     #[test]
     fn owner_recovery_audits_encrypted_data_snapshot_without_joint() {
+        owner_recovery_audit_snapshot(false);
+    }
+    #[test]
+    fn exact_rotation_recovery_audits_encrypted_data_snapshot_without_joint() {
+        owner_recovery_audit_snapshot(true);
+    }
+    fn owner_recovery_audit_snapshot(rotation: bool) {
         use super::super::pndr_send_store::{RecipientData, SendLegData, SendRequestData};
         use crate::pndr_api::{PaymentLeg, QuoteLeg, ServiceAllowance, SupplyRequest};
         // Synthetic domain DATA in the genuine encrypted snapshot reader. No
@@ -1821,6 +1852,20 @@ mod tests {
         };
         let wallet = [12; 32];
         let mut consumed = recovery_record();
+        if rotation {
+            consumed.grant.binding.command = hex::decode(ROTATION_RECOVERY_COMMAND)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            consumed.grant.binding.native_command = hex::decode(ROTATION_RECOVERY_NATIVE)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            consumed.grant.request_sha256 = hex::decode(ROTATION_RECOVERY_REQUEST)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        }
         let command = consumed.grant.binding.command;
         let native = consumed.grant.binding.native_command;
         let payment = PaymentLeg {
@@ -1828,7 +1873,7 @@ mod tests {
             asset_hex: "09".repeat(32),
             amount: 7,
         };
-        let approval = SupplyApproval {
+        let mut approval = SupplyApproval {
             request: SupplyRequest::Mint {
                 asset_hex: payment.asset_hex.clone(),
                 legs: vec![payment.clone()],
@@ -1857,6 +1902,17 @@ mod tests {
                 service_allowance: ServiceAllowance::Covered,
             },
         };
+        if rotation {
+            approval.request = SupplyRequest::Rotate {
+                asset_hex: "03".repeat(32),
+                new_issuer_hex: hex::encode(
+                    ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                ),
+            };
+            approval.delivery.legs.clear();
+        }
         assert!(approval.valid());
         let operation = WorkflowOperation {
             command,
@@ -1874,7 +1930,7 @@ mod tests {
             receiving_policy: [7; 32],
             recovery_locator: [8; 32],
         };
-        let request = SendRequestData {
+        let mut request = SendRequestData {
             command: native,
             local_command: command,
             legs: vec![SendLegData {
@@ -1898,6 +1954,9 @@ mod tests {
             sender_recovery_locator: recipient.recovery_locator,
             completion_reserve: 32768,
         };
+        if rotation {
+            request.legs.clear();
+        }
         let intent = IntentData {
             id: native,
             original: None,
@@ -1905,7 +1964,7 @@ mod tests {
                 height: 6,
                 state_hash: [10; 32],
             },
-            anchor: [11; 32],
+            anchor: if rotation { [0; 32] } else { [11; 32] },
             inputs: Vec::new(),
             receiver: request.intent_commitment().unwrap().to_vec(),
             amount: 1,
@@ -2098,6 +2157,69 @@ mod tests {
             proof_timeout_seconds: 1800,
             attempt_timeout_seconds: 7200,
         }
+    }
+    #[test]
+    fn rotation_recovery_refuses_other_commands_kinds_and_request_hashes() {
+        let command = hex::decode(ROTATION_RECOVERY_COMMAND)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let native = hex::decode(ROTATION_RECOVERY_NATIVE)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let rotation = cec_nam::operation::Kind::Rotate {
+            asset: [3; 32],
+            new_issuer: [4; 32],
+            nonce: 3,
+        };
+        assert!(owner_recovery_kind_allowed(&rotation, command, native));
+        let mut wrong_command = command;
+        wrong_command[0] ^= 1;
+        let mut wrong_native = native;
+        wrong_native[0] ^= 1;
+        assert!(!owner_recovery_kind_allowed(
+            &rotation,
+            wrong_command,
+            native
+        ));
+        assert!(!owner_recovery_kind_allowed(
+            &rotation,
+            command,
+            wrong_native
+        ));
+        assert!(!owner_recovery_kind_allowed(
+            &cec_nam::operation::Kind::Burn {
+                asset: [3; 32],
+                amount: 20,
+                nonce: 3,
+            },
+            command,
+            native
+        ));
+        let mut record = recovery_record();
+        record.grant.binding.command = command;
+        record.grant.binding.native_command = native;
+        record.grant.request_sha256 = hex::decode(ROTATION_RECOVERY_REQUEST)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        record.validate(&native).unwrap();
+        for field in 0..3 {
+            let mut wrong = record.clone();
+            match field {
+                0 => wrong.grant.binding.command = wrong_command,
+                1 => wrong.grant.binding.native_command = wrong_native,
+                _ => wrong.grant.request_sha256[0] ^= 1,
+            }
+            assert!(wrong.validate(&wrong.grant.binding.native_command).is_err());
+        }
+        let reopened: OwnerRecoveryConsumed = decode(&encode(&record).unwrap()).unwrap();
+        assert!(reopened == record);
+        let old_mint = recovery_record();
+        old_mint
+            .validate(&old_mint.grant.binding.native_command)
+            .unwrap();
     }
     #[test]
     fn owner_recovery_record_is_exact_closed_consumed_data() {
