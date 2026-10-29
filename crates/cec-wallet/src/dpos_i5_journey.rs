@@ -118,8 +118,15 @@ fn r1_runtime_roles(
     need(
         matches!(
             stage,
-            "resume-restore-r1" | "config" | "status" | "send" | "receive"
-        ) && selection["schema"] == "cec-dpos-i5-r1-successor-selection-v1"
+            "resume-restore-r1"
+                | "resume-restore-r1-history"
+                | "config"
+                | "status"
+                | "send"
+                | "receive"
+        ) && (stage != "resume-restore-r1-history"
+            || selection["repair_stage"] == "retained-history-data")
+            && selection["schema"] == "cec-dpos-i5-r1-successor-selection-v1"
             && selection["run_id"] == *run_id
             && run_id == "c722be6738b24f25ab61583bb9d8d6f1"
             && selection["original_runtime_sha256"] == original_sha256
@@ -183,7 +190,34 @@ impl Journey {
             "I5_RUNTIME",
         )?;
         let prior_selection_path = root.join("r1-successor-selection.json");
-        let entry_path = root.join("r1-entry-selection.json");
+        let history_path = root.join("r1-history-selection.json");
+        let (entry_path, history_repair) = match std::fs::symlink_metadata(&history_path) {
+            Ok(_) => {
+                let prior = ck(
+                    setup::read(&root.join("r1-entry-selection.json"), 1024 * 1024),
+                    "I5_R1_ENTRY_SELECTION",
+                )?;
+                let selection: Value = read(&history_path)?;
+                need(
+                    hex::encode(Sha256::digest(prior))
+                        == "3cc32def3838c3b0deb10d73fbd237f03f70ba49e7277471f34914699315cd4f"
+                        && selection["prior_entry_selection_sha256"]
+                            == "3cc32def3838c3b0deb10d73fbd237f03f70ba49e7277471f34914699315cd4f"
+                        && selection["prior_entry_continuation_sha256"]
+                            == "9d464cb81d2167e5d19f5add2d346550b4bc469f8fa3ce8b081bc507b94d0d37",
+                    "I5_R1_HISTORY_SELECTION_CHAIN",
+                )?;
+                (history_path, true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                need(
+                    matches!(std::fs::symlink_metadata(root.join("r1-history-continuation.json")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "I5_R1_HISTORY_SELECTION_REQUIRED",
+                )?;
+                (root.join("r1-entry-selection.json"), false)
+            }
+            Err(_) => return Err("I5_R1_HISTORY_SELECTION".into()),
+        };
         let (startup_selection_path, entry_repair) = match std::fs::symlink_metadata(&entry_path) {
             Ok(_) => {
                 let prior = ck(
@@ -225,13 +259,17 @@ impl Journey {
                         && selection["prior_continuation_sha256"]
                             == "af9c7a58b70e9a6ce41765ec90543fa62b129ef4f74e447b52bf6698f96338b2"
                         && selection["prior_outcome_sha256"]
-                            == if entry_repair {
+                            == if history_repair {
+                                "fd2fa71269acdb05c3598f8ed1747921d8be047cc4bcdd9a6fe5c6b0538d790a"
+                            } else if entry_repair {
                                 "3f830d11510f50bae8cdfb1be33f89b8680fc7002c2b48be6748979679435bbf"
                             } else {
                                 "c776eb8f4105098304b2a3c3171d159be293cc0719f0a741bf80194790a26288"
                             }
                         && selection["repair_stage"]
-                            == if entry_repair {
+                            == if history_repair {
+                                "retained-history-data"
+                            } else if entry_repair {
                                 "coordinator-entry"
                             } else {
                                 "bare-history-startup"
@@ -266,7 +304,7 @@ impl Journey {
             )?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 need(
-                    stage != "resume-restore-r1",
+                    !matches!(stage, "resume-restore-r1" | "resume-restore-r1-history"),
                     "I5_R1_SUCCESSOR_SELECTION_REQUIRED",
                 )?;
                 runtime["roles"].clone()
@@ -908,6 +946,7 @@ impl Journey {
             3 => "recovery/kit-check-resume-03",
             4 => "recovery/kit-check-resume-04",
             5 => "recovery/kit-check-r1-successor",
+            6 => "recovery/kit-check-r1-history",
             _ => return Err("I5_RESTORE_CHECKING_WORKSPACE".into()),
         };
         let resume_existing = check != 0;
@@ -954,7 +993,7 @@ impl Journey {
             timeout_seconds: 7200,
         };
         let refusal_record = json!({"status":"EXPECTED_REFUSAL","scope":"required original-kit preflight","writer_created":false,"credit_created":false,"original_saved_kit_retained":true});
-        if check == 5 {
+        if matches!(check, 5 | 6) {
             let destination = &request.destination;
             need(
                 setup::read(
@@ -1207,6 +1246,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         "resume-restore-03" => run.restore(3),
         "resume-restore-04" => run.restore(4),
         "resume-restore-r1" => run.restore(5),
+        "resume-restore-r1-history" => run.restore(6),
         "status" => run.snapshot(&input),
         "send" => run.send(&input),
         "receive" => run.receive(&input),
@@ -1255,7 +1295,13 @@ fn r1_corrective_roles_keep_original_context_and_refuse_extra_roles() {
         roles["provider"],
         selection["replacement_roles"]["provider"]
     );
-    for stage in ["create", "protect", "restore", "resume-restore-03"] {
+    for stage in [
+        "create",
+        "protect",
+        "restore",
+        "resume-restore-03",
+        "resume-restore-r1-history",
+    ] {
         assert!(
             r1_runtime_roles(
                 &original, &selection, "original", "manifest", &run_id, stage
@@ -1263,6 +1309,19 @@ fn r1_corrective_roles_keep_original_context_and_refuse_extra_roles() {
             .is_err()
         );
     }
+    let mut history_selection = selection.clone();
+    history_selection["repair_stage"] = json!("retained-history-data");
+    assert!(
+        r1_runtime_roles(
+            &original,
+            &history_selection,
+            "original",
+            "manifest",
+            &run_id,
+            "resume-restore-r1-history"
+        )
+        .is_ok()
+    );
     for key in [
         "run_id",
         "original_runtime_sha256",

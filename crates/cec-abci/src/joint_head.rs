@@ -1170,6 +1170,14 @@ impl OpenedJointHead {
     }
     pub fn public_history_inventory(&self) -> Result<crate::recovery_history::Manifest> {
         self.check_current()?;
+        let manifest = self.retained_public_history_inventory()?;
+        self.check_current()?;
+        Ok(manifest)
+    }
+    // Authenticated retained DATA under the owned lock and unchanged local
+    // selector. A recovering historical parent is not an ordinary current head.
+    fn retained_public_history_inventory(&self) -> Result<crate::recovery_history::Manifest> {
+        self.check_local_current()?;
         let record = match &self.selected {
             Selected::Joint(_, record) if record.public_kind == 2 => record,
             _ => return Err(Error::InitializationRequired),
@@ -1177,7 +1185,7 @@ impl OpenedJointHead {
         let bytes =
             self.read_object(record.public_history, crate::recovery_history::MANIFEST_CAP)?;
         let manifest = checked_history_manifest(record, &bytes)?;
-        self.check_current()?;
+        self.check_local_current()?;
         Ok(manifest)
     }
     pub(crate) fn materialize_public_history(
@@ -1630,7 +1638,7 @@ impl OpenedJointHead {
         let mut history_objects = if completed.source_height() == 0 {
             Vec::new()
         } else {
-            let retained = self.public_history_inventory()?;
+            let retained = self.retained_public_history_inventory()?;
             if retained.height != completed.source_height() {
                 return Err(Error::Corrupt);
             }
@@ -3891,6 +3899,169 @@ mod tests {
             )
             .is_err()
         );
+    }
+    fn retained_history_files(opened: &OpenedJointHead) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = [&opened.keyring, &opened.objects]
+            .into_iter()
+            .flat_map(|directory| fs::read_dir(directory).unwrap())
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect::<Vec<_>>();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+    #[test]
+    fn retained_history_data_read_preserves_recovering_public_refusal_and_state() {
+        use crate::pndr_publication::{
+            Authority, Floor, Observation, Publication, Result as PublicationResult, Transport,
+        };
+        use cec_core::pndr_publication::{Capacity, Domain, NativeBinding, Pair};
+        struct NoProviderCalls;
+        impl Transport for NoProviderCalls {
+            fn observe(&self, _: Hash, _: [Floor; 2]) -> [PublicationResult<Observation>; 2] {
+                panic!("retained DATA read must not observe providers")
+            }
+            fn current_publication(&self) -> PublicationResult<Publication> {
+                panic!("retained DATA read must not query providers")
+            }
+            fn publish(
+                &self,
+                _: &NativeBinding,
+                _: &[u8],
+                _: &[u8],
+            ) -> PublicationResult<Publication> {
+                panic!("retained DATA read must not publish")
+            }
+        }
+        let fixture = Fixture::new();
+        let mut opened = initialized_rooted_backup_fixture(&fixture);
+        let manifest = opened.public_history_inventory().unwrap();
+        assert_eq!(
+            opened.retained_public_history_inventory().unwrap(),
+            manifest
+        );
+        // Structural mode wiring only. No provider permission, genuine replay
+        // completion or financial activation is manufactured by this fixture.
+        let executable = fixture.root.join("unused-history-verifier");
+        let bytes = b"unused structural history verifier";
+        durable_new(&executable, bytes, 0o500).unwrap();
+        let verifier = Arc::new(
+            crate::pndr_archive::Verifier::pin(&executable, hash(bytes), &fixture.root, 1).unwrap(),
+        );
+        let keys: [[u8; 32]; 2] = [
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        ]
+        .map(|key| hex::decode(key).unwrap().try_into().unwrap());
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [4; 160],
+            domains: [0u8, 1].map(|domain| Domain {
+                service: [domain + 1; 32],
+                key: keys[domain as usize],
+                enrollment: [domain + 21; 32],
+            }),
+        };
+        let authority = Arc::new(
+            Authority::connect(
+                pair.clone(),
+                1,
+                [7; 32],
+                [Floor::genesis(&pair).unwrap(); 2],
+                Arc::new(NoProviderCalls),
+                verifier,
+            )
+            .unwrap(),
+        );
+        opened.publication = PublicationMode::Recovering(authority);
+        let files = retained_history_files(&opened);
+        let before = opened.work();
+        assert_eq!(
+            opened.retained_public_history_inventory().unwrap(),
+            manifest
+        );
+        assert_eq!(opened.public_history_inventory(), Err(Error::Poisoned));
+        assert_eq!(opened.check_writable(), Err(Error::Poisoned));
+        assert!(matches!(
+            opened.protected_read_lease(),
+            Err(Error::Poisoned)
+        ));
+        assert_eq!(opened.work().head_writes, before.head_writes);
+        assert_eq!(opened.work().object_writes, before.object_writes);
+        assert_eq!(retained_history_files(&opened), files);
+    }
+    #[test]
+    fn retained_history_data_read_refuses_changed_head_missing_tampered_and_foreign_data() {
+        let fixture = Fixture::new();
+        let mut opened = initialized_rooted_backup_fixture(&fixture);
+        let original = match &opened.selected {
+            Selected::Joint(_, record) => record.clone(),
+            _ => unreachable!(),
+        };
+        let path = opened.objects.join(hex_hash(original.public_history));
+        let bytes = fs::read(&path).unwrap();
+        let selected = fs::read(opened.keyring.join("current-head")).unwrap();
+        let files = retained_history_files(&opened);
+        // Change only disposable fixture inputs. Each refusal must preserve the
+        // resulting directory bytes: it cannot repair a leaf, select or add WAL.
+        fs::write(
+            opened.keyring.join("current-head"),
+            b"changed-local-selector",
+        )
+        .unwrap();
+        let changed = retained_history_files(&opened);
+        assert_eq!(
+            opened.retained_public_history_inventory(),
+            Err(Error::Stale)
+        );
+        assert_eq!(retained_history_files(&opened), changed);
+        fs::write(opened.keyring.join("current-head"), &selected).unwrap();
+        fs::remove_file(&path).unwrap();
+        let missing = retained_history_files(&opened);
+        assert_eq!(
+            opened.retained_public_history_inventory(),
+            Err(Error::Permissions)
+        );
+        assert_eq!(retained_history_files(&opened), missing);
+        let mut tampered = bytes.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        durable_new(&path, &tampered, 0o400).unwrap();
+        let changed = retained_history_files(&opened);
+        assert_eq!(
+            opened.retained_public_history_inventory(),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(retained_history_files(&opened), changed);
+        fs::remove_file(&path).unwrap();
+        durable_new(&path, &bytes, 0o400).unwrap();
+        // Keep the manifest itself well-formed and vary its record association,
+        // exercising every binding independently of the object hash check.
+        for field in 0..4 {
+            let record = match &mut opened.selected {
+                Selected::Joint(_, record) => record,
+                _ => unreachable!(),
+            };
+            *record = original.clone();
+            match field {
+                0 => record.context.network[0] ^= 1,
+                1 => record.engine_genesis_sha[0] ^= 1,
+                2 => record.height += 1,
+                _ => record.block_evidence_descriptor[0] ^= 1,
+            }
+            assert_eq!(
+                opened.retained_public_history_inventory(),
+                Err(Error::Foreign)
+            );
+            assert_eq!(retained_history_files(&opened), files);
+        }
+        if let Selected::Joint(_, record) = &mut opened.selected {
+            *record = original;
+        }
+        opened.retained_public_history_inventory().unwrap();
+        assert_eq!(retained_history_files(&opened), files);
     }
     #[test]
     fn retained_backup_is_exact_old_generation_without_refresh_or_ancestry_scan() {
