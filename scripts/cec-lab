@@ -3794,6 +3794,359 @@ def reopen_dpos_i5_repaired_guard(run: Path):
     return original, adapted
 
 
+_R1_PRISTINE_SOURCE = "f868184c7e9165e050f567578312d5bf85bf6907"
+_R1_PRISTINE_RUNTIME = "ccacafbf676fa3d1e16d012fb960c1d5f5d20b21d80c6ad7182bc854621ecc6c"
+_R1_PRISTINE_RUN_ID = "c722be6738b24f25ab61583bb9d8d6f1"
+_R1_PRISTINE_DRIVER = "a4af3d635b4a27f0ae2bed9c3e7129641cf476316f3d65729cded8127c2aef5c"
+_R1_PRISTINE_HASHES = {
+    "RUN-SENTINEL.json": "bdd6a4bb27a8093edb6c05f085d7e5932ca1f6dd07f46b9051768ba5fdfb19f6",
+    "artifact-build.json": "998b5de344350b98e8b75600ae6d6e39e161fd62ee712a67837acd7d6306c9c7",
+    "INIT-FAILED.json": "9a26a5118c7fda8b4ed8c2d5ce9afd5d8e3cac783166d36d40d6699c38d7ae0f",
+    "input-plan.json": "a3ebed83d44670c8208b3c2d93d7a428326e9695997c0fe97a43b72b2c0d73e5",
+    "normalized-plan.json": "9887d580ddd12a09c31c29cd12ec93f5c8fb527ed24b4c658667d2926c702e59",
+    "guarded-engine-provenance.json": "de4286a7f81c32b2bf4320ef8eb964f2ca24e04eece19298bf8b347efaf365a7",
+    "engine-guard-candidate.json": "87a25ecadbc03c767a9ab7ac4e39cb89e3c67eb96ddfe50ed97dfb00b77bf959",
+    "original-engine-lock.json": "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097",
+    "logs/profile-identity.log": "cfd32e8a8a124338d7d699138fa1c065364028e49788ff4fde2b98b353143053",
+    "logs/plan-validation.log": "273b1b3b0d79da922df7af09268b6aaf57306a887fe4ea60d8eecfe0d2579cae",
+}
+_R1_PRISTINE_DIRS = {"bin", "validators", "logs", "metrics", "evidence", "native-signing-guards"}
+
+
+def _validate_r1_pristine_shape(sentinel, names, empty):
+    require(sentinel.get("schema") == "cec-lab-run-v0"
+            and sentinel.get("run_id") == _R1_PRISTINE_RUN_ID
+            and sentinel.get("canonical_path") == str(ROOT / ".local/CEC-DPoS/S04-I5/run-r1-01/native"),
+            "R1_PREPROVISION_ORIGINAL_SENTINEL")
+    require(names == {name.split("/", 1)[0] for name in _R1_PRISTINE_HASHES} | _R1_PRISTINE_DIRS
+            and empty == {"validators", "metrics", "evidence", "native-signing-guards"},
+            "R1_PREPROVISION_EXACT_PRISTINE_PREFIX")
+
+
+def _checked_r1_preprovision_prefix(run: Path):
+    expected = ROOT / ".local/CEC-DPoS/S04-I5/run-r1-01/native"
+    require(run == expected and run.resolve(strict=True) == expected,
+            "R1_PREPROVISION_EXACT_ROOT")
+    private(run, True)
+    for name in _R1_PRISTINE_DIRS:
+        private(run / name, True)
+    empty = {name for name in ("validators", "metrics", "evidence", "native-signing-guards")
+             if not any((run / name).iterdir())}
+    _validate_r1_pristine_shape(read_json(run / "RUN-SENTINEL.json"),
+                                {path.name for path in run.iterdir()}, empty)
+    for name, expected_hash in _R1_PRISTINE_HASHES.items():
+        private(run / name)
+        require(digest(run / name) == expected_hash, "R1_PREPROVISION_PREFIX_BYTES_CHANGED")
+    require({p.name for p in (run / "logs").iterdir()} == {"profile-identity.log", "plan-validation.log"},
+            "R1_PREPROVISION_EXACT_LOGS")
+    parent_hashes = {"identities.json": "c394aff4dd6cef17d6ac26bf6a4a2c10e8dda342c2030c7580faee3912dccaea",
+                     "plan.json": _R1_PRISTINE_HASHES["input-plan.json"],
+                     "runtime.json": "a13e3111b3ffc75e9f5a78a4ae6cecd8ad30b782a64427cd02221a83dcbbaaec",
+                     "execution-outcome.json": "8f75eb644bded3b7c2889b1a9907c8b280f98d3a4c86bb952f09acc2cee3c7d6"}
+    for name, expected_hash in parent_hashes.items():
+        private(run.parent / name)
+        require(digest(run.parent / name) == expected_hash, "R1_PREPROVISION_PARENT_BYTES_CHANGED")
+    for role in ("p", "q", "r"):
+        directory = run.parent / "w" / role
+        private(directory, True)
+        require({p.name for p in directory.iterdir()} == {"setup-secrets", "setup.lock"},
+                "R1_PREPROVISION_OWNER_NOT_ENROLLED")
+        private(directory / "setup-secrets")
+        require((directory / "setup-secrets").stat().st_size == 224,
+                "R1_PREPROVISION_ORIGINAL_OWNER_SECRET_SHAPE")
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import cec_artifacts as artifacts
+    store = artifacts.Store(create=False)
+    binding = read_json(run / "artifact-build.json")
+    require(binding.get("store") == str(store.root) and binding.get("build_id") == _R1_PRISTINE_RUNTIME,
+            "R1_PREPROVISION_ORIGINAL_BUILD")
+    _, build = store.select(_R1_PRISTINE_RUNTIME)
+    require(binding.get("roles") == build["roles"] and build["provenance"].get("source_revision") == _R1_PRISTINE_SOURCE
+            and build["provenance"].get("source_dirty") is False, "R1_PREPROVISION_ORIGINAL_BUILD_SOURCE")
+    filenames = {"engine": "cometbft", "helper": "cec-engine-observer", "node": "cec-node", "wallet": "cec-wallet",
+                 "generator": "cec-lab", "engine_guard": "cec-engine-guard", "driver": "cec-lab-driver.py",
+                 "artifact_helper": "cec_artifacts.py"}
+    require(set(build["roles"]) == set(filenames)
+            and {p.name for p in (run / "bin").iterdir()} == set(filenames.values()) | {"cec_checkpoints.py"},
+            "R1_PREPROVISION_EXACT_ROLES")
+    binaries = {}
+    for role, filename in filenames.items():
+        target = run / "bin" / filename
+        require(not target.is_symlink() and target.stat().st_mode & 0o777 == 0o500
+                and target.stat().st_size == build["roles"][role]["bytes"]
+                and digest(target) == build["roles"][role]["sha256"], "R1_PREPROVISION_INSTALLED_ROLE_CHANGED")
+        binaries[role] = {"file": "bin/" + filename, "sha256": build["roles"][role]["sha256"],
+                          "source": str(store.object(build["roles"][role]["sha256"]))}
+    require(digest(run / "bin/cec_checkpoints.py") == digest(ROOT / "scripts/cec_checkpoints.py"),
+            "R1_PREPROVISION_CHECKPOINT_HELPER_CHANGED")
+    committed = subprocess.run(["git", "show", _R1_PRISTINE_SOURCE + ":scripts/cec-lab"], cwd=ROOT,
+                               capture_output=True, check=True, timeout=15).stdout
+    require(hashlib.sha256(committed).hexdigest() == _R1_PRISTINE_DRIVER
+            and binaries["driver"]["sha256"] == _R1_PRISTINE_DRIVER,
+            "R1_PREPROVISION_ORIGINAL_FROZEN_SOURCE")
+    frozen = _load_dpos_i5_frozen_module("cec_dpos_i5_r1_original_lab", run / "bin/cec-lab-driver.py", _R1_PRISTINE_DRIVER)
+    reference, profile_command, _ = frozen.reference_profile_identity(
+        run / binaries["generator"]["file"], build["roles"]["generator"]["sha256"])
+    input_bytes = (run / "input-plan.json").read_bytes()
+    plan, plan_command = frozen.validated_local_plan(run / binaries["generator"]["file"],
+        build["roles"]["generator"]["sha256"], run / "input-plan.json", input_bytes)
+    require(encoded(plan) == (run / "normalized-plan.json").read_bytes()
+            and plan.get("validator_count") == 1 and _current_local_topology(plan)
+            and reference == build["provenance"]["compiled_profile"], "R1_PREPROVISION_ORIGINAL_PLAN_PROFILE")
+    identities = read_json(run.parent / "identities.json")
+    require(plan.get("nam_owners") == identities.get("owners")
+            and plan.get("nam_admission_key_hex") == identities.get("admission_key_hex"),
+            "R1_PREPROVISION_ORIGINAL_OWNER_COMMITMENTS")
+    census = artifacts.process_references(run)
+    require(not census["active_pids"], "R1_PREPROVISION_LIVE_REFERENCE")
+    return {"run": run, "plan": plan, "input_bytes": input_bytes, "reference": reference,
+            "profile_command": profile_command, "plan_command": plan_command, "binaries": binaries,
+            "frozen": frozen, "prefix_hashes": dict(_R1_PRISTINE_HASHES), "parent_hashes": parent_hashes}
+
+
+def complete_dpos_i5_r1_preprovision(run: Path):
+    """Complete first provisioning in exactly the retained unprovisioned R1 fixture."""
+    expected = ROOT / ".local/CEC-DPoS/S04-I5/run-r1-01/native"
+    require(Path(__file__).resolve() == ROOT / "scripts/cec-lab" and run == expected
+            and run.resolve(strict=True) == expected, "R1_PREPROVISION_MAINTAINED_EXACT_ROOT")
+    private(run.parent, True)
+    lock_path = run.parent / "r1-preprovision-completion.lock"
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        context = _checked_r1_preprovision_prefix(run)
+        from cec_resource_policy import load_policy, cpu_envelope
+        resource_policy = load_policy(None)
+        resource_envelope = cpu_envelope(resource_policy)
+        apply_cpu_envelope(resource_envelope, resource_policy)
+        helper_revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+                                         capture_output=True, text=True, timeout=15).stdout.strip()
+        require(not subprocess.run(["git", "diff", "--binary", "HEAD", "--", "scripts/cec-lab", "scripts/dpos-i5.py"],
+            cwd=ROOT, check=True, capture_output=True, timeout=15).stdout, "R1_PREPROVISION_COMMITTED_HELPER_REQUIRED")
+        completion = {"schema": "cec-dpos-i5-r1-preprovision-completion-v1", "run_id": _R1_PRISTINE_RUN_ID,
+            "original_source_revision": _R1_PRISTINE_SOURCE, "original_runtime_build": _R1_PRISTINE_RUNTIME,
+            "original_driver_sha256": _R1_PRISTINE_DRIVER, "completion_helper_revision": helper_revision,
+            "completion_helper_sha256": digest(ROOT / "scripts/cec-lab"), "completion_helper_dirty": False,
+            "original_prefix_sha256": context["prefix_hashes"], "original_parent_sha256": context["parent_hashes"],
+            "scope": "first native provisioning/genesis in unchanged consumed R1 fixture; no new owner identity or network reset"}
+        write_new(run / "R1-PREPROVISION-COMPLETION-ENTERED.json", encoded(completion))
+        write_new(run / "initializer-tail-completion.json", encoded(completion))
+        try:
+            result, verified = _initialize_remaining(run, _R1_PRISTINE_RUN_ID, context["plan"], context["binaries"],
+                [context["profile_command"], context["plan_command"]], context["input_bytes"], context["reference"],
+                context["profile_command"], resource_policy, resource_envelope,
+                run_type=context["frozen"].Run, source_revision=_R1_PRISTINE_SOURCE, completion_note=completion)
+            for name, expected_hash in {**context["prefix_hashes"], **{"../" + name: value for name, value in context["parent_hashes"].items()}}.items():
+                require(digest(run / name) == expected_hash, "R1_PREPROVISION_ORIGINAL_BYTES_CHANGED")
+            return result, context["frozen"], verified
+        except BaseException as error:
+            write_new(run / "R1-PREPROVISION-COMPLETION-FAILED.json", encoded({"status": "FAIL", "error_type": type(error).__name__,
+                "run_id": _R1_PRISTINE_RUN_ID, "history_retained": True, "never_repeat_preprovision": True}))
+            raise
+
+
+def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
+                          reference, profile_command, resource_policy, resource_envelope, *,
+                          private_api_root=None, native_peer_proxies=False,
+                          run_type=None, source_revision=None, completion_note=None):
+    """The same first native provisioning/genesis path for fresh and pristine-prefix init."""
+    from cec_resource_policy import select_threads
+    generator = str(run / binaries["generator"]["file"])
+    engine = str(run / binaries["engine"]["file"])
+    pndr_local = plan.get("pndr_local_authorization") is True
+    dpos_i5 = type(plan.get("dpos_i5")) is dict
+    require(not dpos_i5 or run == ROOT / ".local/CEC-DPoS/S04-I5/run-r1-01/native",
+            "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
+    require(not pndr_local or not native_peer_proxies,
+            "PNDR_LOCAL_DIRECT_NATIVE_ROUTES_REQUIRED")
+    # The normalized current plan pins its explicit initializer pool width.
+    # Policy is an admission ceiling; retained plans are never rewritten.
+    select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(plan))
+    write_new(run / "resource-policy.json", encoded(resource_policy))
+    write_new(run / "cpu-envelope.json", encoded(resource_envelope))
+    capacity_report(plan)
+    if private_api_root is not None:
+        for index in range(plan["validator_count"]):
+            new_directory(private_api_root / f"v{index:03}")
+    proxy_enabled = native_peer_proxies
+    choices = choose_ports(native_proxy_port_count(plan["validator_count"], proxy_enabled))
+    native_proxies = fresh_native_peer_proxies(plan["validator_count"], choices) if proxy_enabled else None
+    if native_proxies is not None:
+        # Freeze the complete route source before provisioning/binding any
+        # native config. The final manifest also includes these exact rows
+        # and this file hash after completed bind evidence is available.
+        write_new(run / "native-peer-proxies.json", encoded(native_proxy_document(
+            run_id, digest(run / "RUN-SENTINEL.json"), native_proxies)))
+        (run / "native-peer-proxies.json").chmod(0o400)
+        native_proxies_sha256 = digest(run / "native-peer-proxies.json")
+    validators, original_genesis, node_ids, provisioned = [], [], [], {}
+    # This is the first financial/signing-identity creation boundary. A
+    # retained controller can debit failed generation without inferring
+    # absence of effects from a missing final manifest.
+    write_new(run / "FINANCIAL-INITIALIZATION-ENTERED.json", encoded({
+        "schema": "cec-lab-financial-initialization-entry-v1",
+        "run_id": run_id, "validator_count": plan["validator_count"],
+        "next": "native_guard_provision"}))
+    for index in range(plan["validator_count"]):
+        name = f"v{index:03}"
+        directory = run / "validators" / name
+        new_directory(directory)
+        home = directory / "comet-home"
+        guard = directory / "native-guard"
+        provision_log = run / "logs" / (name + "-guard-provision.log")
+        commands.append(command([str(run / binaries["engine_guard"]["file"]), "provision", "--home", str(home),
+                                 "--guard-dir", str(guard)], provision_log, 30, 1))
+        public_identity = read_json(provision_log, 4096)
+        require(set(public_identity) == {"schema", "public_key_hex", "node_id"}
+                and public_identity["schema"] == "cec-native-guard-provision-v0", "NATIVE_GUARD_PROVISION_RESULT")
+        provisioned[name] = {"public_identity": public_identity,
+                             "files_before_initializer": provisioned_native_files(home, guard)}
+        commands.append(command([engine, "init", "--home", str(home)], run / "logs" / (name + "-init.log"), 30, 1))
+        require_provision_retained(provisioned[name]["files_before_initializer"], home, directory / "native-guard")
+        original = read_json(home / "config/genesis.json")
+        require(len(original["validators"]) == 1 and original["validators"][0]["power"] == "10", "NATIVE_GENESIS_TEMPLATE")
+        original_genesis.append(original)
+        commands.append(command([engine, "show-node-id", "--home", str(home)], run / "logs" / (name + "-native-id.log"), 30, 1))
+        node_id = (run / "logs" / (name + "-native-id.log")).read_text().strip()
+        require(public_identity["node_id"] == node_id and public_identity["public_key_hex"]
+                == base64.b64decode(original["validators"][0]["pub_key"]["value"], validate=True).hex(),
+                "NATIVE_GUARD_PROVISION_IDENTITY_MISMATCH")
+        require_provision_retained(provisioned[name]["files_before_initializer"], home, directory / "native-guard")
+        node_ids.append(node_id)
+        abci, api, rpc, native, peer = choices[index * 5:index * 5 + 5]
+        validators.append({"operator_id": name,
+            "comet_public_key_hex": base64.b64decode(original["validators"][0]["pub_key"]["value"], validate=True).hex(),
+            "engine_node_id": node_id, "listen_multiaddress": f"/ip4/127.0.0.1/tcp/{peer}",
+            "abci_listen_address": f"127.0.0.1:{abci}", "api_listen_address": f"127.0.0.1:{api}"})
+    native_roster = native_source_roster([{"operator_id": validator["operator_id"],
+        "engine_node_id": validator["engine_node_id"], "engine_rpc": f"127.0.0.1:{choices[index * 5 + 2]}"}
+        for index, validator in enumerate(validators)])
+    for index, native in enumerate(native_roster):
+        native["engine_p2p"] = f"127.0.0.1:{choices[index * 5 + 3]}"
+    write_new(run / "generation-request.json", encoded({"schema": "cec-lab-generation-request-v0", "run_directory": str(run),
+                                                        "plan": plan, "validators": validators}))
+    if dpos_i5:
+        wallet = str(run / binaries["wallet"]["file"])
+        commands.append(command([wallet, "dpos-genesis", "prepare", str(run / "generation-request.json"),
+                                 str(run / "dpos-genesis-prepared.json")], run / "logs/dpos-genesis-prepare.log", 300,
+                                initializer_proof_threads(plan)))
+        directory = run / "validators/v000"
+        home, guard = directory / "comet-home", directory / "native-guard"
+        before_pop = provisioned["v000"]["files_before_initializer"]
+        commands.append(command([str(run / binaries["engine_guard"]["file"]), "genesis-pop", "--home", str(home),
+                                 "--guard-dir", str(guard), "--input", str(run / "dpos-genesis-pop-request.json")],
+                                run / "logs/dpos-genesis-pop.log", 30, 1))
+        pop_result = read_json(run / "logs/dpos-genesis-pop.log", 16384)
+        require(pop_result.get("schema") == "cec-dpos-i5-genesis-pop-result-v1"
+                and pop_result.get("public_key_hex") == validators[0]["comet_public_key_hex"],
+                "DPOS_I5_NATIVE_GENESIS_POSSESSION")
+        write_new(run / "dpos-genesis-pop-result.json", encoded(pop_result))
+        after_pop = provisioned_native_files(home, guard)
+        require(all(before_pop[key] == after_pop[key] for key in before_pop if key != "guard_journal")
+                and after_pop["guard_journal"]["bytes"] > before_pop["guard_journal"]["bytes"],
+                "DPOS_I5_POSSESSION_CHANGED_NATIVE_STATE")
+        provisioned["v000"]["files_before_genesis_pop"] = before_pop
+        provisioned["v000"]["files_before_initializer"] = after_pop
+        commands.append(command([wallet, "dpos-genesis", "finish", str(run / "dpos-genesis-prepared.json"),
+                                 str(run / "dpos-genesis-output.json")], run / "logs/dpos-genesis-finish.log", 1800,
+                                initializer_proof_threads(plan)))
+    commands.append(generation_command(generator, run / "generation-request.json",
+                                       run / "logs/generator.log", plan))
+    generated = require_generated_profile(run, reference)
+    genesis = original_genesis[0]
+    genesis.update(chain_id=generated["chain_id"], initial_height="1", app_state=read_json(run / "app-state.json", 64 * 1024 * 1024),
+                   validators=[original["validators"][0] for original in original_genesis])
+    if dpos_i5:
+        powers = generated.get("native_genesis_powers")
+        require(type(powers) is list and len(powers) == 1
+                and powers[0].get("consensus_hex") == validators[0]["comet_public_key_hex"]
+                and powers[0].get("power") == "4000000000000", "DPOS_I5_NATIVE_INITIAL_POWER")
+        genesis["validators"][0]["power"] = powers[0]["power"]
+    consensus = genesis["consensus_params"]
+    max_bytes = plan["local"].get("native_block_max_bytes", MAX_NATIVE_BLOCK)
+    require(type(max_bytes) is int and 262144 <= max_bytes <= MAX_NATIVE_BLOCK, "NATIVE_BLOCK_LIMIT")
+    consensus["block"].update(max_bytes=str(max_bytes), max_gas="-1")
+    consensus["evidence"]["max_bytes"] = "8192"
+    if dpos_i5:
+        consensus["evidence"]["max_age_duration"] = str(plan["dpos_i5"]["evidence_seconds"] * 1_000_000_000)
+        consensus["evidence"]["max_age_num_blocks"] = "4096"
+    consensus.setdefault("version", {})["app"] = "0"
+    consensus.setdefault("abci", {})["vote_extensions_enable_height"] = "0"
+    write_new(run / "engine-genesis.json", encoded(genesis))
+    genesis_hash = digest(run / "engine-genesis.json")
+    contract_log = run / "logs/native-capacity-inspection.log"
+    commands.append(command([str(run / binaries["helper"]["file"]), "--inspect-genesis",
+        "--genesis", str(run / "engine-genesis.json"), "--genesis-sha256", genesis_hash],
+        contract_log, 120, 1))
+    contract = read_json(contract_log, 2 * MAX_APPLICATION_FRAME + 65536)
+    require(contract.get("genesis_sha256") == genesis_hash, "CAPACITY_GENESIS_IDENTITY")
+    write_new(run / "capacity-report.json", encoded(capacity_report(plan, generated, contract)))
+    nodes = []
+    routes = [{"peer_id": v["libp2p_peer_id"], "address": v["listen_multiaddress"]} for v in generated["validators"]]
+    interval = plan["local"]["checkpoint_interval_ms"]
+    for index, validator in enumerate(validators):
+        name = validator["operator_id"]
+        directory = run / "validators" / name
+        home = directory / "comet-home"
+        (home / "config/genesis.json").write_bytes(encoded(genesis))
+        peers = native_persistent_peers(name, native_roster, native_proxies)
+        configuration = home / "config/config.toml"
+        configuration.write_text(configure(configuration.read_text(), {
+            ("", "proxy_app"): json.dumps("tcp://" + validator["abci_listen_address"]),
+            ("", "moniker"): json.dumps("cec-" + name), ("", "log_level"): '"info"',
+            ("", "priv_validator_laddr"): '""',
+            ("rpc", "laddr"): json.dumps("tcp://" + native_roster[index]["engine_rpc"]),
+            ("rpc", "grpc_laddr"): '""', ("rpc", "pprof_laddr"): '""', ("rpc", "unsafe"): "false",
+            ("rpc", "cors_allowed_origins"): "[]",
+            ("p2p", "laddr"): json.dumps(f"tcp://127.0.0.1:{choices[index * 5 + 3]}"),
+            ("p2p", "external_address"): '""', ("p2p", "seeds"): '""',
+            ("p2p", "persistent_peers"): json.dumps(peers), ("p2p", "pex"): "false",
+            ("p2p", "addr_book_strict"): "false", ("p2p", "allow_duplicate_ip"): "true",
+            ("p2p", "max_num_inbound_peers"): str(max(0, len(validators) - 1)),
+            ("p2p", "max_num_outbound_peers"): str(max(0, len(validators) - 1)),
+            ("consensus", "create_empty_blocks"): "true",
+            ("consensus", "create_empty_blocks_interval"): json.dumps(f"{interval}ms"),
+            ("consensus", "timeout_commit"): json.dumps(f"{interval}ms"),
+            ("instrumentation", "prometheus"): "false",
+            ("instrumentation", "prometheus_listen_addr"): '"127.0.0.1:0"',
+        }))
+        guard = directory / "native-guard"
+        before = provisioned[name]["files_before_initializer"]
+        require_provision_retained(before, home, guard)
+        for artifact in [home / "config/genesis.json", configuration]:
+            sync_file_and_parent(artifact)
+        if native_proxies is not None:
+            frozen_native_proxy_map(run, run_id, native_proxies, native_proxies_sha256)
+        bind_log = run / "logs" / (name + "-guard-bind.log")
+        commands.append(command([str(run / binaries["engine_guard"]["file"])] + guard_arguments("bind", home, guard,
+            run_id, generated["config_hash_hex"], genesis_hash), bind_log, 30, 1))
+        require(read_json(bind_log, 4096) == {"schema": "cec-native-guard-bind-v0", "status": "BOUND", "run_id": run_id},
+                "NATIVE_GUARD_BIND_RESULT")
+        after = provisioned_native_files(home, guard)
+        require(all(before[key] == after[key] for key in before if key != "guard_journal")
+                and after["guard_journal"]["bytes"] > before["guard_journal"]["bytes"], "NATIVE_GUARD_BIND_IDENTITY_CHANGED")
+        write_new(directory / "native-provisioning.json", encoded({"schema": "cec-lab-native-provisioning-v0",
+            "run_id": run_id, "operator_id": name, **provisioned[name], "original_initializer_retained_identity": True,
+            "bound_files": after, "genesis_sha256": genesis_hash, "native_config_sha256": digest(configuration)}))
+        config = fresh_node_config(run, run_id, validator, native_roster, plan["local"],
+                                   genesis_hash, generated["config_hash_hex"], routes)
+        if private_api_root is not None:
+            config["private_api_unix"] = str(private_api_endpoint(private_api_root, name))
+        if pndr_local:
+            config["pndr_local_authorization"] = str(run / "pndr-local-authorization.json")
+        write_new(directory / "node.json", encoded(config))
+        nodes.append({"operator_id": name, "node_config": f"validators/{name}/node.json", "engine_home": f"validators/{name}/comet-home",
+                      "api_address": config["api_address"], "abci_address": config["abci_address"], "engine_rpc": config["engine_rpc"],
+                      "engine_node_id": node_ids[index]})
+        nodes[-1]["native_guard_directory"] = f"validators/{name}/native-guard"
+    result, verified_run = _finish_initialization_tail(
+        run, plan, generated, native_roster, nodes, binaries, commands,
+        input_bytes, genesis_hash, reference, profile_command,
+        native_proxies=native_proxies, private_api_root=private_api_root, run_type=run_type,
+        source_revision=source_revision, completion_note=completion_note)
+    return result, verified_run
+
+
 def initialize(args) -> dict:
     # Only the maintained source may initialize new runs. Frozen drivers are
     # replay/lifecycle inputs and must not become an alternate copy workflow.
@@ -3829,6 +4182,8 @@ def initialize(args) -> dict:
     plan, plan_command = validated_local_plan(Path(args.generator), profile_command["binary_sha256"],
                                               source, input_bytes)
     dpos_i5 = type(plan.get("dpos_i5")) is dict
+    require(not dpos_i5 or Path(args.run_dir).absolute() == ROOT / ".local/CEC-DPoS/S04-I5/run-r1-01/native",
+            "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
     require(not plan.get("pndr_local_authorization") or _current_local_topology(plan), "PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED")
     candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None), dpos_i5=dpos_i5)
     resource_policy = load_policy(getattr(args, "resource_config", None))
@@ -3922,196 +4277,10 @@ def initialize(args) -> dict:
                                  run / "original-engine-lock.json", dpos_i5=dpos_i5)
         require(binaries["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256, "ENGINE_GUARD_ORIGINAL_BINARY")
         generator, engine = str(run / binaries["generator"]["file"]), str(run / binaries["engine"]["file"])
-        pndr_local = plan.get("pndr_local_authorization") is True
-        dpos_i5 = type(plan.get("dpos_i5")) is dict
-        require(not dpos_i5 or run == ROOT / ".local/CEC-DPoS/S04-I5/run-01/native",
-                "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
-        require(not pndr_local or not getattr(args, "native_peer_proxies", False),
-                "PNDR_LOCAL_DIRECT_NATIVE_ROUTES_REQUIRED")
-        # The normalized current plan pins its explicit initializer pool width.
-        # Policy is an admission ceiling; retained plans are never rewritten.
-        select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(plan))
-        write_new(run / "resource-policy.json", encoded(resource_policy))
-        write_new(run / "cpu-envelope.json", encoded(resource_envelope))
-        capacity_report(plan)
-        if private_api_root is not None:
-            for index in range(plan["validator_count"]):
-                new_directory(private_api_root / f"v{index:03}")
-        proxy_enabled = getattr(args, "native_peer_proxies", False)
-        choices = choose_ports(native_proxy_port_count(plan["validator_count"], proxy_enabled))
-        native_proxies = fresh_native_peer_proxies(plan["validator_count"], choices) if proxy_enabled else None
-        if native_proxies is not None:
-            # Freeze the complete route source before provisioning/binding any
-            # native config. The final manifest also includes these exact rows
-            # and this file hash after completed bind evidence is available.
-            write_new(run / "native-peer-proxies.json", encoded(native_proxy_document(
-                run_id, digest(run / "RUN-SENTINEL.json"), native_proxies)))
-            (run / "native-peer-proxies.json").chmod(0o400)
-            native_proxies_sha256 = digest(run / "native-peer-proxies.json")
-        validators, original_genesis, node_ids, provisioned = [], [], [], {}
-        # This is the first financial/signing-identity creation boundary. A
-        # retained controller can debit failed generation without inferring
-        # absence of effects from a missing final manifest.
-        write_new(run / "FINANCIAL-INITIALIZATION-ENTERED.json", encoded({
-            "schema": "cec-lab-financial-initialization-entry-v1",
-            "run_id": run_id, "validator_count": plan["validator_count"],
-            "next": "native_guard_provision"}))
-        for index in range(plan["validator_count"]):
-            name = f"v{index:03}"
-            directory = run / "validators" / name
-            new_directory(directory)
-            home = directory / "comet-home"
-            guard = directory / "native-guard"
-            provision_log = run / "logs" / (name + "-guard-provision.log")
-            commands.append(command([str(run / binaries["engine_guard"]["file"]), "provision", "--home", str(home),
-                                     "--guard-dir", str(guard)], provision_log, 30, 1))
-            public_identity = read_json(provision_log, 4096)
-            require(set(public_identity) == {"schema", "public_key_hex", "node_id"}
-                    and public_identity["schema"] == "cec-native-guard-provision-v0", "NATIVE_GUARD_PROVISION_RESULT")
-            provisioned[name] = {"public_identity": public_identity,
-                                 "files_before_initializer": provisioned_native_files(home, guard)}
-            commands.append(command([engine, "init", "--home", str(home)], run / "logs" / (name + "-init.log"), 30, 1))
-            require_provision_retained(provisioned[name]["files_before_initializer"], home, directory / "native-guard")
-            original = read_json(home / "config/genesis.json")
-            require(len(original["validators"]) == 1 and original["validators"][0]["power"] == "10", "NATIVE_GENESIS_TEMPLATE")
-            original_genesis.append(original)
-            commands.append(command([engine, "show-node-id", "--home", str(home)], run / "logs" / (name + "-native-id.log"), 30, 1))
-            node_id = (run / "logs" / (name + "-native-id.log")).read_text().strip()
-            require(public_identity["node_id"] == node_id and public_identity["public_key_hex"]
-                    == base64.b64decode(original["validators"][0]["pub_key"]["value"], validate=True).hex(),
-                    "NATIVE_GUARD_PROVISION_IDENTITY_MISMATCH")
-            require_provision_retained(provisioned[name]["files_before_initializer"], home, directory / "native-guard")
-            node_ids.append(node_id)
-            abci, api, rpc, native, peer = choices[index * 5:index * 5 + 5]
-            validators.append({"operator_id": name,
-                "comet_public_key_hex": base64.b64decode(original["validators"][0]["pub_key"]["value"], validate=True).hex(),
-                "engine_node_id": node_id, "listen_multiaddress": f"/ip4/127.0.0.1/tcp/{peer}",
-                "abci_listen_address": f"127.0.0.1:{abci}", "api_listen_address": f"127.0.0.1:{api}"})
-        native_roster = native_source_roster([{"operator_id": validator["operator_id"],
-            "engine_node_id": validator["engine_node_id"], "engine_rpc": f"127.0.0.1:{choices[index * 5 + 2]}"}
-            for index, validator in enumerate(validators)])
-        for index, native in enumerate(native_roster):
-            native["engine_p2p"] = f"127.0.0.1:{choices[index * 5 + 3]}"
-        write_new(run / "generation-request.json", encoded({"schema": "cec-lab-generation-request-v0", "run_directory": str(run),
-                                                            "plan": plan, "validators": validators}))
-        if dpos_i5:
-            wallet = str(run / binaries["wallet"]["file"])
-            commands.append(command([wallet, "dpos-genesis", "prepare", str(run / "generation-request.json"),
-                                     str(run / "dpos-genesis-prepared.json")], run / "logs/dpos-genesis-prepare.log", 300,
-                                    initializer_proof_threads(plan)))
-            directory = run / "validators/v000"
-            home, guard = directory / "comet-home", directory / "native-guard"
-            before_pop = provisioned["v000"]["files_before_initializer"]
-            commands.append(command([str(run / binaries["engine_guard"]["file"]), "genesis-pop", "--home", str(home),
-                                     "--guard-dir", str(guard), "--input", str(run / "dpos-genesis-pop-request.json")],
-                                    run / "logs/dpos-genesis-pop.log", 30, 1))
-            pop_result = read_json(run / "logs/dpos-genesis-pop.log", 16384)
-            require(pop_result.get("schema") == "cec-dpos-i5-genesis-pop-result-v1"
-                    and pop_result.get("public_key_hex") == validators[0]["comet_public_key_hex"],
-                    "DPOS_I5_NATIVE_GENESIS_POSSESSION")
-            write_new(run / "dpos-genesis-pop-result.json", encoded(pop_result))
-            after_pop = provisioned_native_files(home, guard)
-            require(all(before_pop[key] == after_pop[key] for key in before_pop if key != "guard_journal")
-                    and after_pop["guard_journal"]["bytes"] > before_pop["guard_journal"]["bytes"],
-                    "DPOS_I5_POSSESSION_CHANGED_NATIVE_STATE")
-            provisioned["v000"]["files_before_genesis_pop"] = before_pop
-            provisioned["v000"]["files_before_initializer"] = after_pop
-            commands.append(command([wallet, "dpos-genesis", "finish", str(run / "dpos-genesis-prepared.json"),
-                                     str(run / "dpos-genesis-output.json")], run / "logs/dpos-genesis-finish.log", 1800,
-                                    initializer_proof_threads(plan)))
-        commands.append(generation_command(generator, run / "generation-request.json",
-                                           run / "logs/generator.log", plan))
-        generated = require_generated_profile(run, reference)
-        genesis = original_genesis[0]
-        genesis.update(chain_id=generated["chain_id"], initial_height="1", app_state=read_json(run / "app-state.json", 64 * 1024 * 1024),
-                       validators=[original["validators"][0] for original in original_genesis])
-        if dpos_i5:
-            powers = generated.get("native_genesis_powers")
-            require(type(powers) is list and len(powers) == 1
-                    and powers[0].get("consensus_hex") == validators[0]["comet_public_key_hex"]
-                    and powers[0].get("power") == "4000000000000", "DPOS_I5_NATIVE_INITIAL_POWER")
-            genesis["validators"][0]["power"] = powers[0]["power"]
-        consensus = genesis["consensus_params"]
-        max_bytes = plan["local"].get("native_block_max_bytes", MAX_NATIVE_BLOCK)
-        require(type(max_bytes) is int and 262144 <= max_bytes <= MAX_NATIVE_BLOCK, "NATIVE_BLOCK_LIMIT")
-        consensus["block"].update(max_bytes=str(max_bytes), max_gas="-1")
-        consensus["evidence"]["max_bytes"] = "8192"
-        if dpos_i5:
-            consensus["evidence"]["max_age_duration"] = str(plan["dpos_i5"]["evidence_seconds"] * 1_000_000_000)
-            consensus["evidence"]["max_age_num_blocks"] = "4096"
-        consensus.setdefault("version", {})["app"] = "0"
-        consensus.setdefault("abci", {})["vote_extensions_enable_height"] = "0"
-        write_new(run / "engine-genesis.json", encoded(genesis))
-        genesis_hash = digest(run / "engine-genesis.json")
-        contract_log = run / "logs/native-capacity-inspection.log"
-        commands.append(command([str(run / binaries["helper"]["file"]), "--inspect-genesis",
-            "--genesis", str(run / "engine-genesis.json"), "--genesis-sha256", genesis_hash],
-            contract_log, 120, 1))
-        contract = read_json(contract_log, 2 * MAX_APPLICATION_FRAME + 65536)
-        require(contract.get("genesis_sha256") == genesis_hash, "CAPACITY_GENESIS_IDENTITY")
-        write_new(run / "capacity-report.json", encoded(capacity_report(plan, generated, contract)))
-        nodes = []
-        routes = [{"peer_id": v["libp2p_peer_id"], "address": v["listen_multiaddress"]} for v in generated["validators"]]
-        interval = plan["local"]["checkpoint_interval_ms"]
-        for index, validator in enumerate(validators):
-            name = validator["operator_id"]
-            directory = run / "validators" / name
-            home = directory / "comet-home"
-            (home / "config/genesis.json").write_bytes(encoded(genesis))
-            peers = native_persistent_peers(name, native_roster, native_proxies)
-            configuration = home / "config/config.toml"
-            configuration.write_text(configure(configuration.read_text(), {
-                ("", "proxy_app"): json.dumps("tcp://" + validator["abci_listen_address"]),
-                ("", "moniker"): json.dumps("cec-" + name), ("", "log_level"): '"info"',
-                ("", "priv_validator_laddr"): '""',
-                ("rpc", "laddr"): json.dumps("tcp://" + native_roster[index]["engine_rpc"]),
-                ("rpc", "grpc_laddr"): '""', ("rpc", "pprof_laddr"): '""', ("rpc", "unsafe"): "false",
-                ("rpc", "cors_allowed_origins"): "[]",
-                ("p2p", "laddr"): json.dumps(f"tcp://127.0.0.1:{choices[index * 5 + 3]}"),
-                ("p2p", "external_address"): '""', ("p2p", "seeds"): '""',
-                ("p2p", "persistent_peers"): json.dumps(peers), ("p2p", "pex"): "false",
-                ("p2p", "addr_book_strict"): "false", ("p2p", "allow_duplicate_ip"): "true",
-                ("p2p", "max_num_inbound_peers"): str(max(0, len(validators) - 1)),
-                ("p2p", "max_num_outbound_peers"): str(max(0, len(validators) - 1)),
-                ("consensus", "create_empty_blocks"): "true",
-                ("consensus", "create_empty_blocks_interval"): json.dumps(f"{interval}ms"),
-                ("consensus", "timeout_commit"): json.dumps(f"{interval}ms"),
-                ("instrumentation", "prometheus"): "false",
-                ("instrumentation", "prometheus_listen_addr"): '"127.0.0.1:0"',
-            }))
-            guard = directory / "native-guard"
-            before = provisioned[name]["files_before_initializer"]
-            require_provision_retained(before, home, guard)
-            for artifact in [home / "config/genesis.json", configuration]:
-                sync_file_and_parent(artifact)
-            if native_proxies is not None:
-                frozen_native_proxy_map(run, run_id, native_proxies, native_proxies_sha256)
-            bind_log = run / "logs" / (name + "-guard-bind.log")
-            commands.append(command([str(run / binaries["engine_guard"]["file"])] + guard_arguments("bind", home, guard,
-                run_id, generated["config_hash_hex"], genesis_hash), bind_log, 30, 1))
-            require(read_json(bind_log, 4096) == {"schema": "cec-native-guard-bind-v0", "status": "BOUND", "run_id": run_id},
-                    "NATIVE_GUARD_BIND_RESULT")
-            after = provisioned_native_files(home, guard)
-            require(all(before[key] == after[key] for key in before if key != "guard_journal")
-                    and after["guard_journal"]["bytes"] > before["guard_journal"]["bytes"], "NATIVE_GUARD_BIND_IDENTITY_CHANGED")
-            write_new(directory / "native-provisioning.json", encoded({"schema": "cec-lab-native-provisioning-v0",
-                "run_id": run_id, "operator_id": name, **provisioned[name], "original_initializer_retained_identity": True,
-                "bound_files": after, "genesis_sha256": genesis_hash, "native_config_sha256": digest(configuration)}))
-            config = fresh_node_config(run, run_id, validator, native_roster, plan["local"],
-                                       genesis_hash, generated["config_hash_hex"], routes)
-            if private_api_root is not None:
-                config["private_api_unix"] = str(private_api_endpoint(private_api_root, name))
-            if pndr_local:
-                config["pndr_local_authorization"] = str(run / "pndr-local-authorization.json")
-            write_new(directory / "node.json", encoded(config))
-            nodes.append({"operator_id": name, "node_config": f"validators/{name}/node.json", "engine_home": f"validators/{name}/comet-home",
-                          "api_address": config["api_address"], "abci_address": config["abci_address"], "engine_rpc": config["engine_rpc"],
-                          "engine_node_id": node_ids[index]})
-            nodes[-1]["native_guard_directory"] = f"validators/{name}/native-guard"
-        result, _ = _finish_initialization_tail(
-            run, plan, generated, native_roster, nodes, binaries, commands,
-            input_bytes, genesis_hash, reference, profile_command,
-            native_proxies=native_proxies, private_api_root=private_api_root)
+        result, _ = _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
+            reference, profile_command, resource_policy, resource_envelope,
+            private_api_root=private_api_root,
+            native_peer_proxies=getattr(args, "native_peer_proxies", False))
         return result
     except BaseException as error:
         atomic_json(run / "INIT-FAILED.json", {"status": "FAIL", "error_type": type(error).__name__,

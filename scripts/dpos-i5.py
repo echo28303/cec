@@ -998,6 +998,59 @@ def stop_owned_journey(capture, journey, success, error, outcome_path):
 
 
 
+def continue_r1_preprovision(args):
+    """Finish only the consumed R1 fixture's diagnosed pristine init prefix."""
+    runtime_id = 'ccacafbf676fa3d1e16d012fb960c1d5f5d20b21d80c6ad7182bc854621ecc6c'
+    worker_id = '987db8bf15bbea4a050cc72e88e49c845fb33d2933d923925f4ee48fb6a9fa80'
+    need(CHECKOUT == CANONICAL_CHECKOUT and ROOT == CHECKOUT/'.local/CEC-DPoS/S04-I5/run-r1-01'
+         and args.artifact_build == runtime_id and args.worker_build == worker_id
+         and args.window_scale_seconds == 60, 'EXACT_R1_PRISTINE_CONTINUATION')
+    consumed = read_json(R1_CONSUMED)
+    need(consumed.get('source_revision') == 'f868184c7e9165e050f567578312d5bf85bf6907'
+         and consumed.get('fixture_root') == str(ROOT)
+         and consumed.get('review_gate_sha256') == retained_sha(R1_GATE), 'ORIGINAL_R1_CONSUMPTION_RETAINED')
+    need(retained_sha(ROOT/'runtime.json') == 'a13e3111b3ffc75e9f5a78a4ae6cecd8ad30b782a64427cd02221a83dcbbaaec'
+         and retained_sha(ROOT/'execution-outcome.json') == '8f75eb644bded3b7c2889b1a9907c8b280f98d3a4c86bb952f09acc2cee3c7d6',
+         'ORIGINAL_R1_BINDING_AND_FAILURE_RETAINED')
+    labels = {'001-identities', '002-compiled-profile', '003-initialize'}
+    need({p.name for p in (ROOT/'captures').iterdir() if p.is_dir()} == labels, 'R1_NO_UNCERTAIN_LATER_PHASE')
+    for label, code in [('001-identities', 0), ('002-compiled-profile', 0), ('003-initialize', 1)]:
+        need(read_json(ROOT/'captures'/label/'result.json') == {'exit_code': code}, 'R1_ORIGINAL_PHASE_RESULTS')
+    failure = b''.join((ROOT/'captures/003-initialize'/name).read_bytes() for name in ('stdout', 'stderr'))
+    need(json.loads(failure) == {'status': 'FAIL', 'error': 'DPOS_I5_EXACT_FRESH_ROOT_REQUIRED'}, 'R1_EXACT_PRISTINE_INIT_FAILURE')
+    for name in ('service-origin.json', 'clock', 'provider-plan', 'saved-recovery', 'recovery', 'result.json',
+                 'execution-outcome-r1-preprovision-01.json'):
+        need(not os.path.lexists(ROOT/name), 'R1_PREPROVISION_ONLY')
+    runtime = read_json(ROOT/'runtime.json')
+    need(runtime.get('runtime_build') == runtime_id and runtime.get('worker_build') == worker_id,
+         'R1_ORIGINAL_RUNTIME_IDS')
+    store = artifact_module().Store(create=False)
+    _, workers = store.select(worker_id)
+    need(workers.get('provenance', {}).get('source_revision') == 'f868184c7e9165e050f567578312d5bf85bf6907'
+         and set(workers['roles']) == {'provider', 'archive', 'envelope', 'seal', 'contact', 'verifier', 'current_discovery'},
+         'R1_ORIGINAL_WORKERS')
+    roles = runtime['roles']
+    need(set(roles) == RUNTIME_ROLES | set(workers['roles']) and all(
+         roles[name] == {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+         for name, row in workers['roles'].items()), 'R1_ORIGINAL_WORKER_ROLE_BYTES')
+    capture = Capture(); capture.ordinal = 3
+    journey = None; success = False; error = None
+    try:
+        completion, frozen, run = load_lab().complete_dpos_i5_r1_preprovision(ROOT/'native')
+        folder = ROOT/'captures/004-r1-preprovision-completion'; private_dir(folder)
+        capture.ordinal = 4
+        save(folder/'result.json', {'exit_code': 0, 'completion': completion})
+        run.enforce_workload_envelope()
+        journey = Journey(capture, frozen, run, roles)
+        outcome = journey.execute(); save(ROOT/'result.json', outcome); success = True
+        return {'status': outcome['status'], 'root': str(ROOT), 'height': outcome['replay']['height']}
+    except BaseException as caught:
+        error = str(caught) if isinstance(caught, Refused) else type(caught).__name__
+        raise
+    finally:
+        stop_owned_journey(capture, journey, success, error, ROOT/'execution-outcome-r1-preprovision-01.json')
+
+
 def retained_runtime_roles(args):
     """Original immutable role bindings shared by diagnosed continuations."""
     runtime_id = '326215e1cce04d2f62cb3dc2f229f89da94de2c0a6e539c378891f0c49506f3d'
@@ -2278,7 +2331,7 @@ def continue_original_history02(args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--engine-guard-candidate', type=Path)
@@ -2288,10 +2341,12 @@ def main():
     if args.action == 'plan':
         result = journey_plan(args.window_scale_seconds)
     else:
-        need(args.action in ('run', 'preflight'), 'R1_OLD_CONTINUATIONS_DISABLED')
+        need(args.action in ('run', 'preflight', 'resume-r1-preprovision'), 'R1_OLD_CONTINUATIONS_DISABLED')
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)
+        elif args.action == 'resume-r1-preprovision':
+            result = continue_r1_preprovision(args)
         elif args.action == 'resume-initialization':
             result = continue_bound_initialization(args)
         elif args.action == 'resume-node-admission':

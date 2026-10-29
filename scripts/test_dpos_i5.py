@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cheap deterministic I5 preflight checks; no proof or native execution."""
 import importlib.util
+import ast
 from pathlib import Path
 import tempfile
 import unittest
@@ -72,6 +73,31 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(driver.ROOT.name, 'run-r1-01')
         self.assertEqual(driver.ROOT.parent, driver.CHECKOUT/'.local/CEC-DPoS/S04-I5')
         self.assertEqual(driver.journey_plan()['native']['maximum_height'], 4096)
+
+    def test_r1_pristine_completion_refuses_foreign_or_entered_prefix(self):
+        lab = driver.load_lab()
+        sentinel = {'schema': 'cec-lab-run-v0', 'run_id': lab._R1_PRISTINE_RUN_ID,
+                    'canonical_path': str(driver.ROOT/'native')}
+        names = {name.split('/', 1)[0] for name in lab._R1_PRISTINE_HASHES} | lab._R1_PRISTINE_DIRS
+        empty = {'validators', 'metrics', 'evidence', 'native-signing-guards'}
+        lab._validate_r1_pristine_shape(sentinel, names, empty)
+        for altered in [names | {'FINANCIAL-INITIALIZATION-ENTERED.json'}, names-{'INIT-FAILED.json'}]:
+            with self.assertRaises(lab.LabError):
+                lab._validate_r1_pristine_shape(sentinel, altered, empty)
+        with self.assertRaises(lab.LabError):
+            lab._validate_r1_pristine_shape(sentinel, names, empty-{'validators'})
+        with self.assertRaises(lab.LabError):
+            lab._validate_r1_pristine_shape({**sentinel, 'run_id': 'foreign'}, names, empty)
+
+    def test_all_live_i5_initializer_guards_name_the_current_root(self):
+        tree = ast.parse((driver.CHECKOUT/'scripts/cec-lab').read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ('initialize', '_initialize_remaining')]
+        self.assertEqual(len(functions), 2)
+        for function in functions:
+            paths = {node.value for node in ast.walk(function) if isinstance(node, ast.Constant)
+                     and isinstance(node.value, str) and '/CEC-DPoS/S04-I5/' in node.value}
+            self.assertEqual(paths, {'.local/CEC-DPoS/S04-I5/run-r1-01/native'})
 
 
 if __name__ == '__main__':
