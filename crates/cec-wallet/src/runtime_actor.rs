@@ -462,9 +462,19 @@ impl RuntimeActor {
         path: &Path,
         backend: B,
     ) -> std::result::Result<Self, ActorError> {
+        Self::start_with_preparation(path, backend, |_| Ok(()))
+    }
+    /// Own both actual IPC endpoints before irreversible backend preparation.
+    /// The wallet actor and job workers start only after preparation succeeds.
+    pub(crate) fn start_with_preparation<B: Backend>(
+        path: &Path,
+        backend: B,
+        prepare: impl FnOnce(&mut B) -> std::result::Result<(), ActorError>,
+    ) -> std::result::Result<Self, ActorError> {
         Self::start_inner(
             path,
             backend,
+            prepare,
             #[cfg(test)]
             None,
         )
@@ -472,6 +482,7 @@ impl RuntimeActor {
     fn start_inner<B: Backend>(
         path: &Path,
         backend: B,
+        prepare: impl FnOnce(&mut B) -> std::result::Result<(), ActorError>,
         #[cfg(test)] probe: Option<Arc<ShutdownProbe>>,
     ) -> std::result::Result<Self, ActorError> {
         // On bind/spawn failure the still-owned backend durably defers work.
@@ -485,6 +496,7 @@ impl RuntimeActor {
             emergency,
         };
         let server = UnixServer::bind(path, channels.clone()).map_err(|_| ActorError::Ipc)?;
+        prepare(backend.0.as_mut().expect("OWNED_BACKEND"))?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
         let thread = thread::Builder::new()
@@ -1161,7 +1173,10 @@ mod shutdown_race_tests {
     use std::{
         fs::{self, File, OpenOptions},
         io::Write,
-        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        os::unix::{
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            net::UnixListener,
+        },
         sync::Condvar,
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
@@ -1342,6 +1357,111 @@ mod shutdown_race_tests {
             }
         }
     }
+    fn unprepared_model(directory: &Directory) -> Model {
+        Model {
+            record: directory.record(),
+            pool: None,
+            selected: false,
+            cancelled: 0,
+            cancel_failure: 0,
+            jobs: Arc::new(JobSignals::default()),
+            writer: None,
+        }
+    }
+    #[test]
+    fn startup_stale_normal_socket_prevents_preparation() {
+        let d = Directory::fresh();
+        drop(UnixListener::bind(d.socket()).unwrap());
+        fs::set_permissions(d.socket(), fs::Permissions::from_mode(0o600)).unwrap();
+        let original = fs::symlink_metadata(d.socket()).unwrap();
+        let calls = AtomicUsize::new(0);
+        let result =
+            RuntimeActor::start_with_preparation(&d.socket(), unprepared_model(&d), |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        assert!(matches!(result, Err(ActorError::Ipc)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let retained = fs::symlink_metadata(d.socket()).unwrap();
+        assert!(retained.file_type().is_socket());
+        assert_eq!(
+            (retained.dev(), retained.ino()),
+            (original.dev(), original.ino())
+        );
+        assert!(!d.path.join("actor.sock.control").exists());
+        assert_eq!(fs::read(d.record()).unwrap(), vec![0, 1]);
+    }
+    #[test]
+    fn startup_stale_control_socket_prevents_preparation_and_removes_only_owned_normal() {
+        let d = Directory::fresh();
+        let control = d.path.join("actor.sock.control");
+        drop(UnixListener::bind(&control).unwrap());
+        fs::set_permissions(&control, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = fs::symlink_metadata(&control).unwrap();
+        let calls = AtomicUsize::new(0);
+        let result =
+            RuntimeActor::start_with_preparation(&d.socket(), unprepared_model(&d), |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        assert!(matches!(result, Err(ActorError::Ipc)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!d.socket().exists());
+        let retained = fs::symlink_metadata(&control).unwrap();
+        assert!(retained.file_type().is_socket());
+        assert_eq!(
+            (retained.dev(), retained.ino()),
+            (original.dev(), original.ino())
+        );
+        assert_eq!(fs::read(d.record()).unwrap(), vec![0, 1]);
+    }
+    #[test]
+    fn startup_preparation_runs_once_after_both_sockets_bind_before_actor() {
+        let d = Directory::fresh();
+        let calls = AtomicUsize::new(0);
+        let actor =
+            RuntimeActor::start_with_preparation(&d.socket(), unprepared_model(&d), |model| {
+                assert!(
+                    fs::symlink_metadata(d.socket())
+                        .unwrap()
+                        .file_type()
+                        .is_socket()
+                );
+                assert!(
+                    fs::symlink_metadata(d.path.join("actor.sock.control"))
+                        .unwrap()
+                        .file_type()
+                        .is_socket()
+                );
+                assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
+                model.selected = true;
+                Ok(())
+            })
+            .unwrap();
+        let report = actor.shutdown().unwrap();
+        assert_eq!(report.result, Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            report.stats.proof_jobs_started + report.stats.network_jobs_started,
+            0
+        );
+        assert_eq!(fs::read(d.record()).unwrap(), vec![1, 1]);
+        d.check_closed();
+    }
+    #[test]
+    fn startup_preparation_failure_cancels_backend_and_removes_owned_sockets() {
+        let d = Directory::fresh();
+        let calls = AtomicUsize::new(0);
+        let result =
+            RuntimeActor::start_with_preparation(&d.socket(), unprepared_model(&d), |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ActorError::Backend)
+            });
+        assert!(matches!(result, Err(ActorError::Backend)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(d.record()).unwrap(), vec![0, 1]);
+        d.check_closed();
+    }
     fn start(
         window: ShutdownWindow,
         fault: ShutdownFault,
@@ -1377,7 +1497,8 @@ mod shutdown_race_tests {
             jobs: jobs.clone(),
             writer: None,
         };
-        let actor = RuntimeActor::start_inner(&d.socket(), model, Some(probe.clone())).unwrap();
+        let actor =
+            RuntimeActor::start_inner(&d.socket(), model, |_| Ok(()), Some(probe.clone())).unwrap();
         (d, actor, probe, rx, Cleanup { release, jobs })
     }
     fn owner_stop(

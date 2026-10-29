@@ -971,7 +971,7 @@ impl OwnerRuntimeHandle {
             .requests
             .map(|request| request.checked(context.network))
             .transpose()?;
-        let mut backend = PndrOwnerBackend::new(
+        let backend = PndrOwnerBackend::new(
             wallet,
             view,
             contact,
@@ -991,15 +991,37 @@ impl OwnerRuntimeHandle {
             },
         )
         .map_err(|_| Error::Wallet)?;
-        if let Some(recovery) = recovery {
-            backend
-                .consume_owner_authorized_proof_recovery(recovery)
-                .map_err(|_| Error::Wallet)?;
-        }
-        if parent.is_some_and(|end| Instant::now() >= end) {
-            return Err(Error::Configuration);
-        }
-        let actor = RuntimeActor::start(&config.socket, backend).map_err(|_| Error::Actor)?;
+        let actor = if let Some(recovery) = recovery {
+            // Keep the owner error classification while the actor owns both
+            // bound endpoints and the backend's startup-cancellation guard.
+            let mut preparation_error = None;
+            RuntimeActor::start_with_preparation(&config.socket, backend, |backend| {
+                // Reopening authenticated state may have exhausted the parent.
+                // Refuse before spending recovery authority as well as after it.
+                if parent.is_some_and(|end| Instant::now() >= end) {
+                    preparation_error = Some(Error::Configuration);
+                    return Err(ActorError::Backend);
+                }
+                if backend
+                    .consume_owner_authorized_proof_recovery(recovery)
+                    .is_err()
+                {
+                    preparation_error = Some(Error::Wallet);
+                    return Err(ActorError::Backend);
+                }
+                if parent.is_some_and(|end| Instant::now() >= end) {
+                    preparation_error = Some(Error::Configuration);
+                    return Err(ActorError::Backend);
+                }
+                Ok(())
+            })
+            .map_err(|_| preparation_error.unwrap_or(Error::Actor))?
+        } else {
+            if parent.is_some_and(|end| Instant::now() >= end) {
+                return Err(Error::Configuration);
+            }
+            RuntimeActor::start(&config.socket, backend).map_err(|_| Error::Actor)?
+        };
         Ok(Self { actor: Some(actor) })
     }
 
