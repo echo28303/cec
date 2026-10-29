@@ -1174,6 +1174,7 @@ fn check_current_capacity_counts(
     expanded: bool,
     observed: usize,
     remaining: usize,
+    dpos_diagnostic: bool,
 ) -> Result<()> {
     let serial = if expanded {
         usize::from(u16::from_be_bytes(decoder.array()?))
@@ -1202,6 +1203,25 @@ fn check_current_capacity_counts(
                 CURRENT_LOCAL_PUBLICATIONS
             }
     {
+        if dpos_diagnostic {
+            eprintln!(
+                "PNDR_CAPACITY stage=CAPACITY_COUNTS_FIELDS class=ARTIFACT serial_mismatch={} planned_mismatch={} stream_mismatch={} limit_mismatch={}",
+                serial != observed,
+                planned != remaining,
+                stream
+                    != if expanded {
+                        S28Local::SEALED_ARCHIVE_BYTES as u32
+                    } else {
+                        CURRENT_LOCAL_STREAM
+                    },
+                limit
+                    != if expanded {
+                        S28Local::MAX_PUBLICATIONS
+                    } else {
+                        CURRENT_LOCAL_PUBLICATIONS
+                    },
+            );
+        }
         return Err(WalletError::Artifact);
     }
     Ok(())
@@ -2300,6 +2320,7 @@ impl PndrOwnerServices {
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         let expanded = pair.capacity.is_extended_local();
+        let dpos_diagnostic = pair.capacity == Capacity::DposI5LocalV1;
         if pair.capacity == Capacity::DposI5LocalV1 && !current_local {
             return Err(WalletError::Network);
         }
@@ -2413,23 +2434,42 @@ impl PndrOwnerServices {
             })?,
         );
         let mut decoder = pndr_recovery::Decoder::new(&copies);
-        let count = inventory_count(&mut decoder, pair.capacity)?;
+        let count = inventory_count(&mut decoder, pair.capacity).inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=INVENTORY_HEADER_DECODE class=DECODE");
+            }
+        })?;
         if count > pair.capacity.max_members() {
             eprintln!("PNDR_CAPACITY stage=INVENTORY_COUNT class=LIMIT count={count}");
             return Err(WalletError::Limit);
         }
         let mut observed = 0usize;
         for _ in 0..count {
-            let kind = decoder.take(1)?[0];
+            let kind = decoder.take(1).inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=INVENTORY_KIND_DECODE class=DECODE");
+                }
+            })?[0];
             if kind > 2 {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=INVENTORY_KIND class=ARTIFACT");
+                }
                 return Err(WalletError::Artifact);
             }
             if kind == 0 {
                 observed = observed.checked_add(1).ok_or(WalletError::Arithmetic)?;
             }
-            decoder.blob(pair.capacity.max_object())?;
+            decoder.blob(pair.capacity.max_object()).inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=INVENTORY_OBJECT_DECODE class=DECODE");
+                }
+            })?;
         }
-        decoder.end()?;
+        decoder.end().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=INVENTORY_END_DECODE class=DECODE");
+            }
+        })?;
         let planned = observed
             .checked_add(remaining_native_publications)
             .ok_or(WalletError::Arithmetic)?;
@@ -2552,32 +2592,81 @@ impl PndrOwnerServices {
         } else {
             b"PNDRS25CAPR\x01"
         };
-        if response.take(tag.len())? != tag {
+        if response.take(tag.len()).inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_TAG_DECODE class=DECODE");
+            }
+        })? != tag
+        {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_TAG class=ARTIFACT");
+            }
             return Err(WalletError::Artifact);
         }
         let mut funding_origin = None;
         if expanded {
-            if response.array::<32>()? != pair.capacity.identity() {
+            if response.array::<32>().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_PROFILE_DECODE class=DECODE");
+                }
+            })? != pair.capacity.identity()
+            {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_PROFILE class=ARTIFACT");
+                }
                 return Err(WalletError::Artifact);
             }
             if completion.is_some() {
-                retained_response_header(&mut response, stage)?;
+                retained_response_header(&mut response, stage).inspect_err(|_| {
+                    if dpos_diagnostic {
+                        eprintln!(
+                            "PNDR_CAPACITY stage=CAPACITY_RETAINED_HEADER_DECODE class=DECODE"
+                        );
+                    }
+                })?;
             }
-            let origin = response.u64()?;
+            let origin = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_ORIGIN_DECODE class=DECODE");
+                }
+            })?;
             if origin
                 .checked_add(S28Local::FUNDED_SECONDS)
                 .and_then(|n| n.checked_sub(1))
                 != Some(self.config.required_until)
             {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_ORIGIN class=ARTIFACT");
+                }
                 return Err(WalletError::Artifact);
             }
             funding_origin = Some(origin);
         }
-        if response.array::<32>()? != pair.identity().map_err(|_| WalletError::Artifact)? {
+        if response.array::<32>().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_PAIR_DECODE class=DECODE");
+            }
+        })? != pair.identity().map_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_PAIR_IDENTITY class=ARTIFACT");
+            }
+            WalletError::Artifact
+        })? {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_PAIR class=ARTIFACT");
+            }
             return Err(WalletError::Artifact);
         }
-        let reported_now = response.u64()?;
-        let actual_now = self.trusted_now()?;
+        let reported_now = response.u64().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_CLOCK_DECODE class=DECODE");
+            }
+        })?;
+        let actual_now = self.trusted_now().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_TRUSTED_NOW class=REFUSED");
+            }
+        })?;
         if if let Some(origin) = funding_origin {
             !checked_s28_admission_time(origin, now, reported_now, actual_now)
         } else {
@@ -2585,7 +2674,15 @@ impl PndrOwnerServices {
         } {
             return Err(WalletError::RecoveryGuarded);
         }
-        if response.u64()? != self.config.required_until {
+        if response.u64().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_UNTIL_DECODE class=DECODE");
+            }
+        })? != self.config.required_until
+        {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_UNTIL class=ARTIFACT");
+            }
             return Err(WalletError::Artifact);
         }
         if current_local {
@@ -2594,19 +2691,49 @@ impl PndrOwnerServices {
                 expanded,
                 observed,
                 remaining_native_publications,
-            )?;
+                dpos_diagnostic,
+            )
+            .inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_COUNTS class=DECODE");
+                }
+            })?;
         } else if usize::from(response.take(1)?[0]) != planned {
             return Err(WalletError::Artifact);
         }
         let mut prepaid = [0u64; 4];
         let mut charge_upper = [0u64; 4];
         for index in 0..4 {
-            prepaid[index] = response.u64()?;
-            charge_upper[index] = response.u64()?;
-            let objects = response.u64()?;
-            let sets = response.u64()?;
-            let bytes = response.u64()?;
-            let completion_records = response.u64()?;
+            prepaid[index] = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_PREPAID_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
+            charge_upper[index] = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_CHARGE_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
+            let objects = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_OBJECT_COUNT_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
+            let sets = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_SET_COUNT_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
+            let bytes = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_BYTE_COUNT_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
+            let completion_records = response.u64().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_COMPLETION_COUNT_DECODE class=DECODE scope_index={index}");
+                }
+            })?;
             let sender = index % 2 == 0;
             if sender_only && !sender {
                 if [
@@ -2618,6 +2745,9 @@ impl PndrOwnerServices {
                     completion_records,
                 ] != [0; 6]
                 {
+                    if dpos_diagnostic {
+                        eprintln!("PNDR_CAPACITY stage=CAPACITY_UNUSED_SCOPE class=ARTIFACT");
+                    }
                     return Err(WalletError::Artifact);
                 }
                 continue;
@@ -2673,15 +2803,30 @@ impl PndrOwnerServices {
                 return Err(WalletError::Limit);
             }
         }
-        response.end()?;
+        response.end().inspect_err(|_| {
+            if dpos_diagnostic {
+                eprintln!("PNDR_CAPACITY stage=CAPACITY_END_DECODE class=DECODE");
+            }
+        })?;
         let mut admitted_head = None;
         let mut admission_commitment = None;
         if expanded {
-            let authority = self.connect()?;
-            wallet.store.install_local_capacity(
-                &authority,
-                local_codec_capacity(self.config.archive_codec).ok_or(WalletError::Network)?,
-            )?;
+            let authority = self.connect().inspect_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_CONNECT class=REFUSED");
+                }
+            })?;
+            wallet
+                .store
+                .install_local_capacity(
+                    &authority,
+                    local_codec_capacity(self.config.archive_codec).ok_or(WalletError::Network)?,
+                )
+                .inspect_err(|_| {
+                    if dpos_diagnostic {
+                        eprintln!("PNDR_CAPACITY stage=CAPACITY_INSTALL class=REFUSED");
+                    }
+                })?;
             let reserve = wallet
                 .store
                 .prepare_export()
@@ -2722,7 +2867,12 @@ impl PndrOwnerServices {
             } else {
                 hash.update(b"CEC-S28-HEAD-FUNDING-WORKLOAD-ADMISSION-v1\0");
             }
-            hash.update(pair.identity().map_err(|_| WalletError::Artifact)?);
+            hash.update(pair.identity().map_err(|_| {
+                if dpos_diagnostic {
+                    eprintln!("PNDR_CAPACITY stage=CAPACITY_BINDING_IDENTITY class=ARTIFACT");
+                }
+                WalletError::Artifact
+            })?);
             hash.update(response_binding);
             hash.update(reserve.commitment);
             hash.update((planned as u64).to_be_bytes());
@@ -4760,7 +4910,7 @@ mod current_local_capacity_tests {
         );
         wire.extend([91, 92, 93]);
         let mut decoder = pndr_recovery::Decoder::new(&wire);
-        check_current_capacity_counts(&mut decoder, true, observed, remaining).unwrap();
+        check_current_capacity_counts(&mut decoder, true, observed, remaining, false).unwrap();
         assert_eq!(decoder.take(3).unwrap(), [91, 92, 93]);
         decoder.end().unwrap();
         for offset in [0, 8] {
@@ -4771,7 +4921,8 @@ mod current_local_capacity_tests {
                     &mut pndr_recovery::Decoder::new(&bad),
                     true,
                     observed,
-                    remaining
+                    remaining,
+                    false
                 )
                 .is_err()
             );
@@ -4782,7 +4933,8 @@ mod current_local_capacity_tests {
                     &mut pndr_recovery::Decoder::new(&wire[..length]),
                     true,
                     observed,
-                    remaining
+                    remaining,
+                    false
                 )
                 .is_err()
             );
@@ -4796,7 +4948,8 @@ mod current_local_capacity_tests {
                 &mut pndr_recovery::Decoder::new(&predecessor),
                 true,
                 observed,
-                remaining
+                remaining,
+                false
             )
             .is_err()
         );
@@ -4804,7 +4957,7 @@ mod current_local_capacity_tests {
         legacy.extend(CURRENT_LOCAL_STREAM.to_be_bytes());
         legacy.push(CURRENT_LOCAL_PUBLICATIONS as u8);
         let mut decoder = pndr_recovery::Decoder::new(&legacy);
-        check_current_capacity_counts(&mut decoder, false, 4, 2).unwrap();
+        check_current_capacity_counts(&mut decoder, false, 4, 2, false).unwrap();
         decoder.end().unwrap();
     }
 
