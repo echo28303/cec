@@ -779,12 +779,41 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
     let tip = if resume_writer {
         None
     } else {
-        Some(guarded(runtime_history::download_snapshot(
+        Some(runtime_history::download_snapshot(
             &history_config,
             0,
             Arc::new(AtomicBool::new(false)),
             deadline,
-        ))?)
+        ).map_err(|failure| {
+            use runtime_history::HistoryError;
+            let class = match failure.error {
+                HistoryError::Configuration => 1,
+                HistoryError::Permissions => 2,
+                HistoryError::Busy => 3,
+                HistoryError::ApiBusy => 4,
+                HistoryError::ApiRefused => 5,
+                HistoryError::Unavailable => 6,
+                HistoryError::Evidence => 7,
+                HistoryError::Cancelled => 8,
+                HistoryError::Deadline => 9,
+                HistoryError::Io => 10,
+                HistoryError::Counter => 11,
+            };
+            // Closed numeric attribution only: never log response/private bytes,
+            // paths, factor material or a Debug representation of the error.
+            let work = failure.work;
+            eprintln!(
+                "PNDR_OWNER_HISTORY stage=1 class={} requests={} responses={} files_written={} bytes_written={} api_code={} transport_code={}",
+                class,
+                work.requests_attempted,
+                work.checkpoint_responses,
+                work.files_written,
+                work.bytes_written,
+                work.last_api_error_code.map(i32::from).unwrap_or(-1),
+                work.last_transport_error_code.map(i32::from).unwrap_or(-1),
+            );
+            WalletError::RecoveryGuarded
+        })?)
     };
     // Guarded recovery derives one fresh public DATA cache. The retained failed
     // public-pages directory is never its output or a replacement target. This

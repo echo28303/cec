@@ -872,6 +872,116 @@ fn retained_cache(cache: &Path, name: &str, bound: usize) -> Result<Option<Vec<u
     }
 }
 
+/// Only the native RPC's unsigned terminal-commit metadata may advance here.
+/// The exact retained transcript remains the input to native/CEC replay; this
+/// comparison grants no validity, finality, writer or provider authority.
+fn retained_commit_metadata_transition(retained: &[u8], fresh: &[u8]) -> bool {
+    use cec_core::cj;
+    use serde_json::Value;
+
+    fn block_id(value: &Value) -> Option<()> {
+        let id = cj::exact_fields(value, &["hash", "parts"]).ok()?;
+        let parts = cj::exact_fields(&id["parts"], &["total", "hash"]).ok()?;
+        if !id["hash"].is_string()
+            || parts["total"].as_u64().is_none()
+            || !parts["hash"].is_string()
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    fn complete(value: &Value, canonical: bool) -> Option<()> {
+        let root = cj::exact_fields(value, &["jsonrpc", "id", "result"]).ok()?;
+        // Engine::raw fixes this request identity; no ID normalization or
+        // alternate envelope is admitted by this one metadata exception.
+        if root["jsonrpc"] != "2.0" || root["id"].as_u64() != Some(1) {
+            return None;
+        }
+        let result = cj::exact_fields(&root["result"], &["signed_header", "canonical"]).ok()?;
+        if result["canonical"].as_bool() != Some(canonical) {
+            return None;
+        }
+        let signed = cj::exact_fields(&result["signed_header"], &["header", "commit"]).ok()?;
+        let header = cj::exact_fields(
+            &signed["header"],
+            &[
+                "version",
+                "chain_id",
+                "height",
+                "time",
+                "last_block_id",
+                "last_commit_hash",
+                "data_hash",
+                "validators_hash",
+                "next_validators_hash",
+                "consensus_hash",
+                "app_hash",
+                "last_results_hash",
+                "evidence_hash",
+                "proposer_address",
+            ],
+        )
+        .ok()?;
+        let commit = cj::exact_fields(
+            &signed["commit"],
+            &["height", "round", "block_id", "signatures"],
+        )
+        .ok()?;
+        // The frozen I5 RPC omits the zero application version. Keep this
+        // metadata exception on that actual carrier shape.
+        let version = cj::exact_fields(&header["version"], &["block"]).ok()?;
+        if version.values().any(|value| !value.is_string())
+            || header.iter().any(|(name, value)| {
+                !matches!(name.as_str(), "version" | "last_block_id") && !value.is_string()
+            })
+            || header["height"].as_str().is_none_or(str::is_empty)
+            || header["height"] != commit["height"]
+            || commit["round"].as_u64().is_none()
+        {
+            return None;
+        }
+        block_id(&header["last_block_id"])?;
+        block_id(&commit["block_id"])?;
+        let signatures = commit["signatures"].as_array()?;
+        if signatures.is_empty() {
+            return None;
+        }
+        for signature in signatures {
+            let fields = cj::exact_fields(
+                signature,
+                &[
+                    "block_id_flag",
+                    "validator_address",
+                    "timestamp",
+                    "signature",
+                ],
+            )
+            .ok()?;
+            if fields["block_id_flag"].as_u64().is_none()
+                || !fields["validator_address"].is_string()
+                || !fields["timestamp"].is_string()
+                || !(fields["signature"].is_string() || fields["signature"].is_null())
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    let (Ok(mut retained), Ok(fresh)) = (
+        cj::parse_unique(retained, MAX_COMMIT),
+        cj::parse_unique(fresh, MAX_COMMIT),
+    ) else {
+        return false;
+    };
+    if complete(&retained, false).is_none() || complete(&fresh, true).is_none() {
+        return false;
+    }
+    retained["result"]["canonical"] = Value::Bool(true);
+    retained == fresh
+}
+
 fn preserve_cached_pair(
     cache: &Path,
     height: u64,
@@ -888,8 +998,13 @@ fn preserve_cached_pair(
         retained_cache(cache, &names[0], MAX_BLOCK)?,
         retained_cache(cache, &names[1], MAX_COMMIT)?,
     ];
-    for (retained, expected) in old.iter().zip([block, commit]) {
-        if retained.as_deref().is_some_and(|bytes| bytes != expected) {
+    if old[0].as_deref().is_some_and(|bytes| bytes != block) {
+        return Err(HistoryError::Evidence);
+    }
+    if let Some(retained) = old[1].as_deref() {
+        if retained != commit
+            && (old[0].is_none() || !retained_commit_metadata_transition(retained, commit))
+        {
             return Err(HistoryError::Evidence);
         }
     }
@@ -1069,6 +1184,295 @@ pub(crate) fn download_suffix_budgeted(
 mod inner_limit_tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    fn retained_commit_value(canonical: bool) -> serde_json::Value {
+        // Shape-only carrier fixture. Native signature/history authentication
+        // remains with the unchanged pinned verifier and CEC replay.
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
+            "canonical":canonical,"signed_header":{
+                "header":{
+                    "version":{"block":"11"},"chain_id":"component",
+                    "height":"540","time":"2026-10-28T00:00:00Z",
+                    "last_block_id":{"hash":"data","parts":{"total":1,"hash":"data"}},
+                    "last_commit_hash":"data","data_hash":"data","validators_hash":"data",
+                    "next_validators_hash":"data","consensus_hash":"data","app_hash":"data",
+                    "last_results_hash":"data","evidence_hash":"data","proposer_address":"data"
+                },
+                "commit":{"height":"540","round":0,
+                    "block_id":{"hash":"data","parts":{"total":1,"hash":"data"}},
+                    "signatures":[{"block_id_flag":2,"validator_address":"data",
+                        "timestamp":"2026-10-28T00:00:00Z","signature":"data"}]}
+            }
+        }})
+    }
+
+    #[test]
+    fn retained_commit_metadata_transition_requires_unique_exact_complete_envelopes() {
+        let retained = retained_commit_value(false);
+        let fresh = retained_commit_value(true);
+        let bytes = |value: &serde_json::Value| serde_json::to_vec(value).unwrap();
+        let old = bytes(&retained);
+        let new = bytes(&fresh);
+        assert!(retained_commit_metadata_transition(&old, &new));
+        assert!(!retained_commit_metadata_transition(&new, &old));
+        assert!(!retained_commit_metadata_transition(&old, &old));
+        assert!(!retained_commit_metadata_transition(&new, &new));
+        for (pointer, replacement) in [
+            ("/jsonrpc", serde_json::json!("1.0")),
+            ("/id", serde_json::json!(2)),
+            ("/id", serde_json::json!("1")),
+            ("/id", serde_json::Value::Null),
+            ("/result/canonical", serde_json::json!("true")),
+            ("/result/signed_header", serde_json::Value::Null),
+            ("/result/signed_header/header", serde_json::json!({})),
+            (
+                "/result/signed_header/header/height",
+                serde_json::json!("541"),
+            ),
+            (
+                "/result/signed_header/header/app_hash",
+                serde_json::json!("changed"),
+            ),
+            ("/result/signed_header/commit/round", serde_json::json!(1)),
+            (
+                "/result/signed_header/commit/signatures",
+                serde_json::json!([]),
+            ),
+            (
+                "/result/signed_header/commit/signatures/0/signature",
+                serde_json::json!("changed"),
+            ),
+        ] {
+            let mut changed = fresh.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            assert!(!retained_commit_metadata_transition(&old, &bytes(&changed)));
+        }
+        // Equal malformed/extended shapes cannot enter the exception merely
+        // because their canonical booleans happen to have the expected values.
+        for (container, field, extra) in [
+            ("", "error", true),
+            ("/result", "extra", true),
+            ("/result/signed_header", "extra", true),
+            ("", "jsonrpc", false),
+            ("", "id", false),
+            ("/result", "signed_header", false),
+            ("/result/signed_header", "header", false),
+            ("/result/signed_header/header", "height", false),
+            ("/result/signed_header/header/version", "block", false),
+            ("/result/signed_header/commit/block_id/parts", "hash", false),
+            ("/result/signed_header/commit", "signatures", false),
+        ] {
+            let mut before = retained.clone();
+            let mut after = fresh.clone();
+            for value in [&mut before, &mut after] {
+                let object = value
+                    .pointer_mut(container)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap();
+                if extra {
+                    object.insert(field.into(), serde_json::Value::Null);
+                } else {
+                    object.remove(field);
+                }
+            }
+            assert!(!retained_commit_metadata_transition(
+                &bytes(&before),
+                &bytes(&after)
+            ));
+        }
+        let old_text = String::from_utf8(old.clone()).unwrap();
+        let new_text = String::from_utf8(new.clone()).unwrap();
+        for (from, to) in [
+            ("\"id\":1", "\"id\":9,\"id\":1"),
+            ("\"id\":1", "\"id\":1,\"\\u0069d\":1"),
+            ("\"result\":", "\"result\":{},\"result\":"),
+            ("\"height\":\"540\"", "\"height\":\"1\",\"height\":\"540\""),
+        ] {
+            assert!(!retained_commit_metadata_transition(
+                old_text.replacen(from, to, 1).as_bytes(),
+                &new,
+            ));
+            assert!(!retained_commit_metadata_transition(
+                &old,
+                new_text.replacen(from, to, 1).as_bytes(),
+            ));
+        }
+        assert!(!retained_commit_metadata_transition(
+            old_text
+                .replacen(
+                    "\"canonical\":false",
+                    "\"canonical\":true,\"canonical\":false",
+                    1
+                )
+                .as_bytes(),
+            &new,
+        ));
+        assert!(!retained_commit_metadata_transition(
+            &old,
+            new_text
+                .replacen(
+                    "\"canonical\":true",
+                    "\"canonical\":false,\"canonical\":true",
+                    1
+                )
+                .as_bytes(),
+        ));
+        assert!(!retained_commit_metadata_transition(&old, b"{"));
+        assert!(!retained_commit_metadata_transition(
+            &old,
+            &vec![b' '; MAX_COMMIT + 1],
+        ));
+    }
+
+    #[test]
+    fn retained_commit_metadata_transition_preserves_complete_pair_bytes_inode_and_budget() {
+        let cache = pair_cache();
+        let block = b"exact retained block DATA";
+        let old = serde_json::to_vec(&retained_commit_value(false)).unwrap();
+        let new = serde_json::to_vec(&retained_commit_value(true)).unwrap();
+        s23_test_cached(&cache, 540, block, Some(&old));
+        let identity = ["block-540.json", "commit-540.json"].map(|name| {
+            let metadata = fs::symlink_metadata(cache.join(name)).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+        let budget: cec_ledger::page_store::PublicationBudget =
+            Arc::new(|_, _| panic!("retained pair must not reserve publication growth"));
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, block, &new, &mut work, Some(&budget)),
+            Ok(())
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, block, &old, &mut work, Some(&budget)),
+            Ok(())
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, b"changed", &new, &mut work, Some(&budget)),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, block, b"changed", &mut work, Some(&budget)),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(fs::read(cache.join("block-540.json")).unwrap(), block);
+        assert_eq!(fs::read(cache.join("commit-540.json")).unwrap(), old);
+        for (name, expected) in ["block-540.json", "commit-540.json"]
+            .into_iter()
+            .zip(identity)
+        {
+            let metadata = fs::symlink_metadata(cache.join(name)).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), expected);
+        }
+        assert_eq!(
+            (
+                work.files_written,
+                work.bytes_written,
+                work.file_sync_attempts,
+                work.directory_sync_attempts
+            ),
+            (0, 0, 0, 0)
+        );
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn retained_commit_metadata_transition_refuses_partial_pair_without_writing() {
+        let cache = pair_cache();
+        let old = serde_json::to_vec(&retained_commit_value(false)).unwrap();
+        let new = serde_json::to_vec(&retained_commit_value(true)).unwrap();
+        publish(
+            &cache,
+            "commit-540.json",
+            &old,
+            &mut HistoryWork::default(),
+            None,
+            540,
+        )
+        .unwrap();
+        let inode = fs::symlink_metadata(cache.join("commit-540.json"))
+            .unwrap()
+            .ino();
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, b"block", &new, &mut work, None),
+            Err(HistoryError::Evidence)
+        );
+        assert!(!cache.join("block-540.json").exists());
+        assert_eq!(fs::read(cache.join("commit-540.json")).unwrap(), old);
+        assert_eq!(
+            fs::symlink_metadata(cache.join("commit-540.json"))
+                .unwrap()
+                .ino(),
+            inode
+        );
+        assert_eq!((work.files_written, work.bytes_written), (0, 0));
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    #[ignore = "one explicitly selected retained I5 H540 public-DATA preservation check; no replay"]
+    fn retained_commit_metadata_transition_actual_i5_h540_preserves_originals() {
+        use sha2::{Digest, Sha256};
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+        );
+        let paths = [
+            root.join("recovery/r/history-cache/block-540.json"),
+            root.join("recovery/r/history-cache/commit-540.json"),
+            root.join("history/commit-540.json"),
+        ];
+        let expected = [
+            (
+                1809,
+                "0506bc042fe8fb4ff37cc5225fc21e43c218b579dc5862973638be0e54223d64",
+            ),
+            (
+                1604,
+                "8ec1756aa8631efea02aaeb3aadb5cd976dfbc35eb4fb10c0ed9e97baa9167b4",
+            ),
+            (
+                1603,
+                "47a3040d6a84f842205eaf0afc42ddd543b71ac257e606b4428aea2be0887528",
+            ),
+        ];
+        let bytes = paths.each_ref().map(|path| {
+            crate::secret_store::read_private(path, MAX_COMMIT)
+                .unwrap_or_else(|_| panic!("I5_H540_PRIVATE_INPUT"))
+        });
+        let identities = paths.each_ref().map(|path| {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+        for (raw, (length, hash)) in bytes.iter().zip(expected) {
+            assert_eq!(raw.len(), length);
+            assert!(hex::encode(Sha256::digest(raw)) == hash);
+        }
+        assert!(retained_commit_metadata_transition(&bytes[1], &bytes[2]));
+        // Only this absent disposable scratch receives publication calls.
+        let scratch = pair_cache();
+        s23_test_cached(&scratch, 540, &bytes[0], Some(&bytes[1]));
+        let scratch_path = scratch.join("commit-540.json");
+        let scratch_inode = fs::symlink_metadata(&scratch_path).unwrap().ino();
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            preserve_cached_pair(&scratch, 540, &bytes[0], &bytes[2], &mut work, None),
+            Ok(())
+        );
+        assert_eq!(fs::read(&scratch_path).unwrap(), bytes[1]);
+        assert_eq!(
+            fs::symlink_metadata(&scratch_path).unwrap().ino(),
+            scratch_inode
+        );
+        assert_eq!((work.files_written, work.bytes_written), (0, 0));
+        for ((path, original), identity) in paths.iter().zip(&bytes).zip(identities) {
+            let after = crate::secret_store::read_private(path, MAX_COMMIT).unwrap();
+            assert!(after == *original);
+            let metadata = fs::symlink_metadata(path).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), identity);
+        }
+        fs::remove_dir_all(scratch).unwrap();
+    }
 
     fn native_validators_block(height: u64) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({"result":{"block":{"header":{

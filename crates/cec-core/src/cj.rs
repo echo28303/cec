@@ -152,7 +152,7 @@ impl<'de> Deserialize<'de> for Unique {
     }
 }
 
-pub fn parse(raw: &[u8], max_bytes: usize) -> Result<Value> {
+fn decode_unique(raw: &[u8], max_bytes: usize) -> Result<Value> {
     if raw.len() > max_bytes {
         return Err(Error::LimitExceeded);
     }
@@ -160,9 +160,25 @@ pub fn parse(raw: &[u8], max_bytes: usize) -> Result<Value> {
         return Err(Error::Malformed);
     }
     let Unique(value) = serde_json::from_slice::<Unique>(raw).map_err(|_| Error::Malformed)?;
+    Ok(value)
+}
+
+pub fn parse(raw: &[u8], max_bytes: usize) -> Result<Value> {
+    let value = decode_unique(raw, max_bytes)?;
     if encode(&value)? != raw {
         return Err(Error::Malformed);
     }
+    Ok(value)
+}
+
+/// Bounded, duplicate-free noncanonical DATA only. This preserves CJ-CEC's
+/// ASCII, integer and depth limits without granting canonical-format admission
+/// or converting the received bytes into a different retained representation.
+pub fn parse_unique(raw: &[u8], max_bytes: usize) -> Result<Value> {
+    let value = decode_unique(raw, max_bytes)?;
+    // Reuse the maintained value/depth validation. Canonical parse separately
+    // retains its one encode and exact original-byte comparison above.
+    let _ = encode(&value)?;
     Ok(value)
 }
 
@@ -186,4 +202,72 @@ pub fn decimal_amount(s: &str, maximum: u64) -> Result<u64> {
         return Err(Error::LimitExceeded);
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unique_accepts_data_without_changing_canonical_admission() {
+        let canonical = br#"{"a":"a","z":1}"#;
+        let data = br#" { "z" : 1, "a" : "\u0061" } "#;
+        let value = parse_unique(data, data.len()).unwrap();
+        assert_eq!(encode(&value).unwrap(), canonical);
+        assert_eq!(parse(canonical, canonical.len()).unwrap(), value);
+        assert_eq!(parse_unique(canonical, canonical.len()).unwrap(), value);
+        assert!(matches!(parse(data, data.len()), Err(Error::Malformed)));
+        assert!(matches!(
+            parse_unique(data, data.len() - 1),
+            Err(Error::LimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn parse_unique_rejects_duplicate_malformed_non_ascii_and_non_integer_data() {
+        for raw in [
+            br#"{"a":1,"a":2}"#.as_slice(),
+            br#"{"a":1,"\u0061":2}"#.as_slice(),
+            br#"{"a":{"x":1,"x":2}}"#.as_slice(),
+            br#"[{"a":1,"a":2}]"#.as_slice(),
+            br#"{"a":1}{}"#.as_slice(),
+            br#"{"a":1,}"#.as_slice(),
+            br#"{"a":"\u00e9"}"#.as_slice(),
+            br#"{"\u00e9":1}"#.as_slice(),
+            "{\"a\":\"é\"}".as_bytes(),
+            b"1.0".as_slice(),
+            b"1e0".as_slice(),
+            b"9007199254740992".as_slice(),
+            b"-9007199254740992".as_slice(),
+        ] {
+            assert!(parse_unique(raw, 4096).is_err());
+            assert!(parse(raw, 4096).is_err());
+        }
+    }
+
+    #[test]
+    fn parse_unique_keeps_existing_depth_integer_and_size_bounds() {
+        for raw in [
+            b"9007199254740991".as_slice(),
+            b"-9007199254740991".as_slice(),
+        ] {
+            assert_eq!(parse_unique(raw, 64).unwrap(), parse(raw, 64).unwrap());
+        }
+        let accepted = format!("{}0{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse_unique(accepted.as_bytes(), 1024).is_ok());
+        assert!(parse(accepted.as_bytes(), 1024).is_ok());
+        let refused = format!("[{accepted}]");
+        assert!(matches!(
+            parse_unique(refused.as_bytes(), 1024),
+            Err(Error::LimitExceeded)
+        ));
+        assert!(matches!(
+            parse(refused.as_bytes(), 1024),
+            Err(Error::LimitExceeded)
+        ));
+        assert!(matches!(
+            parse_unique(b"null", 3),
+            Err(Error::LimitExceeded)
+        ));
+    }
 }

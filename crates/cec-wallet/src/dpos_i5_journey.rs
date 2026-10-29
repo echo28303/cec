@@ -637,6 +637,7 @@ impl Journey {
             1 => "recovery/kit-check-resume-01",
             2 => "recovery/kit-check-resume-02",
             3 => "recovery/kit-check-resume-03",
+            4 => "recovery/kit-check-resume-04",
             _ => return Err("I5_RESTORE_CHECKING_WORKSPACE".into()),
         };
         let resume_existing = check != 0;
@@ -683,7 +684,7 @@ impl Journey {
             timeout_seconds: 7200,
         };
         let refusal_record = json!({"status":"EXPECTED_REFUSAL","scope":"required original-kit preflight","writer_created":false,"credit_created":false,"original_saved_kit_retained":true});
-        if check == 3 {
+        if matches!(check, 3 | 4) {
             // Phase recognition is DATA only. The maintained restore path must
             // still authenticate the original kit, guarded archive, history and
             // current provider epoch before obtaining writer authority.
@@ -915,6 +916,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         "resume-restore" => run.restore(1),
         "resume-restore-02" => run.restore(2),
         "resume-restore-03" => run.restore(3),
+        "resume-restore-04" => run.restore(4),
         "status" => run.snapshot(&input),
         "send" => run.send(&input),
         "receive" => run.receive(&input),

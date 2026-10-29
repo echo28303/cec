@@ -130,3 +130,26 @@ PNDR recovery kit and protected private archive retain claim lineage and payout
 openings; public replay alone cannot restore them. Redemption imports an ordinary
 native note only from the exact verified operation and appended position. See
 the [native exit contract](../../docs/dpos-native-exit.md).
+
+For the original I5 imported-but-guarded recovery phase, resume compares a fresh
+import of the saved kit with the retained original inputs and reopens the exact
+authenticated archive. It preserves the private store and failed public cache;
+full native/CEC replay creates a separate fresh public cache and retrieves
+missing historical validator exports through the maintained native DATA source.
+Fresh signed provider currentness is required before archive selection and again
+after full replay/private audit, before ordinary FENCE and owner activation.
+Unknown partial state or advanced provider state without the original successor
+private records refuses. Missing local markers do not establish provider state.
+
+Retained native commit bytes stay unchanged when a fresh RPC response changes
+only its unsigned `result.canonical` field from false to true. Strict unique JSON
+and equality of every remaining envelope, context and signed field are required;
+the flag supplies no authority and never replaces signature or history checks.
+
+The current protected archive retains the public evidence-tree root, but does
+not include its descendant evidence pages or original raw native transcript.
+A later RPC presentation can therefore verify the same signed consensus data
+while failing the exact original evidence-root comparison. This blocks clean
+owner recovery in the retained I5 journey. No semantic-equivalence override or
+access to the unavailable original owner's cache is enabled; a coordinated
+recovery-data format decision and fresh fixture remain separate authority.
