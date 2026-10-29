@@ -153,3 +153,11 @@ recorded. The original 75-second startup failure remains retained. No engine
 starts during observation; actual socket readiness precedes the unchanged frozen
 Run.start guard and health checks. This explicit operational watchdog leaves
 financial, service, proof and native-height limits unchanged.
+
+Before quarantining an unsealed candidate, I5 startup may retain the exact
+already signed settlement on B through the existing recovery API. It validates
+the complete copy plan from fresh A and B reads before writing: A must match
+the retained full certificate, and B must have that exact certificate or its
+ordered four-record prefix. Fresh complete equality and unchanged CURRENT are
+required afterward, before strict discovery. This creates no decision, grant,
+publication or ledger effect; pending op32 remains read only.

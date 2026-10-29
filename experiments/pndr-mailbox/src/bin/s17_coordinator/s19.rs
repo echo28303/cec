@@ -1216,6 +1216,80 @@ mod startup_pending_tests {
         Ok(v::Transaction { statement, records })
     }
     #[test]
+    fn i5_terminal_metadata_requires_exact_signed_five_or_four_record_prefix() -> Result<()> {
+        let copy = |transaction: &v::Transaction| v::Transaction {
+            statement: transaction.statement.clone(),
+            records: transaction.records.clone(),
+        };
+        for fence in [false, true] {
+            let (pair, expected) =
+                signed_terminal_for(10, false, w::Capacity::DposI5LocalV1, fence)?;
+            let first = copy(&expected);
+            let mut peer = copy(&expected);
+            peer.records.truncate(4);
+            assert!(i5_terminal_metadata_copy_needed(
+                &pair, &expected, &first, &peer
+            )?);
+            // The existing RETAIN_TERMINAL API appends this exact signed fifth
+            // record. Its complete result is an idempotent no-copy observation.
+            peer.records.push(expected.records[4].clone());
+            assert!(!i5_terminal_metadata_copy_needed(
+                &pair, &expected, &first, &peer
+            )?);
+            assert!(!i5_terminal_metadata_copy_needed(
+                &pair, &expected, &first, &peer
+            )?);
+
+            let mut incomplete = copy(&expected);
+            incomplete.records.truncate(3);
+            assert!(
+                i5_terminal_metadata_copy_needed(&pair, &expected, &first, &incomplete).is_err()
+            );
+            incomplete = copy(&expected);
+            incomplete.records.remove(3);
+            assert!(
+                i5_terminal_metadata_copy_needed(&pair, &expected, &first, &incomplete).is_err()
+            );
+            incomplete = copy(&expected);
+            incomplete.records.truncate(4);
+            assert!(
+                i5_terminal_metadata_copy_needed(&pair, &expected, &incomplete, &peer).is_err()
+            );
+            assert!(i5_terminal_metadata_copy_needed(&pair, &incomplete, &first, &peer).is_err());
+
+            let differently_signed =
+                signed_statement(&pair, expected.statement.clone(), 11, false)?;
+            assert!(
+                i5_terminal_metadata_copy_needed(&pair, &expected, &differently_signed, &peer)
+                    .is_err()
+            );
+            let mut changed = copy(&expected);
+            changed.records.truncate(4);
+            changed.records[3] = differently_signed.records[3].clone();
+            assert!(i5_terminal_metadata_copy_needed(&pair, &expected, &first, &changed).is_err());
+            changed = copy(&expected);
+            changed.records.truncate(4);
+            changed.records.swap(0, 1);
+            assert!(i5_terminal_metadata_copy_needed(&pair, &expected, &first, &changed).is_err());
+            changed = copy(&expected);
+            changed.records.truncate(4);
+            changed.records[3] = changed.records[2].clone();
+            assert!(i5_terminal_metadata_copy_needed(&pair, &expected, &first, &changed).is_err());
+            changed = copy(&peer);
+            changed.statement.request[0] ^= 1;
+            assert!(i5_terminal_metadata_copy_needed(&pair, &expected, &first, &changed).is_err());
+            let abort = signed_statement(&pair, expected.statement.clone(), 10, true)?;
+            assert!(i5_terminal_metadata_copy_needed(&pair, &expected, &first, &abort).is_err());
+            assert!(i5_terminal_metadata_copy_needed(&pair, &abort, &abort, &abort).is_err());
+            let mut foreign = pair;
+            foreign.original[0] ^= 1;
+            assert!(i5_terminal_metadata_copy_needed(&foreign, &expected, &first, &peer).is_err());
+        }
+        let (pair, terminal) = signed_terminal_for(0, false, w::Capacity::S28LocalV1, false)?;
+        assert!(i5_terminal_metadata_copy_needed(&pair, &terminal, &terminal, &terminal).is_err());
+        Ok(())
+    }
+    #[test]
     fn i5_unsealed_history_requires_signed_publish_parent_and_exact_request() -> Result<()> {
         let (pair, current) = signed_terminal_for(10, false, w::Capacity::DposI5LocalV1, false)?;
         let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
@@ -2587,6 +2661,7 @@ pub(super) fn discover_current_startup(
         .as_ref()
         .filter(|p| p.is_i5_unsealed_history(&driver.sender.work, driver.sender.pair.capacity))
     {
+        complete_i5_unsealed_terminal_metadata(driver, pending)?;
         discover_i5_unsealed_at(driver, pending, inventory)?;
         driver.startup_pending = Some(pending.clone());
         return Ok(());
@@ -2947,6 +3022,188 @@ fn i5_bare_writer(
         )?;
     }
     Ok(writer)
+}
+
+fn i5_terminal_metadata_copy_needed(
+    pair: &w::Pair,
+    expected: &v::Transaction,
+    first: &v::Transaction,
+    peer: &v::Transaction,
+) -> Result<bool> {
+    let phases = [
+        w::PREPARED_A,
+        w::PREPARED_B,
+        w::COMMIT,
+        w::RESOLVED_COMMIT,
+        w::SETTLED_COMMIT,
+    ];
+    l::need(
+        pair.capacity == w::Capacity::DposI5LocalV1
+            && matches!(expected.statement.kind, w::PUBLISH | w::FENCE)
+            && expected.records.len() == phases.len()
+            && expected
+                .records
+                .iter()
+                .zip(phases)
+                .all(|(record, phase)| record.fields().phase == phase),
+    )?;
+    certificate(pair, expected)?;
+    l::need(
+        first.encode()? == expected.encode()?
+            && peer.statement == expected.statement
+            && matches!(peer.records.len(), 4 | 5)
+            && peer
+                .records
+                .iter()
+                .zip(&expected.records)
+                .all(|(actual, retained)| actual.bytes() == retained.bytes()),
+    )?;
+    Ok(peer.records.len() == 4)
+}
+
+// Startup alone may copy an already signed A settlement to B. The candidate
+// stays DATA; op32 never calls this prepass and retains strict read semantics.
+fn complete_i5_unsealed_terminal_metadata(
+    driver: &Driver,
+    pending: &StartupPendingNative,
+) -> Result<()> {
+    l::need(
+        driver.startup_pending.is_none()
+            && driver.sender.s13.is_none()
+            && !pending.reconciled
+            && pending.is_i5_unsealed_history(&driver.sender.work, driver.sender.pair.capacity),
+    )?;
+    let dir = driver
+        .sender
+        .work
+        .join(format!("native-{}", pending.serial));
+    l::need(i5_unsealed_names(&i5_pending_file_names(&dir)?))?;
+    let completed = pending.serial.checked_sub(1).ok_or(Error::Invalid)?;
+    pending.check_uncommitted_serial(completed)?;
+    let mut retained = Vec::new();
+    for serial in 1..=completed {
+        let dir = driver.sender.work.join(format!("native-{serial}"));
+        pndr_mailbox::private_root(&dir)?;
+        let transaction = v::Transaction::parse(
+            &l::read(
+                &dir.join("committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?,
+            &driver.sender.pair,
+        )?;
+        l::need(
+            transaction.statement.kind == w::PUBLISH
+                && transaction.statement.native
+                    == checked(w::NativeBinding::parse(&l::read(
+                        &dir.join("native-binding"),
+                        201,
+                    )?))?,
+        )?;
+        retained.push((serial, transaction));
+    }
+    let latest = &retained.last().ok_or(Error::MissingObject)?.1;
+    let before = driver.sender.current()?;
+    pending.check_i5_unsealed_parent(&driver.sender.work, &driver.sender.pair, &before)?;
+    l::need(before.encode()? == latest.encode()?)?;
+    let fence = v::Transaction::parse(
+        &l::read(
+            &driver.sender.work.join("fence/committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?,
+        &driver.sender.pair,
+    )?;
+    l::need(
+        fence.statement.kind == w::FENCE
+            && fence.statement.native.parent == fence.statement.native.head
+            && before.statement.generation
+                == fence
+                    .statement
+                    .generation
+                    .checked_add(1)
+                    .ok_or(Error::Invalid)?
+            && before.statement.session == fence.statement.next_session,
+    )?;
+    retained.push((0, fence));
+
+    // All certificates and both fresh service views are checked before the
+    // first append. A missing or conflicting prefix cannot trigger repair.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut plans = Vec::with_capacity(retained.len());
+    for (serial, expected) in &retained {
+        let id = checked(expected.statement.identity())?;
+        l::need(seen.insert(id))?;
+        let first = driver.sender.get(0, id)?;
+        let peer = driver.sender.get(1, id)?;
+        eprintln!(
+            "I5_TERMINAL_METADATA phase=PREFLIGHT native_serial={serial} a_records={} b_records={}",
+            first.records.len(),
+            peer.records.len()
+        );
+        plans.push(i5_terminal_metadata_copy_needed(
+            &driver.sender.pair,
+            expected,
+            &first,
+            &peer,
+        )?);
+    }
+    let peer_current = v::Transaction::parse(
+        &driver.sender.call(
+            1,
+            v::CURRENT,
+            &driver.sender.services[1].read,
+            l::random()?,
+            &[],
+        )?,
+        &driver.sender.pair,
+    )?;
+    i5_terminal_metadata_copy_needed(&driver.sender.pair, &before, &before, &peer_current)?;
+    l::need(driver.sender.current()?.encode()? == before.encode()?)?;
+
+    let mut copied = 0;
+    for ((_, expected), needed) in retained.iter().zip(plans) {
+        if needed {
+            let id = checked(expected.statement.identity())?;
+            let response = driver.sender.call(
+                1,
+                v::RETAIN_TERMINAL,
+                &driver.sender.services[1].recovery,
+                id,
+                &expected.encode()?,
+            )?;
+            l::need(response.is_empty())?;
+            copied += 1;
+            eprintln!("I5_TERMINAL_METADATA phase=RETAINED copied={copied}");
+        }
+    }
+    for (_, expected) in &retained {
+        let id = checked(expected.statement.identity())?;
+        let first = driver.sender.get(0, id)?;
+        let peer = driver.sender.get(1, id)?;
+        l::need(!i5_terminal_metadata_copy_needed(
+            &driver.sender.pair,
+            expected,
+            &first,
+            &peer,
+        )?)?;
+    }
+    let after = driver.sender.current()?;
+    let peer_after = v::Transaction::parse(
+        &driver.sender.call(
+            1,
+            v::CURRENT,
+            &driver.sender.services[1].read,
+            l::random()?,
+            &[],
+        )?,
+        &driver.sender.pair,
+    )?;
+    l::need(after.encode()? == before.encode()? && peer_after.encode()? == before.encode()?)?;
+    pending.check_i5_unsealed_parent(&driver.sender.work, &driver.sender.pair, &after)?;
+    eprintln!(
+        "I5_TERMINAL_METADATA phase=COMPLETE copied={copied} checked={}",
+        retained.len()
+    );
+    Ok(())
 }
 
 // Fresh complete inventory is shared by startup and the guarded restorer's

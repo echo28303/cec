@@ -469,13 +469,13 @@ class Journey:
             result = self.owner(config, {'op': 'confirm', 'plan': planned['plan']})
         return {'planned': planned, 'transaction': transaction, 'height': height, 'confirmed': result}
 
-    def clock(self, *, resume=False, r1=False, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False, recovered_repair=False, unsealed_repair=False):
-        need((not unsealed_repair or recovered_repair) and (not recovered_repair or published_repair) and (not r1 or resume) and (not startup_repair or r1)
+    def clock(self, *, resume=False, r1=False, startup_repair=False, entry_repair=False, history_repair=False, published_repair=False, recovered_repair=False, unsealed_repair=False, terminal_repair=False):
+        need((not terminal_repair or unsealed_repair) and (not unsealed_repair or recovered_repair) and (not recovered_repair or published_repair) and (not r1 or resume) and (not startup_repair or r1)
              and (not entry_repair or startup_repair) and (not history_repair or entry_repair)
              and (not published_repair or history_repair), 'R1_RETAINS_EXISTING_CLOCK_ONLY')
         funding_deadline = 1793209284+604800-1
         if unsealed_repair:
-            origin, funding_deadline = retained_r1_unsealed_clock()
+            origin, funding_deadline = retained_r1_unsealed_clock(terminal=terminal_repair)
         elif recovered_repair:
             origin, funding_deadline = retained_r1_recovered_clock()
         elif r1:
@@ -524,7 +524,7 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor', 'providers-r1-startup', 'providers-r1-entry', 'providers-r1-history', 'providers-r1-published', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart')), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor', 'providers-r1-startup', 'providers-r1-entry', 'providers-r1-history', 'providers-r1-published', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart', 'providers-r1-terminal')), 'EXACT_PROVIDER_CAPTURE_LABEL')
         label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.provider_server['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
@@ -1558,9 +1558,9 @@ _R1_UNSEALED_LARGE_HASHES = {
 }
 
 
-def retained_r1_unsealed_clock():
+def retained_r1_unsealed_clock(*, terminal=False):
     need(all(retained_sha(ROOT/name) == digest for name, digest in {
-        'clock': _R1_UNSEALED_HASHES['clock'],
+        'clock': (_R1_TERMINAL_HASHES if terminal else _R1_UNSEALED_HASHES)['clock'],
         'funding-origin': _R1_POSTFENCE_HASHES['funding-origin'],
         'service-origin.json': _R1_POSTFENCE_HASHES['service-origin.json']}.items()), 'R1_UNSEALED_ORIGINAL_CLOCK_BINDINGS')
     need(not os.path.lexists(ROOT/'clock-next'), 'R1_NO_UNCERTAIN_CLOCK_UPDATE')
@@ -1579,6 +1579,21 @@ _R1_COLDSTART_HASHES = {
 }
 
 
+
+_R1_TERMINAL_HASHES = {
+    'clock': 'efc2ead84026de322c57c9b6a96e5cc48e78ba99710f15cf7c2a8c2e40509054',
+    'native/processes.json': '22b89938b9b574eee53bef12df4a1131b7516b3422efdc8cd1ea081691feb16d',
+    'native/native-signing-guards/v000.json': '19089c673197065f3f099aba8bc7e259da4921089fda0db9ed43175c994041ac',
+    'r1-coldstart-selection.json': '00e9e7f65a64e9d21152b15a70f90096a454909c762ef8299ec575efbd585ef7',
+    'r1-coldstart-continuation.json': '0031a905d37c50922a0110a0ac3e093c809570fa1797ad43fad51aa0831dc42e',
+    'execution-outcome-r1-coldstart-01.json': '066c442ddecc03d6314185ff18da81ffbc1ca03b419340842e7e2d73740af24b',
+    'native-coldstart-observation-01.jsonl': '41c55984db1b6e69e0fd4dd2dffb3223815f975b6aee5fbee246da77a079e696',
+    'native-coldstart-observation-result-01.json': '8b7581c2e94b0a8e8eb04f7ef7b3ca057790bfa94f55b2171b0fa30094cb4dbd',
+    'captures/providers-r1-coldstart/stderr': '485dfb4284444f2dff7cae4c77a87d493556ffeedf1a2d99b54d40a9a8546e1d',
+    'captures/providers-r1-coldstart/process.json': '1f14a3a02aa5fe81e8269af0a984ce068c80c320a645ca524af25806623ce7b1',
+}
+
+
 def cold_node_sample(pid, start_ticks):
     proc=Path('/proc')/str(pid)
     fields=(proc/'stat').read_text().rsplit(')',1)[1].split()
@@ -1590,13 +1605,14 @@ def cold_node_sample(pid, start_ticks):
             'rss_kib':rss,'read_bytes':io.get('read_bytes',0),'write_bytes':io.get('write_bytes',0)}
 
 
-def observe_retained_cold_node(run):
+def observe_retained_cold_node(run, *, observation="01"):
     """One original managed node; no engine starts until real ABCI readiness."""
+    need(observation in ('01','02'), 'EXACT_OBSERVED_STARTUP_SLOT')
     operators=run.manifest['validators']
     need(len(operators)==1, 'EXACT_ONE_I5_COLD_NODE')
     operator=operators[0];host,port=operator['abci_address'].rsplit(':',1)
     need(host=='127.0.0.1' and 0<int(port)<65536, 'ORIGINAL_LOOPBACK_ABCI_REQUIRED')
-    path=ROOT/'native-coldstart-observation-01.jsonl'
+    path=ROOT/f'native-coldstart-observation-{observation}.jsonl'
     with run.lock():
         run.require_reference_signing()
         processes=run.processes()
@@ -1623,7 +1639,7 @@ def observe_retained_cold_node(run):
                     time.sleep(min(1,max(0,end-time.monotonic())))
                     continue
                 os.fsync(samples.fileno())
-                save(ROOT/'native-coldstart-observation-result-01.json',{
+                save(ROOT/f'native-coldstart-observation-result-{observation}.json',{
                     'status':'ORIGINAL_ABCI_SOCKET_OPEN','watchdog_seconds':300,
                     'original_frozen_abci_watchdog_seconds':75,'cpu_ticks_per_second':os.sysconf('SC_CLK_TCK'),
                     'final_sample':sample,'engine_started_during_observation':False,
@@ -1632,29 +1648,31 @@ def observe_retained_cold_node(run):
         raise Refused('OBSERVED_COLD_NODE_300_SECOND_BOUND')
 
 
-def prepare_r1_unsealed(args, *, coldstart=False):
+def prepare_r1_unsealed(args, *, coldstart=False, terminal=False):
+    need(not terminal or coldstart, 'TERMINAL_COMPLETION_RETAINS_COLD_CONTEXT')
     need(CHECKOUT == CANONICAL_CHECKOUT and ROOT == CANONICAL_CHECKOUT/'.local/CEC-DPoS/S04-I5/run-r1-01'
          and args.artifact_build == 'ccacafbf676fa3d1e16d012fb960c1d5f5d20b21d80c6ad7182bc854621ecc6c'
          and args.worker_build == '987db8bf15bbea4a050cc72e88e49c845fb33d2933d923925f4ee48fb6a9fa80'
          and args.window_scale_seconds == 60 and args.successor_build is not None,
          'EXACT_R1_UNSEALED_CONTINUATION')
     hashes = {**_R1_POSTFENCE_HASHES, **_R1_STARTUP_HASHES, **_R1_ENTRY_HASHES,
-              **_R1_HISTORY_HASHES, **_R1_PUBLISHED_HASHES, **_R1_RECOVERED_HASHES, **_R1_UNSEALED_HASHES, **_R1_UNSEALED_CAPTURE_HASHES, **(_R1_COLDSTART_HASHES if coldstart else {})}
+              **_R1_HISTORY_HASHES, **_R1_PUBLISHED_HASHES, **_R1_RECOVERED_HASHES, **_R1_UNSEALED_HASHES, **_R1_UNSEALED_CAPTURE_HASHES, **(_R1_COLDSTART_HASHES if coldstart else {}), **(_R1_TERMINAL_HASHES if terminal else {})}
     hashes.pop('recovery/r/restored/keyring/pndr-restore-incomplete')
     need(all(retained_sha(ROOT/name) == digest for name, digest in hashes.items()), 'R1_EXACT_UNSEALED_RETAINED_PREFIX')
     for name, (size, digest) in _R1_UNSEALED_LARGE_HASHES.items():
         path = ROOT/name
         need(path.lstat().st_size == size and path.lstat().st_mode & 0o077 == 0
              and artifact_module().observe(path)[0] == digest, 'R1_EXACT_RETAINED_LARGE_INTENT')
-    clock, end = retained_r1_unsealed_clock()
-    label='r1-coldstart' if coldstart else 'r1-unsealed'
+    clock, end = retained_r1_unsealed_clock(terminal=terminal)
+    label='r1-terminal' if terminal else ('r1-coldstart' if coldstart else 'r1-unsealed')
+    observation='02' if terminal else '01'
     need({p.name for p in (ROOT/'r/send').glob('native-*')} == {f'native-{i}' for i in range(1,34)}
          and {p.name for p in (ROOT/'r/send/native-33').iterdir()} == {'archive','descriptor','native-binding'},
          'R1_EXACT_UNADMITTED_HISTORY_PREFIX')
     need(all(not os.path.lexists(ROOT/name) for name in ('w/r','result.json','onward-intent.json',
         f'{label}-selection.json',f'{label}-continuation.json',f'{label}-completion.lock',
         f'execution-outcome-{label}-01.json','recovery/r/restored/keyring/pndr-restore-incomplete',
-        'native-coldstart-observation-01.jsonl','native-coldstart-observation-result-01.json')),
+        f'native-coldstart-observation-{observation}.jsonl',f'native-coldstart-observation-result-{observation}.json')),
         'R1_UNSTARTED_ONWARD_AND_ONE_CONTINUATION_ONLY')
     captures = {p.name for p in (ROOT/'captures').iterdir() if p.is_dir()}
     new = {p for p in captures if p[:3].isdigit() and int(p[:3]) >= 24}
@@ -1676,6 +1694,13 @@ def prepare_r1_unsealed(args, *, coldstart=False):
                 'run_id':'c722be6738b24f25ab61583bb9d8d6f1','status':'STOPPED'},'owned_children':[],
              'real_clock_error':None,'retained_same_journey':True,'success':False}, 'R1_EXACT_PRE_PROVIDER_COLD_START_FAILURE')
         need(not os.path.lexists(ROOT/'captures/providers-r1-unsealed'), 'R1_NO_UNSEALED_PROVIDER_OR_FINANCIAL_LAUNCH')
+    if terminal:
+        failed=read_json(ROOT/'execution-outcome-r1-coldstart-01.json')
+        need(failed=={'automatic_retry_authorized':False,'cleanup_errors':[],'error':'OWNED_PROVIDER_STOPPED',
+             'native_stop':{'history_preserved':True,'process_records':19,
+                'run_id':'c722be6738b24f25ab61583bb9d8d6f1','status':'STOPPED'},
+             'owned_children':[{'exit_code':1,'pid':3216429}],
+             'real_clock_error':None,'retained_same_journey':True,'success':False}, 'R1_EXACT_CLOSED_TERMINAL_DISCOVERY_FAILURE')
     prior = read_json(ROOT/'r1-recovered-selection.json')
     store = artifact_module().Store(create=False)
     need(store.root == Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store'), 'CANONICAL_ARTIFACT_STORE_REQUIRED')
@@ -1693,13 +1718,18 @@ def prepare_r1_unsealed(args, *, coldstart=False):
          and p.get('original_runtime')==args.artifact_build and p.get('original_workers')==args.worker_build
          and p.get('prior_correction')==prior['artifact_build'] and p.get('focused_checks')==p.get('bounded_review')=='PASS',
          'R1_REVIEWED_COMMITTED_UNSEALED_PROVIDER')
-    if coldstart:
+    if coldstart and not terminal:
         need(p.get('observed_node_startup_seconds')==300
              and p.get('provider_compile_source_revision')=='a5ec3ef6ad9634acc54575a1e242c78e50b517a6'
              and p.get('reused_provider_build')=='8a2ec2af70ad89598ffa412c72560fe69ec3dff198eb1930c2b589c96dbe7a41',
              'R1_REVIEWED_OBSERVED_COLD_NODE_POLICY')
     row=build['roles']['provider']; server={'path':str(store.object(row['sha256'])),'sha256_hex':row['sha256']}
-    if coldstart:
+    if terminal:
+        need(p.get('repair_stage')=='complete-existing-terminal-prefix'
+             and p.get('observed_node_startup_seconds')==300
+             and server!=read_json(ROOT/'r1-coldstart-selection.json')['provider_server'],
+             'R1_SOURCE_BOUND_TERMINAL_COMPLETION_PROVIDER')
+    elif coldstart:
         need(server==read_json(ROOT/'r1-unsealed-selection.json')['provider_server'], 'R1_BYTE_EXACT_PROVIDER_REUSE')
     _check_r1_provider_entrypoint(server['path'])
     frozen=load_lab()._load_dpos_i5_frozen_module('cec_dpos_i5_r1_unsealed_original_lab',ROOT/'native/bin/cec-lab-driver.py',
@@ -1712,14 +1742,14 @@ def prepare_r1_unsealed(args, *, coldstart=False):
         'source_revision':revision,'source_tree':tree,'artifact_build':args.successor_build,
         'journey_roles':prior['journey_roles'],'claim_wallet':prior['claim_wallet'],'provider_server':server,
         'retained_hashes':hashes,'retained_large_hashes':_R1_UNSEALED_LARGE_HASHES,
-        'prior_outcome_sha256':retained_sha(ROOT/('execution-outcome-r1-unsealed-01.json' if coldstart else 'execution-outcome-r1-recovered-01.json')),
+        'prior_outcome_sha256':retained_sha(ROOT/('execution-outcome-r1-coldstart-01.json' if terminal else ('execution-outcome-r1-unsealed-01.json' if coldstart else 'execution-outcome-r1-recovered-01.json'))),
         'retained_clock_seconds':clock,'original_funding_deadline':end,
-        'helper_sha256':retained_sha(CHECKOUT/'scripts/dpos-i5.py'),'observed_cold_start':coldstart},frozen,run
+        'helper_sha256':retained_sha(CHECKOUT/'scripts/dpos-i5.py'),'observed_cold_start':coldstart,'complete_existing_terminals':terminal},frozen,run
 
 
-def continue_r1_unsealed(args, *, coldstart=False):
-    selection,frozen,run=prepare_r1_unsealed(args,coldstart=coldstart)
-    label='r1-coldstart' if coldstart else 'r1-unsealed'
+def continue_r1_unsealed(args, *, coldstart=False, terminal=False):
+    selection,frozen,run=prepare_r1_unsealed(args,coldstart=coldstart,terminal=terminal)
+    label='r1-terminal' if terminal else ('r1-coldstart' if coldstart else 'r1-unsealed')
     capture=Capture();capture.ordinal=45
     journey=None;success=False;error=None
     with (ROOT/f'{label}-completion.lock').open('xb') as lock:
@@ -1733,11 +1763,11 @@ def continue_r1_unsealed(args, *, coldstart=False):
             journey=Journey(capture,frozen,run,selection['journey_roles'],claim_wallet=selection['claim_wallet'],
                             provider_server=selection['provider_server']);journey.counter=41
             if coldstart:
-                observe_retained_cold_node(run)
+                observe_retained_cold_node(run,observation='02' if terminal else '01')
             run.start();journey.until(journey.height,lambda h:h>=1385,'RETAINED_REDEEM_NATIVE_HISTORY')
             journey.clock(resume=True,r1=True,startup_repair=True,entry_repair=True,history_repair=True,
-                          published_repair=True,recovered_repair=True,unsealed_repair=True)
-            journey.providers(resume=True,label='providers-r1-coldstart' if coldstart else 'providers-r1-unsealed')
+                          published_repair=True,recovered_repair=True,unsealed_repair=True,terminal_repair=terminal)
+            journey.providers(resume=True,label='providers-r1-terminal' if terminal else ('providers-r1-coldstart' if coldstart else 'providers-r1-unsealed'))
             _,config=journey.phase('config',restored=True)
             # Opening the maintained owner reconciles the exact existing WAL.
             # Do not prepare/prove/submit redeem again, even after a lost reply.
@@ -3057,7 +3087,7 @@ def continue_original_history02(args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered', 'resume-r1-unsealed', 'resume-r1-coldstart', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered', 'resume-r1-unsealed', 'resume-r1-coldstart', 'resume-r1-terminal', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--successor-build')
@@ -3068,7 +3098,7 @@ def main():
     if args.action == 'plan':
         result = journey_plan(args.window_scale_seconds)
     else:
-        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered', 'resume-r1-unsealed', 'resume-r1-coldstart'), 'R1_OLD_CONTINUATIONS_DISABLED')
+        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered', 'resume-r1-unsealed', 'resume-r1-coldstart', 'resume-r1-terminal'), 'R1_OLD_CONTINUATIONS_DISABLED')
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)
@@ -3082,6 +3112,8 @@ def main():
             result = continue_r1_successor(args, startup_repair=True, entry_repair=True)
         elif args.action == 'resume-r1-history-data':
             result = continue_r1_successor(args, startup_repair=True, entry_repair=True, history_repair=True)
+        elif args.action == 'resume-r1-terminal':
+            result = continue_r1_unsealed(args, coldstart=True, terminal=True)
         elif args.action == 'resume-r1-coldstart':
             result = continue_r1_unsealed(args, coldstart=True)
         elif args.action == 'resume-r1-unsealed':

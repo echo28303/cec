@@ -61,6 +61,10 @@ class PlanTests(unittest.TestCase):
         with mock.patch.object(sys, 'argv', ['dpos-i5.py', 'resume-r1-coldstart', '--artifact-build', 'component-test']), mock.patch.object(driver, 'continue_r1_unsealed', return_value={'component': True}) as cold, contextlib.redirect_stdout(io.StringIO()):
             driver.main()
         self.assertTrue(cold.call_args.kwargs['coldstart'])
+        with mock.patch.object(sys, 'argv', ['dpos-i5.py', 'resume-r1-terminal', '--artifact-build', 'component-test']), mock.patch.object(driver, 'continue_r1_unsealed', return_value={'component': True}) as terminal, contextlib.redirect_stdout(io.StringIO()):
+            driver.main()
+        self.assertTrue(terminal.call_args.kwargs['coldstart'])
+        self.assertTrue(terminal.call_args.kwargs['terminal'])
 
     def test_reused_restored_snapshot_prefetches_same_height_with_corrected_owner(self):
         class Capture:
@@ -118,10 +122,11 @@ class PlanTests(unittest.TestCase):
                 journey.provider_server = {'path': '/corrected-server'}
                 journey.providers(resume=True, label='providers-r1-unsealed')
                 journey.providers(resume=True, label='providers-r1-coldstart')
-                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart'])
+                journey.providers(resume=True, label='providers-r1-terminal')
+                self.assertEqual(capture.labels, ['providers', 'providers-r1-recovered', 'providers-r1-unsealed', 'providers-r1-coldstart', 'providers-r1-terminal'])
                 with self.assertRaisesRegex(driver.Refused, 'EXACT_PROVIDER_CAPTURE_LABEL'):
                     journey.providers(resume=True, label='providers-r1-unreviewed')
-                self.assertEqual(len(capture.labels), 4)
+                self.assertEqual(len(capture.labels), 5)
         finally:
             driver.ROOT = previous
 
