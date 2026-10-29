@@ -239,13 +239,46 @@ class Capture:
         private_dir(self.parent)
         self.children = []
 
-    def spawn(self, label, argv, env=None, pass_fds=()):
+    def retained_native_ready_parent(self, label):
+        prior = [path for path in self.parent.iterdir()
+                 if path.name == label or (path.name.startswith(label+'-')
+                    and path.name[len(label)+1:].isdigit())]
+        deadlines = set()
+        for folder in prior:
+            path = folder / 'native-ready-parent.json'
+            need(path.is_file(), 'RETAINED_NATIVE_READY_PARENT_UNAVAILABLE')
+            info = path.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 4096,
+                 'RETAINED_NATIVE_READY_PARENT_INVALID')
+            record = read(path)
+            need(record.get('schema') == 'cec-nam-native-ready-parent-v1'
+                 and record.get('boot_id') == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                 and record.get('label') == label and record.get('capture') == folder.name
+                 and record.get('captures_directory') == str(self.parent.resolve())
+                 and type(record.get('deadline_monotonic_ns')) is int,
+                 'RETAINED_NATIVE_READY_PARENT_INVALID')
+            deadlines.add(record['deadline_monotonic_ns'])
+        need(len(deadlines) <= 1, 'RETAINED_NATIVE_READY_PARENT_CHANGED')
+        return next(iter(deadlines)) if deadlines else None
+
+    def spawn(self, label, argv, env=None, pass_fds=(), native_ready_deadline_ns=None):
         folder = self.parent / label
         ordinal = 1
         while folder.exists():
             ordinal += 1
             folder = self.parent / f'{label}-{ordinal:02}'
         private_dir(folder)
+        if native_ready_deadline_ns is not None:
+            # Retain the actual admitted parent before the child can act. A
+            # continuation may reuse this value; this record grants no renewal.
+            save(folder / 'native-ready-parent.json', {
+                'schema': 'cec-nam-native-ready-parent-v1',
+                'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                'label': label, 'capture': folder.name,
+                'captures_directory': str(self.parent.resolve()),
+                'deadline_monotonic_ns': native_ready_deadline_ns,
+            })
         out = (folder / 'stdout').open('xb')
         err = (folder / 'stderr').open('xb')
         try:
@@ -267,6 +300,8 @@ class Capture:
     def call(self, label, argv, env=None, timeout=300, native_ready=None, native_ready_deadline_ns=None):
         parent = child = None
         parent_seconds = 7200 if ROOT == FRESH_SUPPLY_ROOT else 1800
+        if native_ready and native_ready_deadline_ns is None:
+            native_ready_deadline_ns = self.retained_native_ready_parent(label)
         if native_ready_deadline_ns is not None:
             remaining_ns = native_ready_deadline_ns-time.monotonic_ns() if type(native_ready_deadline_ns) is int else 0
             need(0 < remaining_ns <= min(timeout, parent_seconds)*1_000_000_000,
@@ -284,7 +319,8 @@ class Capture:
             launch_env['CEC_NAM_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
         try:
             process, folder = self.spawn(label, argv, launch_env,
-                                         () if child is None else (child.fileno(),))
+                                         () if child is None else (child.fileno(),),
+                                         native_ready_deadline_ns=deadline_ns)
         except BaseException:
             if parent is not None:
                 parent.close()
