@@ -38,9 +38,11 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
             command,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Discover { .. }
+                    | crate::pndr_api::Command::Quote { .. }
             }
         );
-    // These nonfinancial reads perform current authenticated provider checks.
+    // Status, discovery and quotes perform current authenticated provider and
+    // policy checks without authorizing a financial command.
     // Framing, admission queues and every mutating command keep their bounds.
     if extended {
         // One existing worker-queue wave can precede this connection: each
@@ -1675,7 +1677,7 @@ mod tests {
         }
     }
     #[test]
-    fn only_status_and_discovery_have_extended_reply_waits() {
+    fn only_status_discovery_and_quotes_have_extended_reply_waits() {
         assert_eq!(
             command_reply_waits(&TypedRuntimeCommand::Status),
             (Duration::from_secs(30), Duration::from_secs(62))
@@ -1694,24 +1696,91 @@ mod tests {
         }
         #[cfg(feature = "pndr-send-candidate")]
         {
-            use crate::pndr_api::Command;
-            assert_eq!(
-                command_reply_waits(&TypedRuntimeCommand::ContactPayment {
-                    operation: Command::Discover { limit: 1 },
-                }),
-                (Duration::from_secs(30), Duration::from_secs(62))
-            );
-            assert_eq!(
-                command_reply_waits(&TypedRuntimeCommand::ContactPayment {
-                    operation: Command::Contact {
-                        root_hex: "11".repeat(32)
+            use crate::pndr_api::{
+                Command, PaymentLeg, Quote, QuoteLeg, ServiceAllowance, SupplyRequest,
+            };
+            let payment = PaymentLeg {
+                root_hex: "11".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: 1,
+            };
+            for operation in [
+                Command::Discover { limit: 1 },
+                Command::Quote {
+                    legs: vec![payment.clone()],
+                    memo: String::new(),
+                    request_id: None,
+                    fee: 1,
+                },
+            ] {
+                assert!(operation.valid());
+                assert_eq!(
+                    command_reply_waits(&TypedRuntimeCommand::ContactPayment { operation }),
+                    (Duration::from_secs(30), Duration::from_secs(62))
+                );
+            }
+            let quote = Quote {
+                quote_id: "22".repeat(32),
+                legs: vec![QuoteLeg {
+                    payment,
+                    bundle_id_hex: "33".repeat(32),
+                    policy_commitment_hex: "44".repeat(32),
+                    bundle_generation: 1,
+                }],
+                sender_bundle_id_hex: "55".repeat(32),
+                sender_policy_commitment_hex: "66".repeat(32),
+                sender_bundle_generation: 1,
+                network_hex: "77".repeat(32),
+                config_hex: "88".repeat(32),
+                profile_hex: "99".repeat(32),
+                genesis_hex: "bb".repeat(32),
+                fee: 1,
+                memo: String::new(),
+                request_id: None,
+                valid_until: 100,
+                service_allowance: ServiceAllowance::Covered,
+            };
+            for operation in [
+                Command::Contact {
+                    root_hex: "11".repeat(32),
+                },
+                Command::Confirm {
+                    command_id: "01".repeat(16),
+                    quote,
+                },
+                Command::Supply {
+                    command_id: "02".repeat(16),
+                    request: SupplyRequest::Burn {
+                        asset_hex: "aa".repeat(32),
+                        amount: 1,
+                        fee: 1,
                     },
-                }),
-                (ACTOR_WAIT, Duration::from_millis(1800))
-            );
+                },
+                Command::Continue {
+                    command_id: "03".repeat(16),
+                },
+                Command::CreateRequest {
+                    command_id: "04".repeat(16),
+                    root_hex: "11".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 1,
+                    memo: String::new(),
+                    valid_until: 100,
+                },
+            ] {
+                assert!(operation.valid());
+                assert_eq!(
+                    command_reply_waits(&TypedRuntimeCommand::ContactPayment { operation }),
+                    (ACTOR_WAIT, Duration::from_millis(1800))
+                );
+            }
         }
         assert_eq!(FRAME_WAIT, Duration::from_millis(800));
+        assert_eq!(ACTOR_WAIT, Duration::from_millis(800));
         assert_eq!(RESPONSE_WAIT, Duration::from_millis(200));
+        assert_eq!(NORMAL_CAPACITY, 256);
+        assert_eq!(CONTROL_CAPACITY, 8);
+        assert_eq!(EMERGENCY_CAPACITY, 8);
     }
     fn raw_call(path: &Path, bytes: &[u8]) -> RuntimeResponse {
         let mut stream = UnixStream::connect(path).expect("fixture connect");
