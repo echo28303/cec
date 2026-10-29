@@ -2816,7 +2816,7 @@ def main():
     if args.action == 'plan':
         result = journey_plan(args.window_scale_seconds)
     else:
-        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published'), 'R1_OLD_CONTINUATIONS_DISABLED')
+        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-r1-history-data', 'resume-r1-published', 'resume-r1-recovered'), 'R1_OLD_CONTINUATIONS_DISABLED')
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)

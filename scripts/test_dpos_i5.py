@@ -5,6 +5,10 @@ import ast
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
+import contextlib
+import io
+import sys
 
 spec = importlib.util.spec_from_file_location('dpos_i5', Path(__file__).with_name('dpos-i5.py'))
 driver = importlib.util.module_from_spec(spec)
@@ -12,6 +16,12 @@ spec.loader.exec_module(driver)
 
 
 class PlanTests(unittest.TestCase):
+    def test_recovered_action_reaches_only_its_distinct_dispatch(self):
+        args = ['dpos-i5.py', 'resume-r1-recovered', '--artifact-build', 'component-test']
+        with mock.patch.object(sys, 'argv', args), mock.patch.object(driver, 'continue_r1_recovered', return_value={'component': True}) as action, contextlib.redirect_stdout(io.StringIO()):
+            driver.main()
+        action.assert_called_once()
+
     def test_reused_restored_snapshot_prefetches_same_height_with_corrected_owner(self):
         class Capture:
             def __init__(self):
