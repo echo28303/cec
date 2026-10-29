@@ -183,7 +183,34 @@ impl Journey {
             "I5_RUNTIME",
         )?;
         let prior_selection_path = root.join("r1-successor-selection.json");
-        let startup_selection_path = root.join("r1-startup-selection.json");
+        let entry_path = root.join("r1-entry-selection.json");
+        let (startup_selection_path, entry_repair) = match std::fs::symlink_metadata(&entry_path) {
+            Ok(_) => {
+                let prior = ck(
+                    setup::read(&root.join("r1-startup-selection.json"), 1024 * 1024),
+                    "I5_R1_STARTUP_SELECTION",
+                )?;
+                let selection: Value = read(&entry_path)?;
+                need(
+                    hex::encode(Sha256::digest(prior))
+                        == "6625af5833828b280aeff72ae0b6a962df991491e317be7c03d033679ed8fc16"
+                        && selection["prior_startup_selection_sha256"]
+                            == "6625af5833828b280aeff72ae0b6a962df991491e317be7c03d033679ed8fc16"
+                        && selection["prior_startup_continuation_sha256"]
+                            == "9b4f5da81c81ecafeeb543795ea74988f1cad023d2a5516787b0c40cec21da05",
+                    "I5_R1_ENTRY_SELECTION_CHAIN",
+                )?;
+                (entry_path, true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                need(
+                    matches!(std::fs::symlink_metadata(root.join("r1-entry-continuation.json")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "I5_R1_ENTRY_SELECTION_REQUIRED",
+                )?;
+                (root.join("r1-startup-selection.json"), false)
+            }
+            Err(_) => return Err("I5_R1_ENTRY_SELECTION".into()),
+        };
         let selection_path = match std::fs::symlink_metadata(&startup_selection_path) {
             Ok(_) => {
                 let prior = ck(
@@ -198,8 +225,17 @@ impl Journey {
                         && selection["prior_continuation_sha256"]
                             == "af9c7a58b70e9a6ce41765ec90543fa62b129ef4f74e447b52bf6698f96338b2"
                         && selection["prior_outcome_sha256"]
-                            == "c776eb8f4105098304b2a3c3171d159be293cc0719f0a741bf80194790a26288"
-                        && selection["repair_stage"] == "bare-history-startup",
+                            == if entry_repair {
+                                "3f830d11510f50bae8cdfb1be33f89b8680fc7002c2b48be6748979679435bbf"
+                            } else {
+                                "c776eb8f4105098304b2a3c3171d159be293cc0719f0a741bf80194790a26288"
+                            }
+                        && selection["repair_stage"]
+                            == if entry_repair {
+                                "coordinator-entry"
+                            } else {
+                                "bare-history-startup"
+                            },
                     "I5_R1_STARTUP_SELECTION_CHAIN",
                 )?;
                 startup_selection_path

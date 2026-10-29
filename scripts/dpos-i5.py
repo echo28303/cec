@@ -108,10 +108,11 @@ def retained_clock():
     return previous
 
 
-def _validate_r1_clock(origin, previous, funding_origin, now, *, startup_repair=False):
+def _validate_r1_clock(origin, previous, funding_origin, now, *, startup_repair=False, entry_repair=False):
+    need(not entry_repair or startup_repair, 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
     need(origin == {'unix_seconds': 1793238372, 'source': 'actual system UTC seconds'}
          and funding_origin == 1793238391 and type(previous) is type(now) is int
-         and (1793241124 if startup_repair else 1793239040) <= previous <= now < origin['unix_seconds']+604800-1,
+         and (1793253020 if entry_repair else (1793241124 if startup_repair else 1793239040)) <= previous <= now < origin['unix_seconds']+604800-1,
          'R1_RETAINED_CLOCK_OR_ORIGINAL_FUNDING_HORIZON')
     # Preserve the initial service-origin interval, which ends nineteen seconds
     # before the actual original funding interval. Signed service checks remain
@@ -119,8 +120,9 @@ def _validate_r1_clock(origin, previous, funding_origin, now, *, startup_repair=
     return previous, origin['unix_seconds']+604800-1
 
 
-def retained_r1_clock(*, startup_repair=False):
-    hashes = {**_R1_POSTFENCE_HASHES, **(_R1_STARTUP_HASHES if startup_repair else {})}
+def retained_r1_clock(*, startup_repair=False, entry_repair=False):
+    hashes = {**_R1_POSTFENCE_HASHES, **(_R1_STARTUP_HASHES if startup_repair else {}),
+              **(_R1_ENTRY_HASHES if entry_repair else {})}
     need(ROOT == CANONICAL_CHECKOUT/'.local/CEC-DPoS/S04-I5/run-r1-01'
          and all(retained_sha(ROOT/name) == hashes[name]
                  for name in ('service-origin.json', 'clock', 'funding-origin')),
@@ -130,7 +132,7 @@ def retained_r1_clock(*, startup_repair=False):
     return _validate_r1_clock(read_json(ROOT/'service-origin.json'),
         int.from_bytes((ROOT/'clock').read_bytes(), 'big'),
         int.from_bytes((ROOT/'funding-origin').read_bytes(), 'big'), int(time.time()),
-        startup_repair=startup_repair)
+        startup_repair=startup_repair, entry_repair=entry_repair)
 
 
 def credential_bytes(path):
@@ -451,11 +453,12 @@ class Journey:
             result = self.owner(config, {'op': 'confirm', 'plan': planned['plan']})
         return {'planned': planned, 'transaction': transaction, 'height': height, 'confirmed': result}
 
-    def clock(self, *, resume=False, r1=False, startup_repair=False):
-        need((not r1 or resume) and (not startup_repair or r1), 'R1_RETAINS_EXISTING_CLOCK_ONLY')
+    def clock(self, *, resume=False, r1=False, startup_repair=False, entry_repair=False):
+        need((not r1 or resume) and (not startup_repair or r1)
+             and (not entry_repair or startup_repair), 'R1_RETAINS_EXISTING_CLOCK_ONLY')
         funding_deadline = 1793209284+604800-1
         if r1:
-            origin, funding_deadline = retained_r1_clock(startup_repair=startup_repair)
+            origin, funding_deadline = retained_r1_clock(startup_repair=startup_repair, entry_repair=entry_repair)
         elif resume:
             origin = retained_clock()
         else:
@@ -500,7 +503,7 @@ class Journey:
                  'IDENTICAL_ORIGINAL_PROVIDER_PLAN_REQUIRED')
         else:
             put(ROOT/'provider-plan', raw)
-        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor', 'providers-r1-startup')), 'EXACT_PROVIDER_CAPTURE_LABEL')
+        need(label is None or (resume and label in ('providers-adoption-repair-01', 'providers-reconciliation-01', 'providers-confirmation-01', 'providers-guard-repair-01', 'providers-restore-repair-01', 'providers-rebind-repair-01', 'providers-history-repair-01', 'providers-history-repair-02', 'providers-r1-successor', 'providers-r1-startup', 'providers-r1-entry')), 'EXACT_PROVIDER_CAPTURE_LABEL')
         label = label or ('providers-protection-repair-01' if resume else 'providers')
         self.provider = self.capture.spawn(label, [self.roles['provider']['path'], '--local-current', ROOT/'provider-plan'])
         self.until(lambda: all((ROOT/name/'c.sock').is_socket() for name in ('p', 'q', 'r')),
@@ -1122,12 +1125,33 @@ _R1_STARTUP_HASHES = {
 }
 
 
-def _r1_continuation_names(startup_repair):
-    label = 'r1-startup' if startup_repair else 'r1-successor'
+_R1_ENTRY_HASHES = {
+    'clock': '604cf5f7be2adf35a68906f6d3de40d99f5b29636e2434d3f018eb3da17e6504',
+    'native/processes.json': '8fa57673c35a326079f17dd7f8b23656ec51454ebee9fd527832ae0d64d7b17d',
+    'r1-startup-selection.json': '6625af5833828b280aeff72ae0b6a962df991491e317be7c03d033679ed8fc16',
+    'r1-startup-continuation.json': '9b4f5da81c81ecafeeb543795ea74988f1cad023d2a5516787b0c40cec21da05',
+    'execution-outcome-r1-startup-01.json': '3f830d11510f50bae8cdfb1be33f89b8680fc7002c2b48be6748979679435bbf',
+    'captures/providers-r1-startup/stderr': '38069eb07301fd4aba9206048420a2a3141566d47971aa69ef865a20de4d4f9b',
+    'captures/providers-r1-startup/process.json': '85e52496629a0c647802351bda9527d4a7c2f44ce6f8f7a48fe3beb36036d8fe',
+}
+
+
+def _r1_continuation_names(startup_repair, entry_repair=False):
+    need(not entry_repair or startup_repair, 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
+    label = 'r1-entry' if entry_repair else ('r1-startup' if startup_repair else 'r1-successor')
     return label, f'{label}-selection.json', f'{label}-continuation.json', f'execution-outcome-{label}-01.json'
 
 
-def _validate_r1_postfence_shape(capture_labels, pending_names, absent, *, startup_repair=False):
+def _check_r1_provider_entrypoint(path):
+    # With no arguments the maintained wrapper refuses before reading any plan
+    # or opening a service. This verifies the actual executable, not its label.
+    probe = subprocess.run([str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=10, check=False)
+    need(probe.returncode == 1 and probe.stdout == b''
+         and probe.stderr == b'S17_MAILBOX_DRIVER FAIL 2\n', 'R1_EXACT_S17_PROVIDER_ENTRYPOINT')
+
+
+def _validate_r1_postfence_shape(capture_labels, pending_names, absent, *, startup_repair=False, entry_repair=False):
     expected = {'providers'} | {f'{n:03}-{label}' for n, label in enumerate((
         'identities', 'compiled-profile', 'initialize', 'r1-preprovision-completion', 'owner-create',
         'owner-protect', 'owner-contacts', 'owner-config', 'claim-adopt', 'claim-prove', 'claim-submit',
@@ -1135,32 +1159,37 @@ def _validate_r1_postfence_shape(capture_labels, pending_names, absent, *, start
         'owner-restore'), 1)}
     if startup_repair:
         expected.add('providers-r1-successor')
+    if entry_repair:
+        need(startup_repair, 'R1_ENTRY_RETAINS_STARTUP_CONTEXT')
+        expected.add('providers-r1-startup')
     need(capture_labels == expected and pending_names == _R1_PENDING_NAMES and all(absent),
          'EXACT_R1_POST_FENCE_FAILURE_ONLY')
 
 
-def prepare_r1_successor(args, *, startup_repair=False):
+def prepare_r1_successor(args, *, startup_repair=False, entry_repair=False):
     """Read-only admission of this one stopped pending publication and two roles."""
     need(CHECKOUT == CANONICAL_CHECKOUT and ROOT.name == 'run-r1-01'
          and args.artifact_build == 'ccacafbf676fa3d1e16d012fb960c1d5f5d20b21d80c6ad7182bc854621ecc6c'
          and args.worker_build == '987db8bf15bbea4a050cc72e88e49c845fb33d2933d923925f4ee48fb6a9fa80'
          and args.window_scale_seconds == 60 and args.successor_build is not None,
          'EXACT_R1_SUCCESSOR_CONTINUATION')
-    hashes = {**_R1_POSTFENCE_HASHES, **(_R1_STARTUP_HASHES if startup_repair else {})}
+    hashes = {**_R1_POSTFENCE_HASHES, **(_R1_STARTUP_HASHES if startup_repair else {}),
+              **(_R1_ENTRY_HASHES if entry_repair else {})}
     need(all(retained_sha(ROOT/name) == digest for name, digest in hashes.items()),
          'R1_POST_FENCE_RETAINED_BYTES')
-    retained_clock_seconds, funding_deadline = retained_r1_clock(startup_repair=startup_repair)
-    label, selection_name, continuation_name, outcome_name = _r1_continuation_names(startup_repair)
+    retained_clock_seconds, funding_deadline = retained_r1_clock(startup_repair=startup_repair, entry_repair=entry_repair)
+    label, selection_name, continuation_name, outcome_name = _r1_continuation_names(startup_repair, entry_repair)
     _validate_r1_postfence_shape(
         {p.name for p in (ROOT/'captures').iterdir() if p.is_dir()},
         {p.name for p in (ROOT/'r/send/native-15').iterdir()},
         [not os.path.lexists(ROOT/name) for name in ('w/r', 'result.json', 'restore-result.json',
             selection_name, continuation_name, 'recovery/r/restore-complete',
-            'recovery/kit-check-r1-successor', outcome_name)], startup_repair=startup_repair)
+            'recovery/kit-check-r1-successor', outcome_name)], startup_repair=startup_repair, entry_repair=entry_repair)
     need(read_json(ROOT/'captures/018-owner-restore/result.json') == {'exit_code': 1}, 'R1_CAPTURE018_RETAINED_FAIL')
     parent = (ROOT/'r/send/native-15/parent-committed').read_bytes()
     need(parent == (ROOT/'recovery/r/same-pair-fence').read_bytes(), 'R1_EXACT_RETAINED_FENCE_PARENT')
-    prior_outcome = 'execution-outcome-r1-successor-01.json' if startup_repair else 'execution-outcome-r1-preprovision-01.json'
+    prior_outcome = ('execution-outcome-r1-startup-01.json' if entry_repair else
+        ('execution-outcome-r1-successor-01.json' if startup_repair else 'execution-outcome-r1-preprovision-01.json'))
     outcome = read_json(ROOT/prior_outcome)
     need(outcome['native_stop']['status'] == 'STOPPED' and outcome['cleanup_errors'] == []
          and outcome['real_clock_error'] is None
@@ -1185,16 +1214,18 @@ def prepare_r1_successor(args, *, startup_repair=False):
          and build['provenance'].get('source_dirty') is False
          and build['provenance'].get('original_runtime') == args.artifact_build
          and build['provenance'].get('original_workers') == args.worker_build
+         and build['provenance'].get('entrypoints') == {'provider': 's17-coordinator', 'wallet': 'cec-wallet'}
          and build['provenance'].get('focused_checks') == 'PASS'
          and build['provenance'].get('bounded_review') == 'PASS', 'R1_REVIEWED_COMMITTED_CORRECTIVE_ROLES')
     if startup_repair:
-        need(build['provenance'].get('repair_stage') == 'bare-history-startup'
-             and build['provenance'].get('prior_correction') == '965b7f28daab0f71f2ff3d550aba918c273e074292a56999a23e61621d54f704',
+        need(build['provenance'].get('repair_stage') == ('coordinator-entry' if entry_repair else 'bare-history-startup')
+             and build['provenance'].get('prior_correction') == ('2e8f38daf30ad01cff82941f8c03a1c04614fa66060a55d2a0185d1087781491' if entry_repair else '965b7f28daab0f71f2ff3d550aba918c273e074292a56999a23e61621d54f704'),
              'R1_SOURCE_BOUND_STARTUP_CORRECTION')
     original = read_json(ROOT/'runtime.json')['roles']
     replacements = {name: {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
                     for name, row in build['roles'].items()}
     need(all(replacements[name] != original[name] for name in replacements), 'R1_ONLY_CORRECTIVE_ROLES')
+    _check_r1_provider_entrypoint(replacements['provider']['path'])
     lab = load_lab()
     frozen = lab._load_dpos_i5_frozen_module('cec_dpos_i5_r1_successor_original_lab',
         ROOT/'native/bin/cec-lab-driver.py', 'a4af3d635b4a27f0ae2bed9c3e7129641cf476316f3d65729cded8127c2aef5c')
@@ -1217,12 +1248,16 @@ def prepare_r1_successor(args, *, startup_repair=False):
         selection.update({'repair_stage': 'bare-history-startup',
             'prior_selection_sha256': _R1_STARTUP_HASHES['r1-successor-selection.json'],
             'prior_continuation_sha256': _R1_STARTUP_HASHES['r1-successor-continuation.json']})
+    if entry_repair:
+        selection.update({'repair_stage': 'coordinator-entry',
+            'prior_startup_selection_sha256': _R1_ENTRY_HASHES['r1-startup-selection.json'],
+            'prior_startup_continuation_sha256': _R1_ENTRY_HASHES['r1-startup-continuation.json']})
     return selection, frozen, run
 
 
-def continue_r1_successor(args, *, startup_repair=False):
-    selection, frozen, run = prepare_r1_successor(args, startup_repair=startup_repair)
-    label, selection_name, continuation_name, outcome_name = _r1_continuation_names(startup_repair)
+def continue_r1_successor(args, *, startup_repair=False, entry_repair=False):
+    selection, frozen, run = prepare_r1_successor(args, startup_repair=startup_repair, entry_repair=entry_repair)
+    label, selection_name, continuation_name, outcome_name = _r1_continuation_names(startup_repair, entry_repair)
     capture = Capture(); capture.ordinal = 18
     journey = None; success = False; error = None
     # Exclusive append-only records precede any service launch. The failed WAL
@@ -1238,8 +1273,8 @@ def continue_r1_successor(args, *, startup_repair=False):
             run.enforce_workload_envelope()
             journey = Journey(capture, frozen, run, roles); journey.counter = 14
             run.start(); journey.until(journey.height, lambda height: height >= 258, 'RETAINED_POST_EXIT_NATIVE_HISTORY')
-            journey.clock(resume=True, r1=True, startup_repair=startup_repair)
-            journey.providers(resume=True, label='providers-r1-startup' if startup_repair else 'providers-r1-successor')
+            journey.clock(resume=True, r1=True, startup_repair=startup_repair, entry_repair=entry_repair)
+            journey.providers(resume=True, label='providers-r1-entry' if entry_repair else ('providers-r1-startup' if startup_repair else 'providers-r1-successor'))
             adoption = {'planned': read_json(ROOT/'captures/009-claim-adopt/stdout'),
                 'transaction': read_json(ROOT/'captures/010-claim-prove/stdout')['transaction'],
                 'confirmed': read_json(ROOT/'captures/013-claim-confirm/stdout')}
@@ -2544,7 +2579,7 @@ def continue_original_history02(args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
+    parser.add_argument('action', choices=('plan', 'preflight', 'run', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry', 'resume-initialization', 'resume-node-admission', 'resume-initial-protection', 'resume-initial-adoption', 'resume-adoption-reconciliation', 'resume-adoption-confirmation', 'resume-guarded-adoption-confirmation', 'resume-original-restore', 'resume-original-rebind', 'preflight-original-history', 'resume-original-history', 'preflight-original-history-02', 'resume-original-history-02'))
     parser.add_argument('--artifact-build')
     parser.add_argument('--worker-build')
     parser.add_argument('--successor-build')
@@ -2555,7 +2590,7 @@ def main():
     if args.action == 'plan':
         result = journey_plan(args.window_scale_seconds)
     else:
-        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup'), 'R1_OLD_CONTINUATIONS_DISABLED')
+        need(args.action in ('run', 'preflight', 'resume-r1-preprovision', 'resume-r1-successor', 'resume-r1-startup', 'resume-r1-entry'), 'R1_OLD_CONTINUATIONS_DISABLED')
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)
@@ -2565,6 +2600,8 @@ def main():
             result = continue_r1_successor(args)
         elif args.action == 'resume-r1-startup':
             result = continue_r1_successor(args, startup_repair=True)
+        elif args.action == 'resume-r1-entry':
+            result = continue_r1_successor(args, startup_repair=True, entry_repair=True)
         elif args.action == 'resume-initialization':
             result = continue_bound_initialization(args)
         elif args.action == 'resume-node-admission':
