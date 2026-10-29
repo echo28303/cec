@@ -296,21 +296,22 @@ fn routed_native_uploads(driver: &Driver) -> Result<[Upload; 2]> {
 fn with_sender<T>(
     driver: &mut Driver,
     command: Option<p::Id>,
-    action: impl FnOnce(&mut Driver) -> Result<T>,
+    action: impl FnOnce(&mut Driver, Option<[c::VerifiedCatalogPrefix; 2]>) -> Result<T>,
 ) -> Result<T> {
     let native = routed_native_uploads(driver)?;
     let mut selected = None;
+    let mut catalogs = None;
     if let Some(command) = command {
         l::need(command != [0; 32])?;
         let uploads = if let Some(upload) = driver.route_sender_uploads.remove(&command) {
             upload
         } else {
             let key = driver.route_sender_key.ok_or(Error::Denied)?;
-            [0, 1]
+            let prefixes = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
+            let uploads = [0, 1]
                 .map(|domain| {
-                    let prefix = driver.sender.catalog(domain)?;
                     selected_upload(
-                        &prefix,
+                        &prefixes[domain],
                         driver.sender.services[domain].catalog.pin(),
                         &driver.sender.work,
                         command,
@@ -322,7 +323,9 @@ fn with_sender<T>(
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?
                 .try_into()
-                .map_err(|_| Error::Invalid)?
+                .map_err(|_| Error::Invalid)?;
+            catalogs = Some(prefixes);
+            uploads
         };
         selected = Some([empty(), uploads[0].clone(), empty(), uploads[1].clone()]);
     }
@@ -334,7 +337,7 @@ fn with_sender<T>(
     };
     driver.active_route = Some([0; 32]);
     driver.delivery_command = command;
-    let result = action(driver);
+    let result = action(driver, catalogs);
     driver.native_upload = previous_native;
     driver.active_route = None;
     driver.delivery_command = None;
@@ -356,7 +359,7 @@ fn with_route<T>(
 ) -> Result<T> {
     l::need(enabled(driver) && driver.active_route.is_none() && driver.delivery_command.is_none())?;
     if route_id == [0; 32] {
-        return with_sender(driver, command, action);
+        return with_sender(driver, command, |driver, _| action(driver));
     }
     let mut route = driver.routes.remove(&route_id).ok_or(Error::Denied)?;
     let result = (|| {
@@ -469,6 +472,20 @@ pub(super) fn handle(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
             .ok_or(Error::Invalid)?,
     )?;
     request.end()?;
+    if route == [0; 32] && operation == 34 {
+        l::need(driver.active_route.is_none() && driver.delivery_command.is_none())?;
+        return with_sender(driver, command, |driver, catalogs| {
+            l::need(s25_upload_only_allowed(
+                driver.sender.pair.capacity,
+                driver.recipient.pair.capacity,
+                &driver.sender.work,
+                &driver.recipient.work,
+            ))?;
+            driver
+                .upload_sender_objects(remaining, catalogs)
+                .map(|()| b"PNDRS23UPLOAD\x01".to_vec())
+        });
+    }
     with_route(driver, route, command, |driver| {
         driver.handle_inner(operation, remaining)
     })

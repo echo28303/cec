@@ -2153,6 +2153,338 @@ mod tests {
     }
     #[test]
     #[ignore = "explicit fresh S19 owner-private component directory required"]
+    fn sender_upload_preflight_preserves_two_domain_exact_retry_and_refusals() -> Result<()> {
+        let parent =
+            PathBuf::from(std::env::var_os("CEC_PNDR_S19_PRIVATE_DIR").ok_or(Error::Denied)?);
+        l::need(l::is_s19_path(&parent))?;
+        pndr_mailbox::private_root(&parent)?;
+        let root = parent.join(format!("s-{}", &hex_id(&l::random()?)[..8]));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let clock = root.join("clock");
+        l::write(&clock, &100u64.to_be_bytes())?;
+        let network = l::random()?;
+        let session = l::random()?;
+        let a = l::provision_s18_capacity_domain(
+            &root.join("a"),
+            network,
+            session,
+            &clock,
+            &l::random()?,
+            false,
+            w::Capacity::S18LabV1,
+        )?;
+        let b = l::provision_s18_capacity_domain(
+            &root.join("b"),
+            network,
+            session,
+            &clock,
+            &l::random()?,
+            false,
+            w::Capacity::S18LabV1,
+        )?;
+        let roots = [a.root.clone(), b.root.clone()];
+        let mut original = [7; 160];
+        original[..32].copy_from_slice(&network);
+        let pair = pair(original, &a, &b, &Metrics::default());
+        let mut sender = coordinator(
+            pair.clone(),
+            [service(a), service(b)],
+            root.join("send"),
+            root.join("original"),
+            clock.clone(),
+        );
+        // The fixture genuinely grants renewal for its third stage. Select that
+        // actual signed PUT/sponsor pair as slot0; no test signer mints authority.
+        for service in &mut sender.services {
+            service.puts.swap(0, 2);
+        }
+        sender.private_dir(&sender.work)?;
+        let receiver_services = sender
+            .services
+            .each_ref()
+            .map(|service| {
+                Ok(delivery::DeliveryService {
+                    endpoint: service.endpoint.clone(),
+                    catalog: service.catalog.clone(),
+                    put: service.puts[0].clone(),
+                    stage: service
+                        .funded
+                        .iter()
+                        .find(|cap| {
+                            cap.fields().right == 1
+                                && cap.fields().grant == service.puts[0].grant().id
+                        })
+                        .ok_or(Error::Denied)?
+                        .clone(),
+                    sponsor: service
+                        .funded
+                        .iter()
+                        .find(|cap| {
+                            cap.fields().right == 2
+                                && cap.fields().stage == service.puts[0].grant().id
+                        })
+                        .ok_or(Error::Denied)?
+                        .clone(),
+                })
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+            .try_into()
+            .map_err(|_| Error::Invalid)?;
+        // Recipient credentials are unused: this exercises the shared Sender
+        // implementation directly, without bypassing the NAM/S28 wire gate.
+        let recipient = RecipientDelivery::from_recovery(
+            pair,
+            receiver_services,
+            root.join("recv"),
+            clock.clone(),
+            false,
+        )?;
+        let command = l::random()?;
+        let key = vec![37; 2048];
+        let frame = vec![43; 4096];
+        let mut driver = Driver {
+            replacement: None,
+            sender,
+            recipient,
+            own_receive: None,
+            routes: Default::default(),
+            route_sender_uploads: Default::default(),
+            route_sender_key: Some(p::hash(&key, &Metrics::default())),
+            aggregate_routes: Default::default(),
+            active_route: Some([0; 32]),
+            delivery_command: Some(command),
+            domains: [[1; 32], [2; 32]],
+            children: vec![],
+            child_receipt_root: root.clone(),
+            upload: Some(std::array::from_fn(|_| Upload {
+                members: vec![],
+                sets: vec![],
+                receipts: vec![],
+            })),
+            draft: None,
+            owner_backend: PathBuf::new(),
+            owner_worker: File::open(&clock).map_err(|_| Error::StorageUnavailable)?,
+            publication_serial: 0,
+            native_upload: std::array::from_fn(|_| Upload {
+                members: vec![],
+                sets: vec![],
+                receipts: vec![],
+            }),
+            native_copies: vec![],
+            startup_pending: None,
+            evidence_fault: controls::EvidenceFault::None,
+            same_failure_domain: false,
+            lose_escape_ack: false,
+            omit_reply: false,
+            upload_domains: 3,
+            skip_upload: None,
+        };
+        let key_dir = driver.sender.work.join("sender-key");
+        driver.sender.private_dir(&key_dir)?;
+        let parent = driver.sender.work.join("admitted-delivery");
+        driver.sender.private_dir(&parent)?;
+        let dir = parent.join(hex_id(&command));
+        driver.sender.private_dir(&dir)?;
+        let providers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        for domain in 0..2 {
+            let member = driver.sender.deposit(&key_dir, domain, 0, 0, &key)?;
+            let reference =
+                driver
+                    .sender
+                    .protect(&key_dir, domain, 0, 0, std::slice::from_ref(&member))?;
+            let upload = &mut driver.upload.as_mut().ok_or(Error::Invalid)?[domain * 2 + 1];
+            upload.members.push(member);
+            upload.sets.push(reference);
+            upload.receipts.push((
+                l::read(
+                    &key_dir.join(format!("expected-{domain}-0")),
+                    a::MAX_PROTECTED,
+                )?
+                .to_vec(),
+                l::read(
+                    &key_dir.join(format!("protected-{domain}-0")),
+                    a::MAX_PROTECTED,
+                )?
+                .to_vec(),
+            ));
+            let renewal = driver.sender.services[domain]
+                .funded
+                .iter()
+                .find(|cap| cap.fields().right == 3)
+                .ok_or(Error::Denied)?;
+            driver.sender.stable(
+                &dir.join(format!("set-{domain}-1")),
+                &renewal.fields().set_request,
+            )?;
+        }
+        for provider in providers {
+            provider.close()?;
+        }
+        let baseline = [counts(&roots[0], &clock)?, counts(&roots[1], &clock)?];
+        let selected = driver.upload.clone();
+        let mut body = vec![2];
+        for (slot, bytes) in [(0, &key), (1, &frame)] {
+            body.extend([1, slot]);
+            l::blob(&mut body, bytes)?;
+        }
+        let providers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        // An independently valid catalog from the wrong second domain refuses
+        // before domain0's first reserve, after its complete local projection.
+        let wrong = [driver.sender.catalog(0)?, driver.sender.catalog(0)?];
+        l::need(driver.upload_sender_objects(&body, Some(wrong)).is_err())?;
+        for provider in providers {
+            provider.close()?;
+        }
+        l::need([counts(&roots[0], &clock)?, counts(&roots[1], &clock)?] == baseline)?;
+        let providers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        let prefixes = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
+        driver.upload_sender_objects(&body, Some(prefixes))?;
+        let mut signed = Vec::new();
+        for domain in 0..2 {
+            let raw =
+                l::read(&dir.join(format!("protected-{domain}-1")), a::MAX_PROTECTED)?.to_vec();
+            let expected = l::read(&dir.join(format!("expected-{domain}-1")), a::MAX_PROTECTED)?;
+            a::Protected::verify_saved_body(
+                &raw,
+                &driver.sender.services[domain].enrollment.pin,
+                &expected,
+                &driver.sender.m,
+            )?;
+            signed.push(raw);
+        }
+        for provider in providers {
+            provider.close()?;
+        }
+        let after = [counts(&roots[0], &clock)?, counts(&roots[1], &clock)?];
+        for domain in 0..2 {
+            l::need(
+                after[domain][0] == baseline[domain][0] + 1
+                    && after[domain][5] == baseline[domain][5] + 1
+                    && after[domain][6] == baseline[domain][6] + 1
+                    && after[domain][7] == baseline[domain][7] + frame.len() as u64
+                    && after[domain][8] > baseline[domain][8],
+            )?;
+        }
+        // Lost whole-command ACK: the exact completed in-memory selection can
+        // reply with both providers stopped, without another mutation/catalog.
+        driver.upload_sender_objects(&body, None)?;
+        // Lost local S10 result: keep every original request/time/ticket/object
+        // receipt, and recover the exact signed protection through real S10.
+        let mut partial = driver.upload.clone().ok_or(Error::Invalid)?;
+        partial[3] = selected.as_ref().ok_or(Error::Invalid)?[3].clone();
+        driver.upload = Some(partial);
+        for domain in [1] {
+            std::fs::rename(
+                dir.join(format!("protected-{domain}-1")),
+                dir.join(format!("lost-{domain}")),
+            )
+            .map_err(|_| Error::StorageUnavailable)?;
+        }
+        let providers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        driver.upload_sender_objects(&body, None)?;
+        for domain in 0..2 {
+            l::need(
+                l::read(&dir.join(format!("protected-{domain}-1")), a::MAX_PROTECTED)?.as_slice()
+                    == signed[domain].as_slice(),
+            )?;
+        }
+        // A changed member under the same original object request is refused.
+        driver.upload = selected.clone();
+        let mut changed = body.clone();
+        *changed.last_mut().ok_or(Error::Invalid)? ^= 1;
+        let prefixes = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
+        l::need(
+            driver
+                .upload_sender_objects(&changed, Some(prefixes))
+                .is_err(),
+        )?;
+        // A changed original time/term in domain1 is also refused before any
+        // new deposit; preserve the original bytes for the exact continuation.
+        let time = dir.join("set-time-1-1");
+        std::fs::rename(&time, dir.join("original-time")).map_err(|_| Error::StorageUnavailable)?;
+        l::write(&time, &101u64.to_be_bytes())?;
+        let prefixes = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
+        l::need(driver.upload_sender_objects(&body, Some(prefixes)).is_err())?;
+        std::fs::rename(&time, dir.join("changed-time"))
+            .and_then(|()| std::fs::rename(dir.join("original-time"), &time))
+            .map_err(|_| Error::StorageUnavailable)?;
+        for provider in providers {
+            provider.close()?;
+        }
+        l::need([counts(&roots[0], &clock)?, counts(&roots[1], &clock)?] == after)?;
+        let providers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        let service = &driver.sender.services[1];
+        let renewal = service
+            .funded
+            .iter()
+            .find(|cap| cap.fields().right == 3)
+            .ok_or(Error::Denied)?;
+        let original = a::Protected::verify_saved_body(
+            &signed[1],
+            &service.enrollment.pin,
+            &l::read(&dir.join("expected-1-1"), a::MAX_PROTECTED)?,
+            &driver.sender.m,
+        )?;
+        driver.sender.ten(
+            1,
+            4,
+            renewal,
+            l::random()?,
+            &a::renew_body(
+                original.fields().original_grant,
+                original.fields().original_request,
+                original.body_identity(&driver.sender.m),
+                original.fields().until + 80,
+            ),
+        )?;
+        for provider in providers {
+            provider.close()?;
+        }
+        let renewed = [counts(&roots[0], &clock)?, counts(&roots[1], &clock)?];
+        let providers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        for domain in 0..2 {
+            std::fs::rename(
+                dir.join(format!("protected-{domain}-1")),
+                dir.join(format!("before-renewal-{domain}")),
+            )
+            .map_err(|_| Error::StorageUnavailable)?;
+        }
+        driver.upload = selected;
+        let prefixes = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
+        l::need(driver.upload_sender_objects(&body, Some(prefixes)).is_err())?;
+        for provider in providers {
+            provider.close()?;
+        }
+        l::need([counts(&roots[0], &clock)?, counts(&roots[1], &clock)?] == renewed)?;
+        eprintln!(
+            "SENDER_UPLOAD_PREFLIGHT_COMPONENT=PASS domains=2 exact_lost_reply=true duplicate_charge=0 mismatches_refused=true renewed_refused=true"
+        );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "explicit fresh S19 owner-private component directory required"]
     fn committed_request_completeness_never_replaces_missing_or_conflicting_material() -> Result<()>
     {
         let parent =

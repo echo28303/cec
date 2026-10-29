@@ -316,9 +316,9 @@ fn pause_exchange(
         }
     }
 }
-// Call-local native upload plan, derived from the already authenticated whole-
-// archive preflight. It grants no admission authority and never survives a call.
-struct NativeProtectionPlan {
+// Call-local upload plan from an authenticated complete preflight. It grants
+// no admission authority and never survives a call.
+struct CheckedProtectionPlan {
     dir: PathBuf,
     domain: usize,
     batch: usize,
@@ -2407,8 +2407,9 @@ impl Coordinator {
         prefix: &c::VerifiedCatalogPrefix,
         proposed: &(p::Id, p::Id, Vec<u32>),
         members: &[a::Association],
-    ) -> Result<NativeProtectionPlan> {
-        let fields = self.protection_fields(dir, i, batch, slot, members)?;
+    ) -> Result<CheckedProtectionPlan> {
+        let plan = self.checked_protection_plan(dir, i, batch, slot, prefix, members)?;
+        let fields = &plan.fields;
         l::need(
             (fields.original_grant, fields.original_request) == (proposed.0, proposed.1)
                 && members.len() == proposed.2.len()
@@ -2438,6 +2439,18 @@ impl Coordinator {
                     },
             )?;
         }
+        Ok(plan)
+    }
+    fn checked_protection_plan(
+        &self,
+        dir: &Path,
+        i: usize,
+        batch: usize,
+        slot: usize,
+        prefix: &c::VerifiedCatalogPrefix,
+        members: &[a::Association],
+    ) -> Result<CheckedProtectionPlan> {
+        let fields = self.protection_fields(dir, i, batch, slot, members)?;
         let latest = prefix
             .retained_sets()
             .iter()
@@ -2446,7 +2459,7 @@ impl Coordinator {
                     && set.fields().original_request == fields.original_request
             })
             .cloned();
-        Ok(NativeProtectionPlan {
+        Ok(CheckedProtectionPlan {
             dir: dir.to_path_buf(),
             domain: i,
             batch,
@@ -2538,7 +2551,7 @@ impl Coordinator {
         batch: usize,
         slot: usize,
         members: &[a::Association],
-        plan: &NativeProtectionPlan,
+        plan: &CheckedProtectionPlan,
     ) -> Result<[u8; 64]> {
         self.protect_checked(dir, i, batch, slot, members, Some(plan))
     }
@@ -2549,7 +2562,7 @@ impl Coordinator {
         batch: usize,
         slot: usize,
         members: &[a::Association],
-        plan: Option<&NativeProtectionPlan>,
+        plan: Option<&CheckedProtectionPlan>,
     ) -> Result<[u8; 64]> {
         let fields = self.protection_fields(dir, i, batch, slot, members)?;
         if let Some(plan) = plan {
@@ -2581,21 +2594,15 @@ impl Coordinator {
         let verify_protection = |raw: &[u8]| -> Result<a::Protected> {
             if l::is_s28_path(&self.work) {
                 self.stable(&dir.join(format!("protected-response-{i}-{batch}")), raw)?;
-                let checked = a::Protected::verify_request_timing(
-                    raw,
-                    &service.enrollment.pin,
-                    &fields,
-                    self.now()?,
-                    &self.m,
-                )?;
+            }
+            let checked = self.verify_protection_fields(i, &fields, raw)?;
+            if l::is_s28_path(&self.work) {
                 self.stable(
                     &s17::current_local::expected_path(&self.work, dir, i, batch),
                     &checked.fields().expected_body(&service.enrollment.pin)?,
                 )?;
-                Ok(checked)
-            } else {
-                a::Protected::verify(raw, &service.enrollment.pin, &fields, &self.m)
             }
+            Ok(checked)
         };
         let receipt_path = dir.join(format!("protected-{i}-{batch}"));
         let response = if receipt_path.exists() {
@@ -2634,6 +2641,19 @@ impl Coordinator {
         verify_protection(&response)?;
         self.stable(&receipt_path, &response)?;
         Ok(reference)
+    }
+    fn verify_protection_fields(
+        &self,
+        i: usize,
+        fields: &a::ProtectedFields,
+        raw: &[u8],
+    ) -> Result<a::Protected> {
+        let pin = &self.services[i].enrollment.pin;
+        if l::is_s28_path(&self.work) {
+            a::Protected::verify_request_timing(raw, pin, fields, self.now()?, &self.m)
+        } else {
+            a::Protected::verify(raw, pin, fields, &self.m)
+        }
     }
     fn control(&mut self, dir: &Path, slot: u8, preimage: &[u8]) -> Result<PathBuf> {
         let plain = dir.join(format!("control-{slot}.plain"));

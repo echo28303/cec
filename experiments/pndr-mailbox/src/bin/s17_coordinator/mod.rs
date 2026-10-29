@@ -2216,6 +2216,155 @@ impl Driver {
     // acknowledges this phase and leaves fresh challenged evidence to op21.
     fn upload_objects(&mut self, body: &[u8]) -> Result<()> {
         let objects = parse_upload_objects(body, self.sender.pair.capacity)?;
+        self.upload_objects_inner(objects, None)
+    }
+    fn skip_upload_object(&self, scope: usize, bytes: &[u8], upload: &Upload) -> bool {
+        let digest = p::hash(bytes, &self.sender.m);
+        (self.delivery_command.is_some()
+            && upload
+                .members
+                .iter()
+                .any(|member| member.digest == digest && member.length as usize == bytes.len()))
+            || self.skip_upload.is_some_and(|(selected_scope, selected)| {
+                selected_scope as usize == scope && selected == digest
+            })
+            || scope == 1
+                && self
+                    .native_copies
+                    .iter()
+                    .any(|(_, existing)| existing == bytes)
+    }
+    fn upload_sender_objects(
+        &mut self,
+        body: &[u8],
+        catalogs: Option<[c::VerifiedCatalogPrefix; 2]>,
+    ) -> Result<()> {
+        let objects = parse_upload_objects(body, self.sender.pair.capacity)?;
+        let command = self.delivery_command.ok_or(Error::Denied)?;
+        l::need(self.active_route == Some([0; 32]) && command != [0; 32] && objects[0].is_empty())?;
+        let uploads = self.upload.as_ref().ok_or(Error::MissingObject)?;
+        let pending = (0..2).any(|domain| {
+            objects[1]
+                .values()
+                .any(|bytes| !self.skip_upload_object(1, bytes, &uploads[domain * 2 + 1]))
+        });
+        if !pending {
+            // The upload-only ACK grants no protection authority. Existing
+            // exact in-memory associations need no mutation or new plan.
+            return Ok(());
+        }
+        let catalogs = match catalogs {
+            Some(catalogs) => catalogs,
+            // A partial retry may already have a command snapshot. Fresh work
+            // still requires both current prefixes; no observation is cached.
+            None => [self.sender.catalog(0)?, self.sender.catalog(1)?],
+        };
+        let parent = self.sender.work.join("admitted-delivery");
+        self.sender.private_dir(&parent)?;
+        let dir = parent.join(hex_id(&command));
+        self.sender.private_dir(&dir)?;
+        let mut plans: [Vec<CheckedProtectionPlan>; 2] = std::array::from_fn(|_| Vec::new());
+        for domain in 0..2 {
+            let service = &self.sender.services[domain];
+            let prefix = &catalogs[domain];
+            let upload = &uploads[domain * 2 + 1];
+            l::need(
+                !prefix.objects().is_empty()
+                    && prefix
+                        .objects()
+                        .iter()
+                        .all(|receipt| receipt.fields().namespace == service.enrollment.namespace)
+                    && upload.members.iter().all(|member| {
+                        prefix
+                            .objects()
+                            .iter()
+                            .any(|receipt| a::Association::from_receipt(receipt) == *member)
+                    }),
+            )?;
+            let mut members = Vec::new();
+            let mut missing = 0;
+            for (ordinal, bytes) in &objects[1] {
+                if self.skip_upload_object(1, bytes, upload) {
+                    continue;
+                }
+                let request = self
+                    .sender
+                    .id(&dir.join(format!("request-{domain}-{ordinal:02}")))?;
+                let member = a::Association {
+                    object: request,
+                    request,
+                    length: u32::try_from(bytes.len()).map_err(|_| Error::Invalid)?,
+                    digest: p::hash(bytes, &self.sender.m),
+                    grant: service.puts[0].grant().id,
+                    generation: 1,
+                };
+                if let Some(receipt) = prefix
+                    .objects()
+                    .iter()
+                    .find(|receipt| receipt.fields().put_request == request)
+                {
+                    l::need(a::Association::from_receipt(receipt) == member)?;
+                } else {
+                    missing += 1;
+                }
+                if let Some(old) = upload.members.iter().find(|old| old.object == request) {
+                    l::need(old == &member)?;
+                } else {
+                    members.push(member);
+                }
+            }
+            let mut proposed = Vec::new();
+            for (offset, chunk) in members.chunks(8).enumerate() {
+                proposed.push(self.sender.proposed_set(
+                    &dir,
+                    domain,
+                    upload.receipts.len() + offset,
+                    0,
+                    chunk.iter().map(|member| member.length).collect(),
+                )?);
+            }
+            l::schedule_preflight_for_capacity(
+                prefix,
+                &proposed,
+                missing,
+                self.sender.pair.capacity,
+            )?;
+            for (offset, chunk) in members.chunks(8).enumerate() {
+                let batch = upload.receipts.len() + offset;
+                let plan = self
+                    .sender
+                    .checked_protection_plan(&dir, domain, batch, 0, prefix, chunk)?;
+                l::need(
+                    (plan.fields.original_grant, plan.fields.original_request)
+                        == (proposed[offset].0, proposed[offset].1),
+                )?;
+                self.sender.stable(
+                    &dir.join(format!("expected-{domain}-{batch}")),
+                    &plan.fields.expected_body(&service.enrollment.pin)?,
+                )?;
+                let receipt = dir.join(format!("protected-{domain}-{batch}"));
+                if receipt.exists() {
+                    self.sender.verify_protection_fields(
+                        domain,
+                        &plan.fields,
+                        &l::read(&receipt, a::MAX_PROTECTED)?,
+                    )?;
+                } else if let Some(latest) = &plan.latest {
+                    self.sender
+                        .verify_protection_fields(domain, &plan.fields, latest.bytes())?;
+                }
+                plans[domain].push(plan);
+            }
+        }
+        // Both complete projections and exact term/member checks finish before
+        // the first new reserve. Provider admission and post-write audit stay fresh.
+        self.upload_objects_inner(objects, Some(plans))
+    }
+    fn upload_objects_inner(
+        &mut self,
+        objects: [std::collections::BTreeMap<usize, Vec<u8>>; 2],
+        plans: Option<[Vec<CheckedProtectionPlan>; 2]>,
+    ) -> Result<()> {
         let sender_only = self.active_route == Some([0; 32]);
         l::need(!sender_only || objects[0].is_empty())?;
         if self.upload.is_none() {
@@ -2256,25 +2405,7 @@ impl Driver {
                     // A command snapshot may reuse its exact pre-enrolled key or
                     // already retained frame. Physical aliases outside this
                     // authenticated snapshot remain separately checked.
-                    if self.delivery_command.is_some()
-                        && upload.members.iter().any(|member| {
-                            member.digest == p::hash(bytes, &self.sender.m)
-                                && member.length as usize == bytes.len()
-                        })
-                    {
-                        continue;
-                    }
-                    if self.skip_upload.is_some_and(|(selected_scope, digest)| {
-                        selected_scope as usize == scope && p::hash(bytes, &self.sender.m) == digest
-                    }) {
-                        continue;
-                    }
-                    if scope == 1
-                        && self
-                            .native_copies
-                            .iter()
-                            .any(|(_, existing)| existing == bytes)
-                    {
+                    if self.skip_upload_object(scope, bytes, &upload) {
                         continue;
                     }
                     let member = if scope == 0 {
@@ -2294,6 +2425,13 @@ impl Driver {
                     let batch = upload.receipts.len();
                     let reference = if scope == 0 {
                         self.recipient.protect(&dir, domain, batch, chunk)?
+                    } else if let Some(plans) = &plans {
+                        let plan = plans[domain]
+                            .iter()
+                            .find(|plan| plan.batch == batch)
+                            .ok_or(Error::Denied)?;
+                        self.sender
+                            .protect_preflighted(&dir, domain, batch, 0, chunk, plan)?
                     } else {
                         self.sender.protect(&dir, domain, batch, 0, chunk)?
                     };
