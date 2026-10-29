@@ -136,7 +136,9 @@ pub(in super::super) fn expected_path(
 
 pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
     l::current_local_root(sender).is_some_and(|root| {
-        if l::is_current_local_owner_root(&root) && multi_routes::route_work(sender, recipient, &root) {
+        if l::is_current_local_owner_root(&root)
+            && multi_routes::route_work(sender, recipient, &root)
+        {
             return true;
         }
         ["p", "q", "r"].iter().any(|name| {
@@ -243,28 +245,39 @@ struct Owner {
     receive: PathBuf,
     change: PathBuf,
 }
-// These are independently retained ORIGINAL public identities of the one I5
-// fixture. They select its original context, never a dynamic history or balance.
-const I5_GENESIS_SHA: &str = "b96bd38ad9db2bb69eb9683db514e59125a397a87673234356de66ad5539a816";
-const I5_PERMIT_SHA: &str = "29b3b325f3a3e9cb7ab16d7196976375cd52e9a51388fc6b43b37c3c39311735";
-const I5_HISTORY_TRUST_SHA: &str =
-    "48d36fd94e9032169c6b1854d4d4d3ea24560c9f9c7dc1fc458ddab3403e4596";
-const I5_SETUP_BINDING_SHA: &str =
-    "491f4980da97ce9aa434d32fc89dd3a7beea9a070c4fb93a428f8cf0e3040522";
-
+fn i5_original_expected_pins(original: &[u8]) -> Result<[p::Id; 4]> {
+    let mut reader = l::Cursor::new(original);
+    reader.tag(b"CEC-DPOS-I5-ORIGINAL-PUBLIC-BINDINGS-v1\0")?;
+    let genesis: p::Id = reader.array()?;
+    let permit: p::Id = reader.array()?;
+    let trust: p::Id = reader.array()?;
+    let setup: p::Id = reader.array()?;
+    reader.end()?;
+    l::need(
+        [genesis, permit, trust, setup]
+            .iter()
+            .all(|id| *id != [0; 32]),
+    )?;
+    Ok([genesis, permit, trust, setup])
+}
 fn i5_original_public_pins(root: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     l::need(l::is_dpos_i5_root(root))?;
+    // Normal admitted setup retains these independent ORIGINAL expectations
+    // before the first r kit export and loss. Neither imported kit bytes nor an
+    // RPC/path/flag may create or replace this expected-identity file.
+    let original = l::read(&root.join("original-public-bindings"), 256)?;
+    let [genesis, permit, trust, setup] = i5_original_expected_pins(&original)?;
     for (path, limit, expected) in [
         (
             root.join("native/engine-genesis.json"),
             32 * 1024 * 1024,
-            I5_GENESIS_SHA,
+            genesis,
         ),
         (
             root.join("native/pndr-local-authorization.json"),
             262144,
-            I5_PERMIT_SHA,
+            permit,
         ),
     ] {
         l::inside(&path)?;
@@ -276,17 +289,17 @@ fn i5_original_public_pins(root: &Path) -> Result<()> {
                 && metadata.mode() & 0o777 == 0o400
                 && metadata.len() <= limit,
         )?;
-        l::need(hex_id(&immutable_executable_hash(&path)?) == expected)?;
+        l::need(immutable_executable_hash(&path)? == expected)?;
     }
     for (path, limit, expected) in [
         (
             root.join("recovery/r/original-inputs/history-trust"),
             262144,
-            I5_HISTORY_TRUST_SHA,
+            trust,
         ),
-        (root.join("provider-setup-inputs"), 32, I5_SETUP_BINDING_SHA),
+        (root.join("provider-setup-inputs"), 32, setup),
     ] {
-        l::need(hex_id(&p::hash(&l::read(&path, limit)?, &Metrics::default())) == expected)?;
+        l::need(p::hash(&l::read(&path, limit)?, &Metrics::default()) == expected)?;
     }
     Ok(())
 }
@@ -1973,6 +1986,30 @@ fn run_at(raw: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn i5_original_expected_public_pins_require_exact_pre_loss_contract() {
+        let mut raw = b"CEC-DPOS-I5-ORIGINAL-PUBLIC-BINDINGS-v1\0".to_vec();
+        for n in 1..=4 {
+            raw.extend([n; 32]);
+        }
+        assert_eq!(
+            i5_original_expected_pins(&raw).unwrap(),
+            [[1; 32], [2; 32], [3; 32], [4; 32]]
+        );
+        for size in [0, 1, raw.len() - 1] {
+            assert!(i5_original_expected_pins(&raw[..size]).is_err());
+        }
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert!(i5_original_expected_pins(&extra).is_err());
+        let mut zero = raw.clone();
+        let end = zero.len();
+        zero[end - 32..].fill(0);
+        assert!(i5_original_expected_pins(&zero).is_err());
+        let mut foreign = raw;
+        foreign[0] ^= 1;
+        assert!(i5_original_expected_pins(&foreign).is_err());
+    }
+    #[test]
     #[ignore = "requires the retained independently authenticated original I5 kit"]
     fn i5_original_imports_preserve_setup_binding_without_old_owner_reads() -> Result<()> {
         let root = Path::new(l::PRIVATE_DPOS_I5);
@@ -2123,7 +2160,10 @@ mod tests {
         for owner in ["p", "q", "r"] {
             assert!(j5(&i5.join(owner).join("send")));
             assert!(!j6(&i5.join(owner).join("send")));
-            assert!(upload_only(&i5.join(owner).join("send"), &i5.join(owner).join("recv")));
+            assert!(upload_only(
+                &i5.join(owner).join("send"),
+                &i5.join(owner).join("recv")
+            ));
         }
         assert!(!l::is_current_nam_root(i5));
         assert!(!l::is_s28_path(&i5.parent().unwrap().join("run-02/p/send")));

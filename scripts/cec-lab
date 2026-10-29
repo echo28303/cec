@@ -81,8 +81,8 @@ GUARD_CANDIDATE_SHA256 = "92595a1d36b1e1ac0b01a0eea623b088279f3d5819fcb1a43523fd
 GUARD_BINARY_SHA256 = "65cce87bc5ab05342286978f8ad47b27ecfc7d0f33a1ec60bd79a35912e541b2"
 # Assigned only after the parent builder's bounded independent PoP review.
 # A missing pin refuses before identities; runtime files cannot appoint one.
-DPOS_I5_GUARD_CANDIDATE_SHA256 = "e986b4867382e1c5f9ec7193c7d2848995f94b89f3e5f7168829af299417efba"
-DPOS_I5_GUARD_BINARY_SHA256 = "d94236b3cd3c7bf474c59fdbbb70e50a6860a6907a2352648f4a587796bf08a9"
+DPOS_I5_GUARD_CANDIDATE_SHA256 = "87a25ecadbc03c767a9ab7ac4e39cb89e3c67eb96ddfe50ed97dfb00b77bf959"
+DPOS_I5_GUARD_BINARY_SHA256 = "9b33a1e61a2c7231083f088e6adee829f5463c9b2689b22d48e0d50400f012b2"
 GUARD_ORIGINAL_LOCK_SHA256 = "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097"
 GUARD_ORIGINAL_BINARY_SHA256 = "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c"
 GUARD_UPSTREAM_COMMIT = "94d77f9f51a72e2b7d832798859f6222f08028f8"
@@ -1043,7 +1043,7 @@ class Run:
         for relative, expected in self.manifest["immutable_files_sha256"].items():
             require(digest(immutable_file(self.path, relative)) == expected, "IMMUTABLE_ARTIFACT_CHANGED")
         self._dpos_i5 = type(read_json(immutable_file(self.path, "normalized-plan.json")).get("dpos_i5")) is dict
-        require(not self._dpos_i5 or self.path == ROOT / ".local/CEC-DPoS/S04-I5/run-01/native", "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
+        require(not self._dpos_i5 or self.path == ROOT / ".local/CEC-DPoS/S04-I5/run-r1-01/native", "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
         self.require_network_identity()
         require(self.manifest.get("native_signing_guard_version") == 1,
                 "NATIVE_SIGNING_GUARD_REQUIRED")

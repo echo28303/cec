@@ -55,6 +55,24 @@ class PlanTests(unittest.TestCase):
         finally:
             driver.ROOT = previous
 
+    def test_r1_consumed_allowance_refuses_before_artifact_access(self):
+        previous_root, previous_consumed = driver.ROOT, driver.R1_CONSUMED
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                driver.ROOT = root/'absent-fresh-fixture'
+                driver.R1_CONSUMED = root/'consumed'
+                driver.R1_CONSUMED.write_text('{}')
+                with self.assertRaisesRegex(driver.Refused, 'ONE_R1_FIXTURE_ALLOWANCE_ALREADY_CONSUMED'):
+                    driver.preflight('irrelevant')
+        finally:
+            driver.ROOT, driver.R1_CONSUMED = previous_root, previous_consumed
+
+    def test_r1_has_one_distinct_exact_root(self):
+        self.assertEqual(driver.ROOT.name, 'run-r1-01')
+        self.assertEqual(driver.ROOT.parent, driver.CHECKOUT/'.local/CEC-DPoS/S04-I5')
+        self.assertEqual(driver.journey_plan()['native']['maximum_height'], 4096)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -173,10 +173,11 @@ struct ReplayRecord {
     closure: Hash,
     public_kind: u8,
     block_evidence_descriptor: Vec<u8>,
+    public_history: Hash,
 }
 impl ReplayRecord {
     fn validate(&self) -> Result<()> {
-        if self.version != 4
+        if self.version != 5
             || self.current_powers.is_empty()
             || self.current_powers.len() > 1024
             || self.current_powers.len() != self.next_powers.len()
@@ -202,7 +203,8 @@ impl ReplayRecord {
             || self.block_evidence_descriptor.len() > MAX_HEAD
             || (self.public_kind == 2
                 && (self.block_evidence_descriptor.is_empty()
-                    || self.closure != self.paged_descriptor_sha))
+                    || self.closure != self.paged_descriptor_sha
+                    || self.public_history == [0; 32]))
             || self.state_roots.len() != namespaces().len()
             || self
                 .state_roots
@@ -289,6 +291,39 @@ pub fn validate_archived_replay_record(
         return Err(Error::Codec);
     }
     Ok(record.closure)
+}
+
+/// Bind a complete typed source inventory to the exact archived public record.
+/// Successful DATA validation grants neither replay nor financial authority.
+pub fn validate_archived_public_history(
+    raw: &[u8],
+    manifest: &[u8],
+    context: &Context,
+    wallet: Hash,
+) -> Result<crate::recovery_history::Manifest> {
+    let record: ReplayRecord = decode(raw, MAX_RECORD)?;
+    record.validate()?;
+    if record.context != *context || record.wallet != wallet || record.public_kind != 2 {
+        return Err(Error::Foreign);
+    }
+    checked_history_manifest(&record, manifest)
+}
+fn checked_history_manifest(
+    record: &ReplayRecord,
+    bytes: &[u8],
+) -> Result<crate::recovery_history::Manifest> {
+    if hash(bytes) != record.public_history {
+        return Err(Error::Corrupt);
+    }
+    let manifest = crate::recovery_history::Manifest::decode(bytes)?;
+    if manifest.context != record.context
+        || manifest.engine_genesis != record.engine_genesis_sha
+        || manifest.height != record.height
+        || manifest.evidence != record.block_evidence_descriptor
+    {
+        return Err(Error::Foreign);
+    }
+    Ok(manifest)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,6 +497,7 @@ pub(crate) struct ProtectedReplayData {
     pub(crate) paged_descriptor: Vec<u8>,
     pub(crate) paged_descriptor_sha: Hash,
     pub(crate) block_evidence_descriptor: Vec<u8>,
+    pub(crate) public_history: Hash,
     pub(crate) state_roots: Vec<(String, Hash, u64)>,
 }
 
@@ -1096,9 +1132,8 @@ impl OpenedJointHead {
         self.check_current()?;
         Ok(self.selected_bytes.clone())
     }
-    /// Only the selected finite metadata objects, never a lifetime closure list.
-    /// Ciphertext ancestry is streamed by WalletStore; public page descendants
-    /// remain separately hash-authenticated cache data. No identity is exported.
+    /// Selected metadata, including the bounded public-source manifest.
+    /// Ciphertext ancestry and typed public sources are streamed separately.
     pub fn selected_backup_objects(&self) -> Result<Vec<(Hash, Vec<u8>)>> {
         self.check_current()?;
         let (head, record) = match &self.selected {
@@ -1115,18 +1150,61 @@ impl OpenedJointHead {
         } else {
             MAX_CLOSURE
         };
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(4);
         for (id, limit) in [
             (head.private_closure, private_limit),
             (head.public_record, MAX_RECORD),
             (record.closure, public_limit),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            (record.public_kind == 2)
+                .then_some((record.public_history, crate::recovery_history::MANIFEST_CAP)),
+        ) {
             if !out.iter().any(|(seen, _)| *seen == id) {
                 out.push((id, self.read_object(id, limit)?));
             }
         }
         self.check_current()?;
         Ok(out)
+    }
+    pub fn public_history_inventory(&self) -> Result<crate::recovery_history::Manifest> {
+        self.check_current()?;
+        let record = match &self.selected {
+            Selected::Joint(_, record) if record.public_kind == 2 => record,
+            _ => return Err(Error::InitializationRequired),
+        };
+        let bytes =
+            self.read_object(record.public_history, crate::recovery_history::MANIFEST_CAP)?;
+        let manifest = checked_history_manifest(record, &bytes)?;
+        self.check_current()?;
+        Ok(manifest)
+    }
+    pub(crate) fn materialize_public_history(
+        &self,
+        destination: &Path,
+        cancel: &Arc<AtomicBool>,
+        deadline: std::time::Instant,
+        publication: Option<cec_ledger::page_store::PublicationBudget>,
+    ) -> Result<()> {
+        let manifest = self.public_history_inventory()?;
+        crate::recovery_history::materialize(
+            &manifest,
+            destination,
+            cancel,
+            deadline,
+            publication,
+            |item| {
+                self.check_current()?;
+                let bytes = self.read_object(
+                    item.sha256,
+                    usize::try_from(item.kind.limit()).map_err(|_| Error::Limit)?,
+                )?;
+                item.verify(&bytes)?;
+                Ok(bytes)
+            },
+        )?;
+        self.check_current()
     }
     /// Read a finite historical private backup selection from the independent
     /// retained keyring anchor under this actual sole writer lease. This is DATA
@@ -1184,11 +1262,15 @@ impl OpenedJointHead {
         if descriptor != record.paged_descriptor {
             return Err(Error::Corrupt);
         }
-        let mut objects = Vec::with_capacity(3);
+        let history_bytes =
+            self.read_object(record.public_history, crate::recovery_history::MANIFEST_CAP)?;
+        checked_history_manifest(&record, &history_bytes)?;
+        let mut objects = Vec::with_capacity(4);
         for item in [
             (head.private_closure, private_bytes),
             (head.public_record, public_bytes),
             (record.closure, descriptor),
+            (record.public_history, history_bytes),
         ] {
             if !objects.iter().any(|(id, _)| *id == item.0) {
                 objects.push(item);
@@ -1243,6 +1325,7 @@ impl OpenedJointHead {
             paged_descriptor: r.paged_descriptor.clone(),
             paged_descriptor_sha: r.paged_descriptor_sha,
             block_evidence_descriptor: r.block_evidence_descriptor.clone(),
+            public_history: r.public_history,
             state_roots: r
                 .state_roots
                 .iter()
@@ -1544,6 +1627,31 @@ impl OpenedJointHead {
         if prefix.height() != descriptor.height() || evidence.count() != prefix.height() {
             return Err(Error::Corrupt);
         }
+        let mut history_objects = if completed.source_height() == 0 {
+            Vec::new()
+        } else {
+            let retained = self.public_history_inventory()?;
+            if retained.height != completed.source_height() {
+                return Err(Error::Corrupt);
+            }
+            retained.objects
+        };
+        for (item, path) in completed.history_sources() {
+            let bytes = crate::recovery_history::read_source(path, item.kind.limit())?;
+            item.verify(&bytes)?;
+            if self.publish(&bytes)? != item.sha256 {
+                return Err(Error::Corrupt);
+            }
+            history_objects.push(item.clone());
+        }
+        let history = crate::recovery_history::Manifest {
+            context: context.clone(),
+            engine_genesis: prefix.engine_genesis_sha().map_err(|_| Error::Corrupt)?,
+            height: prefix.height(),
+            evidence: evidence_bytes.clone(),
+            objects: history_objects,
+        };
+        let public_history = self.publish(&history.encode()?)?;
         let mut roots = vec![StateRoot {
             namespace: "commitment_tree".into(),
             root: descriptor.root(),
@@ -1570,7 +1678,7 @@ impl OpenedJointHead {
             count: evidence.count(),
         });
         let record = ReplayRecord {
-            version: 4,
+            version: 5,
             context,
             wallet: self.expected_wallet,
             height: prefix.height(),
@@ -1598,6 +1706,7 @@ impl OpenedJointHead {
             state_roots: roots,
             public_kind: 2,
             block_evidence_descriptor: evidence_bytes,
+            public_history,
         };
         record.validate()?;
         Ok(ReplayCandidate {
@@ -2053,7 +2162,7 @@ impl OpenedJointHead {
             archive_digest: [0; 32],
             archive_length: 0,
         };
-        let mut metadata = Vec::with_capacity(3);
+        let mut metadata = Vec::with_capacity(4);
         let private_limit = if head.private_kind == 2 {
             MAX_HEAD
         } else {
@@ -2068,7 +2177,12 @@ impl OpenedJointHead {
             (head.private_closure, private_limit),
             (head.public_record, MAX_RECORD),
             (record.closure, public_limit),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            (record.public_kind == 2)
+                .then_some((record.public_history, crate::recovery_history::MANIFEST_CAP)),
+        ) {
             if !metadata.iter().any(|(seen, _)| *seen == id) {
                 metadata.push((id, self.read_object(id, limit)?));
             }
@@ -2418,7 +2532,7 @@ fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Sel
     }
     // Record loaded and validated from its exact immutable hash by open().
     let placeholder = ReplayRecord {
-        version: 4,
+        version: 5,
         context: context.clone(),
         wallet,
         height: 0,
@@ -2446,6 +2560,7 @@ fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Sel
         closure: [0; 32],
         public_kind: 1,
         block_evidence_descriptor: Vec::new(),
+        public_history: [0; 32],
     };
     Ok(Selected::Joint(head, placeholder))
 }
@@ -2854,7 +2969,7 @@ mod tests {
         let objects = vec![format!("fixture-only-public-state-{height}").into_bytes()];
         let closure = closure(opened, &objects);
         let record = ReplayRecord {
-            version: 4,
+            version: 5,
             context: opened.expected_context.clone(),
             wallet: opened.expected_wallet,
             height,
@@ -2889,6 +3004,7 @@ mod tests {
             closure: hash(&canonical(&closure, MAX_CLOSURE).unwrap()),
             public_kind: 1,
             block_evidence_descriptor: Vec::new(),
+            public_history: [0; 32],
         };
         ReplayCandidate {
             selected_hash: opened.selected_hash,
@@ -3602,7 +3718,7 @@ mod tests {
             "context":{"network":hex::encode(record.context.network),"config":hex::encode(record.context.config),"profile":hex::encode(record.context.profile)},
             "genesis":hex::encode(record.context.genesis),"height":3,"root":hex::encode(tree_root),
             "tree_size":0,"history":hex::encode([0;32]),"state_hash":hex::encode(record.app_hash),
-            "issued":"0","fees":"0","fee_digest":hex::encode(cec_ledger::empty_fee_digest()),"spent_count":0,"applied_count":0,"root_count":4,
+            "issued":cec_nam::supply::GENESIS_CEC.to_string(),"fees":"0","fee_digest":hex::encode(cec_ledger::empty_fee_digest()),"spent_count":0,"applied_count":0,"root_count":4,
             "ordinary_outcomes":0,"sealed_count":0,"seal_count":0,"control_count":0,"genesis_leaves":0,
             "recovery_digest":hex::encode(record.recovery_global_digest),"tree":hex::encode(tree.encode()),"indexes":indexes,
             "block_context":{"height":3,"time":null,"engine_hash":record.native_block_hash}
@@ -3610,6 +3726,35 @@ mod tests {
         record.paged_descriptor_sha = hash(&record.paged_descriptor);
         record.public_kind = 2;
         record.closure = record.paged_descriptor_sha;
+        let mut sources = Vec::new();
+        for height in 1..=record.height {
+            for kind in [
+                crate::recovery_history::Kind::Block,
+                crate::recovery_history::Kind::Commit,
+            ] {
+                let bytes =
+                    format!("synthetic-structural-source-{}-{height}", kind as u8).into_bytes();
+                sources.push(crate::recovery_history::Object {
+                    kind,
+                    height,
+                    length: bytes.len() as u64,
+                    sha256: opened.publish(&bytes).unwrap(),
+                });
+            }
+        }
+        record.public_history = opened
+            .publish(
+                &crate::recovery_history::Manifest {
+                    context: record.context.clone(),
+                    engine_genesis: record.engine_genesis_sha,
+                    height: record.height,
+                    evidence: record.block_evidence_descriptor.clone(),
+                    objects: sources,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
         record.validate().unwrap();
         opened.publish(&record.paged_descriptor).unwrap();
         let public_record = opened
@@ -3693,13 +3838,68 @@ mod tests {
         );
     }
     #[test]
+    fn public_history_manifest_binds_exact_record_context_height_and_root() {
+        let fixture = Fixture::new();
+        let opened = initialized_rooted_backup_fixture(&fixture);
+        let record = match &opened.selected {
+            Selected::Joint(_, r) => r.clone(),
+            _ => unreachable!(),
+        };
+        let bytes = opened
+            .read_object(record.public_history, crate::recovery_history::MANIFEST_CAP)
+            .unwrap();
+        let manifest = checked_history_manifest(&record, &bytes).unwrap();
+        assert_eq!(manifest.height, record.height);
+        assert_eq!(manifest.objects.len(), 2 * record.height as usize);
+        let denied = fixture.root.join("explicit-materialization-budget-denied");
+        let budget: cec_ledger::page_store::PublicationBudget = Arc::new(|_, _| Err(()));
+        assert_eq!(
+            opened.materialize_public_history(
+                &denied,
+                &Arc::new(AtomicBool::new(false)),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                Some(budget)
+            ),
+            Err(Error::Limit)
+        );
+        assert!(fs::read_dir(&denied).unwrap().next().is_none());
+        let raw = canonical(&record, MAX_RECORD).unwrap();
+        assert!(
+            validate_archived_public_history(&raw, &bytes, &record.context, record.wallet).is_ok()
+        );
+        assert!(validate_archived_public_history(&raw, &bytes, &record.context, [99; 32]).is_err());
+        let mut altered = bytes.clone();
+        let last = altered.len() - 1;
+        altered[last] ^= 1;
+        assert!(checked_history_manifest(&record, &altered).is_err());
+        let mut foreign = manifest.clone();
+        foreign.context.network[0] ^= 1;
+        let foreign = foreign.encode().unwrap();
+        let mut rebound = record.clone();
+        rebound.public_history = hash(&foreign);
+        assert_eq!(
+            checked_history_manifest(&rebound, &foreign),
+            Err(Error::Foreign)
+        );
+        let mut old = record;
+        old.version = 4;
+        assert!(
+            validate_archived_replay_record(
+                &canonical(&old, MAX_RECORD).unwrap(),
+                &old.context,
+                old.wallet
+            )
+            .is_err()
+        );
+    }
+    #[test]
     fn retained_backup_is_exact_old_generation_without_refresh_or_ancestry_scan() {
         let fixture = Fixture::new();
         let mut opened = initialized_rooted_backup_fixture(&fixture);
         let original_sha = opened.selection_hash().unwrap();
         let original = opened.retained_private_backup(original_sha).unwrap();
         assert_eq!(original.1.generation, 1);
-        assert_eq!(original.2.len(), 3);
+        assert_eq!(original.2.len(), 4);
         let next = rooted(&mut opened, b"later-private-generation", 2);
         opened.commit_private(next).unwrap();
         let current = opened.selection_hash().unwrap();
@@ -3708,7 +3908,7 @@ mod tests {
         let after = opened.work();
         assert_eq!(historical, original);
         assert_eq!(after.head_reads - before.head_reads, 3);
-        assert_eq!(after.object_reads - before.object_reads, 3);
+        assert_eq!(after.object_reads - before.object_reads, 4);
         assert_eq!(after.head_writes, before.head_writes);
         assert_eq!(after.object_writes, before.object_writes);
         assert_eq!(opened.selection_hash().unwrap(), current);

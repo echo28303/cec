@@ -58,6 +58,39 @@ file contract selects native Comet Result or RPC files and whose records bind
 exact lengths/hashes plus mandatory committed replay metadata. That manifest
 version is distinct from the paged ledger descriptor version below.
 
+## Protected public replay sources
+
+The current protected Joint replay record is version 5. Its `public_history`
+hash selects `CEC-PUBLIC-REPLAY-SOURCES-v1`, a bounded binary manifest binding
+the original network/config/profile/genesis, engine-genesis hash, selected height
+and exact evidence-root descriptor. Its ordered source set contains block and
+commit bytes for every height 1..H, plus validators-(h+1) at each native validator
+transition. Native verification reads a frozen source snapshot before the record
+is constructed. Immutable prefix objects are reused by hash.
+
+`CEC-WALLET-JOINT-EXPORT-v3` carries four metadata objects, explicit typed public
+source frames, and the existing encrypted private ancestry. Every source frame
+must match its manifest type/height/length/hash and order. Missing, extra,
+truncated, substituted or unsupported input refuses. Record v4 and export v2
+have no conversion or fallback. The original software-kit container is unchanged:
+it authenticates enrollment/factors/bootstrap trust, while its services supply
+the current complete archive. Retained old kits and archives are not upgraded.
+
+Current source bounds are 48 MiB/block, 4 MiB/commit, 1 MiB/validator, 1 MiB
+manifest, at most 3*4096 source references, and 64 MiB total source bytes. The
+profile's existing lower native-height, archive, ciphertext, object-count and
+provider quotas still apply; public source frames count toward export marks and
+total archive bytes. Required objects remain reachable from every retained
+protected record; this change adds no pruning or still-required-object cleanup.
+
+Clean recovery retrieves these original objects through the protected archive
+and materializes a fresh prefix directory. The unchanged native verifier and
+CEC evaluator reconstruct evidence pages and must match the original protected
+root; no duplicate derived-page archive is needed. A later equivalent signed
+RPC presentation cannot replace byte-hashed originals. Hashes and provider DATA
+do not replace signatures, historical powers, context/private audit, currentness,
+anti-rewind or FENCE. An incomplete publication cannot select a protected head.
+
 ## Paged payment state
 
 Each payment row uses only CECPAY03. Its 66-byte header contains the 8-byte

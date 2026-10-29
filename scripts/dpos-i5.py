@@ -23,7 +23,9 @@ from datetime import datetime
 import sys
 
 CHECKOUT = Path(__file__).resolve().parents[1]
-ROOT = CHECKOUT / '.local/CEC-DPoS/S04-I5/run-01'
+ROOT = CHECKOUT / '.local/CEC-DPoS/S04-I5/run-r1-01'
+R1_GATE = CHECKOUT / '.local/dpos-i5-r1-reviewed.json'
+R1_CONSUMED = CHECKOUT / '.local/dpos-i5-r1-fixture-consumed.json'
 CANONICAL_CHECKOUT = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source')
 RUNTIME_ROLES = frozenset(('engine', 'helper', 'engine_guard', 'generator', 'node',
                            'wallet', 'driver', 'artifact_helper'))
@@ -195,6 +197,9 @@ def preflight(runtime_build, *, scale=60):
          'EXACT_RETAINED_CHECKOUT_REQUIRED')
     plan = journey_plan(scale)
     need(not os.path.lexists(ROOT), 'ONE_FRESH_JOURNEY_ROOT_REQUIRED')
+    need(not os.path.lexists(R1_CONSUMED), 'ONE_R1_FIXTURE_ALLOWANCE_ALREADY_CONSUMED')
+    need(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=CHECKOUT),
+         'R1_CLEAN_COMMITTED_SOURCE_REQUIRED')
     artifacts = artifact_module()
     store = artifacts.Store(create=False)
     expected_store = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store')
@@ -476,6 +481,9 @@ class Journey:
         # Preserve the original device data at an unpassed cold location. Restore
         # receives only its saved kit/card and the authenticated service/history
         # endpoints; its old wallet, keyring and public view are unavailable.
+        inventory, _ = self.phase('inventory', height=self.height())
+        need(inventory['boundary'] == 'before-loss' and inventory['source_objects'] >= 2*inventory['height']
+             and inventory['source_bytes'] <= inventory['source_bytes_cap'], 'COMPLETE_ORIGINAL_PUBLIC_SOURCES_BEFORE_LOSS')
         terminal = []
         for folder in sorted((ROOT/'captures').iterdir()):
             if not re.fullmatch(r'\d+-(owner|claim)-.+', folder.name):
@@ -491,21 +499,28 @@ class Journey:
             except FileNotFoundError:
                 pass
             terminal.append({'capture': folder.name, 'exit_code': result['exit_code']})
-        need(terminal and terminal[-1]['capture'].endswith('-claim-submit')
-             and terminal[-1]['exit_code'] == 0, 'ORIGINAL_REQUEST_SUBMIT_TERMINAL')
+        need(len(terminal) >= 2 and terminal[-2]['capture'].endswith('-claim-submit')
+             and terminal[-1]['capture'].endswith('-owner-inventory')
+             and terminal[-2]['exit_code'] == terminal[-1]['exit_code'] == 0, 'ORIGINAL_REQUEST_SUBMIT_TERMINAL')
         cold = ROOT/'offline-owner'
         private_dir(cold)
-        private_dir(cold/'r')
+        need(not os.path.lexists(cold/'r'), 'ABSENT_ORIGINAL_OWNER_RETENTION')
         records = []
         for name in ('wallet', 'keyring', 'public-pages'):
-            source, retained = ROOT/'w/r'/name, cold/'r'/name
+            source = ROOT/'w/r'/name
             info = source.lstat()
             need(stat.S_ISDIR(info.st_mode) and not source.is_symlink()
-                 and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
-                 and not os.path.lexists(retained), 'EXACT_INACTIVE_ORIGINAL_OWNER')
-            os.rename(source, retained)
+                 and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
+                 'EXACT_INACTIVE_ORIGINAL_OWNER')
             records.append({'name': name, 'device': info.st_dev, 'inode': info.st_ino})
-        for parent in (ROOT/'w/r', cold/'r'):
+        # One inode-preserving move also makes every original setup secret and
+        # recovery credential unavailable. No lost-device path reaches restore.
+        os.rename(ROOT/'w/r', cold/'r')
+        for row in records:
+            info = (cold/'r'/row['name']).lstat()
+            need((info.st_dev, info.st_ino) == (row['device'], row['inode']),
+                 'EXACT_RETAINED_ORIGINAL_OWNER_INODE')
+        for parent in (ROOT/'w', cold):
             fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
@@ -892,6 +907,20 @@ def execute(args):
     need(set(workers['roles']) == worker_roles, 'EXACT_CURRENT_WORKER_ROLE_SET')
     lab = load_lab()
     lab.reference_guard_candidate(args.engine_guard_candidate, dpos_i5=True)
+    gate = read_json(R1_GATE)
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=CHECKOUT, text=True).strip()
+    need(gate.get('schema') == 'cec-dpos-i5-r1-reviewed-v1'
+         and gate.get('review') == 'PASS' and gate.get('focused_checks') == 'PASS'
+         and gate.get('source_revision') == revision
+         and gate.get('runtime_build') == result['runtime_build']
+         and gate.get('worker_build') == worker_id
+         and gate.get('fixture_root') == str(ROOT), 'R1_FOCUSED_REVIEW_AND_ARTIFACT_GATE')
+    need(all(build.get('provenance', {}).get('source_revision') == revision
+             and build['provenance'].get('source_dirty') is False
+             for build in (runtime, workers)), 'R1_COHERENT_CLEAN_BUILD_SOURCE')
+    save(R1_CONSUMED, {'schema': 'cec-dpos-i5-r1-fixture-consumed-v1',
+                      'source_revision': revision, 'review_gate_sha256': retained_sha(R1_GATE),
+                      'fixture_root': str(ROOT), 'unix_seconds': int(time.time())})
     # Complete all known configuration/artifact checks before this one fresh
     # identity boundary. A retained root is never automatically retried.
     ancestor = CHECKOUT/'.local'
@@ -2259,6 +2288,7 @@ def main():
     if args.action == 'plan':
         result = journey_plan(args.window_scale_seconds)
     else:
+        need(args.action in ('run', 'preflight'), 'R1_OLD_CONTINUATIONS_DISABLED')
         need(args.artifact_build is not None, 'EXACT_ARTIFACT_BUILD_REQUIRED')
         if args.action == 'run':
             result = execute(args)

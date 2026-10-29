@@ -65,6 +65,22 @@ verified native history in a clean environment. It does not copy the original
 working wallet or a runner's claim openings. Missing protected data or
 unverified history must refuse realization/redemption.
 
+R1 protects the exact original public source graph under replay record v5 and
+Joint export v3. Each selected H retains original blocks/commits 1..H and every
+required transition-validator export, bound to the original context and evidence
+root. Clean restore reconstructs the evidence pages with the existing verifier;
+equivalent signed RPC contents are insufficient to replace original raw bytes.
+Existing two-copy protection must cover the complete archive before selection.
+See [the current source and size bounds](current-data-formats.md#protected-public-replay-sources).
+
+The fresh isolated R1 fixture inventories complete protected dependencies before
+each original kit export and before loss. Original admitted genesis, permit,
+HistoryTrust and setup-input expectations are retained independently during
+normal setup before the r kit exists. They are never inferred from imported kit
+DATA or current RPC. Loss makes the entire original owner directory unavailable;
+recovery receives only original saved materials, authenticated services and
+permitted public initialization data. The original BLOCKED run is unchanged.
+
 Before the first kit export, I5 protects HistoryTrust v2 containing the original
 genesis, compiled proof, policy and descriptor pins, plus the canonical original
 local permit. Clean restore uses those protected independent pins. A v1 kit may

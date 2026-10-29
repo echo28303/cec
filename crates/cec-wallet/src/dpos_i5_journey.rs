@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -184,6 +186,119 @@ impl Journey {
     }
     fn owner(&self, n: usize) -> PathBuf {
         self.root.join("w").join(OWNERS[n])
+    }
+    fn public_object(&self, directory: &Path, hash: [u8; 32], cap: u64) -> Check<Vec<u8>> {
+        let path = directory.join(hex::encode(hash));
+        let mut file = ck(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path),
+            "I5_PUBLIC_OBJECT",
+        )?;
+        let metadata = ck(file.metadata(), "I5_PUBLIC_OBJECT_METADATA")?;
+        need(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o777 == 0o400
+                && metadata.len() <= cap,
+            "I5_PUBLIC_OBJECT_BOUND",
+        )?;
+        let mut bytes = Vec::new();
+        ck(
+            (&mut file).take(cap + 1).read_to_end(&mut bytes),
+            "I5_PUBLIC_OBJECT_READ",
+        )?;
+        need(
+            bytes.len() as u64 == metadata.len()
+                && <[u8; 32]>::from(Sha256::digest(&bytes)) == hash,
+            "I5_PUBLIC_OBJECT_HASH",
+        )?;
+        Ok(bytes)
+    }
+    fn dependency_inventory(&self, n: usize, boundary: &str) -> Check<Value> {
+        need(
+            n < 3 && matches!(boundary, "before-kit" | "before-loss"),
+            "I5_INVENTORY_BOUNDARY",
+        )?;
+        let owner = self.owner(n);
+        let head_path = owner.join("keyring/current-head");
+        let head = ck(setup::read(&head_path, 4096), "I5_INVENTORY_HEAD")?;
+        let selected: Value = ck(
+            serde_json::from_slice(
+                head.strip_prefix(b"CEC-WALLET-JOINT-HEAD-v2\n")
+                    .ok_or("I5_INVENTORY_HEAD")?,
+            ),
+            "I5_INVENTORY_HEAD",
+        )?;
+        let c = self.genesis.ledger().context();
+        let context = cec_abci::joint_head::Context {
+            network: c.network,
+            config: c.config,
+            profile: c.profile,
+            genesis: self.genesis.ledger().genesis_hash(),
+        };
+        let original = ck(
+            setup::read(&owner.join("original"), 160),
+            "I5_INVENTORY_ORIGINAL",
+        )?;
+        need(original.len() == 160, "I5_INVENTORY_ORIGINAL")?;
+        let wallet: [u8; 32] = ck(original[128..].try_into(), "I5_INVENTORY_WALLET")?;
+        let selected_context: cec_abci::joint_head::Context = ck(
+            serde_json::from_value(selected["context"].clone()),
+            "I5_INVENTORY_CONTEXT",
+        )?;
+        let selected_wallet: [u8; 32] = ck(
+            serde_json::from_value(selected["wallet"].clone()),
+            "I5_INVENTORY_WALLET",
+        )?;
+        need(
+            selected["version"] == 2 && selected_context == context && selected_wallet == wallet,
+            "I5_INVENTORY_CONTEXT",
+        )?;
+        let record_id: [u8; 32] = ck(
+            serde_json::from_value(selected["public_record"].clone()),
+            "I5_INVENTORY_RECORD",
+        )?;
+        let objects = owner.join("wallet/indexed-objects-v2/objects");
+        let record = self.public_object(&objects, record_id, 1024 * 1024)?;
+        ck(
+            cec_abci::joint_head::validate_archived_replay_record(&record, &context, wallet),
+            "I5_INVENTORY_RECORD",
+        )?;
+        let value: Value = ck(serde_json::from_slice(&record), "I5_INVENTORY_RECORD")?;
+        let manifest_id: [u8; 32] = ck(
+            serde_json::from_value(value["public_history"].clone()),
+            "I5_INVENTORY_MANIFEST",
+        )?;
+        let raw = self.public_object(
+            &objects,
+            manifest_id,
+            cec_abci::recovery_history::MANIFEST_CAP as u64,
+        )?;
+        let manifest = ck(
+            cec_abci::joint_head::validate_archived_public_history(&record, &raw, &context, wallet),
+            "I5_INVENTORY_BINDING",
+        )?;
+        let mut inventory = Vec::new();
+        for item in &manifest.objects {
+            let bytes = self.public_object(&objects, item.sha256, item.kind.limit())?;
+            ck(item.verify(&bytes), "I5_INVENTORY_SOURCE")?;
+            inventory.push(json!({"kind":item.kind as u8,"height":item.height,"length":item.length,"sha256":hex::encode(item.sha256)}));
+        }
+        need(
+            ck(setup::read(&head_path, 4096), "I5_INVENTORY_HEAD")?.as_slice() == head.as_slice(),
+            "I5_INVENTORY_SNAPSHOT_MOVED",
+        )?;
+        let result = json!({"schema":"cec-dpos-i5-r1-public-source-inventory-v1","boundary":boundary,"owner":OWNERS[n],"selected_head_sha256":hex::encode(Sha256::digest(&head)),"public_record_sha256":hex::encode(record_id),"manifest_sha256":hex::encode(manifest_id),"height":manifest.height,"evidence_descriptor_sha256":hex::encode(Sha256::digest(&manifest.evidence)),"manifest_bytes":raw.len(),"source_objects":manifest.objects.len(),"source_bytes":ck(manifest.source_bytes(),"I5_INVENTORY_SIZE")?,"source_bytes_cap":cec_abci::recovery_history::SOURCE_BYTES_CAP,"objects":inventory});
+        save(
+            &self.root.join(format!(
+                "{}-{boundary}-public-source-inventory.json",
+                OWNERS[n]
+            )),
+            &result,
+        )?;
+        Ok(result)
     }
     fn request(&self, n: usize) -> CreateWallet {
         CreateWallet {
@@ -506,6 +621,29 @@ impl Journey {
                 serde_json::from_value(self.settings(n, false, false, true)?),
                 "I5_SETUP_SERVICES",
             )?;
+            if n == 2 {
+                // Independently capture ORIGINAL admitted setup identities before
+                // any r kit/loss. Imported recovery DATA never supplies these
+                // provider-side expectations. Existing signed kit/setup checks
+                // and wallet native-context authentication remain mandatory.
+                let mut bindings = b"CEC-DPOS-I5-ORIGINAL-PUBLIC-BINDINGS-v1\0".to_vec();
+                bindings.extend(self.genesis.engine_sha256());
+                bindings.extend(Sha256::digest(ck(
+                    setup::read(&self.native.join("pndr-local-authorization.json"), 262144),
+                    "I5_ORIGINAL_PERMIT",
+                )?));
+                bindings.extend(Sha256::digest(&original_trust));
+                let setup_binding = ck(
+                    setup::read(&self.root.join("provider-setup-inputs"), 32),
+                    "I5_ORIGINAL_SETUP_BINDING",
+                )?;
+                need(setup_binding.len() == 32, "I5_ORIGINAL_SETUP_BINDING")?;
+                bindings.extend(Sha256::digest(&*setup_binding));
+                ck(
+                    setup::write_new(&self.root.join("original-public-bindings"), &bindings),
+                    "I5_ORIGINAL_PUBLIC_BINDINGS",
+                )?;
+            }
             let protected = ck(
                 setup::protect_wallet(&self.request(n), &env, services, trust),
                 "I5_PROTECT",
@@ -514,6 +652,7 @@ impl Journey {
                 protected.status().state == SetupState::SaveRecoveryKit,
                 "I5_FRESH_KIT_STATE",
             )?;
+            self.dependency_inventory(n, "before-kit")?;
             let kit = self
                 .root
                 .join("saved-recovery")
@@ -910,6 +1049,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
     let result = match stage {
         "create" => run.create(),
         "protect" => run.protect(),
+        "inventory" => run.dependency_inventory(input.owner, "before-loss"),
         "config" => run.config(&input),
         "contacts" => run.contacts(&input),
         "restore" => run.restore(0),
@@ -931,7 +1071,9 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
 fn recovered_recipient_exact_signed_binding_and_refusals() {
     // Original public receiving metadata and imported ciphertext only. This
     // reads no lost wallet/backend and creates no service, writer or payment.
-    let root = Path::new(ROOT);
+    let root = Path::new(
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+    );
     let raw = setup::read(&root.join("saved-recovery/r-trust.json"), 16384).unwrap();
     assert_eq!(
         hex::encode(Sha256::digest(&raw)),

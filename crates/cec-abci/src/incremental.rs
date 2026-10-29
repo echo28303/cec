@@ -14,7 +14,7 @@ use cec_ledger::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
@@ -639,6 +639,7 @@ pub struct CompletedReplay {
     genesis_state_hash: Id,
     candidate_tree_work: TreeWorkSummary,
     work: ReplayWork,
+    history_sources: Vec<(crate::recovery_history::Object, PathBuf)>,
 }
 impl CompletedReplay {
     pub fn authenticated_native_cursor(&mut self) -> Result<(Id, Id), ReplayError> {
@@ -691,6 +692,9 @@ impl CompletedReplay {
     }
     pub(crate) fn block_evidence_descriptor(&self) -> &[u8] {
         &self.block_evidence_descriptor
+    }
+    pub(crate) fn history_sources(&self) -> &[(crate::recovery_history::Object, PathBuf)] {
+        &self.history_sources
     }
     pub(crate) fn block_evidence_root(&self) -> Id {
         self.evidence_root.commitment()
@@ -845,12 +849,31 @@ fn complete(
     };
     let mut candidate_tree_work = TreeWorkSummary::default();
     let mut previous_app_hash = retained_header_app_hash;
+    // Freeze the complete input before native verification. The observer hashes
+    // these exact immutable bytes; a moving RPC cache is never archived later.
+    let captured = if end_height > start {
+        crate::recovery_history::Captured::freeze(
+            directory,
+            blocks_directory,
+            start + 1,
+            end_height,
+            &cancel,
+            deadline,
+            evidence.publication_budget(),
+        )
+        .map_err(|_| ReplayError::ProtectedState)?
+    } else {
+        crate::recovery_history::Captured {
+            directory: blocks_directory.to_path_buf(),
+            objects: Vec::new(),
+        }
+    };
     if end_height > start {
         let batch = observer::replay_batch_controlled(
             genesis,
             helper,
             engine_genesis_file,
-            blocks_directory,
+            &captured.directory,
             Some(&prefix),
             end_height,
             cancel.clone(),
@@ -887,6 +910,9 @@ fn complete(
                 Ok(ledger.state_hash())
             },
         )?;
+        captured
+            .check_observed(&batch.evidence)
+            .map_err(|_| ReplayError::ProtectedState)?;
         // Native Complete/EOF/exit succeeded before evidence root publication.
         // All roots remain unselected if any following write or head check fails.
         for chunk in batch.evidence.chunks(64) {
@@ -936,6 +962,7 @@ fn complete(
         genesis_state_hash: genesis.ledger().state_hash(),
         candidate_tree_work,
         work,
+        history_sources: captured.objects,
     })
 }
 
@@ -1155,6 +1182,7 @@ fn full_from_genesis(
             .min(end_height);
         let cumulative = completed.work.clone();
         let cumulative_tree = completed.candidate_tree_work;
+        let mut cumulative_sources = std::mem::take(&mut completed.history_sources);
         completed = complete(
             genesis,
             directory,
@@ -1174,6 +1202,8 @@ fn full_from_genesis(
         .map_err(|source| with_prior_work(source, &cumulative))?;
         completed.work.add(&cumulative)?;
         completed.candidate_tree_work.add(&cumulative_tree)?;
+        cumulative_sources.append(&mut completed.history_sources);
+        completed.history_sources = cumulative_sources;
     }
     Ok(completed)
 }
@@ -1615,12 +1645,32 @@ pub fn recover_joint_with_cancel(
     .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
     validate_reconstruction_target(genesis, &retained)
         .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
+    // The RPC cache may contain a later byte presentation of an equal signed
+    // commit. Rebuild the protected prefix solely from its imported originals.
+    let retained_blocks = new_public_directory.with_file_name(format!(
+        "{}.original-sources",
+        new_public_directory
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| recovery_failure(
+                JointRecoveryStage::Basis,
+                ReplayError::ProtectedState
+            ))?
+    ));
+    head.materialize_public_history(
+        &retained_blocks,
+        &cancel,
+        deadline,
+        head.publication_budget(),
+    )
+    .map_err(|_| recovery_failure(JointRecoveryStage::Basis, ReplayError::ProtectedState))?;
+    let _ = blocks_directory; // Fresh suffix retrieval is a separate DATA source.
     let completed = full_from_genesis(
         genesis,
         new_public_directory,
         helper,
         engine_genesis_file,
-        blocks_directory,
+        &retained_blocks,
         retained.height,
         basis,
         cancel.clone(),
@@ -1768,12 +1818,22 @@ fn repair_with_cancel_inner(
         genesis_hash: genesis.ledger().genesis_hash(),
     };
     validate_reconstruction_target(genesis, &retained)?;
+    let retained_blocks = new_public_directory.with_file_name(format!(
+        "{}.original-sources",
+        new_public_directory
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(ReplayError::ProtectedState)?
+    ));
+    head.materialize_public_history(&retained_blocks, &cancel, deadline, publication.clone())
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let _ = blocks_directory;
     let completed = full_from_genesis(
         genesis,
         new_public_directory,
         helper,
         engine_genesis_file,
-        blocks_directory,
+        &retained_blocks,
         selected_height,
         basis,
         cancel.clone(),

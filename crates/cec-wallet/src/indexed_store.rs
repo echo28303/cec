@@ -28,7 +28,8 @@ use zeroize::Zeroizing;
 
 const SCHEMA: &str = "cec-wallet-store-v2-prototype-1";
 const HEAD: &[u8] = b"CEC-WALLET-INDEXED-HEAD-v2\n";
-const JOINT_EXPORT: &[u8] = b"CEC-WALLET-JOINT-EXPORT-v2\n";
+const JOINT_EXPORT: &[u8] = b"CEC-WALLET-JOINT-EXPORT-v3\n";
+const PUBLIC_HISTORY: &[u8] = b"CEC-PUBLIC-HISTORY-FRAMES-v1\n";
 const MAX_ARCHIVE_OBJECT: u64 = 65 * 1024 * 1024;
 const FANOUT: usize = 32;
 const MAX_OBJECT: usize = 2 * 1024 * 1024;
@@ -572,7 +573,7 @@ pub struct ArchiveExportLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArchiveExportUsage {
     pub archive_bytes: u64,
-    /// Unique retained ciphertext frames only. The three public metadata
+    /// Unique retained public-source and ciphertext frames. The four metadata
     /// objects, archive head/anchor and trailer do not create dedup marks.
     pub seen_files: u64,
     pub stream_sha256: Hash,
@@ -1315,7 +1316,9 @@ impl IndexedStore {
             .map_err(|_| WalletError::RecoveryGuarded)?;
         if !expected.is_extended_local()
             || authority.capacity() != expected
-            || self.local_capacity_installed.is_some_and(|old| old != expected)
+            || self
+                .local_capacity_installed
+                .is_some_and(|old| old != expected)
             || (head.publication_capacity() != PublicationCapacity::Legacy
                 && head.publication_capacity() != expected)
         {
@@ -2853,11 +2856,12 @@ impl IndexedStore {
                 .map_err(|_| WalletError::Io)?;
             write_bounded_bytes(output, &selected, 4096)?;
             let objects = selection.metadata_objects;
-            if objects.len() != 3 {
+            if objects.len() != 4 {
                 return Err(WalletError::Artifact);
             }
+            let history = archive_history(&selected, &objects)?;
             output
-                .write_all(&3u32.to_le_bytes())
+                .write_all(&4u32.to_le_bytes())
                 .map_err(|_| WalletError::Io)?;
             for (hash, bytes) in objects {
                 if digest(&bytes) != hash {
@@ -2866,10 +2870,58 @@ impl IndexedStore {
                 output.write_all(&hash).map_err(|_| WalletError::Io)?;
                 write_bounded_bytes(output, &bytes, 1024 * 1024)?;
             }
+            self.stream_public_history(output, &history)?;
             Some(selected)
         } else {
             return Err(WalletError::Permissions);
         };
+        self.stream_export_ancestry(output)?;
+        Ok(selected)
+    }
+    fn stream_public_history(
+        &mut self,
+        output: &mut ExportStream,
+        history: &cec_abci::recovery_history::Manifest,
+    ) -> Result<()> {
+        history.validate().map_err(|_| WalletError::Artifact)?;
+        output
+            .write_all(PUBLIC_HISTORY)
+            .and_then(|_| output.write_all(&(history.objects.len() as u32).to_le_bytes()))
+            .map_err(|_| WalletError::Io)?;
+        for item in &history.objects {
+            self.check_export_control()?;
+            if !output.first_visit(item.sha256)? {
+                return Err(WalletError::Artifact);
+            }
+            output
+                .write_all(&item.encode())
+                .map_err(|_| WalletError::Io)?;
+            let mut input = open_readonly_object(&self.path(item.sha256), item.kind.limit())?;
+            if input.metadata().map_err(|_| WalletError::Io)?.len() != item.length {
+                return Err(WalletError::Artifact);
+            }
+            let mut hash = Sha256::new();
+            let mut remaining = item.length;
+            let mut buffer = [0; MAINTENANCE_QUANTUM];
+            while remaining > 0 {
+                self.check_export_control()?;
+                let n = remaining.min(buffer.len() as u64) as usize;
+                input
+                    .read_exact(&mut buffer[..n])
+                    .map_err(|_| WalletError::Artifact)?;
+                hash.update(&buffer[..n]);
+                output
+                    .write_all(&buffer[..n])
+                    .map_err(|_| WalletError::Io)?;
+                remaining -= n as u64;
+            }
+            if <Hash>::from(hash.finalize()) != item.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
+        Ok(())
+    }
+    fn stream_export_ancestry(&mut self, output: &mut ExportStream) -> Result<()> {
         let head = encode_anchor(&self.anchor)?;
         write_bounded_bytes(output, &head, 2048)?;
         #[cfg(test)]
@@ -2965,7 +3017,7 @@ impl IndexedStore {
             .write_all(&[0; 32])
             .and_then(|_| output.write_all(&0u32.to_le_bytes()))
             .map_err(|_| WalletError::Io)?;
-        Ok(selected)
+        Ok(())
     }
     fn export_prepared(
         &mut self,
@@ -4656,6 +4708,85 @@ struct CheckedArchive {
     anchor: Vec<u8>,
     requirement: u64,
 }
+fn archive_history(
+    actual: &[u8],
+    metadata: &[(Hash, Vec<u8>)],
+) -> Result<cec_abci::recovery_history::Manifest> {
+    if metadata.len() != 4 {
+        return Err(WalletError::Artifact);
+    }
+    let selected: RestoreHead = serde_json::from_slice(
+        actual
+            .strip_prefix(b"CEC-WALLET-JOINT-HEAD-v2\n")
+            .ok_or(WalletError::Artifact)?,
+    )
+    .map_err(|_| WalletError::Artifact)?;
+    let record = &metadata
+        .iter()
+        .find(|(id, _)| *id == selected.public_record)
+        .ok_or(WalletError::Artifact)?
+        .1;
+    cec_abci::joint_head::validate_archived_public_history(
+        record,
+        &metadata[3].1,
+        &selected.context,
+        selected.wallet,
+    )
+    .map_err(|_| WalletError::Artifact)
+}
+fn read_public_history(
+    input: &mut impl Read,
+    history: &cec_abci::recovery_history::Manifest,
+    target: Option<(
+        &Path,
+        &MaintenanceBudget,
+        Option<&cec_ledger::page_store::PublicationBudget>,
+    )>,
+) -> Result<()> {
+    history.validate().map_err(|_| WalletError::Artifact)?;
+    let mut tag = vec![0; PUBLIC_HISTORY.len()];
+    input
+        .read_exact(&mut tag)
+        .map_err(|_| WalletError::Artifact)?;
+    if tag != PUBLIC_HISTORY || read_u32(input)? as usize != history.objects.len() {
+        return Err(WalletError::Artifact);
+    }
+    for expected in &history.objects {
+        let mut frame = [0; 49];
+        input
+            .read_exact(&mut frame)
+            .map_err(|_| WalletError::Artifact)?;
+        if frame != expected.encode() {
+            return Err(WalletError::Artifact);
+        }
+        if let Some((directory, budget, publication)) = target {
+            publish_restore_object_budgeted(
+                directory,
+                expected.sha256,
+                input,
+                expected.length,
+                budget,
+                publication,
+            )?;
+        } else {
+            let mut hash = Sha256::new();
+            let mut remaining = expected.length;
+            let mut buffer = [0; MAINTENANCE_QUANTUM];
+            while remaining > 0 {
+                let n = remaining.min(buffer.len() as u64) as usize;
+                input
+                    .read_exact(&mut buffer[..n])
+                    .map_err(|_| WalletError::Artifact)?;
+                hash.update(&buffer[..n]);
+                remaining -= n as u64;
+            }
+            if <Hash>::from(hash.finalize()) != expected.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
+    }
+    Ok(())
+}
 struct ArchiveReader<'a> {
     file: &'a mut File,
     hash: Sha256,
@@ -4720,11 +4851,11 @@ fn checked_restore_archive(
     if read_bounded_bytes(input, 4096)? != actual {
         return Err(WalletError::JournalRollback);
     }
-    if read_u32(input)? != 3 {
+    if read_u32(input)? != 4 {
         return Err(WalletError::Artifact);
     }
-    let mut metadata = Vec::with_capacity(3);
-    for _ in 0..3 {
+    let mut metadata = Vec::with_capacity(4);
+    for _ in 0..4 {
         let hash = read_hash(input)?;
         let bytes = read_bounded_bytes(input, 1024 * 1024)?;
         if digest(&bytes) != hash
@@ -4774,6 +4905,8 @@ fn checked_restore_archive(
     {
         return Err(WalletError::Artifact);
     }
+    let history = archive_history(actual, &metadata)?;
+    read_public_history(input, &history, target)?;
     let anchor_bytes = read_bounded_bytes(input, 2048)?;
     let anchor: Anchor = serde_json::from_slice(
         anchor_bytes
@@ -5275,8 +5408,8 @@ pub(crate) mod tests {
         let mut magic = vec![0; JOINT_EXPORT.len()];
         input.read_exact(&mut magic).unwrap();
         assert_eq!(read_bounded_bytes(&mut input, 4096).unwrap(), actual);
-        assert_eq!(read_u32(&mut input).unwrap(), 3);
-        let metadata = (0..3)
+        assert_eq!(read_u32(&mut input).unwrap(), 4);
+        let metadata = (0..4)
             .map(|_| {
                 (
                     read_hash(&mut input).unwrap(),
@@ -5333,7 +5466,7 @@ pub(crate) mod tests {
                 .into_bytes();
             let mut altered = Zeroizing::new(JOINT_EXPORT.to_vec());
             write_bounded_bytes(&mut *altered, &actual, 4096).unwrap();
-            altered.extend(3u32.to_le_bytes());
+            altered.extend(4u32.to_le_bytes());
             for (id, bytes) in &metadata {
                 let (id, bytes) = if *id == selected.public_record {
                     (record_sha, record_raw)
@@ -5421,8 +5554,12 @@ pub(crate) mod tests {
     #[test]
     fn i5_export_keeps_the_same_finite_archive_and_generation_limits() {
         let mut output = ExportStream::count(s28_export_limits());
-        output.select_capacity(PublicationCapacity::DposI5LocalV1, 95).unwrap();
-        output.account_frame((S28Local::CIPHERTEXT_ANCESTRY_BYTES - 36) as usize).unwrap();
+        output
+            .select_capacity(PublicationCapacity::DposI5LocalV1, 95)
+            .unwrap();
+        output
+            .account_frame((S28Local::CIPHERTEXT_ANCESTRY_BYTES - 36) as usize)
+            .unwrap();
         assert!(matches!(output.account_frame(0), Err(WalletError::Limit)));
         let mut final_generation = ExportStream::count(s28_export_limits());
         assert!(matches!(
@@ -5533,7 +5670,10 @@ pub(crate) mod tests {
             .account_frame(S28Local::CIPHERTEXT_ANCESTRY_BYTES as usize)
             .unwrap();
         assert!(matches!(
-            output.select_capacity(PublicationCapacity::S28LocalV1, 96),
+            output.select_capacity(
+                PublicationCapacity::S28LocalV1,
+                S28Local::MAX_PRIVATE_GENERATIONS as u64
+            ),
             Err(WalletError::Limit)
         ));
     }
@@ -5585,6 +5725,158 @@ pub(crate) mod tests {
             fixture_export_hook: None,
         };
         (directory, store)
+    }
+    #[test]
+    fn typed_public_source_stream_round_trip_and_incomplete_frames_refuse() {
+        use cec_abci::recovery_history::{Kind, Manifest, Object as PublicObject};
+        use cec_ledger::page_store::{Budget, Change, Coverage, PageStore};
+        let (directory, mut store) = ciphertext_snapshot_fixture(Vec::new(), [1; 32], [2; 32]);
+        let context = JointContext {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+            genesis: [4; 32],
+        };
+        let mut pages = PageStore::open(
+            &directory.join("evidence"),
+            [9; 32],
+            cec_ledger::page_store::Context {
+                network: context.network,
+                config: context.config,
+                profile: context.profile,
+                genesis: context.genesis,
+            },
+            "block_evidence",
+            Coverage::DenseU64 { first: 1 },
+        )
+        .unwrap();
+        let evidence = pages
+            .apply(
+                &pages.empty_root(),
+                &[Change::Put(
+                    1u64.to_be_bytes().to_vec(),
+                    b"structural-DATA-only".to_vec(),
+                )],
+                Budget::default(),
+            )
+            .unwrap()
+            .encode();
+        let mut objects = Vec::new();
+        let mut expected = PUBLIC_HISTORY.to_vec();
+        expected.extend(2u32.to_le_bytes());
+        for (kind, bytes) in [
+            (Kind::Block, b"original-public-block".as_slice()),
+            (Kind::Commit, b"original-public-commit".as_slice()),
+        ] {
+            let item = PublicObject {
+                kind,
+                height: 1,
+                length: bytes.len() as u64,
+                sha256: digest(bytes),
+            };
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(store.path(item.sha256))
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+            expected.extend(item.encode());
+            expected.extend(bytes);
+            objects.push(item);
+        }
+        let manifest = Manifest {
+            context,
+            engine_genesis: [5; 32],
+            height: 1,
+            evidence,
+            objects,
+        };
+        let path = directory.join("public-wire");
+        let marker = directory.join("marks");
+        make_dir(&marker).unwrap();
+        let writer = BudgetedWriter {
+            file: new_file(&path).unwrap(),
+            budget: maintenance_fixture(&directory),
+            observed_path: Some(path.clone()),
+            publication: None,
+            written: 0,
+            materialized_files: 1,
+        };
+        let mut output = ExportStream::output(writer, marker, s28_export_limits());
+        output
+            .select_capacity(PublicationCapacity::DposI5LocalV1, 0)
+            .unwrap();
+        store.stream_public_history(&mut output, &manifest).unwrap();
+        let usage = output.usage();
+        output.writer.as_ref().unwrap().sync_all().unwrap();
+        drop(output);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert_eq!(usage.archive_bytes, expected.len() as u64);
+        assert_eq!(usage.seen_files, 2);
+        assert_eq!(usage.ciphertext_ancestry_bytes, 0);
+        assert_eq!(usage.stream_sha256, digest(&expected));
+        read_public_history(&mut std::io::Cursor::new(&expected), &manifest, None).unwrap();
+        let restored = directory.join("restored-public-objects");
+        make_dir(&restored).unwrap();
+        let budget = maintenance_fixture(&directory);
+        assert!(
+            read_public_history(
+                &mut std::io::Cursor::new(&expected[..expected.len() - 1]),
+                &manifest,
+                Some((&restored, &budget, None))
+            )
+            .is_err()
+        );
+        assert!(
+            restored
+                .join(hex::encode(manifest.objects[0].sha256))
+                .exists()
+        );
+        assert!(
+            !restored
+                .join(hex::encode(manifest.objects[1].sha256))
+                .exists()
+        );
+        read_public_history(
+            &mut std::io::Cursor::new(&expected),
+            &manifest,
+            Some((&restored, &budget, None)),
+        )
+        .unwrap();
+        for change in 0..4 {
+            let mut altered = expected.clone();
+            let last = altered.len() - 1;
+            match change {
+                0 => {
+                    altered.pop();
+                }
+                1 => altered[last] ^= 1,
+                2 => altered[PUBLIC_HISTORY.len() + 4 + 8] ^= 1,
+                _ => altered[0] ^= 1,
+            }
+            assert!(
+                read_public_history(&mut std::io::Cursor::new(altered), &manifest, None).is_err()
+            );
+        }
+        let mut missing = manifest.clone();
+        missing.objects.pop();
+        assert!(missing.validate().is_err());
+        let mut over = manifest.clone();
+        over.objects[0].length = Kind::Block.limit() + 1;
+        assert!(
+            store
+                .stream_public_history(&mut ExportStream::count(s28_export_limits()), &over)
+                .is_err()
+        );
+        fs::remove_file(store.path(manifest.objects[1].sha256)).unwrap();
+        assert!(
+            store
+                .stream_public_history(&mut ExportStream::count(s28_export_limits()), &manifest)
+                .is_err()
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
     /// Actual encrypted record/tree reader, with DATA-only export context and
     /// no Joint writer. It creates no financial history or replay capability.
@@ -5674,7 +5966,13 @@ pub(crate) mod tests {
             store.root = Some(root);
             previous = Some(manifest);
         }
-        let (usage, seen) = store.count_export_inventory(s28_export_limits()).unwrap();
+        let mut output = ExportStream::count(s28_export_limits());
+        output
+            .select_capacity(store.export_capacity(), store.anchor.generation)
+            .unwrap();
+        store.stream_export_ancestry(&mut output).unwrap();
+        let usage = output.usage();
+        let seen = output.seen;
         assert_eq!(store.count(), 1);
         assert_eq!(seen, expected_objects);
         assert_eq!(usage.seen_files, 6);
@@ -5696,7 +5994,12 @@ pub(crate) mod tests {
             .unwrap();
         store.anchor.generation = 2;
         store.anchor.manifest = manifest;
-        let next = store.count_export(s28_export_limits()).unwrap();
+        let mut output = ExportStream::count(s28_export_limits());
+        output
+            .select_capacity(store.export_capacity(), store.anchor.generation)
+            .unwrap();
+        store.stream_export_ancestry(&mut output).unwrap();
+        let next = output.usage();
         assert_eq!(next.seen_files, 7);
         assert_eq!(
             next.ciphertext_ancestry_bytes - framed,
@@ -6218,10 +6521,14 @@ pub(crate) fn runtime_fixture_archive_census(
         .map_err(|_| WalletError::Artifact)?;
     let head = Zeroizing::new(read_bounded_bytes(&mut input, 4096)?);
     let n = read_u32(&mut input)?;
+    let mut metadata = Vec::new();
     for _ in 0..n {
-        let _ = read_hash(&mut input)?;
-        let _ = read_bounded_bytes(&mut input, 1024 * 1024)?;
+        metadata.push((
+            read_hash(&mut input)?,
+            read_bounded_bytes(&mut input, 1024 * 1024)?,
+        ));
     }
+    read_public_history(&mut input, &archive_history(&head, &metadata)?, None)?;
     let _ = read_bounded_bytes(&mut input, 2048)?;
     let mut objects = std::collections::BTreeMap::new();
     loop {
@@ -6375,14 +6682,22 @@ pub(crate) mod pndr_native {
             .map_err(|_| WalletError::Artifact)?;
         if magic != JOINT_EXPORT
             || read_bounded_bytes(&mut input, 4096)? != *selection.head
-            || read_u32(&mut input)? != 3
+            || read_u32(&mut input)? != 4
         {
             return Err(WalletError::Artifact);
         }
-        for _ in 0..3 {
-            read_hash(&mut input)?;
-            read_bounded_bytes(&mut input, 1024 * 1024)?;
+        let mut metadata = Vec::new();
+        for _ in 0..4 {
+            metadata.push((
+                read_hash(&mut input)?,
+                read_bounded_bytes(&mut input, 1024 * 1024)?,
+            ));
         }
+        read_public_history(
+            &mut input,
+            &archive_history(&selection.head, &metadata)?,
+            None,
+        )?;
         read_bounded_bytes(&mut input, 2048)?;
         let mut removed = None;
         loop {

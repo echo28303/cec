@@ -52,7 +52,7 @@ pub struct OriginalHistorySource {
 }
 pub const HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-history-source-v1";
 pub(crate) const I5_RESTORE_ROOT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r1-01";
 pub struct OwnerRestoreRequest {
     /// Expected trust is the documented original public recovery card, or
     /// trusted custody of the original saved kit; never a current-device file.

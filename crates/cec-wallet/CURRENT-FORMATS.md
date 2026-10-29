@@ -131,11 +131,12 @@ openings; public replay alone cannot restore them. Redemption imports an ordinar
 native note only from the exact verified operation and appended position. See
 the [native exit contract](../../docs/dpos-native-exit.md).
 
-For the original I5 imported-but-guarded recovery phase, resume compares a fresh
+For an I5 imported-but-guarded recovery phase, resume compares a fresh
 import of the saved kit with the retained original inputs and reopens the exact
 authenticated archive. It preserves the private store and failed public cache;
-full native/CEC replay creates a separate fresh public cache and retrieves
-missing historical validator exports through the maintained native DATA source.
+full native/CEC replay creates a separate fresh public cache from the original
+protected transcript/validator sources. New suffix observations use the maintained
+native DATA carrier and preserve retained original cache bytes.
 Fresh signed provider currentness is required before archive selection and again
 after full replay/private audit, before ordinary FENCE and owner activation.
 Unknown partial state or advanced provider state without the original successor
@@ -146,10 +147,15 @@ only its unsigned `result.canonical` field from false to true. Strict unique JSO
 and equality of every remaining envelope, context and signed field are required;
 the flag supplies no authority and never replaces signature or history checks.
 
-The current protected archive retains the public evidence-tree root, but does
-not include its descendant evidence pages or original raw native transcript.
-A later RPC presentation can therefore verify the same signed consensus data
-while failing the exact original evidence-root comparison. This blocks clean
-owner recovery in the retained I5 journey. No semantic-equivalence override or
-access to the unavailable original owner's cache is enabled; a coordinated
-recovery-data format decision and fresh fixture remain separate authority.
+Current Joint replay record v5 binds a complete original-public-source manifest;
+Joint export v3 streams its typed block/commit/transition-validator objects along
+with four metadata objects and encrypted private ancestry. Recovery reconstructs
+the exact evidence root from those original bytes through unchanged native/CEC
+verification. Old incomplete records/exports refuse without conversion. The
+software-kit bootstrap container is unchanged, and old kits are not upgraded.
+See [the source and size contract](../../docs/current-data-formats.md#protected-public-replay-sources).
+
+The original I5 run remains BLOCKED because its historical archive omitted those
+sources. Its original report, kit, root and failed restores are retained. R1's
+one fresh fixture uses a separate exact root and fresh original setup identities;
+its implementation checks and native acceptance are reported separately.

@@ -3137,7 +3137,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         return Err(WalletError::Permissions);
     }
     [
-        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r1-01",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -3162,7 +3162,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
     Ok(
         if run
             == Path::new(
-                "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+                "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r1-01",
             )
         {
             cec_core::pndr_publication::Capacity::DposI5LocalV1
@@ -3401,7 +3401,7 @@ mod dpos_i5_archive_scope_tests {
     #[test]
     fn i5_archive_capacity_is_exact_root_and_strict_codec() {
         let root = Path::new(
-            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r1-01",
         );
         for child in ["p/archive-work/input", "recovery/q/archive-work/input"] {
             assert_eq!(
