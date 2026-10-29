@@ -2225,6 +2225,10 @@ impl PndrOwnerServices {
             routes.insert([0; 32]);
         }
         if routes.len() > cec_nam::note::OUTPUTS {
+            eprintln!(
+                "PNDR_CAPACITY stage=ROUTE_COUNT class=LIMIT count={}",
+                routes.len()
+            );
             return Err(WalletError::Limit);
         }
         let mut combined: Option<WorkflowCapacityPreflight> = None;
@@ -2240,9 +2244,10 @@ impl PndrOwnerServices {
                     &admission,
                     route,
                 )
-                .inspect_err(|_error| {
-                    #[cfg(test)]
-                    eprintln!("PNDR_CAPACITY stage=1 route_index={_route_index} class={_error}")
+                .inspect_err(|_| {
+                    eprintln!(
+                        "PNDR_CAPACITY stage=ROUTE_PREFLIGHT route_index={_route_index} class=REFUSED"
+                    );
                 })?;
             commitment.update(route);
             if let Some(binding) = result.admission_commitment {
@@ -2324,6 +2329,10 @@ impl PndrOwnerServices {
                     6
                 }
         {
+            eprintln!(
+                "PNDR_CAPACITY stage=REQUEST_BUDGET class=LIMIT reserve_insufficient={} remaining_publications={remaining_native_publications}",
+                request.completion_reserve < 32768
+            );
             return Err(WalletError::Limit);
         }
         let sender_only = route == [0; 32];
@@ -2390,15 +2399,23 @@ impl PndrOwnerServices {
                 .unwrap_or(request.sender_until),
             request.sender_until,
         )?;
-        let copies = Zeroizing::new(guarded(protection::coordinator_request_for_capacity(
-            &self.config.endpoint_root.join("c.sock"),
-            24,
-            &[],
-            pair.capacity,
-        ))?);
+        let copies = Zeroizing::new(
+            guarded(protection::coordinator_request_for_capacity(
+                &self.config.endpoint_root.join("c.sock"),
+                24,
+                &[],
+                pair.capacity,
+            ))
+            .inspect_err(|_| {
+                eprintln!(
+                    "PNDR_CAPACITY stage=PUBLICATION_INVENTORY op=24 class=REFUSED_OR_TRANSPORT"
+                );
+            })?,
+        );
         let mut decoder = pndr_recovery::Decoder::new(&copies);
         let count = inventory_count(&mut decoder, pair.capacity)?;
         if count > pair.capacity.max_members() {
+            eprintln!("PNDR_CAPACITY stage=INVENTORY_COUNT class=LIMIT count={count}");
             return Err(WalletError::Limit);
         }
         let mut observed = 0usize;
@@ -2425,6 +2442,9 @@ impl PndrOwnerServices {
                 6
             }
         {
+            eprintln!(
+                "PNDR_CAPACITY stage=PUBLICATION_COUNT class=LIMIT observed={observed} remaining={remaining_native_publications} planned={planned}"
+            );
             return Err(WalletError::Limit);
         }
         let WorkflowCapacityBudget {
@@ -2455,9 +2475,8 @@ impl PndrOwnerServices {
                 }
             || recipient_bytes > 3 * 65536
         {
-            #[cfg(test)]
             eprintln!(
-                "PNDR_CAPACITY stage=2 members={sender_members_upper} sets={sender_sets_upper} bytes={sender_bytes_upper} recipient_bytes={recipient_bytes}"
+                "PNDR_CAPACITY stage=PROJECTED_WORKLOAD class=LIMIT members={sender_members_upper} sets={sender_sets_upper} bytes={sender_bytes_upper} recipient_bytes={recipient_bytes}"
             );
             return Err(WalletError::Limit);
         }
@@ -2505,8 +2524,10 @@ impl PndrOwnerServices {
             pair.capacity,
         )
         .map_err(|_| {
-            #[cfg(test)]
-            eprintln!("PNDR_CAPACITY stage=3 mode={}", stage as u8);
+            eprintln!(
+                "PNDR_CAPACITY stage=PROVIDER_CAPACITY op=35 mode={} class=REFUSED_OR_TRANSPORT",
+                stage as u8
+            );
             if stage == CapacityStage::SignedPendingProtected {
                 eprintln!(
                     "PNDR_PENDING_PREFLIGHT stage=PROVIDER_CAP_V4 class=REFUSED_OR_TRANSPORT"
@@ -2643,12 +2664,11 @@ impl PndrOwnerServices {
                     }
                 || (!sender && bytes < recipient_bytes)
             {
-                #[cfg(test)]
                 eprintln!(
-                    "PNDR_CAPACITY stage=4 scope_index={index} prepaid={} charge={} objects={objects} sets={sets} bytes={bytes} completion_records={completion_records} members_upper={sender_members_upper} sets_upper={sender_sets_upper} bytes_upper={sender_bytes_upper} recipient_members={} recipient_bytes={recipient_bytes}",
-                    prepaid[index],
-                    charge_upper[index],
-                    selected.len() + 1
+                    "PNDR_CAPACITY stage=SERVICE_BUDGET class=LIMIT scope_index={index} prepaid_missing={} charge_exceeds_prepaid={} objects={objects} sets={sets} bytes={bytes} completion_records={completion_records} members_upper={sender_members_upper} sets_upper={sender_sets_upper} bytes_upper={sender_bytes_upper} recipient_members={} recipient_bytes={recipient_bytes}",
+                    prepaid[index] == 0,
+                    charge_upper[index] > prepaid[index],
+                    selected.len() + 1,
                 );
                 return Err(WalletError::Limit);
             }
@@ -2664,14 +2684,16 @@ impl PndrOwnerServices {
             )?;
             let reserve = wallet
                 .store
-                .prepare_export()?
+                .prepare_export()
+                .inspect_err(|_| {
+                    eprintln!("PNDR_CAPACITY stage=PREPARE_EXPORT class=REFUSED");
+                })?
                 .check_s28_completion_reserve(
                     S28Local::MAX_SEND_GENERATIONS,
                     S28Local::MAX_SEND_GENERATIONS * S28Local::GENERATION_GROWTH_OBJECTS,
                 )
-                .inspect_err(|_error| {
-                    #[cfg(test)]
-                    eprintln!("PNDR_CAPACITY stage=5 class={_error}");
+                .inspect_err(|_| {
+                    eprintln!("PNDR_CAPACITY stage=EXPORT_RESERVE class=REFUSED");
                 })?;
             let mut hash = Sha256::new();
             if let Some(binding) = &completion {

@@ -71,6 +71,66 @@ fn funding_probe_report(height: u64, metadata: &Value) -> Check<Value> {
     }
     Ok(report)
 }
+fn retained_confirm_binding(
+    command: &str,
+    quote: &crate::pndr_api::Quote,
+    request_sha256: &str,
+) -> Check<()> {
+    need(
+        crate::pndr_api::hex_id(command, 32) && quote.valid(),
+        "I5_PREPARATION_CONFIRM",
+    )?;
+    let request = crate::runtime_ipc::RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+            operation: Command::Confirm {
+                command_id: command.into(),
+                quote: quote.clone(),
+            },
+        },
+    };
+    // RuntimeClient hashes this same maintained typed request using serde_json.
+    // This comparison observes the earlier approval; it never delivers Confirm.
+    let bytes = ck(serde_json::to_vec(&request), "I5_PREPARATION_CONFIRM")?;
+    need(
+        hex::encode(Sha256::digest(&bytes)) == request_sha256,
+        "I5_PREPARATION_CONFIRM_BINDING",
+    )
+}
+fn preparation_probe_report(
+    height: u64,
+    private_generation: u64,
+    input_count: usize,
+    metadata: &Value,
+) -> Check<Value> {
+    let mut report = json!({"status":"ONWARD_PREPARATION_CHECKED","height":height,
+        "private_generation":private_generation,"input_count":input_count,
+        "actor_started":false,"financial_steps":0});
+    for key in [
+        "original_request_bound",
+        "workflow_present",
+        "send_request_present",
+        "intent_present",
+        "intent_prepared",
+        "intent_proved",
+        "exact_redeemed_input",
+        "input_lock_matches_original",
+        "proof_dispatch_record",
+        "signed_outbox_present",
+        "complete_delivery_frames",
+        "initial_protection",
+        "attempted_receipt_present",
+        "active_ordinary",
+        "seed_only_guard",
+        "contradiction_guard",
+    ] {
+        report[key] = metadata[key]
+            .as_bool()
+            .ok_or("I5_PREPARATION_METADATA")?
+            .into();
+    }
+    Ok(report)
+}
 fn id(value: &str) -> Check<[u8; 32]> {
     ck(cec_api::id(value), "I5_ID")
 }
@@ -1101,6 +1161,189 @@ impl Journey {
                 "retained":false,"delivered":false}))
         })
     }
+    fn check_onward_preparation(&self, input: &Input) -> Check<Value> {
+        need(
+            input.owner == 2 && input.restored && input.height == 1231,
+            "I5_PREPARATION_CONTEXT",
+        )?;
+        let path = self.root.join("inspect-2-1231-restored.json");
+        need(
+            read::<Value>(&path)? == self.config(input)?,
+            "I5_PREPARATION_CONFIGURATION_CHANGED",
+        )?;
+        let mut owner = ck(dpos_i5_native::open(&path), "I5_PREPARATION_OPEN")?;
+        need(
+            owner.view.height() == input.height,
+            "I5_PREPARATION_CURRENT_PROTECTED_HEIGHT",
+        )?;
+        let saved: Value = read(&self.root.join("onward-intent.json"))?;
+        let command = saved["command"].as_str().ok_or("I5_PREPARATION_COMMAND")?;
+        need(
+            crate::pndr_api::hex_id(command, 32)
+                && saved["local_request_id"] == command
+                && saved["fee"] == 7
+                && saved["recipient_amount"] == 100,
+            "I5_PREPARATION_COMMAND",
+        )?;
+        let command_id: [u8; 16] = ck(
+            ck(hex::decode(command), "I5_PREPARATION_COMMAND")?.try_into(),
+            "I5_PREPARATION_COMMAND",
+        )?;
+        let payout = id(input
+            .payout_nullifier
+            .as_deref()
+            .ok_or("I5_REDEEMED_NOTE_REQUIRED")?)?;
+        need(
+            saved["exact_input_nullifier"] == hex::encode(payout),
+            "I5_PREPARATION_PAYOUT_BINDING",
+        )?;
+        let clientdir = self.root.join("recovery/r/client");
+        let socket = self.root.join("owner-2.sock");
+        // Requiring the existing context before opening prevents this probe
+        // from establishing new client data when the original is unavailable.
+        let context = ck(
+            setup::read(&clientdir.join("context.json"), 4096),
+            "I5_PREPARATION_CLIENT_CONTEXT",
+        )?;
+        need(
+            context.as_slice()
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clientdir),
+                    "I5_PREPARATION_CLIENT_CONTEXT",
+                )?
+                .as_slice(),
+            "I5_PREPARATION_CLIENT_CONTEXT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &clientdir),
+            "I5_PREPARATION_CLIENT",
+        )?;
+        let retained = ck(client.load(command), "I5_PREPARATION_RETAINED")?;
+        need(
+            retained.command_id() == Some(command)
+                && retained.local_request_id() == command
+                && saved["request_sha256"] == retained.request_sha256_hex(),
+            "I5_PREPARATION_RETAINED_BINDING",
+        )?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command_id),
+            "I5_PREPARATION_WORKFLOW",
+        )?
+        .ok_or("I5_PREPARATION_WORKFLOW_MISSING")?;
+        let quote = ck(operation.payment_quote(), "I5_PREPARATION_PAYMENT")?;
+        retained_confirm_binding(command, quote, retained.request_sha256_hex())?;
+        need(
+            quote.payments()
+                == [PaymentLeg {
+                    root_hex: self.card(1, false)?.0,
+                    asset_hex: hex::encode(cec_nam::note::NATIVE),
+                    amount: 100,
+                }]
+                && quote.fee == 7
+                && quote.memo == "I5 exact redeemed native note"
+                && quote.request_id.is_none(),
+            "I5_PREPARATION_PAYMENT_BINDING",
+        )?;
+        let native = operation.native_command;
+        let mut expected_native = Sha256::new();
+        expected_native.update(b"CEC-PNDR-NAM-NATIVE-COMMAND\x01");
+        expected_native.update(owner.view.context().network);
+        expected_native.update(owner.view.genesis_hash());
+        expected_native.update(id(&self.card(2, false)?.0)?);
+        expected_native.update(command_id);
+        need(
+            native == <[u8; 32]>::from(expected_native.finalize()),
+            "I5_PREPARATION_NATIVE_BINDING",
+        )?;
+        let request = ck(
+            owner.wallet.store.pndr_send_request(&native),
+            "I5_PREPARATION_SEND_REQUEST",
+        )?;
+        let state = ck(
+            owner.wallet.store.intent_state(&native),
+            "I5_PREPARATION_INTENT",
+        )?;
+        need(
+            request.is_some() == state.is_some(),
+            "I5_PREPARATION_RESERVATION_BINDING",
+        )?;
+        let mut input_count = 0;
+        if let Some(request) = &request {
+            let intent = ck(
+                owner.wallet.store.intent_data(&native),
+                "I5_PREPARATION_INTENT",
+            )?;
+            let lock = ck(owner.wallet.store.lock_data(&payout), "I5_PREPARATION_LOCK")?;
+            need(
+                request.command == native
+                    && request.local_command != [0; 16]
+                    && request.supply.is_none()
+                    && request.fee == quote.fee
+                    && request.memo.as_slice() == quote.memo.as_bytes()
+                    && request.legs.len() == 1
+                    && request.legs[0].asset == cec_nam::note::NATIVE
+                    && request.legs[0].amount == 100
+                    && ck(
+                        request.matches_intent(&intent),
+                        "I5_PREPARATION_INTENT_BINDING",
+                    )?
+                    && intent.original.is_none()
+                    && intent.inputs == [payout]
+                    && lock.is_some_and(|lock| {
+                        lock.original == native && lock.current_child.is_none()
+                    }),
+                "I5_PREPARATION_INPUT_BINDING",
+            )?;
+            input_count = intent.inputs.len();
+        }
+        let dispatched = ck(
+            owner.wallet.pndr_owner_proof_dispatched(native),
+            "I5_PREPARATION_DISPATCH",
+        )?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&native),
+            "I5_PREPARATION_OUTBOX",
+        )?;
+        let frames = ck(
+            owner.wallet.store.pndr_frames(&native),
+            "I5_PREPARATION_FRAMES",
+        )?;
+        let protected = ck(
+            owner.wallet.store.pndr_workflow_initial_protection(&native),
+            "I5_PREPARATION_PROTECTION",
+        )?;
+        let receipt = ck(client.receipt_file(&retained), "I5_PREPARATION_RECEIPT")?;
+        let receipt_present = match std::fs::symlink_metadata(receipt) {
+            Ok(metadata) => {
+                need(
+                    metadata.is_file()
+                        && metadata.uid() == unsafe { libc::geteuid() }
+                        && metadata.mode() & 0o777 == 0o600,
+                    "I5_PREPARATION_RECEIPT",
+                )?;
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err("I5_PREPARATION_RECEIPT"),
+        };
+        let (status, _, generation) = ck(owner.wallet.runtime_status(), "I5_PREPARATION_STATUS")?;
+        preparation_probe_report(
+            input.height,
+            generation,
+            input_count,
+            &json!({
+                "original_request_bound":true,"workflow_present":true,
+                "send_request_present":request.is_some(),"intent_present":state.is_some(),
+                "intent_prepared":matches!(state.as_ref(), Some(crate::wallet_store::IntentState::Prepared)),
+                "intent_proved":matches!(state.as_ref(), Some(crate::wallet_store::IntentState::Proved { .. })),
+                "exact_redeemed_input":input_count == 1,"input_lock_matches_original":input_count == 1,
+                "proof_dispatch_record":dispatched,"signed_outbox_present":outbox.is_some(),
+                "complete_delivery_frames":frames.is_some(),"initial_protection":protected,
+                "attempted_receipt_present":receipt_present,"active_ordinary":status.active_ordinary != 0,
+                "seed_only_guard":status.seed_only_guard,"contradiction_guard":status.contradiction_guard,
+            }),
+        )
+    }
     fn send(&self, input: &Input) -> Check<Value> {
         let (nf, _) = self.onward_funding(input, false)?;
         self.actor(input,|client,actor| {
@@ -1176,6 +1419,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             "status" => run.snapshot(&input, false),
             "check-onward-funding" => run.check_onward_funding(&input),
             "check-onward-quote" => run.check_onward_quote(&input),
+            "check-onward-preparation" => run.check_onward_preparation(&input),
             "send" => run.send(&input),
             "receive" => run.receive(&input),
             _ => Err("I5_PHASE_STAGE"),
@@ -1184,6 +1428,96 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         Ok(result)
     })()
     .inspect_err(|code| eprintln!("DPOS_I5_FAILURE stage={code}"))
+}
+
+#[cfg(test)]
+#[test]
+fn onward_preparation_probe_binds_original_confirm_and_refuses_substitutions() {
+    let command = "12".repeat(16);
+    let quote = crate::pndr_api::Quote {
+        quote_id: "11".repeat(32),
+        legs: vec![crate::pndr_api::QuoteLeg {
+            payment: PaymentLeg {
+                root_hex: "22".repeat(32),
+                asset_hex: hex::encode(cec_nam::note::NATIVE),
+                amount: 100,
+            },
+            bundle_id_hex: "33".repeat(32),
+            policy_commitment_hex: "44".repeat(32),
+            bundle_generation: 1,
+        }],
+        sender_bundle_id_hex: "55".repeat(32),
+        sender_policy_commitment_hex: "66".repeat(32),
+        sender_bundle_generation: 1,
+        network_hex: "77".repeat(32),
+        config_hex: "88".repeat(32),
+        profile_hex: "99".repeat(32),
+        genesis_hex: "aa".repeat(32),
+        fee: 7,
+        memo: "PRIVATE_MEMO_SENTINEL".into(),
+        request_id: None,
+        valid_until: 200,
+        service_allowance: crate::pndr_api::ServiceAllowance::Covered,
+    };
+    // Exact RuntimeClient::retain/load representation; no client, wallet or IPC.
+    let request = crate::runtime_ipc::RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+            operation: Command::Confirm {
+                command_id: command.clone(),
+                quote: quote.clone(),
+            },
+        },
+    };
+    let sha = hex::encode(Sha256::digest(serde_json::to_vec(&request).unwrap()));
+    assert_eq!(retained_confirm_binding(&command, &quote, &sha), Ok(()));
+    let mut changed = quote.clone();
+    changed.legs[0].payment.amount += 1;
+    for (id, approval, digest) in [
+        ("34".repeat(16), &quote, sha.clone()),
+        (command.clone(), &changed, sha.clone()),
+        (command.clone(), &quote, "00".repeat(32)),
+    ] {
+        assert_eq!(
+            retained_confirm_binding(&id, approval, &digest),
+            Err("I5_PREPARATION_CONFIRM_BINDING")
+        );
+    }
+    assert_eq!(
+        retained_confirm_binding("invalid", &quote, &sha),
+        Err("I5_PREPARATION_CONFIRM")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn onward_preparation_probe_redacts_metadata_and_refuses_non_boolean_fields() {
+    let metadata = json!({"original_request_bound":true,"workflow_present":true,
+        "send_request_present":true,"intent_present":true,"intent_prepared":true,
+        "intent_proved":false,"exact_redeemed_input":true,"input_lock_matches_original":true,
+        "proof_dispatch_record":true,"signed_outbox_present":false,
+        "complete_delivery_frames":false,"initial_protection":false,
+        "attempted_receipt_present":true,"active_ordinary":true,
+        "seed_only_guard":false,"contradiction_guard":false,
+        "nullifier":"PRIVATE_NF_SENTINEL","quote":"PRIVATE_QUOTE_SENTINEL",
+        "witness":"PRIVATE_WITNESS_SENTINEL"});
+    let report = preparation_probe_report(1231, 42, 1, &metadata).unwrap();
+    assert_eq!(report.as_object().unwrap().len(), 22);
+    assert_eq!(report["proof_dispatch_record"], true);
+    assert_eq!(report["signed_outbox_present"], false);
+    assert_eq!(report["actor_started"], false);
+    assert_eq!(report["financial_steps"], 0);
+    assert_eq!(report["input_count"], 1);
+    let encoded = serde_json::to_string(&report).unwrap();
+    for forbidden in ["PRIVATE_", "nullifier", "quote", "witness"] {
+        assert!(!encoded.contains(forbidden));
+    }
+    let mut invalid = metadata;
+    invalid["proof_dispatch_record"] = "PRIVATE_ERROR_SENTINEL".into();
+    assert_eq!(
+        preparation_probe_report(1231, 42, 1, &invalid),
+        Err("I5_PREPARATION_METADATA")
+    );
 }
 
 #[cfg(test)]

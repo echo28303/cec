@@ -2069,12 +2069,14 @@ impl Backend for PndrOwnerBackend {
                             )?
                         }
                     } else {
-                        self.contact.begin_confirmed(
-                            &mut self.wallet,
-                            &mut self.view,
-                            &pending.operation,
-                            now,
-                        )?
+                        proof_stage("BEGIN_CONFIRMED", || {
+                            self.contact.begin_confirmed(
+                                &mut self.wallet,
+                                &mut self.view,
+                                &pending.operation,
+                                now,
+                            )
+                        })?
                     };
                     match begun {
                         PndrBegin::Proof(intent) => {
@@ -2082,7 +2084,9 @@ impl Backend for PndrOwnerBackend {
                             pending.phase = Phase::ProofReady;
                             // Reservation advances the durable joint selection.
                             // Bind proof preparation to that genuine selected head.
-                            self.wallet.refresh_view(&mut self.view)?;
+                            proof_stage("VIEW_REFRESH", || {
+                                self.wallet.refresh_view(&mut self.view)
+                            })?;
                         }
                         PndrBegin::Retained => {
                             pending.phase = Phase::Deferred;
@@ -2093,11 +2097,13 @@ impl Backend for PndrOwnerBackend {
                 if pending.phase != Phase::ProofReady {
                     return Ok(None);
                 }
-                let capacity = self.services.preflight_full_workflow(
-                    &mut self.wallet,
-                    pending.operation.native_command,
-                    self.services.send_publication_bound(),
-                )?;
+                let capacity = proof_stage("PREFLIGHT_BEFORE_DISPATCH", || {
+                    self.services.preflight_full_workflow(
+                        &mut self.wallet,
+                        pending.operation.native_command,
+                        self.services.send_publication_bound(),
+                    )
+                })?;
                 if !capacity.service_credit_authorization_verified {
                     return Err(WalletError::Limit);
                 }
@@ -2140,20 +2146,24 @@ impl Backend for PndrOwnerBackend {
                     Instant::now(),
                 )?;
                 let intent = pending.intent.as_mut().ok_or(WalletError::Artifact)?;
-                self.wallet.pndr_prepare_current_proof(
-                    &mut self.view,
-                    intent,
-                    trusted_now,
-                    deadline,
-                )?;
+                proof_stage("PREPARE_CURRENT_PROOF", || {
+                    self.wallet.pndr_prepare_current_proof(
+                        &mut self.view,
+                        intent,
+                        trusted_now,
+                        deadline,
+                    )
+                })?;
                 // Persist before handing spending material to any worker. A
                 // lost result or crash after this boundary remains guarded.
                 checked_proof_deadline(deadline, None, Instant::now())?;
                 if !recovering {
-                    self.wallet.pndr_mark_owner_proof_dispatch(
-                        pending.operation.command,
-                        pending.operation.native_command,
-                    )?;
+                    proof_stage("MARK_DISPATCH", || {
+                        self.wallet.pndr_mark_owner_proof_dispatch(
+                            pending.operation.command,
+                            pending.operation.native_command,
+                        )
+                    })?;
                 } else if !self
                     .wallet
                     .pndr_owner_proof_dispatched(pending.operation.native_command)?
