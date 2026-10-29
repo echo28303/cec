@@ -1173,9 +1173,12 @@ impl Journey {
         )?;
         let mut owner = ck(dpos_i5_native::open(&path), "I5_PREPARATION_OPEN")?;
         need(
-            owner.view.height() == input.height,
+            owner.view.height() >= input.height,
             "I5_PREPARATION_CURRENT_PROTECTED_HEIGHT",
         )?;
+        // The retained input fixes the original context, not the current tip.
+        // Opening authenticates the already protected view; this probe never Syncs.
+        let protected_height = owner.view.height();
         let saved: Value = read(&self.root.join("onward-intent.json"))?;
         let command = saved["command"].as_str().ok_or("I5_PREPARATION_COMMAND")?;
         need(
@@ -1328,7 +1331,7 @@ impl Journey {
         };
         let (status, _, generation) = ck(owner.wallet.runtime_status(), "I5_PREPARATION_STATUS")?;
         preparation_probe_report(
-            input.height,
+            protected_height,
             generation,
             input_count,
             &json!({
