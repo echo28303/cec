@@ -365,5 +365,244 @@ class CurrentJourneyTests(unittest.TestCase):
                         port.assert_not_called()
 
 
+class OfflineBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='cec-i5-offline-mock-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        patched = mock.patch.object(driver, 'ROOT', self.root)
+        patched.start(); self.addCleanup(patched.stop)
+        for relative in ('captures', 'native', 'history', 'w', 'w/r', 'w/r/wallet', 'w/r/keyring', 'w/r/public-pages'):
+            (self.root/relative).mkdir(mode=0o700)
+        driver.save(self.root/'native/generated-public.json', {'chain_id': 'component-chain',
+            'genesis_entitlements': [{'owner_hex': 'carol', 'role': 'delegation', 'identity_hex': 'entitlement'}]})
+        driver.save(self.root/'identities.json', {'owners': {'carol': 'carol'}})
+        driver.save(self.root/'prospective-plan.json', driver.journey_plan())
+        self.capture_record('014-claim-submit')
+        self.events = []
+        events = self.events
+        root = self.root
+        class Run:
+            manifest = {'validators': [{'operator_id': 'v000'}], 'run_id': 'run',
+                'network_id_hex': '01'*32, 'config_hash_hex': '02'*32,
+                'profile_id_hex': '03'*32, 'engine_genesis_sha256': '04'*32}
+            manifest_hash = '05'*32
+            def __init__(self):
+                self.depth = 0; self.engine_live = True; self.node_live = True; self.starts = 0
+                self.engine = {'operator': 'v000', 'kind': 'engine', 'pid': -2, 'start_ticks': '2',
+                               'executable': '/unused/engine', 'terminal': None}
+                self.node = {'operator': 'v000', 'kind': 'node', 'pid': -1, 'start_ticks': '1'}
+                self.rows = [self.engine, self.node]
+                self.state = {'height': 238, 'round': 0, 'step': 3, 'state_sha256': '06'*32,
+                              'private_journal': {'sha256': '07'*32, 'bytes': 100}}
+                self.heads = [{'height': 237, 'state_hash_hex': '08'*32,
+                               'config_hash_hex': '02'*32, 'profile_id_hex': '03'*32}]*3
+                self.health_calls = 0
+            @contextlib.contextmanager
+            def lock(self):
+                events.append('lock'); self.depth += 1
+                try: yield
+                finally: self.depth -= 1; events.append('unlock')
+            def processes(self): return self.rows
+            def latest(self, rows, operator, kind): return next((row for row in reversed(rows) if row['kind'] == kind), None)
+            def check_process(self, row): return self.engine_live if row['kind'] == 'engine' else self.node_live
+            def terminate(self, row):
+                assert self.depth and row is self.engine and self.node_live
+                events.append('terminate'); self.engine_live = False; row['terminal'] = 'STOPPED_PIDFD_EXIT_OBSERVED'
+            def guard_stopped(self, row):
+                assert self.depth and not self.engine_live and self.node_live
+                events.append('guard-stopped'); row['native_signing_state_after_stop'] = dict(self.state)
+            def save_processes(self, rows):
+                assert self.depth; events.append('save-processes')
+            def native_preflight(self, operator):
+                assert self.depth and not self.engine_live; return dict(self.state)
+            def health(self):
+                assert self.depth and not self.engine_live and self.node_live
+                events.append('local-health')
+                value = self.heads[min(self.health_calls, len(self.heads)-1)]
+                self.health_calls += 1
+                return dict(value)
+            def start(self):
+                assert not self.depth
+                self.starts += 1
+                if self.starts > 1:
+                    evidence = driver.read_json(root/'original-owner-offline.json')
+                    assert evidence['status'] == 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE'
+                    assert not (root/'w/r').exists()
+                events.append('start'); self.engine_live = True
+            def stop(self): events.append('full-stop'); return {'status': 'STOPPED'}
+        self.run = Run()
+        self.journey = driver.Journey(None, None, self.run, {})
+        self.journey.check_clock = mock.Mock()
+        self.journey.api = lambda operation, **fields: self.run.health() if operation == 'get_health' else self.fail('native RPC during quiescence')
+        def phase(stage, **fields):
+            self.events.append(stage)
+            if stage == 'inventory':
+                self.assertTrue(self.run.depth)
+                self.assertFalse(self.run.engine_live)
+                self.assertTrue(self.run.node_live)
+                self.capture_record('015-owner-inventory')
+                return {'boundary': 'before-loss', 'height': 118, 'source_objects': 236,
+                        'source_bytes': 400000, 'source_bytes_cap': 64*1024*1024}, self.root/'unused'
+            return {}, self.root/'config'
+        self.journey.phase = mock.Mock(side_effect=phase)
+        self.journey.current = mock.Mock(side_effect=AssertionError('history/current while paused'))
+        self.journey.history = mock.Mock(side_effect=AssertionError('history/current while paused'))
+
+    def capture_record(self, label):
+        folder = self.root/'captures'/label
+        folder.mkdir(mode=0o700)
+        driver.save(folder/'process.json', {'pid': -1, 'argv': ['/unused']})
+        driver.save(folder/'result.json', {'exit_code': 0})
+
+    def test_engine_stops_before_full_inventory_and_durable_inode_move(self):
+        before = {name: (self.root/'w/r'/name).stat().st_ino for name in ('wallet', 'keyring', 'public-pages')}
+        evidence = self.journey.take_original_owner_offline(242)
+        self.assertEqual(self.events[:6], ['lock', 'terminate', 'guard-stopped', 'save-processes', 'local-health', 'inventory'])
+        self.assertEqual(self.events[-1], 'unlock')
+        self.assertNotIn('start', self.events)
+        self.assertEqual(driver.read_json(self.root/'original-owner-offline.json'), evidence)
+        self.assertEqual(evidence['engine_quiescence']['stopped_signer_height'], 238)
+        self.assertEqual(evidence['local_after_rename']['height'], 237)
+        self.assertFalse(self.run.engine_live); self.assertTrue(self.run.node_live)
+        self.assertFalse((self.root/'w/r').exists())
+        self.assertEqual({name: (self.root/'offline-owner/r'/name).stat().st_ino for name in before}, before)
+        self.journey.current.assert_not_called(); self.journey.history.assert_not_called()
+        self.run.start()
+        self.assertEqual(self.events[-1], 'start')
+
+    def test_pending_pre_stop_commit_may_advance_below_signer_ceiling(self):
+        later = {**self.run.heads[0], 'height': 238, 'state_hash_hex': '09'*32}
+        self.run.heads = [self.run.heads[0], self.run.heads[0], later]
+        evidence = self.journey.take_original_owner_offline(242)
+        self.assertEqual(evidence['local_before_rename']['height'], 237)
+        self.assertEqual(evidence['local_after_rename'], later)
+
+    def test_already_e_signer_or_local_head_refuses_before_inventory_and_rename(self):
+        for kind in ('signed-e', 'head-above-s', 'wrong-context', 'node-stopped', 'exit-unobserved'):
+            with self.subTest(kind=kind):
+                # Each refusal precedes inventory and leaves this same test owner in place.
+                self.run.engine_live = True; self.run.node_live = True; self.run.engine['terminal'] = None
+                self.run.state['height'] = 242 if kind == 'signed-e' else 238
+                self.run.heads = [{'height': 239 if kind == 'head-above-s' else 237,
+                    'state_hash_hex': '08'*32, 'config_hash_hex': 'ff'*32 if kind == 'wrong-context' else '02'*32,
+                    'profile_id_hex': '03'*32}]
+                self.run.health_calls = 0
+                terminate = self.run.terminate
+                if kind == 'node-stopped': self.run.node_live = False
+                if kind == 'exit-unobserved':
+                    self.run.terminate = lambda row: (setattr(self.run, 'engine_live', False), row.update(terminal='NOT_RUNNING_EXIT_UNOBSERVED'))
+                self.journey.phase.reset_mock()
+                with self.assertRaises(driver.Refused): self.journey.take_original_owner_offline(242)
+                self.run.terminate = terminate
+                self.journey.phase.assert_not_called()
+                self.assertTrue((self.root/'w/r').is_dir())
+                self.assertFalse((self.root/'offline-owner/r').exists())
+                self.assertNotIn('start', self.events)
+
+    def test_head_rewind_same_height_hash_or_guard_change_refuses_before_rename(self):
+        original = self.run.heads[0]
+        for kind in ('rewind', 'same-height-hash', 'changed-guard'):
+            with self.subTest(kind=kind):
+                self.run.engine_live = True; self.run.engine['terminal'] = None; self.run.health_calls = 0
+                self.run.state['state_sha256'] = '06'*32
+                self.run.heads = [original, {**original, 'height': 236} if kind == 'rewind' else {**original, 'state_hash_hex': '09'*32}]
+                phase = self.journey.phase.side_effect
+                if kind == 'changed-guard':
+                    def changed(*args, **fields):
+                        result = phase(*args, **fields); self.run.state['state_sha256'] = 'ff'*32; return result
+                    self.journey.phase.side_effect = changed
+                with self.assertRaises(driver.Refused): self.journey.take_original_owner_offline(242)
+                self.journey.phase.side_effect = phase
+                self.assertTrue((self.root/'w/r').is_dir())
+                self.assertFalse((self.root/'offline-owner/r').exists())
+                self.assertNotIn('start', self.events)
+                # Only disposable mock capture evidence is reset between negative inputs.
+                folder = self.root/'captures/015-owner-inventory'
+                for file in folder.iterdir(): file.unlink()
+                folder.rmdir()
+
+    def test_rename_failure_never_restarts_engine(self):
+        with mock.patch.object(driver.os, 'rename', side_effect=OSError('component')):
+            with self.assertRaises(OSError): self.journey.take_original_owner_offline(242)
+        self.assertTrue((self.root/'w/r').exists())
+        self.assertEqual(driver.read_json(self.root/'original-owner-offline.json')['status'], 'OWNER_LOSS_UNVERIFIED')
+        self.assertNotIn('start', self.events)
+
+    def test_post_move_rewind_preserves_uncertainty_and_does_not_restart(self):
+        self.run.heads = [self.run.heads[0], self.run.heads[0], {**self.run.heads[0], 'height': 236}]
+        with self.assertRaisesRegex(driver.Refused, 'PAUSED_LOCAL_HEAD_REWOUND_OR_CHANGED'):
+            self.journey.take_original_owner_offline(242)
+        self.assertFalse((self.root/'w/r').exists())
+        self.assertTrue((self.root/'offline-owner/r').is_dir())
+        self.assertEqual(driver.read_json(self.root/'original-owner-offline.json')['status'], 'OWNER_LOSS_UNVERIFIED')
+        self.assertFalse(self.run.engine_live)
+        self.assertNotIn('start', self.events)
+
+    def test_final_signed_replay_binds_actual_post_move_state_at_h_plus_one(self):
+        later = {**self.run.heads[0], 'height': 238, 'state_hash_hex': '09'*32}
+        self.run.heads = [self.run.heads[0], later, later]
+        evidence = self.journey.take_original_owner_offline(242)
+        replay = {'status': 'VERIFIED_SIGNED_FULL_REPLAY', 'height': 250, 'engine_genesis_sha256': '04'*32}
+        block = {'result': {'block': {'header': {'height': '239', 'chain_id': 'component-chain', 'app_hash': '09'*32}}}}
+        driver.save(self.root/'history/block-239.json', block)
+        self.assertEqual(self.journey.bind_offline_replay(evidence, replay, 242)['height'], 238)
+        for field, value in [('height', '238'), ('chain_id', 'foreign'), ('app_hash', 'ff'*32)]:
+            changed = {'block': {'header': {**block['result']['block']['header'], field: value}}}
+            with mock.patch.object(driver, 'read_json', side_effect=[{'chain_id': 'component-chain'}, changed]):
+                with self.assertRaises(driver.Refused): self.journey.bind_offline_replay(evidence, replay, 242)
+        for changed in ({**replay, 'status': 'HINT_ONLY'}, {**replay, 'height': 238}, {**replay, 'engine_genesis_sha256': 'ff'*32}):
+            with self.assertRaises(driver.Refused): self.journey.bind_offline_replay(evidence, changed, 242)
+        with self.assertRaises(driver.Refused): self.journey.bind_offline_replay({'native_after_rename': {}}, replay, 242)
+
+    def test_execute_restarts_after_durable_loss_and_keeps_distinct_post_e_interruption(self):
+        self.journey.clock = mock.Mock(); self.journey.providers = mock.Mock()
+        self.journey.until = lambda action, predicate, code, *args: self.events.append(code)
+        self.journey.current = mock.Mock(side_effect=[244, 245])
+        adoption = {'planned': {'outputs': ['adopted']}}
+        request = {'planned': {'inputs': ['request'], 'outputs': ['pending']}, 'height': 237}
+        self.journey.operation = mock.Mock(side_effect=[adoption, request])
+        self.journey.finish_after_request = mock.Mock(return_value='finished')
+        self.assertEqual(self.journey.execute(), 'finished')
+        self.assertEqual(self.run.starts, 3)
+        moved = self.events.index('unlock')
+        starts = [index for index, event in enumerate(self.events) if event == 'start']
+        self.assertLess(moved, starts[1])
+        self.assertLess(starts[1], self.events.index('ACTUAL_H_PLUS_TWO_EXIT'))
+        self.assertLess(self.events.index('ACTUAL_H_PLUS_TWO_EXIT'), self.events.index('full-stop'))
+        self.assertLess(self.events.index('full-stop'), starts[2])
+        self.assertEqual(self.journey.operation.call_args_list[-1].kwargs, {'confirm': False})
+        self.assertEqual(self.journey.operation.call_args_list[-1].args[1]['units'], 2048000000000001)
+        self.assertTrue((self.root/'guarded-interruption.json').is_file())
+
+    def test_execute_does_not_restart_after_failed_quiescence_or_inventory(self):
+        self.run.state['height'] = 242
+        self.journey.clock = mock.Mock(); self.journey.providers = mock.Mock()
+        self.journey.until = lambda *args: None
+        self.journey.operation = mock.Mock(side_effect=[{'planned': {'outputs': ['adopted']}},
+            {'planned': {'inputs': ['request']}, 'height': 237}])
+        with self.assertRaisesRegex(driver.Refused, 'STOPPED_SIGNER_NOT_BEFORE_E'):
+            self.journey.execute()
+        self.assertEqual(self.run.starts, 1)
+        self.assertNotIn('full-stop', self.events)
+        self.assertTrue((self.root/'w/r').exists())
+
+    def test_execute_does_not_restart_after_failed_inventory(self):
+        self.journey.clock = mock.Mock(); self.journey.providers = mock.Mock()
+        self.journey.until = lambda *args: None
+        self.journey.operation = mock.Mock(side_effect=[{'planned': {'outputs': ['adopted']}},
+            {'planned': {'inputs': ['request']}, 'height': 237}])
+        phase = self.journey.phase.side_effect
+        def failed(stage, **fields):
+            if stage == 'inventory': raise driver.Refused('COMPONENT_INVENTORY_FAILURE')
+            return phase(stage, **fields)
+        self.journey.phase.side_effect = failed
+        with self.assertRaisesRegex(driver.Refused, 'COMPONENT_INVENTORY_FAILURE'):
+            self.journey.execute()
+        self.assertEqual(self.run.starts, 1)
+        self.assertFalse(self.run.engine_live)
+        self.assertTrue((self.root/'w/r').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -575,83 +575,179 @@ class Journey:
         self.check_funding_origin()
 
     def take_original_owner_offline(self, effective):
-        # Preserve the original device data at an unpassed cold location. Restore
-        # receives only its saved kit/card and the authenticated service/history
-        # endpoints; its old wallet, keyring and public view are unavailable.
-        inventory, _ = self.phase('inventory', height=self.height())
-        need(inventory['boundary'] == 'before-loss' and inventory['source_objects'] >= 2*inventory['height']
-             and inventory['source_bytes'] <= inventory['source_bytes_cap'], 'COMPLETE_ORIGINAL_PUBLIC_SOURCES_BEFORE_LOSS')
-        terminal = []
-        for folder in sorted((ROOT/'captures').iterdir()):
-            if not re.fullmatch(r'\d+-(owner|claim)-.+', folder.name):
-                continue
-            result, process = read_json(folder/'result.json'), read_json(folder/'process.json')
-            need(type(result.get('exit_code')) is int, 'ORIGINAL_OWNER_COMMAND_NOT_TERMINAL')
-            proc = Path('/proc')/str(process['pid'])
-            try:
-                fields = (proc/'stat').read_text().rsplit(')', 1)[1].split()
-                argv = (proc/'cmdline').read_bytes().split(b'\0')[:-1]
-                need(fields[0] == 'Z' or argv != [arg.encode() for arg in process['argv']],
-                     'ORIGINAL_OWNER_COMMAND_STILL_RUNNING')
-            except FileNotFoundError:
-                pass
-            terminal.append({'capture': folder.name, 'exit_code': result['exit_code']})
-        need(len(terminal) >= 2 and terminal[-2]['capture'].endswith('-claim-submit')
-             and terminal[-1]['capture'].endswith('-owner-inventory')
-             and terminal[-2]['exit_code'] == terminal[-1]['exit_code'] == 0, 'ORIGINAL_REQUEST_SUBMIT_TERMINAL')
-        cold = ROOT/'offline-owner'
-        private_dir(cold)
-        need(not os.path.lexists(cold/'r'), 'ABSENT_ORIGINAL_OWNER_RETENTION')
-        records = []
-        for name in ('wallet', 'keyring', 'public-pages'):
-            source = ROOT/'w/r'/name
-            info = source.lstat()
-            need(stat.S_ISDIR(info.st_mode) and not source.is_symlink()
-                 and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
-                 'EXACT_INACTIVE_ORIGINAL_OWNER')
-            records.append({'name': name, 'device': info.st_dev, 'inode': info.st_ino})
-        # One inode-preserving move also makes every original setup secret and
-        # recovery credential unavailable. No lost-device path reaches restore.
-        os.rename(ROOT/'w/r', cold/'r')
-        for row in records:
-            info = (cold/'r'/row['name']).lstat()
-            need((info.st_dev, info.st_ino) == (row['device'], row['inode']),
-                 'EXACT_RETAINED_ORIGINAL_OWNER_INODE')
-        for parent in (ROOT/'w', cold):
-            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        observation = {'status': 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE', 'preserved_inodes': records,
-                       'restoration_receives_cold_path': False, 'terminal_owner_commands': terminal,
-                       'scheduled_effective_height': effective, 'native_after_rename': None}
-        try:
+        # Quiesce the sole producer before the unbounded-by-height inventory.
+        # The live CEC node still serves local GetHealth while its engine is off.
+        with self.run.lock():
+            need(len(self.run.manifest['validators']) == 1, 'ONE_GUARDED_NATIVE_PRODUCER_REQUIRED')
             operator = self.run.manifest['validators'][0]
-            engine = self.run.latest(self.run.processes(), operator['operator_id'], 'engine')
-            need(engine is not None and self.run.check_process(engine), 'ORIGINAL_NATIVE_ENGINE_NOT_RUNNING')
-            request = urllib.request.Request(f'http://{operator["engine_rpc"]}/status')
-            with self.lab.OPENER.open(request, timeout=10) as response:
-                raw = response.read(MAX_JSON+1)
-            need(0 < len(raw) <= MAX_JSON, 'NATIVE_STATUS_BOUND')
-            status = json.loads(raw)['result']
-            info, sync = status['node_info'], status['sync_info']
-            height = int(sync['latest_block_height'])
-            observation['native_after_rename'] = {'height': height, 'block_hash': sync['latest_block_hash'],
-                'native_time': sync['latest_block_time'], 'chain_id': info['network'], 'node_id': info['id'],
-                'status_sha256': hashlib.sha256(raw).hexdigest(), 'engine_pid': engine['pid'],
-                'engine_executable': engine['executable']}
-            need(info['network'] == read_json(ROOT/'native/generated-public.json')['chain_id']
-                 and info['id'] == operator['engine_node_id'] and sync['catching_up'] is False
-                 and str(height) == sync['latest_block_height'] and 0 < height < effective <= 4096
-                 and type(sync['latest_block_hash']) is str and re.fullmatch(r'[0-9A-Fa-f]{64}', sync['latest_block_hash'])
-                 and self.run.check_process(engine), 'ORIGINAL_DEVICE_NOT_OBSERVED_BEFORE_E')
-        except BaseException as error:
-            observation['observation_error'] = str(error) if isinstance(error, Refused) else type(error).__name__
-            save(ROOT/'original-owner-offline.json', observation)
-            raise
-        save(ROOT/'original-owner-offline.json', observation)
+            processes = self.run.processes()
+            engine = self.run.latest(processes, operator['operator_id'], 'engine')
+            node = self.run.latest(processes, operator['operator_id'], 'node')
+            need(engine is not None and node is not None
+                 and self.run.check_process(engine) and self.run.check_process(node)
+                 and [row for row in processes if row['kind'] == 'engine' and self.run.check_process(row)] == [engine],
+                 'EXACT_LIVE_ENGINE_AND_NODE_REQUIRED')
+            self.run.terminate(engine)
+            need(engine.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED'
+                 and not self.run.check_process(engine), 'OBSERVED_ENGINE_EXIT_REQUIRED')
+            self.run.guard_stopped(engine)
+            self.run.save_processes(processes)
+            stopped = engine['native_signing_state_after_stop']
+            ceiling = stopped['height']
+            # A returned native signature is persisted before it is exposed.
+            # This ceiling also excludes an E certificate queued toward ABCI;
+            # a merely lagging GetHealth response cannot establish that bound.
+            need(type(ceiling) is int and type(effective) is int and 0 < ceiling < effective <= 4096,
+                 'STOPPED_SIGNER_NOT_BEFORE_E')
+            context = {name: self.run.manifest[name] for name in
+                       ('network_id_hex', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')}
+            context['chain_id'] = read_json(ROOT/'native/generated-public.json')['chain_id']
+
+            def paused_head():
+                current = self.run.processes()
+                need(self.run.latest(current, operator['operator_id'], 'engine') == engine
+                     and self.run.latest(current, operator['operator_id'], 'node') == node
+                     and self.run.check_process(node)
+                     and not any(self.run.check_process(row) for row in current if row['kind'] == 'engine'),
+                     'PAUSED_ENGINE_OR_NODE_CHANGED')
+                need(self.run.native_preflight(operator) == stopped, 'STOPPED_SIGNING_STATE_CHANGED')
+                health = self.api('get_health')
+                need(type(health.get('height')) is int and 0 < health['height'] <= ceiling
+                     and health['height'] < effective
+                     and health.get('config_hash_hex') == context['config_hash_hex']
+                     and health.get('profile_id_hex') == context['profile_id_hex']
+                     and type(health.get('state_hash_hex')) is str
+                     and HEX.fullmatch(health['state_hash_hex']), 'PAUSED_LOCAL_HEAD_NOT_BEFORE_E')
+                return {name: health[name] for name in
+                        ('height', 'state_hash_hex', 'config_hash_hex', 'profile_id_hex')}
+
+            def next_head(previous):
+                current = paused_head()
+                need(current['height'] >= previous['height']
+                     and (current['height'] != previous['height']
+                          or current['state_hash_hex'] == previous['state_hash_hex']),
+                     'PAUSED_LOCAL_HEAD_REWOUND_OR_CHANGED')
+                return current
+
+            self.check_clock()
+            before = paused_head()
+            inventory, _ = self.phase('inventory', height=before['height'])
+            need(inventory['boundary'] == 'before-loss' and 0 < inventory['height'] <= before['height']
+                 and inventory['source_objects'] >= 2*inventory['height']
+                 and inventory['source_bytes'] <= inventory['source_bytes_cap'],
+                 'COMPLETE_ORIGINAL_PUBLIC_SOURCES_BEFORE_LOSS')
+            terminal = []
+            for folder in sorted((ROOT/'captures').iterdir()):
+                if not re.fullmatch(r'\d+-(owner|claim)-.+', folder.name):
+                    continue
+                result, process = read_json(folder/'result.json'), read_json(folder/'process.json')
+                need(type(result.get('exit_code')) is int, 'ORIGINAL_OWNER_COMMAND_NOT_TERMINAL')
+                proc = Path('/proc')/str(process['pid'])
+                try:
+                    fields = (proc/'stat').read_text().rsplit(')', 1)[1].split()
+                    argv = (proc/'cmdline').read_bytes().split(b'\0')[:-1]
+                    need(fields[0] == 'Z' or argv != [arg.encode() for arg in process['argv']],
+                         'ORIGINAL_OWNER_COMMAND_STILL_RUNNING')
+                except FileNotFoundError:
+                    pass
+                terminal.append({'capture': folder.name, 'exit_code': result['exit_code']})
+            need(len(terminal) >= 2 and terminal[-2]['capture'].endswith('-claim-submit')
+                 and terminal[-1]['capture'].endswith('-owner-inventory')
+                 and terminal[-2]['exit_code'] == terminal[-1]['exit_code'] == 0, 'ORIGINAL_REQUEST_SUBMIT_TERMINAL')
+            cold = ROOT/'offline-owner'
+            private_dir(cold)
+            need(not os.path.lexists(cold/'r'), 'ABSENT_ORIGINAL_OWNER_RETENTION')
+            records = []
+            for name in ('wallet', 'keyring', 'public-pages'):
+                source = ROOT/'w/r'/name
+                info = source.lstat()
+                need(stat.S_ISDIR(info.st_mode) and not source.is_symlink()
+                     and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
+                     'EXACT_INACTIVE_ORIGINAL_OWNER')
+                records.append({'name': name, 'device': info.st_dev, 'inode': info.st_ino})
+            # Already signed pre-stop commits may finish in the CEC node.
+            # Every such height is still bounded by S<E, without assuming drain.
+            before_rename = next_head(before)
+            observation = {'schema': 'cec-dpos-i5-offline-quiescence-v1',
+                'status': 'OWNER_LOSS_UNVERIFIED', 'run_id': self.run.manifest['run_id'],
+                'manifest_sha256': self.run.manifest_hash, 'context': context,
+                'preserved_inodes': records, 'restoration_receives_cold_path': False,
+                'terminal_owner_commands': terminal, 'scheduled_effective_height': effective,
+                'engine_quiescence': {'pid': engine['pid'], 'start_ticks': engine['start_ticks'],
+                    'terminal': engine['terminal'], 'executable': engine['executable'],
+                    'stopped_signer_height': ceiling,
+                    'stopped_state_sha256': hashlib.sha256(encoded(stopped)).hexdigest(),
+                    'node_pid': node['pid'], 'node_start_ticks': node['start_ticks']},
+                'local_before_inventory': before, 'local_before_rename': before_rename,
+                'local_after_rename': None,
+                'authentication': 'provisional local state; final signed replay required'}
+            try:
+                # One inode-preserving move also removes the setup credentials.
+                # Restore never receives this retained cold path.
+                os.rename(ROOT/'w/r', cold/'r')
+                for row in records:
+                    info = (cold/'r'/row['name']).lstat()
+                    need((info.st_dev, info.st_ino) == (row['device'], row['inode']),
+                         'EXACT_RETAINED_ORIGINAL_OWNER_INODE')
+                for parent in (ROOT/'w', cold):
+                    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                self.check_clock()
+                after = next_head(before_rename)
+                observation['local_after_rename'] = after
+                observation['status'] = 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE'
+                save(ROOT/'original-owner-offline.json', observation)
+            except BaseException as error:
+                observation['status'] = 'OWNER_LOSS_UNVERIFIED'
+                observation['observation_error'] = str(error) if isinstance(error, Refused) else type(error).__name__
+                # Preserve uncertain move evidence; never restart on this path.
+                if not os.path.lexists(ROOT/'original-owner-offline.json'):
+                    save(ROOT/'original-owner-offline.json', observation)
+                raise
         return observation
+
+    def bind_offline_replay(self, offline, replay, effective):
+        # This runs only after the existing full signed verifier has accepted
+        # this same transcript. Header H+1 commits application state after H.
+        need(offline.get('schema') == 'cec-dpos-i5-offline-quiescence-v1'
+             and offline.get('status') == 'ORIGINAL_WORKING_DEVICE_UNAVAILABLE'
+             and offline.get('run_id') == self.run.manifest['run_id']
+             and offline.get('manifest_sha256') == self.run.manifest_hash
+             and offline.get('scheduled_effective_height') == effective,
+             'EXACT_OFFLINE_QUIESCENCE_EVIDENCE_REQUIRED')
+        context = offline['context']
+        need(all(context.get(name) == self.run.manifest[name] for name in
+                 ('network_id_hex', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256'))
+             and context.get('chain_id') == read_json(ROOT/'native/generated-public.json')['chain_id'],
+             'OFFLINE_REPLAY_CONTEXT_CHANGED')
+        head = offline['local_after_rename']
+        ceiling = offline['engine_quiescence']['stopped_signer_height']
+        heads = [offline['local_before_inventory'], offline['local_before_rename'], head]
+        need(type(ceiling) is int and ceiling < effective
+             and all(type(row['height']) is int and 0 < row['height'] <= ceiling
+                     and row['config_hash_hex'] == context['config_hash_hex']
+                     and row['profile_id_hex'] == context['profile_id_hex'] for row in heads)
+             and all(right['height'] >= left['height']
+                     and (right['height'] != left['height'] or right['state_hash_hex'] == left['state_hash_hex'])
+                     for left, right in zip(heads, heads[1:]))
+             and replay.get('status') == 'VERIFIED_SIGNED_FULL_REPLAY'
+             and replay.get('engine_genesis_sha256') == context['engine_genesis_sha256']
+             and type(replay.get('height')) is int and head['height']+1 <= replay['height'],
+             'SIGNED_REPLAY_OFFLINE_BOUNDARY_REQUIRED')
+        block = read_json(ROOT/'history'/f'block-{head["height"]+1}.json')
+        if 'result' in block:
+            block = block['result']
+        header = block['block']['header']
+        need(header['height'] == str(head['height']+1)
+             and header['chain_id'] == context['chain_id']
+             and type(header.get('app_hash')) is str
+             and header['app_hash'].lower() == head['state_hash_hex'],
+             'SIGNED_REPLAY_BINDS_BEFORE_E_LOCAL_STATE')
+        return {'height': head['height'], 'signed_header_height': head['height']+1,
+                'state_hash_hex': head['state_hash_hex'], 'engine_genesis_sha256': context['engine_genesis_sha256']}
 
     def execute(self):
         self.run.start()
@@ -678,6 +774,10 @@ class Journey:
         snapshot = ((request['height']-initial+1+epoch-1)//epoch)*epoch+initial-1
         effective = snapshot+2
         offline = self.take_original_owner_offline(effective)
+        self.check_clock()
+        # The successful move evidence is durable and run.lock is released.
+        # Ordinary start reuses the live node and validates retained signing state.
+        self.run.start()
         # No owner command follows submission until original-kit restore. Native
         # observation never opens the original owner or supplies private claims.
         request_id = request['planned']['inputs'][0]
@@ -728,14 +828,7 @@ class Journey:
         recipient, _ = self.phase('status', owner=1, height=final_height, transaction=onward['transaction'])
         replay = self.capture.call('authenticated-replay', [self.run.binary('generator'), '__replay', ROOT/'native', ROOT/'history', final_height], 1800)
         need(replay['status'] == 'VERIFIED_SIGNED_FULL_REPLAY', 'FINAL_SIGNED_REPLAY')
-        observed_native = offline['native_after_rename']
-        block = read_json(ROOT/'history'/f'block-{observed_native["height"]}.json')
-        if 'result' in block:
-            block = block['result']
-        need(block['block_id']['hash'].lower() == observed_native['block_hash'].lower()
-             and int(block['block']['header']['height']) == observed_native['height'] < effective
-             and block['block']['header']['chain_id'] == observed_native['chain_id'],
-             'SIGNED_REPLAY_BINDS_BEFORE_E_NATIVE_OBSERVATION')
+        offline_binding = self.bind_offline_replay(offline, replay, effective)
         need(sender['exit_result'] == result, 'FINAL_ORIGINAL_EXIT_RESULT_UNCHANGED')
         payment = sender['payment']
         need(payment is not None and payment['ordinary_transfer'] is True and payment['fee'] == 7
@@ -768,7 +861,7 @@ class Journey:
         need(0 < empty < final_height, 'ACTUAL_EMPTY_AND_NONEMPTY_REWARDED_BLOCKS')
         return {'schema': 'cec-dpos-i5-native-journey-result-v1', 'status': 'NATIVE_JOURNEY_EXECUTED',
                 'request_height': request['height'], 'snapshot_height': snapshot, 'effective_height': effective,
-                'original_owner_offline': offline,
+                'original_owner_offline': offline, 'before_e_signed_replay_binding': offline_binding,
                 'immutable_exit': result, 'adoption': adoption, 'request': request, 'recovered_request': recovered_request,
                 'realization': realization, 'closure': closure, 'redemption': redemption,
                 'onward': onward, 'sender': sender, 'recipient': recipient, 'replay': replay,

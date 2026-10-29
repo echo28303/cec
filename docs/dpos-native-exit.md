@@ -65,6 +65,22 @@ verified native history in a clean environment. It does not copy the original
 working wallet or a runner's claim openings. Missing protected data or
 unverified history must refuse realization/redemption.
 
+Before deliberate device loss, the controller stops its exact owned engine
+through the maintained guarded lifecycle while retaining the same live node.
+The stopped signer's highest exposed signing height S and local committed head
+H must both remain below E. A queued earlier commit may advance H monotonically
+up to S; fixed context, unchanged stopped signing state and equal state hashes
+at equal heights remain required. This bounds native progress during the complete
+inventory and inode-preserving device move without a timing margin or clock
+change. Ordinary guarded restart follows a durable successful owner-loss record;
+a failed boundary does not restart automatically. The distinct required full
+interruption after E remains part of the journey.
+
+The paused node observations are provisional. The final full signed native
+replay must bind the observed post-move state hash at H to the signed header's
+application hash at H+1 under the original context. No native RPC or checkpoint
+is requested while its engine is stopped.
+
 R1 protects the exact original public source graph under replay record v5 and
 Joint export v3. Each selected H retains original blocks/commits 1..H and every
 required transition-validator export, bound to the original context and evidence
