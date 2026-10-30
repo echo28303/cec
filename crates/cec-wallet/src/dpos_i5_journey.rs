@@ -415,6 +415,24 @@ fn retained_onward_command_binding(
         "I5_RETAINED_COMMAND_BINDING",
     )
 }
+fn retained_client_fingerprint(
+    client: &RuntimeClient,
+    retained: &RetainedCommand,
+) -> Check<[u8; 32]> {
+    let mut hash = Sha256::new();
+    for path in [
+        ck(client.request_file(retained), "I5_RETAINED_CLIENT_PATH")?,
+        ck(client.receipt_file(retained), "I5_RETAINED_CLIENT_PATH")?,
+    ] {
+        let bytes = zeroize::Zeroizing::new(ck(
+            crate::runtime_client::read_private_file(&path, crate::runtime_ipc::MAX_FRAME),
+            "I5_RETAINED_CLIENT_FILE",
+        )?);
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes.as_slice());
+    }
+    Ok(hash.finalize().into())
+}
 // Exclude only normal history/head progression and the initial-protection marker.
 // The original financial rows, lock and ciphertexts must survive both unchanged.
 fn retained_onward_fingerprint(
@@ -1939,22 +1957,7 @@ impl Journey {
             request.local_command,
             native,
         )?;
-        let client_fingerprint = || -> Check<[u8; 32]> {
-            let mut hash = Sha256::new();
-            for path in [
-                ck(client.request_file(&retained), "I5_RETAINED_CLIENT")?,
-                ck(client.receipt_file(&retained), "I5_RETAINED_CLIENT")?,
-            ] {
-                let bytes = zeroize::Zeroizing::new(ck(
-                    crate::runtime_client::read_private_file(&path, 1024 * 1024),
-                    "I5_RETAINED_CLIENT",
-                )?);
-                hash.update((bytes.len() as u64).to_be_bytes());
-                hash.update(bytes.as_slice());
-            }
-            Ok(hash.finalize().into())
-        };
-        let client_before = client_fingerprint()?;
+        let client_before = retained_client_fingerprint(&client, &retained)?;
         let before = preparation_fingerprint(&mut owner, native, payout)?;
         let financial_before = retained_onward_fingerprint(&mut owner, native, payout)?;
         let selected_before = owner.view.selection_hash();
@@ -1989,15 +1992,14 @@ impl Journey {
             "I5_RETAINED_OUTBOX",
         )?
         .ok_or("I5_RETAINED_OUTBOX")?;
-        let mut checked =
-            ledger.validate_candidates(&self.genesis.crypto(), std::slice::from_ref(&outbox.bytes));
-        need(checked.len() == 1, "I5_RETAINED_CANDIDATE_COUNT")?;
         let checked = ck(
-            checked.pop().ok_or("I5_RETAINED_CANDIDATE_COUNT")?,
+            ledger.validate_retained_payment(&self.genesis.crypto(), &outbox.bytes),
             "I5_RETAINED_CANDIDATE",
         )?;
+        // The outbox reader already binds the candidate fee to this exact
+        // retained request; raw eligibility grants no checkpoint receipt.
         need(
-            *checked.tx_id() == outbox.tx && checked.fee() == 7,
+            checked == outbox.tx && request.fee == 7,
             "I5_RETAINED_CANDIDATE_BINDING",
         )?;
         let contact = self.role("contact")?;
@@ -2177,7 +2179,7 @@ impl Journey {
             "I5_RETAINED_RECEIPT",
         )?;
         need(
-            client_before == client_fingerprint()?,
+            client_before == retained_client_fingerprint(&client, &retained)?,
             "I5_RETAINED_CLIENT_CHANGED",
         )?;
         need(Instant::now() < deadline, "I5_RETAINED_DEADLINE")?;
@@ -2436,6 +2438,70 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         Ok(result)
     })()
     .inspect_err(|code| eprintln!("DPOS_I5_FAILURE stage={code}"))
+}
+
+#[cfg(test)]
+#[test]
+fn retained_client_fingerprint_reads_real_private_files_and_refuses_public_permissions() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let directory = std::env::temp_dir().join(format!(
+        "cec-i5-retained-client-fingerprint-{}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(directory.join("client"))
+        .unwrap();
+    let client =
+        RuntimeClient::open(&directory.join("absent.sock"), &directory.join("client")).unwrap();
+    // The absent runtime retains an actual attempted/Unknown receipt. This
+    // tests private file reading only; no actor, wallet or recovery runs.
+    let retained = client
+        .retain(crate::runtime_ipc::TypedRuntimeCommand::Recover {
+            command_id: "51".repeat(16),
+            original_tx_id_hex: "52".repeat(32),
+        })
+        .unwrap();
+    let response = client.deliver_once(&retained).unwrap();
+    assert!(matches!(
+        response.status,
+        crate::runtime_ipc::ResponseStatus::Unknown
+    ));
+    let request = client.request_file(&retained).unwrap();
+    let receipt = client.receipt_file(&retained).unwrap();
+    let request_before = std::fs::read(&request).unwrap();
+    let receipt_before = std::fs::read(&receipt).unwrap();
+    let before = retained_client_fingerprint(&client, &retained).unwrap();
+    assert_eq!(
+        before,
+        retained_client_fingerprint(&client, &retained).unwrap()
+    );
+    assert_eq!(std::fs::read(&request).unwrap(), request_before);
+    assert_eq!(std::fs::read(&receipt).unwrap(), receipt_before);
+    let mut changed = receipt_before.clone();
+    changed.push(b'\n');
+    std::fs::write(&receipt, changed).unwrap();
+    assert_ne!(
+        before,
+        retained_client_fingerprint(&client, &retained).unwrap()
+    );
+    std::fs::write(&receipt, receipt_before).unwrap();
+    std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        retained_client_fingerprint(&client, &retained),
+        Err("I5_RETAINED_CLIENT_FILE")
+    );
+    std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        before,
+        retained_client_fingerprint(&client, &retained).unwrap()
+    );
+    drop(client);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(test)]

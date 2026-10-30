@@ -13,13 +13,13 @@ pub use swap::{SwapRecord, SwapStatus};
 pub mod staking;
 pub mod state_view;
 use cec_core::{
-    certificate::Receipt,
-    wire::{hash, put_bytes, Context, Reader},
     Id,
+    certificate::Receipt,
+    wire::{Context, Reader, hash, put_bytes},
 };
 use cec_crypto::{
     CheckedPayment as VerifiedPayment, CommitmentTree, NativeCrypto, PaymentContext, PaymentOutput,
-    RootMembership, VerifiedGenesis, TREE_CAPACITY,
+    RootMembership, TREE_CAPACITY, VerifiedGenesis,
 };
 pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
 pub use descriptor::{RECOVERY_CONTRACT, RECOVERY_V2_CONTRACT};
@@ -1035,6 +1035,13 @@ impl Ledger {
             self.accepted_roots(),
             self.registry(),
         )?)
+    }
+    /// Read-only eligibility for exact raw candidate bytes at this committed
+    /// state. This does not supply a receipt or authorize checkpoint application.
+    pub fn validate_retained_payment(&self, crypto: &NativeCrypto, raw: &[u8]) -> Result<Id> {
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .validate_candidate(crypto, raw)
     }
     /// Bounded admission against committed state; no reservation or mutation.
     pub fn validate_entry(&self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
