@@ -25,6 +25,10 @@ use std::{
 };
 const ROOT: &str = crate::dpos_owner::RUN_ROOT;
 const OWNERS: [&str; 3] = ["p", "q", "r"];
+const RETAINED_HEIGHT: u64 = 3010;
+const RETAINED_TRANSACTION: &str =
+    "c4ba2fd8fdef47d676dcd26d90e3a99803fa5c713125ccf932affbf647859455";
+const RETAINED_CANDIDATE: &str = "f4e1e20a7a7b3b3b206c2dfc8a2ae205c9bc4ae37d73167dc0790018902a5a80";
 // Error labels are static; diagnostics never format an underlying input error.
 type Check<T> = Result<T, &'static str>;
 fn ck<T, E>(value: Result<T, E>, code: &'static str) -> Check<T> {
@@ -350,6 +354,124 @@ fn preparation_fingerprint(
         "I5_CAPACITY_FINGERPRINT",
     )?);
     Ok(Sha256::digest(bytes.as_slice()).into())
+}
+fn retained_onward_guard(preparation: &Value) -> Check<()> {
+    need(
+        preparation["status"] == "ONWARD_PREPARATION_CHECKED"
+            && preparation["height"]
+                .as_u64()
+                .is_some_and(|height| (1452..=RETAINED_HEIGHT).contains(&height))
+            && preparation["private_generation"]
+                .as_u64()
+                .is_some_and(|generation| generation >= 48)
+            && preparation["input_count"] == 1
+            && preparation["operation_state"] == "pending"
+            && preparation["transaction"] == RETAINED_TRANSACTION
+            && preparation["candidate_sha256"] == RETAINED_CANDIDATE
+            && preparation["retained_frame_count"] == 2
+            && preparation["expected_frame_count"] == 2
+            && preparation["financial_steps"] == 0
+            && [
+                "original_request_bound",
+                "intent_proved",
+                "exact_redeemed_input",
+                "input_lock_matches_original",
+                "proof_dispatch_record",
+                "signed_outbox_present",
+                "complete_delivery_frames",
+                "attempted_receipt_present",
+            ]
+            .iter()
+            .all(|key| preparation[*key] == true)
+            && [
+                "actor_started",
+                "verified_inclusion",
+                "seed_only_guard",
+                "contradiction_guard",
+            ]
+            .iter()
+            .all(|key| preparation[*key] == false),
+        "I5_RETAINED_SIGNED_BINDING",
+    )
+}
+// Exclude only normal history/head progression and the initial-protection marker.
+// The original financial rows, lock and ciphertexts must survive both unchanged.
+fn retained_onward_fingerprint(
+    owner: &mut crate::CurrentWallet,
+    native: [u8; 32],
+    payout: [u8; 32],
+) -> Check<[u8; 32]> {
+    let outbox = ck(
+        owner.wallet.store.pndr_outbox(&native),
+        "I5_RETAINED_OUTBOX",
+    )?
+    .ok_or("I5_RETAINED_OUTBOX")?;
+    let bytes = zeroize::Zeroizing::new(ck(
+        serde_json::to_vec(&(
+            ck(
+                owner.wallet.store.pndr_send_request(&native),
+                "I5_RETAINED_REQUEST",
+            )?,
+            ck(
+                owner.wallet.store.intent_state(&native),
+                "I5_RETAINED_INTENT",
+            )?,
+            ck(
+                owner.wallet.store.intent_data(&native),
+                "I5_RETAINED_INTENT",
+            )?,
+            ck(owner.wallet.store.lock_data(&payout), "I5_RETAINED_LOCK")?,
+            ck(
+                owner.wallet.pndr_owner_proof_dispatched(native),
+                "I5_RETAINED_DISPATCH",
+            )?,
+            ck(
+                owner.wallet.store.operation(&outbox.tx),
+                "I5_RETAINED_OPERATION",
+            )?,
+            ck(
+                owner.wallet.store.state_data(&outbox.tx),
+                "I5_RETAINED_STATE",
+            )?,
+            ck(
+                owner.wallet.store.pndr_frames(&native),
+                "I5_RETAINED_FRAMES",
+            )?,
+            outbox,
+        )),
+        "I5_RETAINED_FINGERPRINT",
+    )?);
+    Ok(Sha256::digest(bytes.as_slice()).into())
+}
+fn retained_policy(
+    owner: &mut crate::CurrentWallet,
+    worker: &crate::pndr_send_contact::PinnedContactWorker,
+    root: [u8; 32],
+    saved: &crate::wallet_store::pndr_send_store::RecipientData,
+    now: u64,
+) -> Check<()> {
+    let context = ck(
+        cec_crypto::pndr_nd1::Context::decode(&saved.context),
+        "I5_RETAINED_POLICY_CONTEXT",
+    )?;
+    let current = ck(
+        owner
+            .wallet
+            .pndr_current_contact(worker, root, &context, now),
+        "I5_RETAINED_POLICY",
+    )?;
+    need(
+        current.signed_bundle() == saved.policy
+            && current.context() == &context
+            && current.delivery_key().as_slice() == saved.key
+            && current.recovery_key().as_slice() == saved.recovery_key
+            && current.valid_until() == saved.until
+            && current.directory_root() == saved.directory
+            && current.arrangement_root() == saved.arrangement
+            && current.policy_commitment() == saved.receiving_policy
+            && current.locator() == saved.recovery_locator,
+        "I5_RETAINED_POLICY_BINDING",
+    )
 }
 fn id(value: &str) -> Check<[u8; 32]> {
     ck(cec_api::id(value), "I5_ID")
@@ -1746,6 +1868,301 @@ impl Journey {
         report["preparation_fingerprint_unchanged"] = true.into();
         Ok((owner, services, native, payout, report))
     }
+    fn retained_onward(&self, input: &Input, protect_paused: bool) -> Check<Value> {
+        use crate::pndr_owner_services::ProtectionNext;
+        use crate::wallet_store::pndr_send_store::RecipientData;
+        // These stages use the original startup bound, independently of the
+        // later Continue observer. Replay and selected-tail advancement share
+        // this absolute end; no native/financial timer is renewed here.
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        let _coordinator_scope = crate::pndr_send_protection::coordinator_request_scope(deadline);
+        let (mut owner, services, native, payout, preparation) =
+            self.open_onward_preparation(input)?;
+        retained_onward_guard(&preparation)?;
+        let client = ck(
+            RuntimeClient::open(
+                &self.root.join("owner-2.sock"),
+                &self.root.join("recovery/r/client"),
+            ),
+            "I5_RETAINED_CLIENT",
+        )?;
+        let request = ck(
+            owner.wallet.store.pndr_send_request(&native),
+            "I5_RETAINED_REQUEST",
+        )?
+        .ok_or("I5_RETAINED_REQUEST")?;
+        let command = hex::encode(request.local_command);
+        let saved: Value = read(&self.root.join("onward-intent.json"))?;
+        need(saved["command"] == command, "I5_RETAINED_COMMAND_BINDING")?;
+        let retained = ck(client.load(&command), "I5_RETAINED_APPROVAL")?;
+        need(
+            saved["request_sha256"] == retained.request_sha256_hex(),
+            "I5_RETAINED_APPROVAL_BINDING",
+        )?;
+        ck(
+            client.validate_original_contact_attempt(&retained),
+            "I5_RETAINED_RECEIPT",
+        )?;
+        let client_fingerprint = || -> Check<[u8; 32]> {
+            let mut hash = Sha256::new();
+            for path in [
+                ck(client.request_file(&retained), "I5_RETAINED_CLIENT")?,
+                ck(client.receipt_file(&retained), "I5_RETAINED_CLIENT")?,
+            ] {
+                let bytes = zeroize::Zeroizing::new(ck(
+                    crate::runtime_client::read_private_file(&path, 1024 * 1024),
+                    "I5_RETAINED_CLIENT",
+                )?);
+                hash.update((bytes.len() as u64).to_be_bytes());
+                hash.update(bytes.as_slice());
+            }
+            Ok(hash.finalize().into())
+        };
+        let client_before = client_fingerprint()?;
+        let before = preparation_fingerprint(&mut owner, native, payout)?;
+        let financial_before = retained_onward_fingerprint(&mut owner, native, payout)?;
+        let selected_before = owner.view.selection_hash();
+        let helper = self.role("helper")?;
+        let engine_genesis = self.native.join("engine-genesis.json");
+        let blocks = self.root.join("comet-history-inspection-02/history");
+        // Only the maintained full signed replay can construct this capability.
+        // Its app-height convention requires no fabricated header at H+1.
+        let replay = ck(
+            cec_abci::observer::VerifiedReplay::replay_until(
+                &self.genesis,
+                &helper.path,
+                &engine_genesis,
+                &blocks,
+                RETAINED_HEIGHT,
+                deadline,
+            ),
+            "I5_RETAINED_SIGNED_REPLAY",
+        )?;
+        let ledger = replay.ledger();
+        need(
+            ledger.height() == RETAINED_HEIGHT
+                && ledger.state_hash()
+                    == id("bd5a36f692c848e8d7387044c41dfd46ebf01ab197c920f6b504318b9ea462b6")?
+                && ledger.root()
+                    == id("79093737932503b42f450b7b0cb010eb77423383111abb117f4dc8a014a8c829")?
+                && ledger.tree_size() == 9,
+            "I5_RETAINED_COMMITTED_STATE",
+        )?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&native),
+            "I5_RETAINED_OUTBOX",
+        )?
+        .ok_or("I5_RETAINED_OUTBOX")?;
+        let mut checked =
+            ledger.validate_candidates(&self.genesis.crypto(), std::slice::from_ref(&outbox.bytes));
+        need(checked.len() == 1, "I5_RETAINED_CANDIDATE_COUNT")?;
+        let checked = ck(
+            checked.pop().ok_or("I5_RETAINED_CANDIDATE_COUNT")?,
+            "I5_RETAINED_CANDIDATE",
+        )?;
+        need(
+            *checked.tx_id() == outbox.tx && checked.fee() == 7,
+            "I5_RETAINED_CANDIDATE_BINDING",
+        )?;
+        let contact = self.role("contact")?;
+        let worker = ck(
+            crate::pndr_send_contact::PinnedContactWorker::pin(
+                &contact.path,
+                id(&contact.sha256_hex)?,
+            ),
+            "I5_RETAINED_CONTACT_WORKER",
+        )?;
+        let now = ck(services.trusted_now(), "I5_RETAINED_CLOCK")?;
+        retained_policy(
+            &mut owner,
+            &worker,
+            id(&self.card(1, false)?.0)?,
+            &request.legs[0].recipient,
+            now,
+        )?;
+        retained_policy(
+            &mut owner,
+            &worker,
+            id(&self.card(2, true)?.0)?,
+            &RecipientData {
+                policy: request.sender_policy.clone(),
+                context: request.change_context.clone(),
+                key: request.sender_key.clone(),
+                recovery_key: request.sender_recovery_key.clone(),
+                until: request.sender_until,
+                directory: request.sender_directory,
+                arrangement: request.sender_arrangement,
+                receiving_policy: request.sender_receiving_policy,
+                recovery_locator: request.sender_recovery_locator,
+            },
+            now,
+        )?;
+        need(
+            before == preparation_fingerprint(&mut owner, native, payout)?,
+            "I5_RETAINED_ELIGIBILITY_CHANGED",
+        )?;
+        ck(
+            owner.wallet.store.check_joint_selection(selected_before),
+            "I5_RETAINED_ELIGIBILITY_HEAD",
+        )?;
+        let mut report = json!({"status":"ONWARD_RETAINED_ELIGIBILITY_CHECKED",
+            "authenticated_height":ledger.height(),"state_hash":hex::encode(ledger.state_hash()),
+            "root":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),
+            "transaction":hex::encode(outbox.tx),"candidate_sha256":RETAINED_CANDIDATE,
+            "candidate_valid_at_authenticated_height":true,"current_receiving_policies":true,
+            "policy_checked_at":now,
+            "original_attempted_receipt_bound":true,"selected_head_unchanged":true,
+            "capacity_and_reserve":"NOT_RUN","fresh_protection":"NOT_RUN",
+            "actor_started":false,"native_started":false,"financial_steps":0,
+            "financial_proof_jobs_started":0,"financial_signing_jobs_started":0,
+            "release_performed":false,"financial_continuation_authorized":false,
+            "native_paused_is_controller_precondition":true});
+        if protect_paused {
+            let config: OwnerRuntimeConfig = ck(
+                serde_json::from_value(self.config(input)?),
+                "I5_RETAINED_CONFIG",
+            )?;
+            // Use the existing restored pages and selected protected prefix.
+            // The copied public suffix supplements it without rewriting it.
+            if owner.view.height() < RETAINED_HEIGHT {
+                owner.view = ck(
+                    crate::pndr_import_history::advance_until(
+                        &mut owner.wallet,
+                        &self.genesis,
+                        &crate::pndr_import_history::HistoryPaths {
+                            helper: &helper.path,
+                            engine_genesis: &engine_genesis,
+                            blocks: &blocks,
+                            pages: &config.public_pages,
+                        },
+                        RETAINED_HEIGHT,
+                        deadline,
+                    ),
+                    "I5_RETAINED_HISTORY_ADVANCE",
+                )?;
+            }
+            need(
+                owner.view.height() == ledger.height()
+                    && owner.view.state_hash() == ledger.state_hash(),
+                "I5_RETAINED_SELECTED_HISTORY",
+            )?;
+            need(
+                financial_before == retained_onward_fingerprint(&mut owner, native, payout)?,
+                "I5_RETAINED_HISTORY_CHANGED_PAYMENT",
+            )?;
+            let operation = ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_workflow_operation(&request.local_command),
+                "I5_RETAINED_WORKFLOW",
+            )?
+            .ok_or("I5_RETAINED_WORKFLOW")?;
+            need(
+                operation.native_command == native,
+                "I5_RETAINED_WORKFLOW_BINDING",
+            )?;
+            let (_authority, job, initial) = ck(
+                services.prepare_retained_protection(
+                    &mut owner.wallet,
+                    &mut owner.view,
+                    &operation,
+                ),
+                "I5_RETAINED_PROTECTION_PREPARE",
+            )?;
+            let preflight = |owner: &mut crate::CurrentWallet| {
+                ck(
+                    services.preflight_retained_pending_protected(
+                        &mut owner.wallet,
+                        &mut owner.view,
+                        &operation,
+                    ),
+                    "I5_RETAINED_CAPACITY",
+                )
+            };
+            let result = ck(job.run(), "I5_RETAINED_FRESH_PROTECTION")?;
+            let mut capacity = preflight(&mut owner)?;
+            let next = ck(
+                services.observe_protection(&mut owner.wallet, &mut owner.view, result, !initial),
+                "I5_RETAINED_PROTECTION_OBSERVE",
+            )?;
+            let release_refresh = match next {
+                ProtectionNext::ReleaseRefresh(job) => job,
+                ProtectionNext::Reprotect(job) => {
+                    need(!initial, "I5_RETAINED_UNEXPECTED_REPROTECTION")?;
+                    // Recording the one initial marker changed the head. This
+                    // is its mandatory fresh challenge, not a retry on error.
+                    let result = ck(job.run(), "I5_RETAINED_FRESH_REPROTECTION")?;
+                    capacity = preflight(&mut owner)?;
+                    match ck(
+                        services.observe_protection(
+                            &mut owner.wallet,
+                            &mut owner.view,
+                            result,
+                            false,
+                        ),
+                        "I5_RETAINED_REPROTECTION_OBSERVE",
+                    )? {
+                        ProtectionNext::ReleaseRefresh(job) => job,
+                        ProtectionNext::Reprotect(_) => {
+                            return Err("I5_RETAINED_UNEXPECTED_REPROTECTION");
+                        }
+                    }
+                }
+            };
+            // Never run this release-time refresh or invoke ESCAPE/submit. A
+            // later explicit Continue must obtain its own current protection.
+            drop(release_refresh);
+            need(
+                capacity.admitted_head == Some(owner.view.selection_hash())
+                    && capacity.admission_commitment.is_some()
+                    && capacity.service_credit_authorization_verified
+                    && capacity.completion_reserve == request.completion_reserve
+                    && capacity
+                        .service_prepaid
+                        .iter()
+                        .zip(&capacity.service_charge_upper)
+                        .all(|(prepaid, charge)| *prepaid > 0 && charge <= prepaid),
+                "I5_RETAINED_CAPACITY_BINDING",
+            )?;
+            need(
+                ck(
+                    owner.wallet.store.pndr_workflow_initial_protection(&native),
+                    "I5_RETAINED_MARKER",
+                )?,
+                "I5_RETAINED_MARKER",
+            )?;
+            report["status"] = "ONWARD_RETAINED_PROTECTION_CHECKED".into();
+            report["selected_head_unchanged"] =
+                (selected_before == owner.view.selection_hash()).into();
+            report["capacity_and_reserve"] = "PASS".into();
+            report["fresh_protection"] = "PASS".into();
+            report["initial_protection"] = true.into();
+            report["release_refresh_dropped"] = true.into();
+            report["native_publications_observed"] = capacity.native_publications_observed.into();
+            report["native_publications_planned"] = capacity.native_publications_planned.into();
+            report["completion_reserve"] = capacity.completion_reserve.into();
+            report["admission_commitment"] = json!(capacity.admission_commitment.map(hex::encode));
+        }
+        need(
+            financial_before == retained_onward_fingerprint(&mut owner, native, payout)?,
+            "I5_RETAINED_PAYMENT_CHANGED",
+        )?;
+        ck(
+            client.validate_original_contact_attempt(&retained),
+            "I5_RETAINED_RECEIPT",
+        )?;
+        need(
+            client_before == client_fingerprint()?,
+            "I5_RETAINED_CLIENT_CHANGED",
+        )?;
+        need(Instant::now() < deadline, "I5_RETAINED_DEADLINE")?;
+        report["original_financial_rows_unchanged"] = true.into();
+        report["client_request_and_receipt_unchanged"] = true.into();
+        report["protected_height"] = owner.view.height().into();
+        report["private_generation"] = owner.wallet.store.generation().into();
+        Ok(report)
+    }
     fn check_onward_capacity(&self, input: &Input) -> Check<Value> {
         let (mut owner, services, native, payout, preparation) =
             self.open_onward_preparation(input)?;
@@ -1984,6 +2401,8 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             "check-onward-quote" => run.check_onward_quote(&input),
             "check-onward-preparation" => run.check_onward_preparation(&input),
             "check-onward-capacity" => run.check_onward_capacity(&input),
+            "check-onward-retained-eligibility" => run.retained_onward(&input, false),
+            "protect-onward-retained-paused" => run.retained_onward(&input, true),
             "send" => run.send(&input),
             "continue-onward" => run.continue_onward(&input),
             "receive" => run.receive(&input),
@@ -1993,6 +2412,46 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         Ok(result)
     })()
     .inspect_err(|code| eprintln!("DPOS_I5_FAILURE stage={code}"))
+}
+
+#[cfg(test)]
+#[test]
+fn retained_onward_requires_original_signed_state_and_allows_normal_head_progression() {
+    let mut preparation = json!({"status":"ONWARD_PREPARATION_CHECKED","height":1452,
+        "private_generation":48,"input_count":1,"operation_state":"pending",
+        "transaction":RETAINED_TRANSACTION,"candidate_sha256":RETAINED_CANDIDATE,
+        "retained_frame_count":2,"expected_frame_count":2,"financial_steps":0,
+        "original_request_bound":true,"intent_proved":true,"exact_redeemed_input":true,
+        "input_lock_matches_original":true,"proof_dispatch_record":true,
+        "signed_outbox_present":true,"complete_delivery_frames":true,
+        "attempted_receipt_present":true,"actor_started":false,"verified_inclusion":false,
+        "seed_only_guard":false,"contradiction_guard":false,"initial_protection":false});
+    assert_eq!(retained_onward_guard(&preparation), Ok(()));
+    preparation["height"] = RETAINED_HEIGHT.into();
+    preparation["private_generation"] = 50.into();
+    preparation["initial_protection"] = true.into();
+    assert_eq!(retained_onward_guard(&preparation), Ok(()));
+    for (key, value) in [
+        ("height", json!(RETAINED_HEIGHT + 1)),
+        ("private_generation", json!(38)),
+        ("operation_state", json!("checkpointed")),
+        ("transaction", json!("changed")),
+        ("candidate_sha256", json!("changed")),
+        ("intent_proved", json!(false)),
+        ("input_lock_matches_original", json!(false)),
+        ("proof_dispatch_record", json!(false)),
+        ("retained_frame_count", json!(1)),
+        ("attempted_receipt_present", json!(false)),
+        ("verified_inclusion", json!(true)),
+        ("contradiction_guard", json!(true)),
+    ] {
+        let mut changed = preparation.clone();
+        changed[key] = value;
+        assert_eq!(
+            retained_onward_guard(&changed),
+            Err("I5_RETAINED_SIGNED_BINDING")
+        );
+    }
 }
 
 #[cfg(test)]
