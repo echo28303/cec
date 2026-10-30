@@ -524,7 +524,18 @@ impl StartupPendingNative {
         l::need(length == self.binding.archive_length && length <= w::S28Local::RAW_ARCHIVE_BYTES)?;
         let archive = r.take(usize::try_from(length).map_err(|_| Error::Invalid)?)?;
         r.end()?;
-        l::need(p::hash(archive, &Metrics::default()) == self.binding.archive_digest)
+        l::need(p::hash(archive, &Metrics::default()) == self.binding.archive_digest)?;
+        if let Some(prefix) = self
+            .pre_statement
+            .as_ref()
+            .and_then(|data| data.preflight.as_ref())
+        {
+            // Original op3 may have made legitimate forward progress since
+            // startup. Preserve every observed pre-reserve value even then;
+            // normal publication guards own any later statement/effect files.
+            startup_pending_stage("PRE_RESERVE_REQUEST_VALUES", || prefix.check_values())?;
+        }
+        Ok(())
     }
     fn authenticate_retained_material(&self, driver: &mut Driver) -> Result<()> {
         let statement = self.statement.as_ref().ok_or(Error::Denied)?;
@@ -825,20 +836,169 @@ enum PreStatementStage {
     Sealed,
     Opened,
     ParentBound,
+    Preflight { blobs: usize, entries: usize },
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct PreStatementData {
     stage: PreStatementStage,
     sealed: Option<[p::Id; 2]>,
+    preflight: Option<PreflightPrefix>,
+}
+
+fn startup_pending_stage<T>(name: &'static str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    action().inspect_err(|error| {
+        eprintln!(
+            "S28_STARTUP_PENDING_FAIL stage={name} class={}",
+            *error as u8
+        );
+    })
+}
+
+#[derive(Clone, Copy)]
+enum PreflightEntry {
+    Slot(usize),
+    Set(usize, usize),
+    Request(usize, usize),
+}
+impl PreflightEntry {
+    fn name(self) -> String {
+        match self {
+            Self::Slot(domain) => format!("archive-slot-{domain}"),
+            Self::Set(domain, batch) => format!("set-{domain}-{batch}"),
+            Self::Request(domain, ordinal) => format!("request-{domain}-{ordinal:02}"),
+        }
+    }
+}
+fn preflight_entries(blobs: usize) -> Result<Vec<PreflightEntry>> {
+    let maximum = 1 + current_local::sealed_limit(w::Capacity::S28LocalV1)
+        .div_ceil(current_local::chunk_bytes(w::Capacity::S28LocalV1));
+    l::need((2..=maximum).contains(&blobs))?;
+    let mut entries = Vec::new();
+    // Exact native_publish_selected order. These are only local prospective
+    // identities; intent/control creation and every reserve follow both domains.
+    for domain in 0..2 {
+        entries.push(PreflightEntry::Slot(domain));
+        for batch in 0..blobs.div_ceil(8) {
+            entries.push(PreflightEntry::Set(domain, batch));
+        }
+        entries.push(PreflightEntry::Set(domain, 127));
+        for ordinal in 0..blobs {
+            entries.push(PreflightEntry::Request(domain, ordinal));
+        }
+        entries.push(PreflightEntry::Request(domain, 127));
+    }
+    Ok(entries)
+}
+
+/// Same-call observation, never a signed historical claim or persisted grant.
+#[derive(Clone, PartialEq, Eq)]
+struct PreflightPrefix {
+    dir: PathBuf,
+    blobs: usize,
+    entries: usize,
+    identity: p::Id,
+}
+impl PreflightPrefix {
+    fn read(dir: &Path, blobs: usize, count: usize) -> Result<Self> {
+        let entries = preflight_entries(blobs)?;
+        l::need(count > 0 && count <= entries.len())?;
+        pndr_mailbox::private_root(dir)?;
+        let mut requests = std::array::from_fn::<_, 2, _>(|_| std::collections::BTreeSet::new());
+        let mut archive_sets =
+            std::array::from_fn::<_, 2, _>(|_| std::collections::BTreeSet::new());
+        let mut raw = Zeroizing::new(b"CEC-NAM-PRESTATEMENT-PREFLIGHT-OBSERVATION-v1".to_vec());
+        raw.extend((blobs as u64).to_be_bytes());
+        raw.extend((count as u64).to_be_bytes());
+        for entry in entries.into_iter().take(count) {
+            let name = entry.name();
+            let value = read_preflight_value(
+                dir,
+                &name,
+                if matches!(entry, PreflightEntry::Slot(_)) {
+                    1
+                } else {
+                    32
+                },
+            )?;
+            match entry {
+                PreflightEntry::Slot(_) => l::need(value.len() == 1 && value[0] < 2)?,
+                PreflightEntry::Set(domain, batch) => {
+                    let id: p::Id = value.as_slice().try_into().map_err(|_| Error::Invalid)?;
+                    // Archive batches share one sponsor grant in this namespace.
+                    // The control sponsor and the other domain are distinct
+                    // operation scopes; their IDs may legitimately coincide.
+                    if batch != 127 {
+                        l::need(archive_sets[domain].insert(id))?;
+                    }
+                }
+                PreflightEntry::Request(domain, _) => {
+                    let id: p::Id = value.as_slice().try_into().map_err(|_| Error::Invalid)?;
+                    l::need(requests[domain].insert(id))?;
+                }
+            }
+            // The protocol admits zero object/set IDs. Do not manufacture a
+            // stronger global ID rule than the original namespace operations.
+            raw.extend((name.len() as u32).to_be_bytes());
+            raw.extend(name.as_bytes());
+            raw.extend((value.len() as u32).to_be_bytes());
+            raw.extend_from_slice(&value);
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            blobs,
+            entries: count,
+            identity: p::hash(&raw, &Metrics::default()),
+        })
+    }
+    fn check_values(&self) -> Result<()> {
+        l::need(Self::read(&self.dir, self.blobs, self.entries)? == *self)
+    }
+    fn check_staging(&self) -> Result<()> {
+        l::need(
+            pre_statement_stage(&self.dir)?
+                == PreStatementStage::Preflight {
+                    blobs: self.blobs,
+                    entries: self.entries,
+                },
+        )?;
+        self.check_values()
+    }
+}
+
+fn read_preflight_value(dir: &Path, name: &str, length: usize) -> Result<Zeroizing<Vec<u8>>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    pndr_mailbox::private_root(dir)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(name))
+        .map_err(|_| Error::StorageUnavailable)?;
+    let metadata = file.metadata().map_err(|_| Error::StorageUnavailable)?;
+    l::need(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o777 == 0o600
+            && metadata.len() == length as u64,
+    )?;
+    let mut value = Zeroizing::new(Vec::with_capacity(length + 1));
+    (&mut file)
+        .take(length as u64 + 1)
+        .read_to_end(&mut value)
+        .map_err(|_| Error::StorageUnavailable)?;
+    l::need(value.len() == length)?;
+    Ok(value)
 }
 
 fn pre_statement_stage(dir: &Path) -> Result<PreStatementStage> {
+    let maximum_blobs = 1 + current_local::sealed_limit(w::Capacity::S28LocalV1)
+        .div_ceil(current_local::chunk_bytes(w::Capacity::S28LocalV1));
+    let maximum_names = 18 + preflight_entries(maximum_blobs)?.len();
     let mut names = std::collections::BTreeSet::new();
     for entry in std::fs::read_dir(dir).map_err(|_| Error::StorageUnavailable)? {
         let entry = entry.map_err(|_| Error::StorageUnavailable)?;
         l::need(
-            names.len() < 18
+            names.len() < maximum_names
                 && entry
                     .file_type()
                     .map_err(|_| Error::StorageUnavailable)?
@@ -892,8 +1052,33 @@ fn pre_statement_stage(dir: &Path) -> Result<PreStatementStage> {
         return Ok(PreStatementStage::Opened);
     }
     expected.insert("parent-committed".to_owned());
-    l::need(names == expected)?;
-    Ok(PreStatementStage::ParentBound)
+    if names == expected {
+        return Ok(PreStatementStage::ParentBound);
+    }
+    l::need(expected.is_subset(&names))?;
+    let stream =
+        std::fs::symlink_metadata(dir.join("stream")).map_err(|_| Error::StorageUnavailable)?;
+    let length = usize::try_from(stream.len()).map_err(|_| Error::Invalid)?;
+    l::need(
+        stream.is_file()
+            && length > 0
+            && length <= current_local::sealed_limit(w::Capacity::S28LocalV1),
+    )?;
+    let blobs = 1 + length.div_ceil(current_local::chunk_bytes(w::Capacity::S28LocalV1));
+    for (index, entry) in preflight_entries(blobs)?.into_iter().enumerate() {
+        expected.insert(entry.name());
+        if names == expected {
+            return Ok(PreStatementStage::Preflight {
+                blobs,
+                entries: index + 1,
+            });
+        }
+    }
+    Err(Error::Invalid)
+}
+
+fn check_pre_statement_scope(work: &Path, serial: u64) -> Result<()> {
+    l::need(current_nam_sender(work) && serial > 1)
 }
 
 fn check_staging_writer(
@@ -960,14 +1145,25 @@ fn retained_pre_statement_seal(
     descriptor: &[u8],
     archive: &[u8],
 ) -> Result<PreStatementData> {
-    let stage = pre_statement_stage(dir)?;
+    let stage = startup_pending_stage("PRE_STATEMENT_LAYOUT", || pre_statement_stage(dir))?;
     if stage == PreStatementStage::Bare {
         return Ok(PreStatementData {
             stage,
             sealed: None,
+            preflight: None,
         });
     }
-    l::need(current_nam_sender(&driver.sender.work) && serial > 1)?;
+    startup_pending_stage("PRE_STATEMENT_SCOPE", || {
+        check_pre_statement_scope(&driver.sender.work, serial)
+    })?;
+    let preflight = match stage {
+        PreStatementStage::Preflight { blobs, entries } => {
+            Some(startup_pending_stage("PRE_RESERVE_VALUES", || {
+                PreflightPrefix::read(dir, blobs, entries)
+            })?)
+        }
+        _ => None,
+    };
     let writers = match stage {
         PreStatementStage::Writers(count) => count,
         _ => 2,
@@ -975,88 +1171,123 @@ fn retained_pre_statement_seal(
     for domain in 0..writers {
         let service = &driver.sender.services[domain];
         let raw = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
-        check_staging_writer(&raw, &service.enrollment, parent, &driver.sender.m)?;
-        l::need(
-            raw.as_slice()
-                == l::read(
-                    &driver
-                        .sender
-                        .work
-                        .join(format!("native-{}/writer-{domain}", serial - 1)),
-                    j::CAP_LEN12,
-                )?
-                .as_slice()
-                && service
-                    .writer
-                    .as_ref()
-                    .is_none_or(|writer| writer.bytes() == raw.as_slice()),
-        )?;
+        startup_pending_stage("PRE_STATEMENT_WRITER", || {
+            check_staging_writer(&raw, &service.enrollment, parent, &driver.sender.m)
+        })?;
+        startup_pending_stage("PRE_STATEMENT_WRITER_RETAINED", || {
+            l::need(
+                raw.as_slice()
+                    == l::read(
+                        &driver
+                            .sender
+                            .work
+                            .join(format!("native-{}/writer-{domain}", serial - 1)),
+                        j::CAP_LEN12,
+                    )?
+                    .as_slice()
+                    && service
+                        .writer
+                        .as_ref()
+                        .is_none_or(|writer| writer.bytes() == raw.as_slice()),
+            )
+        })?;
     }
     if matches!(stage, PreStatementStage::Writers(_)) {
         return Ok(PreStatementData {
             stage,
             sealed: None,
+            preflight: None,
         });
     }
-    let capsule = l::read(&dir.join("capsule"), 5623)?;
-    let stream = l::read(
-        &dir.join("stream"),
-        current_local::sealed_limit(driver.sender.pair.capacity),
-    )?;
-    l::need(
-        !capsule.is_empty()
-            && !stream.is_empty()
-            && stream.len() <= driver.native_stream_limit()? as usize,
-    )?;
-    check_staging_owner(
-        driver,
-        dir,
-        2,
-        &[
-            &dir.join("descriptor"),
-            &dir.join("archive"),
-            &dir.join("capsule"),
+    let (capsule, stream) = startup_pending_stage("PRE_STATEMENT_SEALED_BYTES", || {
+        let capsule = l::read(&dir.join("capsule"), 5623)?;
+        let stream = l::read(
             &dir.join("stream"),
-        ],
-    )?;
-    if matches!(
-        stage,
-        PreStatementStage::Opened | PreStatementStage::ParentBound
-    ) {
+            current_local::sealed_limit(driver.sender.pair.capacity),
+        )?;
+        l::need(
+            !capsule.is_empty()
+                && !stream.is_empty()
+                && stream.len() <= driver.native_stream_limit()? as usize,
+        )?;
+        Ok((capsule, stream))
+    })?;
+    if let PreStatementStage::Preflight { blobs, .. } = stage {
+        startup_pending_stage("PRE_RESERVE_BLOB_COUNT", || {
+            l::need(
+                blobs
+                    == 1 + stream
+                        .len()
+                        .div_ceil(current_local::chunk_bytes(driver.sender.pair.capacity)),
+            )
+        })?;
+    }
+    startup_pending_stage("PRE_STATEMENT_OWNER2", || {
         check_staging_owner(
             driver,
             dir,
-            3,
+            2,
             &[
+                &dir.join("descriptor"),
+                &dir.join("archive"),
                 &dir.join("capsule"),
                 &dir.join("stream"),
-                &dir.join("restored-archive"),
-                &dir.join("restored-descriptor"),
             ],
-        )?;
-        l::need(
-            l::read(
-                &dir.join("restored-archive"),
-                current_local::raw_limit(parent.capacity),
-            )?
-            .as_slice()
-                == archive
-                && l::read(&dir.join("restored-descriptor"), 24576)?.as_slice() == descriptor,
-        )?;
+        )
+    })?;
+    if matches!(
+        stage,
+        PreStatementStage::Opened
+            | PreStatementStage::ParentBound
+            | PreStatementStage::Preflight { .. }
+    ) {
+        startup_pending_stage("PRE_STATEMENT_OWNER3", || {
+            check_staging_owner(
+                driver,
+                dir,
+                3,
+                &[
+                    &dir.join("capsule"),
+                    &dir.join("stream"),
+                    &dir.join("restored-archive"),
+                    &dir.join("restored-descriptor"),
+                ],
+            )
+        })?;
+        startup_pending_stage("PRE_STATEMENT_OPENED_BYTES", || {
+            l::need(
+                l::read(
+                    &dir.join("restored-archive"),
+                    current_local::raw_limit(parent.capacity),
+                )?
+                .as_slice()
+                    == archive
+                    && l::read(&dir.join("restored-descriptor"), 24576)?.as_slice() == descriptor,
+            )
+        })?;
     }
-    if stage == PreStatementStage::ParentBound {
-        l::need(
-            l::read(&dir.join("parent-committed"), parent.capacity.max_body())?.as_slice()
-                == parent_bytes,
-        )?;
+    if matches!(
+        stage,
+        PreStatementStage::ParentBound | PreStatementStage::Preflight { .. }
+    ) {
+        startup_pending_stage("PRE_STATEMENT_PARENT_BYTES", || {
+            l::need(
+                l::read(&dir.join("parent-committed"), parent.capacity.max_body())?.as_slice()
+                    == parent_bytes,
+            )
+        })?;
+    }
+    if let Some(prefix) = &preflight {
+        startup_pending_stage("PRE_RESERVE_RECHECK", || prefix.check_staging())?;
     }
     Ok(PreStatementData {
         stage,
         sealed: Some(sealed_data_identity(&capsule, &stream, &driver.sender.m)),
+        preflight,
     })
 }
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
-    load_startup_pending_at(driver, false)
+    startup_pending_stage("LOAD_PENDING", || load_startup_pending_at(driver, false))
 }
 fn load_startup_pending_at(
     driver: &Driver,
@@ -1121,20 +1352,25 @@ fn load_startup_pending_at(
                 .map_err(|_| Error::StorageUnavailable)?
         {
             let (parent, parent_bytes) = predecessor.as_ref().ok_or(Error::MissingObject)?;
-            l::need(bare_pending_parent_matches(
-                &binding,
-                parent,
-                checked(driver.sender.pair.identity())?,
-            ))?;
-            let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
-            let archive = l::read(
-                &dir.join("archive"),
-                w::S28Local::RAW_ARCHIVE_BYTES as usize,
-            )?;
-            l::need(
-                archive.len() as u64 == binding.archive_length
-                    && p::hash(&archive, &driver.sender.m) == binding.archive_digest,
-            )?;
+            startup_pending_stage("PRE_STATEMENT_PARENT", || {
+                l::need(bare_pending_parent_matches(
+                    &binding,
+                    parent,
+                    checked(driver.sender.pair.identity())?,
+                ))
+            })?;
+            let (descriptor, archive) = startup_pending_stage("PRE_STATEMENT_ARCHIVE", || {
+                let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
+                let archive = l::read(
+                    &dir.join("archive"),
+                    w::S28Local::RAW_ARCHIVE_BYTES as usize,
+                )?;
+                l::need(
+                    archive.len() as u64 == binding.archive_length
+                        && p::hash(&archive, &driver.sender.m) == binding.archive_digest,
+                )?;
+                Ok((descriptor, archive))
+            })?;
             let pre_statement = retained_pre_statement_seal(
                 driver,
                 serial,
@@ -1433,6 +1669,279 @@ mod startup_pending_tests {
         Ok(())
     }
 
+    struct PreflightFixture(PathBuf);
+    impl Drop for PreflightFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl PreflightFixture {
+        fn new() -> Result<Self> {
+            use std::os::unix::fs::DirBuilderExt;
+            let root = std::env::temp_dir().join(format!(
+                "cec-nam-pre-reserve-{}-{}",
+                std::process::id(),
+                hex_id(&l::random()?)
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let fixture = Self(root);
+            for name in [
+                "native-binding",
+                "descriptor",
+                "archive",
+                "writer-0",
+                "writer-1",
+                "capsule",
+                "stream",
+                "owner-2.request",
+                "owner-2.exit",
+                "owner-2.stdout",
+                "owner-2.stderr",
+                "restored-archive",
+                "restored-descriptor",
+                "owner-3.request",
+                "owner-3.exit",
+                "owner-3.stdout",
+                "owner-3.stderr",
+                "parent-committed",
+            ] {
+                fixture.write(name, b"public structural fixture")?;
+            }
+            // Exact observed size, synthetic sparse contents only. This test
+            // establishes the layout/count contract, never cipher acceptance.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(fixture.0.join("stream"))
+                .map_err(|_| Error::StorageUnavailable)?
+                .set_len(9_139_410)
+                .map_err(|_| Error::StorageUnavailable)?;
+            Ok(fixture)
+        }
+        fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(self.0.join(name))
+                .map_err(|_| Error::StorageUnavailable)?;
+            file.write_all(bytes).map_err(|_| Error::StorageUnavailable)
+        }
+        fn add(&self, name: &str) -> Result<()> {
+            let bytes = if name.starts_with("archive-slot-") {
+                vec![1]
+            } else if name.starts_with("set-") {
+                vec![0; 32]
+            } else {
+                let ordinal = name
+                    .rsplit('-')
+                    .next()
+                    .ok_or(Error::Invalid)?
+                    .parse::<u8>()
+                    .map_err(|_| Error::Invalid)?;
+                vec![ordinal; 32]
+            };
+            self.write(name, &bytes)
+        }
+    }
+    const PREFLIGHT_THREE_BLOBS: [&str; 14] = [
+        "archive-slot-0",
+        "set-0-0",
+        "set-0-127",
+        "request-0-00",
+        "request-0-01",
+        "request-0-02",
+        "request-0-127",
+        "archive-slot-1",
+        "set-1-0",
+        "set-1-127",
+        "request-1-00",
+        "request-1-01",
+        "request-1-02",
+        "request-1-127",
+    ];
+
+    #[test]
+    fn nam_pre_reserve_actual_three_blob_prefix_and_every_interruption() -> Result<()> {
+        let fixture = PreflightFixture::new()?;
+        assert_eq!(
+            pre_statement_stage(&fixture.0)?,
+            PreStatementStage::ParentBound
+        );
+        for (index, name) in PREFLIGHT_THREE_BLOBS.into_iter().enumerate() {
+            fixture.add(name)?;
+            let stage = PreStatementStage::Preflight {
+                blobs: 3,
+                entries: index + 1,
+            };
+            assert_eq!(pre_statement_stage(&fixture.0)?, stage);
+            let prefix = PreflightPrefix::read(&fixture.0, 3, index + 1)?;
+            prefix.check_staging()?;
+            if index == 6 {
+                assert_eq!(
+                    std::fs::read_dir(&fixture.0)
+                        .map_err(|_| Error::StorageUnavailable)?
+                        .count(),
+                    25
+                );
+            }
+        }
+        // Zero IDs, equal set IDs under distinct sponsors, and equal IDs at
+        // the other provider namespace remain admitted by the real protocol.
+        let work = Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send");
+        check_pre_statement_scope(&work, 127)?;
+        assert!(check_pre_statement_scope(&work, 1).is_err());
+        assert!(check_pre_statement_scope(&Path::new(l::PRIVATE_S30).join("p/send"), 127).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nam_pre_reserve_refuses_gaps_effects_wrong_chunks_and_malformed_ids() -> Result<()> {
+        let fixture = PreflightFixture::new()?;
+        for name in &PREFLIGHT_THREE_BLOBS[..7] {
+            fixture.add(name)?;
+        }
+        for effect in [
+            "intent",
+            "statement",
+            "control",
+            "publication-request",
+            "ticket-0-00",
+            "admission-0-00",
+            "receipt-0-00",
+            "protected-0-0",
+            "expected-0-0",
+            "set-time-0-0",
+            "retention-until-0-0",
+            "committed",
+            "unknown",
+        ] {
+            fixture.write(effect, b"not admitted")?;
+            assert!(
+                pre_statement_stage(&fixture.0).is_err(),
+                "unexpected effect {effect}"
+            );
+            std::fs::remove_file(fixture.0.join(effect)).map_err(|_| Error::StorageUnavailable)?;
+        }
+        std::fs::remove_file(fixture.0.join("request-0-01"))
+            .map_err(|_| Error::StorageUnavailable)?;
+        assert!(pre_statement_stage(&fixture.0).is_err());
+        fixture.add("request-0-01")?;
+        fixture.write("archive-slot-0", &[2])?;
+        assert!(PreflightPrefix::read(&fixture.0, 3, 7).is_err());
+        fixture.add("archive-slot-0")?;
+        fixture.write("request-0-02", &[2; 31])?;
+        assert!(PreflightPrefix::read(&fixture.0, 3, 7).is_err());
+        fixture.write("request-0-02", &[1; 32])?;
+        assert!(PreflightPrefix::read(&fixture.0, 3, 7).is_err());
+        fixture.add("request-0-02")?;
+        // A smaller ciphertext has only capsule+one chunk. An old extra ID
+        // cannot be explained by pretending that its stream still has two.
+        let stream = std::fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.0.join("stream"))
+            .map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .set_len(current_local::chunk_bytes(w::Capacity::S28LocalV1) as u64)
+            .map_err(|_| Error::StorageUnavailable)?;
+        assert!(pre_statement_stage(&fixture.0).is_err());
+        stream.set_len(0).map_err(|_| Error::StorageUnavailable)?;
+        assert!(pre_statement_stage(&fixture.0).is_err());
+        stream
+            .set_len(current_local::sealed_limit(w::Capacity::S28LocalV1) as u64 + 1)
+            .map_err(|_| Error::StorageUnavailable)?;
+        assert!(pre_statement_stage(&fixture.0).is_err());
+        assert!(preflight_entries(1).is_err());
+        // Two archive sets under the same selected sponsor must not alias;
+        // this restriction does not extend to the control sponsor or peers.
+        let two_batches = PreflightFixture::new()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(two_batches.0.join("stream"))
+            .map_err(|_| Error::StorageUnavailable)?
+            .set_len((8 * current_local::chunk_bytes(w::Capacity::S28LocalV1)) as u64)
+            .map_err(|_| Error::StorageUnavailable)?;
+        for name in ["archive-slot-0", "set-0-0", "set-0-1"] {
+            two_batches.add(name)?;
+        }
+        assert_eq!(
+            pre_statement_stage(&two_batches.0)?,
+            PreStatementStage::Preflight {
+                blobs: 9,
+                entries: 3
+            }
+        );
+        assert!(PreflightPrefix::read(&two_batches.0, 9, 3).is_err());
+        two_batches.write("set-0-1", &[1; 32])?;
+        PreflightPrefix::read(&two_batches.0, 9, 3)?.check_staging()?;
+        Ok(())
+    }
+
+    #[test]
+    fn nam_pre_reserve_values_stay_bound_through_authentication_and_exact_request() -> Result<()> {
+        let fixture = PreflightFixture::new()?;
+        for name in &PREFLIGHT_THREE_BLOBS[..7] {
+            fixture.add(name)?;
+        }
+        let prefix = PreflightPrefix::read(&fixture.0, 3, 7)?;
+        let (pair, parent) = signed_terminal_kind(0, false, 2)?;
+        certificate(&pair, &parent)?;
+        let archive = b"public component archive";
+        let descriptor = b"public component descriptor";
+        let mut binding = parent.statement.native.clone();
+        binding.parent = binding.head;
+        binding.head = [81; 32];
+        binding.private_manifest = [82; 32];
+        binding.command_kind = 1;
+        binding.archive_length = archive.len() as u64;
+        binding.archive_digest = p::hash(archive, &Metrics::default());
+        let pending = StartupPendingNative {
+            serial: 127,
+            reconciled: false,
+            statement: None,
+            binding,
+            descriptor: descriptor.to_vec(),
+            pre_statement: Some(PreStatementData {
+                stage: PreStatementStage::Preflight {
+                    blobs: 3,
+                    entries: 7,
+                },
+                sealed: None,
+                preflight: Some(prefix.clone()),
+            }),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        pending.check_uncommitted_parent(
+            &Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send"),
+            &pair,
+            &parent,
+        )?;
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, descriptor)?;
+        request.extend((archive.len() as u64).to_be_bytes());
+        request.extend(archive);
+        pending.check_request(&request)?;
+        fixture.write("request-0-02", &[99; 32])?;
+        assert!(prefix.check_staging().is_err());
+        assert!(pending.check_request(&request).is_err());
+        fixture.add("request-0-02")?;
+        fixture.write("set-0-127", &[98; 32])?;
+        assert!(prefix.check_staging().is_err());
+        fixture.add("set-0-127")?;
+        prefix.check_staging()?;
+        // Values remain checked after legitimate forward work adds other
+        // files; startup's stricter no-effects layout still rejects them.
+        fixture.write("intent", b"public later-progress fixture")?;
+        assert!(prefix.check_staging().is_err());
+        prefix.check_values()?;
+        Ok(())
+    }
+
     #[test]
     fn nam_pre_statement_staging_binds_signed_parent_epoch_and_exact_data() -> Result<()> {
         use ed25519_dalek::{Signer, SigningKey};
@@ -1518,6 +2027,7 @@ mod startup_pending_tests {
             pre_statement: Some(PreStatementData {
                 stage: PreStatementStage::ParentBound,
                 sealed: Some(sealed_data_identity(capsule, stream, &metrics)),
+                preflight: None,
             }),
             intent: Vec::new(),
             control: [0; 32],
@@ -2353,17 +2863,19 @@ pub(super) fn discover_current_startup(
                 && archive.len() as u64 == pending.binding.archive_length
                 && p::hash(&archive, &driver.sender.m) == pending.binding.archive_digest,
         )?;
-        l::need(
-            Some(retained_pre_statement_seal(
-                driver,
-                pending.serial,
-                &dir,
-                &current.statement,
-                &current.encode()?,
-                &descriptor,
-                &archive,
-            )?) == pending.pre_statement,
-        )?;
+        startup_pending_stage("PRE_STATEMENT_REVALIDATION", || {
+            l::need(
+                Some(retained_pre_statement_seal(
+                    driver,
+                    pending.serial,
+                    &dir,
+                    &current.statement,
+                    &current.encode()?,
+                    &descriptor,
+                    &archive,
+                )?) == pending.pre_statement,
+            )
+        })?;
         // Owner-open only a separate validation copy. Sealed staging must open
         // its exact retained ciphertext, rather than sealing a replacement.
         // The prospective directory keeps every original file and no effects.
@@ -2387,6 +2899,13 @@ pub(super) fn discover_current_startup(
             driver.sender.stable(&validation.join("stream"), &stream)?;
         }
         driver.prepare_native_archive(&validation, &descriptor, &archive)?;
+        if let Some(prefix) = pending
+            .pre_statement
+            .as_ref()
+            .and_then(|data| data.preflight.as_ref())
+        {
+            startup_pending_stage("PRE_RESERVE_AFTER_OWNER_OPEN", || prefix.check_staging())?;
+        }
         let selected = driver.sender.current()?;
         pending.check_uncommitted_parent(&driver.sender.work, &driver.sender.pair, &selected)?;
         pending.check_uncommitted_serial(driver.publication_serial)?;
