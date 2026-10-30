@@ -591,7 +591,12 @@ impl StartupPendingNative {
         for name in ["capsule", "stream", "control", "writer-0", "writer-1"] {
             l::need(dir.join(name).is_file())?;
         }
-        driver.retain_native_writer(&dir)?;
+        driver.retain_native_writer(&dir).inspect_err(|error| {
+            eprintln!(
+                "S28_STARTUP_PENDING_FAIL stage=WRITER serial={} class={}",
+                self.serial, *error as u8
+            );
+        })?;
         for service in &driver.sender.services {
             let writer = service.writer.as_ref().ok_or(Error::Denied)?.fields();
             l::need(
@@ -782,7 +787,26 @@ fn pending_parent_matches(
     pair: p::Id,
 ) -> bool {
     statement.capacity == w::Capacity::S28LocalV1
-        && parent.capacity == statement.capacity
+        && private_pending_parent_matches(statement, binding, parent, pair)
+}
+fn i5_sealed_pending_parent_matches(
+    work: &Path,
+    statement: &w::Statement,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    statement.capacity == w::Capacity::DposI5LocalV1
+        && work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+        && private_pending_parent_matches(statement, binding, parent, pair)
+}
+fn private_pending_parent_matches(
+    statement: &w::Statement,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    parent.capacity == statement.capacity
         && statement.kind == w::PUBLISH
         && parent.kind == w::PUBLISH
         && statement.native.command_kind == 1
@@ -790,6 +814,7 @@ fn pending_parent_matches(
         && statement.pair == pair
         && parent.pair == pair
         && statement.native.parent == parent.native.head
+        && statement.native.head != statement.native.parent
         && statement.generation == parent.generation
         && statement.session == parent.session
         && statement.native.public_record == parent.native.public_record
@@ -868,7 +893,9 @@ fn i5_unsealed_parent_matches(
         && binding.private_manifest != parent.native.private_manifest
 }
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
-    load_startup_pending_at(driver, false)
+    load_startup_pending_at(driver, false).inspect_err(|error| {
+        eprintln!("S28_STARTUP_PENDING_FAIL stage=LOAD class={}", *error as u8);
+    })
 }
 fn load_startup_pending_at(
     driver: &Driver,
@@ -1034,13 +1061,19 @@ fn load_startup_pending_at(
                 parent,
                 checked(driver.sender.pair.identity())?,
             ) || (!original_s30_binding
-                && nam_history_pending_parent_matches(
+                && (i5_sealed_pending_parent_matches(
                     &driver.sender.work,
                     &statement,
                     &binding,
                     parent,
                     checked(driver.sender.pair.identity())?,
-                )))
+                ) || nam_history_pending_parent_matches(
+                    &driver.sender.work,
+                    &statement,
+                    &binding,
+                    parent,
+                    checked(driver.sender.pair.identity())?,
+                ))))
                 && l::read(
                     &dir.join("parent-committed"),
                     driver.sender.pair.capacity.max_body(),
@@ -1048,7 +1081,13 @@ fn load_startup_pending_at(
                 .as_slice()
                     == parent_bytes.as_slice()
                 && l::read(&dir.join("publication-request"), 32)?.as_slice() == statement.request,
-        )?;
+        )
+        .inspect_err(|error| {
+            eprintln!(
+                "S28_STARTUP_PENDING_FAIL stage=SEALED_PARENT serial={serial} class={}",
+                *error as u8
+            );
+        })?;
         let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
         let archive = l::read(
             &dir.join("archive"),
@@ -2294,7 +2333,7 @@ mod startup_pending_tests {
     }
 
     #[test]
-    fn i5_bare_signed_complete_inventory_keeps_history_fence_and_pending_serial() -> Result<()> {
+    fn i5_signed_inventory_keeps_bare_and_sealed_pending_fence_successor() -> Result<()> {
         let (pair, template) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, false)?;
         let work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
         let mut maps: [std::collections::BTreeMap<[u8; 140], Vec<u8>>; 2] = Default::default();
@@ -2429,6 +2468,182 @@ mod startup_pending_tests {
         assert!(
             s26::native_inventory(&work, &pair, &fence, &rows[..rows.len() - 1], &maps).is_err()
         );
+
+        // Reuse the signed complete history above. A later sealed kind1
+        // candidate must restore this same FENCE successor before its retained
+        // writer/material can be checked; it supplies no completed inventory.
+        transactions.push(current);
+        let mut published = fence.clone();
+        published.kind = w::PUBLISH;
+        published.request = [100; 32];
+        published.generation += 1;
+        published.session = fence.next_session;
+        published.next_session = [0; 32];
+        published.next_grants = [[0; 32]; 2];
+        published.native.parent = fence.native.head;
+        published.native.head = [101; 32];
+        published.native.private_manifest = [102; 32];
+        published.native.public_record = [103; 32];
+        published.native.command_kind = 2;
+        for domain in 0..2 {
+            let mut associations = Vec::new();
+            for (ordinal, bytes) in [
+                b"PNDRS12R\x28post-fence".as_slice(),
+                b"post-fence-stream",
+                b"PNDRS12V\x28post-fence",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let association = encode_association(&a::Association {
+                    object: [110 + ordinal as u8; 32],
+                    length: bytes.len() as u32,
+                    digest: p::hash(bytes, &Metrics::default()),
+                    grant: [domain as u8 + 1; 32],
+                    generation: 1,
+                    request: [110 + ordinal as u8; 32],
+                });
+                maps[domain].insert(association, bytes.to_vec());
+                published.closure[domain].members.push(association);
+                associations.push(association);
+            }
+            published.intents[domain] = associations[2];
+            published.closure[domain].root = associations[0];
+            published.closure[domain].sets.push([113; 64]);
+        }
+        let parent = signed_statement(&pair, published.clone(), 80, false)?;
+        transactions.push(v::Transaction::parse(&parent.encode()?, &pair)?);
+        let mut sealed = published;
+        sealed.request = [119; 32];
+        sealed.native.parent = parent.statement.native.head;
+        sealed.native.head = [120; 32];
+        sealed.native.private_manifest = [121; 32];
+        sealed.native.command_kind = 1;
+        let pending = StartupPendingNative {
+            serial: 16,
+            reconciled: false,
+            unsealed: false,
+            binding: sealed.native.clone(),
+            statement: Some(sealed.clone()),
+            descriptor: b"retained-descriptor".to_vec(),
+            intent: Vec::new(),
+            control: [122; 32],
+        };
+        let prefix = |work: &Path,
+                      pending: &StartupPendingNative,
+                      selected: &v::Transaction,
+                      history: &[v::Transaction]| {
+            i5_sealed_pending_prefix(work, &pair, pending, &parent, selected, history, &maps)
+        };
+        let response = prefix(&work, &pending, &parent, &transactions)?;
+        let saved_fence = &transactions[14];
+        let proof = check_i5_published_writer_context(
+            &work,
+            &pair,
+            &parent,
+            &parent,
+            &parent.statement.native,
+            saved_fence,
+            &response,
+        )?;
+        // An already settled exact candidate is also legal CURRENT during
+        // restoration. A different signed candidate is never a replacement.
+        let selected = signed_statement(&pair, sealed.clone(), 100, false)?;
+        prefix(&work, &pending, &selected, &transactions)?;
+        sealed.request[0] ^= 1;
+        let foreign_selected = signed_statement(&pair, sealed, 100, false)?;
+        assert!(prefix(&work, &pending, &foreign_selected, &transactions).is_err());
+        assert!(prefix(&work, &pending, &parent, &transactions[1..]).is_err());
+        assert!(
+            prefix(
+                &Path::new(l::PRIVATE_DPOS_I5).join("q/send"),
+                &pending,
+                &parent,
+                &transactions
+            )
+            .is_err()
+        );
+        for change in 0..3 {
+            let mut wrong = pending.clone();
+            match change {
+                0 => {
+                    wrong.statement.as_mut().ok_or(Error::Invalid)?.capacity =
+                        w::Capacity::S28LocalV1
+                }
+                1 => wrong.binding.parent[0] ^= 1,
+                _ => wrong.binding.archive_digest[0] ^= 1,
+            }
+            assert!(prefix(&work, &wrong, &parent, &transactions).is_err());
+        }
+        for domain in 0..2 {
+            let enrollment = bare_writer_enrollment(domain)?;
+            let fields = cap_fields(
+                &enrollment,
+                j::WRITER,
+                parent.statement.generation,
+                parent.statement.session,
+                fence.next_grants[domain],
+            );
+            let raw = signed_bare_writer(domain, &enrollment, &fields)?;
+            let original_raw = signed_bare_writer(
+                domain,
+                &enrollment,
+                &cap_fields(
+                    &enrollment,
+                    j::WRITER,
+                    enrollment.lane.writer_generation,
+                    enrollment.lane.writer_session,
+                    enrollment.lane.writer_grant,
+                ),
+            )?;
+            let original =
+                j::Capability12::parse(&original_raw, &enrollment.pin, &Metrics::default())?;
+            let writer = i5_bare_writer(
+                &enrollment,
+                &proof,
+                domain,
+                &raw,
+                &raw,
+                Some(&original),
+                &Metrics::default(),
+            )?;
+            i5_bare_writer(
+                &enrollment,
+                &proof,
+                domain,
+                &raw,
+                &raw,
+                Some(&writer),
+                &Metrics::default(),
+            )?;
+            let mut wrong_fields = fields;
+            wrong_fields.policy[0] ^= 1;
+            let wrong = signed_bare_writer(domain, &enrollment, &wrong_fields)?;
+            assert!(
+                i5_bare_writer(
+                    &enrollment,
+                    &proof,
+                    domain,
+                    &raw,
+                    &wrong,
+                    None,
+                    &Metrics::default()
+                )
+                .is_err()
+            );
+            assert!(
+                i5_bare_writer(
+                    &enrollment,
+                    &proof,
+                    domain,
+                    &[],
+                    &raw,
+                    None,
+                    &Metrics::default()
+                )
+                .is_err()
+            );
+        }
         Ok(())
     }
     #[test]
@@ -3067,9 +3282,9 @@ pub(super) fn discover_current_startup(
     Ok(())
 }
 
-// This is called only after complete authenticated startup inventory with no
-// pending operation. The original in-memory writer cannot authorize a later
-// PUBLISH; reuse only the already issued successor of the retained exact FENCE.
+// The prefix must contain the complete authenticated committed ancestry. A
+// sealed candidate remains outside it until its exact writer/material pass.
+// Reuse only the already issued successor of the retained exact FENCE.
 fn check_i5_published_writer_context(
     work: &Path,
     pair: &w::Pair,
@@ -3414,19 +3629,45 @@ fn restore_i5_published_writer(
     current: &v::Transaction,
     discovery: &[u8],
 ) -> Result<()> {
+    restore_i5_published_writer_at(driver, current, discovery, None)
+}
+
+fn restore_i5_published_writer_at(
+    driver: &mut Driver,
+    current: &v::Transaction,
+    discovery: &[u8],
+    pending_parent: Option<(&StartupPendingNative, &v::Transaction)>,
+) -> Result<()> {
+    let (published, serial) = if let Some((pending, parent)) = pending_parent {
+        let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
+        l::need(
+            !pending.unsealed
+                && !pending.reconciled
+                && pending.serial > 1
+                && i5_sealed_pending_parent_matches(
+                    &driver.sender.work,
+                    statement,
+                    &pending.binding,
+                    &parent.statement,
+                    checked(driver.sender.pair.identity())?,
+                ),
+        )?;
+        certificate(&driver.sender.pair, current)?;
+        l::need(current.encode()? == parent.encode()? || current.statement == *statement)?;
+        (parent, pending.serial - 1)
+    } else {
+        (current, driver.publication_serial)
+    };
     l::need(
         driver.sender.s13.is_none()
             && driver.startup_pending.as_ref().is_none_or(|pending| {
                 pending.is_i5_unsealed_history(&driver.sender.work, driver.sender.pair.capacity)
                     && pending.binding.parent == current.statement.native.head
             })
-            && driver.publication_serial > 0
-            && driver.publication_serial <= w::S28Local::MAX_PUBLICATIONS as u64,
+            && serial > 0
+            && serial <= w::S28Local::MAX_PUBLICATIONS as u64,
     )?;
-    let dir = driver
-        .sender
-        .work
-        .join(format!("native-{}", driver.publication_serial));
+    let dir = driver.sender.work.join(format!("native-{serial}"));
     let latest = v::Transaction::parse(
         &l::read(
             &dir.join("committed"),
@@ -3448,7 +3689,7 @@ fn restore_i5_published_writer(
     let proof = check_i5_published_writer_context(
         &driver.sender.work,
         &driver.sender.pair,
-        current,
+        published,
         &latest,
         &binding,
         &fence,
@@ -3498,6 +3739,92 @@ fn restore_i5_published_writer(
     let after = driver.sender.current()?;
     certificate(&driver.sender.pair, &after)?;
     l::need(after.encode()? == current.encode()?)
+}
+
+// Called with the candidate control last, after every other control has passed
+// normal discovery. This validates the committed prefix without interpreting
+// pending DATA as a completed publication or recreating any missing history.
+fn i5_sealed_pending_prefix(
+    work: &Path,
+    pair: &w::Pair,
+    pending: &StartupPendingNative,
+    parent: &v::Transaction,
+    current: &v::Transaction,
+    transactions: &[v::Transaction],
+    maps: &[std::collections::BTreeMap<[u8; 140], Vec<u8>>; 2],
+) -> Result<Vec<u8>> {
+    let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
+    l::need(
+        !pending.unsealed
+            && !pending.reconciled
+            && pending.serial > 1
+            && parent.records.len() == 5
+            && current.records.len() == 5
+            && i5_sealed_pending_parent_matches(
+                work,
+                statement,
+                &pending.binding,
+                &parent.statement,
+                checked(pair.identity())?,
+            ),
+    )?;
+    certificate(pair, parent)?;
+    certificate(pair, current)?;
+    let parent_bytes = parent.encode()?;
+    l::need(current.encode()? == parent_bytes || current.statement == *statement)?;
+    let mut parent_count = 0;
+    let mut rows = Vec::new();
+    let mut prefix = discovery_response_prefix(pair.capacity, &parent_bytes, transactions.len())?;
+    for transaction in transactions {
+        l::need(transaction.records.len() == 5)?;
+        let proof = certificate(pair, transaction)?;
+        let raw = transaction.encode()?;
+        parent_count += usize::from(raw == parent_bytes);
+        rows.push((
+            proof.records()[4].fields().revision,
+            transaction.statement.clone(),
+        ));
+        l::blob(&mut prefix, &raw)?;
+    }
+    l::need(parent_count == 1)?;
+    let (_, completed) = s26::native_inventory(work, pair, &parent.statement, &rows, maps)?;
+    pending.check_uncommitted_serial(completed)?;
+    Ok(prefix)
+}
+
+fn restore_i5_sealed_pending_writer(
+    driver: &mut Driver,
+    pending: &StartupPendingNative,
+    transactions: &[v::Transaction],
+    maps: &[std::collections::BTreeMap<[u8; 140], Vec<u8>>; 2],
+) -> Result<()> {
+    let parent = v::Transaction::parse(
+        &l::read(
+            &driver
+                .sender
+                .work
+                .join(format!("native-{}/parent-committed", pending.serial)),
+            driver.sender.pair.capacity.max_body(),
+        )?,
+        &driver.sender.pair,
+    )?;
+    let current = driver.sender.current()?;
+    let prefix = i5_sealed_pending_prefix(
+        &driver.sender.work,
+        &driver.sender.pair,
+        pending,
+        &parent,
+        &current,
+        transactions,
+        maps,
+    )
+    .inspect_err(|error| {
+        eprintln!(
+            "S28_STARTUP_PENDING_FAIL stage=COMMITTED_PREFIX serial={} class={}",
+            pending.serial, *error as u8
+        );
+    })?;
+    restore_i5_published_writer_at(driver, &current, &prefix, Some((pending, &parent)))
 }
 
 fn i5_bare_names(names: &std::collections::BTreeSet<String>) -> bool {
@@ -4470,7 +4797,29 @@ fn discover_at(
     let mut authenticated_statements = Vec::new();
     let mut native_objects = std::collections::BTreeMap::new();
     let mut archive_heads = std::collections::BTreeSet::new();
-    for (ordinal, cipher) in controls.values().enumerate() {
+    let pending_control = startup_pending
+        .filter(|pending| {
+            pending.statement.as_ref().is_some_and(|statement| {
+                statement.capacity == w::Capacity::DposI5LocalV1
+                    && statement.native.command_kind == 1
+                    && d.sender.work.as_os_str()
+                        == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+            })
+        })
+        .map(|pending| pending.control);
+    // Keep capture ordinals in their original digest order, including when a
+    // complete prior capture is reused. Only processing order changes.
+    let ordered_controls = controls
+        .iter()
+        .enumerate()
+        .filter(|(_, (digest, _))| Some(**digest) != pending_control)
+        .chain(
+            controls
+                .iter()
+                .enumerate()
+                .filter(|(_, (digest, _))| Some(**digest) == pending_control),
+        );
+    for (ordinal, (_, cipher)) in ordered_controls {
         *stage = 4;
         let input = dir.join(format!("control-{ordinal}"));
         let plain = dir.join(format!("intent-{ordinal}"));
@@ -4509,7 +4858,24 @@ fn discover_at(
             StartupPendingNative::matching(startup_pending, &statement, cipher, &opened_intent);
         if let Some(pending) = exact_pending {
             l::need(!pending_seen)?;
-            pending.authenticate_retained_material(d)?;
+            if pending_control == Some(pending.control) {
+                restore_i5_sealed_pending_writer(d, pending, &transactions, &maps).inspect_err(
+                    |error| {
+                        eprintln!(
+                            "S28_STARTUP_PENDING_FAIL stage=RESTORED_WRITER serial={} class={}",
+                            pending.serial, *error as u8
+                        );
+                    },
+                )?;
+            }
+            pending
+                .authenticate_retained_material(d)
+                .inspect_err(|error| {
+                    eprintln!(
+                        "S28_STARTUP_PENDING_FAIL stage=MATERIAL serial={} class={}",
+                        pending.serial, *error as u8
+                    );
+                })?;
             pending_seen = true;
         }
         // Cold/original-only callers never receive this exception. Every
