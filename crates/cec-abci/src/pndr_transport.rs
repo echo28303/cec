@@ -119,6 +119,21 @@ fn admitted_deadline(budget: Duration) -> Result<Instant> {
     Ok(deadline)
 }
 
+fn admitted_s28_deadline(op: u8) -> Result<Instant> {
+    let budget = s28_request_budget(op);
+    admitted_deadline(budget).inspect_err(|_| {
+        let parent_remaining = current_request_deadline().map_or_else(
+            || "none".to_owned(),
+            |parent| parent.saturating_duration_since(Instant::now()).as_millis().to_string(),
+        );
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "PNDR_NATIVE_TRANSPORT_REFUSAL op={op} phase=ADMISSION budget_ms={} parent_remaining_ms={parent_remaining} dispatched=false",
+            budget.as_millis(),
+        );
+    })
+}
+
 fn read_exact_before(
     stream: &mut UnixStream,
     mut bytes: &mut [u8],
@@ -417,9 +432,14 @@ impl UnixTransport {
             } else {
                 self.capacity.max_body()
             };
-            let deadline = admitted_deadline(s28_request_budget(op))?;
-            let stream = connect_owner_nonblocking(&self.endpoint)?;
-            return selected_exchange_bounded(stream, op, body, deadline, maximum);
+            let deadline = admitted_s28_deadline(op)?;
+            let stream = connect_owner_nonblocking(&self.endpoint).inspect_err(|error| {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "PNDR_NATIVE_TRANSPORT_REFUSAL op={op} phase=CONNECT error={error:?} dispatched=false",
+                );
+            })?;
+            return selected_exchange_bounded(stream, op, body, deadline, maximum, true);
         }
         if let Some(budget) = s23_request_budget(&self.endpoint, self.capacity, op) {
             admitted_deadline(budget)?;
@@ -479,7 +499,7 @@ fn selected_exchange(
     body: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>> {
-    selected_exchange_bounded(stream, op, body, deadline, MAX_RESPONSE)
+    selected_exchange_bounded(stream, op, body, deadline, MAX_RESPONSE, false)
 }
 fn selected_exchange_io_failure(
     op: u8,
@@ -504,6 +524,7 @@ fn selected_exchange_bounded(
     body: &[u8],
     deadline: Instant,
     maximum: usize,
+    diagnose_status: bool,
 ) -> Result<Vec<u8>> {
     let started = Instant::now();
     let ambiguous = || {
@@ -561,7 +582,14 @@ fn selected_exchange_bounded(
             Err(error) => return Err(io_failure("READ_TAIL", error)),
         }
     }
-    status_result(status[0])?;
+    status_result(status[0]).inspect_err(|error| {
+        if diagnose_status {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "PNDR_NATIVE_TRANSPORT_REFUSAL op={op} phase=RESPONSE_STATUS error={error:?}",
+            );
+        }
+    })?;
     Ok(out)
 }
 impl Transport for UnixTransport {
@@ -580,7 +608,19 @@ impl Transport for UnixTransport {
             Err(e) => return [Err(e), Err(e)],
         };
         match observations(&raw, self.capacity) {
-            Ok(v) => v,
+            Ok(outcomes) => {
+                if self.capacity == Capacity::S28LocalV1 {
+                    for (domain, outcome) in outcomes.iter().enumerate() {
+                        if let Err(error) = outcome {
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "PNDR_NATIVE_TRANSPORT_REFUSAL op=1 phase=OBSERVATION_STATUS domain={domain} error={error:?}",
+                            );
+                        }
+                    }
+                }
+                outcomes
+            }
             Err(e) => [Err(e), Err(e)],
         }
     }
@@ -1322,31 +1362,22 @@ mod tests {
             let now = Instant::now();
             {
                 let _short = request_deadline_scope(now + Duration::from_secs(119));
-                assert_eq!(
-                    admitted_deadline(s28_request_budget(op)),
-                    Err(Error::Unavailable)
-                );
+                assert_eq!(admitted_s28_deadline(op), Err(Error::Unavailable));
             }
             {
                 let _parent = request_deadline_scope(now + Duration::from_secs(121));
-                assert_eq!(
-                    admitted_deadline(s28_request_budget(op)),
-                    Err(Error::Unavailable)
-                );
-                assert!(admitted_deadline(s28_request_budget(24)).is_ok());
+                assert_eq!(admitted_s28_deadline(op), Err(Error::Unavailable));
+                assert!(admitted_s28_deadline(24).is_ok());
             }
             {
                 let parent = now + Duration::from_secs(601);
                 let _parent = request_deadline_scope(parent);
-                assert!(admitted_deadline(s28_request_budget(op)).unwrap() <= parent);
+                assert!(admitted_s28_deadline(op).unwrap() <= parent);
                 let short = now + Duration::from_secs(119);
                 let _short = request_deadline_scope(short);
                 let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
                 assert_eq!(current_request_deadline(), Some(short));
-                assert_eq!(
-                    admitted_deadline(s28_request_budget(op)),
-                    Err(Error::Unavailable)
-                );
+                assert_eq!(admitted_s28_deadline(op), Err(Error::Unavailable));
             }
             assert!(current_request_deadline().is_none());
             assert_eq!(s28_request_budget(op), budget);

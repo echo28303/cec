@@ -674,10 +674,23 @@ impl Authority {
         {
             return Err(Error::Stale);
         }
-        if self.escape_context(intent.native_head)?.0 != intent.publication {
+        let context = self
+            .escape_context(intent.native_head)
+            .inspect_err(|error| {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "PNDR_NATIVE_ESCAPE_REFUSAL stage=CURRENT_CONTEXT error={error:?}",
+                );
+            })?;
+        if context.0 != intent.publication {
             return Err(Error::Stale);
         }
-        let raw = self.transport.escape(intent)?;
+        let raw = self.transport.escape(intent).inspect_err(|error| {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "PNDR_NATIVE_ESCAPE_REFUSAL stage=TRANSPORT_DECISION error={error:?}",
+            );
+        })?;
         cec_core::pndr_send_protection::EscapeDecision::verify(&raw, &self.pair, intent)
             .map_err(|_| Error::Protocol)
     }

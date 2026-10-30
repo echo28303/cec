@@ -1974,7 +1974,7 @@ impl WalletStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn owner_recovery_audits_encrypted_data_snapshot_without_joint() {
@@ -1985,6 +1985,71 @@ mod tests {
         owner_recovery_audit_snapshot(true);
     }
     fn owner_recovery_audit_snapshot(rotation: bool) {
+        let (directory, mut store, expected, wallet, consumed) =
+            recovery_audit_snapshot_data(rotation);
+        let native = consumed.grant.binding.native_command;
+        let before = store.engine.count();
+        assert!(matches!(
+            store.joint_head(),
+            Err(WalletError::NotSynchronized)
+        ));
+        store.audit_pndr_workflow_data(&expected, wallet).unwrap();
+        assert!(matches!(
+            store.audit_pndr_workflow(),
+            Err(WalletError::NotSynchronized)
+        ));
+        assert!(matches!(
+            store.audit_pndr_workflow_data(&expected, [99; 32]),
+            Err(WalletError::Artifact)
+        ));
+        for field in 0..4 {
+            let mut changed = expected.clone();
+            match field {
+                0 => changed.network[0] ^= 1,
+                1 => changed.config[0] ^= 1,
+                2 => changed.profile[0] ^= 1,
+                _ => changed.genesis[0] ^= 1,
+            }
+            assert!(matches!(
+                store.audit_pndr_workflow_data(&changed, wallet),
+                Err(WalletError::Network)
+            ));
+        }
+        assert!(matches!(
+            store.pndr_owner_recovery_check_unconsumed(&consumed.grant),
+            Err(WalletError::NotSynchronized)
+        ));
+        assert_eq!(store.engine.count(), before);
+        assert!(
+            store
+                .owner_recovery_consumed_data(&native, &expected, wallet)
+                .unwrap()
+                .as_ref()
+                == Some(&consumed)
+        );
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    pub(crate) fn recovery_audit_snapshot(
+        rotation: bool,
+    ) -> (
+        std::path::PathBuf,
+        WalletStore,
+        cec_abci::joint_head::Context,
+        Id,
+    ) {
+        let (directory, store, context, wallet, _) = recovery_audit_snapshot_data(rotation);
+        (directory, store, context, wallet)
+    }
+    fn recovery_audit_snapshot_data(
+        rotation: bool,
+    ) -> (
+        std::path::PathBuf,
+        WalletStore,
+        cec_abci::joint_head::Context,
+        Id,
+        OwnerRecoveryConsumed,
+    ) {
         use super::super::pndr_send_store::{RecipientData, SendLegData, SendRequestData};
         use crate::pndr_api::{PaymentLeg, QuoteLeg, ServiceAllowance, SupplyRequest};
         // Synthetic domain DATA in the genuine encrypted snapshot reader. No
@@ -2232,7 +2297,7 @@ mod tests {
             context_hash,
             rows,
         );
-        let mut store = WalletStore {
+        let store = WalletStore {
             engine,
             metadata,
             committed_metadata: None,
@@ -2240,47 +2305,7 @@ mod tests {
             final_operation_failure: None,
             intent_reservation_failure: None,
         };
-        let before = store.engine.count();
-        assert!(matches!(
-            store.joint_head(),
-            Err(WalletError::NotSynchronized)
-        ));
-        store.audit_pndr_workflow_data(&expected, wallet).unwrap();
-        assert!(matches!(
-            store.audit_pndr_workflow(),
-            Err(WalletError::NotSynchronized)
-        ));
-        assert!(matches!(
-            store.audit_pndr_workflow_data(&expected, [99; 32]),
-            Err(WalletError::Artifact)
-        ));
-        for field in 0..4 {
-            let mut changed = expected.clone();
-            match field {
-                0 => changed.network[0] ^= 1,
-                1 => changed.config[0] ^= 1,
-                2 => changed.profile[0] ^= 1,
-                _ => changed.genesis[0] ^= 1,
-            }
-            assert!(matches!(
-                store.audit_pndr_workflow_data(&changed, wallet),
-                Err(WalletError::Network)
-            ));
-        }
-        assert!(matches!(
-            store.pndr_owner_recovery_check_unconsumed(&consumed.grant),
-            Err(WalletError::NotSynchronized)
-        ));
-        assert_eq!(store.engine.count(), before);
-        assert!(
-            store
-                .owner_recovery_consumed_data(&native, &expected, wallet)
-                .unwrap()
-                .as_ref()
-                == Some(&consumed)
-        );
-        drop(store);
-        std::fs::remove_dir_all(directory).unwrap();
+        (directory, store, expected, wallet, consumed)
     }
     fn recovery_record() -> OwnerRecoveryConsumed {
         OwnerRecoveryConsumed {

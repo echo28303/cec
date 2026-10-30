@@ -528,6 +528,22 @@ impl WalletStore {
         Ok(h.finalize().into())
     }
     pub(crate) fn audit_pndr_send(&mut self) -> Result<()> {
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            frozen.audit_pndr_send(&context, wallet)?;
+            return self
+                .engine
+                .check_selected_send_audit(selected, generation, &context, wallet);
+        }
+        self.audit_pndr_send_rows()
+    }
+    // Keep every original row validation on the same immutable reader. In
+    // particular, outbox/operation/frame helpers still validate their nested
+    // bindings; only repeated live provider observations are removed.
+    fn audit_pndr_send_rows(&mut self) -> Result<()> {
         let mut cursor = None;
         loop {
             let page =
@@ -584,6 +600,25 @@ impl WalletStore {
     }
 }
 
+// This is the send audit only, not the full publication-candidate audit (which
+// itself calls audit_pndr_send). The existing constructor refuses writer DATA.
+pub(crate) fn audit_pndr_send_data(
+    reader: IndexedStore,
+    expected: &cec_abci::joint_head::Context,
+) -> Result<()> {
+    let mut data = pndr_recovery::retained_projection_store(reader)?;
+    let metadata = &data.metadata;
+    let binding = metadata.binding.as_ref().ok_or(WalletError::Network)?;
+    if metadata.network != expected.network
+        || metadata.profile != expected.profile
+        || binding.config != expected.config
+        || binding.genesis != expected.genesis
+    {
+        return Err(WalletError::Network);
+    }
+    data.audit_pndr_send_rows()
+}
+
 impl Drop for SignedOutboxData {
     fn drop(&mut self) {
         use zeroize::Zeroize;
@@ -595,6 +630,250 @@ impl Drop for DeliveryFrames {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.note.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+    // Reuse the existing encrypted workflow DATA fixture. Add a real signature
+    // for an inputless rotation, plus a second unsigned retained command. This
+    // grants no replay, monetary acceptance, writer or publication authority.
+    fn signed_rotation_data() -> (Metadata, cec_abci::joint_head::Context, Id, Rows, Id, Id) {
+        let (directory, mut data, context, wallet) =
+            pndr_workflow_store::tests::recovery_audit_snapshot(true);
+        let command = data.pndr_send_commands(1).unwrap()[0];
+        let old_command = [77; 32];
+        let mut request = data.pndr_send_request(&command).unwrap().unwrap();
+        let mut intent = data.intent_data(&command).unwrap();
+        let signing = SigningKey::from_bytes(&[44; 32]);
+        let signer = signing.verifying_key().to_bytes();
+        request.supply.as_mut().unwrap().signer_hex = hex::encode(signer);
+        intent.receiver = request.intent_commitment().unwrap().to_vec();
+        let mut candidate = cec_nam::operation::Candidate {
+            body: cec_nam::operation::Body {
+                context: cec_nam::operation::Context {
+                    bootstrap: context.network,
+                    genesis: context.genesis,
+                    proof: context.profile,
+                    policy: context.config,
+                },
+                root: cec_nam::note::FieldBytes::new([0; 32]).unwrap(),
+                nullifiers: Vec::new(),
+                outputs: Vec::new(),
+                fee: 0,
+                kind: request.kind().unwrap(),
+            },
+            proof: Vec::new(),
+            signature: None,
+        };
+        candidate.signature = Some(
+            signing
+                .sign(&candidate.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        candidate
+            .check_signature(&candidate.body.context, signer)
+            .unwrap();
+        let outbox = SignedOutboxData {
+            command,
+            tx: candidate.identity().unwrap(),
+            bytes: candidate.encode().unwrap(),
+            outputs: Vec::new(),
+            exposure: ExposurePresumption::PotentialExternalExposure,
+        };
+        let blob = BlobRef {
+            id: [78; 32],
+            length: outbox.bytes.len() as u64,
+            chunks: 1,
+            digest: Sha256::digest(&outbox.bytes).into(),
+        };
+        let operation = OperationRecord {
+            tx: outbox.tx,
+            bytes: blob.clone(),
+            owned_real_inputs: Vec::new(),
+            candidate_scope: Vec::new(),
+            original: None,
+            sequence: 1,
+        };
+        let mut rows = vec![
+            (key(REQUEST, &command), encode(&request).unwrap().to_vec()),
+            (
+                key(b"p/intent/", &command),
+                encode(&intent).unwrap().to_vec(),
+            ),
+            (key(OUTBOX, &command), encode(&outbox).unwrap().to_vec()),
+            (
+                key(b"p/op/", &outbox.tx),
+                encode(&operation).unwrap().to_vec(),
+            ),
+            (key(b"p/blob/", &blob.id), encode(&blob).unwrap().to_vec()),
+            (chunk_key(&blob.id, 0), outbox.bytes.clone()),
+            (
+                state_key(&outbox.tx).unwrap().as_bytes().to_vec(),
+                encode(&StateData {
+                    state: CurrentState::Pending,
+                    latest_event: 0,
+                })
+                .unwrap()
+                .to_vec(),
+            ),
+        ];
+        request.command = old_command;
+        intent.id = old_command;
+        intent.sequence = 2;
+        rows.push((
+            key(REQUEST, &old_command),
+            encode(&request).unwrap().to_vec(),
+        ));
+        rows.push((
+            key(b"p/intent/", &old_command),
+            encode(&intent).unwrap().to_vec(),
+        ));
+        let mut metadata = data.metadata.clone();
+        metadata.intent_count = 2;
+        metadata.operation_count = 1;
+        drop(data);
+        std::fs::remove_dir_all(directory).unwrap();
+        (metadata, context, wallet, rows, command, old_command)
+    }
+
+    fn audit_rows(
+        metadata: &Metadata,
+        context: &cec_abci::joint_head::Context,
+        wallet: Id,
+        rows: Rows,
+    ) -> Result<()> {
+        let (directory, engine) = indexed_store::tests::workflow_audit_snapshot(
+            encode(metadata).unwrap().to_vec(),
+            wallet,
+            Sha256::digest(serde_json::to_vec(context).unwrap()).into(),
+            rows,
+        );
+        let mut data = pndr_recovery::retained_projection_store(engine).unwrap();
+        let original = data.audit_pndr_send_rows();
+        let result = indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+            .audit_pndr_send(context, wallet);
+        match (&original, &result) {
+            (Ok(()), Ok(())) => (),
+            (Err(a), Err(b)) => {
+                assert_eq!(std::mem::discriminant(a), std::mem::discriminant(b));
+            }
+            _ => panic!("immutable and original send row audits disagree"),
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+        result
+    }
+
+    #[test]
+    fn immutable_send_audit_preserves_signed_and_all_command_validation() {
+        let (metadata, context, wallet, rows, command, old_command) = signed_rotation_data();
+        audit_rows(&metadata, &context, wallet, rows.clone()).unwrap();
+
+        let mut changed = rows.clone();
+        let raw = &mut changed
+            .iter_mut()
+            .find(|(k, _)| *k == key(OUTBOX, &command))
+            .unwrap()
+            .1;
+        let mut outbox: SignedOutboxData = decode(raw).unwrap();
+        let mut candidate = cec_nam::operation::Candidate::decode(&outbox.bytes).unwrap();
+        candidate.signature.as_mut().unwrap()[0] ^= 1;
+        outbox.bytes = candidate.encode().unwrap();
+        // Rebind the syntactic transaction ID so only the genuine signature
+        // check, rather than an earlier identity mismatch, rejects this row.
+        outbox.tx = candidate.identity().unwrap();
+        *raw = encode(&outbox).unwrap().to_vec();
+        assert!(matches!(
+            audit_rows(&metadata, &context, wallet, changed),
+            Err(WalletError::Artifact)
+        ));
+
+        let mut changed = rows;
+        let raw = &mut changed
+            .iter_mut()
+            .find(|(k, _)| *k == key(REQUEST, &old_command))
+            .unwrap()
+            .1;
+        let mut request: SendRequestData = decode(raw).unwrap();
+        request.memo = vec![0; 513];
+        *raw = encode(&request).unwrap().to_vec();
+        assert!(matches!(
+            audit_rows(&metadata, &context, wallet, changed),
+            Err(WalletError::Artifact)
+        ));
+    }
+
+    #[test]
+    fn immutable_send_audit_preserves_blob_and_input_lock_refusals() {
+        let (metadata, context, wallet, rows, _, old_command) = signed_rotation_data();
+        let mut changed = rows.clone();
+        changed
+            .iter_mut()
+            .find(|(k, _)| k.starts_with(b"p/chunk/"))
+            .unwrap()
+            .1[0] ^= 1;
+        assert!(matches!(
+            audit_rows(&metadata, &context, wallet, changed),
+            Err(WalletError::Artifact)
+        ));
+
+        let mut changed = rows;
+        let raw = &mut changed
+            .iter_mut()
+            .find(|(k, _)| *k == key(b"p/intent/", &old_command))
+            .unwrap()
+            .1;
+        let mut intent: IntentData = decode(raw).unwrap();
+        intent.inputs = vec![[79; 32]];
+        intent.witnesses = vec![WitnessData {
+            position: 0,
+            siblings: vec![[0; 32]; 32],
+        }];
+        *raw = encode(&intent).unwrap().to_vec();
+        assert!(matches!(
+            audit_rows(&metadata, &context, wallet, changed),
+            Err(WalletError::RecoveryGuarded)
+        ));
+    }
+
+    #[test]
+    fn send_audit_snapshot_refuses_cross_context_and_ciphertext_corruption() {
+        let (directory, mut data, mut context, wallet) =
+            pndr_workflow_store::tests::recovery_audit_snapshot(true);
+        // Immutable DATA cannot be mistaken for the live selected writer,
+        // even when its send rows are otherwise valid.
+        assert!(data.engine.prepare_selected_send_audit().unwrap().is_none());
+        assert!(
+            data.engine
+                .check_selected_send_audit([1; 32], 0, &context, wallet)
+                .is_err()
+        );
+        context.profile[0] ^= 1;
+        assert!(matches!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .audit_pndr_send(&context, wallet),
+            Err(WalletError::Network)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let (directory, data, context, wallet) =
+            pndr_workflow_store::tests::recovery_audit_snapshot(true);
+        for entry in std::fs::read_dir(directory.join("objects")).unwrap() {
+            let path = entry.unwrap().path();
+            let mut ciphertext = std::fs::read(&path).unwrap();
+            ciphertext[0] ^= 1;
+            std::fs::write(path, ciphertext).unwrap();
+        }
+        assert!(matches!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .audit_pndr_send(&context, wallet),
+            Err(WalletError::Artifact)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
 

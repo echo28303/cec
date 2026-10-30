@@ -173,6 +173,19 @@ pub(crate) struct S28ArchiveBudget {
     pub commitment: Hash,
 }
 impl FrozenExport {
+    /// Audit only immutable send DATA. The live owner must separately check
+    /// this selection before capture and after the audit; this reader cannot
+    /// authorize a signature, publication or release.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn audit_pndr_send(mut self, context: &JointContext, wallet: Hash) -> Result<()> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_send_store::audit_pndr_send_data(self.reader, context)
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.
@@ -1524,6 +1537,30 @@ impl IndexedStore {
         }
         Ok(())
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn check_selected_send_audit(
+        &mut self,
+        selected: Hash,
+        generation: u64,
+        context: &JointContext,
+        wallet: Hash,
+    ) -> Result<()> {
+        self.check_current()?;
+        self.check_joint_selection(selected)?;
+        let head = self.joint_head()?;
+        if self.export_snapshot.is_some()
+            || self.coherent_update_pending()
+            || self.history_overlay.is_some()
+            || self.initializing
+            || self.generation() != generation
+            || head.expected_context() != context
+            || self.anchor.wallet != wallet
+            || self.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(())
+    }
     fn load_joint_manifest(&mut self) -> Result<()> {
         match self.read_object(self.anchor.manifest)? {
             Object::Manifest {
@@ -2206,6 +2243,32 @@ impl IndexedStore {
                 fixture_export_hook: None,
             },
         })
+    }
+    /// Only the live selected reader can use this send-audit shortcut. Staged,
+    /// historical and unselected DATA retain their original audit read path.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn prepare_selected_send_audit(
+        &mut self,
+    ) -> Result<Option<(FrozenExport, JointContext, Hash)>> {
+        if self.export_snapshot.is_some()
+            || self.coherent_update_pending()
+            || self.history_overlay.is_some()
+            || self.initializing
+            || self.joint.is_none()
+        {
+            return Ok(None);
+        }
+        let head = self.joint_head()?;
+        let context = head.expected_context().clone();
+        let wallet = head.wallet_identity().map_err(joint_error)?;
+        let frozen = self.prepare_export()?;
+        self.check_selected_send_audit(
+            frozen.selection_hash(),
+            frozen.generation(),
+            &context,
+            wallet,
+        )?;
+        Ok(Some((frozen, context, wallet)))
     }
     /// Export the complete *unselected* candidate through the maintained joint
     /// grammar. PreparedPublication is opaque native DATA from the real head;
@@ -5595,6 +5658,16 @@ pub(crate) mod tests {
             .unwrap();
         store.root = Some(root);
         (directory, store)
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn send_audit_frozen_snapshot(reader: IndexedStore) -> FrozenExport {
+        assert!(reader.joint.is_none() && reader.history_overlay.is_none());
+        let selected = &reader.export_snapshot.as_ref().unwrap().selected_head;
+        FrozenExport {
+            selection_hash: digest(selected),
+            reader,
+        }
     }
 
     #[test]
