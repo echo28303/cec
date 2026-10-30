@@ -394,6 +394,27 @@ fn retained_onward_guard(preparation: &Value) -> Check<()> {
         "I5_RETAINED_SIGNED_BINDING",
     )
 }
+// The SDK/workflow ID and the internal send IPC ID are separate namespaces.
+// The latter is durable DATA, never a key for the original approval/receipt.
+fn retained_onward_command_binding(
+    saved: &Value,
+    retained: (&str, Option<&str>, &str),
+    workflow: ([u8; 16], [u8; 32]),
+    internal: [u8; 16],
+    native: [u8; 32],
+) -> Check<()> {
+    let sdk = hex::encode(workflow.0);
+    need(
+        saved["command"] == sdk
+            && saved["local_request_id"] == sdk
+            && retained.0 == sdk
+            && retained.1 == Some(sdk.as_str())
+            && saved["request_sha256"] == retained.2
+            && workflow.1 == native
+            && internal != [0; 16],
+        "I5_RETAINED_COMMAND_BINDING",
+    )
+}
 // Exclude only normal history/head progression and the initial-protection marker.
 // The original financial rows, lock and ciphertexts must survive both unchanged.
 fn retained_onward_fingerprint(
@@ -1891,17 +1912,32 @@ impl Journey {
             "I5_RETAINED_REQUEST",
         )?
         .ok_or("I5_RETAINED_REQUEST")?;
-        let command = hex::encode(request.local_command);
         let saved: Value = read(&self.root.join("onward-intent.json"))?;
-        need(saved["command"] == command, "I5_RETAINED_COMMAND_BINDING")?;
-        let retained = ck(client.load(&command), "I5_RETAINED_APPROVAL")?;
-        need(
-            saved["request_sha256"] == retained.request_sha256_hex(),
-            "I5_RETAINED_APPROVAL_BINDING",
+        let command = saved["command"].as_str().ok_or("I5_RETAINED_COMMAND")?;
+        let sdk: [u8; 16] = ck(
+            ck(hex::decode(command), "I5_RETAINED_COMMAND")?.try_into(),
+            "I5_RETAINED_COMMAND",
         )?;
-        ck(
+        let retained = ck(client.load(command), "I5_RETAINED_APPROVAL")?;
+        let approval = ck(
             client.validate_original_contact_attempt(&retained),
             "I5_RETAINED_RECEIPT",
+        )?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&sdk),
+            "I5_RETAINED_WORKFLOW",
+        )?
+        .ok_or("I5_RETAINED_WORKFLOW")?;
+        retained_onward_command_binding(
+            &saved,
+            (
+                retained.local_request_id(),
+                approval.command_id(),
+                retained.request_sha256_hex(),
+            ),
+            (operation.command, operation.native_command),
+            request.local_command,
+            native,
         )?;
         let client_fingerprint = || -> Check<[u8; 32]> {
             let mut hash = Sha256::new();
@@ -2049,18 +2085,6 @@ impl Journey {
             need(
                 financial_before == retained_onward_fingerprint(&mut owner, native, payout)?,
                 "I5_RETAINED_HISTORY_CHANGED_PAYMENT",
-            )?;
-            let operation = ck(
-                owner
-                    .wallet
-                    .store
-                    .pndr_workflow_operation(&request.local_command),
-                "I5_RETAINED_WORKFLOW",
-            )?
-            .ok_or("I5_RETAINED_WORKFLOW")?;
-            need(
-                operation.native_command == native,
-                "I5_RETAINED_WORKFLOW_BINDING",
             )?;
             let (_authority, job, initial) = ck(
                 services.prepare_retained_protection(
@@ -2412,6 +2436,53 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         Ok(result)
     })()
     .inspect_err(|code| eprintln!("DPOS_I5_FAILURE stage={code}"))
+}
+
+#[cfg(test)]
+#[test]
+fn retained_onward_binds_sdk_receipt_and_native_without_equating_internal_ipc_id() {
+    let sdk = [0x11; 16];
+    let internal = [0x22; 16];
+    let native = [0x33; 32];
+    let command = hex::encode(sdk);
+    let request_sha = hex::encode([0x44; 32]);
+    let saved = json!({"command":command,"local_request_id":command,"request_sha256":request_sha});
+    let retained = (
+        command.as_str(),
+        Some(command.as_str()),
+        request_sha.as_str(),
+    );
+    assert_eq!(
+        retained_onward_command_binding(&saved, retained, (sdk, native), internal, native),
+        Ok(())
+    );
+    let other = hex::encode(internal);
+    for changed in [
+        (other.as_str(), retained.1, retained.2),
+        (retained.0, Some(other.as_str()), retained.2),
+        (retained.0, retained.1, other.as_str()),
+    ] {
+        assert_eq!(
+            retained_onward_command_binding(&saved, changed, (sdk, native), internal, native),
+            Err("I5_RETAINED_COMMAND_BINDING")
+        );
+    }
+    for workflow in [(internal, native), (sdk, [0x55; 32])] {
+        assert_eq!(
+            retained_onward_command_binding(&saved, retained, workflow, internal, native),
+            Err("I5_RETAINED_COMMAND_BINDING")
+        );
+    }
+    let mut changed = saved.clone();
+    changed["local_request_id"] = other.into();
+    assert_eq!(
+        retained_onward_command_binding(&changed, retained, (sdk, native), internal, native),
+        Err("I5_RETAINED_COMMAND_BINDING")
+    );
+    assert_eq!(
+        retained_onward_command_binding(&saved, retained, (sdk, native), [0; 16], native),
+        Err("I5_RETAINED_COMMAND_BINDING")
+    );
 }
 
 #[cfg(test)]
