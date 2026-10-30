@@ -4828,22 +4828,50 @@ fn discover_at(
         d.sender.private_dir(&owner_dir)?;
         d.invoke_owner(&owner_dir, 5, &[&input, &plain])?;
         *stage = 5;
-        let opened_intent = l::read(&plain, d.sender.pair.capacity.max_statement())?;
+        let opened_intent =
+            l::read(&plain, d.sender.pair.capacity.max_statement()).inspect_err(|error| {
+                eprintln!(
+                    "S19_DISCOVERY_STAGE5_FAIL step=INTENT_READ ordinal={ordinal} class={}",
+                    *error as u8
+                );
+            })?;
         let intent = checked(w::Intent::parse_for_capacity(
             &opened_intent,
             d.sender.pair.capacity,
-        ))?;
-        l::need(intent.template().pair == checked(d.sender.pair.identity())?)?;
+        ).inspect_err(|error| {
+            eprintln!(
+                "S19_DISCOVERY_STAGE5_FAIL step=INTENT_PARSE ordinal={ordinal} length={} class={} wire_class={error:?}",
+                opened_intent.len(), Error::Invalid as u8
+            );
+        }))?;
+        checked(d.sender.pair.identity())
+            .and_then(|pair| l::need(intent.template().pair == pair))
+            .inspect_err(|error| {
+                eprintln!(
+                    "S19_DISCOVERY_STAGE5_FAIL step=PAIR ordinal={ordinal} class={}",
+                    *error as u8
+                );
+            })?;
         let mut self_associations = [[0; 140]; 2];
         for domain in 0..2 {
             let matching = maps[domain]
                 .iter()
                 .filter(|(_, b)| *b == cipher)
                 .collect::<Vec<_>>();
-            l::need(matching.len() == 1)?;
+            l::need(matching.len() == 1).inspect_err(|error| {
+                eprintln!(
+                    "S19_DISCOVERY_STAGE5_FAIL step=SELF_ASSOCIATION ordinal={ordinal} domain={domain} count={} class={}",
+                    matching.len(), *error as u8
+                );
+            })?;
             self_associations[domain] = *matching[0].0;
         }
-        let statement = checked(intent.finish(self_associations))?;
+        let statement = checked(intent.finish(self_associations).inspect_err(|error| {
+            eprintln!(
+                "S19_DISCOVERY_STAGE5_FAIL step=FINISH ordinal={ordinal} class={} wire_class={error:?}",
+                Error::Invalid as u8
+            );
+        }))?;
         *stage = 6;
         for domain in 0..2 {
             for member in &statement.closure[domain].members {
