@@ -1789,27 +1789,34 @@ impl Store {
             }
             let (pair, domain) = self.publication_context()?;
             let state = self.publication_state()?;
-            let mut records = self.publication_local_records(&pair, domain)?;
-            let floor = if floor_revision > state.revision {
-                None
-            } else if floor_revision == 0 {
-                Some(checked(pair.identity())?)
+            let records = if (floor_revision, floor_cut) == (state.revision, state.cut) {
+                // The complete audit above already authenticated this exact
+                // tip, including the pair-identity cut at revision zero.
+                Vec::new()
             } else {
-                Some(
-                    records
-                        .iter()
-                        .find(|r| r.fields().revision == floor_revision)
-                        .ok_or(Error::IntegrityFailure)?
-                        .identity(),
-                )
-            };
-            if floor != Some(floor_cut) {
-                if self.publication_historical_cursor(&pair, floor_revision, floor_cut)? {
-                    return Err(Error::Stale);
+                let mut records = self.publication_local_records(&pair, domain)?;
+                let floor = if floor_revision > state.revision {
+                    None
+                } else if floor_revision == 0 {
+                    Some(checked(pair.identity())?)
+                } else {
+                    Some(
+                        records
+                            .iter()
+                            .find(|r| r.fields().revision == floor_revision)
+                            .ok_or(Error::IntegrityFailure)?
+                            .identity(),
+                    )
+                };
+                if floor != Some(floor_cut) {
+                    if self.publication_historical_cursor(&pair, floor_revision, floor_cut)? {
+                        return Err(Error::Stale);
+                    }
+                    return Err(Error::ImmutableConflict);
                 }
-                return Err(Error::ImmutableConflict);
-            }
-            records.retain(|r| r.fields().revision > floor_revision);
+                records.retain(|r| r.fields().revision > floor_revision);
+                records
+            };
             let snapshot = self.signer.publication_snapshot(wire::SnapshotFields {
                 pair: checked(pair.identity())?,
                 challenge,
@@ -3469,7 +3476,7 @@ mod historical_audit_tests {
             .create(&root.0)
             .map_err(|_| Error::StorageUnavailable)?;
         let metrics = Arc::new(Metrics::default());
-        let (a, ac, _, ae, a_credentials) =
+        let (a, ac, a_payloads, ae, a_credentials) =
             fixture_with_credentials(&root.0.join("a"), metrics.clone(), 17)?;
         let (b, bc, _, be, b_credentials) =
             fixture_with_credentials(&root.0.join("b"), metrics.clone(), 18)?;
@@ -3484,6 +3491,20 @@ mod historical_audit_tests {
         };
         a.enroll_publication(&pair, 0, ZERO)?;
         b.enroll_publication(&pair, 1, ZERO)?;
+        let pair_id = checked(pair.identity())?;
+        let genesis = a.publication_observe(&a_credentials.read, [82; 32], 0, pair_id)?;
+        let genesis_snapshot = checked(wire::Snapshot::verify(
+            &genesis.snapshot,
+            &pair,
+            [82; 32],
+            0,
+        ))?;
+        assert!(genesis.records.is_empty());
+        assert!(
+            genesis_snapshot.fields().revision == 0
+                && genesis_snapshot.fields().cut == pair_id
+                && !genesis_snapshot.fields().ready
+        );
         let closure = [ac[2].clone(), bc[2].clone()];
         let statement = Statement {
             capacity: pair.capacity,
@@ -3527,6 +3548,49 @@ mod historical_audit_tests {
                 settled.bytes(),
             ],
         ))?;
+
+        let full = a.publication_observe(&a_credentials.read, [83; 32], 0, pair_id)?;
+        let full_snapshot = checked(wire::Snapshot::verify(&full.snapshot, &pair, [83; 32], 0))?;
+        assert_eq!(
+            full.records.iter().map(Record::bytes).collect::<Vec<_>>(),
+            vec![prepared_a.bytes(), decision.bytes(), settled.bytes()]
+        );
+        let floor = full_snapshot.fields();
+        let current =
+            a.publication_observe(&a_credentials.read, [84; 32], floor.revision, floor.cut)?;
+        let current_snapshot = checked(wire::Snapshot::verify(
+            &current.snapshot,
+            &pair,
+            [84; 32],
+            0,
+        ))?;
+        let mut expected = floor.clone();
+        expected.challenge = [84; 32];
+        assert!(current.records.is_empty() && current_snapshot.fields() == &expected);
+        assert!(current_snapshot.fields().ready);
+        assert!(wire::Snapshot::verify(&current.snapshot, &pair, [83; 32], 0).is_err());
+        let incremental = a.publication_observe(
+            &a_credentials.read,
+            [85; 32],
+            prepared_a.fields().revision,
+            prepared_a.identity(),
+        )?;
+        assert_eq!(
+            incremental
+                .records
+                .iter()
+                .map(Record::bytes)
+                .collect::<Vec<_>>(),
+            vec![decision.bytes(), settled.bytes()]
+        );
+        let mut wrong_cut = floor.cut;
+        wrong_cut[0] ^= 1;
+        for (revision, cut) in [(floor.revision, wrong_cut), (floor.revision + 1, floor.cut)] {
+            assert!(matches!(
+                a.publication_observe(&a_credentials.read, [86; 32], revision, cut),
+                Err(Error::ImmutableConflict)
+            ));
+        }
 
         let _guard = a.write.lock().map_err(|_| Error::StorageUnavailable)?;
         a.audit_inner()?;
@@ -3572,6 +3636,19 @@ mod historical_audit_tests {
         a.db.put_opt(&state_key, original_state, &durability())
             .map_err(|_| Error::PersistenceUncertain)?;
         a.audit_inner()?;
+
+        // An exact current cursor still audits every physical object before
+        // signing its otherwise empty incremental observation.
+        let object_key = super::super::key(b'O', &[&a.config.namespace, &[31; 32]]);
+        let mut corrupted = a_payloads[0].clone();
+        corrupted[0] ^= 1;
+        a.db.put_opt(&object_key, corrupted, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        drop(_guard);
+        assert!(matches!(
+            a.publication_observe(&a_credentials.read, [87; 32], floor.revision, floor.cut),
+            Err(Error::IntegrityFailure)
+        ));
         Ok(())
     }
     #[test]
