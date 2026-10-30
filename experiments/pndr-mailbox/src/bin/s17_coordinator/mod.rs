@@ -1373,6 +1373,341 @@ fn evidence_indices_allowed(capacity: w::Capacity, indices: &[usize]) -> bool {
     indices == [0, 1, 2, 3] || (capacity == w::Capacity::S28LocalV1 && indices == [1, 3])
 }
 
+fn append_evidence_page(
+    capacity: w::Capacity,
+    out: &mut Vec<u8>,
+    verifier: &mut c::Verifier,
+    raw: &[u8],
+    query: p::Id,
+    limit: u8,
+    metrics: &Metrics,
+    diagnostic: &mut EvidenceDiagnostic,
+) -> Result<u64> {
+    diagnostic.stage = EvidenceStage::PageVerify;
+    verifier
+        .accept(raw, query, limit, metrics)
+        .map_err(|_| Error::Denied)?;
+    let mut page = l::Cursor::new(raw);
+    page.take(9 + 32 + 32 + 8 + 1)?;
+    let count = page.byte()?;
+    page.take(8 + 1)?;
+    for _ in 0..count {
+        diagnostic.stage = EvidenceStage::PageVerify;
+        let event = page.blob(c::MAX_EVENT)?;
+        diagnostic.stage = EvidenceStage::ResponseEncode;
+        evidence_blob(capacity, out, event)?;
+    }
+    Ok(u64::from(count))
+}
+
+#[cfg(test)]
+mod evidence_page_tests {
+    use super::*;
+    use pndr_mailbox::store::Limits;
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct Clock;
+    impl a::Clock for Clock {
+        fn seconds(&self) -> Result<u64> {
+            Ok(100)
+        }
+    }
+    struct Fixture {
+        root: PathBuf,
+        enrollment: c::Enrollment,
+        head: c::Head,
+        pages: Vec<(p::Id, Vec<u8>)>,
+        metrics: Arc<Metrics>,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let root = std::env::temp_dir().join(format!(
+                "cec-evidence-page-{}-{}",
+                std::process::id(),
+                hex_id(&l::random()?)
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let metrics = Arc::new(Metrics::default());
+            let policy = a::Policy::s28_local([3; 32], [4; 32], 100)?;
+            let namespace = [2; 32];
+            let stage = [5; 32];
+            let grants = [(1, stage), (2, [7; 32])]
+                .into_iter()
+                .map(|(right, id)| p::Grant {
+                    capacity: w::Capacity::S28LocalV1,
+                    namespace,
+                    id,
+                    right,
+                    max_object: p::MAX_OBJECT as u32,
+                    max_bytes: 64 * 1024 * 1024,
+                    max_objects: 16,
+                    generation: 1,
+                })
+                .collect();
+            let permissions = [
+                (1, stage, [0; 32]),
+                (2, [6; 32], [0; 32]),
+                (3, [8; 32], [9; 32]),
+            ]
+            .into_iter()
+            .map(|(right, grant, set_request)| a::PermissionFields {
+                namespace,
+                grant,
+                account: policy.account,
+                policy: policy.id,
+                stage,
+                set_request,
+                generation: 1,
+                right,
+            })
+            .collect();
+            let path = root.join("provider");
+            let lane = [10; 32];
+            let (funded, _, _) = Store::provision_journal_service(
+                &path,
+                [1; 32],
+                namespace,
+                Limits {
+                    objects: w::S28Local::NAMESPACE_OBJECTS,
+                    bytes: w::S28Local::NAMESPACE_BYTES,
+                },
+                grants,
+                policy.clone(),
+                permissions,
+                c::DiscoverFields::new(namespace, [15; 32], [16; 32], 1, 2)?,
+                c::reserved_metadata(&policy)?,
+                j::LaneFields {
+                    lane,
+                    config: w::Capacity::S28LocalV1.config_binding(
+                        namespace,
+                        policy.account,
+                        policy.id,
+                        lane,
+                    ),
+                    writer_generation: 1,
+                    writer_session: [11; 32],
+                    writer_grant: [12; 32],
+                    read_grant: [13; 32],
+                    recovery_grant: [14; 32],
+                },
+                None,
+                metrics.clone(),
+            )?;
+            let store = Store::open_with_clock(&path, metrics.clone(), Arc::new(Clock))?;
+            // Decode only this newly provisioned test configuration, using
+            // the same bounded current-format sections as the real loader.
+            let config =
+                std::fs::read(path.join("config")).map_err(|_| Error::StorageUnavailable)?;
+            let pin = store.pin();
+            let mut outer = l::Cursor::new(&config);
+            outer.tag(b"PNDRJ12F\x01")?;
+            let mut base = l::Cursor::new(outer.blob(j::MAX_CONFIG12)?);
+            base.tag(b"PNDRS11N\x01")?;
+            base.blob(j::MAX_CONFIG12)?;
+            base.blob(j::MAX_CONFIG12)?;
+            let mut catalog = l::Cursor::new(base.blob(j::MAX_CONFIG12)?);
+            catalog.tag(b"PNDRS11F\x01")?;
+            let identity = catalog.array()?;
+            let max_events = u64::from_be_bytes(catalog.array()?);
+            catalog.array::<8>()?;
+            let discover = c::Discover::parse(catalog.take(c::CAP_LEN11)?, &pin, &metrics)?;
+            catalog.end()?;
+            let enrollment = c::Enrollment::new(
+                pin,
+                namespace,
+                identity,
+                p::hash(&config, &metrics),
+                max_events,
+                policy.account,
+                policy.id,
+                policy.generation,
+                discover,
+                funded.legacy.capabilities[1].clone(),
+                &metrics,
+            )?;
+            let reserve = funded
+                .permissions
+                .iter()
+                .find(|permission| permission.fields().right == 1)
+                .ok_or(Error::Invalid)?;
+            for index in 0..3u8 {
+                let bytes = [index + 21; 8];
+                let query = [index + 41; 32];
+                let body = a::reserve_body(
+                    [index + 31; 32],
+                    bytes.len() as u32,
+                    p::hash(&bytes, &metrics),
+                    140,
+                );
+                let mut ticket = store.handle10(
+                    &a::Header10 {
+                        op: 1,
+                        permission: reserve.clone(),
+                        request: query,
+                        length: body.len(),
+                    },
+                    &body,
+                )?;
+                ticket.extend(bytes);
+                store.handle10(
+                    &a::Header10 {
+                        op: 2,
+                        permission: reserve.clone(),
+                        request: query,
+                        length: ticket.len(),
+                    },
+                    &ticket,
+                )?;
+            }
+            let challenge = [200; 32];
+            let raw = store.handle11(
+                &c::Header11 {
+                    op: 1,
+                    capability: enrollment.discover().clone(),
+                    query: challenge,
+                    length: 0,
+                },
+                &[],
+            )?;
+            let head = c::Head::verify(&raw, &enrollment, &challenge, &metrics)?;
+            let mut pages = Vec::new();
+            for (index, at) in [0, 2].into_iter().enumerate() {
+                let query = [100 + index as u8; 32];
+                let body = c::page_body(&head, at, 2);
+                let raw = store.handle11(
+                    &c::Header11 {
+                        op: 2,
+                        capability: enrollment.discover().clone(),
+                        query,
+                        length: body.len(),
+                    },
+                    &body,
+                )?;
+                pages.push((query, raw));
+            }
+            drop(store);
+            Ok(Self {
+                root,
+                enrollment,
+                head,
+                pages,
+                metrics,
+            })
+        }
+        fn verifier(&self) -> Result<c::Verifier> {
+            c::Verifier::begin(
+                self.enrollment.clone(),
+                self.head.bytes(),
+                [200; 32],
+                Some(c::Floor::independently_retained(
+                    self.head.count(),
+                    self.head.tail(),
+                )),
+                &self.metrics,
+            )
+            .map_err(|_| Error::Denied)
+        }
+    }
+
+    #[test]
+    fn evidence_pages_emit_exact_authenticated_raw_prefix_and_partial_last_page() -> Result<()> {
+        let fixture = Fixture::new()?;
+        assert_eq!(fixture.head.count(), 3);
+        let mut verifier = fixture.verifier()?;
+        let mut diagnostic = EvidenceDiagnostic::new(false);
+        let mut out = Vec::new();
+        let mut count = 0;
+        for (query, raw) in &fixture.pages {
+            count += append_evidence_page(
+                w::Capacity::S28LocalV1,
+                &mut out,
+                &mut verifier,
+                raw,
+                *query,
+                2,
+                &fixture.metrics,
+                &mut diagnostic,
+            )?;
+        }
+        assert_eq!(count, 3);
+        let verified = verifier.finish().map_err(|_| Error::Denied)?;
+        let mut cursor = l::Cursor::new(&out);
+        let events = (0..count)
+            .map(|_| cursor.blob(c::MAX_EVENT).map(<[u8]>::to_vec))
+            .collect::<Result<Vec<_>>>()?;
+        cursor.end()?;
+        // This is the owner's independent raw-event consumer, not PAGE parser
+        // reuse. The exact signed head binds every emitted byte and its order.
+        let replayed = c::Verifier::from_retained_events(
+            fixture.enrollment.clone(),
+            fixture.head.bytes(),
+            [200; 32],
+            &events,
+            &fixture.metrics,
+        )
+        .map_err(|_| Error::Denied)?;
+        assert_eq!(replayed.count(), verified.count());
+        assert_eq!(replayed.tail(), verified.tail());
+        let encoded: usize = events.iter().map(|event| 4 + event.len()).sum();
+        assert_eq!(out.len(), encoded);
+        let maximum = coordinator_response_limit(w::Capacity::S28LocalV1);
+        evidence_response_growth(w::Capacity::S28LocalV1, maximum - encoded, encoded)?;
+        assert!(
+            evidence_response_growth(w::Capacity::S28LocalV1, maximum - encoded + 1, encoded)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_pages_refuse_forgery_truncation_query_and_order_before_append() -> Result<()> {
+        let fixture = Fixture::new()?;
+        for change in 0..4 {
+            let mut verifier = fixture.verifier()?;
+            let mut diagnostic = EvidenceDiagnostic::new(false);
+            let (mut query, mut raw) = fixture.pages[0].clone();
+            match change {
+                0 => {
+                    *raw.last_mut().unwrap() ^= 1;
+                }
+                1 => {
+                    raw.pop();
+                }
+                2 => query = [199; 32],
+                _ => {
+                    (query, raw) = fixture.pages[1].clone();
+                }
+            }
+            let mut out = vec![17; 3];
+            let before = out.clone();
+            assert!(
+                append_evidence_page(
+                    w::Capacity::S28LocalV1,
+                    &mut out,
+                    &mut verifier,
+                    &raw,
+                    query,
+                    2,
+                    &fixture.metrics,
+                    &mut diagnostic
+                )
+                .is_err()
+            );
+            assert_eq!(out, before);
+            assert_eq!(diagnostic.stage as u8, EvidenceStage::PageVerify as u8);
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn sender_evidence_keeps_both_exact_domains_without_recipient_placeholders() {
     assert!(evidence_indices_allowed(w::Capacity::S28LocalV1, &[1, 3]));
@@ -1455,30 +1790,70 @@ fn read_evidence_at(
                 .map_err(|_| Error::Denied)?;
         while at < head.count() {
             diagnostic.stage = EvidenceStage::PageRead;
-            let query = l::random()?;
             let limit = e.discover().max_page();
-            let response = diagnostic.exchange(
-                EvidenceStage::PageRead,
-                endpoint,
-                &c::request(2, e.discover(), query, &c::page_body(&head, at, limit))?,
-                c::MAX_RESPONSE11,
-            )?;
-            diagnostic.stage = EvidenceStage::PageVerify;
-            let raw = c::response_body(&response, 2, &query)?;
-            verifier
-                .accept(raw, query, limit, m)
-                .map_err(|_| Error::Denied)?;
-            let mut page = l::Cursor::new(raw);
-            page.take(9 + 32 + 32 + 8 + 1)?;
-            let count = page.byte()?;
-            page.take(8 + 1)?;
-            for _ in 0..count {
+            if expanded && l::is_s28_path(endpoint) {
+                // This owner-evidence boundary still reads its own fresh head
+                // and authenticates every original signed PAGE and raw event.
+                // Only its bounded transport groups change; no cache/fallback.
+                let mut next = at;
+                let mut queries = Vec::new();
+                let mut requests = Vec::new();
+                while next < head.count() && requests.len() < c::PAGE_BATCH_MAX_COUNT {
+                    let query = l::random()?;
+                    requests.push(c::request(
+                        2,
+                        e.discover(),
+                        query,
+                        &c::page_body(&head, next, limit),
+                    )?);
+                    queries.push(query);
+                    next = (next + u64::from(limit)).min(head.count());
+                }
+                let response = diagnostic.exchange(
+                    EvidenceStage::PageRead,
+                    endpoint,
+                    &c::page_batch_request(&requests)?,
+                    c::PAGE_BATCH_MAX_RESPONSE,
+                )?;
                 diagnostic.stage = EvidenceStage::PageVerify;
-                let event = page.blob(c::MAX_EVENT)?;
-                diagnostic.stage = EvidenceStage::ResponseEncode;
-                evidence_blob(pair.capacity, &mut out, event)?;
+                for (raw, query) in c::page_batch_bodies(&response, &queries)?
+                    .into_iter()
+                    .zip(queries)
+                {
+                    at += append_evidence_page(
+                        pair.capacity,
+                        &mut out,
+                        &mut verifier,
+                        raw,
+                        query,
+                        limit,
+                        m,
+                        diagnostic,
+                    )?;
+                }
+                diagnostic.stage = EvidenceStage::PageVerify;
+                l::need(at == next)?;
+            } else {
+                let query = l::random()?;
+                let response = diagnostic.exchange(
+                    EvidenceStage::PageRead,
+                    endpoint,
+                    &c::request(2, e.discover(), query, &c::page_body(&head, at, limit))?,
+                    c::MAX_RESPONSE11,
+                )?;
+                diagnostic.stage = EvidenceStage::PageVerify;
+                let raw = c::response_body(&response, 2, &query)?;
+                at += append_evidence_page(
+                    pair.capacity,
+                    &mut out,
+                    &mut verifier,
+                    raw,
+                    query,
+                    limit,
+                    m,
+                    diagnostic,
+                )?;
             }
-            at += u64::from(count);
         }
         diagnostic.stage = EvidenceStage::CatalogFinish;
         verifier.finish().map_err(|_| Error::Denied)?;
