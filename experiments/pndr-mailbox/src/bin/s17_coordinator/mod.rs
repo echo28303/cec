@@ -3287,7 +3287,23 @@ impl Driver {
                 l::need(body.is_empty())?;
                 s19::takeover(self)
             }
-            1 => handle(&mut self.sender, op, body),
+            1 => {
+                let diagnostic = self.sender.pair.capacity == w::Capacity::S28LocalV1;
+                let started = Instant::now();
+                if diagnostic {
+                    eprintln!("S28_NATIVE_OBSERVE phase=BEGIN pid={}", std::process::id());
+                }
+                let result = handle(&mut self.sender, op, body);
+                if diagnostic {
+                    eprintln!(
+                        "S28_NATIVE_OBSERVE phase=END pid={} elapsed_ms={} handler_ok={}",
+                        std::process::id(),
+                        started.elapsed().as_millis(),
+                        result.is_ok()
+                    );
+                }
+                result
+            }
             3 => self.native_publish(body),
             4 => {
                 let binding = checked(w::NativeBinding::parse(body))?;
