@@ -148,6 +148,33 @@ impl OwnerAuthorizedProofRecovery {
         }
         Ok(())
     }
+    fn validate_startup_reissue(&self, predecessor: &Self) -> Result<()> {
+        self.validate()?;
+        predecessor.validate()?;
+        if !exact_rotation_recovery(self.binding.command, self.binding.native_command)
+            || self.binding.command != predecessor.binding.command
+            || self.binding.native_command != predecessor.binding.native_command
+            || self.binding.preparation != predecessor.binding.preparation
+            || self.binding.source_head == predecessor.binding.source_head
+            || self.request_sha256 != predecessor.request_sha256
+            || self.native_manifest_sha256 != predecessor.native_manifest_sha256
+            || self.failed_actor_sha256 != predecessor.failed_actor_sha256
+            || self.owner_decision_sha256 == predecessor.owner_decision_sha256
+            || self.evidence_sha256 == predecessor.evidence_sha256
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+}
+/// Fixture startup must explicitly distinguish first consumption from the
+/// owner-authorized replacement of a lost RAM permit. This is not IPC or DATA.
+pub(crate) enum OwnerProofRecoveryRequest {
+    Initial(OwnerAuthorizedProofRecovery),
+    StartupReissue {
+        predecessor: OwnerAuthorizedProofRecovery,
+        grant: OwnerAuthorizedProofRecovery,
+    },
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -667,13 +694,46 @@ impl WalletStore {
         &mut self,
         grant: OwnerAuthorizedProofRecovery,
     ) -> Result<OwnerRecoveryPermit> {
+        self.select_owner_recovery(grant, None)
+    }
+    pub(crate) fn pndr_reissue_owner_recovery(
+        &mut self,
+        predecessor: &OwnerAuthorizedProofRecovery,
+        grant: OwnerAuthorizedProofRecovery,
+    ) -> Result<OwnerRecoveryPermit> {
+        self.select_owner_recovery(grant, Some(predecessor))
+    }
+    fn check_owner_recovery_selection(
+        &mut self,
+        grant: &OwnerAuthorizedProofRecovery,
+        predecessor: Option<&OwnerAuthorizedProofRecovery>,
+    ) -> Result<()> {
         grant.validate()?;
         let native = grant.binding.native_command;
-        if self.owner_recovery_consumed(&native)?.is_some()
-            || self.pndr_owner_recovery_binding(grant.binding.command, native)? != grant.binding
-        {
+        let selected = self.owner_recovery_consumed(&native)?;
+        if let Some(predecessor) = predecessor {
+            grant.validate_startup_reissue(predecessor)?;
+            if selected.as_ref().map(|row| &row.grant) != Some(predecessor) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        } else if selected.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
+        // Recompute preparation, dispatch, issuer/nonce and authenticated
+        // context, and refuse any candidate/outbox, frame or protection. The
+        // new grant must bind the CURRENT observed immediately before commit.
+        if self.pndr_owner_recovery_binding(grant.binding.command, native)? != grant.binding {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    fn select_owner_recovery(
+        &mut self,
+        grant: OwnerAuthorizedProofRecovery,
+        predecessor: Option<&OwnerAuthorizedProofRecovery>,
+    ) -> Result<OwnerRecoveryPermit> {
+        self.check_owner_recovery_selection(&grant, predecessor)?;
+        let native = grant.binding.native_command;
         let consumed = OwnerRecoveryConsumed {
             domain: OWNER_RECOVERY_DOMAIN.into(),
             grant,
@@ -687,6 +747,12 @@ impl WalletStore {
         self.commit(batch)?;
         if self.owner_recovery_consumed(&native)?.as_ref() != Some(&consumed) {
             return Err(WalletError::PersistenceUncertain);
+        }
+        if let Some(predecessor) = predecessor {
+            self.check_workflow_retained(&OwnerRecoveryConsumed {
+                grant: predecessor.clone(),
+                ..consumed.clone()
+            })?;
         }
         Ok(OwnerRecoveryPermit { consumed })
     }
@@ -713,15 +779,94 @@ impl WalletStore {
         &mut self,
         grant: &OwnerAuthorizedProofRecovery,
     ) -> Result<()> {
-        grant.validate()?;
-        if self
-            .owner_recovery_consumed(&grant.binding.native_command)?
-            .is_some()
-            || self
-                .pndr_owner_recovery_binding(grant.binding.command, grant.binding.native_command)?
-                != grant.binding
+        self.check_owner_recovery_selection(grant, None)
+    }
+    #[cfg(test)]
+    pub(crate) fn pndr_owner_recovery_check_reissue(
+        &mut self,
+        predecessor: &OwnerAuthorizedProofRecovery,
+        grant: &OwnerAuthorizedProofRecovery,
+    ) -> Result<()> {
+        self.check_owner_recovery_selection(grant, Some(predecessor))
+    }
+    #[cfg(test)]
+    pub(crate) fn pndr_owner_recovery_predecessor_matches(
+        &mut self,
+        predecessor: &OwnerAuthorizedProofRecovery,
+    ) -> Result<bool> {
+        predecessor.validate()?;
+        Ok(self
+            .owner_recovery_consumed(&predecessor.binding.native_command)?
+            .as_ref()
+            .map(|row| &row.grant)
+            == Some(predecessor))
+    }
+    /// These real-preparation refusals must leave the selected head unchanged.
+    #[cfg(test)]
+    pub(crate) fn pndr_owner_recovery_check_reissue_refusals(
+        &mut self,
+        predecessor: &OwnerAuthorizedProofRecovery,
+        grant: &OwnerAuthorizedProofRecovery,
+    ) -> Result<()> {
+        self.pndr_owner_recovery_check_reissue(predecessor, grant)?;
+        let head = self
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?;
+        for field in 0..5 {
+            let mut old = predecessor.clone();
+            let mut changed = grant.clone();
+            match field {
+                0 => old.evidence_sha256[0] ^= 1,
+                1 => changed.owner_decision_sha256 = predecessor.owner_decision_sha256,
+                2 => changed.evidence_sha256 = predecessor.evidence_sha256,
+                3 => changed.binding.source_head[0] ^= 1,
+                _ => changed.binding.preparation[0] ^= 1,
+            }
+            if self.pndr_reissue_owner_recovery(&old, changed).is_ok()
+                || self
+                    .joint_head()?
+                    .selection_hash()
+                    .map_err(|_| WalletError::History)?
+                    != head
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
+        Ok(())
+    }
+    /// Reopen checks DATA and refuses both old-grant and duplicate reissue;
+    /// neither audit constructs a replacement RAM permit.
+    #[cfg(test)]
+    pub(crate) fn pndr_owner_recovery_check_reissued(
+        &mut self,
+        predecessor: &OwnerAuthorizedProofRecovery,
+        grant: &OwnerAuthorizedProofRecovery,
+    ) -> Result<()> {
+        self.pndr_owner_recovery_check_consumed(grant)?;
+        self.check_workflow_retained(&OwnerRecoveryConsumed {
+            domain: OWNER_RECOVERY_DOMAIN.into(),
+            grant: predecessor.clone(),
+            proof_timeout_seconds: 1800,
+            attempt_timeout_seconds: 7200,
+        })?;
+        let head = self
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?;
+        if !matches!(
+            self.pndr_consume_owner_recovery(predecessor.clone()),
+            Err(WalletError::RecoveryGuarded)
+        ) || !matches!(
+            self.pndr_reissue_owner_recovery(predecessor, grant.clone()),
+            Err(WalletError::RecoveryGuarded)
+        ) || self
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?
+            != head
         {
-            return Err(WalletError::RecoveryGuarded);
+            return Err(WalletError::Artifact);
         }
         Ok(())
     }
@@ -2249,6 +2394,54 @@ mod tests {
         let mut extra = serde_json::to_value(&record).unwrap();
         extra["reusable"] = serde_json::json!(true);
         assert!(serde_json::from_value::<OwnerRecoveryConsumed>(extra).is_err());
+    }
+    #[test]
+    fn startup_reissue_preserves_original_and_requires_distinct_owner_evidence() {
+        let mut old = recovery_record();
+        old.grant.binding.command = hex::decode(ROTATION_RECOVERY_COMMAND)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        old.grant.binding.native_command = hex::decode(ROTATION_RECOVERY_NATIVE)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        old.grant.request_sha256 = hex::decode(ROTATION_RECOVERY_REQUEST)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let original = encode(&old).unwrap();
+        let mut new = old.clone();
+        new.grant.binding.source_head = [14; 32];
+        new.grant.owner_decision_sha256 = [15; 32];
+        new.grant.evidence_sha256 = [16; 32];
+        new.grant.recovery_actor_sha256 = [17; 32];
+        new.grant.validate_startup_reissue(&old.grant).unwrap();
+        new.validate(&new.grant.binding.native_command).unwrap();
+        assert!(retained_key(&new).unwrap() != retained_key(&old).unwrap());
+        assert_eq!(&*encode(&old).unwrap(), &*original);
+        for field in 0..9 {
+            let mut changed = new.grant.clone();
+            match field {
+                0 => changed.binding.command[0] ^= 1,
+                1 => changed.binding.native_command[0] ^= 1,
+                2 => changed.binding.preparation[0] ^= 1,
+                3 => changed.request_sha256[0] ^= 1,
+                4 => changed.native_manifest_sha256[0] ^= 1,
+                5 => changed.failed_actor_sha256[0] ^= 1,
+                6 => changed.owner_decision_sha256 = old.grant.owner_decision_sha256,
+                7 => changed.evidence_sha256 = old.grant.evidence_sha256,
+                _ => changed.binding.source_head = old.grant.binding.source_head,
+            }
+            assert!(changed.validate_startup_reissue(&old.grant).is_err());
+        }
+        // Initial Mint recovery remains supported, but gains no reissue path.
+        assert!(
+            recovery_record()
+                .grant
+                .validate_startup_reissue(&recovery_record().grant)
+                .is_err()
+        );
     }
     #[test]
     fn owner_recovery_evidence_and_binding_all_change_retained_identity() {

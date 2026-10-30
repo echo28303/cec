@@ -393,7 +393,7 @@ class Capture:
         return rows
 
 
-def phase(capture, roles, name, height=1, current_discovery_selection=None, native_ready=None, native_ready_deadline_ns=None, owner_authorized_recovery_attempt=None, owner_recovery_artifact_correction=None, owner_rotation_recovery_attempt=None):
+def phase(capture, roles, name, height=1, current_discovery_selection=None, native_ready=None, native_ready_deadline_ns=None, owner_authorized_recovery_attempt=None, owner_recovery_artifact_correction=None, owner_rotation_recovery_attempt=None, owner_rotation_startup_reissue_attempt=None):
     if name == 'supply-recover-2':
         need(ROOT == FRESH_SUPPLY_ROOT and owner_authorized_recovery_attempt is not None
              and owner_authorized_recovery_attempt.get('command') == 'bf4a8b921b1f90dcff271e9dc348d41e'
@@ -401,27 +401,32 @@ def phase(capture, roles, name, height=1, current_discovery_selection=None, nati
              and native_ready is not None
              and native_ready_deadline_ns == owner_authorized_recovery_attempt.get('deadline_monotonic_ns'),
              'EXPLICIT_OWNER_AUTHORIZED_RECOVERY_CALL_REQUIRED')
-    if name == 'supply-recover-7':
+    if name in ('supply-recover-7', 'supply-reissue-7'):
+        reissue = name == 'supply-reissue-7'
+        supplied_attempt = owner_rotation_startup_reissue_attempt if reissue else owner_rotation_recovery_attempt
+        stem = 'owner-authorized-rotation7-startup-reissue' if reissue else 'owner-authorized-rotation7-recovery'
+        schema_stem = 'cec-nam-exact-rotation7-startup-reissue' if reissue else 'cec-nam-exact-rotation7-recovery'
         need(ROOT == FRESH_SUPPLY_ROOT and height == 30
-             and type(owner_rotation_recovery_attempt) is dict
+             and type(supplied_attempt) is dict
+             and (owner_rotation_recovery_attempt is None if reissue else owner_rotation_startup_reissue_attempt is None)
              and owner_authorized_recovery_attempt is None
              and owner_recovery_artifact_correction is None
              and native_ready is not None and _SUPPLEMENTAL_ARCHIVE_VERIFIER_SELECTION is not None,
              'EXPLICIT_PHASE_ONLY_ROTATION_RECOVERY_REQUIRED')
-        attempt = read(ROOT/'owner-authorized-rotation7-recovery-attempt.json')
-        proposal = ROOT/'owner-authorized-rotation7-recovery-proposal.json'
-        decision = ROOT/'owner-authorized-rotation7-recovery-decision.json'
+        attempt = read(ROOT/f'{stem}-attempt.json')
+        proposal = ROOT/f'{stem}-proposal.json'
+        decision = ROOT/f'{stem}-decision.json'
         approval = read(decision)
-        need(attempt == owner_rotation_recovery_attempt
-             and attempt.get('schema') == 'cec-nam-exact-rotation7-recovery-attempt-v1'
+        need(attempt == supplied_attempt
+             and attempt.get('schema') == f'{schema_stem}-attempt-v1'
              and attempt.get('command') == 'cfc4740bc9c41ebc24d075b3e9b4b1f7'
              and attempt.get('native_command') == '06aa4c12a272f258c00a02074e113f3fca1e3da2e0bad0eca188c2dc5b47dfc8'
              and attempt.get('request_sha256') == 'bebed9aaff9304236d57415bd7392390d470f4acdd04f5567ea265ede19653c6'
              and attempt.get('proposal_sha256') == sha(proposal)
              and attempt.get('decision_sha256') == sha(decision)
-             and approval.get('schema') == 'cec-nam-exact-rotation7-recovery-decision-v1'
+             and approval.get('schema') == f'{schema_stem}-decision-v1'
              and approval.get('proposal_sha256') == sha(proposal)
-             and approval.get('authorization') == 'one_exact_rotation_resign_accepting_prior_signing_uncertainty'
+             and approval.get('authorization') == ('one_exact_startup_permit_reissue_accepting_retained_consumption_and_prior_signing_uncertainty' if reissue else 'one_exact_rotation_resign_accepting_prior_signing_uncertainty')
              and attempt.get('proof_seconds') == 1800 and attempt.get('attempt_seconds') == 7200
              and attempt.get('boot_id') == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
              and type(attempt.get('issued_monotonic_ns')) is int
@@ -433,8 +438,46 @@ def phase(capture, roles, name, height=1, current_discovery_selection=None, nati
              and roles['verifier']['sha256_hex'] == attempt.get('original_verifier_sha256')
              and roles['supplemental_verifier']['sha256_hex'] == attempt.get('supplemental_verifier_sha256'),
              'EXACT_FRESH_ROTATION_DECISION_ATTEMPT_AND_ARTIFACTS_REQUIRED')
+        if reissue:
+            disposition = read(proposal)
+            need(sha(proposal) == 'be526859520c0fe05a698a8ef9228e3f7664be3c41565d1105e93a83298b05a3'
+                 and sha(decision) == 'ce3f97fa7f9e6e443e1525f732a0db85205e3e57844a86201a6deacdaf8f516e'
+                 and sha(ROOT/f'{stem}-owner-receipt.json') == '63c522e1e39ccaec40e853b8b6bf91c8376e0a4b26d1f6bdf66060660cab1097'
+                 and disposition.get('schema') == f'{schema_stem}-proposal-v1'
+                 and disposition.get('command') == attempt['command']
+                 and disposition.get('native_command') == attempt['native_command']
+                 and disposition.get('request_sha256') == attempt['request_sha256']
+                 and disposition.get('proof_seconds') == 1800
+                 and disposition.get('prospective_attempt_seconds') == 7200
+                 and disposition.get('original_signing_uncertainty_preserved') is True
+                 and disposition.get('new_signing_worker_in_failed_start') is False
+                 and disposition.get('limited_by_original_signed_policy_horizons') is True
+                 and disposition.get('predecessor_grant_sha256') == sha(ROOT/'owner-authorized-rotation7-recovery-grant.json') == '18094367fec4a220dc48ae605b52ff26ee25338ade6de188fcd14f9c35132278'
+                 and disposition.get('retained_decision_sha256') == sha(ROOT/'owner-authorized-rotation7-recovery-decision.json')
+                 and disposition.get('retained_attempt_sha256') == sha(ROOT/'owner-authorized-rotation7-recovery-attempt.json')
+                 and disposition.get('failed_start_stop_sha256') == sha(MAIN/'.local/CEC-NAM/S08/integration-checks/rotation7-owner-authorized-signing-continuation-02-stop.json') == '785d41fb5256e4f69d40dd8cd6efbad48c9ac8fc77a255d5eb97fe9b3d870a7f',
+                 'EXACT_RETAINED_STARTUP_REISSUE_OWNER_DISPOSITION_REQUIRED')
+            build_id = attempt.get('owner_build_id')
+            need(isinstance(build_id, str) and len(build_id) == 64
+                 and all(c in '0123456789abcdef' for c in build_id), 'EXACT_REISSUE_OWNER_BUILD_REQUIRED')
+            selected = read(ROOT/f'owner-selection-{build_id}.json')
+            supplemental = read(_SUPPLEMENTAL_ARCHIVE_VERIFIER_SELECTION)
+            runtime = read(ROOT/'runtime.json')
+            need(selected.get('schema') == 'cec-nam-owner-selection-v1'
+                 and selected.get('owner_build_id') == build_id
+                 and selected.get('wallet_test') == roles['wallet_test']
+                 and selected.get('original_runtime_sha256') == sha(ROOT/'runtime.json')
+                 and selected.get('native_manifest_sha256') == sha(Path(runtime['native_directory'])/'manifest.json')
+                 and runtime['roles']['verifier'] == roles['verifier']
+                 and supplemental.get('original_runtime_sha256') == sha(ROOT/'runtime.json')
+                 and supplemental.get('native_manifest_sha256') == selected.get('native_manifest_sha256')
+                 and supplemental.get('original_verifier_sha256') == attempt['original_verifier_sha256']
+                 and supplemental.get('supplemental_verifier') == roles['supplemental_verifier']
+                 and attempt['original_verifier_sha256'] != attempt['supplemental_verifier_sha256'],
+                 'EXACT_REISSUE_SELECTED_OWNER_AND_ORIGINAL_AND_SUPPLEMENTAL_VERIFIER_REQUIRED')
     else:
-        need(owner_rotation_recovery_attempt is None, 'ROTATION_RECOVERY_PHASE_ONLY')
+        need(owner_rotation_recovery_attempt is None and owner_rotation_startup_reissue_attempt is None,
+             'ROTATION_RECOVERY_PHASE_ONLY')
     env = {**os.environ, 'RAYON_NUM_THREADS': '4', 'RUST_TEST_THREADS': '1',
            'CEC_NAM_PAYMENTS_PHASE': name, 'CEC_NAM_PAYMENTS_HEIGHT': str(height),
            'CEC_NAM_PAYMENTS_ROOT': str(ROOT)}
@@ -443,8 +486,11 @@ def phase(capture, roles, name, height=1, current_discovery_selection=None, nati
     env.pop('CEC_NAM_SUPPLEMENTAL_ARCHIVE_VERIFIER_SELECTION', None)
     env.pop('CEC_NAM_OWNER_RECOVERY_ARTIFACT_CORRECTION', None)
     env.pop('CEC_NAM_ROTATION_RECOVERY_ATTEMPT', None)
+    env.pop('CEC_NAM_ROTATION_STARTUP_REISSUE_ATTEMPT', None)
     if name == 'supply-recover-7':
         env['CEC_NAM_ROTATION_RECOVERY_ATTEMPT'] = str(ROOT/'owner-authorized-rotation7-recovery-attempt.json')
+    if name == 'supply-reissue-7':
+        env['CEC_NAM_ROTATION_STARTUP_REISSUE_ATTEMPT'] = str(ROOT/'owner-authorized-rotation7-startup-reissue-attempt.json')
     if owner_recovery_artifact_correction is not None:
         need(name == 'supply-recover-2' and owner_authorized_recovery_attempt is not None,
              'EXPLICIT_RECOVERY_ARTIFACT_CORRECTION_PHASE_REQUIRED')

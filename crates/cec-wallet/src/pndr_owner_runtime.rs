@@ -16,7 +16,7 @@ use crate::{
     pndr_seal::PinnedSealWorker,
     pndr_send_contact::PinnedContactWorker,
     runtime_actor::{ActorError, ActorReport, RuntimeActor},
-    wallet_store::pndr_workflow_store::OwnerAuthorizedProofRecovery,
+    wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest,
 };
 use cec_abci::genesis::ApplicationGenesis;
 use cec_core::Id;
@@ -649,7 +649,7 @@ impl OwnerRuntimeHandle {
         config: OwnerRuntimeConfig,
         parent: Option<Instant>,
         ready: Option<NativeReadyHook>,
-        recovery: Option<OwnerAuthorizedProofRecovery>,
+        recovery: Option<OwnerProofRecoveryRequest>,
         auditor: WorkerPin,
     ) -> Result<Self> {
         if recovery.is_some() && (parent.is_none() || ready.is_none()) {
@@ -663,7 +663,7 @@ impl OwnerRuntimeHandle {
         parent: Option<Instant>,
         native_ready: Option<NativeReadyHook>,
         native_response: Option<NativeResponseHook>,
-        recovery: Option<OwnerAuthorizedProofRecovery>,
+        recovery: Option<OwnerProofRecoveryRequest>,
         supplemental_auditor: Option<WorkerPin>,
     ) -> Result<Self> {
         if parent.is_some_and(|end| Instant::now() >= end) {

@@ -18,7 +18,7 @@ use crate::{
         StatusPayload, SyncPhase, TypedRuntimeCommand,
     },
     wallet_store::pndr_workflow_store::{
-        OwnerAuthorizedProofRecovery, OwnerRecoveryPermit, WorkflowOperation,
+        OwnerProofRecoveryRequest, OwnerRecoveryPermit, WorkflowOperation,
     },
     wallet_v2::{
         WalletV2,
@@ -980,7 +980,7 @@ impl PndrOwnerBackend {
     /// required. Neither ordinary reopen nor a retained row reconstructs a permit.
     pub(crate) fn consume_owner_authorized_proof_recovery(
         &mut self,
-        grant: OwnerAuthorizedProofRecovery,
+        recovery: OwnerProofRecoveryRequest,
     ) -> Result<()> {
         let remaining = self
             .config
@@ -998,18 +998,43 @@ impl PndrOwnerBackend {
             return Err(WalletError::RecoveryGuarded);
         }
         #[cfg(test)]
-        self.wallet
-            .store
-            .pndr_owner_recovery_check_rejected_bindings(&grant)?;
+        let (consumed_grant, predecessor) = match &recovery {
+            OwnerProofRecoveryRequest::Initial(grant) => {
+                self.wallet
+                    .store
+                    .pndr_owner_recovery_check_rejected_bindings(grant)?;
+                (grant.clone(), None)
+            }
+            OwnerProofRecoveryRequest::StartupReissue { predecessor, grant } => {
+                self.wallet
+                    .store
+                    .pndr_owner_recovery_check_reissue_refusals(predecessor, grant)?;
+                (grant.clone(), Some(predecessor.clone()))
+            }
+        };
         #[cfg(test)]
         eprintln!("PNDR_OWNER_RECOVERY phase=BEFORE_CONSUME_BINDING_REFUSALS status=PASS");
+        let permit = match recovery {
+            OwnerProofRecoveryRequest::Initial(grant) => {
+                self.wallet.store.pndr_consume_owner_recovery(grant)?
+            }
+            OwnerProofRecoveryRequest::StartupReissue { predecessor, grant } => {
+                self.wallet
+                    .store
+                    .pndr_reissue_owner_recovery(&predecessor, grant)?
+            }
+        };
         #[cfg(test)]
-        let consumed_grant = grant.clone();
-        let permit = self.wallet.store.pndr_consume_owner_recovery(grant)?;
-        #[cfg(test)]
-        self.wallet
-            .store
-            .pndr_owner_recovery_check_consumed(&consumed_grant)?;
+        if let Some(predecessor) = predecessor {
+            self.wallet
+                .store
+                .pndr_owner_recovery_check_reissued(&predecessor, &consumed_grant)?;
+            eprintln!("PNDR_OWNER_RECOVERY phase=AFTER_REISSUE_PREDECESSOR_RETAINED status=PASS");
+        } else {
+            self.wallet
+                .store
+                .pndr_owner_recovery_check_consumed(&consumed_grant)?;
+        }
         #[cfg(test)]
         eprintln!("PNDR_OWNER_RECOVERY phase=AFTER_CONSUME_DUPLICATE_REFUSAL status=PASS");
         // Any failure after the selected consumption drops the only permit.

@@ -11,8 +11,8 @@ use crate::{
     runtime_client::{ClientError, RuntimeClient},
     runtime_ipc::ResponseStatus,
     wallet_store::pndr_workflow_store::{
-        OwnerAuthorizedProofRecovery, ROTATION_RECOVERY_COMMAND, ROTATION_RECOVERY_NATIVE,
-        ROTATION_RECOVERY_REQUEST,
+        OwnerAuthorizedProofRecovery, OwnerProofRecoveryRequest, ROTATION_RECOVERY_COMMAND,
+        ROTATION_RECOVERY_NATIVE, ROTATION_RECOVERY_REQUEST,
     },
     wallet_v2::WalletV2,
 };
@@ -110,6 +110,7 @@ struct RotationRecoveryProposal {
 #[serde(rename_all = "snake_case")]
 enum RotationRecoveryAuthorization {
     OneExactRotationResignAcceptingPriorSigningUncertainty,
+    OneExactStartupPermitReissueAcceptingRetainedConsumptionAndPriorSigningUncertainty,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +138,19 @@ struct RotationRecoveryAttempt {
     original_verifier_sha256: String,
     supplemental_verifier_sha256: String,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupplyProofRecovery {
+    Initial,
+    StartupReissue,
+}
+const ROTATION_REISSUE_PROPOSAL_SHA: &str =
+    "be526859520c0fe05a698a8ef9228e3f7664be3c41565d1105e93a83298b05a3";
+const ROTATION_REISSUE_DECISION_SHA: &str =
+    "ce3f97fa7f9e6e443e1525f732a0db85205e3e57844a86201a6deacdaf8f516e";
+const ROTATION_REISSUE_PREDECESSOR_SHA: &str =
+    "18094367fec4a220dc48ae605b52ff26ee25338ade6de188fcd14f9c35132278";
+const ROTATION_REISSUE_STOP_SHA: &str =
+    "785d41fb5256e4f69d40dd8cd6efbad48c9ac8fc77a255d5eb97fe9b3d870a7f";
 fn supply_root(root: &Path) -> bool {
     [SUPPLY_ROOT, FRESH_SUPPLY_ROOT]
         .into_iter()
@@ -890,7 +904,7 @@ impl Run {
         label: &str,
         deadline: Option<Instant>,
         native_ready: Option<NativeReadyHook>,
-        recovery: Option<OwnerAuthorizedProofRecovery>,
+        recovery: Option<OwnerProofRecoveryRequest>,
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
         // A failed backend drops its release target before this thread can
@@ -3372,20 +3386,176 @@ impl Run {
         )?;
         Ok(grant)
     }
+    /// Exact data-only owner disposition for the consumed permit lost before
+    /// the old actor started. The old records and signing uncertainty remain.
+    fn rotation_startup_reissue_evidence(
+        &self,
+        original_proposal_raw: &[u8],
+        manifest_sha: &str,
+        failed_actor_sha: &str,
+    ) -> Check<(Vec<u8>, OwnerAuthorizedProofRecovery, Id)> {
+        let proposal_raw = read(
+            &self
+                .root
+                .join("owner-authorized-rotation7-startup-reissue-proposal.json"),
+            65536,
+        )?;
+        let proposal: Value = ck(
+            serde_json::from_slice(&proposal_raw),
+            "ROTATION_STARTUP_REISSUE_PROPOSAL",
+        )?;
+        need(
+            hex::encode(Sha256::digest(&proposal_raw)) == ROTATION_REISSUE_PROPOSAL_SHA
+                && proposal["schema"] == "cec-nam-exact-rotation7-startup-reissue-proposal-v1"
+                && proposal["command"] == ROTATION_RECOVERY_COMMAND
+                && proposal["native_command"] == ROTATION_RECOVERY_NATIVE
+                && proposal["request_sha256"] == ROTATION_RECOVERY_REQUEST
+                && proposal["predecessor_grant_sha256"] == ROTATION_REISSUE_PREDECESSOR_SHA
+                && proposal["failed_start_stop_sha256"] == ROTATION_REISSUE_STOP_SHA
+                && proposal["proof_seconds"] == 1800
+                && proposal["prospective_attempt_seconds"] == 7200
+                && proposal["original_signing_uncertainty_preserved"] == true
+                && proposal["new_signing_worker_in_failed_start"] == false
+                && proposal["limited_by_original_signed_policy_horizons"] == true,
+            "ROTATION_STARTUP_REISSUE_EXACT_PROPOSAL",
+        )?;
+        let receipt_raw = read(
+            &self
+                .root
+                .join("owner-authorized-rotation7-startup-reissue-owner-receipt.json"),
+            65536,
+        )?;
+        need(
+            hex::encode(Sha256::digest(&receipt_raw))
+                == "63c522e1e39ccaec40e853b8b6bf91c8376e0a4b26d1f6bdf66060660cab1097",
+            "ROTATION_STARTUP_REISSUE_OWNER_RECEIPT",
+        )?;
+        let predecessor_raw = read(
+            &self
+                .root
+                .join("owner-authorized-rotation7-recovery-grant.json"),
+            65536,
+        )?;
+        let predecessor: OwnerAuthorizedProofRecovery = ck(
+            serde_json::from_slice(&predecessor_raw),
+            "ROTATION_STARTUP_REISSUE_PREDECESSOR",
+        )?;
+        need(
+            hex::encode(Sha256::digest(&predecessor_raw)) == ROTATION_REISSUE_PREDECESSOR_SHA
+                && hex::encode(predecessor.binding.command) == ROTATION_RECOVERY_COMMAND
+                && hex::encode(predecessor.binding.native_command) == ROTATION_RECOVERY_NATIVE
+                && hex::encode(predecessor.request_sha256) == ROTATION_RECOVERY_REQUEST
+                && hex::encode(predecessor.native_manifest_sha256) == manifest_sha
+                && hex::encode(predecessor.failed_actor_sha256) == failed_actor_sha,
+            "ROTATION_STARTUP_REISSUE_EXACT_PREDECESSOR",
+        )?;
+        let old_decision_raw = read(
+            &self
+                .root
+                .join("owner-authorized-rotation7-recovery-decision.json"),
+            65536,
+        )?;
+        let old_attempt_raw = read(
+            &self
+                .root
+                .join("owner-authorized-rotation7-recovery-attempt.json"),
+            65536,
+        )?;
+        let old_decision: RotationRecoveryDecision = ck(
+            serde_json::from_slice(&old_decision_raw),
+            "ROTATION_STARTUP_REISSUE_OLD_DECISION",
+        )?;
+        let old_attempt: RotationRecoveryAttempt = ck(
+            serde_json::from_slice(&old_attempt_raw),
+            "ROTATION_STARTUP_REISSUE_OLD_ATTEMPT",
+        )?;
+        let old_decision_sha = hex::encode(Sha256::digest(&old_decision_raw));
+        let old_attempt_sha = hex::encode(Sha256::digest(&old_attempt_raw));
+        let original_proposal_sha = hex::encode(Sha256::digest(original_proposal_raw));
+        let mut original_evidence = Sha256::new();
+        original_evidence.update(b"CEC-NAM-EXACT-ROTATION7-RECOVERY-EVIDENCE-AND-ATTEMPT\x01");
+        original_evidence.update(original_proposal_raw);
+        original_evidence.update(&old_attempt_raw);
+        let original_evidence: Id = original_evidence.finalize().into();
+        need(
+            proposal["retained_decision_sha256"] == old_decision_sha
+                && proposal["retained_attempt_sha256"] == old_attempt_sha
+                && proposal["retained_attempt_deadline_monotonic_ns"] == old_attempt.deadline_monotonic_ns
+                && old_decision_sha == hex::encode(predecessor.owner_decision_sha256)
+                && old_decision.schema == "cec-nam-exact-rotation7-recovery-decision-v1"
+                && old_decision.proposal_sha256 == original_proposal_sha
+                && old_decision.authorization == RotationRecoveryAuthorization::OneExactRotationResignAcceptingPriorSigningUncertainty
+                && old_attempt.schema == "cec-nam-exact-rotation7-recovery-attempt-v1"
+                && old_attempt.command == ROTATION_RECOVERY_COMMAND
+                && old_attempt.native_command == ROTATION_RECOVERY_NATIVE
+                && old_attempt.request_sha256 == ROTATION_RECOVERY_REQUEST
+                && old_attempt.proposal_sha256 == original_proposal_sha
+                && old_attempt.decision_sha256 == old_decision_sha
+                && old_attempt.proof_seconds == 1800
+                && old_attempt.attempt_seconds == 7200
+                && old_attempt.owner_executable_sha256 == hex::encode(predecessor.recovery_actor_sha256)
+                && predecessor.evidence_sha256 == original_evidence,
+            "ROTATION_STARTUP_REISSUE_RETAINED_DECISION_ATTEMPT_UNCHANGED",
+        )?;
+        let stopped = read(
+            Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S08/integration-checks/rotation7-owner-authorized-signing-continuation-02-stop.json",
+            ),
+            65536,
+        )?;
+        need(
+            hex::encode(Sha256::digest(&stopped)) == ROTATION_REISSUE_STOP_SHA,
+            "ROTATION_STARTUP_REISSUE_FAILED_START_STOP_UNCHANGED",
+        )?;
+        let mut evidence = Sha256::new();
+        evidence.update(b"CEC-NAM-EXACT-ROTATION7-STARTUP-REISSUE-RETAINED-EVIDENCE\x01");
+        for raw in [
+            original_proposal_raw,
+            &proposal_raw,
+            &receipt_raw,
+            &predecessor_raw,
+            &old_decision_raw,
+            &old_attempt_raw,
+            &stopped,
+        ] {
+            evidence.update(Sha256::digest(raw));
+        }
+        Ok((proposal_raw, predecessor, evidence.finalize().into()))
+    }
     fn supply_rotation_recovery(
         &self,
         target: u64,
         deadline: Instant,
-    ) -> Check<OwnerAuthorizedProofRecovery> {
+        reissue: bool,
+    ) -> Check<OwnerProofRecoveryRequest> {
+        let (attempt_env, stem) = if reissue {
+            (
+                "CEC_NAM_ROTATION_STARTUP_REISSUE_ATTEMPT",
+                "owner-authorized-rotation7-startup-reissue",
+            )
+        } else {
+            (
+                "CEC_NAM_ROTATION_RECOVERY_ATTEMPT",
+                "owner-authorized-rotation7-recovery",
+            )
+        };
+        let (decision_schema, attempt_schema, authorization) = if reissue {
+            ("cec-nam-exact-rotation7-startup-reissue-decision-v1", "cec-nam-exact-rotation7-startup-reissue-attempt-v1", RotationRecoveryAuthorization::OneExactStartupPermitReissueAcceptingRetainedConsumptionAndPriorSigningUncertainty)
+        } else {
+            ("cec-nam-exact-rotation7-recovery-decision-v1", "cec-nam-exact-rotation7-recovery-attempt-v1", RotationRecoveryAuthorization::OneExactRotationResignAcceptingPriorSigningUncertainty)
+        };
         need(
             self.root == Path::new(FRESH_SUPPLY_ROOT)
                 && target == 30
                 && Instant::now() < deadline
-                && std::env::var_os("CEC_NAM_ROTATION_RECOVERY_ATTEMPT").map(PathBuf::from)
-                    == Some(
-                        self.root
-                            .join("owner-authorized-rotation7-recovery-attempt.json"),
-                    ),
+                && std::env::var_os(attempt_env).map(PathBuf::from)
+                    == Some(self.root.join(format!("{stem}-attempt.json")))
+                && std::env::var_os(if reissue {
+                    "CEC_NAM_ROTATION_RECOVERY_ATTEMPT"
+                } else {
+                    "CEC_NAM_ROTATION_STARTUP_REISSUE_ATTEMPT"
+                })
+                .is_none(),
             "EXACT_ROTATION_RECOVERY_SCOPE",
         )?;
         let proposal_raw = read(
@@ -3495,30 +3665,36 @@ impl Run {
             pin(failed_executable)?.sha256_hex == proposal.failed_actor_sha256,
             "ROTATION_RECOVERY_FAILED_EXECUTABLE_CHANGED",
         )?;
-        let proposal_sha = hex::encode(Sha256::digest(&proposal_raw));
-        let decision_raw = read(
-            &self
-                .root
-                .join("owner-authorized-rotation7-recovery-decision.json"),
-            65536,
-        )?;
+        let reissue_data = if reissue {
+            Some(self.rotation_startup_reissue_evidence(
+                &proposal_raw,
+                &manifest_sha,
+                &proposal.failed_actor_sha256,
+            )?)
+        } else {
+            None
+        };
+        let authority_proposal_raw = reissue_data
+            .as_ref()
+            .map_or(proposal_raw.as_slice(), |(raw, _, _)| raw.as_slice());
+        let proposal_sha = hex::encode(Sha256::digest(authority_proposal_raw));
+        let decision_raw = read(&self.root.join(format!("{stem}-decision.json")), 65536)?;
         let decision: RotationRecoveryDecision = ck(
             serde_json::from_slice(&decision_raw),
             "ROTATION_RECOVERY_FRESH_OWNER_DECISION",
         )?;
         need(
-            decision.schema == "cec-nam-exact-rotation7-recovery-decision-v1"
+            decision.schema == decision_schema
                 && decision.proposal_sha256 == proposal_sha
-                && decision.authorization == RotationRecoveryAuthorization::OneExactRotationResignAcceptingPriorSigningUncertainty,
+                && decision.authorization == authorization,
             "ROTATION_RECOVERY_FRESH_EXACT_OWNER_AUTHORIZATION",
         )?;
         let decision_sha = hex::encode(Sha256::digest(&decision_raw));
-        let attempt_raw = read(
-            &self
-                .root
-                .join("owner-authorized-rotation7-recovery-attempt.json"),
-            65536,
+        need(
+            !reissue || decision_sha == ROTATION_REISSUE_DECISION_SHA,
+            "ROTATION_STARTUP_REISSUE_EXACT_DECISION",
         )?;
+        let attempt_raw = read(&self.root.join(format!("{stem}-attempt.json")), 65536)?;
         let attempt: RotationRecoveryAttempt = ck(
             serde_json::from_slice(&attempt_raw),
             "ROTATION_RECOVERY_PROSPECTIVE_ATTEMPT",
@@ -3554,7 +3730,7 @@ impl Run {
             "ROTATION_RECOVERY_SELECTED_OWNER",
         )?;
         need(
-            attempt.schema == "cec-nam-exact-rotation7-recovery-attempt-v1"
+            attempt.schema == attempt_schema
                 && attempt.command == ROTATION_RECOVERY_COMMAND
                 && attempt.native_command == ROTATION_RECOVERY_NATIVE
                 && attempt.request_sha256 == ROTATION_RECOVERY_REQUEST
@@ -3625,9 +3801,16 @@ impl Run {
             "ROTATION_RECOVERY_EXACT_UNSIGNED_PREPARATION",
         )?;
         let mut evidence = Sha256::new();
-        evidence.update(b"CEC-NAM-EXACT-ROTATION7-RECOVERY-EVIDENCE-AND-ATTEMPT\x01");
-        evidence.update(&proposal_raw);
-        evidence.update(&attempt_raw);
+        if let Some((_, _, retained_evidence)) = &reissue_data {
+            evidence.update(b"CEC-NAM-EXACT-ROTATION7-STARTUP-REISSUE-EVIDENCE-AND-ATTEMPT\x01");
+            evidence.update(retained_evidence);
+            evidence.update(Sha256::digest(&decision_raw));
+            evidence.update(Sha256::digest(&attempt_raw));
+        } else {
+            evidence.update(b"CEC-NAM-EXACT-ROTATION7-RECOVERY-EVIDENCE-AND-ATTEMPT\x01");
+            evidence.update(&proposal_raw);
+            evidence.update(&attempt_raw);
+        }
         let grant = OwnerAuthorizedProofRecovery {
             binding,
             request_sha256: hash(ROTATION_RECOVERY_REQUEST)?,
@@ -3637,25 +3820,38 @@ impl Run {
             failed_actor_sha256: hash(&proposal.failed_actor_sha256)?,
             recovery_actor_sha256: hash(&actual.sha256_hex)?,
         };
-        ck(
-            owner
-                .wallet
-                .store
-                .pndr_owner_recovery_check_unconsumed(&grant),
-            "ROTATION_RECOVERY_UNCONSUMED_EXACT_PREPARATION",
-        )?;
-        save(
-            &self
-                .root
-                .join("owner-authorized-rotation7-recovery-grant.json"),
-            &grant,
-        )?;
-        Ok(grant)
+        if let Some((_, predecessor, _)) = reissue_data {
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_owner_recovery_check_reissue(&predecessor, &grant),
+                "ROTATION_STARTUP_REISSUE_EXACT_CONSUMED_PREDECESSOR_AND_UNSIGNED_PREPARATION",
+            )?;
+            save(&self.root.join(format!("{stem}-grant.json")), &grant)?;
+            Ok(OwnerProofRecoveryRequest::StartupReissue { predecessor, grant })
+        } else {
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_owner_recovery_check_unconsumed(&grant),
+                "ROTATION_RECOVERY_UNCONSUMED_EXACT_PREPARATION",
+            )?;
+            save(&self.root.join(format!("{stem}-grant.json")), &grant)?;
+            Ok(OwnerProofRecoveryRequest::Initial(grant))
+        }
     }
     fn supply_stage(&self, stage: usize, target: u64, submit: bool) -> Check {
-        self.supply_stage_inner(stage, target, submit, false)
+        self.supply_stage_inner(stage, target, submit, None)
     }
-    fn supply_stage_inner(&self, stage: usize, target: u64, submit: bool, recover: bool) -> Check {
+    fn supply_stage_inner(
+        &self,
+        stage: usize,
+        target: u64,
+        submit: bool,
+        recover: Option<SupplyProofRecovery>,
+    ) -> Check {
         need(self.supply_journey() && stage < 10, "SELECTED_SUPPLY_STAGE")?;
         if !submit {
             return self.supply_prepared_readback(stage, target, true);
@@ -3672,7 +3868,9 @@ impl Run {
         need(gated || path.exists(), "SUPPLY_ORIGINAL_OPERATION_REQUIRED")?;
         let label = self.unused_label(&format!(
             "supply-{}-{stage}",
-            if recover {
+            if recover == Some(SupplyProofRecovery::StartupReissue) {
+                "reissue"
+            } else if recover.is_some() {
                 "recover"
             } else if submit {
                 "submit"
@@ -3680,16 +3878,23 @@ impl Run {
                 "prepare"
             }
         ))?;
-        let recovery = if recover {
+        let recovery = if let Some(recover) = recover {
             need(
-                matches!(stage, 2 | 7) && submit && gated,
+                matches!(stage, 2 | 7)
+                    && submit
+                    && gated
+                    && (recover != SupplyProofRecovery::StartupReissue || stage == 7),
                 "OWNER_RECOVERY_EXACT_FIRST_PROOF_PHASE",
             )?;
             let deadline = deadline.ok_or("OWNER_RECOVERY_PARENT")?;
             Some(if stage == 7 {
-                self.supply_rotation_recovery(target, deadline)?
+                self.supply_rotation_recovery(
+                    target,
+                    deadline,
+                    recover == SupplyProofRecovery::StartupReissue,
+                )?
             } else {
-                self.supply_owner_recovery(target, deadline)?
+                OwnerProofRecoveryRequest::Initial(self.supply_owner_recovery(target, deadline)?)
             })
         } else {
             None
@@ -3862,7 +4067,9 @@ impl Run {
             "authenticated_history_height":owner.view.height(),"workflow_exists":operation.is_some(),
             "native_command":null,"proof_or_signing_dispatch_retained":null,"outbox_exists":null,
             "transaction":null,"candidate_sha256":null,"intent_state":null,"state":null,
-            "retained_frame_count":null,"initial_protection_observed":null
+            "retained_frame_count":null,"retained_any_purpose_frame_count":null,"initial_protection_observed":null,
+            "owner_recovery_predecessor_grant_sha256":null,"owner_recovery_consumed_predecessor_matches":null,
+            "owner_recovery_preparation_matches_predecessor":null,"owner_recovery_source_head_sha256":null
         });
         if let Some(operation) = operation {
             need(
@@ -3928,6 +4135,65 @@ impl Run {
                 owner.wallet.store.pndr_workflow_initial_protection(&native),
                 "SUPPLY_DIAGNOSTIC_INITIAL_PROTECTION",
             )?;
+            // Outbox-only enumeration misses partial delivery/recovery sets.
+            let mut all_frames = 0;
+            for output in 0..cec_nam::note::OUTPUTS {
+                for purpose in [
+                    cec_crypto::pndr_nd1::Purpose::Delivery,
+                    cec_crypto::pndr_nd1::Purpose::Recovery,
+                ] {
+                    all_frames += usize::from(
+                        ck(
+                            owner.wallet.store.pndr_frame(&native, output, purpose),
+                            "SUPPLY_DIAGNOSTIC_ANY_FRAME",
+                        )?
+                        .is_some(),
+                    );
+                }
+            }
+            if stage == 7 && self.root == Path::new(FRESH_SUPPLY_ROOT) {
+                let predecessor_path = self
+                    .root
+                    .join("owner-authorized-rotation7-recovery-grant.json");
+                if predecessor_path.exists() {
+                    let raw = read(&predecessor_path, 65536)?;
+                    need(
+                        hex::encode(Sha256::digest(&raw)) == ROTATION_REISSUE_PREDECESSOR_SHA,
+                        "SUPPLY_DIAGNOSTIC_EXACT_RECOVERY_PREDECESSOR",
+                    )?;
+                    let predecessor: OwnerAuthorizedProofRecovery = ck(
+                        serde_json::from_slice(&raw),
+                        "SUPPLY_DIAGNOSTIC_RECOVERY_PREDECESSOR",
+                    )?;
+                    summary["owner_recovery_predecessor_grant_sha256"] =
+                        json!(ROTATION_REISSUE_PREDECESSOR_SHA);
+                    summary["owner_recovery_consumed_predecessor_matches"] = json!(ck(
+                        owner
+                            .wallet
+                            .store
+                            .pndr_owner_recovery_predecessor_matches(&predecessor),
+                        "SUPPLY_DIAGNOSTIC_SELECTED_RECOVERY_PREDECESSOR"
+                    )?);
+                    if intent_state == Some("prepared")
+                        && dispatched
+                        && outbox.is_none()
+                        && all_frames == 0
+                        && !protected
+                    {
+                        let binding = ck(
+                            owner
+                                .wallet
+                                .store
+                                .pndr_owner_recovery_binding(command_bytes, native),
+                            "SUPPLY_DIAGNOSTIC_UNSIGNED_RECOVERY_BINDING",
+                        )?;
+                        summary["owner_recovery_preparation_matches_predecessor"] =
+                            json!(binding.preparation == predecessor.binding.preparation);
+                        summary["owner_recovery_source_head_sha256"] =
+                            json!(hex::encode(binding.source_head));
+                    }
+                }
+            }
             summary["native_command"] = json!(hex::encode(native));
             summary["proof_or_signing_dispatch_retained"] = json!(dispatched);
             summary["outbox_exists"] = json!(outbox.is_some());
@@ -3940,6 +4206,7 @@ impl Run {
             summary["intent_state"] = json!(intent_state);
             summary["state"] = json!(state);
             summary["retained_frame_count"] = json!(frames);
+            summary["retained_any_purpose_frame_count"] = json!(all_frames);
             summary["initial_protection_observed"] = json!(protected);
         }
         if capacity {
@@ -4136,6 +4403,55 @@ impl Run {
                     "command":hex::encode(command),"authenticated_height":owner.view.height(),
                     "selected_consumption_retained":true,"second_consumption_refused":true,
                     "scope":"normal authenticated reopened financial history; duplicate refusal leaves head unchanged"
+                }),
+            )?;
+        }
+        if stage == 7
+            && suffix == "inspect"
+            && self.root == Path::new(FRESH_SUPPLY_ROOT)
+            && self
+                .root
+                .join("owner-authorized-rotation7-startup-reissue-grant.json")
+                .exists()
+        {
+            let predecessor: OwnerAuthorizedProofRecovery = ck(
+                serde_json::from_slice(&read(
+                    &self
+                        .root
+                        .join("owner-authorized-rotation7-recovery-grant.json"),
+                    65536,
+                )?),
+                "ROTATION_STARTUP_REISSUE_REOPEN_PREDECESSOR",
+            )?;
+            let grant: OwnerAuthorizedProofRecovery = ck(
+                serde_json::from_slice(&read(
+                    &self
+                        .root
+                        .join("owner-authorized-rotation7-startup-reissue-grant.json"),
+                    65536,
+                )?),
+                "ROTATION_STARTUP_REISSUE_REOPEN_GRANT",
+            )?;
+            need(
+                grant.binding.command == command && predecessor.binding.command == command,
+                "ROTATION_STARTUP_REISSUE_REOPEN_EXACT_COMMAND",
+            )?;
+            ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_owner_recovery_check_reissued(&predecessor, &grant),
+                "ROTATION_STARTUP_REISSUE_DURABLE_REOPEN_PREDECESSOR_AND_DUPLICATE_REFUSAL",
+            )?;
+            save(
+                &self
+                    .root
+                    .join("owner-authorized-rotation7-startup-reissue-reopen.json"),
+                &json!({
+                    "command":hex::encode(command),"authenticated_height":owner.view.height(),
+                    "predecessor_consumption_retained":true,"selected_reissue_retained":true,
+                    "ordinary_consumption_refused":true,"duplicate_reissue_refused":true,
+                    "scope":"normal authenticated reopen; original signing uncertainty retained; no permit reconstructed"
                 }),
             )?;
         }
@@ -4497,6 +4813,11 @@ fn inherited_native_ready_socket_component() {
 fn native_two_payment_phase() {
     let result = (|| -> Check {
         let phase = std::env::var("CEC_NAM_PAYMENTS_PHASE").map_err(|_| "PHASE")?;
+        need(
+            (phase == "supply-reissue-7")
+                == std::env::var_os("CEC_NAM_ROTATION_STARTUP_REISSUE_ATTEMPT").is_some(),
+            "ROTATION_STARTUP_REISSUE_EXPLICIT_PHASE_ONLY",
+        )?;
         // pass_fds crosses only the phase exec. Restore CLOEXEC before profile
         // or history loading can spawn any unrelated helper.
         if let Ok(fd) = std::env::var("CEC_NAM_NATIVE_READY_FD") {
@@ -4524,8 +4845,15 @@ fn native_two_payment_phase() {
                 target,
             ),
             "supply-holder-observe" => run.observe(1, target, &format!("supply-holder-{target}")),
-            "supply-recover-2" => run.supply_stage_inner(2, target, true, true),
-            "supply-recover-7" => run.supply_stage_inner(7, target, true, true),
+            "supply-recover-2" => {
+                run.supply_stage_inner(2, target, true, Some(SupplyProofRecovery::Initial))
+            }
+            "supply-recover-7" => {
+                run.supply_stage_inner(7, target, true, Some(SupplyProofRecovery::Initial))
+            }
+            "supply-reissue-7" => {
+                run.supply_stage_inner(7, target, true, Some(SupplyProofRecovery::StartupReissue))
+            }
             name if name.starts_with("supply-prepare-") => run.supply_stage(
                 name.trim_start_matches("supply-prepare-")
                     .parse()
