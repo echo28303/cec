@@ -97,6 +97,27 @@ fn retained_confirm_binding(
         "I5_PREPARATION_CONFIRM_BINDING",
     )
 }
+// Only the maintained pndr_outbox reader supplies the checked command/tx pair.
+// This diagnostic predicate grants no retry, signing or release authority.
+fn preparation_active_lock_matches(
+    native: [u8; 32],
+    state: &crate::wallet_store::IntentState,
+    outbox: Option<([u8; 32], [u8; 32])>,
+    lock: Option<&crate::wallet_store::LockData>,
+) -> bool {
+    use crate::wallet_store::IntentState;
+    let expected = match (state, outbox) {
+        (IntentState::Prepared, None) => native,
+        (IntentState::Proved { tx }, Some((command, candidate)))
+            if command == native && candidate == *tx =>
+        {
+            *tx
+        }
+        _ => return false,
+    };
+    lock.is_some_and(|lock| lock.original == expected && lock.current_child.is_none())
+}
+
 fn preparation_probe_report(
     height: u64,
     private_generation: u64,
@@ -266,10 +287,14 @@ fn preparation_fingerprint(
         owner.wallet.store.intent_state(&native),
         "I5_CAPACITY_INTENT",
     )?;
-    let intent = ck(
-        owner.wallet.store.intent_data(&native),
-        "I5_CAPACITY_INTENT",
-    )?;
+    let intent = if state.is_some() {
+        Some(ck(
+            owner.wallet.store.intent_data(&native),
+            "I5_CAPACITY_INTENT",
+        )?)
+    } else {
+        None
+    };
     let lock = ck(owner.wallet.store.lock_data(&payout), "I5_CAPACITY_LOCK")?;
     let dispatch = ck(
         owner.wallet.pndr_owner_proof_dispatched(native),
@@ -1370,6 +1395,7 @@ impl Journey {
         [u8; 32],
         Value,
     )> {
+        use crate::wallet_store::{CurrentState, IntentState};
         need(
             input.owner == 2 && input.restored && input.height == 1231,
             "I5_PREPARATION_CONTEXT",
@@ -1469,6 +1495,8 @@ impl Journey {
             native == <[u8; 32]>::from(expected_native.finalize()),
             "I5_PREPARATION_NATIVE_BINDING",
         )?;
+        let selected_before = owner.view.selection_hash();
+        let fingerprint_before = preparation_fingerprint(&mut owner, native, payout)?;
         let request = ck(
             owner.wallet.store.pndr_send_request(&native),
             "I5_PREPARATION_SEND_REQUEST",
@@ -1481,7 +1509,19 @@ impl Journey {
             request.is_some() == state.is_some(),
             "I5_PREPARATION_RESERVATION_BINDING",
         )?;
+        // This reader authenticates the exact retained candidate and its private
+        // outputs before any phase-dependent projection below uses the row.
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&native),
+            "I5_PREPARATION_OUTBOX",
+        )?;
+        let outbox_binding = outbox.as_ref().map(|row| (row.command, row.tx));
         let mut input_count = 0;
+        let mut lock_matches_original = false;
+        let mut operation_state = None;
+        let mut verified_inclusion = false;
+        let mut transaction = None;
+        let mut candidate_sha256 = None;
         if let Some(request) = &request {
             let intent = ck(
                 owner.wallet.store.intent_data(&native),
@@ -1502,26 +1542,147 @@ impl Journey {
                         "I5_PREPARATION_INTENT_BINDING",
                     )?
                     && intent.original.is_none()
-                    && intent.inputs == [payout]
-                    && lock.is_some_and(|lock| {
-                        lock.original == native && lock.current_child.is_none()
-                    }),
+                    && intent.inputs == [payout],
                 "I5_PREPARATION_INPUT_BINDING",
             )?;
             input_count = intent.inputs.len();
+            let phase = state.as_ref().ok_or("I5_PREPARATION_INTENT")?;
+            match phase {
+                IntentState::Prepared => {
+                    need(
+                        preparation_active_lock_matches(
+                            native,
+                            phase,
+                            outbox_binding,
+                            lock.as_ref(),
+                        ),
+                        "I5_PREPARATION_RESERVATION_LOCK",
+                    )?;
+                    lock_matches_original = true;
+                }
+                IntentState::Proved { tx } => {
+                    let row = outbox.as_ref().ok_or("I5_PREPARATION_OUTBOX_MISSING")?;
+                    need(
+                        row.command == native && row.tx == *tx,
+                        "I5_PREPARATION_OUTBOX_BINDING",
+                    )?;
+                    let operation =
+                        ck(owner.wallet.store.operation(tx), "I5_PREPARATION_OPERATION")?
+                            .ok_or("I5_PREPARATION_OPERATION_MISSING")?;
+                    let mut operation_bytes = zeroize::Zeroizing::new(Vec::new());
+                    ck(
+                        owner
+                            .wallet
+                            .store
+                            .stream_blob(&operation.bytes, &mut *operation_bytes),
+                        "I5_PREPARATION_OPERATION_BYTES",
+                    )?;
+                    need(
+                        operation.tx == *tx
+                            && operation.original.is_none()
+                            && operation.owned_real_inputs == intent.inputs
+                            && operation_bytes.as_slice() == row.bytes.as_slice(),
+                        "I5_PREPARATION_OPERATION_BINDING",
+                    )?;
+                    let current = ck(owner.wallet.store.state_data(tx), "I5_PREPARATION_STATE")?
+                        .ok_or("I5_PREPARATION_STATE_MISSING")?;
+                    verified_inclusion =
+                        ck(owner.view.applied(tx), "I5_PREPARATION_INCLUSION")?.is_some();
+                    let spender = ck(owner.view.spend(&payout), "I5_PREPARATION_SPEND")?;
+                    match current.state {
+                        CurrentState::Checkpointed => {
+                            need(
+                                verified_inclusion && spender == Some(*tx) && lock.is_none(),
+                                "I5_PREPARATION_CHECKPOINTED_BINDING",
+                            )?;
+                        }
+                        CurrentState::Recovered => {
+                            let child = ck(
+                                owner.wallet.store.recovered_child(tx),
+                                "I5_PREPARATION_RECOVERED",
+                            )?
+                            .ok_or("I5_PREPARATION_RECOVERED_MISSING")?;
+                            need(
+                                !verified_inclusion
+                                    && child.owned_real_inputs == intent.inputs
+                                    && ck(
+                                        owner.view.applied(&child.tx),
+                                        "I5_PREPARATION_RECOVERED_INCLUSION",
+                                    )?
+                                    .is_some()
+                                    && spender == Some(child.tx)
+                                    && lock.is_none(),
+                                "I5_PREPARATION_RECOVERED_BINDING",
+                            )?;
+                        }
+                        CurrentState::Conflicted if lock.is_none() => {
+                            let terminal = ck(
+                                owner.wallet.store.terminal_conflict(tx),
+                                "I5_PREPARATION_CONFLICT",
+                            )?
+                            .ok_or("I5_PREPARATION_CONFLICT_MISSING")?;
+                            need(
+                                terminal.consumed.len() == 1,
+                                "I5_PREPARATION_CONFLICT_INPUT",
+                            )?;
+                            let spent = &terminal.consumed[0];
+                            let winner = ck(
+                                owner.view.applied(&spent.spending_tx),
+                                "I5_PREPARATION_CONFLICT_INCLUSION",
+                            )?;
+                            need(
+                                !verified_inclusion
+                                    && spent.nullifier == payout
+                                    && spent.spending_tx != *tx
+                                    && spender == Some(spent.spending_tx)
+                                    && winner.is_some_and(|(height, _)| height == spent.height),
+                                "I5_PREPARATION_CONFLICT_BINDING",
+                            )?;
+                        }
+                        CurrentState::Pending
+                        | CurrentState::Final
+                        | CurrentState::Conflicted
+                        | CurrentState::Guarded => {
+                            need(
+                                preparation_active_lock_matches(
+                                    native,
+                                    phase,
+                                    outbox_binding,
+                                    lock.as_ref(),
+                                ),
+                                "I5_PREPARATION_OPERATION_LOCK",
+                            )?;
+                            lock_matches_original = true;
+                        }
+                    }
+                    operation_state = Some(current.state);
+                    transaction = Some(hex::encode(row.tx));
+                    candidate_sha256 = Some(hex::encode(Sha256::digest(&row.bytes)));
+                }
+            }
+        } else {
+            need(outbox.is_none(), "I5_PREPARATION_UNRESERVED_OUTBOX")?;
         }
         let dispatched = ck(
             owner.wallet.pndr_owner_proof_dispatched(native),
             "I5_PREPARATION_DISPATCH",
         )?;
-        let outbox = ck(
-            owner.wallet.store.pndr_outbox(&native),
-            "I5_PREPARATION_OUTBOX",
-        )?;
-        let frames = ck(
-            owner.wallet.store.pndr_frames(&native),
-            "I5_PREPARATION_FRAMES",
-        )?;
+        let expected_frame_count = outbox.as_ref().map_or(0, |row| row.outputs.len());
+        let mut retained_frame_count = 0;
+        for output in 0..expected_frame_count {
+            if ck(
+                owner.wallet.store.pndr_frame(
+                    &native,
+                    output,
+                    cec_crypto::pndr_nd1::Purpose::Delivery,
+                ),
+                "I5_PREPARATION_FRAME",
+            )?
+            .is_some()
+            {
+                retained_frame_count += 1;
+            }
+        }
         let protected = ck(
             owner.wallet.store.pndr_workflow_initial_protection(&native),
             "I5_PREPARATION_PROTECTION",
@@ -1541,7 +1702,7 @@ impl Journey {
             Err(_) => return Err("I5_PREPARATION_RECEIPT"),
         };
         let (status, _, generation) = ck(owner.wallet.runtime_status(), "I5_PREPARATION_STATUS")?;
-        let report = preparation_probe_report(
+        let mut report = preparation_probe_report(
             protected_height,
             generation,
             input_count,
@@ -1550,13 +1711,39 @@ impl Journey {
                 "send_request_present":request.is_some(),"intent_present":state.is_some(),
                 "intent_prepared":matches!(state.as_ref(), Some(crate::wallet_store::IntentState::Prepared)),
                 "intent_proved":matches!(state.as_ref(), Some(crate::wallet_store::IntentState::Proved { .. })),
-                "exact_redeemed_input":input_count == 1,"input_lock_matches_original":input_count == 1,
+                "exact_redeemed_input":input_count == 1,"input_lock_matches_original":lock_matches_original,
                 "proof_dispatch_record":dispatched,"signed_outbox_present":outbox.is_some(),
-                "complete_delivery_frames":frames.is_some(),"initial_protection":protected,
+                "complete_delivery_frames":outbox.is_some() && retained_frame_count == expected_frame_count,"initial_protection":protected,
                 "attempted_receipt_present":receipt_present,"active_ordinary":status.active_ordinary != 0,
                 "seed_only_guard":status.seed_only_guard,"contradiction_guard":status.contradiction_guard,
             }),
         )?;
+        let fingerprint_after = preparation_fingerprint(&mut owner, native, payout)?;
+        need(
+            fingerprint_before == fingerprint_after,
+            "I5_PREPARATION_JOURNAL_CHANGED",
+        )?;
+        ck(
+            owner.wallet.store.check_joint_selection(selected_before),
+            "I5_PREPARATION_SELECTION_CHANGED",
+        )?;
+        report["operation_state"] = match operation_state {
+            None => "none",
+            Some(CurrentState::Pending) => "pending",
+            Some(CurrentState::Final) => "final",
+            Some(CurrentState::Conflicted) => "conflicted",
+            Some(CurrentState::Guarded) => "guarded",
+            Some(CurrentState::Checkpointed) => "checkpointed",
+            Some(CurrentState::Recovered) => "recovered",
+        }
+        .into();
+        report["verified_inclusion"] = verified_inclusion.into();
+        report["transaction"] = json!(transaction);
+        report["candidate_sha256"] = json!(candidate_sha256);
+        report["retained_frame_count"] = retained_frame_count.into();
+        report["expected_frame_count"] = expected_frame_count.into();
+        report["selected_head_unchanged"] = true.into();
+        report["preparation_fingerprint_unchanged"] = true.into();
         Ok((owner, services, native, payout, report))
     }
     fn check_onward_capacity(&self, input: &Input) -> Check<Value> {
@@ -1955,6 +2142,73 @@ fn onward_preparation_probe_binds_original_confirm_and_refuses_substitutions() {
         retained_confirm_binding("invalid", &quote, &sha),
         Err("I5_PREPARATION_CONFIRM")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn onward_preparation_phase_lock_binding_refuses_missing_or_changed_outbox() {
+    use crate::wallet_store::{IntentState, LockData};
+    // Synthetic DTO projections test only this diagnostic predicate. Production
+    // obtains the outbox pair from the maintained authenticated row reader.
+    let native = [1; 32];
+    let tx = [2; 32];
+    let reserved = LockData {
+        original: native,
+        current_child: None,
+    };
+    let retained = LockData {
+        original: tx,
+        current_child: None,
+    };
+    assert!(preparation_active_lock_matches(
+        native,
+        &IntentState::Prepared,
+        None,
+        Some(&reserved)
+    ));
+    assert!(!preparation_active_lock_matches(
+        native,
+        &IntentState::Prepared,
+        Some((native, tx)),
+        Some(&reserved)
+    ));
+    let proved = IntentState::Proved { tx };
+    assert!(preparation_active_lock_matches(
+        native,
+        &proved,
+        Some((native, tx)),
+        Some(&retained)
+    ));
+    assert!(!preparation_active_lock_matches(
+        native,
+        &proved,
+        Some((native, tx)),
+        Some(&reserved)
+    ));
+    for outbox in [None, Some(([3; 32], tx)), Some((native, [4; 32]))] {
+        assert!(!preparation_active_lock_matches(
+            native,
+            &proved,
+            outbox,
+            Some(&retained)
+        ));
+    }
+    assert!(!preparation_active_lock_matches(
+        native,
+        &proved,
+        Some((native, tx)),
+        None
+    ));
+    let child = LockData {
+        original: tx,
+        current_child: Some([5; 32]),
+    };
+    assert!(!preparation_active_lock_matches(
+        native,
+        &proved,
+        Some((native, tx)),
+        Some(&child)
+    ));
 }
 
 #[cfg(test)]
