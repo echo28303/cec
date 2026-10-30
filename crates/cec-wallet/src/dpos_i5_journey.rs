@@ -17,10 +17,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::{Read, Write},
+    os::{
+        fd::FromRawFd,
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+        },
+    },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 const ROOT: &str = crate::dpos_owner::RUN_ROOT;
@@ -1196,11 +1202,30 @@ impl Journey {
         input: &Input,
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
+        self.actor_with_native_ready(input, None, action)
+    }
+    fn actor_with_native_ready<T>(
+        &self,
+        input: &Input,
+        handoff: Option<(Instant, runtime::NativeReadyHook)>,
+        action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
+    ) -> Check<T> {
+        // Retain the same channel until the actor's terminal diagnostics have
+        // been collected. This clone cannot initiate another native handoff.
+        let _ready_diagnostic_lifetime = handoff.as_ref().map(|(_, ready)| ready.clone());
         let config: OwnerRuntimeConfig = ck(
             serde_json::from_value(self.config(input)?),
             "I5_OWNER_CONFIG",
         )?;
-        let actor = ck(OwnerRuntimeHandle::start(config), "I5_OWNER_START")?;
+        let actor = ck(
+            match handoff {
+                Some((deadline, ready)) => {
+                    OwnerRuntimeHandle::start_until_with_native_ready(config, deadline, ready, None)
+                }
+                None => OwnerRuntimeHandle::start(config),
+            },
+            "I5_OWNER_START",
+        )?;
         let clientdir = if input.restored {
             self.root.join("recovery/r/client")
         } else {
@@ -1343,7 +1368,7 @@ impl Journey {
             "original_inputs":report.original_inputs,"writer_context":report.writer_context,"available_received":report.available_received}),
         )
     }
-    fn snapshot(&self, input: &Input, inspect_funding: bool) -> Check<Value> {
+    fn inspection_config(&self, input: &Input) -> Check<PathBuf> {
         let config = self.config(input)?;
         let path = self.root.join(format!(
             "inspect-{}-{}-{}.json",
@@ -1363,6 +1388,10 @@ impl Journey {
         } else {
             save(&path, &config)?;
         }
+        Ok(path)
+    }
+    fn snapshot(&self, input: &Input, inspect_funding: bool) -> Check<Value> {
+        let path = self.inspection_config(input)?;
         let mut owner = ck(dpos_i5_native::open(&path), "I5_OPEN_PUBLISHED")?;
         if inspect_funding {
             // A diagnostic observes the already protected view. Refuse rather
@@ -1907,6 +1936,205 @@ impl Journey {
         report["preparation_fingerprint_unchanged"] = true.into();
         Ok((owner, services, native, payout, report))
     }
+    fn captured_onward_status(&self, input: &Input) -> Check<Value> {
+        const SDK: &str = "de9cb6204850aa3d89d281f40dd530f4";
+        need(
+            input.owner == 2
+                && input.restored
+                && !input.receive
+                && (RETAINED_HEIGHT..=4096).contains(&input.height)
+                && input.transaction.as_deref() == Some(RETAINED_TRANSACTION),
+            "I5_CAPTURED_STATUS_CONTEXT",
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        let _coordinator_scope = crate::pndr_send_protection::coordinator_request_scope(deadline);
+        let original: Input = read(&self.root.join("captures/journey-input-036.json"))?;
+        need(
+            original.owner == 2
+                && original.restored
+                && original.height == 1231
+                && !original.receive
+                && input.payout_nullifier.is_some()
+                && input.payout_nullifier == original.payout_nullifier,
+            "I5_CAPTURED_STATUS_ORIGINAL_INPUT",
+        )?;
+        let payout = id(input
+            .payout_nullifier
+            .as_deref()
+            .ok_or("I5_REDEEMED_NOTE_REQUIRED")?)?;
+        let saved: Value = read(&self.root.join("onward-intent.json"))?;
+        need(
+            saved["command"] == SDK
+                && saved["local_request_id"] == SDK
+                && saved["exact_input_nullifier"] == hex::encode(payout)
+                && saved["fee"] == 7
+                && saved["recipient_amount"] == 100,
+            "I5_CAPTURED_STATUS_ORIGINAL_APPROVAL",
+        )?;
+        let clientdir = self.root.join("recovery/r/client");
+        let socket = self.root.join("owner-2.sock");
+        need(
+            ck(
+                setup::read(&clientdir.join("context.json"), 4096),
+                "I5_CAPTURED_STATUS_CLIENT",
+            )?
+            .as_slice()
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &clientdir),
+                    "I5_CAPTURED_STATUS_CLIENT",
+                )?
+                .as_slice(),
+            "I5_CAPTURED_STATUS_CLIENT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &clientdir),
+            "I5_CAPTURED_STATUS_CLIENT",
+        )?;
+        let retained = ck(client.load(SDK), "I5_CAPTURED_STATUS_APPROVAL")?;
+        let approval = ck(
+            client.validate_original_contact_attempt(&retained),
+            "I5_CAPTURED_STATUS_RECEIPT",
+        )?;
+        let Command::Confirm { command_id, quote } = &approval else {
+            return Err("I5_CAPTURED_STATUS_APPROVAL");
+        };
+        retained_confirm_binding(SDK, quote, retained.request_sha256_hex())?;
+        need(
+            command_id == SDK
+                && quote.payments()
+                    == [PaymentLeg {
+                        root_hex: self.card(1, false)?.0,
+                        asset_hex: hex::encode(cec_nam::note::NATIVE),
+                        amount: 100,
+                    }]
+                && quote.fee == 7
+                && quote.memo == "I5 exact redeemed native note"
+                && quote.request_id.is_none(),
+            "I5_CAPTURED_STATUS_PAYMENT",
+        )?;
+        let client_before = retained_client_fingerprint(&client, &retained)?;
+        let path = self.inspection_config(input)?;
+        // Open this same published restored owner. Do not use pending-stage or
+        // unspent-candidate eligibility: successful settlement spends its input.
+        let (mut owner, services) = ck(
+            dpos_i5_native::open_with_services(&path),
+            "I5_CAPTURED_STATUS_OPEN",
+        )?;
+        let sdk: [u8; 16] = ck(
+            ck(hex::decode(SDK), "I5_CAPTURED_STATUS_SDK")?.try_into(),
+            "I5_CAPTURED_STATUS_SDK",
+        )?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&sdk),
+            "I5_CAPTURED_STATUS_WORKFLOW",
+        )?
+        .ok_or("I5_CAPTURED_STATUS_WORKFLOW")?;
+        need(
+            ck(operation.payment_quote(), "I5_CAPTURED_STATUS_QUOTE")? == quote,
+            "I5_CAPTURED_STATUS_QUOTE",
+        )?;
+        let mut command = Sha256::new();
+        command.update(b"CEC-PNDR-NAM-NATIVE-COMMAND\x01");
+        command.update(owner.view.context().network);
+        command.update(owner.view.genesis_hash());
+        command.update(id(&self.card(2, false)?.0)?);
+        command.update(sdk);
+        let native: [u8; 32] = command.finalize().into();
+        let request = ck(
+            owner.wallet.store.pndr_send_request(&native),
+            "I5_CAPTURED_STATUS_REQUEST",
+        )?
+        .ok_or("I5_CAPTURED_STATUS_REQUEST")?;
+        retained_onward_command_binding(
+            &saved,
+            (
+                retained.local_request_id(),
+                approval.command_id(),
+                retained.request_sha256_hex(),
+            ),
+            (operation.command, operation.native_command),
+            request.local_command,
+            native,
+        )?;
+        let intent = ck(
+            owner.wallet.store.intent_data(&native),
+            "I5_CAPTURED_STATUS_INTENT",
+        )?;
+        let outbox = ck(
+            owner.wallet.store.pndr_outbox(&native),
+            "I5_CAPTURED_STATUS_OUTBOX",
+        )?
+        .ok_or("I5_CAPTURED_STATUS_OUTBOX")?;
+        let tx = id(RETAINED_TRANSACTION)?;
+        need(
+            request.command == native
+                && request.supply.is_none()
+                && request.fee == 7
+                && request.memo.as_slice() == quote.memo.as_bytes()
+                && request.legs.len() == 1
+                && request.legs[0].asset == cec_nam::note::NATIVE
+                && request.legs[0].amount == 100
+                && ck(request.matches_intent(&intent), "I5_CAPTURED_STATUS_INTENT")?
+                && intent.original.is_none()
+                && intent.inputs == [payout]
+                && outbox.command == native
+                && outbox.tx == tx
+                && hex::encode(Sha256::digest(&outbox.bytes)) == RETAINED_CANDIDATE
+                && ck(
+                    owner.wallet.pndr_owner_proof_dispatched(native),
+                    "I5_CAPTURED_STATUS_DISPATCH",
+                )?,
+            "I5_CAPTURED_STATUS_RETAINED_BINDING",
+        )?;
+        // The target is DATA. The unchanged service path authenticates the raw
+        // signed suffix from its configured cache, selects its coherent effects,
+        // then checks inclusion and imports change/retires the original locks.
+        // Equal-height already-completed receipt work remains idempotent.
+        ck(
+            services.advance_history(&mut owner.wallet, &mut owner.view, input.height, deadline),
+            "I5_CAPTURED_STATUS_HISTORY",
+        )?;
+        let (included_height, _) = ck(owner.view.applied(&tx), "I5_CAPTURED_STATUS_INCLUSION")?
+            .ok_or("I5_CAPTURED_STATUS_INCLUSION")?;
+        need(
+            owner.view.height() == input.height
+                && included_height < input.height
+                && ck(owner.view.spend(&payout), "I5_CAPTURED_STATUS_SPEND")? == Some(tx)
+                && ck(
+                    owner.wallet.store.state_data(&tx),
+                    "I5_CAPTURED_STATUS_STATE",
+                )?
+                .is_some_and(|state| {
+                    state.state == crate::wallet_store::CurrentState::Checkpointed
+                })
+                && ck(
+                    owner.wallet.store.lock_data(&payout),
+                    "I5_CAPTURED_STATUS_LOCK",
+                )?
+                .is_none(),
+            "I5_CAPTURED_STATUS_COMPLETION",
+        )?;
+        ck(
+            client.validate_original_contact_attempt(&retained),
+            "I5_CAPTURED_STATUS_RECEIPT",
+        )?;
+        need(
+            client_before == retained_client_fingerprint(&client, &retained)?,
+            "I5_CAPTURED_STATUS_CLIENT_CHANGED",
+        )?;
+        // Release the existing writer lease before the ordinary snapshot opens
+        // it again. Its authenticated selected height is now exactly the target;
+        // the normal Sync loop therefore performs no native download.
+        drop(owner);
+        drop(services);
+        need(Instant::now() < deadline, "I5_CAPTURED_STATUS_DEADLINE")?;
+        let snapshot = self.snapshot(input, false)?;
+        need(
+            snapshot["height"] == input.height && Instant::now() < deadline,
+            "I5_CAPTURED_STATUS_DEADLINE",
+        )?;
+        Ok(snapshot)
+    }
     fn retained_onward(&self, input: &Input, protect_paused: bool) -> Check<Value> {
         use crate::pndr_owner_services::ProtectionNext;
         use crate::wallet_store::pndr_send_store::RecipientData;
@@ -2295,7 +2523,11 @@ impl Journey {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
-    fn continue_onward(&self, input: &Input) -> Check<Value> {
+    fn continue_onward(
+        &self,
+        input: &Input,
+        handoff: (Instant, runtime::NativeReadyHook),
+    ) -> Check<Value> {
         need(
             input.owner == 2 && input.restored && (1452..=4096).contains(&input.height),
             "I5_ONWARD_CONTINUE_CONTEXT",
@@ -2348,7 +2580,8 @@ impl Journey {
         // Reconnect metadata is not signing authority. The existing actor and
         // ordinary Continue own current journal, lock, policy and dispatch checks.
         // In particular, do not reopen/snapshot or Sync the stale original height.
-        self.actor(input, |client, actor| {
+        let end = handoff.0;
+        self.actor_with_native_ready(input, Some(handoff), |client, actor| {
             let retained = ck(client.load(command), "I5_ONWARD_ORIGINAL_RETAINED")?;
             need(
                 retained.command_id() == Some(command)
@@ -2364,7 +2597,9 @@ impl Journey {
             // One absolute observation end includes the one Continue. Its API
             // validates the original attempted receipt before any IPC; neither
             // this call nor subsequent queries replace the request or receipt.
-            let end = Instant::now() + Duration::from_secs(1800);
+            // The required handoff's same prospective parent already includes
+            // startup, replay, protection and native readiness; never renew it.
+            need(Instant::now() < end, "I5_ONWARD_OBSERVATION_DEADLINE")?;
             match client.continue_original_contact_payment(&retained) {
                 Ok(_)
                 | Err(
@@ -2403,6 +2638,120 @@ impl Journey {
         self.snapshot(input, false)
     }
 }
+// Scheduling metadata only. No serialized readiness or financial permit is
+// accepted: the actual local release path invokes this one-use owned channel
+// only after ESCAPE and its initial guard, and rechecks every subsequent write.
+fn native_ready_handoff(stage: &str) -> Check<Option<(Instant, runtime::NativeReadyHook)>> {
+    let fd = std::env::var_os("CEC_DPOS_NATIVE_READY_FD");
+    let end = std::env::var_os("CEC_DPOS_NATIVE_READY_DEADLINE_NS");
+    if fd.is_none() && end.is_none() {
+        need(stage != "continue-onward", "I5_NATIVE_READY_REQUIRED")?;
+        return Ok(None);
+    }
+    need(stage == "continue-onward", "I5_NATIVE_READY_STAGE")?;
+    let fd: i32 = ck(
+        fd.as_ref()
+            .and_then(|value| value.to_str())
+            .ok_or("I5_NATIVE_READY_FD")?
+            .parse(),
+        "I5_NATIVE_READY_FD",
+    )?;
+    let end: u128 = ck(
+        end.as_ref()
+            .and_then(|value| value.to_str())
+            .ok_or("I5_NATIVE_READY_PARENT")?
+            .parse(),
+        "I5_NATIVE_READY_PARENT",
+    )?;
+    need(fd >= 3, "I5_NATIVE_READY_FD")?;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    need(
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0,
+        "I5_NATIVE_READY_NO_WORKER_INHERITANCE",
+    )?;
+    let mut kind: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&kind) as libc::socklen_t;
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut peer_size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    need(
+        unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut kind as *mut libc::c_int).cast(),
+                &mut size,
+            )
+        } == 0
+            && size as usize == std::mem::size_of_val(&kind)
+            && kind == libc::SOCK_STREAM
+            && unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut peer as *mut libc::ucred).cast(),
+                    &mut peer_size,
+                )
+            } == 0
+            && peer_size as usize == std::mem::size_of_val(&peer)
+            && peer.uid == unsafe { libc::geteuid() }
+            && peer.pid == unsafe { libc::getppid() },
+        "I5_NATIVE_READY_OWNED_SOCKETPAIR",
+    )?;
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let start = Instant::now();
+    let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+            && clock.tv_sec >= 0
+            && (0..1_000_000_000).contains(&clock.tv_nsec),
+        "I5_NATIVE_READY_MONOTONIC_PARENT",
+    )?;
+    let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
+    let remaining = end
+        .checked_sub(now)
+        .filter(|left| *left > 0 && *left <= 1_800_000_000_000)
+        .ok_or("I5_NATIVE_READY_PARENT_EXPIRED")?;
+    let deadline =
+        start + Duration::from_nanos(ck(u64::try_from(remaining), "I5_NATIVE_READY_PARENT")?);
+    let channel = Arc::new(Mutex::new((stream, false)));
+    let ready: runtime::NativeReadyHook = Arc::new(move || {
+        let mut state = channel.lock().map_err(|_| cec_api::Code::Unavailable)?;
+        let (stream, used) = &mut *state;
+        if *used {
+            return Err(cec_api::Code::Unavailable);
+        }
+        *used = true;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(cec_api::Code::Unavailable)?;
+        stream
+            .set_write_timeout(Some(left))
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        stream
+            .write_all(b"R")
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(cec_api::Code::Unavailable)?;
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        let mut go = [0; 1];
+        stream
+            .read_exact(&mut go)
+            .map_err(|_| cec_api::Code::Unavailable)?;
+        if go != *b"G" || Instant::now() >= deadline {
+            return Err(cec_api::Code::Unavailable);
+        }
+        Ok(())
+    });
+    Ok(Some((deadline, ready)))
+}
+
 pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
     (|| {
         need(
@@ -2414,6 +2763,8 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             input.owner < 3 && input.height > 0 && input.height <= 4096,
             "I5_PHASE_CONTEXT",
         )?;
+        // Set CLOEXEC before loading genesis or starting any worker child.
+        let handoff = native_ready_handoff(stage)?;
         let run = Journey::load()?;
         let result = match stage {
             "create" => run.create(),
@@ -2423,6 +2774,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             "contacts" => run.contacts(&input),
             "restore" => run.restore(),
             "status" => run.snapshot(&input, false),
+            "status-captured-onward" => run.captured_onward_status(&input),
             "check-onward-funding" => run.check_onward_funding(&input),
             "check-onward-quote" => run.check_onward_quote(&input),
             "check-onward-preparation" => run.check_onward_preparation(&input),
@@ -2430,7 +2782,9 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             "check-onward-retained-eligibility" => run.retained_onward(&input, false),
             "protect-onward-retained-paused" => run.retained_onward(&input, true),
             "send" => run.send(&input),
-            "continue-onward" => run.continue_onward(&input),
+            "continue-onward" => {
+                run.continue_onward(&input, handoff.ok_or("I5_NATIVE_READY_REQUIRED")?)
+            }
             "receive" => run.receive(&input),
             _ => Err("I5_PHASE_STAGE"),
         }?;

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import signal
+import socket
 import subprocess
 import threading
 import tempfile
@@ -322,29 +323,89 @@ class Capture:
         self.ordinal = 0
         self.processes = []
 
-    def call(self, label, argv, timeout=1800):
+    def call(self, label, argv, timeout=1800, *, native_ready=None, native_ready_deadline_ns=None):
+        parent = child = None
+        deadline_ns = None
+        launch_env = {**os.environ, 'CEC_LAB_REPOSITORY': str(CHECKOUT),
+                      'RAYON_NUM_THREADS': '2', 'GOMAXPROCS': '2'}
+        for name in ('CEC_DPOS_NATIVE_READY_FD', 'CEC_DPOS_NATIVE_READY_DEADLINE_NS'):
+            launch_env.pop(name, None)
+        need(native_ready is not None or native_ready_deadline_ns is None,
+             'NATIVE_READY_CALLBACK_REQUIRED')
+        if native_ready is not None:
+            need(callable(native_ready) and timeout == 2400 and len(argv) == 5
+                 and [str(value) for value in argv[1:3]] == ['dpos-journey', 'continue-onward'],
+                 'ONLY_ORIGINAL_CONTINUATION_NATIVE_HANDOFF')
+            now = time.monotonic_ns()
+            deadline_ns = now + 1800_000_000_000 if native_ready_deadline_ns is None else native_ready_deadline_ns
+            need(type(deadline_ns) is int and 0 < deadline_ns-now <= 1800_000_000_000,
+                 'FIXED_NATIVE_READY_PARENT_REQUIRED')
         self.ordinal += 1
         folder = ROOT/'captures'/f'{self.ordinal:03}-{label}'
         private_dir(folder)
-        with (folder/'stdout').open('xb') as stdout, (folder/'stderr').open('xb') as stderr:
-            for path in (folder/'stdout', folder/'stderr'):
-                path.chmod(0o600)
-            process = subprocess.Popen([str(x) for x in argv], cwd=CHECKOUT,
-                stdout=stdout, stderr=stderr, start_new_session=True,
-                env={**os.environ, 'CEC_LAB_REPOSITORY': str(CHECKOUT),
-                     'RAYON_NUM_THREADS': '2', 'GOMAXPROCS': '2'})
-            # Register ownership before any fallible capture-record write.
-            self.processes.append((process, stdout, stderr))
-            try:
-                save(folder/'process.json', {'pid': process.pid, 'argv': [str(x) for x in argv]})
-                code = process.wait(timeout=timeout)
-            except BaseException:
-                self.terminate(process, 10)
-                raise
-        save(folder/'result.json', {'exit_code': code})
-        need(code == 0, 'PHASE_FAILED_SEE_PRIVATE_CAPTURE')
-        need((folder/'stdout').stat().st_size <= MAX_JSON, 'PHASE_PUBLIC_RESULT_BOUND')
-        return json.loads((folder/'stdout').read_bytes())
+        try:
+            if native_ready is not None:
+                parent, child = socket.socketpair()
+                launch_env['CEC_DPOS_NATIVE_READY_FD'] = str(child.fileno())
+                launch_env['CEC_DPOS_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
+            with (folder/'stdout').open('xb') as stdout, (folder/'stderr').open('xb') as stderr:
+                for path in (folder/'stdout', folder/'stderr'):
+                    path.chmod(0o600)
+                try:
+                    process = subprocess.Popen([str(x) for x in argv], cwd=CHECKOUT,
+                        stdout=stdout, stderr=stderr, start_new_session=True, env=launch_env,
+                        pass_fds=() if child is None else (child.fileno(),))
+                finally:
+                    if child is not None:
+                        child.close()
+                        child = None
+                # Register ownership before any fallible capture-record write.
+                self.processes.append((process, stdout, stderr))
+                try:
+                    save(folder/'process.json', {'pid': process.pid, 'argv': [str(x) for x in argv]})
+                    if parent is not None:
+                        while True:
+                            need(process.poll() is None, 'NATIVE_READY_OWNER_TERMINATED')
+                            left = (deadline_ns-time.monotonic_ns())/1_000_000_000
+                            need(left > 0, 'FIXED_NATIVE_READY_PARENT_EXPIRED')
+                            parent.settimeout(min(.25, left))
+                            try:
+                                ready = parent.recv(1)
+                            except socket.timeout:
+                                continue
+                            if ready == b'':
+                                # Let terminal actor diagnostics finish before
+                                # owned cleanup; EOF never activates native.
+                                try:
+                                    process.wait(timeout=min(2, max(.001, left)))
+                                except subprocess.TimeoutExpired:
+                                    pass
+                            need(ready == b'R', 'NATIVE_READY_HANDOFF_REFUSED')
+                            break
+                        need(deadline_ns > time.monotonic_ns() and process.poll() is None,
+                             'FIXED_NATIVE_READY_PARENT_EXPIRED')
+                        native_ready(deadline_ns/1_000_000_000)
+                        left = (deadline_ns-time.monotonic_ns())/1_000_000_000
+                        need(left > 0 and process.poll() is None, 'FIXED_NATIVE_READY_PARENT_EXPIRED')
+                        parent.settimeout(left)
+                        parent.sendall(b'G')
+                    wait = timeout if deadline_ns is None else max(.001, (deadline_ns-time.monotonic_ns())/1_000_000_000)
+                    code = process.wait(timeout=wait)
+                except BaseException:
+                    if parent is not None:
+                        parent.close()  # Refuse before TCP when startup fails.
+                        parent = None
+                    self.terminate(process, 10)
+                    raise
+            save(folder/'result.json', {'exit_code': code})
+            need(code == 0, 'PHASE_FAILED_SEE_PRIVATE_CAPTURE')
+            need((folder/'stdout').stat().st_size <= MAX_JSON, 'PHASE_PUBLIC_RESULT_BOUND')
+            return json.loads((folder/'stdout').read_bytes())
+        finally:
+            if child is not None:
+                child.close()
+            if parent is not None:
+                parent.close()
 
     def spawn(self, label, argv):
         folder = ROOT/'captures'/label
@@ -463,8 +524,16 @@ class Journey:
         stamp = block['block']['header']['time']
         return int(datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp())
 
-    def phase(self, stage, *, owner=2, restored=False, height=None, request=None, payout=None, output=None, transaction=None):
+    def phase(self, stage, *, owner=2, restored=False, height=None, request=None, payout=None, output=None, transaction=None, native_ready=None, native_ready_deadline_ns=None):
         self.check_clock()
+        need(native_ready is not None or native_ready_deadline_ns is None,
+             'NATIVE_READY_CALLBACK_REQUIRED')
+        if native_ready is not None:
+            # A genuine already captured height avoids starting consensus just
+            # to discover a target before the deferred release-time callback.
+            need(stage == 'continue-onward' and owner == 2 and restored is True
+                 and type(height) is int and 1452 <= height <= 4096,
+                 'EXPLICIT_RETAINED_CONTINUATION_HEIGHT_REQUIRED')
         height = self.current() if height is None else height
         self.counter += 1
         path = ROOT/'captures'/f'journey-input-{self.counter:03}.json'
@@ -472,7 +541,9 @@ class Journey:
         save(path, {'height': height, 'owner': owner, 'restored': restored,
                     'request': request, 'payout_nullifier': payout, 'transaction': transaction,
                     'receive': owner == 1 or stage == 'contacts'})
-        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target], 7200 if stage == 'restore' else 2400)
+        self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target],
+                          7200 if stage == 'restore' else 2400, native_ready=native_ready,
+                          native_ready_deadline_ns=native_ready_deadline_ns)
         result = read_json(target)
         return result, target
 
