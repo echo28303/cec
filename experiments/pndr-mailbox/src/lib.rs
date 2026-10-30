@@ -534,6 +534,7 @@ impl Node {
                         let mut op = 0;
                         let mut query = [0; 32];
                         let mut s28_batch = false;
+                        let mut s28_catalog_batch = false;
                         let mut s09 = false;
                         let mut s10 = false;
                         let mut s11 = false;
@@ -557,6 +558,7 @@ impl Node {
                             let mut tag = [0; 9];
                             read_deadline(&mut stream, &mut tag, deadline, &metrics)?;
                             s28_batch = &tag[..8] == b"PNDRS28Q";
+                            s28_catalog_batch = &tag == b"PNDRS28Q\x02";
                             s09 = &tag[..8] == b"PNDRS09Q";
                             s10 = &tag[..8] == b"PNDRS10Q";
                             s11 = &tag[..8] == b"PNDRS11Q";
@@ -571,6 +573,41 @@ impl Node {
                                 let mut fixed = [0; protocol::GET_BATCH_FIXED];
                                 fixed[..9].copy_from_slice(&tag);
                                 read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                if s28_catalog_batch {
+                                    let count = catalog::parse_page_batch_header(declared, &fixed)?;
+                                    let mut requests = Vec::with_capacity(count);
+                                    for _ in 0..count {
+                                        let mut prefix = [0; 4 + catalog::HEADER];
+                                        read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
+                                        let length =
+                                            u32::from_be_bytes(prefix[..4].try_into().unwrap()) as usize;
+                                        let header = catalog::Header11::parse(
+                                            length,
+                                            &prefix[4..],
+                                            &store.pin(),
+                                            &metrics,
+                                        )?;
+                                        if header.op != 2 || header.length != catalog::PAGE_REQUEST {
+                                            return Err(Error::Invalid);
+                                        }
+                                        store.authorize11(&header.capability)?;
+                                        let mut body = [0; catalog::PAGE_REQUEST];
+                                        read_deadline(&mut stream, &mut body, deadline, &metrics)?;
+                                        requests.push((header, body));
+                                    }
+                                    authorized = true;
+                                    op = 2;
+                                    s28_read_work = current_s28;
+                                    #[cfg(test)]
+                                    if let Some(hook) = &store.hook {
+                                        hook(Stage::BeforeWork)?;
+                                    }
+                                    let pages = store.handle11_pages(&requests)?;
+                                    let queries = requests.iter()
+                                        .map(|(header, _)| header.query).collect::<Vec<_>>();
+                                    return Ok(catalog::page_batch_response(&queries, Ok(pages))?
+                                        .to_vec());
+                                }
                                 let count = protocol::parse_get_batch_header(declared, &fixed)?;
                                 let mut requests = Vec::with_capacity(count);
                                 for _ in 0..count {
@@ -834,7 +871,9 @@ impl Node {
                             }
                         })();
                         let success = result.is_ok();
-                        let read_family = if current_s28 && s28_batch {
+                        let read_family = if current_s28 && s28_catalog_batch {
+                            Some("S28_CATALOG_BATCH")
+                        } else if current_s28 && s28_batch {
                             Some("S28_GET_BATCH")
                         } else if current_s28 && s11 && matches!(op, 1 | 2) {
                             Some("S11")
@@ -861,6 +900,10 @@ impl Node {
                                     // Clients must retain uncertainty after dispatch;
                                     // this is not an authenticated not-sent assertion.
                                     protocol::response(0, &[0; 32], Err(Error::Denied))
+                                } else if s28_catalog_batch {
+                                    catalog::page_batch_response(&[], Err(e)).unwrap_or_else(|_| {
+                                        protocol::response(0, &[0; 32], Err(Error::Denied))
+                                    })
                                 } else if s28_batch {
                                     protocol::get_batch_response(&[], Err(e)).unwrap_or_else(|_| {
                                         protocol::response(0, &[0; 32], Err(Error::Denied))

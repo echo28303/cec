@@ -4837,6 +4837,14 @@ fn native_two_payment_phase() {
             "supply-accounting" => run.supply_accounting(target),
             "supply-two-factor-refusals" => run.supply_two_factor_refusals(target),
             "supply-issuer-observe" => run.observe(0, target, &format!("supply-issuer-{target}")),
+            "supply-issuer-reconcile" => {
+                need(
+                    run.root == Path::new(FRESH_SUPPLY_ROOT),
+                    "FRESH_SUPPLY_ISSUER_RECONCILIATION_ONLY",
+                )?;
+                let label = run.unused_label(&format!("supply-issuer-reconcile-{target}"))?;
+                run.observe(0, target, &label)
+            }
             "supply-carol-observe" => run.observe(2, target, "supply-carol-final"),
             name if name.starts_with("supply-refusals-") => run.supply_refusals(
                 name.trim_start_matches("supply-refusals-")

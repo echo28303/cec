@@ -11,7 +11,7 @@ use std::{
 mod closure_snapshot;
 mod controls;
 pub(super) mod current_local;
-mod delivery;
+pub(super) mod delivery;
 mod multi_routes;
 #[cfg(test)]
 mod native_batch_tests;

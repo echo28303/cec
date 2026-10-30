@@ -373,7 +373,7 @@ impl RecipientDelivery {
     }
 }
 
-pub(super) fn catalog(
+pub(in super::super) fn catalog(
     endpoint: &Path,
     e: &c::Enrollment,
     m: &Metrics,
@@ -387,31 +387,78 @@ fn catalog_until(
     deadline: Option<Instant>,
 ) -> Result<c::VerifiedCatalogPrefix> {
     l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
-    let challenge = l::random()?;
-    let response = l::exchange(
-        endpoint,
-        &c::request(1, e.discover(), challenge, &[])?,
-        c::MAX_RESPONSE11,
-    )?;
-    let raw = c::response_body(&response, 1, &challenge)?;
-    let head = c::Head::verify(raw, e, &challenge, m)?;
-    let mut verifier =
-        c::Verifier::begin(e.clone(), raw, challenge, None, m).map_err(|_| Error::Denied)?;
+    let (head, mut verifier) = preflight::at(preflight::Stage::CatalogHead, || {
+        let challenge = l::random()?;
+        let response = l::exchange(
+            endpoint,
+            &c::request(1, e.discover(), challenge, &[])?,
+            c::MAX_RESPONSE11,
+        )?;
+        let head = current_local::checked_catalog_head(&response, e, &challenge, m)?;
+        let verifier = c::Verifier::begin(
+            e.clone(),
+            c::response_body(&response, 1, &challenge)?,
+            challenge,
+            None,
+            m,
+        )
+        .map_err(|_| Error::Denied)?;
+        Ok((head, verifier))
+    })?;
+    let current = e.read().grant().capacity == w::Capacity::S28LocalV1 && l::is_s28_path(endpoint);
     let mut offset = 0;
     while offset < head.count() {
         l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
-        let q = l::random()?;
-        let limit = e.discover().max_page();
-        let response = l::exchange(
-            endpoint,
-            &c::request(2, e.discover(), q, &c::page_body(&head, offset, limit))?,
-            c::MAX_RESPONSE11,
-        )?;
-        verifier
-            .accept(c::response_body(&response, 2, &q)?, q, limit, m)
-            .map_err(|_| Error::Denied)?;
-        offset = (offset + u64::from(limit)).min(head.count());
+        preflight::at(preflight::Stage::CatalogPage, || {
+            let limit = e.discover().max_page();
+            if current {
+                // A coordinated current-provider cutover, never a negotiated
+                // fallback. Original S11 pages keep their signed per-page cap.
+                let mut queries = Vec::new();
+                let mut requests = Vec::new();
+                let mut next = offset;
+                while next < head.count() && requests.len() < c::PAGE_BATCH_MAX_COUNT {
+                    let query = l::random()?;
+                    requests.push(c::request(
+                        2,
+                        e.discover(),
+                        query,
+                        &c::page_body(&head, next, limit),
+                    )?);
+                    queries.push(query);
+                    next = (next + u64::from(limit)).min(head.count());
+                }
+                let response = l::exchange(
+                    endpoint,
+                    &c::page_batch_request(&requests)?,
+                    c::PAGE_BATCH_MAX_RESPONSE,
+                )?;
+                for (body, query) in c::page_batch_bodies(&response, &queries)?
+                    .into_iter()
+                    .zip(queries)
+                {
+                    l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
+                    verifier
+                        .accept(body, query, limit, m)
+                        .map_err(|_| Error::Denied)?;
+                }
+                offset = next;
+            } else {
+                let query = l::random()?;
+                let response = l::exchange(
+                    endpoint,
+                    &c::request(2, e.discover(), query, &c::page_body(&head, offset, limit))?,
+                    c::MAX_RESPONSE11,
+                )?;
+                verifier
+                    .accept(c::response_body(&response, 2, &query)?, query, limit, m)
+                    .map_err(|_| Error::Denied)?;
+                offset = (offset + u64::from(limit)).min(head.count());
+            }
+            Ok(())
+        })?;
     }
+    l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
     verifier.finish().map_err(|_| Error::Denied)
 }
 
