@@ -497,6 +497,21 @@ pub(super) struct StartupPendingNative {
     control: p::Id,
 }
 impl StartupPendingNative {
+    fn is_i5_sealed_private(&self, work: &Path, capacity: w::Capacity) -> bool {
+        capacity == w::Capacity::DposI5LocalV1
+            && work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+            && self.serial > 1
+            && self.serial <= w::S28Local::MAX_PUBLICATIONS as u64
+            && !self.unsealed
+            && !self.reconciled
+            && self.statement.as_ref().is_some_and(|statement| {
+                statement.capacity == capacity
+                    && statement.kind == w::PUBLISH
+                    && statement.native == self.binding
+                    && self.binding.command_kind == 1
+            })
+    }
+
     pub(super) fn is_i5_bare_history(&self, work: &Path, capacity: w::Capacity) -> bool {
         capacity == w::Capacity::DposI5LocalV1
             && work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
@@ -619,13 +634,25 @@ impl StartupPendingNative {
         current: &v::Transaction,
     ) -> Result<()> {
         certificate(pair, current)?;
-        l::need(nam_history_pending_parent_matches(
-            work,
-            self.statement.as_ref().ok_or(Error::Denied)?,
-            &self.binding,
-            &current.statement,
-            checked(pair.identity())?,
-        ))
+        let statement = self.statement.as_ref().ok_or(Error::Denied)?;
+        let pair_id = checked(pair.identity())?;
+        l::need(
+            nam_history_pending_parent_matches(
+                work,
+                statement,
+                &self.binding,
+                &current.statement,
+                pair_id,
+            ) || (self.is_i5_sealed_private(work, pair.capacity)
+                && current.records.len() == 5
+                && i5_sealed_pending_parent_matches(
+                    work,
+                    statement,
+                    &self.binding,
+                    &current.statement,
+                    pair_id,
+                )),
+        )
     }
     fn check_uncommitted_serial(&self, completed_serial: u64) -> Result<()> {
         l::need(completed_serial > 0 && completed_serial.checked_add(1) == Some(self.serial))
@@ -779,6 +806,23 @@ fn check_uncommitted_control(
         l::need(observed.is_some_and(|receipt| receipt.bytes() == retained))?;
     }
     Ok(observed.is_some())
+}
+fn check_uncommitted_control_protection(
+    expected: &a::Association,
+    visible: bool,
+    reference: &[u8; 64],
+    retained: &[u8],
+    sets: &[a::Protected],
+) -> Result<()> {
+    l::need(
+        visible
+            && sets.iter().any(|set| {
+                set.fields().original_grant.as_slice() == &reference[..32]
+                    && set.fields().original_request.as_slice() == &reference[32..]
+                    && set.fields().members == [expected.clone()]
+                    && set.bytes() == retained
+            }),
+    )
 }
 fn pending_parent_matches(
     statement: &w::Statement,
@@ -2644,6 +2688,131 @@ mod startup_pending_tests {
                 .is_err()
             );
         }
+        // The same signed parent/FENCE admits only undecided private DATA.
+        // One authentic physical control copy is enough to retain this exact
+        // candidate; it never makes the missing peer copy available/protected.
+        use ed25519_dalek::{Signer, SigningKey};
+        let enrollment = bare_writer_enrollment(0)?;
+        let control = b"PNDRS12V\x28partial private control";
+        let mut raw = b"PNDRS09A\x01\x01".to_vec();
+        for id in [
+            enrollment.pin.network(),
+            enrollment.pin.service(),
+            &enrollment.namespace,
+            &[123; 32],
+            &[124; 32],
+            &[124; 32],
+        ] {
+            raw.extend(id);
+        }
+        raw.extend((control.len() as u32).to_be_bytes());
+        raw.extend(p::hash(control, &Metrics::default()));
+        raw.extend(1u64.to_be_bytes());
+        raw.extend(1u64.to_be_bytes());
+        let mut message = b"CEC-PNDR-S09-AUTH\x01".to_vec();
+        message.push(2);
+        message.extend((raw.len() as u32).to_be_bytes());
+        message.extend(&raw);
+        raw.extend(SigningKey::from_bytes(&[41; 32]).sign(&message).to_bytes());
+        let receipt = p::Receipt::verify(
+            &raw,
+            &enrollment.pin,
+            &enrollment.namespace,
+            &[124; 32],
+            &Metrics::default(),
+        )?;
+        let first = a::Association::from_receipt(&receipt);
+        let mut peer = first.clone();
+        peer.object = [125; 32];
+        peer.request = [125; 32];
+        let mut partial = pending.clone();
+        partial.control = p::hash(control, &Metrics::default());
+        let statement = partial.statement.as_mut().ok_or(Error::Invalid)?;
+        statement.intents = [encode_association(&first), encode_association(&peer)];
+        for domain in 0..2 {
+            statement.closure[domain]
+                .members
+                .push(statement.intents[domain]);
+            statement.closure[domain]
+                .sets
+                .push([126 + domain as u8; 64]);
+        }
+        partial.intent = checked(checked(statement.intent())?.encode())?;
+        partial.check_uncommitted_parent(&work, &pair, &parent)?;
+        assert!(
+            !partial
+                .is_i5_sealed_private(&Path::new(l::PRIVATE_DPOS_I5).join("q/send"), pair.capacity)
+        );
+        assert!(!partial.is_i5_sealed_private(&work, w::Capacity::S28LocalV1));
+        assert!(check_uncommitted_control(
+            &first,
+            control,
+            std::slice::from_ref(&receipt),
+            &[control.to_vec()],
+            Some(receipt.bytes())
+        )?);
+        let peer_visible = check_uncommitted_control(&peer, control, &[], &[], None)?;
+        assert!(!peer_visible);
+        assert!(
+            check_uncommitted_control(&peer, control, &[], &[], Some(receipt.bytes())).is_err()
+        );
+        assert!(
+            check_uncommitted_control_protection(
+                &peer,
+                peer_visible,
+                &[0; 64],
+                b"retained-protection",
+                &[]
+            )
+            .is_err()
+        );
+        let mut changed = control.to_vec();
+        *changed.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(
+            check_uncommitted_control(
+                &first,
+                &changed,
+                std::slice::from_ref(&receipt),
+                &[control.to_vec()],
+                None
+            )
+            .is_err()
+        );
+        let mut physical = maps.clone();
+        physical[0].insert(encode_association(&first), control.to_vec());
+        let counts = physical.each_ref().map(std::collections::BTreeMap::len);
+        let response = i5_sealed_pending_prefix(
+            &work,
+            &pair,
+            &partial,
+            &parent,
+            &parent,
+            &transactions,
+            &physical,
+        )?;
+        check_i5_published_writer_context(
+            &work,
+            &pair,
+            &parent,
+            &parent,
+            &parent.statement.native,
+            saved_fence,
+            &response,
+        )?;
+        assert_eq!(
+            physical.each_ref().map(std::collections::BTreeMap::len),
+            counts
+        );
+        assert!(physical[0].contains_key(&encode_association(&first)));
+        assert!(!physical[1].contains_key(&encode_association(&peer)));
+        assert!(no_retained_transaction([
+            Err(Error::MissingObject),
+            Err(Error::MissingObject)
+        ])?);
+        assert!(!no_retained_transaction([
+            Ok(selected),
+            Err(Error::MissingObject)
+        ])?);
         Ok(())
     }
     #[test]
@@ -3165,14 +3334,12 @@ impl StartupSenderInventory {
             if path.try_exists().map_err(|_| Error::StorageUnavailable)? {
                 let retained = l::read(&path, a::MAX_PROTECTED)?;
                 let reference = statement.closure[domain].sets.last().ok_or(Error::Denied)?;
-                l::need(
-                    visible
-                        && self.catalogs[domain].retained_sets().iter().any(|set| {
-                            set.fields().original_grant.as_slice() == &reference[..32]
-                                && set.fields().original_request.as_slice() == &reference[32..]
-                                && set.fields().members == [expected.clone()]
-                                && set.bytes() == retained.as_slice()
-                        }),
+                check_uncommitted_control_protection(
+                    &expected,
+                    visible,
+                    reference,
+                    &retained,
+                    self.catalogs[domain].retained_sets(),
                 )?;
             }
         }
@@ -3204,8 +3371,12 @@ pub(super) fn discover_current_startup(
     }
     let quarantined_parent = match pending.as_ref() {
         // Every positive GET stays on the existing strict materialized path.
-        // Only an undecided NAM history candidate can be separated as DATA.
-        Some(pending) if pending.binding.command_kind == 2 => {
+        // An undecided history or exact I5 private candidate may remain DATA.
+        Some(pending)
+            if pending.binding.command_kind == 2
+                || pending
+                    .is_i5_sealed_private(&driver.sender.work, driver.sender.pair.capacity) =>
+        {
             let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
             let id = checked(statement.identity())?;
             if no_retained_transaction([driver.sender.get(0, id), driver.sender.get(1, id)])? {
@@ -3216,7 +3387,9 @@ pub(super) fn discover_current_startup(
                     &current,
                 )?;
                 inventory.check_pending_control(driver, pending)?;
-                pending.authenticate_uncommitted_data(driver, &current)?;
+                if !pending.is_i5_sealed_private(&driver.sender.work, driver.sender.pair.capacity) {
+                    pending.authenticate_uncommitted_data(driver, &current)?;
+                }
                 Some(current)
             } else {
                 None
@@ -3265,6 +3438,33 @@ pub(super) fn discover_current_startup(
             // and its completed serial and fresh CURRENT must retain the exact
             // parent selected before the candidate control was filtered.
             l::need(current.encode()? == parent.encode()?)?;
+            if pending.is_i5_sealed_private(&driver.sender.work, driver.sender.pair.capacity) {
+                // Full discovery authenticated the complete committed prefix,
+                // including the retained FENCE. Install only its already saved
+                // successor before equality-checking the pending writer/bytes.
+                restore_i5_published_writer(driver, &current, &discovery).inspect_err(|error| {
+                    eprintln!(
+                        "S28_STARTUP_PENDING_FAIL stage=QUARANTINED_WRITER serial={} class={}",
+                        pending.serial, *error as u8
+                    );
+                })?;
+                pending.authenticate_uncommitted_data(driver, &current).inspect_err(|error| {
+                    eprintln!(
+                        "S28_STARTUP_PENDING_FAIL stage=QUARANTINED_MATERIAL serial={} class={}",
+                        pending.serial, *error as u8
+                    );
+                })?;
+                let after = driver.sender.current()?;
+                certificate(&driver.sender.pair, &after)?;
+                l::need(after.encode()? == parent.encode()?)?;
+                // A preparation appearing during local authentication is still
+                // retained decision state, never fresh DATA-only permission.
+                let id = checked(statement.identity())?;
+                l::need(no_retained_transaction([
+                    driver.sender.get(0, id),
+                    driver.sender.get(1, id),
+                ])?)?;
+            }
             eprintln!("S28_STARTUP_DISCOVERY=EXACT_UNCOMMITTED_DATA_QUARANTINED");
         } else {
             certificate(&driver.sender.pair, &current)?;
@@ -4746,10 +4946,10 @@ fn discover_at(
     for bytes in fetched.iter().flatten() {
         if super::current_local::control_cipher(d.sender.pair.capacity, bytes) {
             let digest = p::hash(bytes, &d.sender.m);
-            // The sole caller authenticated this exact undecided candidate's
-            // parent, sealed DATA and partial catalog associations above. Skip
-            // only its committed-history interpretation; catalogs, fetched
-            // bytes, maps and upload accounting remain complete.
+            // The caller checked exact undecided parent/control associations.
+            // I5 sealed DATA authentication follows full committed discovery
+            // and saved-writer restoration. Skip only this candidate's history
+            // interpretation; physical objects/sets and accounting stay full.
             if quarantined_data.is_some_and(|pending| pending.control == digest) {
                 continue;
             }
