@@ -212,6 +212,15 @@ pub(crate) fn private_write(
     bytes: &[u8],
     metrics: &Metrics,
 ) -> Result<()> {
+    let failure = |stage: &'static str, class: Error, error: std::io::Error| {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "PNDR_PRIVATE_WRITE_FAILURE stage={stage} class={class:?} kind={:?} errno={:?}",
+            error.kind(),
+            error.raw_os_error(),
+        );
+        class
+    };
     let dir = private_root(root)?;
     let mut f = OpenOptions::new()
         .write(true)
@@ -219,11 +228,14 @@ pub(crate) fn private_write(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(root.join(name))
-        .map_err(|_| Error::StorageUnavailable)?;
-    f.write_all(bytes).map_err(|_| Error::StorageUnavailable)?;
-    f.sync_all().map_err(|_| Error::PersistenceUncertain)?;
+        .map_err(|error| failure("CREATE", Error::StorageUnavailable, error))?;
+    f.write_all(bytes)
+        .map_err(|error| failure("WRITE", Error::StorageUnavailable, error))?;
+    f.sync_all()
+        .map_err(|error| failure("FILE_SYNC", Error::PersistenceUncertain, error))?;
     metrics.add(metric::FS_SYNC, 1);
-    dir.sync_all().map_err(|_| Error::PersistenceUncertain)?;
+    dir.sync_all()
+        .map_err(|error| failure("DIRECTORY_SYNC", Error::PersistenceUncertain, error))?;
     metrics.add(metric::FS_SYNC, 1);
     Ok(())
 }

@@ -2191,12 +2191,32 @@ impl Coordinator {
         ))
     }
     fn ten(&self, i: usize, op: u8, cap: &a::Permission, q: p::Id, body: &[u8]) -> Result<Vec<u8>> {
-        let request = a::request(op, cap, q, body)?;
+        let failure = |stage: &'static str, error: &Error| {
+            let operation = match op {
+                1 => "RESERVE",
+                2 => "PUT",
+                3 => "PROTECT",
+                4 => "RENEW",
+                5 => "RELEASE",
+                6 => "EXPIRE",
+                _ => "OTHER",
+            };
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "S23_ADMISSION_EXCHANGE_FAILURE operation={operation} stage={stage} class={error:?}"
+            );
+        };
+        let request =
+            a::request(op, cap, q, body).inspect_err(|error| failure("FRAMING", error))?;
         if self.s13.is_some() {
-            return s13::admission(self, i, &request);
+            return s13::admission(self, i, &request)
+                .inspect_err(|error| failure("ARRANGEMENT_RPC", error));
         }
-        let response = l::exchange(&self.services[i].endpoint, &request, 65536)?;
-        Ok(a::response_body(&response, op, &q)?.to_vec())
+        let response = l::exchange(&self.services[i].endpoint, &request, 65536)
+            .inspect_err(|error| failure("RPC", error))?;
+        Ok(a::response_body(&response, op, &q)
+            .inspect_err(|error| failure("RESPONSE_STATUS_OR_FRAME", error))?
+            .to_vec())
     }
     fn deposit(
         &self,
@@ -2206,19 +2226,9 @@ impl Coordinator {
         slot: usize,
         bytes: &[u8],
     ) -> Result<a::Association> {
-        // Test-fixture diagnostics retain the exact production expressions and
-        // deadlines. Ordinary builds compile only the original operations.
+        // Each original expression executes once; only a failure is diagnosed.
         macro_rules! traced {
-            ($stage:literal, $action:expr) => {{
-                #[cfg(test)]
-                {
-                    s17::deposit_stage(i, ordinal, $stage, || $action)
-                }
-                #[cfg(not(test))]
-                {
-                    $action
-                }
-            }};
+            ($stage:literal, $action:expr) => {{ s17::deposit_stage(i, ordinal, $stage, || $action) }};
         }
         macro_rules! exchange {
             ($op:literal, $permission:expr, $request:expr, $body:expr) => {{
@@ -2245,29 +2255,45 @@ impl Coordinator {
         // another reservation or a replacement ciphertext identity.
         let ticket_path = dir.join(format!("ticket-{i}-{ordinal:02}"));
         if !receipt_path.exists() && ticket_path.exists() {
-            let prefix = self.catalog(i)?;
+            let prefix = traced!("retained_catalog", self.catalog(i))?;
             if let Some(receipt) = prefix
                 .objects()
                 .iter()
                 .find(|r| r.fields().put_request == q)
             {
-                receipt.verify_bytes(bytes, &self.m)?;
-                l::need(
-                    receipt.fields().object == q
-                        && receipt.fields().generation == 1
-                        && receipt.fields().put_grant == service.puts[slot].grant().id,
+                traced!(
+                    "catalog_receipt_bytes",
+                    receipt.verify_bytes(bytes, &self.m)
                 )?;
-                self.stable(&receipt_path, receipt.bytes())?;
+                traced!(
+                    "catalog_receipt_fields",
+                    l::need(
+                        receipt.fields().object == q
+                            && receipt.fields().generation == 1
+                            && receipt.fields().put_grant == service.puts[slot].grant().id,
+                    )
+                )?;
+                traced!(
+                    "catalog_receipt_retention",
+                    self.stable(&receipt_path, receipt.bytes())
+                )?;
             }
         }
         let receipt = if receipt_path.exists() {
-            l::read(&receipt_path, p::RECEIPT_LEN)?.to_vec()
+            traced!(
+                "retained_receipt_read",
+                l::read(&receipt_path, p::RECEIPT_LEN)
+            )?
+            .to_vec()
         } else {
             let time_path = dir.join(format!("admission-{i}-{ordinal:02}"));
             if !time_path.exists() {
-                l::write(&time_path, &self.now()?.to_be_bytes())?;
+                traced!(
+                    "admission_time_retention",
+                    l::write(&time_path, &self.now()?.to_be_bytes())
+                )?;
             }
-            let raw = l::read(&time_path, 8)?;
+            let raw = traced!("admission_time_read", l::read(&time_path, 8))?;
             let now = u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| Error::Invalid)?);
             let expiry = now.checked_add(40).ok_or(Error::Invalid)?;
             let digest = p::hash(bytes, &self.m);
@@ -2284,13 +2310,16 @@ impl Coordinator {
                 admitted_at: now,
                 expires: expiry,
             };
-            let admitted = s17::current_local::reservation_admission_time(
-                self, dir, i, ordinal, stage, &fields,
+            let admitted = traced!(
+                "reservation_admission",
+                s17::current_local::reservation_admission_time(
+                    self, dir, i, ordinal, stage, &fields,
+                )
             )?;
             fields.admitted_at = admitted;
             fields.expires = admitted.checked_add(40).ok_or(Error::Invalid)?;
             let ticket_raw = if ticket_path.exists() {
-                l::read(&ticket_path, a::TICKET_LEN)?.to_vec()
+                traced!("retained_ticket_read", l::read(&ticket_path, a::TICKET_LEN))?.to_vec()
             } else {
                 let raw = exchange!(
                     1,
@@ -2299,18 +2328,27 @@ impl Coordinator {
                     &a::reserve_body(q, fields.length, digest, fields.expires)
                 )?;
                 if l::is_s28_path(&self.work) {
-                    self.stable(&dir.join(format!("ticket-response-{i}-{ordinal:02}")), &raw)?;
-                    a::Ticket::verify_request_timing(
-                        &raw,
-                        &service.enrollment.pin,
-                        &fields,
-                        self.now()?,
-                        &self.m,
+                    traced!(
+                        "ticket_response_retention",
+                        self.stable(&dir.join(format!("ticket-response-{i}-{ordinal:02}")), &raw)
+                    )?;
+                    traced!(
+                        "ticket_response_verify",
+                        a::Ticket::verify_request_timing(
+                            &raw,
+                            &service.enrollment.pin,
+                            &fields,
+                            self.now()?,
+                            &self.m,
+                        )
                     )?;
                 } else {
-                    a::Ticket::verify(&raw, &service.enrollment.pin, &fields, &self.m)?;
+                    traced!(
+                        "ticket_response_verify",
+                        a::Ticket::verify(&raw, &service.enrollment.pin, &fields, &self.m)
+                    )?;
                 }
-                self.stable(&ticket_path, &raw)?;
+                traced!("ticket_retention", self.stable(&ticket_path, &raw))?;
                 raw
             };
             let ticket = traced!(
@@ -2537,14 +2575,23 @@ impl Coordinator {
         members: &[a::Association],
         plan: Option<&CheckedProtectionPlan>,
     ) -> Result<[u8; 64]> {
-        let fields = self.protection_fields(dir, i, batch, slot, members)?;
+        macro_rules! traced {
+            ($stage:literal, $action:expr) => {{ s17::deposit_stage(i, batch, $stage, || $action) }};
+        }
+        let fields = traced!(
+            "protect_fields",
+            self.protection_fields(dir, i, batch, slot, members)
+        )?;
         if let Some(plan) = plan {
-            l::need(
-                plan.dir == dir
-                    && plan.domain == i
-                    && plan.batch == batch
-                    && plan.slot == slot
-                    && plan.fields == fields,
+            traced!(
+                "protect_plan",
+                l::need(
+                    plan.dir == dir
+                        && plan.domain == i
+                        && plan.batch == batch
+                        && plan.slot == slot
+                        && plan.fields == fields,
+                )
             )?;
         }
         let service = &self.services[i];
@@ -2560,26 +2607,42 @@ impl Coordinator {
         let mut reference = [0; 64];
         reference[..32].copy_from_slice(&fields.original_grant);
         reference[32..].copy_from_slice(&q);
-        self.stable(
-            &dir.join(format!("expected-{i}-{batch}")),
-            &fields.expected_body(&service.enrollment.pin)?,
+        traced!(
+            "protect_expected_retention",
+            self.stable(
+                &dir.join(format!("expected-{i}-{batch}")),
+                &fields.expected_body(&service.enrollment.pin)?,
+            )
         )?;
         let verify_protection = |raw: &[u8]| -> Result<a::Protected> {
             if l::is_s28_path(&self.work) {
-                self.stable(&dir.join(format!("protected-response-{i}-{batch}")), raw)?;
+                traced!(
+                    "protect_response_retention",
+                    self.stable(&dir.join(format!("protected-response-{i}-{batch}")), raw)
+                )?;
             }
-            let checked = self.verify_protection_fields(i, &fields, raw)?;
+            let checked = traced!(
+                "protect_response_verify",
+                self.verify_protection_fields(i, &fields, raw)
+            )?;
             if l::is_s28_path(&self.work) {
-                self.stable(
-                    &s17::current_local::expected_path(&self.work, dir, i, batch),
-                    &checked.fields().expected_body(&service.enrollment.pin)?,
+                traced!(
+                    "protect_checked_retention",
+                    self.stable(
+                        &s17::current_local::expected_path(&self.work, dir, i, batch),
+                        &checked.fields().expected_body(&service.enrollment.pin)?,
+                    )
                 )?;
             }
             Ok(checked)
         };
         let receipt_path = dir.join(format!("protected-{i}-{batch}"));
         let response = if receipt_path.exists() {
-            l::read(&receipt_path, a::MAX_PROTECTED)?.to_vec()
+            traced!(
+                "protect_retained_read",
+                l::read(&receipt_path, a::MAX_PROTECTED)
+            )?
+            .to_vec()
         } else if let Some(plan) = plan {
             if let Some(latest) = &plan.latest {
                 // The authenticated preflight exposes the latest renewal, not
@@ -2588,7 +2651,7 @@ impl Coordinator {
             }
             self.ten(i, 3, sponsor, q, &a::protect_body(until, &fields.members)?)?
         } else {
-            let prefix = self.catalog(i)?;
+            let prefix = traced!("protect_catalog", self.catalog(i))?;
             if let Some(retained) = prefix.retained_sets().iter().find(|set| {
                 set.fields().original_request == q
                     && set.fields().original_grant == sponsor.fields().grant
@@ -2598,21 +2661,27 @@ impl Coordinator {
                 verify_protection(retained.bytes())?;
                 retained.bytes().to_vec()
             } else {
-                l::schedule_preflight_for_capacity(
-                    &prefix,
-                    &[(
-                        sponsor.fields().grant,
-                        q,
-                        fields.members.iter().map(|m| m.length).collect(),
-                    )],
-                    0,
-                    self.pair.capacity,
+                traced!(
+                    "protect_schedule",
+                    l::schedule_preflight_for_capacity(
+                        &prefix,
+                        &[(
+                            sponsor.fields().grant,
+                            q,
+                            fields.members.iter().map(|m| m.length).collect(),
+                        )],
+                        0,
+                        self.pair.capacity,
+                    )
                 )?;
                 self.ten(i, 3, sponsor, q, &a::protect_body(until, &fields.members)?)?
             }
         };
         verify_protection(&response)?;
-        self.stable(&receipt_path, &response)?;
+        traced!(
+            "protect_receipt_retention",
+            self.stable(&receipt_path, &response)
+        )?;
         Ok(reference)
     }
     fn verify_protection_fields(

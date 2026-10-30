@@ -27,23 +27,34 @@ mod s26;
 mod s30;
 use delivery::RecipientDelivery;
 
-// Closed local diagnostics for the explicitly enabled cfg(test) fixture only.
-#[cfg(test)]
+// Closed failure-only diagnostics. The fixture keeps its existing route gate;
+// release callers need the same suboperation precision without a test build.
 pub(super) fn deposit_stage<T>(
-    domain: usize,
-    ordinal: usize,
+    _domain: usize,
+    _ordinal: usize,
     stage: &'static str,
     action: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    #[cfg(test)]
     if !pre_native_driver_tests::route_active() {
         return action();
     }
+    #[cfg(test)]
     let started = Instant::now();
     let result = action();
     if let Err(error) = &result {
-        eprintln!(
+        #[cfg(test)]
+        let _ = writeln!(
+            std::io::stderr().lock(),
             "S23_PRE_NATIVE_DEPOSIT_FAIL domain={domain} ordinal={ordinal} stage={stage} error={error:?} elapsed_ms={}",
             started.elapsed().as_millis(),
+            domain = _domain,
+            ordinal = _ordinal,
+        );
+        #[cfg(not(test))]
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "S23_DEPOSIT_FAILURE stage={stage} class={error:?}",
         );
     }
     result
@@ -2499,7 +2510,15 @@ impl Driver {
                     let mut members = Vec::new();
                     for (offset, bytes) in chunk.iter().enumerate() {
                         let ordinal = first + offset;
-                        let member = self.sender.deposit(&dir, domain, ordinal, slot, bytes)?;
+                        let member = self
+                            .sender
+                            .deposit(&dir, domain, ordinal, slot, bytes)
+                            .inspect_err(|error| {
+                                let _ = writeln!(
+                                    std::io::stderr().lock(),
+                                    "S23_NATIVE_PROTECT_FAILURE stage=DATA_DEPOSIT class={error:?}"
+                                );
+                            })?;
                         l::need(
                             member
                                 == self
@@ -2515,14 +2534,15 @@ impl Driver {
                             publication::test_barrier(&dir, "upload")?;
                         }
                     }
-                    let reference = self.sender.protect_preflighted(
-                        &dir,
-                        domain,
-                        batch,
-                        slot,
-                        &members,
-                        &plans[batch],
-                    )?;
+                    let reference = self
+                        .sender
+                        .protect_preflighted(&dir, domain, batch, slot, &members, &plans[batch])
+                        .inspect_err(|error| {
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "S23_NATIVE_PROTECT_FAILURE stage=DATA_PROTECT class={error:?}"
+                            );
+                        })?;
                     added_upload[domain].members.extend(members);
                     self.retain_native_protection(
                         &dir,
@@ -2530,22 +2550,40 @@ impl Driver {
                         batch,
                         reference,
                         &mut added_upload[domain],
-                    )?;
+                    ).inspect_err(|error| {
+                        let _ = writeln!(std::io::stderr().lock(), "S23_NATIVE_PROTECT_FAILURE stage=DATA_PROTECTION_RETENTION class={error:?}");
+                    })?;
                 }
-                let member = self.sender.deposit(&dir, domain, 127, 2, &control)?;
+                let member = self
+                    .sender
+                    .deposit(&dir, domain, 127, 2, &control)
+                    .inspect_err(|error| {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "S23_NATIVE_PROTECT_FAILURE stage=CONTROL_DEPOSIT class={error:?}"
+                        );
+                    })?;
                 l::need(encode_association(&member) == statement.intents[domain])?;
                 #[cfg(test)]
                 if statement.native.command_kind == 2 && domain == 1 {
                     publication::test_barrier(&dir, "kind2-control")?;
                 }
-                let reference = self.sender.protect_preflighted(
-                    &dir,
-                    domain,
-                    127,
-                    2,
-                    std::slice::from_ref(&member),
-                    plans.last().ok_or(Error::Denied)?,
-                )?;
+                let reference = self
+                    .sender
+                    .protect_preflighted(
+                        &dir,
+                        domain,
+                        127,
+                        2,
+                        std::slice::from_ref(&member),
+                        plans.last().ok_or(Error::Denied)?,
+                    )
+                    .inspect_err(|error| {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "S23_NATIVE_PROTECT_FAILURE stage=CONTROL_PROTECT class={error:?}"
+                        );
+                    })?;
                 l::need(statement.closure[domain].sets.last() == Some(&reference))?;
                 added_upload[domain].members.push(member);
                 self.retain_native_protection(
@@ -2554,7 +2592,9 @@ impl Driver {
                     127,
                     reference,
                     &mut added_upload[domain],
-                )?;
+                ).inspect_err(|error| {
+                    let _ = writeln!(std::io::stderr().lock(), "S23_NATIVE_PROTECT_FAILURE stage=CONTROL_PROTECTION_RETENTION class={error:?}");
+                })?;
             }
             stage = "PUBLICATION_DECISION";
             let tx = self.sender.reconcile(&statement, false)?;
@@ -2577,7 +2617,10 @@ impl Driver {
         // Fixed stage and unit error only. The selected S23 role is a release
         // non-test executable, so test-only diagnostics lose the primary cause.
         if let Err(error) = &result {
-            eprintln!("S23_NATIVE_PUBLICATION stage={stage} class={error:?}");
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "S23_NATIVE_PUBLICATION stage={stage} class={error:?}"
+            );
         }
         let _ = stage;
         result

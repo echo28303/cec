@@ -2,7 +2,19 @@
 //! and mutex. Parsed ledgers are ephemeral audit results, never an admission sidecar.
 use super::publication::wire::Capacity;
 use super::*;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    io::Write,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+// Unit error and literal suboperation only: RocksDB errors may contain paths.
+fn admission_failure(stage: &'static str, class: Error) -> Error {
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "S10_ADMISSION_FAILURE stage={stage} class={class:?}"
+    );
+    class
+}
 
 pub const PERMISSION_BODY: usize = 274;
 pub const PERMISSION_LEN: usize = 338;
@@ -1725,7 +1737,8 @@ impl Store {
         .map_err(|_| Error::IntegrityFailure)
     }
     fn persist(&self, mut batch: WriteBatch, l: &Ledger, kind: u8) -> Result<()> {
-        self.budget(l)?;
+        self.budget(l)
+            .map_err(|error| admission_failure("BUDGET", error))?;
         batch.put(ACCOUNTING, encode_counts(l.counts()?));
         #[cfg(test)]
         if let Some(h) = &self.hook {
@@ -1737,9 +1750,10 @@ impl Store {
         }
         self.db
             .write_opt(batch, &durability())
-            .map_err(|_| Error::PersistenceUncertain)?;
+            .map_err(|_| admission_failure("DB_COMMIT", Error::PersistenceUncertain))?;
         self.metrics.add(metric::SYNC_BATCH, 1);
-        self.catalog_committed(kind)?;
+        self.catalog_committed(kind)
+            .map_err(|error| admission_failure("CATALOG_COMMIT", error))?;
         #[cfg(test)]
         if let Some(h) = &self.hook {
             h(match kind {
@@ -1747,9 +1761,17 @@ impl Store {
                 _ => super::super::Stage::AfterReserveSync,
             })?;
         }
-        self.audit_inner()?;
-        if self.required(ACCOUNTING, 128)? != encode_counts(l.counts()?) {
-            return Err(Error::PersistenceUncertain);
+        self.audit_inner()
+            .map_err(|error| admission_failure("POST_COMMIT_AUDIT", error))?;
+        if self
+            .required(ACCOUNTING, 128)
+            .map_err(|error| admission_failure("ACCOUNTING_READBACK", error))?
+            != encode_counts(l.counts()?)
+        {
+            return Err(admission_failure(
+                "ACCOUNTING_READBACK_MISMATCH",
+                Error::PersistenceUncertain,
+            ));
         }
         self.metrics.add(metric::READBACK, 1);
         Ok(())
@@ -1769,9 +1791,17 @@ impl Store {
         Ok(())
     }
     fn saved(&self, bytes: &[u8], k: &[u8], max: usize) -> Result<Vec<u8>> {
-        self.barrier()?;
-        if self.required(k, max)? != bytes {
-            return Err(Error::PersistenceUncertain);
+        self.barrier()
+            .map_err(|error| admission_failure("RETAINED_BARRIER", error))?;
+        if self
+            .required(k, max)
+            .map_err(|error| admission_failure("RETAINED_READBACK", error))?
+            != bytes
+        {
+            return Err(admission_failure(
+                "RETAINED_READBACK_MISMATCH",
+                Error::PersistenceUncertain,
+            ));
         }
         self.metrics.add(metric::EXACT_RETRY, 1);
         self.metrics.add(metric::READBACK, 1);
@@ -1793,6 +1823,21 @@ impl Store {
             return Err(Error::StorageUnavailable);
         }
         self.guarded(self.handle10_inner(h, body))
+            .inspect_err(|error| {
+                let operation = match h.op {
+                    1 => "RESERVE",
+                    2 => "PUT",
+                    3 => "PROTECT",
+                    4 => "RENEW",
+                    5 => "RELEASE",
+                    6 => "EXPIRE",
+                    _ => "OTHER",
+                };
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "S10_ADMISSION_FAILURE stage=HANDLE operation={operation} class={error:?}"
+                );
+            })
     }
     fn handle10_inner(&self, h: &Header10, body: &[u8]) -> Result<Vec<u8>> {
         self.handle10_inner_scoped(h, body, false)
@@ -1803,8 +1848,9 @@ impl Store {
         // association. Copy only that ledger for this same locked request;
         // drop all audit borrows before mutation. Current authorization/time
         // checks below, later requests and the post-write audit remain fresh.
-        let mut l =
-            self.audit_inner_with(|_, _, audit| Ok(audit.ok_or(Error::Denied)?.ledger.clone()))?;
+        let mut l = self
+            .audit_inner_with(|_, _, audit| Ok(audit.ok_or(Error::Denied)?.ledger.clone()))
+            .map_err(|error| admission_failure("HANDLE_AUDIT", error))?;
         let cap = &h.permission;
         let cf = &cap.fields;
         let policy = &self.fc()?.policy;
@@ -1932,10 +1978,16 @@ impl Store {
                     if Association::from_receipt(&receipt) != t.association() || stored != bytes {
                         return Err(Error::IntegrityFailure);
                     }
-                    self.barrier()?;
-                    let (again, _) = self.association(&t.object)?;
+                    self.barrier()
+                        .map_err(|error| admission_failure("PUT_RETRY_BARRIER", error))?;
+                    let (again, _) = self
+                        .association(&t.object)
+                        .map_err(|error| admission_failure("PUT_RETRY_READBACK", error))?;
                     if again.bytes() != receipt.bytes() {
-                        return Err(Error::PersistenceUncertain);
+                        return Err(admission_failure(
+                            "PUT_RETRY_READBACK_MISMATCH",
+                            Error::PersistenceUncertain,
+                        ));
                     }
                     self.metrics.add(metric::EXACT_RETRY, 1);
                     return Ok(receipt.bytes().to_vec());
@@ -1955,16 +2007,24 @@ impl Store {
                     .find(|g| g.grant().id == cf.stage && g.grant().right == 1)
                     .ok_or(Error::Denied)?;
                 let mut b = WriteBatch::default();
-                let (receipt, _) = self.prepare_put(&mut b, old, h.request, t.object, bytes)?;
+                let (receipt, _) = self
+                    .prepare_put(&mut b, old, h.request, t.object, bytes)
+                    .map_err(|error| admission_failure("PUT_PREPARE", error))?;
                 let mut r = r.clone();
                 r.materialized = now;
                 l.stages.insert(k.clone(), r.clone());
                 b.put(k, r.encode());
-                self.catalog_append(&mut b, 1, receipt.bytes())?;
+                self.catalog_append(&mut b, 1, receipt.bytes())
+                    .map_err(|error| admission_failure("PUT_CATALOG_APPEND", error))?;
                 self.persist(b, &l, 2)?;
-                let (read, stored) = self.association(&t.object)?;
+                let (read, stored) = self
+                    .association(&t.object)
+                    .map_err(|error| admission_failure("PUT_READBACK", error))?;
                 if read.bytes() != receipt.bytes() || stored != bytes {
-                    return Err(Error::PersistenceUncertain);
+                    return Err(admission_failure(
+                        "PUT_READBACK_MISMATCH",
+                        Error::PersistenceUncertain,
+                    ));
                 }
                 self.metrics.add(metric::MATERIALIZED, 1);
                 Ok(read.bytes().to_vec())

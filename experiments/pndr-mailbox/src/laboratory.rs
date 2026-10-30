@@ -163,6 +163,16 @@ pub fn s23_selected_coordinator_budget(
         s23_coordinator_budget(op)
     }
 }
+// Best-effort unit diagnostics; never format the I/O error's arbitrary text.
+fn exchange_failure(stage: &'static str, class: Error, error: Option<&std::io::Error>) -> Error {
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "PNDR_LOCAL_EXCHANGE_FAILURE stage={stage} class={class:?} kind={:?} errno={:?}",
+        error.map(std::io::Error::kind),
+        error.and_then(std::io::Error::raw_os_error),
+    );
+    class
+}
 /// The gateway framing carries no deadline. Admit its unchanged full allowance
 /// before dispatch, rather than cancel a child still permitted to send bytes.
 pub(crate) fn s23_admit_gateway(endpoint: &Path) -> Result<()> {
@@ -175,16 +185,20 @@ pub(crate) fn s23_admit_gateway(endpoint: &Path) -> Result<()> {
             .checked_duration_since(Instant::now())
             .is_none_or(|left| left < required)
         {
-            return Err(Error::PersistenceUncertain);
+            return Err(exchange_failure(
+                "ADMISSION",
+                Error::PersistenceUncertain,
+                None,
+            ));
         }
     }
     Ok(())
 }
 pub(crate) fn write_exchange_request(stream: &mut UnixStream, mut request: &[u8]) -> Result<()> {
     if S23_REQUEST_DEADLINE.get().is_none() {
-        return stream
-            .write_all(request)
-            .map_err(|_| Error::PersistenceUncertain);
+        return stream.write_all(request).map_err(|error| {
+            exchange_failure("WRITE_REQUEST", Error::PersistenceUncertain, Some(&error))
+        });
     }
     let deadline = s23_scoped_deadline(Instant::now() + Duration::from_secs(10));
     use std::os::fd::AsRawFd;
@@ -193,7 +207,7 @@ pub(crate) fn write_exchange_request(stream: &mut UnixStream, mut request: &[u8]
         deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
-            .ok_or(Error::PersistenceUncertain)?;
+            .ok_or_else(|| exchange_failure("WRITE_DEADLINE", Error::PersistenceUncertain, None))?;
         // SO_SNDTIMEO does not bound a large blocking write when a peer keeps
         // making progress. Per-call nonblocking send preserves this socket's
         // mode and the exact unsent suffix; no application mutation is replayed.
@@ -210,19 +224,27 @@ pub(crate) fn write_exchange_request(stream: &mut UnixStream, mut request: &[u8]
             continue;
         }
         if sent == 0 {
-            return Err(Error::PersistenceUncertain);
+            return Err(exchange_failure(
+                "WRITE_ZERO",
+                Error::PersistenceUncertain,
+                None,
+            ));
         }
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         if error.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(Error::PersistenceUncertain);
+            return Err(exchange_failure(
+                "WRITE_REQUEST",
+                Error::PersistenceUncertain,
+                Some(&error),
+            ));
         }
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
-            .ok_or(Error::PersistenceUncertain)?;
+            .ok_or_else(|| exchange_failure("WRITE_DEADLINE", Error::PersistenceUncertain, None))?;
         let millis = remaining
             .as_millis()
             .saturating_add(1)
@@ -234,20 +256,29 @@ pub(crate) fn write_exchange_request(stream: &mut UnixStream, mut request: &[u8]
         };
         let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
         if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(Error::PersistenceUncertain);
+            return Err(exchange_failure(
+                "WRITE_POLL",
+                Error::PersistenceUncertain,
+                Some(&error),
+            ));
         }
         if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(Error::PersistenceUncertain);
+            return Err(exchange_failure(
+                "WRITE_POLL_EVENTS",
+                Error::PersistenceUncertain,
+                None,
+            ));
         }
     }
     deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
         .map(|_| ())
-        .ok_or(Error::PersistenceUncertain)
+        .ok_or_else(|| exchange_failure("WRITE_DEADLINE", Error::PersistenceUncertain, None))
 }
 pub const PRIVATE_S21: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01";
 pub const PRIVATE_S20: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
@@ -1540,24 +1571,40 @@ fn read_exchange_response(
     deadline: Option<std::time::Instant>,
 ) -> Result<()> {
     let Some(deadline) = deadline else {
-        return stream
-            .read_exact(buffer)
-            .map_err(|_| Error::PersistenceUncertain);
+        return stream.read_exact(buffer).map_err(|error| {
+            exchange_failure("READ_RESPONSE", Error::PersistenceUncertain, Some(&error))
+        });
     };
     let mut remaining = buffer;
     while !remaining.is_empty() {
         let left = deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or(Error::PersistenceUncertain)?;
-        stream
-            .set_read_timeout(Some(left))
-            .map_err(|_| Error::StorageUnavailable)?;
+            .ok_or_else(|| exchange_failure("READ_DEADLINE", Error::PersistenceUncertain, None))?;
+        stream.set_read_timeout(Some(left)).map_err(|error| {
+            exchange_failure(
+                "READ_TIMEOUT_OPTION",
+                Error::StorageUnavailable,
+                Some(&error),
+            )
+        })?;
         match stream.read(remaining) {
-            Ok(0) => return Err(Error::PersistenceUncertain),
+            Ok(0) => {
+                return Err(exchange_failure(
+                    "READ_EOF",
+                    Error::PersistenceUncertain,
+                    None,
+                ));
+            }
             Ok(n) => remaining = &mut remaining[n..],
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
-            Err(_) => return Err(Error::PersistenceUncertain),
+            Err(error) => {
+                return Err(exchange_failure(
+                    "READ_RESPONSE",
+                    Error::PersistenceUncertain,
+                    Some(&error),
+                ));
+            }
         }
     }
     Ok(())
@@ -1569,22 +1616,37 @@ fn exchange_with_response_deadline(
     response_budget: Option<Duration>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     inside(endpoint)?;
-    s23_admit_gateway(endpoint)?;
+    s23_admit_gateway(endpoint).inspect_err(|error| {
+        exchange_failure("ADMISSION_INITIAL", *error, None);
+    })?;
     super::private_root(endpoint.parent().ok_or(Error::Denied)?)?;
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    let meta = std::fs::symlink_metadata(endpoint).map_err(|error| {
+        exchange_failure("SOCKET_METADATA", Error::StorageUnavailable, Some(&error))
+    })?;
     need(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o600)?;
     let address = super::local_socket::PinnedSocketPath::new(endpoint)
-        .map_err(|_| Error::StorageUnavailable)?;
-    address
-        .check_current()
-        .map_err(|_| Error::StorageUnavailable)?;
+        .map_err(|error| exchange_failure("PIN_SOCKET", Error::StorageUnavailable, Some(&error)))?;
+    address.check_current().map_err(|error| {
+        exchange_failure(
+            "PIN_BEFORE_CONNECT",
+            Error::StorageUnavailable,
+            Some(&error),
+        )
+    })?;
     let connected = UnixStream::connect(address.kernel_path());
-    address
-        .check_current()
-        .map_err(|_| Error::StorageUnavailable)?;
-    let mut stream = connected.map_err(|_| Error::StorageUnavailable)?;
-    let current = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    address.check_current().map_err(|error| {
+        exchange_failure("PIN_AFTER_CONNECT", Error::StorageUnavailable, Some(&error))
+    })?;
+    let mut stream = connected
+        .map_err(|error| exchange_failure("CONNECT", Error::StorageUnavailable, Some(&error)))?;
+    let current = std::fs::symlink_metadata(endpoint).map_err(|error| {
+        exchange_failure(
+            "CONNECTED_SOCKET_METADATA",
+            Error::StorageUnavailable,
+            Some(&error),
+        )
+    })?;
     need(meta.dev() == current.dev() && meta.ino() == current.ino())?;
     let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -1603,20 +1665,38 @@ fn exchange_with_response_deadline(
     )?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|_| Error::StorageUnavailable)?;
+        .map_err(|error| {
+            exchange_failure(
+                "READ_TIMEOUT_OPTION",
+                Error::StorageUnavailable,
+                Some(&error),
+            )
+        })?;
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(|_| Error::StorageUnavailable)?;
-    s23_admit_gateway(endpoint)?;
+        .map_err(|error| {
+            exchange_failure(
+                "WRITE_TIMEOUT_OPTION",
+                Error::StorageUnavailable,
+                Some(&error),
+            )
+        })?;
+    s23_admit_gateway(endpoint).inspect_err(|error| {
+        exchange_failure("ADMISSION_BEFORE_WRITE", *error, None);
+    })?;
     write_exchange_request(&mut stream, request)?;
     let response_budget = s23_gateway_response_budget(endpoint).or(response_budget);
     let deadline = response_budget.map(|d| s23_scoped_deadline(Instant::now() + d));
     let mut size = [0; 4];
-    read_exchange_response(&mut stream, &mut size, deadline)?;
+    read_exchange_response(&mut stream, &mut size, deadline).inspect_err(|error| {
+        exchange_failure("READ_LENGTH", *error, None);
+    })?;
     let size = u32::from_be_bytes(size) as usize;
     need(size <= max)?;
     let mut response = Zeroizing::new(vec![0; size]);
-    read_exchange_response(&mut stream, &mut response, deadline)?;
+    read_exchange_response(&mut stream, &mut response, deadline).inspect_err(|error| {
+        exchange_failure("READ_BODY", *error, None);
+    })?;
     let mut framed = Zeroizing::new((size as u32).to_be_bytes().to_vec());
     framed.extend_from_slice(&response);
     Ok(framed)
