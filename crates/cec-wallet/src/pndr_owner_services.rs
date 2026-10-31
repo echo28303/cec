@@ -3944,18 +3944,33 @@ impl PndrOwnerServices {
         }
         self.config.history_helper.open()?;
         if height > view.height() {
-            *view = pndr_import_history::advance_until(
-                wallet,
-                &self.genesis,
-                &HistoryPaths {
-                    helper: &self.config.history_helper.path,
-                    engine_genesis: &self.config.engine_genesis,
-                    blocks: &self.config.history_blocks,
-                    pages: &self.config.public_pages,
-                },
-                height,
-                deadline,
-            )?;
+            while view.height() < height {
+                let from = view.height();
+                let end = from
+                    .checked_add((height - from).min(crate::runtime_history::MAX_TURN))
+                    .ok_or(WalletError::Arithmetic)?;
+                if end <= from {
+                    return Err(WalletError::History);
+                }
+                // Each genuine coherent prefix uses the same original parent;
+                // another turn never renews the caller's history allowance.
+                let advanced = pndr_import_history::advance_until(
+                    wallet,
+                    &self.genesis,
+                    &HistoryPaths {
+                        helper: &self.config.history_helper.path,
+                        engine_genesis: &self.config.engine_genesis,
+                        blocks: &self.config.history_blocks,
+                        pages: &self.config.public_pages,
+                    },
+                    end,
+                    deadline,
+                )?;
+                if advanced.height() != end {
+                    return Err(WalletError::History);
+                }
+                *view = advanced;
+            }
         } else {
             // The requested prefix is already independently verified. Rebind
             // its view to the current selected wallet head; the suffix helper
