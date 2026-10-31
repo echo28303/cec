@@ -401,39 +401,6 @@ impl WalletV2 {
             plan.spend,
         )
     }
-    pub(crate) fn pndr_reconcile(
-        &mut self,
-        view: &mut VerifiedIncremental,
-        worker: &PinnedWorker,
-        crypto: &NativeCrypto,
-        limit: u16,
-    ) -> Result<(u64, u64)> {
-        if limit == 0 || limit > 128 {
-            return Err(WalletError::Limit);
-        }
-        self.pndr_context(view)?;
-        let progress = self.store.pndr_progress()?;
-        if progress.delivered == 0 {
-            return Ok((0, 0));
-        }
-        let start = if progress.reconciled >= progress.delivered {
-            1
-        } else {
-            progress.reconciled + 1
-        };
-        let end = start
-            .saturating_add(u64::from(limit) - 1)
-            .min(progress.delivered);
-        let mut imported = 0;
-        for sequence in start..=end {
-            let plan = self.pndr_prepare(view, sequence, worker, crypto)?;
-            if self.pndr_commit(plan)? == ImportDisposition::Imported {
-                imported += 1;
-            }
-            self.refresh_view(view)?;
-        }
-        Ok((end - start + 1, imported))
-    }
     fn pndr_eligibility_context(&mut self, view: &mut VerifiedIncremental, nf: Id) -> Result<()> {
         self.pndr_context(view)?;
         if self.store.lock_data(&nf)?.is_some()
