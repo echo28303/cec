@@ -4149,17 +4149,21 @@ impl PndrOwnerServices {
             })? {
                 continue;
             }
-            let opened =
-                pndr_envelope::open(&self.envelope, &grant, frame, Duration::from_secs(30))
-                    .map_err(|error| {
-                        eprintln!(
-                            "PNDR_OWNER_DISCOVERY stage=ENVELOPE_OPEN kind={:?} exit_code={:?} signal={:?}",
-                            error.kind(),
-                            error.exit_code(),
-                            error.signal(),
-                        );
-                        WalletError::Artifact
-                    })?;
+            let opened = pndr_envelope::open(
+                &self.envelope,
+                &grant,
+                frame,
+                Duration::from_secs(30),
+            )
+            .map_err(|error| {
+                eprintln!(
+                    "PNDR_OWNER_DISCOVERY stage=ENVELOPE_OPEN kind={:?} exit_code={:?} signal={:?}",
+                    error.kind(),
+                    error.exit_code(),
+                    error.signal(),
+                );
+                WalletError::Artifact
+            })?;
             let payload = opened.payload().map_err(|_| WalletError::Artifact)?;
             if payload.association.generation != context.generation() {
                 return Err(WalletError::Artifact);
