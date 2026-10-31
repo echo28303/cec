@@ -392,11 +392,12 @@ impl WalletStore {
         }
         // Native ownership, note identity and association were revalidated
         // above. An identical unspent import needs no new private head or remote
-        // publication. Revisiting a completed prefix must not rewind its
-        // cursor; changed spent/history data and new progress still commit.
+        // publication. Revisiting a completed prefix or a fully imported set
+        // must not move its cursor. A new/unfinished delivery still needs cursor
+        // advancement; changed spent/history data still commit.
         if state.disposition == ImportDisposition::Imported
             && *old == state
-            && sequence <= progress.reconciled
+            && (sequence <= progress.reconciled || progress.completed == progress.delivered)
             && batch.retained.is_empty()
             && batch.current.is_empty()
             && batch.removed.is_empty()
@@ -450,7 +451,9 @@ impl WalletStore {
                 .map_err(|_| WalletError::History)?;
             let mut imports = Vec::new();
             let mut notes = std::collections::BTreeSet::new();
-            for sequence in 1..=progress.reconciled {
+            // Reconciliation records the last visited sequence, not a completed
+            // prefix. A later retained delivery can already be imported.
+            for sequence in 1..=progress.delivered {
                 scanned += 1;
                 stage = "DELIVERY_STATE";
                 let state = self.pndr_delivery_state(sequence)?;
