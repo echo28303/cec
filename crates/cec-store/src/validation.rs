@@ -85,8 +85,8 @@ impl Validated {
                 if p.kind() != PaymentKind::Ordinary {
                     return Err(StoreError::Configuration);
                 }
-                let rc = Certificate::decode(rc, ledger.descriptor().roster())?
-                    .verify(&ledger.context(), ledger.descriptor().roster())?;
+                let roster = crate::writer::certificate_roster(ledger, rc)?;
+                let rc = Certificate::decode(rc, &roster)?.verify(&ledger.context(), &roster)?;
                 if rc.phase() != Phase::Reserve || rc.tx_id() != *p.tx_id() {
                     return Err(StoreError::Core(cec_core::Error::InvalidCertificate));
                 }
@@ -94,13 +94,7 @@ impl Validated {
                 v.reserve = Some(rc);
             }
             Event::Receipt(raw) => {
-                let receipt = Receipt::decode_selected(
-                    raw,
-                    &ledger.context(),
-                    ledger.descriptor().roster(),
-                    ledger.descriptor().limits().max_transaction_bytes,
-                    ledger.descriptor().receipt_profile(),
-                )?;
+                let receipt = crate::writer::decode_receipt(ledger, raw)?;
                 let payment = native(receipt.payment)?;
                 if receipt.is_recovery() != (payment.kind() == PaymentKind::Recovery)
                     || (receipt.is_recovery()
@@ -118,17 +112,28 @@ impl Validated {
                 time,
                 entries,
                 engine_block_hash,
+                native_input,
+                validator_update,
                 ..
             } => {
-                v.prepared = Some(ledger.prepare_with_context(
-                    crypto,
-                    cec_core::block_context::BlockContext {
-                        engine_hash: Some(*engine_block_hash),
-                        height: *height,
-                        time: *time,
-                    },
-                    entries,
-                )?)
+                let context = cec_core::block_context::BlockContext {
+                    engine_hash: Some(*engine_block_hash),
+                    height: *height,
+                    time: *time,
+                };
+                let prepared = match native_input {
+                    Some(input) => {
+                        ledger.prepare_with_native_context(crypto, context, entries, input)?
+                    }
+                    None => ledger.prepare_with_context(crypto, context, entries)?,
+                };
+                if (ledger.staking().is_some() && !prepared.native_authenticated())
+                    || prepared.native_block_input()?.as_ref() != native_input.as_ref()
+                    || prepared.validator_update() != *validator_update
+                {
+                    return Err(StoreError::Integrity);
+                }
+                v.prepared = Some(prepared);
             }
             _ => return Err(StoreError::Integrity),
         }

@@ -2,9 +2,9 @@
 //! server heights and cached bytes are DATA; only the pinned native observer
 //! and common CEC evaluator can authorize a completed replay.
 use cec_api::{
-    Code, Request,
+    Code, MAX_NATIVE_VALIDATORS, Request,
     checkpoints::{MAX_BLOCK, MAX_BODY as MAX_HTTP, MAX_COMMIT, Page},
-    http::post_checkpoints_blocking,
+    http::{post_blocking, post_checkpoints_blocking},
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -800,6 +800,294 @@ fn s23_snapshot_data_with_reconnect_wait(
     Ok(target)
 }
 
+// These fields select additional public DATA, not a validator authority. Opaque
+// non-native transport fixtures remain opaque; the native verifier rejects any
+// missing/malformed native header before completing replay.
+fn required_native_validators(block: &[u8], height: u64) -> Result<Option<u64>, HistoryError> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(block) else {
+        return Ok(None);
+    };
+    if !value["error"].is_null() {
+        return Err(HistoryError::Evidence);
+    }
+    // The maintained native source accepts both a bare Comet ResultBlock and
+    // its JSON-RPC envelope. This is the same DATA format distinction as the
+    // pinned helper, not a second history or checkpoint parser.
+    let result = value.get("result").unwrap_or(&value);
+    let Some(header) = result.pointer("/block/header") else {
+        return Ok(None);
+    };
+    if header["height"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        != Some(height)
+    {
+        return Err(HistoryError::Evidence);
+    }
+    let hash = |name| -> Result<[u8; 32], HistoryError> {
+        let encoded = header[name].as_str().ok_or(HistoryError::Evidence)?;
+        let mut hash = [0; 32];
+        hex::decode_to_slice(encoded, &mut hash).map_err(|_| HistoryError::Evidence)?;
+        Ok(hash)
+    };
+    if hash("validators_hash")? == hash("next_validators_hash")? {
+        Ok(None)
+    } else {
+        Ok(Some(height.checked_add(1).ok_or(HistoryError::Counter)?))
+    }
+}
+
+fn checked_validator_data(bytes: &[u8], height: u64) -> Result<(), HistoryError> {
+    if bytes.is_empty() || bytes.len() > MAX_NATIVE_VALIDATORS {
+        return Err(HistoryError::Evidence);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| HistoryError::Evidence)?;
+    let result = value.get("result").unwrap_or(&value);
+    if !value["error"].is_null()
+        || result["block_height"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            != Some(height)
+        || result["count"].as_str() != Some("1")
+        || result["total"].as_str() != Some("1")
+        || result["validators"].as_array().is_none_or(|v| v.len() != 1)
+    {
+        return Err(HistoryError::Evidence);
+    }
+    // The pinned observer owns exact original-key/address, bounded positive
+    // power, signed header hash and commit checks. Rust replay independently
+    // compares the result with committed staking current/next powers.
+    Ok(())
+}
+
+fn retained_cache(cache: &Path, name: &str, bound: usize) -> Result<Option<Vec<u8>>, HistoryError> {
+    let path = cache.join(name);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(HistoryError::Io),
+        Ok(_) => crate::secret_store::read_private(&path, bound)
+            .map(Some)
+            .map_err(|_| HistoryError::Evidence),
+    }
+}
+
+/// Only the native RPC's unsigned terminal-commit metadata may advance here.
+/// The exact retained transcript remains the input to native/CEC replay; this
+/// comparison grants no validity, finality, writer or provider authority.
+fn retained_commit_metadata_transition(retained: &[u8], fresh: &[u8]) -> bool {
+    use cec_core::cj;
+    use serde_json::Value;
+
+    fn block_id(value: &Value) -> Option<()> {
+        let id = cj::exact_fields(value, &["hash", "parts"]).ok()?;
+        let parts = cj::exact_fields(&id["parts"], &["total", "hash"]).ok()?;
+        if !id["hash"].is_string()
+            || parts["total"].as_u64().is_none()
+            || !parts["hash"].is_string()
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    fn complete(value: &Value, canonical: bool) -> Option<()> {
+        let root = cj::exact_fields(value, &["jsonrpc", "id", "result"]).ok()?;
+        // Engine::raw fixes this request identity; no ID normalization or
+        // alternate envelope is admitted by this one metadata exception.
+        if root["jsonrpc"] != "2.0" || root["id"].as_u64() != Some(1) {
+            return None;
+        }
+        let result = cj::exact_fields(&root["result"], &["signed_header", "canonical"]).ok()?;
+        if result["canonical"].as_bool() != Some(canonical) {
+            return None;
+        }
+        let signed = cj::exact_fields(&result["signed_header"], &["header", "commit"]).ok()?;
+        let header = cj::exact_fields(
+            &signed["header"],
+            &[
+                "version",
+                "chain_id",
+                "height",
+                "time",
+                "last_block_id",
+                "last_commit_hash",
+                "data_hash",
+                "validators_hash",
+                "next_validators_hash",
+                "consensus_hash",
+                "app_hash",
+                "last_results_hash",
+                "evidence_hash",
+                "proposer_address",
+            ],
+        )
+        .ok()?;
+        let commit = cj::exact_fields(
+            &signed["commit"],
+            &["height", "round", "block_id", "signatures"],
+        )
+        .ok()?;
+        // The frozen I5 RPC omits the zero application version. Keep this
+        // metadata exception on that actual carrier shape.
+        let version = cj::exact_fields(&header["version"], &["block"]).ok()?;
+        if version.values().any(|value| !value.is_string())
+            || header.iter().any(|(name, value)| {
+                !matches!(name.as_str(), "version" | "last_block_id") && !value.is_string()
+            })
+            || header["height"].as_str().is_none_or(str::is_empty)
+            || header["height"] != commit["height"]
+            || commit["round"].as_u64().is_none()
+        {
+            return None;
+        }
+        block_id(&header["last_block_id"])?;
+        block_id(&commit["block_id"])?;
+        let signatures = commit["signatures"].as_array()?;
+        if signatures.is_empty() {
+            return None;
+        }
+        for signature in signatures {
+            let fields = cj::exact_fields(
+                signature,
+                &[
+                    "block_id_flag",
+                    "validator_address",
+                    "timestamp",
+                    "signature",
+                ],
+            )
+            .ok()?;
+            if fields["block_id_flag"].as_u64().is_none()
+                || !fields["validator_address"].is_string()
+                || !fields["timestamp"].is_string()
+                || !(fields["signature"].is_string() || fields["signature"].is_null())
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    let (Ok(mut retained), Ok(fresh)) = (
+        cj::parse_unique(retained, MAX_COMMIT),
+        cj::parse_unique(fresh, MAX_COMMIT),
+    ) else {
+        return false;
+    };
+    if complete(&retained, false).is_none() || complete(&fresh, true).is_none() {
+        return false;
+    }
+    retained["result"]["canonical"] = Value::Bool(true);
+    retained == fresh
+}
+
+fn preserve_cached_pair(
+    cache: &Path,
+    height: u64,
+    block: &[u8],
+    commit: &[u8],
+    work: &mut HistoryWork,
+    budget: Option<&cec_ledger::page_store::PublicationBudget>,
+) -> Result<(), HistoryError> {
+    let names = [
+        format!("block-{height}.json"),
+        format!("commit-{height}.json"),
+    ];
+    let old = [
+        retained_cache(cache, &names[0], MAX_BLOCK)?,
+        retained_cache(cache, &names[1], MAX_COMMIT)?,
+    ];
+    if old[0].as_deref().is_some_and(|bytes| bytes != block) {
+        return Err(HistoryError::Evidence);
+    }
+    if let Some(retained) = old[1].as_deref() {
+        if retained != commit
+            && (old[0].is_none() || !retained_commit_metadata_transition(retained, commit))
+        {
+            return Err(HistoryError::Evidence);
+        }
+    }
+    if old.iter().all(Option::is_none) {
+        if let Some(budget) = budget {
+            return publish_pair(
+                cache,
+                (&names[0], block),
+                (&names[1], commit),
+                work,
+                budget,
+                height,
+            );
+        }
+    }
+    for ((retained, name), bytes) in old.iter().zip(&names).zip([block, commit]) {
+        if retained.is_none() {
+            publish(cache, name, bytes, work, budget, height)?;
+        }
+    }
+    Ok(())
+}
+
+fn complete_native_validators(
+    config: &HistoryConfig,
+    block: &[u8],
+    block_height: u64,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    work: &mut HistoryWork,
+    budget: Option<&cec_ledger::page_store::PublicationBudget>,
+) -> Result<(), HistoryError> {
+    let Some(height) = required_native_validators(block, block_height)? else {
+        return Ok(());
+    };
+    let name = format!("validators-{height}.json");
+    if let Some(bytes) = retained_cache(&config.cache, &name, MAX_NATIVE_VALIDATORS)? {
+        return checked_validator_data(&bytes, height);
+    }
+    if config.private_network.is_some() {
+        return Err(HistoryError::ApiRefused);
+    }
+    let mut retry = false;
+    let bytes = loop {
+        control(cancel, deadline)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(HistoryError::Deadline)?;
+        if retry {
+            add(&mut work.busy_read_retries, 1)?;
+        }
+        add(&mut work.requests_attempted, 1)?;
+        let response = post_blocking(
+            config.address,
+            &Request::GetNativeValidators { height },
+            MAX_NATIVE_VALIDATORS,
+            remaining.min(config.request_timeout),
+        )
+        .map_err(|code| record_transport_failure(code, deadline, Instant::now(), work))?;
+        control(cancel, deadline)?;
+        let code = match response.into_result() {
+            Ok(value) => {
+                let bytes = serde_json::to_vec(&value).map_err(|_| HistoryError::Evidence)?;
+                checked_validator_data(&bytes, height)?;
+                break bytes;
+            }
+            Err(code) => code,
+        };
+        work.last_api_error_code = Some(code as u16);
+        if code != Code::Busy {
+            return Err(HistoryError::ApiRefused);
+        }
+        add(&mut work.api_busy_responses, 1)?;
+        retry = true;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(HistoryError::Deadline)?;
+        std::thread::sleep(remaining.min(BUSY_READ_BACKOFF));
+    };
+    control(cancel, deadline)?;
+    publish(&config.cache, &name, &bytes, work, budget, height)
+}
+
 pub(crate) fn download_suffix_budgeted(
     config: &HistoryConfig,
     after: u64,
@@ -854,34 +1142,25 @@ pub(crate) fn download_suffix_budgeted(
             add(&mut work.block_bytes_downloaded, block.len() as u64)?;
             add(&mut work.commit_bytes_downloaded, commit.len() as u64)?;
             control(&cancel, deadline)?;
-            if let Some(budget) = budget.as_ref() {
-                publish_pair(
-                    &config.cache,
-                    (&format!("block-{next}.json"), &block),
-                    (&format!("commit-{next}.json"), &commit),
-                    &mut work,
-                    budget,
-                    next,
-                )?;
-            } else {
-                // Ordinary unbound publication retains its original behavior.
-                publish(
-                    &config.cache,
-                    &format!("block-{next}.json"),
-                    &block,
-                    &mut work,
-                    None,
-                    next,
-                )?;
-                publish(
-                    &config.cache,
-                    &format!("commit-{next}.json"),
-                    &commit,
-                    &mut work,
-                    None,
-                    next,
-                )?;
-            }
+            preserve_cached_pair(
+                &config.cache,
+                next,
+                block,
+                commit,
+                &mut work,
+                budget.as_ref(),
+            )?;
+            // This also backfills a missing export when this suffix's matching
+            // block/commit pair was already retained by an interrupted read.
+            complete_native_validators(
+                config,
+                block,
+                next,
+                &cancel,
+                deadline,
+                &mut work,
+                budget.as_ref(),
+            )?;
             control(&cancel, deadline)?;
             if next == end {
                 return Ok((end, observed_tip, owner));
@@ -905,6 +1184,528 @@ pub(crate) fn download_suffix_budgeted(
 mod inner_limit_tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    fn retained_commit_value(canonical: bool) -> serde_json::Value {
+        // Shape-only carrier fixture. Native signature/history authentication
+        // remains with the unchanged pinned verifier and CEC replay.
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
+            "canonical":canonical,"signed_header":{
+                "header":{
+                    "version":{"block":"11"},"chain_id":"component",
+                    "height":"540","time":"2026-10-28T00:00:00Z",
+                    "last_block_id":{"hash":"data","parts":{"total":1,"hash":"data"}},
+                    "last_commit_hash":"data","data_hash":"data","validators_hash":"data",
+                    "next_validators_hash":"data","consensus_hash":"data","app_hash":"data",
+                    "last_results_hash":"data","evidence_hash":"data","proposer_address":"data"
+                },
+                "commit":{"height":"540","round":0,
+                    "block_id":{"hash":"data","parts":{"total":1,"hash":"data"}},
+                    "signatures":[{"block_id_flag":2,"validator_address":"data",
+                        "timestamp":"2026-10-28T00:00:00Z","signature":"data"}]}
+            }
+        }})
+    }
+
+    #[test]
+    fn retained_commit_metadata_transition_requires_unique_exact_complete_envelopes() {
+        let retained = retained_commit_value(false);
+        let fresh = retained_commit_value(true);
+        let bytes = |value: &serde_json::Value| serde_json::to_vec(value).unwrap();
+        let old = bytes(&retained);
+        let new = bytes(&fresh);
+        assert!(retained_commit_metadata_transition(&old, &new));
+        assert!(!retained_commit_metadata_transition(&new, &old));
+        assert!(!retained_commit_metadata_transition(&old, &old));
+        assert!(!retained_commit_metadata_transition(&new, &new));
+        for (pointer, replacement) in [
+            ("/jsonrpc", serde_json::json!("1.0")),
+            ("/id", serde_json::json!(2)),
+            ("/id", serde_json::json!("1")),
+            ("/id", serde_json::Value::Null),
+            ("/result/canonical", serde_json::json!("true")),
+            ("/result/signed_header", serde_json::Value::Null),
+            ("/result/signed_header/header", serde_json::json!({})),
+            (
+                "/result/signed_header/header/height",
+                serde_json::json!("541"),
+            ),
+            (
+                "/result/signed_header/header/app_hash",
+                serde_json::json!("changed"),
+            ),
+            ("/result/signed_header/commit/round", serde_json::json!(1)),
+            (
+                "/result/signed_header/commit/signatures",
+                serde_json::json!([]),
+            ),
+            (
+                "/result/signed_header/commit/signatures/0/signature",
+                serde_json::json!("changed"),
+            ),
+        ] {
+            let mut changed = fresh.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            assert!(!retained_commit_metadata_transition(&old, &bytes(&changed)));
+        }
+        // Equal malformed/extended shapes cannot enter the exception merely
+        // because their canonical booleans happen to have the expected values.
+        for (container, field, extra) in [
+            ("", "error", true),
+            ("/result", "extra", true),
+            ("/result/signed_header", "extra", true),
+            ("", "jsonrpc", false),
+            ("", "id", false),
+            ("/result", "signed_header", false),
+            ("/result/signed_header", "header", false),
+            ("/result/signed_header/header", "height", false),
+            ("/result/signed_header/header/version", "block", false),
+            ("/result/signed_header/commit/block_id/parts", "hash", false),
+            ("/result/signed_header/commit", "signatures", false),
+        ] {
+            let mut before = retained.clone();
+            let mut after = fresh.clone();
+            for value in [&mut before, &mut after] {
+                let object = value
+                    .pointer_mut(container)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap();
+                if extra {
+                    object.insert(field.into(), serde_json::Value::Null);
+                } else {
+                    object.remove(field);
+                }
+            }
+            assert!(!retained_commit_metadata_transition(
+                &bytes(&before),
+                &bytes(&after)
+            ));
+        }
+        let old_text = String::from_utf8(old.clone()).unwrap();
+        let new_text = String::from_utf8(new.clone()).unwrap();
+        for (from, to) in [
+            ("\"id\":1", "\"id\":9,\"id\":1"),
+            ("\"id\":1", "\"id\":1,\"\\u0069d\":1"),
+            ("\"result\":", "\"result\":{},\"result\":"),
+            ("\"height\":\"540\"", "\"height\":\"1\",\"height\":\"540\""),
+        ] {
+            assert!(!retained_commit_metadata_transition(
+                old_text.replacen(from, to, 1).as_bytes(),
+                &new,
+            ));
+            assert!(!retained_commit_metadata_transition(
+                &old,
+                new_text.replacen(from, to, 1).as_bytes(),
+            ));
+        }
+        assert!(!retained_commit_metadata_transition(
+            old_text
+                .replacen(
+                    "\"canonical\":false",
+                    "\"canonical\":true,\"canonical\":false",
+                    1
+                )
+                .as_bytes(),
+            &new,
+        ));
+        assert!(!retained_commit_metadata_transition(
+            &old,
+            new_text
+                .replacen(
+                    "\"canonical\":true",
+                    "\"canonical\":false,\"canonical\":true",
+                    1
+                )
+                .as_bytes(),
+        ));
+        assert!(!retained_commit_metadata_transition(&old, b"{"));
+        assert!(!retained_commit_metadata_transition(
+            &old,
+            &vec![b' '; MAX_COMMIT + 1],
+        ));
+    }
+
+    #[test]
+    fn retained_commit_metadata_transition_preserves_complete_pair_bytes_inode_and_budget() {
+        let cache = pair_cache();
+        let block = b"exact retained block DATA";
+        let old = serde_json::to_vec(&retained_commit_value(false)).unwrap();
+        let new = serde_json::to_vec(&retained_commit_value(true)).unwrap();
+        s23_test_cached(&cache, 540, block, Some(&old));
+        let identity = ["block-540.json", "commit-540.json"].map(|name| {
+            let metadata = fs::symlink_metadata(cache.join(name)).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+        let budget: cec_ledger::page_store::PublicationBudget =
+            Arc::new(|_, _| panic!("retained pair must not reserve publication growth"));
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, block, &new, &mut work, Some(&budget)),
+            Ok(())
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, block, &old, &mut work, Some(&budget)),
+            Ok(())
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, b"changed", &new, &mut work, Some(&budget)),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, block, b"changed", &mut work, Some(&budget)),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(fs::read(cache.join("block-540.json")).unwrap(), block);
+        assert_eq!(fs::read(cache.join("commit-540.json")).unwrap(), old);
+        for (name, expected) in ["block-540.json", "commit-540.json"]
+            .into_iter()
+            .zip(identity)
+        {
+            let metadata = fs::symlink_metadata(cache.join(name)).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), expected);
+        }
+        assert_eq!(
+            (
+                work.files_written,
+                work.bytes_written,
+                work.file_sync_attempts,
+                work.directory_sync_attempts
+            ),
+            (0, 0, 0, 0)
+        );
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn retained_commit_metadata_transition_refuses_partial_pair_without_writing() {
+        let cache = pair_cache();
+        let old = serde_json::to_vec(&retained_commit_value(false)).unwrap();
+        let new = serde_json::to_vec(&retained_commit_value(true)).unwrap();
+        publish(
+            &cache,
+            "commit-540.json",
+            &old,
+            &mut HistoryWork::default(),
+            None,
+            540,
+        )
+        .unwrap();
+        let inode = fs::symlink_metadata(cache.join("commit-540.json"))
+            .unwrap()
+            .ino();
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            preserve_cached_pair(&cache, 540, b"block", &new, &mut work, None),
+            Err(HistoryError::Evidence)
+        );
+        assert!(!cache.join("block-540.json").exists());
+        assert_eq!(fs::read(cache.join("commit-540.json")).unwrap(), old);
+        assert_eq!(
+            fs::symlink_metadata(cache.join("commit-540.json"))
+                .unwrap()
+                .ino(),
+            inode
+        );
+        assert_eq!((work.files_written, work.bytes_written), (0, 0));
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    #[ignore = "one explicitly selected retained I5 H540 public-DATA preservation check; no replay"]
+    fn retained_commit_metadata_transition_actual_i5_h540_preserves_originals() {
+        use sha2::{Digest, Sha256};
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-01",
+        );
+        let paths = [
+            root.join("recovery/r/history-cache/block-540.json"),
+            root.join("recovery/r/history-cache/commit-540.json"),
+            root.join("history/commit-540.json"),
+        ];
+        let expected = [
+            (
+                1809,
+                "0506bc042fe8fb4ff37cc5225fc21e43c218b579dc5862973638be0e54223d64",
+            ),
+            (
+                1604,
+                "8ec1756aa8631efea02aaeb3aadb5cd976dfbc35eb4fb10c0ed9e97baa9167b4",
+            ),
+            (
+                1603,
+                "47a3040d6a84f842205eaf0afc42ddd543b71ac257e606b4428aea2be0887528",
+            ),
+        ];
+        let bytes = paths.each_ref().map(|path| {
+            crate::secret_store::read_private(path, MAX_COMMIT)
+                .unwrap_or_else(|_| panic!("I5_H540_PRIVATE_INPUT"))
+        });
+        let identities = paths.each_ref().map(|path| {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+        for (raw, (length, hash)) in bytes.iter().zip(expected) {
+            assert_eq!(raw.len(), length);
+            assert!(hex::encode(Sha256::digest(raw)) == hash);
+        }
+        assert!(retained_commit_metadata_transition(&bytes[1], &bytes[2]));
+        // Only this absent disposable scratch receives publication calls.
+        let scratch = pair_cache();
+        s23_test_cached(&scratch, 540, &bytes[0], Some(&bytes[1]));
+        let scratch_path = scratch.join("commit-540.json");
+        let scratch_inode = fs::symlink_metadata(&scratch_path).unwrap().ino();
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            preserve_cached_pair(&scratch, 540, &bytes[0], &bytes[2], &mut work, None),
+            Ok(())
+        );
+        assert_eq!(fs::read(&scratch_path).unwrap(), bytes[1]);
+        assert_eq!(
+            fs::symlink_metadata(&scratch_path).unwrap().ino(),
+            scratch_inode
+        );
+        assert_eq!((work.files_written, work.bytes_written), (0, 0));
+        for ((path, original), identity) in paths.iter().zip(&bytes).zip(identities) {
+            let after = crate::secret_store::read_private(path, MAX_COMMIT).unwrap();
+            assert!(after == *original);
+            let metadata = fs::symlink_metadata(path).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), identity);
+        }
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    fn native_validators_block(height: u64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"result":{"block":{"header":{
+            "height": height.to_string(), "validators_hash": "11".repeat(32),
+            "next_validators_hash": "22".repeat(32)
+        }}}}))
+        .unwrap()
+    }
+    fn native_validators_value(height: u64) -> serde_json::Value {
+        // Structural carrier DATA only; the genuine archive case owns native
+        // signature, header-set hash and expected staking-power evidence.
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
+            "block_height":height.to_string(), "count":"1", "total":"1",
+            "validators":[{"pub_key":{"type":"tendermint/PubKeyEd25519","value":"data"},
+                "address":"data", "voting_power":"1", "proposer_priority":"0"}]
+        }})
+    }
+
+    #[test]
+    fn native_validators_requires_exact_transition_height_and_complete_data() {
+        let block = native_validators_block(241);
+        assert_eq!(required_native_validators(&block, 241), Ok(Some(242)));
+        let bare_block: serde_json::Value = serde_json::from_slice(&block).unwrap();
+        assert_eq!(
+            required_native_validators(&serde_json::to_vec(&bare_block["result"]).unwrap(), 241),
+            Ok(Some(242))
+        );
+        assert_eq!(
+            required_native_validators(&block, 240),
+            Err(HistoryError::Evidence)
+        );
+        let mut unchanged: serde_json::Value = serde_json::from_slice(&block).unwrap();
+        unchanged["result"]["block"]["header"]["next_validators_hash"] = "11".repeat(32).into();
+        assert_eq!(
+            required_native_validators(&serde_json::to_vec(&unchanged).unwrap(), 241),
+            Ok(None)
+        );
+        let good = native_validators_value(242);
+        assert!(checked_validator_data(&serde_json::to_vec(&good).unwrap(), 242).is_ok());
+        assert!(checked_validator_data(&serde_json::to_vec(&good["result"]).unwrap(), 242).is_ok());
+        assert_eq!(
+            checked_validator_data(&serde_json::to_vec(&good).unwrap(), 243),
+            Err(HistoryError::Evidence)
+        );
+        for field in ["count", "total", "block_height"] {
+            let mut changed = good.clone();
+            changed["result"][field] = "2".into();
+            assert_eq!(
+                checked_validator_data(&serde_json::to_vec(&changed).unwrap(), 242),
+                Err(HistoryError::Evidence)
+            );
+        }
+        let mut truncated = good;
+        truncated["result"]["validators"] = serde_json::json!([]);
+        assert_eq!(
+            checked_validator_data(&serde_json::to_vec(&truncated).unwrap(), 242),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(
+            checked_validator_data(&vec![b' '; MAX_NATIVE_VALIDATORS + 1], 242),
+            Err(HistoryError::Evidence)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "local-fault-tests")]
+    fn native_validators_backfills_retained_pair_under_existing_publication_budget() {
+        use cec_api::http::{ServerResponse, serve_blocking_for_local_fault};
+        use std::sync::atomic::AtomicUsize;
+        let cache = pair_cache();
+        let block = native_validators_block(1);
+        let commit = b"{}";
+        s23_test_cached(&cache, 1, &block, Some(commit));
+        let original = ["block-1.json", "commit-1.json"].map(|name| {
+            let metadata = fs::metadata(cache.join(name)).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let server = serve_blocking_for_local_fault(
+            "127.0.0.1:0".parse().unwrap(),
+            4096,
+            1,
+            move |request, _| {
+                let block = block.clone();
+                let seen = seen.clone();
+                async move {
+                    match request {
+                        Request::StreamCheckpoints {
+                            from_height: 1,
+                            limit: 1,
+                        } => {
+                            let mut page = s23_test_page(1, 1, 1);
+                            page.checkpoints[0].block = block.into();
+                            ServerResponse::Checkpoints {
+                                operation: cec_api::checkpoints::Operation::Stream {
+                                    from_height: 1,
+                                    limit: 1,
+                                },
+                                result: Ok(page),
+                            }
+                        }
+                        Request::GetNativeValidators { height: 2 } => {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            ServerResponse::Json(cec_api::Response::success(
+                                native_validators_value(2),
+                            ))
+                        }
+                        _ => ServerResponse::Json(cec_api::Response::error(Code::Malformed)),
+                    }
+                }
+            },
+        )
+        .unwrap();
+        let config = s23_test_config(server.address(), &cache);
+        let refuse: cec_ledger::page_store::PublicationBudget = Arc::new(|_, growth| {
+            assert_eq!(
+                (growth.files, growth.retained_files, growth.height),
+                (1, 1, Some(2))
+            );
+            Err(())
+        });
+        let failure = download_suffix_budgeted(
+            &config,
+            0,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(5),
+            Some(refuse),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure.error, HistoryError::Evidence);
+        assert_eq!(failure.work.files_written, 0);
+        assert!(!cache.join("validators-2.json").exists());
+        let result = download_suffix(
+            &config,
+            0,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (result.work.files_written, result.work.requests_attempted),
+            (1, 2)
+        );
+        drop(result);
+        for (name, identity) in ["block-1.json", "commit-1.json"].into_iter().zip(original) {
+            let metadata = fs::metadata(cache.join(name)).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), identity);
+        }
+        let result = download_suffix(
+            &config,
+            0,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (result.work.files_written, result.work.requests_attempted),
+            (0, 1)
+        );
+        drop(result);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(server);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn native_validators_retains_corrupt_cache_and_obeys_deadline() {
+        let cache = pair_cache();
+        let config = s23_test_config("127.0.0.1:1".parse().unwrap(), &cache);
+        let block = native_validators_block(1);
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            complete_native_validators(
+                &config,
+                &block,
+                1,
+                &AtomicBool::new(false),
+                Instant::now(),
+                &mut work,
+                None
+            ),
+            Err(HistoryError::Deadline)
+        );
+        assert_eq!(work.requests_attempted, 0);
+        publish(
+            &cache,
+            "validators-2.json",
+            b"retained corrupt data",
+            &mut work,
+            None,
+            2,
+        )
+        .unwrap();
+        let before = fs::metadata(cache.join("validators-2.json")).unwrap().ino();
+        assert_eq!(
+            complete_native_validators(
+                &config,
+                &block,
+                1,
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(1),
+                &mut work,
+                None
+            ),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(work.requests_attempted, 0);
+        assert_eq!(
+            fs::metadata(cache.join("validators-2.json")).unwrap().ino(),
+            before
+        );
+        assert_eq!(
+            fs::read(cache.join("validators-2.json")).unwrap(),
+            b"retained corrupt data"
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 1, b"new", b"commit", &mut work, None),
+            Ok(())
+        );
+        assert_eq!(
+            preserve_cached_pair(&cache, 1, b"different", b"commit", &mut work, None),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(fs::read(cache.join("block-1.json")).unwrap(), b"new");
+        fs::remove_dir_all(cache).unwrap();
+    }
 
     fn s23_test_page(first: u64, count: u64, tip: u64) -> Page {
         // Shape-only DATA for bounded transport tests, never signed-history evidence.

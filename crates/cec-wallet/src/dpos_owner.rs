@@ -1,0 +1,612 @@
+//! The current owner wallet's bounded local claim path. All economic plans come
+//! from its authenticated selected native replay, never caller-supplied results.
+use crate::{
+    CurrentWallet, Id, Result, WalletError,
+    wallet_store::{NamNoteData, dpos_owner_store::PlanData, pndr_import::ImportAssociation},
+};
+use cec_nam::{
+    dpos::{self, Action, Units, Witness},
+    note::{self, FieldBytes, Opening},
+    operation::{Body, Candidate, Kind},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+pub const RUN_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Adopt { entitlement: String },
+    Split { claim: String, units: u64 },
+    Request { claim: String, units: u64 },
+    Realize { claim: String },
+    Close { claim: String },
+    Redeem { claim: String },
+    Merge { left: String, right: String },
+    Prove { plan: String },
+    Check { plan: String },
+    Submit { plan: String },
+    Confirm { plan: String },
+    Sync { height: u64 },
+    Status,
+}
+#[derive(Serialize)]
+pub struct PlanSummary {
+    pub plan: String,
+    pub action: u8,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub payout_atoms: u64,
+}
+fn id(value: &str) -> Result<Id> {
+    cec_api::id(value).map_err(|_| WalletError::Artifact)
+}
+fn checked<T>(result: std::result::Result<T, dpos::Reject>) -> Result<T> {
+    result.map_err(|_| WalletError::History)
+}
+fn summary(plan: &PlanData) -> Result<PlanSummary> {
+    let s = plan.public()?;
+    Ok(PlanSummary {
+        plan: hex::encode(plan.id),
+        action: s.action as u8,
+        inputs: s
+            .nullifiers
+            .iter()
+            .map(|n| hex::encode(n.bytes()))
+            .collect(),
+        outputs: s
+            .outputs
+            .iter()
+            .map(|(c, _)| hex::encode(c.bytes()))
+            .collect(),
+        payout_atoms: s.payout_atoms,
+    })
+}
+fn check_admitted_history(
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    replayed: &cec_ledger::descriptor::NetworkDescriptor,
+    context: cec_core::wire::Context,
+    genesis_hash: Id,
+) -> Result<()> {
+    // Public replay reconstructs canonical descriptor data without carrying
+    // transient local authority. Only the independently admitted original
+    // genesis can authorize this owner; the replay must bind that same context.
+    let admitted = genesis.ledger().descriptor();
+    let raw: Value = serde_json::from_slice(admitted.bytes()).map_err(|_| WalletError::Artifact)?;
+    if raw.get("schema_version").and_then(Value::as_str) != Some("cec-network-dpos-i5-local-v1")
+        || !admitted.dpos_enabled()
+        || !admitted.network_admission_allowed()
+        || replayed.bytes() != admitted.bytes()
+        || context != genesis.ledger().context()
+        || genesis_hash != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+impl CurrentWallet {
+    fn dpos_gate(&mut self) -> Result<()> {
+        let root = std::path::Path::new(RUN_ROOT)
+            .canonicalize()
+            .map_err(|_| WalletError::Network)?;
+        let wallet = self
+            .config
+            .wallet_dir
+            .canonicalize()
+            .map_err(|_| WalletError::Network)?;
+        if wallet == root || !wallet.starts_with(&root) {
+            return Err(WalletError::Network);
+        }
+        check_admitted_history(
+            &self.genesis,
+            self.view.network_descriptor(),
+            self.view.context(),
+            self.view.genesis_hash(),
+        )?;
+        self.wallet
+            .store
+            .check_joint_selection(self.view.selection_hash())?;
+        self.wallet.store.check_native_writable()?;
+        let head = self.wallet.store.joint_head()?;
+        if !head.requires_publication_archive()
+            || head.publication_capacity() != cec_core::pndr_publication::Capacity::DposI5LocalV1
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.wallet.store.audit_dpos_owner()
+    }
+    pub fn dpos_command(&mut self, command: Command) -> Result<Value> {
+        self.dpos_gate()?;
+        match command {
+            Command::Status => self.dpos_status(),
+            Command::Sync { height } => {
+                if height < self.view.height() {
+                    return Err(WalletError::History);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+                let config = crate::runtime_history::HistoryConfig {
+                    address: self.config.api_address,
+                    private_network: None,
+                    cache: self.config.history_cache.clone(),
+                    request_timeout: std::time::Duration::from_secs(30),
+                };
+                while self.view.height() < height {
+                    let after = self.view.height();
+                    // The restored owner has its own protected prefix. Fetch
+                    // only new DATA into that cache; never borrow controller
+                    // history or replace its original evidence transcript.
+                    let downloaded = crate::runtime_history::download_suffix_budgeted(
+                        &config,
+                        after,
+                        (height - after).min(crate::runtime_history::MAX_TURN),
+                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        deadline,
+                        None,
+                    )
+                    .map_err(|_| WalletError::History)?;
+                    if downloaded.target_height <= after || downloaded.target_height > height {
+                        return Err(WalletError::History);
+                    }
+                    // Keep the downloader's cache lease until the unchanged
+                    // native verifier and sole wallet select this exact suffix.
+                    self.advance_to_until(
+                        &cec_crypto::NativeCrypto::new(),
+                        downloaded.target_height,
+                        None,
+                        deadline,
+                    )?;
+                    drop(downloaded);
+                }
+                Ok(json!({"height":self.view.height()}))
+            }
+            Command::Prove { plan } => {
+                let tx = self.dpos_prove(id(&plan)?)?;
+                Ok(json!({"plan":plan,"transaction":hex::encode(tx)}))
+            }
+            Command::Check { plan } => {
+                let (tx, bytes) = self.dpos_checked_candidate(id(&plan)?)?;
+                Ok(json!({"plan":plan,"transaction":hex::encode(tx),
+                    "candidate_sha256":hex::encode(Sha256::digest(&bytes)),
+                    "height":self.view.height(),"eligible":true}))
+            }
+            Command::Submit { plan } => self.dpos_submit(id(&plan)?),
+            Command::Confirm { plan } => self.dpos_confirm(id(&plan)?),
+            action => Ok(serde_json::to_value(self.dpos_prepare(action)?)
+                .map_err(|_| WalletError::Artifact)?),
+        }
+    }
+    fn dpos_status(&mut self) -> Result<Value> {
+        let secret = self.wallet.nam_secret()?;
+        let mut claims = Vec::new();
+        for row in self.wallet.store.dpos_claims()? {
+            let c = row.opening()?;
+            let cm = checked(c.commitment(row.binding, row.profile))?;
+            let nf = checked(c.nullifier(row.binding, row.profile, secret.field()))?;
+            claims.push(json!({"claim":hex::encode(cm.bytes()),"class":c.metadata.class as u8,"units":c.metadata.units.get(),"locked":self.wallet.store.dpos_claim_locked(&nf.bytes())?}));
+        }
+        let mut plans = Vec::new();
+        for plan in self.wallet.store.dpos_plans()? {
+            let status = self.wallet.store.dpos_status(&plan.id)?;
+            plans.push(json!({"plan":hex::encode(plan.id),"tx":status.tx.map(hex::encode),"confirmed":status.confirmed}));
+        }
+        Ok(
+            json!({"schema":"cec-dpos-owner-status-v1","height":self.view.height(),"claims":claims,"plans":plans}),
+        )
+    }
+    fn dpos_prepare(&mut self, command: Command) -> Result<PlanSummary> {
+        let state = self
+            .view
+            .staking()
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::Network)?;
+        let secret = self.wallet.nam_secret()?;
+        let context = self.view.network_descriptor().nam_context().identity();
+        let witness = match command {
+            Command::Adopt { entitlement } => {
+                let entitlement = id(&entitlement)?;
+                checked(Witness::adoption(
+                    state.binding(),
+                    state.checkpoint(),
+                    entitlement,
+                    secret.field(),
+                    checked(state.initial_metadata(entitlement))?,
+                    context,
+                    FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
+                ))?
+            }
+            command => {
+                let (ids, action) = match &command {
+                    Command::Split { claim, .. } => (vec![id(claim)?], Action::Split),
+                    Command::Request { claim, .. } => (vec![id(claim)?], Action::RequestExit),
+                    Command::Realize { claim } => (vec![id(claim)?], Action::RealizeExit),
+                    Command::Close { claim } => (vec![id(claim)?], Action::Settle),
+                    Command::Redeem { claim } => (vec![id(claim)?], Action::Redeem),
+                    Command::Merge { left, right } => (vec![id(left)?, id(right)?], Action::Merge),
+                    _ => return Err(WalletError::Request),
+                };
+                let mut inputs = Vec::new();
+                for cm in ids {
+                    let row = self.wallet.store.dpos_claim(&cm)?;
+                    if row.binding != state.binding() || row.profile != dpos::Artifacts::profile() {
+                        return Err(WalletError::Network);
+                    }
+                    inputs.push(row.opening()?);
+                }
+                inputs.sort_by_key(|c| {
+                    c.nullifier(state.binding(), dpos::Artifacts::profile(), secret.field())
+                        .map(|n| n.bytes())
+                        .unwrap_or([0; 32])
+                });
+                let first = &inputs[0];
+                let (outputs, atoms) = match command {
+                    Command::Split { units, .. } => (
+                        checked(dpos::split_metadata(
+                            &first.metadata,
+                            checked(Units::new(units))?,
+                        ))?,
+                        0,
+                    ),
+                    Command::Request { units, .. } => {
+                        let nf = checked(first.nullifier(
+                            state.binding(),
+                            dpos::Artifacts::profile(),
+                            secret.field(),
+                        ))?;
+                        (
+                            checked(state.requested_metadata(
+                                &first.metadata,
+                                checked(Units::new(units))?,
+                                nf.bytes(),
+                            ))?,
+                            0,
+                        )
+                    }
+                    Command::Realize { .. } => {
+                        (vec![checked(state.realized_metadata(&first.metadata))?], 0)
+                    }
+                    Command::Close { .. } => {
+                        (vec![checked(state.closure_metadata(&first.metadata))?], 0)
+                    }
+                    Command::Redeem { .. } => {
+                        let (out, atoms) = checked(state.redeemed_metadata(&first.metadata))?;
+                        (vec![out], atoms)
+                    }
+                    Command::Merge { .. } => {
+                        let (out, atoms) =
+                            checked(state.merged_metadata(&first.metadata, &inputs[1].metadata))?;
+                        (vec![out], atoms)
+                    }
+                    _ => return Err(WalletError::Request),
+                };
+                let commitments = state.commitments();
+                let tree =
+                    cec_nam::proof::NoteTree::new(commitments).map_err(|_| WalletError::History)?;
+                let memberships = inputs
+                    .iter()
+                    .map(|claim| {
+                        let cm =
+                            checked(claim.commitment(state.binding(), dpos::Artifacts::profile()))?;
+                        let index = commitments
+                            .iter()
+                            .position(|c| *c == cm)
+                            .ok_or(WalletError::History)?;
+                        tree.membership(index as u32)
+                            .map_err(|_| WalletError::History)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let payout = if atoms > 0 {
+                    Some(
+                        Opening::new(note::NATIVE, atoms, self.wallet.nam_owner()?)
+                            .map_err(|_| WalletError::Note)?,
+                    )
+                } else {
+                    None
+                };
+                checked(Witness::continuation(
+                    state.binding(),
+                    state.checkpoint(),
+                    checked(state.root())?,
+                    &inputs,
+                    memberships,
+                    secret.field(),
+                    outputs,
+                    action,
+                    payout,
+                    context,
+                    FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
+                ))?
+            }
+        };
+        let plan = PlanData::from_witness(&witness, self.view.root())?;
+        self.wallet.store.dpos_reserve(&plan)?;
+        self.wallet.refresh_view(&mut self.view)?;
+        summary(&plan)
+    }
+    fn dpos_prove(&mut self, id: Id) -> Result<Id> {
+        let plan = self.wallet.store.dpos_plan(&id)?;
+        if let Some(candidate) = self.wallet.store.dpos_candidate(&id)? {
+            return Ok(candidate.id);
+        }
+        let witness = plan.witness(self.wallet.nam_secret()?)?;
+        let evidence = crate::run_proof_builder(None, || {
+            dpos::Artifacts::shared().and_then(|a| a.prove(&witness))
+        })
+        .map_err(|_| WalletError::Crypto)?;
+        let statement = &evidence.statement;
+        let candidate = Candidate {
+            body: Body {
+                context: self.view.network_descriptor().nam_context().clone(),
+                root: FieldBytes::new(plan.native_root).map_err(|_| WalletError::History)?,
+                nullifiers: statement.nullifiers.clone(),
+                outputs: statement.payout_commitment.into_iter().collect(),
+                fee: 0,
+                kind: Kind::DposClaim {
+                    statement: checked(statement.encode())?,
+                },
+            },
+            proof: evidence.proof,
+            signature: None,
+        };
+        cec_nam::proof::Verifier::new(
+            candidate.body.context.clone(),
+            self.view.network_descriptor().nam_artifacts(),
+        )
+        .map_err(|_| WalletError::Artifact)?
+        .verify(&candidate.encode().map_err(|_| WalletError::Artifact)?)
+        .map_err(|_| WalletError::Crypto)?;
+        self.wallet.store.dpos_retain_candidate(&plan, &candidate)?;
+        self.wallet.refresh_view(&mut self.view)?;
+        candidate.identity().map_err(|_| WalletError::Artifact)
+    }
+    fn dpos_checked_candidate(&mut self, id: Id) -> Result<(Id, Vec<u8>)> {
+        let plan = self.wallet.store.dpos_plan(&id)?;
+        let retained = self
+            .wallet
+            .store
+            .dpos_candidate(&id)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let bytes = cec_api::decode(&retained.bytes, cec_nam::operation::MAX_CANDIDATE)
+            .map_err(|_| WalletError::Artifact)?;
+        let candidate = Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
+        let statement = checked(plan.public()?.encode())?;
+        if candidate.identity().map_err(|_| WalletError::Artifact)? != retained.id
+            || candidate.body.root.bytes() != plan.native_root
+            || !matches!(&candidate.body.kind, Kind::DposClaim { statement: bytes } if *bytes == statement)
+            || self
+                .view
+                .validate_retained_payment(&bytes)
+                .map_err(|_| WalletError::History)?
+                != retained.id
+        {
+            return Err(WalletError::History);
+        }
+        Ok((retained.id, bytes))
+    }
+    fn dpos_submit(&mut self, id: Id) -> Result<Value> {
+        // Check and Submit both start behind dpos_gate's original admission,
+        // private plan/lock audit and current protected selection. Submit checks
+        // the same retained bytes again immediately before its existing guard.
+        let (tx, bytes) = self.dpos_checked_candidate(id)?;
+        let head = self.wallet.store.joint_head()?;
+        let authority = head
+            .publication_authority()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let selected = head.selection_hash().map_err(|_| WalletError::History)?;
+        let guard = || {
+            if authority
+                .verified_current_head()
+                .map_err(|_| cec_api::Code::Unavailable)?
+                != selected
+            {
+                return Err(cec_api::Code::Unavailable);
+            }
+            authority
+                .check_current(selected)
+                .map_err(|_| cec_api::Code::Unavailable)?;
+            Ok(())
+        };
+        let response = cec_api::http::post_blocking_guarded(
+            self.config.api_address,
+            &cec_api::Request::SubmitPayment {
+                payment_b64: cec_api::encode(&bytes),
+            },
+            64 * 1024 * 1024,
+            std::time::Duration::from_secs(90),
+            guard,
+        )
+        .map_err(|_| WalletError::History)?
+        .into_result()
+        .map_err(|_| WalletError::History)?;
+        Ok(
+            json!({"plan":hex::encode(id),"transaction":hex::encode(tx),
+                "candidate_sha256":hex::encode(Sha256::digest(&bytes)),"submission":response}),
+        )
+    }
+    fn dpos_confirm(&mut self, id: Id) -> Result<Value> {
+        let plan = self.wallet.store.dpos_plan(&id)?;
+        let retained = self
+            .wallet
+            .store
+            .dpos_candidate(&id)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let inclusion = self
+            .view
+            .applied(&retained.id)
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::History)?;
+        let witness = plan.witness(self.wallet.nam_secret()?)?;
+        let statement = &witness.statement;
+        let bytes = cec_api::decode(&retained.bytes, cec_nam::operation::MAX_CANDIDATE)
+            .map_err(|_| WalletError::Artifact)?;
+        let verified = cec_nam::proof::Verifier::new(
+            self.view.network_descriptor().nam_context().clone(),
+            self.view.network_descriptor().nam_artifacts(),
+        )
+        .map_err(|_| WalletError::Artifact)?
+        .verify(&bytes)
+        .map_err(|_| WalletError::Crypto)?;
+        if verified.identity() != retained.id
+            || verified
+                .dpos_claim()
+                .is_none_or(|c| c.statement() != statement)
+        {
+            return Err(WalletError::History);
+        }
+        let state = self
+            .view
+            .staking()
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::Network)?;
+        for (cm, _) in &statement.outputs {
+            if !state.commitments().contains(cm) {
+                return Err(WalletError::History);
+            }
+        }
+        let note = if let Some(opening) = witness.payout_opening() {
+            let mut found = None;
+            for index in 0..self.view.payment_count() {
+                let row = self.view.payment(index).map_err(|_| WalletError::History)?;
+                if row.tx == retained.id {
+                    found = Some(row);
+                    break;
+                }
+            }
+            let row = found.ok_or(WalletError::History)?;
+            let position = row.first_position;
+            if row.height != inclusion.0
+                || row.index != inclusion.1
+                || row.payment != bytes
+                || self
+                    .view
+                    .commitment(position)
+                    .map_err(|_| WalletError::History)?
+                    != opening.commitment().map_err(|_| WalletError::Note)?.bytes()
+            {
+                return Err(WalletError::History);
+            }
+            let nf = opening
+                .nullifier(self.wallet.nam_secret()?.field())
+                .map_err(|_| WalletError::Note)?
+                .bytes();
+            let note = NamNoteData {
+                origin: retained.id,
+                output_index: 0,
+                nullifier: nf,
+                commitment: opening.commitment().map_err(|_| WalletError::Note)?.bytes(),
+                opening: opening.encode().map_err(|_| WalletError::Note)?.to_vec(),
+                internal: true,
+                position,
+            };
+            let association = ImportAssociation {
+                network: self.view.context().network,
+                genesis: self.view.genesis_hash(),
+                profile: self.view.context().profile,
+                tid: retained.id,
+                output_index: 0,
+                commitment: note.commitment,
+                nullifier: nf,
+                position,
+                accepted_height: inclusion.0,
+                accepted_state: self
+                    .view
+                    .state_hash_at(inclusion.0)
+                    .map_err(|_| WalletError::History)?,
+            };
+            Some((note, association))
+        } else {
+            None
+        };
+        self.wallet.store.dpos_confirm_rows(
+            &plan,
+            retained.id,
+            inclusion,
+            note.as_ref().map(|(n, a)| (n, a)),
+        )?;
+        self.wallet.refresh_view(&mut self.view)?;
+        Ok(
+            json!({"plan":hex::encode(id),"transaction":hex::encode(retained.id),"height":inclusion.0,"payout_atoms":statement.payout_atoms,"payout_nullifier":note.as_ref().map(|(n,_)|hex::encode(n.nullifier))}),
+        )
+    }
+}
+
+/// Reproduce the actual original-context admission/replay distinction without
+/// opening a working wallet, provider, native engine or signing history.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+#[ignore = "requires original I5 owner configuration; read-only genesis inspection"]
+fn dpos_i5_reopened_history_requires_original_admission_and_exact_context() {
+    use cec_abci::{cli::NamProfileFiles, genesis::ApplicationGenesis};
+    use cec_ledger::descriptor::NetworkDescriptor;
+    let path = std::path::PathBuf::from(
+        std::env::var_os("CEC_DPOS_I5_OWNER_CONFIG").expect("I5_OWNER_CONFIG"),
+    );
+    let config: crate::pndr_owner_runtime::OwnerRuntimeConfig =
+        serde_json::from_slice(&crate::secret_store::read_private(&path, 128 * 1024).unwrap())
+            .unwrap();
+    let profile = NamProfileFiles::load(&config.profile_directory).unwrap();
+    let helper = config.history_helper.worker().unwrap();
+    let engine = id(&config.engine_genesis.sha256_hex).unwrap();
+    let configuration = id(&config.expected.config_hex).unwrap();
+    let crate::pndr_owner_runtime::ReleaseSettings::Local { authorization, .. } = config.release
+    else {
+        panic!("I5_ORIGINAL_LOCAL_PERMIT");
+    };
+    let permit = authorization.private_bytes(262144).unwrap();
+    let genesis = ApplicationGenesis::load_dpos_i5_local(
+        &helper.path,
+        &config.engine_genesis.path,
+        engine,
+        configuration,
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+    )
+    .unwrap();
+    let admitted = genesis.ledger().descriptor();
+    let replayed = NetworkDescriptor::parse_nam(
+        admitted.bytes(),
+        admitted.nam_genesis(),
+        admitted.nam_artifacts(),
+        genesis.initialization_trust().descriptor,
+    )
+    .unwrap();
+    assert!(admitted.network_admission_allowed());
+    assert!(!replayed.network_admission_allowed());
+    let context = genesis.ledger().context();
+    let original = genesis.ledger().genesis_hash();
+    assert!(check_admitted_history(&genesis, &replayed, context, original).is_ok());
+    let mut wrong_context = context;
+    wrong_context.config[0] ^= 1;
+    assert!(check_admitted_history(&genesis, &replayed, wrong_context, original).is_err());
+    let mut wrong_genesis = original;
+    wrong_genesis[0] ^= 1;
+    assert!(check_admitted_history(&genesis, &replayed, context, wrong_genesis).is_err());
+    let mut changed_value: Value = serde_json::from_slice(admitted.bytes()).unwrap();
+    let count = changed_value["consensus_limits"]["max_checkpoint_transactions"]
+        .as_u64()
+        .unwrap();
+    changed_value["consensus_limits"]["max_checkpoint_transactions"] =
+        json!(if count == 1 { 2 } else { 1 });
+    let changed_bytes = cec_core::cj::encode(&changed_value).unwrap();
+    let changed = NetworkDescriptor::parse_nam(
+        &changed_bytes,
+        admitted.nam_genesis(),
+        admitted.nam_artifacts(),
+        cec_ledger::descriptor_digest(&changed_bytes),
+    )
+    .unwrap();
+    assert!(check_admitted_history(&genesis, &changed, context, original).is_err());
+    // The same real genesis loaded only for inspection carries no local permit
+    // and cannot become owner authority merely because its bytes match.
+    let unadmitted = ApplicationGenesis::load_nam(
+        &helper.path,
+        &config.engine_genesis.path,
+        engine,
+        configuration,
+        profile.artifacts(),
+        profile.trust(),
+    )
+    .unwrap();
+    assert!(check_admitted_history(&unadmitted, &replayed, context, original).is_err());
+}

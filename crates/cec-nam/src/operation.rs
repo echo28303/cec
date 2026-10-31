@@ -38,6 +38,10 @@ impl Context {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Kind {
     Transfer,
+    /// Canonical maintained claim statement; proof bytes live in Candidate.proof.
+    DposClaim {
+        statement: Vec<u8>,
+    },
     FeeContribution {
         target: Id,
         exclusion: Id,
@@ -79,6 +83,7 @@ impl Kind {
             Self::Burn { .. } => 5,
             Self::Rotate { .. } => 6,
             Self::NativeReward { .. } => 7,
+            Self::DposClaim { .. } => 8,
         }
     }
     pub fn needs_signature(&self) -> bool {
@@ -128,6 +133,19 @@ impl Body {
             return Err(Reject::Shape);
         }
         match &self.kind {
+            Kind::DposClaim { statement } => {
+                let claim =
+                    crate::dpos::Statement::decode(statement).map_err(|_| Reject::Encoding)?;
+                if claim.nam_context != self.context.identity() || claim.native_root != self.root {
+                    return Err(Reject::Context);
+                }
+                if self.fee != 0
+                    || self.nullifiers != claim.nullifiers
+                    || self.outputs != claim.payout_commitment.into_iter().collect::<Vec<_>>()
+                {
+                    return Err(Reject::Shape);
+                }
+            }
             Kind::Transfer => {
                 if self.nullifiers.is_empty() || self.outputs.is_empty() {
                     return Err(Reject::Shape);
@@ -234,6 +252,7 @@ impl Body {
         out.extend(self.fee.to_le_bytes());
         match &self.kind {
             Kind::Transfer => {}
+            Kind::DposClaim { statement } => put_bytes(&mut out, statement)?,
             Kind::FeeContribution { target, exclusion } => {
                 out.extend(target);
                 out.extend(exclusion);
@@ -293,7 +312,7 @@ impl Body {
             return Err(Reject::Encoding);
         }
         let tag = r.byte()?;
-        if !(1..=7).contains(&tag) {
+        if !(1..=8).contains(&tag) {
             return Err(Reject::Encoding);
         }
         let context = Context::read(r)?;
@@ -346,6 +365,9 @@ impl Body {
             7 => Kind::NativeReward {
                 eligible_index: r.u64()?,
                 amount: r.u128()?,
+            },
+            8 => Kind::DposClaim {
+                statement: r.bytes(crate::dpos::MAX_STATEMENT_BYTES)?,
             },
             _ => unreachable!(),
         };
@@ -604,7 +626,7 @@ mod tests {
         let mut b = bytes.clone();
         b.push(0);
         assert!(Candidate::decode(&b).is_err());
-        for tag in [0, 8, 255] {
+        for tag in [0, 9, 255] {
             let mut b = bytes.clone();
             b[4] = tag;
             assert!(Candidate::decode(&b).is_err());
@@ -962,5 +984,102 @@ mod final_boundary_tests {
             nonce: 4,
         };
         assert!(changed.check_token_authority(&context, &r).is_err());
+    }
+}
+
+#[cfg(test)]
+mod dpos_wire_tests {
+    use super::*;
+    use crate::{
+        dpos::{self, Action, Class, Exposure, Metadata, Units},
+        genesis_partition::Role,
+    };
+    fn field(value: u8) -> FieldBytes {
+        let mut bytes = [0; 32];
+        bytes[0] = value;
+        FieldBytes::new(bytes).unwrap()
+    }
+    fn context() -> Context {
+        Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        }
+    }
+    fn metadata() -> Metadata {
+        Metadata {
+            pool: [1; 32],
+            role: Role::Delegation,
+            class: Class::Active,
+            units: Units::new(6).unwrap(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            exposures: vec![
+                Exposure::new([10; 32], Units::new(12).unwrap()),
+                Exposure::new([11; 32], Units::new(18).unwrap()),
+            ],
+        }
+    }
+    #[test]
+    fn dpos_statement_exact_projection_context_and_full_wire_bound() {
+        let context = context();
+        let statement = dpos::Statement {
+            nam_context: context.identity(),
+            native_root: field(12),
+            binding: [5; 32],
+            profile: [6; 32],
+            checkpoint: [7; 32],
+            action: Action::RequestExit,
+            entitlement: [0; 32],
+            genesis_owner: field(0),
+            root: field(8),
+            nullifiers: vec![field(9)],
+            inputs: vec![metadata()],
+            outputs: vec![(field(10), metadata()), (field(11), metadata())],
+            payout_atoms: 0,
+            payout_commitment: None,
+        };
+        let candidate = Candidate {
+            body: Body {
+                context,
+                root: field(12),
+                nullifiers: statement.nullifiers.clone(),
+                outputs: vec![],
+                fee: 0,
+                kind: Kind::DposClaim {
+                    statement: statement.encode().unwrap(),
+                },
+            },
+            proof: vec![1; MAX_PROOF],
+            signature: None,
+        };
+        let bytes = candidate.encode().unwrap();
+        assert!(bytes.len() <= MAX_CANDIDATE);
+        assert!(Candidate::decode(&bytes).unwrap() == candidate);
+        assert_eq!(candidate.body.outputs.len(), 0); // Claim commitments are not NAM leaves.
+        for change in 0..6 {
+            let mut bad = candidate.clone();
+            match change {
+                0 => bad.body.context.genesis[0] ^= 1,
+                1 => bad.body.fee = 1,
+                2 => bad.body.nullifiers.clear(),
+                3 => bad.body.outputs.push(field(20)),
+                4 => bad.body.root = field(21),
+                _ => bad.signature = Some([0; 64]),
+            }
+            assert!(bad.encode().is_err());
+        }
+        let mut bad = bytes;
+        bad.push(0);
+        assert!(Candidate::decode(&bad).is_err());
+        let mut oversized = statement.encode().unwrap();
+        oversized.push(0);
+        let mut bad = candidate;
+        bad.body.kind = Kind::DposClaim {
+            statement: oversized,
+        };
+        assert!(bad.encode().is_err());
     }
 }

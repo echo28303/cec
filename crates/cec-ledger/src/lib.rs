@@ -10,6 +10,7 @@ mod recovery_v2;
 mod swap;
 pub use cec_core::block_context::{BlockContext, ConsensusTime};
 pub use swap::{SwapRecord, SwapStatus};
+pub mod staking;
 pub mod state_view;
 use cec_core::{
     Id,
@@ -27,6 +28,12 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
     use cec_core::protocol::AuthorityClaim;
     use cec_nam::operation::Kind;
     payment.nam_candidate().and_then(|c| match c.body.kind {
+        Kind::DposClaim { ref statement } => cec_nam::dpos::Statement::decode(statement)
+            .ok()
+            .filter(|s| s.action == cec_nam::dpos::Action::Adopt)
+            .map(|s| AuthorityClaim::Entitlement {
+                identity: s.entitlement,
+            }),
         Kind::Register { asset, .. } => Some(AuthorityClaim::Admission { asset }),
         Kind::Mint { asset, nonce, .. }
         | Kind::Burn { asset, nonce, .. }
@@ -45,6 +52,8 @@ use std::{collections::BTreeSet, ops::Index, sync::Arc};
 pub enum LedgerError {
     #[error("NAM_REJECT: {0:?}")]
     Nam(cec_nam::Reject),
+    #[error("STAKING_REJECT: {0:?}")]
+    Staking(cec_nam::dpos::Reject),
     #[error("UNSUPPORTED_NAM_RUNTIME_KIND")]
     UnsupportedKind,
     #[error("INVALID_DESCRIPTOR")]
@@ -77,6 +86,205 @@ pub enum LedgerError {
     Crypto(#[from] cec_crypto::CryptoError),
 }
 pub type Result<T> = std::result::Result<T, LedgerError>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativePower {
+    pub consensus: Id,
+    pub power: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeBlockInput {
+    pub current: Vec<NativePower>,
+    pub next: Vec<NativePower>,
+    pub evidence_hash: Id,
+    pub evidence: Vec<staking::ObservedEvidence>,
+}
+impl NativeBlockInput {
+    pub const MAX_ENCODED_BYTES: usize = 1024 * 1024;
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut bytes = b"CECNI\x01\x00".to_vec();
+        for roster in [&self.current, &self.next] {
+            if roster.is_empty() || roster.len() > 1024 {
+                return Err(LedgerError::PublicStateCorrupt);
+            }
+            bytes.extend((roster.len() as u32).to_le_bytes());
+            let mut seen = BTreeSet::new();
+            let mut total = 0u64;
+            for p in roster {
+                if p.consensus == [0; 32] || !seen.insert(p.consensus) || p.power == 0 {
+                    return Err(LedgerError::PublicStateCorrupt);
+                }
+                total = total
+                    .checked_add(p.power)
+                    .filter(|v| *v <= i64::MAX as u64 / 8)
+                    .ok_or(LedgerError::Arithmetic)?;
+                bytes.extend(p.consensus);
+                bytes.extend(p.power.to_le_bytes());
+            }
+        }
+        if self.evidence_hash == [0; 32] || self.evidence.len() > staking::MAX_CLAIMS {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        bytes.extend(self.evidence_hash);
+        bytes.extend((self.evidence.len() as u32).to_le_bytes());
+        let mut seen = BTreeSet::new();
+        for e in &self.evidence {
+            if e.identity == [0; 32]
+                || !seen.insert(e.identity)
+                || e.validator == Some([0; 32])
+                || e.offense_height == 0
+                || e.offense_height > e.finalized_height
+                || e.offense_nanos >= 1_000_000_000
+                || e.finalized_nanos >= 1_000_000_000
+                || (e.offense_seconds, e.offense_nanos) > (e.finalized_seconds, e.finalized_nanos)
+            {
+                return Err(LedgerError::PublicStateCorrupt);
+            }
+            bytes.extend(e.identity);
+            bytes.push(u8::from(e.validator.is_some()));
+            if let Some(v) = e.validator {
+                bytes.extend(v);
+            }
+            for n in [
+                e.offense_height,
+                e.offense_seconds,
+                e.finalized_height,
+                e.finalized_seconds,
+            ] {
+                bytes.extend(n.to_le_bytes());
+            }
+            bytes.extend(e.offense_nanos.to_le_bytes());
+            bytes.extend(e.finalized_nanos.to_le_bytes());
+            bytes.extend(e.kind.to_le_bytes());
+        }
+        if bytes.len() > Self::MAX_ENCODED_BYTES {
+            return Err(LedgerError::Capacity);
+        }
+        Ok(bytes)
+    }
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(raw, Self::MAX_ENCODED_BYTES)?;
+        if r.take(7)? != b"CECNI\x01\x00" {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        let mut rosters = Vec::new();
+        for _ in 0..2 {
+            let count = r.u32()? as usize;
+            if count > 1024 {
+                return Err(LedgerError::Capacity);
+            }
+            let mut powers = Vec::with_capacity(count);
+            for _ in 0..count {
+                powers.push(NativePower {
+                    consensus: r.fixed()?,
+                    power: r.u64()?,
+                });
+            }
+            rosters.push(powers);
+        }
+        let evidence_hash = r.fixed()?;
+        let count = r.u32()? as usize;
+        if count > staking::MAX_CLAIMS {
+            return Err(LedgerError::Capacity);
+        }
+        let mut evidence = Vec::with_capacity(count);
+        for _ in 0..count {
+            let identity = r.fixed()?;
+            let validator = match r.u8()? {
+                0 => None,
+                1 => Some(r.fixed()?),
+                _ => return Err(LedgerError::PublicStateCorrupt),
+            };
+            evidence.push(staking::ObservedEvidence {
+                identity,
+                validator,
+                offense_height: r.u64()?,
+                offense_seconds: r.u64()?,
+                finalized_height: r.u64()?,
+                finalized_seconds: r.u64()?,
+                offense_nanos: r.u32()?,
+                finalized_nanos: r.u32()?,
+                kind: r.u32()?,
+            });
+        }
+        r.finish()?;
+        let input = Self {
+            current: rosters.remove(0),
+            next: rosters.remove(0),
+            evidence_hash,
+            evidence,
+        };
+        if input.encode()? != raw {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        Ok(input)
+    }
+    pub fn identity(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/DPoS/native-finalized-input/v1",
+            &[&self.encode()?],
+        ))
+    }
+}
+/// Preserve descriptor signer indices while assigning the actual financial powers.
+pub(crate) fn cec_roster(
+    descriptor: &NetworkDescriptor,
+    staking: Option<&staking::State>,
+    height: u64,
+) -> Result<cec_core::certificate::Roster> {
+    let Some(staking) = staking else {
+        return Ok(descriptor.roster().clone());
+    };
+    let snapshot = staking
+        .authority_snapshot(height)
+        .map_err(LedgerError::Staking)?;
+    let mut matched = false;
+    let keys = descriptor
+        .members()
+        .iter()
+        .map(|member| {
+            let power = if member.comet_public_key == snapshot.power.consensus {
+                matched = true;
+                snapshot.power.power
+            } else {
+                0
+            };
+            (member.cec_public_key, power)
+        })
+        .collect::<Vec<_>>();
+    if !matched {
+        return Err(LedgerError::Descriptor);
+    }
+    Ok(cec_core::certificate::Roster::from_weighted_keys(
+        &keys,
+        snapshot.effective_height,
+        snapshot.identity,
+    )?)
+}
+/// Bind all live staking money/authority and the full authenticated native timestamp.
+pub(crate) fn staking_hash(
+    base: Id,
+    staking: Option<&staking::State>,
+    block: BlockContext,
+    native: Option<Id>,
+) -> Result<Id> {
+    let Some(staking) = staking else {
+        return Ok(base);
+    };
+    let time = block
+        .time
+        .map(|t| t.encode())
+        .transpose()?
+        .unwrap_or([0; 12]);
+    Ok(hash(
+        "CEC-DPOS-STATE-v1",
+        &[
+            &base,
+            &staking.state_hash().map_err(LedgerError::Staking)?,
+            &time,
+            &native.unwrap_or([0; 32]),
+        ],
+    )?)
+}
 /// Persistent committed nullifier-to-transaction index.
 pub type SpendMap = OrdMap<Id, Id>;
 /// Bounded reference startup decoding, unrelated to native tree capacity.
@@ -337,6 +545,8 @@ impl CheckpointDelta {
 #[derive(Clone)]
 struct State {
     registry: cec_nam::registry::Registry,
+    staking: Option<staking::State>,
+    native_context: Option<Id>,
     height: u64,
     tree: CommitmentTree,
     commitments: Vector<Id>,
@@ -481,8 +691,32 @@ pub struct PreparedCheckpoint {
     payments: Arc<Vec<VerifiedPayment>>,
     delta: Arc<CheckpointDelta>,
     next: State,
+    native_authenticated: bool,
+    validator_update: Option<staking::Power>,
 }
 impl PreparedCheckpoint {
+    pub fn staking(&self) -> Option<&staking::State> {
+        self.next.staking.as_ref()
+    }
+    pub fn native_authenticated(&self) -> bool {
+        self.native_authenticated
+    }
+    pub fn native_block_input(&self) -> Result<Option<NativeBlockInput>> {
+        if !self.native_authenticated {
+            return Ok(None);
+        }
+        self.staking()
+            .map(|s| {
+                s.finalized_native_input(self.height())
+                    .map_err(LedgerError::Staking)
+            })
+            .transpose()
+    }
+
+    pub fn validator_update(&self) -> Option<staking::Power> {
+        self.validator_update
+    }
+
     pub fn block_context(&self) -> BlockContext {
         self.next.block_context
     }
@@ -575,6 +809,12 @@ impl Ledger {
         let genesis_hash = genesis.context().genesis;
         let mut state = State {
             registry: genesis.registry().clone(),
+            staking: descriptor
+                .staking_config()
+                .map(|config| staking::State::initialize(&genesis, &trust.genesis, config))
+                .transpose()
+                .map_err(LedgerError::Staking)?,
+            native_context: None,
             height: 0,
             tree,
             commitment_membership: commitments.iter().copied().collect(),
@@ -627,6 +867,12 @@ impl Ledger {
             recovery_v2::state_digest(&state.recovery),
             0,
             state.fee_digest,
+        )?;
+        state.hash = staking_hash(
+            state.hash,
+            state.staking.as_ref(),
+            state.block_context,
+            None,
         )?;
         Ok(Self {
             descriptor: Arc::new(descriptor),
@@ -719,6 +965,13 @@ impl Ledger {
     pub fn fee_holdings(&self) -> &OrdMap<Id, FeeHolding> {
         &self.state.fee_holdings
     }
+    pub fn staking(&self) -> Option<&staking::State> {
+        self.state.staking.as_ref()
+    }
+    pub fn cec_roster_at(&self, height: u64) -> Result<cec_core::certificate::Roster> {
+        cec_roster(self.descriptor(), self.staking(), height)
+    }
+
     pub fn registry(&self) -> &cec_nam::registry::Registry {
         &self.state.registry
     }
@@ -782,6 +1035,13 @@ impl Ledger {
             self.accepted_roots(),
             self.registry(),
         )?)
+    }
+    /// Read-only eligibility for exact raw candidate bytes at this committed
+    /// state. This does not supply a receipt or authorize checkpoint application.
+    pub fn validate_retained_payment(&self, crypto: &NativeCrypto, raw: &[u8]) -> Result<Id> {
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .validate_candidate(crypto, raw)
     }
     /// Bounded admission against committed state; no reservation or mutation.
     pub fn validate_entry(&self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
@@ -918,6 +1178,20 @@ impl Ledger {
             .evaluate_checked(height, entries, checked)?;
         self.materialize_checkpoint(entries.to_vec(), evaluation)
     }
+    pub fn prepare_with_native_context(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+    ) -> Result<PreparedCheckpoint> {
+        let mut view = state_view::MemoryView { ledger: self };
+        let evaluation = state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .with_block_context(block)
+            .with_native_context(native)
+            .evaluate(crypto, block.height, entries)?;
+        self.materialize_checkpoint(entries.to_vec(), evaluation)
+    }
     /// One materialization path for strict and same-proposal preparation.
     fn materialize_checkpoint(
         &self,
@@ -929,6 +1203,13 @@ impl Ledger {
         let effects = evaluation.effects;
         let mut next = self.state.clone();
         next.height = height;
+        next.staking = effects.staking.clone().or_else(|| next.staking.clone());
+        next.native_context = evaluation.native_context.or(next.native_context);
+        next.issued = effects
+            .registry
+            .as_ref()
+            .map(|r| r.native().genesis_issued + r.native().future_issued)
+            .unwrap_or(next.issued);
         next.block_context = evaluation.block_context;
         for (id, r) in &effects.swaps {
             next.swaps.insert(*id, r.clone());
@@ -999,6 +1280,7 @@ impl Ledger {
             self.context,
             state_view::StateSummary {
                 registry_digest: next.registry.digest().map_err(LedgerError::Nam)?,
+                issued: next.issued,
                 ..view.summary()
             },
             height,
@@ -1019,6 +1301,15 @@ impl Ledger {
                 .ok_or(cec_core::Error::InvalidState)?
                 .encode()?;
             next.hash = hash("SWAP-TIMED-STATE-v1", &[&next.hash, &digest, &time])?;
+        }
+        // Preview may contain hypothetical claim effects but never native finality.
+        if evaluation.native_authenticated || next.staking.is_none() {
+            next.hash = staking_hash(
+                next.hash,
+                next.staking.as_ref(),
+                next.block_context,
+                next.native_context,
+            )?;
         }
         let delta = CheckpointDelta {
             swap_records: effects.swaps.values().cloned().collect(),
@@ -1053,9 +1344,14 @@ impl Ledger {
             payments: Arc::new(effects.payments),
             delta: Arc::new(delta),
             next,
+            native_authenticated: evaluation.native_authenticated,
+            validator_update: evaluation.validator_update,
         })
     }
     pub fn activate(&mut self, prepared: &PreparedCheckpoint) -> Result<()> {
+        if self.staking().is_some() && !prepared.native_authenticated {
+            return Err(LedgerError::Height);
+        }
         if prepared
             .block_context()
             .engine_hash

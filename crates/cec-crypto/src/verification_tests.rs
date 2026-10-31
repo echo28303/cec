@@ -68,7 +68,7 @@ fn default_capacity_preserves_independent_resource_bounds() {
     let service = VerificationService::default();
     assert_eq!(service.bounds.items, 2048);
     assert_eq!(service.bounds.bytes, 64 * 1024 * 1024);
-    assert_eq!(service.bounds.entry, 2 * 67_000 + 1024);
+    assert_eq!(service.bounds.entry, 2 * 67_000 + ENTRY_OVERHEAD_BYTES);
     assert_eq!(service.bounds.flights, 64);
     assert_eq!(service.bounds.waiters, 128);
     assert_eq!(service.bounds.waiters_per_flight, 32);
@@ -80,7 +80,7 @@ fn default_capacity_preserves_independent_resource_bounds() {
 fn default_item_capacity_retains_checkpoint_and_warmup_then_evicts_lru() {
     let service = VerificationService::default();
     let fixture = accounting_fixture();
-    let charge = PAYMENT.len() * 2 + 1024;
+    let charge = PAYMENT.len() * 2 + ENTRY_OVERHEAD_BYTES;
     for index in 0..2048 {
         let bytes = accounting_input(index, PAYMENT.len());
         assert_eq!(accounting_verify(&service, &fixture, &bytes).bytes(), bytes);
@@ -121,7 +121,7 @@ fn default_byte_capacity_accepts_exact_limit_and_evicts_one_over() {
     let fixture = accounting_fixture();
     // A 64 KiB charge admits 1024 entries, exactly filling the
     // default 64 MiB byte budget while remaining below the 2048-item budget.
-    let len = (64 * 1024 - 1024) / 2;
+    let len = (64 * 1024 - ENTRY_OVERHEAD_BYTES) / 2;
     for index in 0..1024 {
         accounting_verify(&service, &fixture, &accounting_input(index, len));
         let stats = service.stats();

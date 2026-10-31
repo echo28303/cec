@@ -2,6 +2,13 @@
 mod circuit;
 pub mod effective;
 mod gadget;
+pub mod i2;
+mod i2_proof;
+pub mod i2_value;
+#[cfg(test)]
+mod i2_fixture;
+#[cfg(test)]
+mod i2_tests;
 pub mod genesis_plan;
 pub mod owner_auth;
 pub mod registry;
@@ -42,18 +49,7 @@ const AUTH_TREE_TAG: u64 = 0x44504304;
 const WINDOW: u64 = 604800;
 pub const K: u32 = 14;
 pub const LAYOUT:&[u8]=b"CEC/DPoS/S02/v1:fund-native32/claim32:owner-private:NF-NAM/action-independent-claim:context128x2,profile128x2,pool128x2:rat-u32-den1or3:one-history:Blake2b-Challenge255";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reject {
-    Encoding,
-    Bounds,
-    Context,
-    State,
-    Conflict,
-    Proof,
-    Artifact,
-    Authorization,
-}
-pub type Result<T> = std::result::Result<T, Reject>;
+pub use cec_nam::dpos::{Reject, Result};
 #[derive(Clone, PartialEq, Eq)]
 pub struct Binding {
     pub context: Context,

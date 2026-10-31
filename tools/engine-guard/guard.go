@@ -18,19 +18,21 @@ import (
 )
 
 type guard struct {
-	mu              sync.Mutex
-	id              identity
-	bound           *binding
-	journal         *journal
-	pv              *privval.FilePV // never exposed to the native node or callers
-	keyLock         *os.File
-	directoryLock   *os.File
-	expectedState   []byte
-	pending         *intent
-	pendingSequence uint64
-	disk            diskOps
-	halted          bool
-	closed          bool
+	mu               sync.Mutex
+	id               identity
+	bound            *binding
+	journal          *journal
+	pv               *privval.FilePV // never exposed to the native node or callers
+	keyLock          *os.File
+	directoryLock    *os.File
+	expectedState    []byte
+	pending          *intent
+	pendingSequence  uint64
+	genesisPopIntent *genesisPopRequest
+	genesisPopResult *genesisPopResult
+	disk             diskOps
+	halted           bool
+	closed           bool
 }
 
 var _ types.PrivValidator = (*guard)(nil)
@@ -84,6 +86,9 @@ func openGuard(home, directory string, permitUnbound bool) (*guard, error) {
 	}
 	if g.pending != nil {
 		return nil, errors.New("incomplete private intent: signing disabled")
+	}
+	if g.genesisPopIntent != nil && g.genesisPopResult == nil {
+		return nil, errors.New("incomplete genesis possession intent: signing disabled")
 	}
 	if g.bound == nil && !permitUnbound {
 		return nil, errors.New("unbound native identity")
@@ -155,7 +160,8 @@ func (g *guard) acceptRecord(r record) error {
 		}
 		g.expectedState = initial
 	case "BIND":
-		if r.Sequence != 2 || g.bound != nil || g.id.Schema == "" {
+		if !((r.Sequence == 2 && g.genesisPopIntent == nil && g.genesisPopResult == nil) ||
+			(r.Sequence == 4 && g.genesisPopIntent != nil && g.genesisPopResult != nil)) || g.bound != nil || g.id.Schema == "" {
 			return errors.New("duplicate/misplaced binding")
 		}
 		var b binding
@@ -166,6 +172,8 @@ func (g *guard) acceptRecord(r record) error {
 			return errors.New("invalid bound context")
 		}
 		g.bound = &b
+	case "GENESIS_POP_INTENT", "GENESIS_POP_RESULT":
+		return g.acceptGenesisPop(r)
 	case "PREPARE":
 		if g.bound == nil || g.pending != nil {
 			return errors.New("unexpected private intent")

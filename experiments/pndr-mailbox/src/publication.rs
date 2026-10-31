@@ -513,14 +513,14 @@ impl Observation {
         {
             return Err(Error::Invalid);
         }
-        let maximum = if pair.capacity == Capacity::S28LocalV1 {
+        let maximum = if pair.capacity.is_extended_local() {
             wire::S28Local::MAX_BODY_BYTES
         } else {
             MAX_BODY
         };
         let mut v = Vec::new();
         blob(&mut v, &self.snapshot);
-        if pair.capacity == Capacity::S28LocalV1 {
+        if pair.capacity.is_extended_local() {
             v.extend(
                 u16::try_from(count)
                     .map_err(|_| Error::Invalid)?
@@ -538,7 +538,7 @@ impl Observation {
         Ok(v)
     }
     pub fn parse(raw: &[u8], pair: &Pair) -> Result<Self> {
-        let maximum = if pair.capacity == Capacity::S28LocalV1 {
+        let maximum = if pair.capacity.is_extended_local() {
             wire::S28Local::MAX_BODY_BYTES
         } else {
             MAX_BODY
@@ -548,7 +548,7 @@ impl Observation {
         }
         let mut c = Cursor::with_capacity(raw, pair.capacity);
         let snapshot = c.blob()?.to_vec();
-        let n = if pair.capacity == Capacity::S28LocalV1 {
+        let n = if pair.capacity.is_extended_local() {
             usize::from(u16::from_be_bytes(
                 c.take(2)?.try_into().map_err(|_| Error::Invalid)?,
             ))
@@ -641,7 +641,7 @@ impl Store {
             // namespace, including later uncertainty, instead of hiding its
             // durable history behind an empty migration namespace. The first
             // actual replacement still selects its own independent namespace.
-            if context.pair.capacity == Capacity::S28LocalV1 && context.arrangement_generation == 0
+            if context.pair.capacity.is_extended_local() && context.arrangement_generation == 0
             {
                 if !self.publication_original_enrolled()? {
                     let mut rows = self.db.raw_iterator();

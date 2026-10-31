@@ -1,8 +1,8 @@
-"""Disposable admission checks of actual cec-lab methods; no retained inputs/runtime.
+"""Disposable admission/lifecycle checks of actual cec-lab methods; no retained runtime.
 
-AST loading avoids cec-lab's unrelated top-level Git/support discovery. Only the
-artifact-store adapter is replaced; path, pin, schema, review and authority checks
-execute their maintained method bodies against owner-only disposable files.
+AST loading avoids cec-lab's unrelated top-level Git/support discovery. Admission
+checks use disposable artifact-store adapters; lifecycle checks launch fresh
+children and exercise the maintained process publication and cleanup methods.
 """
 import ast
 import copy
@@ -27,6 +27,10 @@ from unittest import mock
 
 
 DRIVER = Path(__file__).resolve().with_name("cec-lab")
+SUPPORT = Path(subprocess.check_output(
+    ["git", "-C", str(DRIVER.parent.parent), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+    text=True,
+).strip()).parent.parent / "cec-support"
 RENEWED_SELECTION = "native-runtime-rescue-renewed-01.json"
 RENEWED_REVIEW = "runtime-selection-review-renewed-01.json"
 RENEWED_SELECTION02 = "native-runtime-rescue-renewed-02.json"
@@ -73,7 +77,7 @@ def lifecycle_subject_code():
 LIFECYCLE_SUBJECT = lifecycle_subject_code()
 
 
-def node_selection_subject_code():
+def node_selection_subject_code(*, controller_fixture=False):
     tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
     names = {"LabError", "require", "digest", "pairs", "private", "s28_node_selection_json",
              "validate_profile_identity", "reference_profile_identity", "profile_artifact_hashes",
@@ -87,13 +91,26 @@ def node_selection_subject_code():
     run = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Run")
     names = {"_select_s28_node", "_prepare_s28_node", "binary", "binary_sha256",
              "require_profile_artifacts", "require_active_profile"}
+    if controller_fixture:
+        names.add("_check_nam_supply_controller")
     methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods} == names
+    if controller_fixture:
+        # Check the maintained physical-root pin, then map only that address
+        # into a disposable tree. No retained DPoS path is opened or modified.
+        check = next(node for node in methods if node.name == "_check_nam_supply_controller")
+        roots = [node for node in ast.walk(check) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "Path"
+                 and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+                 and node.args[0].value == "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source"]
+        assert len(roots) == 1
+        roots[0].args[0] = ast.Name(id="DPOS_CONTROLLER_TEST_ROOT", ctx=ast.Load())
     body.append(ast.ClassDef(name="Run", bases=[], keywords=[], body=methods, decorator_list=[]))
     return compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(DRIVER), "exec")
 
 
 NODE_SELECTION_SUBJECT = node_selection_subject_code()
+CONTROLLER_SUBJECT = node_selection_subject_code(controller_fixture=True)
 
 
 class S28NodeSelectionTests(unittest.TestCase):
@@ -190,33 +207,38 @@ class S28NodeSelectionTests(unittest.TestCase):
         self.run._select_s28_node(self.path, self.subject.digest(self.path))
 
     def profile_fixture(self):
-        """Real public artifact/generated-profile admission; only the query subprocess is replaced."""
-        profile = {"profile_name": self.scope["ACTIVE_PROFILE_NAME"]}
+        """Current public NAM bindings; only the compiled query subprocess is replaced."""
         cargo = b"disposable Cargo lock"
-        key = b"disposable public verification key"
-        lock = {"profile_name": self.scope["ACTIVE_PROFILE_NAME"], "status": "VERIFIED_LOCAL",
-                "verification_key_fingerprint": {"value_hex": hashlib.sha256(key).hexdigest()},
-                "cargo_lock_sha256": hashlib.sha256(cargo).hexdigest()}
-        for name, value in (("crypto-profile.json", profile), ("crypto-lock.json", lock),
-                            ("verification-key.bin", key), ("Cargo.lock", cargo)):
+        for name, value in (("nam-parameters.bin", b"disposable public NAM parameters"),
+                            ("nam-verifier.bin", b"disposable public NAM verifier"),
+                            ("Cargo.lock", cargo)):
             self.write(self.root / ("Cargo.lock" if name == "Cargo.lock" else "artifacts/" + name), value)
             self.write(self.run_path / "profile" / name, value)
-        profile_hex, payment_hex, config_hex = "4" * 64, "5" * 64, "6" * 64
+        profile_hex, config_hex = "4" * 64, "6" * 64
+        genesis_hex, policy_hex, descriptor_hex = "7" * 64, "8" * 64, "9" * 64
         expected = self.scope["profile_artifact_hashes"](self.root / "artifacts", self.root / "Cargo.lock")
         original_driver = self.run.manifest["binaries"]["driver"]["sha256"]
         identity = {"schema": "cec-lab-profile-identity-v1", "profile_name": self.scope["ACTIVE_PROFILE_NAME"],
-                    "profile_id_hex": profile_hex, "artifact_sha256": expected, "driver_sha256": original_driver}
+                    "profile_id_hex": profile_hex, "artifact_sha256": expected,
+                    "driver_sha256": original_driver, "dpos_i5_local_profile_hex": "a" * 64}
         self.write(self.run_path / "generated-public.json", {"pndr_local_authorization": True,
-            "base_profile_id_hex": profile_hex, "profile_id_hex": payment_hex,
-            "payment_profile_id_hex": payment_hex, "config_hash_hex": config_hex})
+            "profile_id_hex": profile_hex, "config_hash_hex": config_hex,
+            "genesis_artifact_hex": genesis_hex, "resource_policy_id_hex": policy_hex,
+            "descriptor_id_hex": descriptor_hex})
         self.write(self.run_path / "network-descriptor.json", {
-            "schema_version": "cec-network-descriptor-pndr-public-v1", "base_profile_id_hex": profile_hex,
-            "profile_id_hex": payment_hex})
+            "schema_version": "cec-network-nam-v1", "profile_id": profile_hex,
+            "genesis_artifact": genesis_hex})
+        self.write(self.run_path / "profile/initialization-trust.json", {
+            "proof": profile_hex, "genesis_artifact": genesis_hex,
+            "policy": policy_hex, "descriptor": descriptor_hex})
+        self.write(self.run_path / "nam-genesis.bin", b"disposable public NAM genesis")
         self.write(self.run_path / "normalized-plan.json", {"pndr_local_authorization": True})
-        self.write(self.run_path / "app-state.json", {"crypto_profile_descriptor_hex":
-            (self.run_path / "profile/crypto-profile.json").read_bytes().hex()})
+        self.write(self.run_path / "app-state.json", {
+            "schema_version": "cec-engine-app-state-nam-v1",
+            "network_descriptor_hex": (self.run_path / "network-descriptor.json").read_bytes().hex(),
+            "nam_genesis_hex": (self.run_path / "nam-genesis.bin").read_bytes().hex()})
         self.write(self.run_path / "pndr-local-authorization.json", b"retained local authorization")
-        self.run.manifest.update(driver_sha256=original_driver, profile_id_hex=payment_hex,
+        self.run.manifest.update(driver_sha256=original_driver, profile_id_hex=profile_hex,
             config_hash_hex=config_hex, pndr_local_authorization="pndr-local-authorization.json",
             immutable_files_sha256={**{"profile/" + name: pin for name, pin in expected.items()},
                 "pndr-local-authorization.json": self.subject.digest(self.run_path / "pndr-local-authorization.json")})
@@ -234,6 +256,7 @@ class S28NodeSelectionTests(unittest.TestCase):
                 [self.run.binary("generator"), "__profile_identity"])
             self.assertEqual(query.call_args.kwargs["timeout"], 30)
             self.run._s28_node_selection = None
+            del self.run._compiled_profile_identity
             with self.assertRaisesRegex(self.subject.LabError, "REFERENCE_PROFILE_IDENTITY_MISMATCH"):
                 self.run.require_active_profile()
         with self.assertRaisesRegex(self.subject.LabError, "REFERENCE_PROFILE_IDENTITY_MISMATCH"):
@@ -340,6 +363,191 @@ class S28NodeSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(self.subject.LabError, "S28_NODE_SOURCE_CHANGED"):
             self.run._prepare_s28_node([])
         self.assertFalse(target.exists())
+
+
+class ReviewedControllerBindingTests(unittest.TestCase):
+    """Current controller bytes may query only the exact retained profile."""
+    write = S28NodeSelectionTests.write
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cec-lab-controller-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.configure()
+
+    def profile_fixture(self):
+        for name in self.scope["PROFILE_FILES"]:
+            value = ("disposable public "+name).encode()
+            self.write(self.root / (name if name == "Cargo.lock" else "artifacts/"+name), value)
+            self.write(self.run_path / "profile" / name, value)
+        expected = self.scope["profile_artifact_hashes"](self.root / "artifacts", self.root / "Cargo.lock")
+        proof, local, genesis, policy, descriptor, config = (str(i)*64 for i in range(1, 7))
+        plan = {"pndr_local_authorization": True}
+        network = {"schema_version": "cec-network-nam-v1", "profile_id": proof,
+                   "genesis_artifact": genesis}
+        if self.run._dpos_i5:
+            plan["dpos_i5"] = {"local_profile_hex": local}
+            network.update(schema_version="cec-network-dpos-i5-local-v1", staking=plan["dpos_i5"])
+        self.write(self.run_path / "normalized-plan.json", plan)
+        self.write(self.run_path / "network-descriptor.json", network)
+        self.write(self.run_path / "nam-genesis.bin", b"disposable public NAM genesis")
+        self.write(self.run_path / "app-state.json", {"schema_version": "cec-engine-app-state-nam-v1",
+            "network_descriptor_hex": (self.run_path / "network-descriptor.json").read_bytes().hex(),
+            "nam_genesis_hex": (self.run_path / "nam-genesis.bin").read_bytes().hex()})
+        self.write(self.run_path / "profile/initialization-trust.json", {"proof": proof,
+            "genesis_artifact": genesis, "policy": policy, "descriptor": descriptor})
+        self.write(self.run_path / "generated-public.json", {"profile_id_hex": proof,
+            "config_hash_hex": config, "genesis_artifact_hex": genesis, "resource_policy_id_hex": policy,
+            "descriptor_id_hex": descriptor, "pndr_local_authorization": True, "dpos_i5": self.run._dpos_i5})
+        self.write(self.run_path / "pndr-local-authorization.json", b"disposable local authorization")
+        original_driver = self.run.manifest["binaries"]["driver"]["sha256"]
+        self.run.manifest.update(driver_sha256=original_driver, profile_id_hex=proof,
+            config_hash_hex=config, pndr_local_authorization="pndr-local-authorization.json",
+            immutable_files_sha256={**{"profile/"+name: pin for name, pin in expected.items()},
+                "pndr-local-authorization.json": self.subject.digest(self.run_path / "pndr-local-authorization.json")})
+        return {"schema": "cec-lab-profile-identity-v1", "profile_name": self.scope["ACTIVE_PROFILE_NAME"],
+                "profile_id_hex": proof, "artifact_sha256": expected, "driver_sha256": original_driver,
+                "dpos_i5_local_profile_hex": local}, expected
+
+    def configure(self, *, nam=False):
+        self.root = self.base / ("nam" if nam else "dpos")
+        relative = (".local/CEC-NAM/S08/integration-run-02/native" if nam
+                    else ".local/CEC-DPoS/S04-I5/run-r3-01/native")
+        self.run_path = self.root / relative
+        (self.run_path / "bin").mkdir(mode=0o700, parents=True)
+        scope = {"__file__": str(self.root / "scripts/cec-lab"), "ROOT": self.root,
+                 "DPOS_CONTROLLER_TEST_ROOT": self.base / "dpos",
+                 "NAM_SUPPLY_SOURCE_ROOT": self.base / "nam",
+                 "NAM_SUPPLY_ARTIFACT_STORE": self.base / "store",
+                 "Path": Path, "os": os, "stat": stat, "re": re, "json": json,
+                 "hashlib": hashlib, "subprocess": subprocess, "time": time}
+        exec(CONTROLLER_SUBJECT, scope)
+        self.scope = scope
+        self.subject = types.SimpleNamespace(**scope)
+        self.run = self.subject.Run()
+        self.run.path = self.run_path
+        self.run.runtime_selection = self.run._s28_node_selection = self.run._context = None
+        self.run._runtime_binaries = {}
+        self.run._dpos_i5 = not nam
+        self.run.manifest = {"run_id": "disposable-controller", "binaries": {
+            role: {"file": "bin/original-"+role, "sha256": hashlib.sha256(role.encode()).hexdigest()}
+            for role in ("generator", "driver")}}
+        for role, row in self.run.manifest["binaries"].items():
+            self.write(self.run_path / row["file"], role.encode())
+        self.source = self.root / "scripts/cec-lab"
+        self.controller_bytes = DRIVER.read_bytes()
+        self.write(self.source, self.controller_bytes)
+        self.identity, self.expected = self.profile_fixture()
+        self.write(self.run_path / "manifest.json", self.run.manifest)
+        self.run.manifest_hash = self.subject.digest(self.run_path / "manifest.json")
+        self.write(self.run_path.parent / "runtime.json", {"original_runtime": "disposable"})
+        pin = self.subject.digest(self.source)
+        self.artifact = self.base / "store/objects/sha256" / pin
+        if not self.artifact.exists():
+            self.write(self.artifact, self.controller_bytes)
+        self.assertEqual(self.artifact.read_bytes(), self.controller_bytes)
+        self.artifact.chmod(0o400)
+        self.build = {"schema": "cec-artifact-build-v1",
+            "roles": {"controller": {"sha256": pin, "bytes": len(self.controller_bytes)}},
+            "provenance": {"native_manifest_sha256": self.run.manifest_hash,
+                "run_id": self.run.manifest["run_id"],
+                "original_generator_sha256": self.run.manifest["binaries"]["generator"]["sha256"],
+                "original_driver_sha256": self.run.manifest["binaries"]["driver"]["sha256"],
+                "original_runtime_sha256": self.subject.digest(self.run_path.parent / "runtime.json")}}
+        self.bind()
+
+    def bind(self):
+        image = (json.dumps(self.build, sort_keys=True, separators=(",", ":"))+"\n").encode()
+        self.build_id = hashlib.sha256(image).hexdigest()
+        self.run._nam_supply_controller = self.build_id, copy.deepcopy(self.build)
+
+    def query(self, identity=None):
+        return mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+            [], 0, json.dumps(self.identity if identity is None else identity).encode(), b""))
+
+    def test_exact_dpos_controller_uses_original_driver_and_default_remains_strict(self):
+        self.assertEqual(self.run._check_nam_supply_controller(),
+                         (self.build_id, self.build["roles"]["controller"]["sha256"]))
+        with self.query() as query:
+            self.run.require_active_profile()
+            query.assert_called_once()
+        with self.assertRaisesRegex(self.subject.LabError, "REFERENCE_PROFILE_IDENTITY_MISMATCH"):
+            self.scope["validate_profile_identity"](self.identity, self.expected)
+        self.scope["validate_profile_identity"](self.identity, self.expected,
+            expected_driver_sha256=self.run.manifest["driver_sha256"])
+
+    def test_existing_nam_scope_still_accepts_same_controller_contract(self):
+        self.configure(nam=True)
+        with self.query() as query:
+            self.run.require_active_profile()
+            query.assert_called_once()
+
+    def test_wrong_root_run_dpos_type_or_exclusive_context_refuses(self):
+        with mock.patch.dict(self.scope, {"ROOT": self.base / "foreign"}):
+            with self.assertRaisesRegex(self.subject.LabError, "NAM_SUPPLY_CONTROLLER_SCOPE"):
+                self.run._check_nam_supply_controller()
+        for name, value in (("path", self.root / ".local/CEC-DPoS/S04-I5/run-r3-02/native"),
+                            ("_dpos_i5", False), ("_dpos_i5", 1), ("_context", object()),
+                            ("runtime_selection", object()), ("_s28_node_selection", object())):
+            with self.subTest(name=name, value=value), mock.patch.object(self.run, name, value):
+                with self.assertRaisesRegex(self.subject.LabError, "NAM_SUPPLY_CONTROLLER_SCOPE"):
+                    self.run._check_nam_supply_controller()
+
+    def test_all_original_context_fields_and_actual_files_remain_bound(self):
+        original = copy.deepcopy(self.build)
+        for name in original["provenance"]:
+            with self.subTest(field=name):
+                self.build = copy.deepcopy(original)
+                self.build["provenance"][name] = "f" * 64
+                self.bind()
+                with self.assertRaisesRegex(self.subject.LabError, "NAM_SUPPLY_CONTROLLER_ORIGINAL_CONTEXT"):
+                    self.run._check_nam_supply_controller()
+        self.build = original
+        self.bind()
+        for path in (self.run_path.parent / "runtime.json", self.run_path / "manifest.json"):
+            before = path.read_bytes()
+            self.write(path, b"changed original context")
+            with self.assertRaisesRegex(self.subject.LabError, "NAM_SUPPLY_CONTROLLER_ORIGINAL_CONTEXT"):
+                self.run._check_nam_supply_controller()
+            self.write(path, before)
+
+    def test_current_controller_hash_and_readonly_object_are_required(self):
+        self.write(self.source, b"changed current controller")
+        with self.assertRaisesRegex(self.subject.LabError, "NAM_SUPPLY_CONTROLLER_BYTES"):
+            self.run._check_nam_supply_controller()
+        self.write(self.source, self.controller_bytes)
+        self.artifact.chmod(0o600)
+        with self.assertRaisesRegex(self.subject.LabError, "NAM_SUPPLY_CONTROLLER_BYTES"):
+            self.run._check_nam_supply_controller()
+        self.artifact.chmod(0o400)
+        false_pin = "f" * 64
+        false_object = self.artifact.parent / false_pin
+        self.write(false_object, self.controller_bytes)
+        false_object.chmod(0o400)
+        self.build["roles"]["controller"]["sha256"] = false_pin
+        self.bind()
+        with self.assertRaisesRegex(self.subject.LabError, "NAM_SUPPLY_CONTROLLER_BYTES"):
+            self.run._check_nam_supply_controller()
+
+    def test_mismatched_original_driver_refuses_before_profile_query(self):
+        driver = self.run_path / self.run.manifest["binaries"]["driver"]["file"]
+        for changed_bytes in (False, True):
+            with self.subTest(changed_bytes=changed_bytes):
+                if changed_bytes:
+                    self.write(driver, b"changed original driver")
+                else:
+                    self.run.manifest["driver_sha256"] = "f" * 64
+                with self.query() as query:
+                    with self.assertRaisesRegex(self.subject.LabError, "NAM_SUPPLY_ORIGINAL_DRIVER_PIN"):
+                        self.run.require_active_profile()
+                    query.assert_not_called()
+                self.run.manifest["driver_sha256"] = self.identity["driver_sha256"]
+
+    def test_generator_cannot_substitute_current_controller_as_original_driver(self):
+        changed = {**self.identity, "driver_sha256": self.build["roles"]["controller"]["sha256"]}
+        with self.query(changed):
+            with self.assertRaisesRegex(self.subject.LabError, "REFERENCE_PROFILE_IDENTITY_MISMATCH"):
+                self.run.require_active_profile()
 
 
 @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
@@ -862,7 +1070,7 @@ class RenewedAdmissionTests(unittest.TestCase):
         self.write(source,b'changed source requires a new reviewed selection')
         for check in (self.run.checked_s23_authority_validator,self.run.require_s23_runtime_authority):
             with self.assertRaisesRegex(self.subject.LabError,'S23_GATED_AUTHORITY_VALIDATOR_CHANGED'):check()
-        support=DRIVER.parent.parent.parent/'cec-support/programs/CEC-PNDR/conformance/s23'
+        support=SUPPORT/'programs/CEC-PNDR/conformance/s23'
         with mock.patch.object(sys,'path',[str(support),*sys.path]):
             import gated_complete as controller
             import test_gated_complete as controls
@@ -1026,7 +1234,7 @@ class RenewedAdmissionTests(unittest.TestCase):
         self.run.require_s23_runtime_authority()
 
     def test_real_v3_audit_and_read_cannot_use_historical_financial_runtime(self):
-        support = DRIVER.parent.parent.parent / 'cec-support/programs/CEC-PNDR/conformance/s23'
+        support = SUPPORT / 'programs/CEC-PNDR/conformance/s23'
         with mock.patch.object(sys, 'path', [str(support), *sys.path]):
             import gated_completion_authority as authority
             import test_gated_completion_authority as fixtures

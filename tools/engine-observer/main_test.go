@@ -5,14 +5,21 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cometbft/cometbft/crypto/ed25519"
+	cmtjson "github.com/cometbft/cometbft/libs/json"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	rpctypes "github.com/cometbft/cometbft/rpc/core/types"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -129,7 +136,14 @@ func TestReplayV2MetadataAndFrameBounds(t *testing.T) {
 	for i := range keys {
 		keys[i] = fmt.Sprintf("%064x", i)
 	}
-	prefix := nativePrefix{Schema: "cec-native-prefix-v1", GenesisSHA: strings.Repeat("a", 64), ChainID: strings.Repeat("c", 50), ValidatorsHash: strings.Repeat("b", 64), ConsensusHash: strings.Repeat("d", 64), BlockVersion: ^uint64(0), AppVersion: ^uint64(0), BlockHash: strings.Repeat("e", 64), PartSetTotal: ^uint32(0), PartSetHash: strings.Repeat("f", 64), Height: 9223372036854775807, TimeSeconds: 253402300799, TimeNanos: 999999999, ResultsHash: strings.Repeat("1", 64)}
+	prefix := nativePrefix{Schema: "cec-native-prefix-v2", GenesisSHA: strings.Repeat("a", 64), ChainID: strings.Repeat("c", 50), ValidatorsHash: strings.Repeat("b", 64), ConsensusHash: strings.Repeat("d", 64), BlockVersion: ^uint64(0), AppVersion: ^uint64(0), BlockHash: strings.Repeat("e", 64), PartSetTotal: ^uint32(0), PartSetHash: strings.Repeat("f", 64), Height: 9223372036854775807, TimeSeconds: 253402300799, TimeNanos: 999999999, ResultsHash: strings.Repeat("1", 64)}
+	prefix.CurrentPowers = make([]uint64, maxValidators)
+	prefix.NextPowers = make([]uint64, maxValidators)
+	prefix.NextValidatorsHash = strings.Repeat("2", 64)
+	for i := range prefix.CurrentPowers {
+		prefix.CurrentPowers[i] = uint64(types.MaxTotalVotingPower) / maxValidators
+		prefix.NextPowers[i] = prefix.CurrentPowers[i]
+	}
 	start := map[string]interface{}{"schema": "cec-native-observer-start-v2", "genesis_sha256": strings.Repeat("a", 64), "chain_id": strings.Repeat("c", 50), "engine_public_keys_hex": keys, "equal_power": int64(9223372036854775807), "end_height": int64(9223372036854775807), "prefix": prefix, "genesis_bytes": uint64(maxFileBytes)}
 	if writeMetadataFrame(&output, 1, start) != nil || output.Len() > 16+128*1024 {
 		t.Fatal("supported roster metadata bound")
@@ -172,6 +186,231 @@ func TestReplayV2SchemaLookingEntryIsOnlyRawData(t *testing.T) {
 		err := observerCommand(args, forbiddenPrefixRead{}, &out)
 		if err == nil || err.Error() != "inspection does not accept replay arguments" || out.Len() != 0 {
 			t.Fatal("supplied replay flag in inspection")
+		}
+	}
+}
+
+// Public structural fixture: real native signatures with a same-key power
+// transition. It does not stand in for the Rust economic scheduler or native run.
+func dynamicNativeFixture(t *testing.T) (string, string, string, nativePrefix, *rpctypes.ResultValidators, *types.ValidatorSet, *types.ValidatorSet) {
+	directory := t.TempDir()
+	keys := make(map[string]ed25519.PrivKey)
+	genesis := &types.GenesisDoc{ChainID: "cec-dpos-public-history-test", InitialHeight: 1, GenesisTime: time.Unix(1700000000, 0).UTC(), ConsensusParams: types.DefaultConsensusParams()}
+	genesis.ConsensusParams.Block.MaxBytes = 32 * 1024 * 1024
+	for i := 0; i < 4; i++ {
+		key := ed25519.GenPrivKeyFromSecret([]byte(fmt.Sprintf("CEC PUBLIC DYNAMIC TEST KEY %d", i)))
+		keys[string(key.PubKey().Address())] = key
+		genesis.Validators = append(genesis.Validators, types.GenesisValidator{PubKey: key.PubKey(), Address: key.PubKey().Address(), Power: 10})
+	}
+	raw, err := cmtjson.Marshal(genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, old, err := loadGenesis(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	powers := powersFor(genesis, old)
+	powers[0] = 31
+	changed, err := setForPowers(genesis, powers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, value interface{}) {
+		t.Helper()
+		data, err := cmtjson.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(directory, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	genesisFile := filepath.Join(directory, "genesis.json")
+	if err = os.WriteFile(genesisFile, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var previousID types.BlockID
+	previousCommit := &types.Commit{}
+	var prefix nativePrefix
+	for height := int64(1); height <= 4; height++ {
+		current, next := old, old
+		if height >= 3 {
+			current = changed
+		}
+		if height >= 2 {
+			next = changed
+		}
+		block := types.MakeBlock(height, nil, previousCommit, nil)
+		block.ChainID = genesis.ChainID
+		block.Version.App = genesis.ConsensusParams.Version.App
+		block.Time = genesis.GenesisTime.Add(time.Duration(height-1) * time.Second)
+		block.LastBlockID = previousID
+		block.ValidatorsHash = current.Hash()
+		block.NextValidatorsHash = next.Hash()
+		block.ConsensusHash = genesis.ConsensusParams.Hash()
+		block.LastResultsHash = types.NewResults(nil).Hash()
+		block.ProposerAddress = current.Validators[0].Address
+		block.AppHash = bytes.Repeat([]byte{1}, 32)
+		parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
+		commit := &types.Commit{Height: height, Round: 0, BlockID: id}
+		for index, v := range current.Validators {
+			vote := &types.Vote{Type: cmtproto.PrecommitType, Height: height, Round: 0, BlockID: id, Timestamp: block.Time.Add(time.Second), ValidatorAddress: v.Address, ValidatorIndex: int32(index)}
+			vote.Signature, err = keys[string(v.Address)].Sign(types.VoteSignBytes(genesis.ChainID, vote.ToProto()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			commit.Signatures = append(commit.Signatures, vote.CommitSig())
+		}
+		write(fmt.Sprintf("block-%d.json", height), &rpctypes.ResultBlock{BlockID: id, Block: block})
+		write(fmt.Sprintf("commit-%d.json", height), &rpctypes.ResultCommit{SignedHeader: types.SignedHeader{Header: &block.Header, Commit: commit}, CanonicalCommit: true})
+		if height == 2 {
+			prefix = prefixForSets(genesis, current, next, digest(raw), height, id, block.Time, types.NewResults(nil).Hash())
+		}
+		previousID, previousCommit = id, commit
+	}
+	export := &rpctypes.ResultValidators{BlockHeight: 3, Validators: changed.Validators, Count: 4, Total: 4}
+	write("validators-3.json", export)
+	return genesisFile, digest(raw), directory, prefix, export, old, changed
+}
+func TestDynamicNativePowerHistoryAndSuffix(t *testing.T) {
+	genesisFile, sha, directory, prefix, export, old, changed := dynamicNativeFixture(t)
+	write := func(name string, value interface{}) {
+		t.Helper()
+		raw, err := cmtjson.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.WriteFile(filepath.Join(directory, name), raw, 0600) != nil {
+			t.Fatal("fixture write")
+		}
+	}
+	if err := run(genesisFile, sha, directory, 4, io.Discard); err != nil {
+		t.Fatal("dynamic full history:", err)
+	}
+	if err := runFrom(genesisFile, sha, directory, 4, &prefix, io.Discard); err != nil {
+		t.Fatal("dynamic protected-prefix suffix:", err)
+	}
+	prefix.NextPowers[0]++
+	if runFrom(genesisFile, sha, directory, 4, &prefix, io.Discard) == nil {
+		t.Fatal("substituted prefix powers accepted")
+	}
+	export.BlockHeight = 2
+	write("validators-3.json", export)
+	if run(genesisFile, sha, directory, 4, io.Discard) == nil {
+		t.Fatal("wrong-height authority export accepted")
+	}
+	export.BlockHeight = 3
+	export.Validators = old.Validators
+	write("validators-3.json", export)
+	if run(genesisFile, sha, directory, 4, io.Discard) == nil {
+		t.Fatal("stale power export accepted")
+	}
+	export.Validators = changed.Validators
+	export.Total = 5
+	write("validators-3.json", export)
+	if run(genesisFile, sha, directory, 4, io.Discard) == nil {
+		t.Fatal("paginated incomplete authority accepted")
+	}
+}
+
+func TestNativeEvidenceEmptyIsExplicitAndNonemptyHeld(t *testing.T) {
+	block := types.MakeBlock(2, nil, &types.Commit{}, nil)
+	block.Time = time.Unix(1700000001, 0).UTC()
+	evidence, err := evidenceFor(block)
+	if err != nil || evidence == nil || len(evidence) != 0 {
+		t.Fatal("empty evidence must be explicit")
+	}
+	// Basic-invalid evidence is refused by block.ValidateBasic before summaries
+	// are used. The summary itself conservatively retains authenticated evidence.
+	key := ed25519.GenPrivKeyFromSecret([]byte("CEC PUBLIC EVIDENCE TEST KEY"))
+	a := &types.Vote{Type: cmtproto.PrecommitType, Height: 1, Round: 0, ValidatorAddress: key.PubKey().Address(), Timestamp: block.Time.Add(-time.Second)}
+	b := *a
+	item := &types.DuplicateVoteEvidence{VoteA: a, VoteB: &b, Timestamp: a.Timestamp, ValidatorPower: 10, TotalVotingPower: 10}
+	block.Evidence.Evidence = []types.Evidence{item}
+	evidence, err = evidenceFor(block)
+	if err != nil || len(evidence) != 1 || evidence[0].Validator != nil || evidence[0].Kind != 0 || evidence[0].OffenseHeight != 1 || evidence[0].FinalizedHeight != 2 || evidence[0].Identity != digest(item.Bytes()) {
+		t.Fatal("nonempty evidence was dropped or classified without proof")
+	}
+}
+
+func TestNativePrefixDuplicateFieldsRefuse(t *testing.T) {
+	if _, err := decodePrefix(strings.NewReader(`{"height":1,"height":2}`)); err == nil {
+		t.Fatal("duplicate prefix field accepted")
+	}
+}
+
+func TestFinalizedBlockInspectionAuthenticatesCompleteEvidence(t *testing.T) {
+	genesisFile, sha, directory, _, _, old, changed := dynamicNativeFixture(t)
+	raw, err := os.ReadFile(filepath.Join(directory, "block-2.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result rpctypes.ResultBlock
+	if decodeResult(raw, &result) != nil {
+		t.Fatal("fixture block")
+	}
+	block := result.Block
+	key := ed25519.GenPrivKeyFromSecret([]byte("CEC PUBLIC DYNAMIC TEST KEY 0"))
+	index, _ := old.GetByAddress(key.PubKey().Address())
+	vote := func(tag byte) *types.Vote {
+		v := &types.Vote{Type: cmtproto.PrecommitType, Height: 1, Round: 0, BlockID: types.BlockID{Hash: bytes.Repeat([]byte{tag}, 32), PartSetHeader: types.PartSetHeader{Total: 1, Hash: bytes.Repeat([]byte{tag}, 32)}}, Timestamp: block.Time.Add(-time.Second), ValidatorAddress: key.PubKey().Address(), ValidatorIndex: int32(index)}
+		v.Signature, err = key.Sign(types.VoteSignBytes(block.ChainID, v.ToProto()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	evidence, err := types.NewDuplicateVoteEvidence(vote(1), vote(2), block.Time.Add(-time.Second), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block.Evidence.Evidence = []types.Evidence{evidence}
+	block.EvidenceHash = block.Evidence.Hash()
+	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.BlockID = types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
+	encoded, err := cmtjson.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/block" || r.URL.RawQuery != "height=2" {
+			t.Error("wrong exact RPC request")
+		}
+		w.Write(encoded)
+	}))
+	defer server.Close()
+	genesisRaw, _ := os.ReadFile(genesisFile)
+	genesis, _, _ := loadGenesis(genesisRaw)
+	authority, _ := json.Marshal(map[string]interface{}{"current_powers": powersFor(genesis, old), "next_powers": powersFor(genesis, changed), "app_hash_hex": hex.EncodeToString(block.AppHash)})
+	var output bytes.Buffer
+	hash := hex.EncodeToString(block.Hash())
+	if err = inspectFinalizedBlock(genesisFile, sha, server.URL, hash, 2, block.Time.Unix(), block.Time.Nanosecond(), bytes.NewReader(authority), &output); err != nil {
+		t.Fatal(err)
+	}
+	frame := output.Bytes()
+	length := binary.BigEndian.Uint32(frame[16:20])
+	var metadata struct {
+		Evidence     []observedEvidence `json:"native_evidence"`
+		EvidenceHash string             `json:"native_evidence_hash_hex"`
+	}
+	if json.Unmarshal(frame[20:20+length], &metadata) != nil || len(metadata.Evidence) != 1 || metadata.Evidence[0].Validator != nil || metadata.Evidence[0].Kind != 0 || metadata.EvidenceHash != digest(block.EvidenceHash) {
+		t.Fatal("complete evidence hold missing")
+	}
+	for _, bad := range []struct {
+		hash    string
+		seconds int64
+		rpc     string
+	}{{strings.Repeat("00", 32), block.Time.Unix(), server.URL}, {hash, block.Time.Unix() + 1, server.URL}, {hash, block.Time.Unix(), "http://192.0.2.1:80"}} {
+		if inspectFinalizedBlock(genesisFile, sha, bad.rpc, bad.hash, 2, bad.seconds, block.Time.Nanosecond(), bytes.NewReader(authority), io.Discard) == nil {
+			t.Fatal("unbound native inspection accepted")
 		}
 	}
 }

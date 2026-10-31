@@ -587,6 +587,7 @@ pub struct Partition {
     liquid: Vec<Allocation>,
     state: Vec<u8>,
     dpos: bool,
+    protocol_self_bond_minimum: Option<u64>,
     totals: Totals,
     pools: Vec<Pool>,
     entitlements: Vec<Entitlement>,
@@ -614,6 +615,7 @@ impl Partition {
                 liquid: allocations.allocations().to_vec(),
                 state: Vec::new(),
                 dpos: false,
+                protocol_self_bond_minimum: None,
                 totals,
                 pools: Vec::new(),
                 entitlements: Vec::new(),
@@ -856,6 +858,7 @@ impl Partition {
             liquid,
             state: Vec::new(),
             dpos: true,
+            protocol_self_bond_minimum: Some(plan.config.protocol_self_bond_minimum),
             totals,
             pools,
             entitlements,
@@ -875,6 +878,11 @@ impl Partition {
     }
     pub fn is_dpos(&self) -> bool {
         self.dpos
+    }
+    /// Immutable minimum from the authenticated genesis plan. Runtime callers
+    /// cannot choose a different floor from the one signed at initialization.
+    pub fn protocol_self_bond_minimum(&self) -> Option<u64> {
+        self.protocol_self_bond_minimum
     }
     pub fn totals(&self) -> &Totals {
         &self.totals
@@ -1572,6 +1580,7 @@ mod tests {
             liquid: Vec::new(),
             state: Vec::new(),
             dpos: false,
+            protocol_self_bond_minimum: None,
             totals: Totals {
                 liquid: 0,
                 bonded: 0,

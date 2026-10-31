@@ -6,7 +6,9 @@ use crate::{Result, WalletError};
 use age::{secrecy::ExposeSecret, x25519};
 use cec_abci::{
     incremental::CompletedReplay,
-    joint_head::{Context as JointContext, OpenedJointHead, RootedPrivateSelection},
+    joint_head::{
+        ArchiveMetadataLayout, Context as JointContext, OpenedJointHead, RootedPrivateSelection,
+    },
 };
 use cec_core::pndr_publication::{Capacity as PublicationCapacity, S28Local};
 use rand_core::{OsRng, RngCore};
@@ -28,7 +30,8 @@ use zeroize::Zeroizing;
 
 const SCHEMA: &str = "cec-wallet-store-v2-prototype-1";
 const HEAD: &[u8] = b"CEC-WALLET-INDEXED-HEAD-v2\n";
-const JOINT_EXPORT: &[u8] = b"CEC-WALLET-JOINT-EXPORT-v2\n";
+const JOINT_EXPORT: &[u8] = b"CEC-WALLET-JOINT-EXPORT-v3\n";
+const PUBLIC_HISTORY: &[u8] = b"CEC-PUBLIC-HISTORY-FRAMES-v1\n";
 const MAX_ARCHIVE_OBJECT: u64 = 65 * 1024 * 1024;
 const FANOUT: usize = 32;
 const MAX_OBJECT: usize = 2 * 1024 * 1024;
@@ -194,7 +197,7 @@ impl FrozenExport {
         remaining_generations: u64,
         remaining_objects: u64,
     ) -> Result<S28ArchiveBudget> {
-        if self.reader.export_capacity() != PublicationCapacity::S28LocalV1 {
+        if !self.reader.export_capacity().is_extended_local() {
             return Err(WalletError::RecoveryGuarded);
         }
         let usage = self.reader.count_export(s28_export_limits())?;
@@ -209,7 +212,7 @@ impl FrozenExport {
         )?;
         let mut hash = Sha256::new();
         hash.update(b"CEC-S28-EXACT-ANCESTRY-RESERVE-v1\0");
-        hash.update(S28Local::identity());
+        hash.update(self.reader.export_capacity().identity());
         hash.update(self.selection_hash);
         for n in [
             self.generation(),
@@ -277,7 +280,7 @@ impl FrozenExport {
         crate::wallet_store::pndr_recovery::retained_escape_projection_from_data(reader, operation)
     }
     pub(crate) fn check_archive_binding(&mut self, digest: Hash, length: u64) -> Result<()> {
-        let bound = if self.reader.export_capacity() == PublicationCapacity::S28LocalV1 {
+        let bound = if self.reader.export_capacity().is_extended_local() {
             S28Local::RAW_ARCHIVE_BYTES
         } else {
             4 * 1024 * 1024
@@ -585,7 +588,7 @@ pub struct ArchiveExportLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArchiveExportUsage {
     pub archive_bytes: u64,
-    /// Unique retained ciphertext frames only. The three public metadata
+    /// Unique retained public-source and ciphertext frames. The four metadata
     /// objects, archive head/anchor and trailer do not create dedup marks.
     pub seen_files: u64,
     pub stream_sha256: Hash,
@@ -679,8 +682,8 @@ impl PreparedNativeExport {
         hash.update(self.frozen.reader.anchor.generation.to_le_bytes());
         hash.update(self.usage.archive_bytes.to_le_bytes());
         hash.update(self.usage.seen_files.to_le_bytes());
-        if self.frozen.reader.export_capacity() == PublicationCapacity::S28LocalV1 {
-            hash.update(S28Local::identity());
+        if self.frozen.reader.export_capacity().is_extended_local() {
+            hash.update(self.frozen.reader.export_capacity().identity());
             hash.update(self.usage.ciphertext_ancestry_bytes.to_le_bytes());
         }
         hash.update(self.usage.stream_sha256);
@@ -870,7 +873,7 @@ impl ExportStream {
         }
     }
     fn select_capacity(&mut self, capacity: PublicationCapacity, generation: u64) -> Result<()> {
-        if capacity == PublicationCapacity::S28LocalV1 {
+        if capacity.is_extended_local() {
             // Generation zero is retained too. This is a count of complete
             // private generations, never a pruning or ancestry omission rule.
             if generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64 {
@@ -1019,7 +1022,7 @@ pub struct IndexedStore {
     joint: Option<OpenedJointHead>,
     native_publication_budget: Option<cec_ledger::page_store::PublicationBudget>,
     export_snapshot: Option<ExportSelection>,
-    s28_capacity_installed: bool,
+    local_capacity_installed: Option<PublicationCapacity>,
     export_control: Option<(Arc<AtomicBool>, Instant)>,
     exact_history_resume: Option<RetainedHistoryCandidate>,
     history_overlay: Option<Arc<cec_abci::joint_head::RecoveryReadLease>>,
@@ -1086,7 +1089,7 @@ impl IndexedStore {
             identity,
             joint: Some(head),
             native_publication_budget: None,
-            s28_capacity_installed: false,
+            local_capacity_installed: None,
             export_snapshot: None,
             export_control: None,
             exact_history_resume: None,
@@ -1116,7 +1119,7 @@ impl IndexedStore {
             return Err(WalletError::JournalRollback);
         }
         store.load_joint_manifest()?;
-        if store.export_capacity() == PublicationCapacity::S28LocalV1 {
+        if store.export_capacity().is_extended_local() {
             store.audit_s28_retained_growth()?;
         }
         Ok(store)
@@ -1152,7 +1155,7 @@ impl IndexedStore {
             identity,
             joint: Some(head),
             native_publication_budget: None,
-            s28_capacity_installed: false,
+            local_capacity_installed: None,
             export_snapshot: None,
             export_control: None,
             exact_history_resume: None,
@@ -1308,6 +1311,16 @@ impl IndexedStore {
         &mut self,
         authority: &cec_abci::pndr_publication::Authority,
     ) -> Result<()> {
+        self.install_local_capacity(authority, PublicationCapacity::S28LocalV1)
+    }
+
+    /// The caller supplies its verified descriptor/permit selection. A storage
+    /// path or numeric limit cannot select I5 or convert an enrolled profile.
+    pub(crate) fn install_local_capacity(
+        &mut self,
+        authority: &cec_abci::pndr_publication::Authority,
+        expected: PublicationCapacity,
+    ) -> Result<()> {
         // Capacity installation selects read/export bounds only. An interrupted
         // first publication must export its exact guarded head for the normal
         // bootstrap retry; ordinary mutations still require check_native_writable.
@@ -1316,16 +1329,23 @@ impl IndexedStore {
         authority
             .check_native_context(head.expected_context(), self.anchor.wallet)
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        if authority.capacity() != PublicationCapacity::S28LocalV1 {
+        if !expected.is_extended_local()
+            || authority.capacity() != expected
+            || self
+                .local_capacity_installed
+                .is_some_and(|old| old != expected)
+            || (head.publication_capacity() != PublicationCapacity::Legacy
+                && head.publication_capacity() != expected)
+        {
             return Err(WalletError::RecoveryGuarded);
         }
-        if head.replay_height().map_err(joint_error)? > S28Local::MAX_NATIVE_HEIGHT {
+        if head.replay_height().map_err(joint_error)? > expected.max_native_height() {
             return Err(WalletError::Limit);
         }
-        let enrolled = head.publication_capacity() == PublicationCapacity::S28LocalV1;
+        let enrolled = head.publication_capacity() == expected;
         if enrolled {
             self.audit_s28_retained_growth()?;
-        } else if !self.s28_capacity_installed {
+        } else if self.local_capacity_installed.is_none() {
             let mut snapshot = self.prepare_export()?;
             let usage = snapshot.reader.count_export(s28_export_limits())?;
             if self.anchor.generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64 {
@@ -1333,7 +1353,7 @@ impl IndexedStore {
             }
             check_s28_initial_usage(usage)?;
         }
-        self.s28_capacity_installed = true;
+        self.local_capacity_installed = Some(expected);
         Ok(())
     }
 
@@ -1451,7 +1471,7 @@ impl IndexedStore {
             manifest: private.manifest_cipher_sha,
         };
         let selection = ExportSelection {
-            capacity: PublicationCapacity::S28LocalV1,
+            capacity: self.export_capacity(),
             selected_head: head.selected_head_bytes().map_err(joint_error)?,
             metadata_objects: head.selected_backup_objects().map_err(joint_error)?,
         };
@@ -1509,7 +1529,7 @@ impl IndexedStore {
             .ok_or(WalletError::NotSynchronized)?
             .activate_publication(authority)
             .map_err(joint_error)?;
-        if self.export_capacity() == PublicationCapacity::S28LocalV1 {
+        if self.export_capacity().is_extended_local() {
             self.audit_s28_retained_growth()?;
         }
         self.check_current()
@@ -1523,6 +1543,11 @@ impl IndexedStore {
         self.check_current()?;
         if authority.capacity() == PublicationCapacity::S28LocalV1 {
             self.install_s28_capacity(&authority)?;
+        } else if authority.capacity().is_extended_local()
+            && self.local_capacity_installed != Some(authority.capacity())
+        {
+            // I5 requires the verified caller's explicit selection first.
+            return Err(WalletError::RecoveryGuarded);
         }
         self.joint
             .as_mut()
@@ -2097,7 +2122,7 @@ impl IndexedStore {
                 identity: identity.clone(),
                 joint: None,
                 native_publication_budget: None,
-                s28_capacity_installed: false,
+                local_capacity_installed: None,
                 export_snapshot: Some(ExportSelection {
                     capacity: data.capacity,
                     selected_head: data.selected_head,
@@ -2218,7 +2243,7 @@ impl IndexedStore {
                 identity: self.identity.clone(),
                 joint: None,
                 native_publication_budget: None,
-                s28_capacity_installed: false,
+                local_capacity_installed: None,
                 export_snapshot: Some(ExportSelection {
                     capacity,
                     selected_head,
@@ -2293,7 +2318,7 @@ impl IndexedStore {
             identity: self.identity.clone(),
             joint: None,
             native_publication_budget: None,
-            s28_capacity_installed: false,
+            local_capacity_installed: None,
             export_snapshot: Some(ExportSelection {
                 capacity: self.export_capacity(),
                 selected_head: prepared.head_bytes().to_vec(),
@@ -2417,7 +2442,7 @@ impl IndexedStore {
             identity: self.identity.clone(),
             joint: None,
             native_publication_budget: None,
-            s28_capacity_installed: false,
+            local_capacity_installed: None,
             export_snapshot: Some(ExportSelection {
                 capacity,
                 selected_head,
@@ -2544,7 +2569,7 @@ impl IndexedStore {
             identity: self.identity.clone(),
             joint: None,
             native_publication_budget: None,
-            s28_capacity_installed: false,
+            local_capacity_installed: None,
             export_snapshot: Some(selection),
             export_control: self.export_control.clone(),
             exact_history_resume: None,
@@ -2853,8 +2878,8 @@ impl IndexedStore {
     }
 
     fn export_capacity(&self) -> PublicationCapacity {
-        if self.s28_capacity_installed {
-            return PublicationCapacity::S28LocalV1;
+        if let Some(capacity) = self.local_capacity_installed {
+            return capacity;
         }
         self.export_snapshot
             .as_ref()
@@ -2896,23 +2921,59 @@ impl IndexedStore {
                 .map_err(|_| WalletError::Io)?;
             write_bounded_bytes(output, &selected, 4096)?;
             let objects = selection.metadata_objects;
-            if objects.len() != 3 {
-                return Err(WalletError::Artifact);
-            }
-            output
-                .write_all(&3u32.to_le_bytes())
-                .map_err(|_| WalletError::Io)?;
-            for (hash, bytes) in objects {
-                if digest(&bytes) != hash {
-                    return Err(WalletError::Artifact);
-                }
-                output.write_all(&hash).map_err(|_| WalletError::Io)?;
-                write_bounded_bytes(output, &bytes, 1024 * 1024)?;
-            }
+            let history = write_archive_metadata(output, &selected, &objects)?;
+            self.stream_public_history(output, &history)?;
             Some(selected)
         } else {
             return Err(WalletError::Permissions);
         };
+        self.stream_export_ancestry(output)?;
+        Ok(selected)
+    }
+    fn stream_public_history(
+        &mut self,
+        output: &mut ExportStream,
+        history: &cec_abci::recovery_history::Manifest,
+    ) -> Result<()> {
+        history.validate().map_err(|_| WalletError::Artifact)?;
+        output
+            .write_all(PUBLIC_HISTORY)
+            .and_then(|_| output.write_all(&(history.objects.len() as u32).to_le_bytes()))
+            .map_err(|_| WalletError::Io)?;
+        for item in &history.objects {
+            self.check_export_control()?;
+            if !output.first_visit(item.sha256)? {
+                return Err(WalletError::Artifact);
+            }
+            output
+                .write_all(&item.encode())
+                .map_err(|_| WalletError::Io)?;
+            let mut input = open_readonly_object(&self.path(item.sha256), item.kind.limit())?;
+            if input.metadata().map_err(|_| WalletError::Io)?.len() != item.length {
+                return Err(WalletError::Artifact);
+            }
+            let mut hash = Sha256::new();
+            let mut remaining = item.length;
+            let mut buffer = [0; MAINTENANCE_QUANTUM];
+            while remaining > 0 {
+                self.check_export_control()?;
+                let n = remaining.min(buffer.len() as u64) as usize;
+                input
+                    .read_exact(&mut buffer[..n])
+                    .map_err(|_| WalletError::Artifact)?;
+                hash.update(&buffer[..n]);
+                output
+                    .write_all(&buffer[..n])
+                    .map_err(|_| WalletError::Io)?;
+                remaining -= n as u64;
+            }
+            if <Hash>::from(hash.finalize()) != item.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
+        Ok(())
+    }
+    fn stream_export_ancestry(&mut self, output: &mut ExportStream) -> Result<()> {
         let head = encode_anchor(&self.anchor)?;
         write_bounded_bytes(output, &head, 2048)?;
         #[cfg(test)]
@@ -3008,7 +3069,7 @@ impl IndexedStore {
             .write_all(&[0; 32])
             .and_then(|_| output.write_all(&0u32.to_le_bytes()))
             .map_err(|_| WalletError::Io)?;
-        Ok(selected)
+        Ok(())
     }
     fn export_prepared(
         &mut self,
@@ -4065,11 +4126,11 @@ impl Transaction<'_> {
                 .checked_add(1)
                 .ok_or(WalletError::Limit)?
         };
-        if self.store.export_capacity() == PublicationCapacity::S28LocalV1
+        if self.store.export_capacity().is_extended_local()
             && (generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64
                 || completed
                     .as_ref()
-                    .is_some_and(|c| c.height() > S28Local::MAX_NATIVE_HEIGHT))
+                    .is_some_and(|c| c.height() > self.store.export_capacity().max_native_height()))
         {
             return Err(WalletError::Limit);
         }
@@ -4107,7 +4168,7 @@ impl Transaction<'_> {
             manifest,
             ..self.store.anchor.clone()
         };
-        if self.store.export_capacity() == PublicationCapacity::S28LocalV1 {
+        if self.store.export_capacity().is_extended_local() {
             self.store.check_s28_candidate_growth(
                 &anchor,
                 self.root.clone(),
@@ -4319,7 +4380,7 @@ impl Transaction<'_> {
             "RETAINED_EQUALITY",
             IndexedStore::same_history_effects(&mut retained_here, &mut target.reader),
         )?;
-        if self.store.export_capacity() == PublicationCapacity::S28LocalV1 {
+        if self.store.export_capacity().is_extended_local() {
             self.store.check_s28_candidate_growth(
                 &anchor,
                 target_root.clone(),
@@ -4699,6 +4760,118 @@ struct CheckedArchive {
     anchor: Vec<u8>,
     requirement: u64,
 }
+fn metadata_error(error: cec_abci::joint_head::Error) -> WalletError {
+    match error {
+        cec_abci::joint_head::Error::Limit => WalletError::Limit,
+        _ => WalletError::Artifact,
+    }
+}
+fn archive_metadata_layout(
+    actual: &[u8],
+    metadata: &[(Hash, Vec<u8>)],
+) -> Result<ArchiveMetadataLayout> {
+    if metadata.len() != ArchiveMetadataLayout::FRAMES {
+        return Err(WalletError::Artifact);
+    }
+    let mut layout = ArchiveMetadataLayout::new(actual).map_err(metadata_error)?;
+    for (index, (id, bytes)) in metadata.iter().enumerate() {
+        layout.accept(index, *id, bytes).map_err(metadata_error)?;
+    }
+    layout.history().map_err(metadata_error)?;
+    Ok(layout)
+}
+fn write_archive_metadata(
+    output: &mut impl Write,
+    actual: &[u8],
+    metadata: &[(Hash, Vec<u8>)],
+) -> Result<cec_abci::recovery_history::Manifest> {
+    let layout = archive_metadata_layout(actual, metadata)?;
+    output
+        .write_all(&(ArchiveMetadataLayout::FRAMES as u32).to_le_bytes())
+        .map_err(|_| WalletError::Io)?;
+    for (index, (id, bytes)) in metadata.iter().enumerate() {
+        let frame = layout.frame(index).map_err(metadata_error)?;
+        output.write_all(id).map_err(|_| WalletError::Io)?;
+        write_bounded_bytes(output, bytes, frame.max_bytes)?;
+    }
+    Ok(layout.history().map_err(metadata_error)?.clone())
+}
+fn read_archive_metadata(
+    input: &mut impl Read,
+    actual: &[u8],
+) -> Result<(Vec<(Hash, Vec<u8>)>, cec_abci::recovery_history::Manifest)> {
+    if read_u32(input)? as usize != ArchiveMetadataLayout::FRAMES {
+        return Err(WalletError::Artifact);
+    }
+    let mut layout = ArchiveMetadataLayout::new(actual).map_err(metadata_error)?;
+    let mut metadata = Vec::with_capacity(ArchiveMetadataLayout::FRAMES);
+    for index in 0..ArchiveMetadataLayout::FRAMES {
+        let frame = layout.frame(index).map_err(metadata_error)?;
+        let id = read_hash(input)?;
+        // Authenticate the typed identity before reading its length or allocating
+        // its body. Only the selected record receives the record-sized bound.
+        if id != frame.sha256 {
+            return Err(WalletError::Artifact);
+        }
+        let bytes = read_bounded_bytes(input, frame.max_bytes)?;
+        layout.accept(index, id, &bytes).map_err(metadata_error)?;
+        metadata.push((id, bytes));
+    }
+    Ok((metadata, layout.history().map_err(metadata_error)?.clone()))
+}
+fn read_public_history(
+    input: &mut impl Read,
+    history: &cec_abci::recovery_history::Manifest,
+    target: Option<(
+        &Path,
+        &MaintenanceBudget,
+        Option<&cec_ledger::page_store::PublicationBudget>,
+    )>,
+) -> Result<()> {
+    history.validate().map_err(|_| WalletError::Artifact)?;
+    let mut tag = vec![0; PUBLIC_HISTORY.len()];
+    input
+        .read_exact(&mut tag)
+        .map_err(|_| WalletError::Artifact)?;
+    if tag != PUBLIC_HISTORY || read_u32(input)? as usize != history.objects.len() {
+        return Err(WalletError::Artifact);
+    }
+    for expected in &history.objects {
+        let mut frame = [0; 49];
+        input
+            .read_exact(&mut frame)
+            .map_err(|_| WalletError::Artifact)?;
+        if frame != expected.encode() {
+            return Err(WalletError::Artifact);
+        }
+        if let Some((directory, budget, publication)) = target {
+            publish_restore_object_budgeted(
+                directory,
+                expected.sha256,
+                input,
+                expected.length,
+                budget,
+                publication,
+            )?;
+        } else {
+            let mut hash = Sha256::new();
+            let mut remaining = expected.length;
+            let mut buffer = [0; MAINTENANCE_QUANTUM];
+            while remaining > 0 {
+                let n = remaining.min(buffer.len() as u64) as usize;
+                input
+                    .read_exact(&mut buffer[..n])
+                    .map_err(|_| WalletError::Artifact)?;
+                hash.update(&buffer[..n]);
+                remaining -= n as u64;
+            }
+            if <Hash>::from(hash.finalize()) != expected.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
+    }
+    Ok(())
+}
 struct ArchiveReader<'a> {
     file: &'a mut File,
     hash: Sha256,
@@ -4763,31 +4936,18 @@ fn checked_restore_archive(
     if read_bounded_bytes(input, 4096)? != actual {
         return Err(WalletError::JournalRollback);
     }
-    if read_u32(input)? != 3 {
-        return Err(WalletError::Artifact);
-    }
-    let mut metadata = Vec::with_capacity(3);
-    for _ in 0..3 {
-        let hash = read_hash(input)?;
-        let bytes = read_bounded_bytes(input, 1024 * 1024)?;
-        if digest(&bytes) != hash
-            || metadata
-                .iter()
-                .any(|(prior, _): &(Hash, Vec<u8>)| *prior == hash)
-        {
-            return Err(WalletError::Artifact);
-        }
-        if let Some((directory, budget, publication)) = target {
+    let (metadata, history) = read_archive_metadata(input, actual)?;
+    if let Some((directory, budget, publication)) = target {
+        for (hash, bytes) in &metadata {
             publish_restore_object_budgeted(
                 directory,
-                hash,
+                *hash,
                 &mut std::io::Cursor::new(&bytes),
                 bytes.len() as u64,
                 budget,
                 publication,
             )?;
         }
-        metadata.push((hash, bytes));
     }
     let private_bytes = &metadata
         .iter()
@@ -4804,19 +4964,7 @@ fn checked_restore_archive(
     {
         return Err(WalletError::JournalRollback);
     }
-    let record = &metadata
-        .iter()
-        .find(|(hash, _)| *hash == selected.public_record)
-        .ok_or(WalletError::Artifact)?
-        .1;
-    let closure = cec_abci::joint_head::validate_archived_replay_record(record, context, wallet)
-        .map_err(|_| WalletError::Artifact)?;
-    if closure == selected.private_closure
-        || closure == selected.public_record
-        || !metadata.iter().any(|(hash, _)| *hash == closure)
-    {
-        return Err(WalletError::Artifact);
-    }
+    read_public_history(input, &history, target)?;
     let anchor_bytes = read_bounded_bytes(input, 2048)?;
     let anchor: Anchor = serde_json::from_slice(
         anchor_bytes
@@ -5291,6 +5439,274 @@ fn random_name() -> Result<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    // Current typed DATA with real bounded PageStore descriptors. No native
+    // signatures, money, wallet selection or replay capability is fabricated.
+    fn large_metadata_fixture() -> (PathBuf, Vec<u8>, Vec<(Hash, Vec<u8>)>) {
+        use cec_ledger::page_store::{Budget, Change, Coverage, PageStore};
+        #[derive(Serialize)]
+        struct StateRoot {
+            namespace: String,
+            root: Hash,
+            count: u64,
+        }
+        let directory = fixture();
+        let context = JointContext {
+            network: [1; 32],
+            config: [2; 32],
+            genesis: [3; 32],
+            profile: [4; 32],
+        };
+        let wallet = [5; 32];
+        let tree = cec_crypto::tree_pages::TreePageDescriptor::empty();
+        let tree_root = tree.root().unwrap().to_bytes();
+        let mut roots = vec![StateRoot {
+            namespace: "commitment_tree".into(),
+            root: tree_root,
+            count: 0,
+        }];
+        let mut indexes = Vec::new();
+        let mut evidence = Vec::new();
+        for name in cec_ledger::paged_state::PagedStateDescriptor::index_names()
+            .iter()
+            .copied()
+            .chain(std::iter::once("block_evidence"))
+        {
+            let mut pages = PageStore::open(
+                &directory.join(name),
+                [9; 32],
+                cec_ledger::page_store::Context {
+                    network: context.network,
+                    config: context.config,
+                    profile: context.profile,
+                    genesis: context.genesis,
+                },
+                name,
+                Coverage::Sparse,
+            )
+            .unwrap();
+            let root = if matches!(name, "root_membership" | "root_history") {
+                pages
+                    .apply(
+                        &pages.empty_root(),
+                        &[Change::Put(vec![1], vec![1])],
+                        Budget::default(),
+                    )
+                    .unwrap()
+            } else {
+                pages.empty_root()
+            };
+            roots.push(StateRoot {
+                namespace: name.into(),
+                root: root.commitment(),
+                count: root.count(),
+            });
+            if name == "block_evidence" {
+                evidence = root.encode();
+            } else {
+                indexes.push(hex::encode(root.encode()));
+            }
+        }
+        let native = cec_nam::supply::NativeSupply {
+            precision: 0,
+            genesis_issued: cec_nam::supply::GENESIS_CEC,
+            future_issued: 0,
+            burned: 0,
+            eligible_rewards: 0,
+        };
+        let mut registry = b"NAM-LIVE1".to_vec();
+        registry.extend([1; 128]);
+        registry.extend(
+            hex::decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+                .unwrap(),
+        );
+        let records = cec_nam::supply::encode_registry(&native, &[]).unwrap();
+        registry.extend((records.len() as u32).to_le_bytes());
+        registry.extend(records);
+        registry.extend(0u16.to_le_bytes());
+        let registry_digest = cec_nam::registry::Registry::decode(&registry)
+            .unwrap()
+            .digest()
+            .unwrap();
+        let rights = vec![0x55; 200 * 1024];
+        let descriptor = cec_core::cj::encode(&serde_json::json!({
+            "schema":"cec-paged-ledger-nam-v3", "registry":hex::encode(registry), "registry_digest":hex::encode(registry_digest),
+            "nam_genesis":hex::encode(b"NAMI2-structural-DATA-only"), "genesis_rights":hex::encode(&rights),
+            "genesis_rights_digest":hex::encode(cec_nam::genesis_partition::state_digest(&rights)),
+            "context":{"network":hex::encode(context.network), "config":hex::encode(context.config), "profile":hex::encode(context.profile)},
+            "genesis":hex::encode(context.genesis), "height":0, "root":hex::encode(tree_root), "tree_size":0,
+            "history":hex::encode([0;32]), "state_hash":hex::encode([13;32]),
+            "issued":cec_nam::supply::GENESIS_CEC.to_string(), "fees":"0", "fee_digest":hex::encode(cec_ledger::empty_fee_digest()),
+            "spent_count":0, "applied_count":0, "root_count":1, "ordinary_outcomes":0, "sealed_count":0,
+            "seal_count":0, "control_count":0, "genesis_leaves":0, "recovery_digest":hex::encode([14;32]),
+            "tree":hex::encode(tree.encode()), "indexes":indexes, "block_context":{"height":0,"time":null,"engine_hash":null}
+        })).unwrap();
+        cec_ledger::paged_state::PagedStateDescriptor::decode(&descriptor).unwrap();
+        let history = cec_abci::recovery_history::Manifest {
+            context: context.clone(),
+            engine_genesis: [6; 32],
+            height: 0,
+            evidence: evidence.clone(),
+            objects: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        // Preserve ReplayRecord's canonical struct-field order, including its
+        // nested context and roots, rather than a sorted generic JSON object.
+        let object = |fields: Vec<(&str, String)>| {
+            format!(
+                "{{{}}}",
+                fields
+                    .into_iter()
+                    .map(|(key, value)| format!("\"{key}\":{value}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+            .into_bytes()
+        };
+        let mut fields = Vec::new();
+        macro_rules! field {
+            ($name:ident, $value:expr) => {
+                fields.push((stringify!($name), serde_json::to_string(&$value).unwrap()));
+            };
+        }
+        field!(version, 5u32);
+        field!(context, context);
+        field!(wallet, wallet);
+        field!(height, 0u64);
+        field!(engine_genesis_sha, [6u8; 32]);
+        field!(chain_id, "DATA-only");
+        field!(validators_hash, [7u8; 32]);
+        field!(current_powers, vec![10u64]);
+        field!(next_powers, vec![10u64]);
+        field!(next_validators_hash, [7u8; 32]);
+        field!(consensus_hash, [8u8; 32]);
+        field!(block_version, 11u64);
+        field!(app_version, 1u64);
+        field!(native_block_hash, [0u8; 32]);
+        field!(native_part_set_total, 0u32);
+        field!(native_part_set_hash, [0u8; 32]);
+        field!(header_time_seconds, 0i64);
+        field!(header_time_nanos, 0u32);
+        field!(results_hash, [11u8; 32]);
+        field!(header_previous_app_hash, [12u8; 32]);
+        field!(app_hash, [13u8; 32]);
+        field!(recovery_global_digest, [14u8; 32]);
+        field!(paged_descriptor, descriptor);
+        field!(paged_descriptor_sha, digest(&descriptor));
+        field!(state_roots, roots);
+        field!(closure, digest(&descriptor));
+        field!(public_kind, 2u8);
+        field!(block_evidence_descriptor, evidence);
+        field!(public_history, digest(&history));
+        let record = object(fields);
+        assert!(record.len() > 1024 * 1024);
+        let private = serde_json::to_vec(&RootedPrivateSelection {
+            source_selection_sha: [21; 32],
+            manifest_cipher_sha: [22; 32],
+            manifest_cipher_len: 100,
+            generation: 1,
+            wallet,
+            context: context.clone(),
+            rooted_manifest_commitment: [23; 32],
+        })
+        .unwrap();
+        let fields = vec![
+            ("version", serde_json::to_string(&2u32).unwrap()),
+            ("context", serde_json::to_string(&context).unwrap()),
+            ("wallet", serde_json::to_string(&wallet).unwrap()),
+            ("generation", serde_json::to_string(&1u64).unwrap()),
+            ("previous_head", serde_json::to_string(&[21u8; 32]).unwrap()),
+            (
+                "private_closure",
+                serde_json::to_string(&digest(&private)).unwrap(),
+            ),
+            ("private_kind", serde_json::to_string(&2u8).unwrap()),
+            (
+                "public_record",
+                serde_json::to_string(&digest(&record)).unwrap(),
+            ),
+        ];
+        let mut head = b"CEC-WALLET-JOINT-HEAD-v2\n".to_vec();
+        head.extend(object(fields));
+        let metadata = [private, record, descriptor, history]
+            .into_iter()
+            .map(|bytes| (digest(&bytes), bytes))
+            .collect();
+        (directory, head, metadata)
+    }
+
+    #[test]
+    fn typed_metadata_large_record_frame_roundtrip_and_bounded_refusals() {
+        let (directory, head, metadata) = large_metadata_fixture();
+        let mut encoded = Vec::new();
+        let history = write_archive_metadata(&mut encoded, &head, &metadata).unwrap();
+        let mut canonical_wire = 4u32.to_le_bytes().to_vec();
+        for (id, bytes) in &metadata {
+            canonical_wire.extend(id);
+            canonical_wire.extend((bytes.len() as u32).to_le_bytes());
+            canonical_wire.extend(bytes);
+        }
+        assert_eq!(encoded, canonical_wire);
+        let mut input = std::io::Cursor::new(&encoded);
+        let (decoded, restored_history) = read_archive_metadata(&mut input, &head).unwrap();
+        assert_eq!(decoded, metadata);
+        assert_eq!(restored_history, history);
+        assert_eq!(input.position(), encoded.len() as u64);
+        let layout = archive_metadata_layout(&head, &metadata).unwrap();
+        let mut at = 4;
+        for (index, (_, bytes)) in metadata.iter().enumerate() {
+            let frame = layout.frame(index).unwrap();
+            let mut wrong_id = encoded[..at].to_vec();
+            wrong_id.extend([0x99; 32]);
+            // No body or length is needed: the typed ID refuses first.
+            let mut refused = std::io::Cursor::new(wrong_id);
+            assert!(matches!(
+                read_archive_metadata(&mut refused, &head),
+                Err(WalletError::Artifact)
+            ));
+            assert_eq!(refused.position(), (at + 32) as u64);
+            let mut oversized = encoded[..at + 32].to_vec();
+            oversized.extend((frame.max_bytes as u32 + 1).to_le_bytes());
+            let mut refused = std::io::Cursor::new(oversized);
+            assert!(matches!(
+                read_archive_metadata(&mut refused, &head),
+                Err(WalletError::Limit)
+            ));
+            assert_eq!(refused.position(), (at + 36) as u64);
+            let mut corrupt = encoded.clone();
+            corrupt[at + 36] ^= 1;
+            assert!(read_archive_metadata(&mut std::io::Cursor::new(corrupt), &head).is_err());
+            at += 36 + bytes.len();
+        }
+        for end in [0, 4, encoded.len() - 1] {
+            assert!(
+                read_archive_metadata(&mut std::io::Cursor::new(&encoded[..end]), &head).is_err()
+            );
+        }
+        let mut reordered = metadata.clone();
+        reordered.swap(0, 1);
+        assert!(write_archive_metadata(&mut Vec::new(), &head, &reordered).is_err());
+        let mut oversized = metadata.clone();
+        oversized[0]
+            .1
+            .resize(layout.frame(0).unwrap().max_bytes + 1, 0);
+        let mut output = Vec::new();
+        assert!(matches!(
+            write_archive_metadata(&mut output, &head, &oversized),
+            Err(WalletError::Limit)
+        ));
+        assert!(output.is_empty());
+        let foreign_head = std::str::from_utf8(&head)
+            .unwrap()
+            .replace(
+                &format!("\"wallet\":{}", serde_json::to_string(&[5u8; 32]).unwrap()),
+                &format!("\"wallet\":{}", serde_json::to_string(&[99u8; 32]).unwrap()),
+            )
+            .into_bytes();
+        assert!(write_archive_metadata(&mut Vec::new(), &foreign_head, &metadata).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     /// Exercise the actual first restore pass with a genuine exported archive.
     /// All altered descriptor/record/head hashes are recomputed in memory; no
     /// keyring, archive or selected object is modified.
@@ -5318,15 +5734,8 @@ pub(crate) mod tests {
         let mut magic = vec![0; JOINT_EXPORT.len()];
         input.read_exact(&mut magic).unwrap();
         assert_eq!(read_bounded_bytes(&mut input, 4096).unwrap(), actual);
-        assert_eq!(read_u32(&mut input).unwrap(), 3);
-        let metadata = (0..3)
-            .map(|_| {
-                (
-                    read_hash(&mut input).unwrap(),
-                    read_bounded_bytes(&mut input, 1024 * 1024).unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let (metadata, _) = read_archive_metadata(&mut input, &actual).unwrap();
+        let layout = archive_metadata_layout(&actual, &metadata).unwrap();
         let body = &archive[input.position() as usize..];
         let record = &metadata
             .iter()
@@ -5376,8 +5785,8 @@ pub(crate) mod tests {
                 .into_bytes();
             let mut altered = Zeroizing::new(JOINT_EXPORT.to_vec());
             write_bounded_bytes(&mut *altered, &actual, 4096).unwrap();
-            altered.extend(3u32.to_le_bytes());
-            for (id, bytes) in &metadata {
+            altered.extend(4u32.to_le_bytes());
+            for (index, (id, bytes)) in metadata.iter().enumerate() {
                 let (id, bytes) = if *id == selected.public_record {
                     (record_sha, record_raw)
                 } else if *id == old_descriptor_sha {
@@ -5386,7 +5795,8 @@ pub(crate) mod tests {
                     (*id, bytes.as_slice())
                 };
                 altered.extend(id);
-                write_bounded_bytes(&mut *altered, bytes, 1024 * 1024).unwrap();
+                write_bounded_bytes(&mut *altered, bytes, layout.frame(index).unwrap().max_bytes)
+                    .unwrap();
             }
             let body_start = altered.len();
             altered.extend(body);
@@ -5402,9 +5812,8 @@ pub(crate) mod tests {
                 ),
                 Err(WalletError::Artifact)
             ));
-            assert_eq!(
-                rejected.position(),
-                body_start as u64,
+            assert!(
+                rejected.position() <= body_start as u64,
                 "descriptor rejected before private archive decoding or live installation"
             );
             // The real restore entry point must refuse before creating its
@@ -5461,6 +5870,26 @@ pub(crate) mod tests {
         }
         assert_eq!(head.selected_head_bytes().unwrap(), actual);
     }
+    #[test]
+    fn i5_export_keeps_the_same_finite_archive_and_generation_limits() {
+        let mut output = ExportStream::count(s28_export_limits());
+        output
+            .select_capacity(PublicationCapacity::DposI5LocalV1, 95)
+            .unwrap();
+        output
+            .account_frame((S28Local::CIPHERTEXT_ANCESTRY_BYTES - 36) as usize)
+            .unwrap();
+        assert!(matches!(output.account_frame(0), Err(WalletError::Limit)));
+        let mut final_generation = ExportStream::count(s28_export_limits());
+        assert!(matches!(
+            final_generation.select_capacity(
+                PublicationCapacity::DposI5LocalV1,
+                S28Local::MAX_PRIVATE_GENERATIONS as u64,
+            ),
+            Err(WalletError::Limit)
+        ));
+    }
+
     #[test]
     fn s28_exact_framed_ancestry_and_finite_completion_reserve() {
         let mut output = ExportStream::count(s28_export_limits());
@@ -5536,9 +5965,8 @@ pub(crate) mod tests {
             check_s28_reserve(0, initial, S28Local::MAX_SEND_GENERATIONS, send_objects - 1),
             Err(WalletError::Limit)
         ));
-        let overhead =
-            JOINT_EXPORT.len() as u64 + 4 + 4096 + 4 + 3 * (32 + 4 + 1024 * 1024) + 4 + 2048 + 36;
-        assert!(S28Local::CIPHERTEXT_ANCESTRY_BYTES + overhead < S28Local::RAW_ARCHIVE_BYTES);
+        // Metadata is role-bounded; the stream counts its actual bytes against
+        // the same aggregate cap instead of assuming three 1 MiB objects.
         assert!(
             S28Local::INITIAL_CIPHERTEXT_BYTES
                 + S28Local::MAX_PRIVATE_GENERATIONS as u64 * S28Local::GENERATION_GROWTH_BYTES
@@ -5560,7 +5988,10 @@ pub(crate) mod tests {
             .account_frame(S28Local::CIPHERTEXT_ANCESTRY_BYTES as usize)
             .unwrap();
         assert!(matches!(
-            output.select_capacity(PublicationCapacity::S28LocalV1, 96),
+            output.select_capacity(
+                PublicationCapacity::S28LocalV1,
+                S28Local::MAX_PRIVATE_GENERATIONS as u64
+            ),
             Err(WalletError::Limit)
         ));
     }
@@ -5578,7 +6009,7 @@ pub(crate) mod tests {
             identity: x25519::Identity::generate(),
             joint: None,
             native_publication_budget: None,
-            s28_capacity_installed: false,
+            local_capacity_installed: None,
             export_snapshot: Some(ExportSelection {
                 capacity: PublicationCapacity::S28LocalV1,
                 selected_head: b"synthetic private-store unit-test DATA".to_vec(),
@@ -5612,6 +6043,158 @@ pub(crate) mod tests {
             fixture_export_hook: None,
         };
         (directory, store)
+    }
+    #[test]
+    fn typed_public_source_stream_round_trip_and_incomplete_frames_refuse() {
+        use cec_abci::recovery_history::{Kind, Manifest, Object as PublicObject};
+        use cec_ledger::page_store::{Budget, Change, Coverage, PageStore};
+        let (directory, mut store) = ciphertext_snapshot_fixture(Vec::new(), [1; 32], [2; 32]);
+        let context = JointContext {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+            genesis: [4; 32],
+        };
+        let mut pages = PageStore::open(
+            &directory.join("evidence"),
+            [9; 32],
+            cec_ledger::page_store::Context {
+                network: context.network,
+                config: context.config,
+                profile: context.profile,
+                genesis: context.genesis,
+            },
+            "block_evidence",
+            Coverage::DenseU64 { first: 1 },
+        )
+        .unwrap();
+        let evidence = pages
+            .apply(
+                &pages.empty_root(),
+                &[Change::Put(
+                    1u64.to_be_bytes().to_vec(),
+                    b"structural-DATA-only".to_vec(),
+                )],
+                Budget::default(),
+            )
+            .unwrap()
+            .encode();
+        let mut objects = Vec::new();
+        let mut expected = PUBLIC_HISTORY.to_vec();
+        expected.extend(2u32.to_le_bytes());
+        for (kind, bytes) in [
+            (Kind::Block, b"original-public-block".as_slice()),
+            (Kind::Commit, b"original-public-commit".as_slice()),
+        ] {
+            let item = PublicObject {
+                kind,
+                height: 1,
+                length: bytes.len() as u64,
+                sha256: digest(bytes),
+            };
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(store.path(item.sha256))
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+            expected.extend(item.encode());
+            expected.extend(bytes);
+            objects.push(item);
+        }
+        let manifest = Manifest {
+            context,
+            engine_genesis: [5; 32],
+            height: 1,
+            evidence,
+            objects,
+        };
+        let path = directory.join("public-wire");
+        let marker = directory.join("marks");
+        make_dir(&marker).unwrap();
+        let writer = BudgetedWriter {
+            file: new_file(&path).unwrap(),
+            budget: maintenance_fixture(&directory),
+            observed_path: Some(path.clone()),
+            publication: None,
+            written: 0,
+            materialized_files: 1,
+        };
+        let mut output = ExportStream::output(writer, marker, s28_export_limits());
+        output
+            .select_capacity(PublicationCapacity::DposI5LocalV1, 0)
+            .unwrap();
+        store.stream_public_history(&mut output, &manifest).unwrap();
+        let usage = output.usage();
+        output.writer.as_ref().unwrap().sync_all().unwrap();
+        drop(output);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert_eq!(usage.archive_bytes, expected.len() as u64);
+        assert_eq!(usage.seen_files, 2);
+        assert_eq!(usage.ciphertext_ancestry_bytes, 0);
+        assert_eq!(usage.stream_sha256, digest(&expected));
+        read_public_history(&mut std::io::Cursor::new(&expected), &manifest, None).unwrap();
+        let restored = directory.join("restored-public-objects");
+        make_dir(&restored).unwrap();
+        let budget = maintenance_fixture(&directory);
+        assert!(
+            read_public_history(
+                &mut std::io::Cursor::new(&expected[..expected.len() - 1]),
+                &manifest,
+                Some((&restored, &budget, None))
+            )
+            .is_err()
+        );
+        assert!(
+            restored
+                .join(hex::encode(manifest.objects[0].sha256))
+                .exists()
+        );
+        assert!(
+            !restored
+                .join(hex::encode(manifest.objects[1].sha256))
+                .exists()
+        );
+        read_public_history(
+            &mut std::io::Cursor::new(&expected),
+            &manifest,
+            Some((&restored, &budget, None)),
+        )
+        .unwrap();
+        for change in 0..4 {
+            let mut altered = expected.clone();
+            let last = altered.len() - 1;
+            match change {
+                0 => {
+                    altered.pop();
+                }
+                1 => altered[last] ^= 1,
+                2 => altered[PUBLIC_HISTORY.len() + 4 + 8] ^= 1,
+                _ => altered[0] ^= 1,
+            }
+            assert!(
+                read_public_history(&mut std::io::Cursor::new(altered), &manifest, None).is_err()
+            );
+        }
+        let mut missing = manifest.clone();
+        missing.objects.pop();
+        assert!(missing.validate().is_err());
+        let mut over = manifest.clone();
+        over.objects[0].length = Kind::Block.limit() + 1;
+        assert!(
+            store
+                .stream_public_history(&mut ExportStream::count(s28_export_limits()), &over)
+                .is_err()
+        );
+        fs::remove_file(store.path(manifest.objects[1].sha256)).unwrap();
+        assert!(
+            store
+                .stream_public_history(&mut ExportStream::count(s28_export_limits()), &manifest)
+                .is_err()
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
     /// Actual encrypted record/tree reader, with DATA-only export context and
     /// no Joint writer. It creates no financial history or replay capability.
@@ -5711,7 +6294,13 @@ pub(crate) mod tests {
             store.root = Some(root);
             previous = Some(manifest);
         }
-        let (usage, seen) = store.count_export_inventory(s28_export_limits()).unwrap();
+        let mut output = ExportStream::count(s28_export_limits());
+        output
+            .select_capacity(store.export_capacity(), store.anchor.generation)
+            .unwrap();
+        store.stream_export_ancestry(&mut output).unwrap();
+        let usage = output.usage();
+        let seen = output.seen;
         assert_eq!(store.count(), 1);
         assert_eq!(seen, expected_objects);
         assert_eq!(usage.seen_files, 6);
@@ -5733,7 +6322,12 @@ pub(crate) mod tests {
             .unwrap();
         store.anchor.generation = 2;
         store.anchor.manifest = manifest;
-        let next = store.count_export(s28_export_limits()).unwrap();
+        let mut output = ExportStream::count(s28_export_limits());
+        output
+            .select_capacity(store.export_capacity(), store.anchor.generation)
+            .unwrap();
+        store.stream_export_ancestry(&mut output).unwrap();
+        let next = output.usage();
         assert_eq!(next.seen_files, 7);
         assert_eq!(
             next.ciphertext_ancestry_bytes - framed,
@@ -6254,11 +6848,8 @@ pub(crate) fn runtime_fixture_archive_census(
         .read_exact(&mut magic)
         .map_err(|_| WalletError::Artifact)?;
     let head = Zeroizing::new(read_bounded_bytes(&mut input, 4096)?);
-    let n = read_u32(&mut input)?;
-    for _ in 0..n {
-        let _ = read_hash(&mut input)?;
-        let _ = read_bounded_bytes(&mut input, 1024 * 1024)?;
-    }
+    let (_, history) = read_archive_metadata(&mut input, &head)?;
+    read_public_history(&mut input, &history, None)?;
     let _ = read_bounded_bytes(&mut input, 2048)?;
     let mut objects = std::collections::BTreeMap::new();
     loop {
@@ -6410,16 +7001,11 @@ pub(crate) mod pndr_native {
         input
             .read_exact(&mut magic)
             .map_err(|_| WalletError::Artifact)?;
-        if magic != JOINT_EXPORT
-            || read_bounded_bytes(&mut input, 4096)? != *selection.head
-            || read_u32(&mut input)? != 3
-        {
+        if magic != JOINT_EXPORT || read_bounded_bytes(&mut input, 4096)? != *selection.head {
             return Err(WalletError::Artifact);
         }
-        for _ in 0..3 {
-            read_hash(&mut input)?;
-            read_bounded_bytes(&mut input, 1024 * 1024)?;
-        }
+        let (_, history) = read_archive_metadata(&mut input, &selection.head)?;
+        read_public_history(&mut input, &history, None)?;
         read_bounded_bytes(&mut input, 2048)?;
         let mut removed = None;
         loop {
@@ -6704,7 +7290,10 @@ pub(crate) fn history_stage<T>(stage: &'static str, result: Result<T>) -> Result
 }
 
 pub(crate) fn history_failure(stage: &'static str, error: &WalletError) {
-    #[cfg(all(test, feature = "pndr-send-candidate"))]
+    #[cfg(any(
+        feature = "pndr-local-network-candidate",
+        all(test, feature = "pndr-send-candidate")
+    ))]
     {
         let class = match error {
             WalletError::History => "HISTORY",
@@ -6717,11 +7306,17 @@ pub(crate) fn history_failure(stage: &'static str, error: &WalletError) {
             WalletError::Artifact => "ARTIFACT",
             WalletError::NotSynchronized => "NOT_SYNCHRONIZED",
             WalletError::Busy => "BUSY",
+            WalletError::Note => "NOTE",
+            WalletError::Network => "NETWORK",
+            WalletError::Crypto => "CRYPTO",
             _ => "OTHER",
         };
         eprintln!("S23_HISTORY_STAGE stage={stage} class={class}");
     }
-    #[cfg(not(all(test, feature = "pndr-send-candidate")))]
+    #[cfg(not(any(
+        feature = "pndr-local-network-candidate",
+        all(test, feature = "pndr-send-candidate")
+    )))]
     let _ = (stage, error);
 }
 

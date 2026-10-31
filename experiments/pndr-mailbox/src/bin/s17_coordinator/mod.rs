@@ -464,7 +464,9 @@ fn native_archive_slot(
 fn upload_object_limit(capacity: w::Capacity) -> usize {
     match capacity {
         w::Capacity::Legacy => 54,
-        w::Capacity::S18LabV1 | w::Capacity::S28LocalV1 => 3 + capacity.max_members(),
+        w::Capacity::S18LabV1 | w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
+            3 + capacity.max_members()
+        }
     }
 }
 fn upload_object_count_allowed(capacity: w::Capacity, count: usize) -> bool {
@@ -476,7 +478,7 @@ fn parse_upload_objects(
 ) -> Result<[std::collections::BTreeMap<usize, Vec<u8>>; 2]> {
     l::need(coordinator_request_length_allowed(capacity, body.len()))?;
     let mut r = l::Cursor::new(body);
-    let expanded = capacity == w::Capacity::S28LocalV1;
+    let expanded = capacity.is_extended_local();
     let count = if expanded {
         r.tag(b"PNDRS28UP\x01")?;
         l::need(r.array::<32>()? == capacity.identity())?;
@@ -587,7 +589,7 @@ mod s28_upload_wire_tests {
 }
 
 fn coordinator_request_limit(capacity: w::Capacity) -> usize {
-    if capacity == w::Capacity::S28LocalV1 {
+    if capacity.is_extended_local() {
         w::S28Local::MAX_INVENTORY_BYTES
     } else {
         (1 + upload_object_limit(capacity) * (65536 + 6)).max(8 * 1024 * 1024)
@@ -597,7 +599,7 @@ fn coordinator_request_length_allowed(capacity: w::Capacity, length: usize) -> b
     length <= coordinator_request_limit(capacity)
 }
 fn coordinator_response_limit(capacity: w::Capacity) -> usize {
-    if capacity == w::Capacity::S28LocalV1 {
+    if capacity.is_extended_local() {
         return w::S28Local::MAX_INVENTORY_BYTES;
     }
     // Two providers, each with recipient triplet and complete sender closure.
@@ -624,7 +626,9 @@ fn control_bytes(capacity: w::Capacity) -> u64 {
     match capacity {
         w::Capacity::Legacy => 38980,
         w::Capacity::S18LabV1 => 61129,
-        w::Capacity::S28LocalV1 => w::S28Local::CONTROL_SEALED_BYTES as u64,
+        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
+            w::S28Local::CONTROL_SEALED_BYTES as u64
+        }
     }
 }
 
@@ -632,7 +636,9 @@ fn control_plain_bytes(capacity: w::Capacity) -> usize {
     match capacity {
         w::Capacity::Legacy => 32768,
         w::Capacity::S18LabV1 => 51200,
-        w::Capacity::S28LocalV1 => w::S28Local::CONTROL_PLAINTEXT_BYTES,
+        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
+            w::S28Local::CONTROL_PLAINTEXT_BYTES
+        }
     }
 }
 
@@ -1381,7 +1387,7 @@ fn s28_evidence_batch_selection_keeps_exact_order_and_original_bounds() {
 }
 
 fn evidence_indices_allowed(capacity: w::Capacity, indices: &[usize]) -> bool {
-    indices == [0, 1, 2, 3] || (capacity == w::Capacity::S28LocalV1 && indices == [1, 3])
+    indices == [0, 1, 2, 3] || (capacity.is_extended_local() && indices == [1, 3])
 }
 
 fn append_evidence_page(
@@ -1745,7 +1751,7 @@ fn read_evidence_at(
         &scopes.iter().map(|scope| scope.index).collect::<Vec<_>>(),
     ))?;
     diagnostic.stage = EvidenceStage::ResponseEncode;
-    let expanded = pair.capacity == w::Capacity::S28LocalV1;
+    let expanded = pair.capacity.is_extended_local();
     let mut out = if expanded {
         let mut b = b"PNDRS17CV\x02".to_vec();
         b.extend(pair.capacity.identity());
@@ -1761,6 +1767,7 @@ fn read_evidence_at(
         diagnostic.stage = EvidenceStage::ResponseEncode;
         let scope = (index % 2) as u8;
         let (endpoint, e, m) = (read.endpoint, read.catalog, read.metrics);
+        l::need(e.read().grant().capacity == pair.capacity)?;
         evidence_response_growth(pair.capacity, out.len(), 1 + 32 * 9 + 8)?;
         out.push(scope);
         enrollment(&mut out, e, read.domain)?;
@@ -1802,7 +1809,7 @@ fn read_evidence_at(
         while at < head.count() {
             diagnostic.stage = EvidenceStage::PageRead;
             let limit = e.discover().max_page();
-            if expanded && l::is_s28_path(endpoint) {
+            if pair.capacity == w::Capacity::S28LocalV1 && l::is_s28_path(endpoint) {
                 // This owner-evidence boundary still reads its own fresh head
                 // and authenticates every original signed PAGE and raw event.
                 // Only its bounded transport groups change; no cache/fallback.
@@ -2044,7 +2051,9 @@ impl Driver {
         let selected_j4 = matches!(role, 2 | 3) && self.s25_j4_worker_selected()?;
         let capture = self.s25_j4_owner_capture(dir, role)?;
         let dir = capture.as_path();
-        let mut plan = if self.sender.pair.capacity == w::Capacity::S28LocalV1 {
+        let mut plan = if self.sender.pair.capacity == w::Capacity::DposI5LocalV1 {
+            b"PNDRS17A\x07".to_vec()
+        } else if self.sender.pair.capacity.is_extended_local() {
             b"PNDRS17A\x06".to_vec()
         } else if selected_j6 {
             b"PNDRS17A\x05".to_vec()
@@ -2060,7 +2069,7 @@ impl Driver {
         plan.push(role);
         path_blob(&mut plan, &self.sender.original)?;
         path_blob(&mut plan, &self.owner_backend)?;
-        if self.sender.pair.capacity == w::Capacity::S28LocalV1 {
+        if self.sender.pair.capacity.is_extended_local() {
             let root = self.sender.work.parent().ok_or(Error::Invalid)?;
             for leaf in [
                 "enrollment",
@@ -2220,7 +2229,13 @@ impl Driver {
             self.sender
                 .stable(&dir.join("native-binding"), &binding.encode())?;
             self.sender.stable(&dir.join("descriptor"), descriptor)?;
-            self.sender.stable(&dir.join("archive"), archive)?;
+            stage = "EXACT_ARCHIVE";
+            current_local::stable_native_archive(
+                &dir.join("archive"),
+                archive,
+                self.sender.pair.capacity,
+            )?;
+            stage = "EXACT_BINDING";
             self.retain_native_writer(&dir)?;
             let mut added_upload: [Upload; 2] = std::array::from_fn(|_| Upload {
                 members: vec![],
@@ -2948,7 +2963,7 @@ impl Driver {
     fn coverage_digest(&self, obligation: p::Id, until: u64) -> Result<p::Id> {
         let raw = self.evidence(None)?;
         let mut r = l::Cursor::new(&raw);
-        let expanded = self.sender.pair.capacity == w::Capacity::S28LocalV1;
+        let expanded = self.sender.pair.capacity.is_extended_local();
         r.tag(if expanded {
             b"PNDRS17CV\x02"
         } else {
@@ -3193,10 +3208,26 @@ impl Driver {
         tx.encode()
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        let capacity_diagnostic = self.sender.pair.capacity == w::Capacity::DposI5LocalV1
+            && op == 45
+            && body.get(32) == Some(&35);
+        let _capacity_scope = capacity_diagnostic.then(preflight::Scope::enter);
         let timed = self.replacement.is_none()
             && l::current_local_root(&self.sender.work).is_some_and(|root| s30::is_root(&root));
         let started = Instant::now();
-        let result = self.handle_inner(op, body);
+        let bare_i5_discovery = op == 32
+            && body.is_empty()
+            && self.startup_pending.as_ref().is_some_and(|pending| {
+                pending.is_i5_bare_history(&self.sender.work, self.sender.pair.capacity)
+                    || pending.is_i5_unsealed_history(&self.sender.work, self.sender.pair.capacity)
+            });
+        let result = if capacity_diagnostic {
+            preflight::at(preflight::Stage::RoutedCapacity, || {
+                self.handle_inner(op, body)
+            })
+        } else {
+            self.handle_inner(op, body)
+        };
         let core_ms = started.elapsed().as_millis();
         let started = Instant::now();
         // Observations keep their fresh authentication/readback. Exact object
@@ -3206,12 +3237,14 @@ impl Driver {
         // fresh coverage and the durable, writer-fenced ESCAPE decision; it adds
         // no object/receipt/publication obligation for this hook to retain.
         // Unknown operations retain by default.
-        let retention =
-            if result.is_ok() && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37 | 45 | 46) {
-                s30::retain_live_associations(self)
-            } else {
-                Ok(())
-            };
+        let retention = if result.is_ok()
+            && !bare_i5_discovery
+            && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37 | 45 | 46)
+        {
+            s30::retain_live_associations(self)
+        } else {
+            Ok(())
+        };
         let hook_ms = started.elapsed().as_millis();
         let started = Instant::now();
         let inventory: Result<()> = (|| {
@@ -3254,6 +3287,17 @@ impl Driver {
         if let Some(pending) = self.startup_pending.as_ref() {
             match op {
                 1 | 2 => (), // Only authenticated observation/current reads.
+                32 if body.is_empty()
+                    && pending
+                        .is_i5_unsealed_history(&self.sender.work, self.sender.pair.capacity) =>
+                {
+                    return s19::discover_i5_unsealed_current(self);
+                }
+                32 if body.is_empty()
+                    && pending.is_i5_bare_history(&self.sender.work, self.sender.pair.capacity) =>
+                {
+                    return s19::discover_i5_bare_current(self);
+                }
                 3 => {
                     pending.check_request(body)?;
                     let serial = pending.serial;
@@ -3269,6 +3313,13 @@ impl Driver {
                 }
                 _ => return Err(Error::Busy),
             }
+        }
+        if matches!(op, 33 | 36) && self.sender.pair.capacity == w::Capacity::DposI5LocalV1 {
+            if op == 36 {
+                return s26::rebind(self, body);
+            }
+            l::need(body.is_empty())?;
+            return s26::takeover(self);
         }
         if l::is_s28_path(&self.sender.work) && matches!(op, 33 | 36) {
             return Err(Error::Denied);
@@ -3396,7 +3447,7 @@ impl Driver {
             24 => {
                 l::need(body.is_empty())?;
                 l::need(self.native_copies.len() <= self.sender.pair.capacity.max_members())?;
-                let mut out = if self.sender.pair.capacity == w::Capacity::S28LocalV1 {
+                let mut out = if self.sender.pair.capacity.is_extended_local() {
                     let mut b = b"PNDRS28IN\x01".to_vec();
                     b.extend((self.native_copies.len() as u32).to_be_bytes());
                     b
@@ -3423,7 +3474,7 @@ impl Driver {
             19 => self.draft(body, false),
             20 => self.commit(body),
             44 if l::current_local_root(&self.sender.work)
-                .is_some_and(|root| l::is_current_nam_root(&root)) =>
+                .is_some_and(|root| l::is_current_local_owner_root(&root)) =>
             {
                 current_local::own_receive_evidence(self, body)
             }

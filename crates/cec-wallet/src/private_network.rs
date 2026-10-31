@@ -386,6 +386,7 @@ pub(crate) fn operation(request: &Request) -> (RouteRole, u16) {
         Request::StreamCheckpoints { .. } => (H, 18),
         Request::GetHealth => (H, 19),
         Request::GetMetrics => (H, 20),
+        Request::GetNativeValidators { .. } => (H, 21),
     }
 }
 
@@ -398,6 +399,10 @@ impl CheckedSelection {
             && self.binding.context == context_identity(genesis)
     }
     fn endpoint(&self, request: &Request) -> cec_api::Result<PrivateEndpoint> {
+        // The isolated I5 public-DATA carrier grants no private history route.
+        if matches!(request, Request::GetNativeValidators { .. }) {
+            return Err(Code::LocalAuthRequired);
+        }
         let (role, id) = operation(request);
         let (key, alias) = match role {
             RouteRole::Submission => (&self.submission_key, self.submission_alias.as_str()),
@@ -821,6 +826,10 @@ mod tests {
             socks: PrivateTorConfig::new(&socket, Duration::from_secs(2)).unwrap(),
             pin: signed,
         };
+        assert!(matches!(
+            selection.endpoint(&Request::GetNativeValidators { height: 1 }),
+            Err(Code::LocalAuthRequired)
+        ));
         for request in [
             Request::GetCheckpoint { height: 1 },
             Request::StreamCheckpoints {

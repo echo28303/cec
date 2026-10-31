@@ -1,0 +1,838 @@
+//! Canonical bounded claim data and private witness construction.
+//! These objects authenticate no chain history or economic transition themselves.
+use super::{
+    Reject, Result,
+    proof::Artifacts,
+    units::{Q, Units, exact_basis_split},
+};
+use crate::{
+    Id, digest,
+    genesis_partition::Role,
+    note::{self, FieldBytes},
+    proof::Membership,
+};
+use ff::Field;
+use pasta_curves::Fp;
+use std::collections::BTreeSet;
+use zeroize::{Zeroize, Zeroizing};
+pub const MAX_HISTORIES: usize = 2;
+pub const MAX_CLAIMS: usize = 4096;
+pub const MAX_STATEMENT_BYTES: usize = 1105;
+pub const EXIT_SECONDS: u64 = 604800;
+pub(crate) const CLAIM_TAG: u64 = 0x49324311;
+pub(crate) const NF_TAG: u64 = 0x49324312;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Pending = 1,
+    Committed = 2,
+    Active = 3,
+    Exit = 4,
+    Mature = 5,
+    Resolved = 6,
+    Reserved = 7,
+}
+impl Class {
+    pub fn is_shares(self) -> bool {
+        matches!(self, Self::Pending | Self::Committed | Self::Active)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exposure {
+    pub history: Id,
+    pub basis: Units,
+    pub accounted: Units,
+    pub paid: Units,
+    pub debt: Units,
+}
+impl Exposure {
+    pub fn new(history: Id, basis: Units) -> Self {
+        Self {
+            history,
+            basis,
+            accounted: Units::ZERO,
+            paid: Units::ZERO,
+            debt: Units::ZERO,
+        }
+    }
+}
+/// Share and Reserved classes use ownership units. Reserved units are bound to
+/// one accepted request. Exit uses asset quanta. Mature contains only the same
+/// owner's freely mergeable carry strictly below one native atom.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Metadata {
+    pub pool: Id,
+    pub role: Role,
+    pub class: Class,
+    pub units: Units,
+    pub effective_height: u64,
+    pub maturity_seconds: u128,
+    pub reservation: Id,
+    pub exposures: Vec<Exposure>,
+}
+impl Metadata {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.pool == [0; 32]
+            || self.effective_height == 0
+            || self.exposures.len() > MAX_HISTORIES
+            || ((self.class.is_shares() || self.class == Class::Reserved)
+                && (self.units == Units::ZERO || self.maturity_seconds != 0))
+            || ((self.class == Class::Reserved) != (self.reservation != [0; 32]))
+            || (matches!(self.class, Class::Exit | Class::Resolved) && self.maturity_seconds == 0)
+            || (self.class == Class::Mature
+                && (self.units.get() >= Q
+                    || self.maturity_seconds != 0
+                    || !self.exposures.is_empty()))
+            || self.maturity_seconds > u128::from(u64::MAX) + u128::from(EXIT_SECONDS)
+        {
+            return Err(Reject::Bounds);
+        }
+        let mut b = b"DPCM\x01\x00".to_vec();
+        b.extend(self.pool);
+        b.push(match self.role {
+            Role::SelfBond => 1,
+            Role::Delegation => 2,
+        });
+        b.push(self.class as u8);
+        b.extend(self.units.encode());
+        b.extend(self.effective_height.to_le_bytes());
+        b.extend(self.maturity_seconds.to_le_bytes());
+        b.extend(self.reservation);
+        b.push(self.exposures.len() as u8);
+        let mut previous = None;
+        for e in &self.exposures {
+            if e.history == [0; 32]
+                || e.basis == Units::ZERO
+                || previous.is_some_and(|p| p >= e.history)
+                || (self.class != Class::Resolved
+                    && (e.accounted != Units::ZERO
+                        || e.paid != Units::ZERO
+                        || e.debt != Units::ZERO))
+            {
+                return Err(Reject::Encoding);
+            }
+            previous = Some(e.history);
+            b.extend(e.history);
+            b.extend(e.basis.encode());
+            b.extend(e.accounted.encode());
+            b.extend(e.paid.encode());
+            b.extend(e.debt.encode());
+        }
+        Ok(b)
+    }
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() < 105 || &b[..6] != b"DPCM\x01\x00" {
+            return Err(Reject::Encoding);
+        }
+        let count = b[104] as usize;
+        if count > MAX_HISTORIES || b.len() != 105 + 64 * count {
+            return Err(Reject::Encoding);
+        }
+        let exposures = b[105..]
+            .chunks_exact(64)
+            .map(|e| {
+                Ok(Exposure {
+                    history: e[..32].try_into().unwrap(),
+                    basis: Units::decode(&e[32..40])?,
+                    accounted: Units::decode(&e[40..48])?,
+                    paid: Units::decode(&e[48..56])?,
+                    debt: Units::decode(&e[56..64])?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let value = Self {
+            pool: b[6..38].try_into().unwrap(),
+            role: match b[38] {
+                1 => Role::SelfBond,
+                2 => Role::Delegation,
+                _ => return Err(Reject::Encoding),
+            },
+            class: match b[39] {
+                1 => Class::Pending,
+                2 => Class::Committed,
+                3 => Class::Active,
+                4 => Class::Exit,
+                5 => Class::Mature,
+                6 => Class::Resolved,
+                7 => Class::Reserved,
+                _ => return Err(Reject::Encoding),
+            },
+            units: Units::decode(&b[40..48])?,
+            effective_height: u64::from_le_bytes(b[48..56].try_into().unwrap()),
+            maturity_seconds: u128::from_le_bytes(b[56..72].try_into().unwrap()),
+            reservation: b[72..104].try_into().unwrap(),
+            exposures,
+        };
+        if value.encode()? != b {
+            return Err(Reject::Encoding);
+        }
+        Ok(value)
+    }
+    pub fn identity(&self) -> Result<Id> {
+        Ok(digest(
+            b"CEC/DPoS/claim-public-facts/v1",
+            &[&self.encode()?],
+        ))
+    }
+    /// Terminal append budget: each additional history, full exit request,
+    /// realization, approved liability resolution, redemption, and eventual
+    /// mature-carry merge.
+    /// Mature merges free two/use one reserve.
+    pub fn reserved_slots(&self) -> u32 {
+        if self.class.is_shares() {
+            (MAX_HISTORIES - self.exposures.len()) as u32 + 5
+        } else if self.class == Class::Reserved {
+            4
+        } else if self.class == Class::Exit {
+            3
+        } else if self.class == Class::Resolved {
+            2
+        } else {
+            1
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Claim {
+    pub(crate) owner: FieldBytes,
+    pub(crate) origin: Id,
+    pub(crate) rho: FieldBytes,
+    pub metadata: Metadata,
+}
+impl Claim {
+    pub fn commitment(&self, binding: Id, profile: Id) -> Result<FieldBytes> {
+        if self.owner.is_zero() || self.rho.is_zero() || self.origin == [0; 32] {
+            return Err(Reject::Authorization);
+        }
+        let values = [
+            note::asset_limbs(binding).to_vec(),
+            note::asset_limbs(profile).to_vec(),
+            note::asset_limbs(self.origin).to_vec(),
+            note::asset_limbs(self.metadata.identity()?).to_vec(),
+            vec![self.owner.field(), self.rho.field()],
+        ]
+        .concat();
+        Ok(FieldBytes::from_field(
+            values
+                .into_iter()
+                .fold(Fp::from(CLAIM_TAG), |h, x| note::hash([h, x])),
+        ))
+    }
+    pub fn nullifier(&self, binding: Id, profile: Id, secret: Fp) -> Result<FieldBytes> {
+        if note::owner(secret).map_err(|_| Reject::Authorization)? != self.owner.field() {
+            return Err(Reject::Authorization);
+        }
+        Ok(FieldBytes::from_field(note::hash([
+            Fp::from(NF_TAG),
+            secret,
+            self.commitment(binding, profile)?.field(),
+        ])))
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Adopt = 1,
+    Split = 2,
+    AttachSelectedHistory = 3,
+    Exit = 4,
+    Redeem = 5,
+    Merge = 6,
+    Settle = 7,
+    RequestExit = 8,
+    RealizeExit = 9,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Statement {
+    /// Full authenticated ordinary NAM context identity, bound in this same proof.
+    pub nam_context: Id,
+    /// Ordinary accepted native note-tree anchor, separate from the claim root.
+    pub native_root: FieldBytes,
+    pub binding: Id,
+    pub profile: Id,
+    /// Authenticated retained claim-state anchor; changes only with claim state.
+    /// Live consumption/economic authority is checked independently by the reducer.
+    pub checkpoint: Id,
+    pub action: Action,
+    pub entitlement: Id,
+    pub genesis_owner: FieldBytes,
+    pub root: FieldBytes,
+    pub nullifiers: Vec<FieldBytes>,
+    pub inputs: Vec<Metadata>,
+    pub outputs: Vec<(FieldBytes, Metadata)>,
+    pub payout_atoms: u64,
+    /// Ordinary native note commitment, proved to the same private claim owner.
+    pub payout_commitment: Option<FieldBytes>,
+}
+impl Statement {
+    pub(crate) fn fields(&self) -> Result<Vec<Fp>> {
+        if [
+            self.binding,
+            self.profile,
+            self.checkpoint,
+            self.nam_context,
+        ]
+        .contains(&[0; 32])
+        {
+            return Err(Reject::Context);
+        }
+        if self.native_root.is_zero() {
+            return Err(Reject::Context);
+        }
+        let shape = (self.inputs.len(), self.outputs.len());
+        let valid = match self.action {
+            Action::Adopt => shape == (0, 1),
+            Action::Split => shape == (1, 2),
+            Action::AttachSelectedHistory | Action::RequestExit => {
+                matches!(shape, (1, 1) | (1, 2))
+            }
+            Action::Exit | Action::Redeem | Action::Settle | Action::RealizeExit => shape == (1, 1),
+            Action::Merge => shape == (2, 1),
+        };
+        if !valid
+            || self.nullifiers.len() != shape.0
+            || self.payout_atoms > crate::supply::TOTAL_CEC as u64
+            || ((self.payout_atoms > 0) != self.payout_commitment.is_some())
+            || self.payout_commitment.is_some_and(|cm| cm.is_zero())
+            || (self.payout_atoms > 0 && !matches!(self.action, Action::Redeem | Action::Merge))
+        {
+            return Err(Reject::Encoding);
+        }
+        let mut fields = [
+            note::asset_limbs(self.binding).to_vec(),
+            note::asset_limbs(self.profile).to_vec(),
+            note::asset_limbs(self.checkpoint).to_vec(),
+            vec![Fp::from(self.action as u64), Fp::from(self.payout_atoms)],
+        ]
+        .concat();
+        if self.action == Action::Adopt {
+            if self.entitlement == [0; 32]
+                || self.genesis_owner.is_zero()
+                || !self.root.is_zero()
+                || self.payout_atoms != 0
+            {
+                return Err(Reject::Encoding);
+            }
+            fields.extend(note::asset_limbs(self.entitlement));
+            fields.push(self.genesis_owner.field());
+        } else {
+            if self.entitlement != [0; 32]
+                || !self.genesis_owner.is_zero()
+                || self.root.is_zero()
+                || self.nullifiers.iter().any(|n| n.is_zero())
+                || self
+                    .nullifiers
+                    .iter()
+                    .map(|n| n.bytes())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != shape.0
+            {
+                return Err(Reject::Encoding);
+            }
+            fields.push(self.root.field());
+            for (n, m) in self.nullifiers.iter().zip(&self.inputs) {
+                fields.push(n.field());
+                fields.extend(note::asset_limbs(m.identity()?));
+            }
+        }
+        for (cm, m) in &self.outputs {
+            if cm.is_zero() {
+                return Err(Reject::Bounds);
+            }
+            fields.push(cm.field());
+            fields.extend(note::asset_limbs(m.identity()?));
+        }
+        fields.push(
+            self.payout_commitment
+                .unwrap_or(FieldBytes::from_field(Fp::ZERO))
+                .field(),
+        );
+        fields.push(self.native_root.field());
+        fields.extend(note::asset_limbs(self.nam_context));
+        Ok(fields)
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.fields()?;
+        let mut b = b"DPCS\x01\x00".to_vec();
+        b.extend(self.binding);
+        b.extend(self.profile);
+        b.extend(self.checkpoint);
+        b.push(self.action as u8);
+        b.extend(self.payout_atoms.to_le_bytes());
+        b.extend(self.entitlement);
+        b.extend(self.genesis_owner.bytes());
+        b.extend(self.root.bytes());
+        b.push(self.outputs.len() as u8);
+        for n in &self.nullifiers {
+            b.extend(n.bytes());
+        }
+        for m in self
+            .inputs
+            .iter()
+            .chain(self.outputs.iter().map(|(_, m)| m))
+        {
+            let bytes = m.encode()?;
+            b.extend((bytes.len() as u16).to_le_bytes());
+            b.extend(bytes);
+        }
+        for (cm, _) in &self.outputs {
+            b.extend(cm.bytes());
+        }
+        b.extend(
+            self.payout_commitment
+                .unwrap_or(FieldBytes::from_field(Fp::ZERO))
+                .bytes(),
+        );
+        b.extend(self.native_root.bytes());
+        b.extend(self.nam_context);
+        Ok(b)
+    }
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x01\x00" {
+            return Err(Reject::Encoding);
+        }
+        let action = match b[102] {
+            1 => Action::Adopt,
+            2 => Action::Split,
+            3 => Action::AttachSelectedHistory,
+            4 => Action::Exit,
+            5 => Action::Redeem,
+            6 => Action::Merge,
+            7 => Action::Settle,
+            8 => Action::RequestExit,
+            9 => Action::RealizeExit,
+            _ => return Err(Reject::Encoding),
+        };
+        let ni = if action == Action::Adopt {
+            0
+        } else if action == Action::Merge {
+            2
+        } else {
+            1
+        };
+        let no = b[207] as usize;
+        if no == 0 || no > 2 {
+            return Err(Reject::Encoding);
+        }
+        let mut offset = 208;
+        let mut nullifiers = vec![];
+        let field = |start: usize| {
+            FieldBytes::new(
+                b.get(start..start + 32)
+                    .ok_or(Reject::Encoding)?
+                    .try_into()
+                    .unwrap(),
+            )
+            .map_err(|_| Reject::Encoding)
+        };
+        for _ in 0..ni {
+            nullifiers.push(field(offset)?);
+            offset += 32;
+        }
+        let mut metadata = vec![];
+        for _ in 0..ni + no {
+            let len = u16::from_le_bytes(
+                b.get(offset..offset + 2)
+                    .ok_or(Reject::Encoding)?
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            offset += 2;
+            if len > 233 {
+                return Err(Reject::Bounds);
+            }
+            metadata.push(Metadata::decode(
+                b.get(offset..offset + len).ok_or(Reject::Encoding)?,
+            )?);
+            offset += len;
+        }
+        let outputs_meta = metadata.split_off(ni);
+        let mut outputs = vec![];
+        for m in outputs_meta {
+            outputs.push((field(offset)?, m));
+            offset += 32;
+        }
+        let payout = field(offset)?;
+        offset += 32;
+        let native_root = field(offset)?;
+        offset += 32;
+        let nam_context = b
+            .get(offset..offset + 32)
+            .ok_or(Reject::Encoding)?
+            .try_into()
+            .unwrap();
+        offset += 32;
+        if offset != b.len() {
+            return Err(Reject::Encoding);
+        }
+        let statement = Self {
+            nam_context,
+            native_root,
+            binding: b[6..38].try_into().unwrap(),
+            profile: b[38..70].try_into().unwrap(),
+            checkpoint: b[70..102].try_into().unwrap(),
+            action,
+            payout_atoms: u64::from_le_bytes(b[103..111].try_into().unwrap()),
+            payout_commitment: (!payout.is_zero()).then_some(payout),
+            entitlement: b[111..143].try_into().unwrap(),
+            genesis_owner: field(143)?,
+            root: field(175)?,
+            nullifiers,
+            inputs: metadata,
+            outputs,
+        };
+        if statement.encode()? != b {
+            return Err(Reject::Encoding);
+        }
+        Ok(statement)
+    }
+}
+#[derive(Clone)]
+pub struct Evidence {
+    pub statement: Statement,
+    pub proof: Vec<u8>,
+}
+#[derive(Clone)]
+pub struct Witness {
+    pub(crate) secret: Fp,
+    pub(crate) inputs: Vec<Claim>,
+    pub(crate) memberships: Vec<Membership>,
+    pub(crate) outputs: Vec<Claim>,
+    pub(crate) payout: Option<note::Opening>,
+    pub statement: Statement,
+}
+
+impl Claim {
+    /// Fresh association data, not entitlement, inclusion or spending authority.
+    pub fn new(secret: Fp, origin: Id, metadata: Metadata) -> Result<Self> {
+        use rand::{rand_core::UnwrapErr, rngs::SysRng};
+        let owner = FieldBytes::from_field(note::owner(secret).map_err(|_| Reject::Authorization)?);
+        let mut rho = Fp::random(&mut UnwrapErr(SysRng));
+        while rho == Fp::ZERO {
+            rho = Fp::random(&mut UnwrapErr(SysRng));
+        }
+        let claim = Self {
+            owner,
+            origin,
+            rho: FieldBytes::from_field(rho),
+            metadata,
+        };
+        claim.validate()?;
+        Ok(claim)
+    }
+    fn validate(&self) -> Result<()> {
+        if self.owner.is_zero() || self.rho.is_zero() || self.origin == [0; 32] {
+            return Err(Reject::Authorization);
+        }
+        self.metadata.encode()?;
+        Ok(())
+    }
+    pub fn owner(&self) -> FieldBytes {
+        self.owner
+    }
+    pub fn origin(&self) -> Id {
+        self.origin
+    }
+    /// Contains private owner association and rho. Encrypt before persistence or delivery.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.validate()?;
+        let mut b = Zeroizing::new(b"DPCC\x01\x00".to_vec());
+        b.extend(self.owner.bytes());
+        b.extend(self.origin);
+        b.extend(self.rho.bytes());
+        b.extend(self.metadata.encode()?);
+        Ok(b)
+    }
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if !(207..=335).contains(&b.len()) || &b[..6] != b"DPCC\x01\x00" {
+            return Err(Reject::Encoding);
+        }
+        let field = |bytes: &[u8]| {
+            FieldBytes::new(bytes.try_into().map_err(|_| Reject::Encoding)?)
+                .map_err(|_| Reject::Encoding)
+        };
+        let claim = Self {
+            owner: field(&b[6..38])?,
+            origin: b[38..70].try_into().unwrap(),
+            rho: field(&b[70..102])?,
+            metadata: Metadata::decode(&b[102..])?,
+        };
+        claim.validate()?;
+        Ok(claim)
+    }
+}
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.owner.zeroize();
+        self.origin.zeroize();
+        self.rho.zeroize();
+    }
+}
+
+impl Evidence {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.proof.is_empty() || self.proof.len() > 65536 {
+            return Err(Reject::Encoding);
+        }
+        let statement = self.statement.encode()?;
+        let mut b = b"DPCE\x01\x00".to_vec();
+        b.extend((statement.len() as u16).to_le_bytes());
+        b.extend(statement);
+        b.extend((self.proof.len() as u32).to_le_bytes());
+        b.extend(&self.proof);
+        Ok(b)
+    }
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() < 12 || b.len() > 65536 + MAX_STATEMENT_BYTES + 12 || &b[..6] != b"DPCE\x01\x00"
+        {
+            return Err(Reject::Encoding);
+        }
+        let n = u16::from_le_bytes(b[6..8].try_into().unwrap()) as usize;
+        if n > MAX_STATEMENT_BYTES || 8 + n + 4 > b.len() {
+            return Err(Reject::Encoding);
+        }
+        let statement = Statement::decode(&b[8..8 + n])?;
+        let len = u32::from_le_bytes(b[8 + n..12 + n].try_into().unwrap()) as usize;
+        if len == 0 || len > 65536 || 12 + n + len != b.len() {
+            return Err(Reject::Encoding);
+        }
+        Ok(Self {
+            statement,
+            proof: b[12 + n..].to_vec(),
+        })
+    }
+    pub fn identity(&self) -> Result<Id> {
+        Ok(digest(b"CEC/DPoS/evidence/v1", &[&self.encode()?]))
+    }
+}
+
+impl Witness {
+    pub fn adoption(
+        binding: Id,
+        checkpoint: Id,
+        entitlement: Id,
+        secret: Fp,
+        metadata: Metadata,
+        nam_context: Id,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        let profile = Artifacts::profile();
+        let claim = Claim::new(secret, entitlement, metadata)?;
+        let statement = Statement {
+            nam_context,
+            native_root,
+            binding,
+            profile,
+            checkpoint,
+            action: Action::Adopt,
+            entitlement,
+            genesis_owner: claim.owner,
+            root: FieldBytes::from_field(Fp::ZERO),
+            nullifiers: vec![],
+            inputs: vec![],
+            outputs: vec![(claim.commitment(binding, profile)?, claim.metadata.clone())],
+            payout_atoms: 0,
+            payout_commitment: None,
+        };
+        statement.fields()?;
+        Ok(Self {
+            secret,
+            inputs: vec![],
+            memberships: vec![],
+            outputs: vec![claim],
+            payout: None,
+            statement,
+        })
+    }
+    /// Supply actual retained claims and paths. Economic outputs and the claim-state
+    /// anchor remain subject to independent live ledger checks after proof verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn continuation(
+        binding: Id,
+        checkpoint: Id,
+        root: FieldBytes,
+        inputs: &[Claim],
+        memberships: Vec<Membership>,
+        secret: Fp,
+        outputs: Vec<Metadata>,
+        action: Action,
+        payout: Option<note::Opening>,
+        nam_context: Id,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        if inputs.is_empty()
+            || inputs.len() > 2
+            || memberships.len() != inputs.len()
+            || action == Action::Adopt
+        {
+            return Err(Reject::Encoding);
+        }
+        let profile = Artifacts::profile();
+        let owner = FieldBytes::from_field(note::owner(secret).map_err(|_| Reject::Authorization)?);
+        let mut nullifiers = Vec::with_capacity(inputs.len());
+        for (claim, path) in inputs.iter().zip(&memberships) {
+            let cm = claim.commitment(binding, profile)?;
+            if path.root(cm) != root {
+                return Err(Reject::Context);
+            }
+            nullifiers.push(claim.nullifier(binding, profile, secret)?);
+        }
+        let (payout_atoms, payout_commitment) = if let Some(note) = &payout {
+            if note.asset != note::NATIVE || note.owner != owner {
+                return Err(Reject::Authorization);
+            }
+            (
+                note.amount,
+                Some(note.commitment().map_err(|_| Reject::Encoding)?),
+            )
+        } else {
+            (0, None)
+        };
+        let produced = outputs
+            .into_iter()
+            .map(|metadata| Claim::new(secret, inputs[0].origin, metadata))
+            .collect::<Result<Vec<_>>>()?;
+        let statement = Statement {
+            nam_context,
+            native_root,
+            binding,
+            profile,
+            checkpoint,
+            action,
+            entitlement: [0; 32],
+            genesis_owner: FieldBytes::from_field(Fp::ZERO),
+            root,
+            nullifiers,
+            inputs: inputs.iter().map(|c| c.metadata.clone()).collect(),
+            outputs: produced
+                .iter()
+                .map(|c| Ok((c.commitment(binding, profile)?, c.metadata.clone())))
+                .collect::<Result<_>>()?,
+            payout_atoms,
+            payout_commitment,
+        };
+        statement.fields()?;
+        Ok(Self {
+            secret,
+            inputs: inputs.to_vec(),
+            memberships,
+            outputs: produced,
+            payout,
+            statement,
+        })
+    }
+    pub fn input_claims(&self) -> &[Claim] {
+        &self.inputs
+    }
+    pub fn input_memberships(&self) -> &[Membership] {
+        &self.memberships
+    }
+    pub fn output_claims(&self) -> &[Claim] {
+        &self.outputs
+    }
+    pub fn payout_opening(&self) -> Option<&note::Opening> {
+        self.payout.as_ref()
+    }
+}
+impl Drop for Witness {
+    fn drop(&mut self) {
+        self.secret = Fp::ZERO;
+    }
+}
+
+/// Exact proportional split preserves each exposure in its historical basis.
+/// It selects no native request or settlement authority.
+pub fn split_metadata(input: &Metadata, left: Units) -> Result<Vec<Metadata>> {
+    if !input.class.is_shares() || left == Units::ZERO || left >= input.units {
+        return Err(Reject::Bounds);
+    }
+    let mut a = input.clone();
+    let mut b = input.clone();
+    a.units = left;
+    b.units = input.units.checked_sub(left)?;
+    for ((old, x), y) in input
+        .exposures
+        .iter()
+        .zip(&mut a.exposures)
+        .zip(&mut b.exposures)
+    {
+        x.basis = exact_basis_split(old.basis, left, input.units)?;
+        y.basis = old.basis.checked_sub(x.basis)?;
+    }
+    a.encode()?;
+    b.encode()?;
+    Ok(vec![a, b])
+}
+
+impl Witness {
+    /// Reconstruct the exact private randomized plan retained before proof dispatch.
+    /// This validates association data; it never conveys verified claim authority.
+    pub fn retained(
+        statement: Statement,
+        secret: Fp,
+        inputs: Vec<Claim>,
+        memberships: Vec<Membership>,
+        outputs: Vec<Claim>,
+        payout: Option<note::Opening>,
+    ) -> Result<Self> {
+        statement.fields()?;
+        if statement.profile != Artifacts::profile()
+            || inputs.len() != statement.inputs.len()
+            || memberships.len() != inputs.len()
+            || outputs.len() != statement.outputs.len()
+        {
+            return Err(Reject::Context);
+        }
+        let owner = FieldBytes::from_field(note::owner(secret).map_err(|_| Reject::Authorization)?);
+        let mut rhos = BTreeSet::new();
+        for (index, (input, path)) in inputs.iter().zip(&memberships).enumerate() {
+            if input.owner != owner
+                || input.metadata != statement.inputs[index]
+                || input.nullifier(statement.binding, statement.profile, secret)?
+                    != statement.nullifiers[index]
+                || path.root(input.commitment(statement.binding, statement.profile)?)
+                    != statement.root
+            {
+                return Err(Reject::Authorization);
+            }
+            rhos.insert(input.rho.bytes());
+        }
+        for (index, output) in outputs.iter().enumerate() {
+            let origin = inputs
+                .first()
+                .map_or(statement.entitlement, |claim| claim.origin);
+            if output.owner != owner
+                || output.origin != origin
+                || output.metadata != statement.outputs[index].1
+                || output.commitment(statement.binding, statement.profile)?
+                    != statement.outputs[index].0
+                || !rhos.insert(output.rho.bytes())
+            {
+                return Err(Reject::Authorization);
+            }
+        }
+        if statement.action == Action::Adopt && statement.genesis_owner != owner {
+            return Err(Reject::Authorization);
+        }
+        match &payout {
+            Some(opening)
+                if opening.asset == note::NATIVE
+                    && opening.owner == owner
+                    && opening.amount == statement.payout_atoms
+                    && Some(opening.commitment().map_err(|_| Reject::Encoding)?)
+                        == statement.payout_commitment =>
+            {
+                ()
+            }
+            None if statement.payout_atoms == 0 && statement.payout_commitment.is_none() => (),
+            _ => return Err(Reject::Authorization),
+        }
+        Ok(Self {
+            secret,
+            inputs,
+            memberships,
+            outputs,
+            payout,
+            statement,
+        })
+    }
+}

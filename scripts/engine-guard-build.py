@@ -24,10 +24,10 @@ from cec_resource_policy import _default_support, load_policy, require_fixed_bud
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = _default_support()
-SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go",
+SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go", "genesis_pop.go",
                 "sync_protocol.go", "sync_control.go", "sync_socket.go",
                 "sync_lifecycle.go", "sync_native.go", "native_storage.go", "native_storage_protocol.go"]
-TEST_FILES = ["guard_test.go", "sync_protocol_test.go", "sync_control_test.go",
+TEST_FILES = ["guard_test.go", "genesis_pop_test.go", "sync_protocol_test.go", "sync_control_test.go",
               "sync_socket_test.go", "sync_lifecycle_test.go", "sync_native_test.go", "native_storage_test.go",
               "sync_native_logging_test.go"]
 

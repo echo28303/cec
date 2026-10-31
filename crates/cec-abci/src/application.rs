@@ -4,10 +4,13 @@ use cec_core::{
     Id,
     block_context::{BlockContext, ConsensusTime},
 };
+#[cfg(test)]
+use cec_ledger::NativeBlockInput;
 use cec_ledger::{Ledger, LedgerError};
 use cec_store::DurableWriter;
 use std::{
     collections::BTreeSet,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -27,8 +30,14 @@ pub struct CecApplication {
     candidates: Arc<Mutex<crate::candidate_cache::CandidateCache>>,
     crypto: Arc<cec_crypto::NativeCrypto>,
     handshake_observed: Arc<AtomicBool>,
+    native_source: Option<Arc<FinalizedNativeSource>>,
 }
 
+struct FinalizedNativeSource {
+    helper: Arc<crate::native::NativeExecutable>,
+    engine_genesis: PathBuf,
+    rpc: String,
+}
 // Test binaries can exercise the real read-only callbacks over authenticated
 // public history without opening/copying a signer identity or durable database.
 // This entire type disappears from non-test builds; ordinary test fixtures still
@@ -73,6 +82,16 @@ impl TestApplicationWriter {
     ) -> Result<cec_store::CheckpointRecord, cec_store::StoreError> {
         self.durable()
             .prepare_checkpoint_with_context(context, entries, hash)
+    }
+    fn prepare_checkpoint_with_native_context(
+        &self,
+        context: BlockContext,
+        entries: &[Vec<u8>],
+        hash: Id,
+        native: &NativeBlockInput,
+    ) -> Result<cec_store::CheckpointRecord, cec_store::StoreError> {
+        self.durable()
+            .prepare_checkpoint_with_native_context(context, entries, hash, native)
     }
     fn stage_checkpoint(
         &self,
@@ -129,7 +148,7 @@ fn block_context(
     if engine_hash == Some([0; 32]) {
         return Err("ENGINE_BLOCK_HASH_INVALID");
     }
-    if !ledger.descriptor().swaps_enabled() {
+    if !ledger.descriptor().swaps_enabled() && ledger.staking().is_none() {
         return Ok(BlockContext {
             engine_hash,
             height,
@@ -206,6 +225,51 @@ impl CecApplication {
         writer: Arc<DurableWriter>,
         genesis: Arc<ApplicationGenesis>,
     ) -> Result<Self, cec_store::StoreError> {
+        Self::configured(writer, genesis, None)
+    }
+    /// Separate local DPoS startup requires a complete native evidence source.
+    /// The URL transports bytes; every result is bound to actual FinalizeBlock.
+    pub fn new_dpos_i5(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        let rpc = engine_rpc
+            .strip_prefix("http://")
+            .ok_or(cec_store::StoreError::Configuration)?;
+        let endpoint: std::net::SocketAddr = rpc
+            .strip_suffix('/')
+            .unwrap_or(rpc)
+            .parse()
+            .map_err(|_| cec_store::StoreError::Configuration)?;
+        if !endpoint.ip().is_loopback()
+            || endpoint.port() == 0
+            || genesis.ledger().staking().is_none()
+        {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        let helper = genesis
+            .native_executable()
+            .ok_or(cec_store::StoreError::Configuration)?;
+        Self::configured(
+            writer,
+            genesis,
+            Some(Arc::new(FinalizedNativeSource {
+                helper,
+                engine_genesis: engine_genesis.to_path_buf(),
+                rpc: engine_rpc.to_owned(),
+            })),
+        )
+    }
+    fn configured(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        native_source: Option<Arc<FinalizedNativeSource>>,
+    ) -> Result<Self, cec_store::StoreError> {
+        if genesis.ledger().staking().is_some() && native_source.is_none() {
+            return Err(cec_store::StoreError::Configuration);
+        }
         // The explicit evaluation genesis factory authorizes offline replay,
         // never a live ABCI application. Refuse before consulting its writer or
         // creating proposal caches and any reachable actionable callbacks.
@@ -229,6 +293,7 @@ impl CecApplication {
             candidates: Arc::new(Mutex::new(crate::candidate_cache::CandidateCache::default())),
             crypto,
             handshake_observed: Arc::new(AtomicBool::new(false)),
+            native_source,
         })
     }
 
@@ -256,6 +321,7 @@ impl CecApplication {
             candidates: Arc::new(Mutex::new(crate::candidate_cache::CandidateCache::default())),
             crypto,
             handshake_observed: Arc::new(AtomicBool::new(false)),
+            native_source: None,
         })
     }
 
@@ -512,12 +578,13 @@ impl Application for CecApplication {
                         status: response_process_proposal::ProposalStatus::Reject as i32,
                     };
                 };
-                let cached = require(
-                    self.candidates
-                        .lock()
-                        .map_err(|_| "candidate cache lock poisoned"),
-                )
-                .contains_with_context(&snapshot, context, &request.txs);
+                let cached = snapshot.staking().is_none()
+                    && require(
+                        self.candidates
+                            .lock()
+                            .map_err(|_| "candidate cache lock poisoned"),
+                    )
+                    .contains_with_context(&snapshot, context, &request.txs);
                 crate::callback_metrics::candidate(cached);
                 if cached {
                     true
@@ -575,7 +642,30 @@ impl Application for CecApplication {
         // Durable replay/conflict semantics precede any in-memory reuse. The
         // parent may already have advanced after an exact repeated FinalizeBlock.
         let existing = require(self.writer.checkpoint_record(height));
-        let record = if existing.is_some() {
+        let record = if let Some(staking) = snapshot.staking() {
+            let source = require(
+                self.native_source
+                    .as_ref()
+                    .ok_or("DPOS_NATIVE_EVIDENCE_SOURCE_MISSING"),
+            );
+            let entries = request.txs.iter().map(|tx| tx.to_vec()).collect::<Vec<_>>();
+            let native = require(crate::observer::inspect_finalized_native(
+                &self.genesis,
+                &source.helper,
+                &source.engine_genesis,
+                &source.rpc,
+                context,
+                existing
+                    .as_ref()
+                    .map_or(snapshot.state_hash(), |record| record.previous_hash),
+                &entries,
+                staking,
+            ));
+            require(
+                self.writer
+                    .prepare_checkpoint_with_native_context(context, &entries, block_hash, &native),
+            )
+        } else if existing.is_some() {
             let entries = request
                 .txs
                 .iter()
@@ -612,7 +702,20 @@ impl Application for CecApplication {
                 .lock()
                 .map_err(|_| "ABCI lifecycle lock poisoned"),
         ) = Some((record.height, record.input_hash));
+        let validator_updates = record
+            .validator_update
+            .into_iter()
+            .map(|update| ValidatorUpdate {
+                pub_key: Some(tendermint_proto::v0_38::crypto::PublicKey {
+                    sum: Some(tendermint_proto::v0_38::crypto::public_key::Sum::Ed25519(
+                        update.consensus.to_vec(),
+                    )),
+                }),
+                power: require(i64::try_from(update.power)),
+            })
+            .collect();
         ResponseFinalizeBlock {
+            validator_updates,
             tx_results: request
                 .txs
                 .iter()

@@ -60,6 +60,7 @@ fn current_candidate(raw: &[u8]) -> Result<cec_nam::operation::Candidate> {
     if !matches!(
         candidate.body.kind,
         cec_nam::operation::Kind::Transfer
+            | cec_nam::operation::Kind::DposClaim { .. }
             | cec_nam::operation::Kind::Register { .. }
             | cec_nam::operation::Kind::Mint { .. }
             | cec_nam::operation::Kind::Burn { .. }

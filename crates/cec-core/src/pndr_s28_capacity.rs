@@ -123,6 +123,22 @@ impl S28Local {
     }
 }
 
+/// Separate prospective I5 development profile. Every storage, funding and
+/// per-command bound is the unchanged S28 envelope; only the authenticated
+/// native replay horizon differs. Selecting these DATA grants no authority.
+pub struct DposI5Local;
+impl DposI5Local {
+    pub const MAX_NATIVE_HEIGHT: u64 = 4096;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-PNDR-DPOS-I5-LOCAL-COMPLETE-WORKFLOW-v1\0");
+        hash.update(S28Local::identity());
+        hash.update(Self::MAX_NATIVE_HEIGHT.to_be_bytes());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;

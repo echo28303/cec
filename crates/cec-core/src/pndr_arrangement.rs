@@ -158,6 +158,7 @@ impl Enrollment {
             publication::Capacity::Legacy => b"PNDRS13E\x01".to_vec(),
             publication::Capacity::S18LabV1 => b"PNDRS13E\x02".to_vec(),
             publication::Capacity::S28LocalV1 => b"PNDRS13E\x03".to_vec(),
+            publication::Capacity::DposI5LocalV1 => return Err(Error::Context),
         };
         v.extend(self.original);
         v.extend(self.network);

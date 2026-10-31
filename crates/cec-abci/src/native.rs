@@ -218,6 +218,38 @@ fn inspect_executable_controlled(
     result
 }
 
+// Two 1024-entry u64 decimal vectors need at most 2*1024*21 bytes.
+// The bounded chain id, hashes and scalar context fit within another 4096.
+const MAX_NATIVE_PREFIX_BYTES: usize = 64 * 1024;
+const _: () = assert!(2 * 1024 * 21 + 4096 <= MAX_NATIVE_PREFIX_BYTES);
+
+/// An inspected executable inode retained for one managed application startup.
+/// Only this module can construct it; path replacement cannot change its FD.
+pub(crate) struct NativeExecutable {
+    file: File,
+}
+impl NativeExecutable {
+    pub(crate) fn pin_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        check_control(&cancel, deadline)?;
+        let lock: BuildLock =
+            serde_json::from_slice(include_bytes!("../../../artifacts/abci-observer-lock.json"))?;
+        lock.validate()?;
+        let mut work = VerifierPinWork::default();
+        let file = inspect_executable_controlled(
+            binary,
+            &lock.binary_sha256,
+            &mut work,
+            &cancel,
+            deadline,
+        )?;
+        Ok(Self { file })
+    }
+}
+
 pub(crate) struct NativeProcess {
     child: Child,
     output: BufReader<ChildStdout>,
@@ -271,7 +303,7 @@ impl NativeProcess {
         deadline: Instant,
     ) -> Result<Self, NativeError> {
         check_control(&cancel, deadline)?;
-        if prefix.is_some_and(|bytes| bytes.len() > 16 * 1024) {
+        if prefix.is_some_and(|bytes| bytes.len() > MAX_NATIVE_PREFIX_BYTES) {
             return Err(NativeError::Limit);
         }
         let lock: BuildLock =
@@ -279,6 +311,38 @@ impl NativeProcess {
         lock.validate()?;
         let executable =
             inspect_executable_controlled(binary, &lock.binary_sha256, work, &cancel, deadline)?;
+        Self::spawn_inspected(executable, arguments, prefix, *work, cancel, deadline)
+    }
+    /// Reuse the startup-validated open inode. Current input, cancellation and
+    /// deadlines remain checked for every child; no path is reopened here.
+    pub(crate) fn spawn_pinned(
+        executable: &NativeExecutable,
+        arguments: &[&std::ffi::OsStr],
+        prefix: Option<&[u8]>,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        check_control(&cancel, deadline)?;
+        if prefix.is_some_and(|bytes| bytes.len() > MAX_NATIVE_PREFIX_BYTES) {
+            return Err(NativeError::Limit);
+        }
+        Self::spawn_inspected(
+            executable.file.try_clone()?,
+            arguments,
+            prefix,
+            VerifierPinWork::default(),
+            cancel,
+            deadline,
+        )
+    }
+    fn spawn_inspected(
+        executable: File,
+        arguments: &[&std::ffi::OsStr],
+        prefix: Option<&[u8]>,
+        work: VerifierPinWork,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
         let path = format!("/proc/self/fd/{}", executable.as_raw_fd());
         let mut child = Command::new(path)
             .args(arguments)
@@ -307,7 +371,7 @@ impl NativeProcess {
             output,
             _executable: executable,
             completed: false,
-            pin_work: *work,
+            pin_work: work,
             cancel,
             deadline,
         };
@@ -700,5 +764,40 @@ mod tests {
         assert_eq!(work.bytes, bytes.len() as u64);
         drop(file);
         std::fs::remove_file(&path).expect("owned public fixture cleanup");
+    }
+    #[test]
+    fn pinned_child_reuses_open_inode_after_path_replacement() {
+        let directory = std::env::temp_dir().join(format!(
+            "cec-pin-spawn-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("helper");
+        let replacement = directory.join("replacement");
+        std::fs::copy("/bin/echo", &path).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let mut work = VerifierPinWork::default();
+        // This is an owned IO-only executable fixture, never a replay verifier.
+        let executable = NativeExecutable {
+            file: inspect_executable(&path, &hex::encode(Sha256::digest(&raw)), &mut work).unwrap(),
+        };
+        std::fs::copy("/bin/false", &replacement).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        for _ in 0..2 {
+            let mut child = NativeProcess::spawn_pinned(
+                &executable,
+                &[std::ffi::OsStr::new("\"same inode\"")],
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(child.pin_work().files, 0);
+            assert_eq!(child.line::<String>().unwrap(), "same inode");
+            child.finish().unwrap();
+        }
+        assert_eq!(work.files, 1);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

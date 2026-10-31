@@ -123,3 +123,42 @@ NAM wallet or recovery acceptance. Retained S28–S30 runs remain paired with
 their original executables and private signing history; no conversion or restart
 is authorized by this format change. Their reports retain their original scope.
 Public/mainnet activation remains disabled.
+
+The isolated native I5 profile uses the separate DPoS descriptor/permit and an
+explicit capacity identity with a 4096-height native replay bound. Its original
+PNDR recovery kit and protected private archive retain claim lineage and payout
+openings; public replay alone cannot restore them. Redemption imports an ordinary
+native note only from the exact verified operation and appended position. See
+the [native exit contract](../../docs/dpos-native-exit.md).
+
+For an I5 imported-but-guarded recovery phase, resume compares a fresh
+import of the saved kit with the retained original inputs and reopens the exact
+authenticated archive. It preserves the private store and failed public cache;
+full native/CEC replay creates a separate fresh public cache from the original
+protected transcript/validator sources. New suffix observations use the maintained
+native DATA carrier and preserve retained original cache bytes.
+Fresh signed provider currentness is required before archive selection and again
+after full replay/private audit, before ordinary FENCE and owner activation.
+Unknown partial state or advanced provider state without the original successor
+private records refuses. Missing local markers do not establish provider state.
+
+Retained native commit bytes stay unchanged when a fresh RPC response changes
+only its unsigned `result.canonical` field from false to true. Strict unique JSON
+and equality of every remaining envelope, context and signed field are required;
+the flag supplies no authority and never replaces signature or history checks.
+
+Current Joint replay record v5 binds a complete original-public-source manifest;
+Joint export v3 streams its typed block/commit/transition-validator objects along
+with four metadata objects and encrypted private ancestry. Metadata uses the
+shared Joint type and identity bounds in canonical private-selection, replay-record,
+public-descriptor, public-source-manifest order; a replay record may exceed 1 MiB
+within the unchanged total archive and profile bounds. Recovery reconstructs
+the exact evidence root from those original bytes through unchanged native/CEC
+verification. Old incomplete records/exports refuse without conversion. The
+software-kit bootstrap container is unchanged, and old kits are not upgraded.
+See [the source and size contract](../../docs/current-data-formats.md#protected-public-replay-sources).
+
+The original I5 run remains BLOCKED because its historical archive omitted those
+sources. Its original report, kit, root and failed restores are retained. R1's
+one fresh fixture uses a separate exact root and fresh original setup identities;
+its implementation checks and native acceptance are reported separately.

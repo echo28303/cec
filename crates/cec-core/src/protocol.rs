@@ -3,7 +3,7 @@
 //! the native adapter, plan on a clone, persist the plan, then expose its intent.
 use crate::{
     Error, Id, Result,
-    certificate::{Roster, VerifiedCertificate},
+    certificate::{AuthorityTag, Roster, VerifiedCertificate},
     wire::{Context, Phase},
 };
 use im::{OrdMap, OrdSet};
@@ -31,11 +31,13 @@ pub fn reserve_budget(genesis_leaves: u64, validators: usize) -> Result<u64> {
 pub enum AuthorityClaim {
     Admission { asset: Id },
     Issuer { asset: Id, nonce: u64 },
+    Entitlement { identity: Id },
 }
 impl AuthorityClaim {
     fn asset(self) -> Id {
         match self {
             Self::Admission { asset } | Self::Issuer { asset, .. } => asset,
+            Self::Entitlement { identity } => identity,
         }
     }
 }
@@ -59,8 +61,10 @@ impl PaymentFacts {
         {
             return Err(Error::LimitExceeded);
         }
-        if matches!(self.authority, Some(AuthorityClaim::Admission { .. }))
-            && (!self.nullifiers.is_empty() || self.output_count != 0)
+        if matches!(
+            self.authority,
+            Some(AuthorityClaim::Admission { .. } | AuthorityClaim::Entitlement { .. })
+        ) && (!self.nullifiers.is_empty() || self.output_count != 0)
         {
             return Err(Error::InvalidState);
         }
@@ -93,6 +97,9 @@ pub enum CheckpointOutcome {
 pub struct LocalState {
     context: Context,
     roster_keys: Vec<Id>,
+    authority: Option<AuthorityTag>,
+    authority_history: OrdSet<AuthorityTag>,
+    signing_authorities: OrdMap<(Phase, Id), Option<AuthorityTag>>,
     budget: u64,
     reserve_count: u64,
     /// Lifetime leaf obligations; completed/uncertain signatures never refund it.
@@ -136,6 +143,9 @@ impl LocalState {
         Ok(Self {
             context,
             roster_keys: roster.keys().collect(),
+            authority: roster.authority_tag(),
+            authority_history: roster.authority_tag().into_iter().collect(),
+            signing_authorities: OrdMap::new(),
             budget: reserve_budget(genesis_leaves, roster.len())?,
             reserve_count: 0,
             obligated_leaves: 0,
@@ -169,6 +179,36 @@ impl LocalState {
     }
     pub fn reserve_history(&self) -> &OrdMap<Id, Id> {
         &self.reserve_history
+    }
+    pub fn authority_tag(&self) -> Option<AuthorityTag> {
+        self.authority
+    }
+    /// Apply inside the durable authenticated checkpoint activation. Retain all
+    /// monetary, uncertainty, intent, capacity and halt history verbatim.
+    pub fn transition_authority(&mut self, roster: &Roster) -> Result<()> {
+        if roster.keys().collect::<Vec<_>>() != self.roster_keys {
+            return Err(Error::InvalidRoster);
+        }
+        let next = roster.authority_tag();
+        if next == self.authority {
+            return Ok(());
+        }
+        let (Some(previous), Some(next)) = (self.authority, next) else {
+            return Err(Error::InvalidRoster);
+        };
+        if next.effective_height <= previous.effective_height {
+            return Err(Error::InvalidRoster);
+        }
+        self.authority_history.insert(next);
+        self.authority = Some(next);
+        Ok(())
+    }
+    /// Original signing authority never changes on retry or a power transition.
+    pub fn signing_authority(&self, phase: Phase, tx: Id) -> Result<Option<AuthorityTag>> {
+        self.signing_authorities
+            .get(&(phase, tx))
+            .copied()
+            .ok_or(Error::InvalidState)
     }
     pub fn authority_reserve_history(&self) -> &OrdMap<AuthorityClaim, Id> {
         &self.authority_reserve_history
@@ -357,6 +397,10 @@ impl LocalState {
             && cert.phase() == phase
             && cert.tx_id() == p.tx
             && cert.roster_keys() == self.roster_keys
+            && match cert.authority_tag() {
+                Some(tag) => self.authority.is_some() && self.authority_history.contains(&tag),
+                None => self.authority.is_none(),
+            }
     }
     /// Historical signatures remain evidence. Settled authority intents and
     /// fenced or terminal recovery-network intents cannot be signed or delivered again.
@@ -414,9 +458,6 @@ impl LocalState {
     }
     pub fn reserve(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
         self.common(payment)?;
-        if payment.output_count == 0 && payment.authority.is_none() {
-            return Err(Error::InvalidState);
-        }
         if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
             return Err(Error::CertifiedConflict);
         }
@@ -493,6 +534,8 @@ impl LocalState {
         }
         self.facts.insert(payment.tx, payment.clone());
         self.reserved.insert(payment.tx);
+        self.signing_authorities
+            .insert((Phase::Reserve, payment.tx), self.authority);
         self.reserve_count = next;
         self.obligated_leaves = next_leaves;
         Ok(Outcome::NewIntent)
@@ -500,9 +543,6 @@ impl LocalState {
 
     pub fn publish(&mut self, payment: &PaymentFacts, rc: &VerifiedCertificate) -> Result<Outcome> {
         self.common(payment)?;
-        if payment.output_count == 0 && payment.authority.is_none() {
-            return Err(Error::InvalidState);
-        }
         if !self.certificate_matches(payment, rc, Phase::Reserve) {
             return Err(Error::InvalidCertificate);
         }
@@ -559,6 +599,8 @@ impl LocalState {
         self.facts.insert(payment.tx, payment.clone());
         if !self.published.contains(&payment.tx) {
             self.published.insert(payment.tx);
+            self.signing_authorities
+                .insert((Phase::Publish, payment.tx), self.authority);
             Ok(Outcome::NewIntent)
         } else {
             Ok(Outcome::ExistingIntent)
@@ -614,6 +656,8 @@ impl LocalState {
         }
         self.facts.insert(payment.tx, payment.clone());
         self.recovering.insert(payment.tx);
+        self.signing_authorities
+            .insert((Phase::Recover, payment.tx), self.authority);
         self.recovery_count = next;
         self.obligated_leaves = next_leaves;
         Ok(Outcome::NewIntent)

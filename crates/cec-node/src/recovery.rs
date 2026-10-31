@@ -24,7 +24,7 @@ const PAGE_LIMIT: u16 = 8;
 
 pub(crate) fn enabled(node: &Node) -> Result<()> {
     node.require_network_admission()?;
-    if !node.descriptor.recovery_v2_enabled() {
+    if !node.descriptor.recovery_v2_enabled() || node.current_roster()?.authority_tag().is_some() {
         return Err(Code::FastPathDisabled);
     }
     Ok(())

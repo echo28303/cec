@@ -168,6 +168,7 @@ impl OpenedHistoryRecovery {
             (head.private_closure, MAX_HEAD),
             (head.public_record, MAX_RECORD),
             (record.closure, MAX_DESCRIPTOR),
+            (record.public_history, crate::recovery_history::MANIFEST_CAP),
         ] {
             metadata.push((id, self.inner.read_object(id, limit)?));
         }

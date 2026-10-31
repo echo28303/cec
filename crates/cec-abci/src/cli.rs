@@ -125,6 +125,8 @@ impl NodeOptions {
                 "--listen",
                 "--blocks",
                 "--height",
+                "--dpos-local-authorization",
+                "--engine-rpc",
             ]
             .contains(&key.as_str())
             {
@@ -155,15 +157,40 @@ impl NodeOptions {
             .map_err(|_| "invalid identity length")?)
     }
     pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
-        Ok(Arc::new(ApplicationGenesis::load_nam(
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        if self.values.contains_key("--dpos-local-authorization") {
+            return Err("local DPoS authorization is unavailable in this build".into());
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(path) = self.values.get("--dpos-local-authorization") {
+            let metadata = fs::symlink_metadata(path)?;
+            if !metadata.is_file() || metadata.len() > 64 * 1024 {
+                return Err("invalid bounded DPoS authorization".into());
+            }
+            return Ok(Arc::new(ApplicationGenesis::load_dpos_i5_local(
+                self.path("--native-helper")?,
+                self.path("--genesis")?,
+                self.id("--genesis-sha256")?,
+                self.id("--config-hash")?,
+                profile.artifacts(),
+                profile.trust(),
+                &fs::read(path)?,
+            )?));
+        }
+        let genesis = ApplicationGenesis::load_nam(
             self.path("--native-helper")?,
             self.path("--genesis")?,
             self.id("--genesis-sha256")?,
             self.id("--config-hash")?,
             profile.artifacts(),
             profile.trust(),
-        )?))
+        )?;
+        if genesis.ledger().staking().is_some() {
+            return Err("DPoS requires its separate local authorization".into());
+        }
+        Ok(Arc::new(genesis))
     }
+
     pub fn load_writer(&self, genesis: &ApplicationGenesis) -> CliResult<Arc<DurableWriter>> {
         let config = WriterConfig {
             database: self.path("--store")?.to_path_buf(),
@@ -195,7 +222,16 @@ impl NodeOptions {
             max_frame_bytes: genesis.transport_frame_bytes(),
             ..TransportLimits::default()
         };
-        let application = CecApplication::new(Arc::clone(&writer), genesis)?;
+        let application = if genesis.ledger().staking().is_some() {
+            CecApplication::new_dpos_i5(
+                Arc::clone(&writer),
+                genesis,
+                self.path("--genesis")?,
+                self.value("--engine-rpc")?,
+            )?
+        } else {
+            CecApplication::new(Arc::clone(&writer), genesis)?
+        };
         Ok((application, writer, listen, limits))
     }
     pub fn execute(self) -> CliResult<()> {

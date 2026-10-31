@@ -70,6 +70,73 @@ pub struct Node {
     anchor_sync: Arc<anchor_sync::Shared>,
 }
 impl Node {
+    pub(crate) fn current_roster(&self) -> Result<cec_core::certificate::Roster> {
+        let ledger = self.writer.snapshot().map_err(error::store)?;
+        ledger
+            .cec_roster_at(ledger.height().checked_add(1).ok_or(Code::SafetyHalt)?)
+            .map_err(error::ledger)
+    }
+    pub(crate) fn certificate_roster(&self, raw: &[u8]) -> Result<cec_core::certificate::Roster> {
+        let ledger = self.writer.snapshot().map_err(error::store)?;
+        let current = ledger
+            .cec_roster_at(ledger.height().checked_add(1).ok_or(Code::SafetyHalt)?)
+            .map_err(error::ledger)?;
+        match cec_core::certificate::Certificate::authority_tag_from_bytes(raw)
+            .map_err(error::core)?
+        {
+            Some(tag) => {
+                if current.authority_tag().is_none() || tag.effective_height > ledger.height() + 1 {
+                    return Err(Code::InvalidCertificate);
+                }
+                let roster = ledger
+                    .cec_roster_at(tag.effective_height)
+                    .map_err(error::ledger)?;
+                if roster.authority_tag() != Some(tag) {
+                    return Err(Code::InvalidCertificate);
+                }
+                Ok(roster)
+            }
+            None if current.authority_tag().is_none() => Ok(current),
+            None => Err(Code::InvalidCertificate),
+        }
+    }
+    pub(crate) fn decode_certificate(
+        &self,
+        raw: &[u8],
+    ) -> Result<cec_core::certificate::VerifiedCertificate> {
+        let roster = self.certificate_roster(raw)?;
+        cec_core::certificate::Certificate::decode(raw, &roster)
+            .and_then(|certificate| certificate.verify(&self.context, &roster))
+            .map_err(error::core)
+    }
+    pub(crate) fn decode_receipt<'a>(
+        &self,
+        raw: &'a [u8],
+    ) -> Result<cec_core::certificate::Receipt<'a>> {
+        let ledger = self.writer.snapshot().map_err(error::store)?;
+        let through = ledger.height().checked_add(1).ok_or(Code::SafetyHalt)?;
+        let roster = ledger.cec_roster_at(through).map_err(error::ledger)?;
+        cec_core::certificate::Receipt::decode_selected_resolved(
+            raw,
+            &self.context,
+            &roster,
+            self.descriptor.limits().max_transaction_bytes,
+            self.descriptor.receipt_profile(),
+            |tag| {
+                if roster.authority_tag().is_none() || tag.effective_height > through {
+                    return Err(cec_core::Error::InvalidCertificate);
+                }
+                let original = ledger
+                    .cec_roster_at(tag.effective_height)
+                    .map_err(|_| cec_core::Error::InvalidCertificate)?;
+                if original.authority_tag() != Some(tag) {
+                    return Err(cec_core::Error::InvalidCertificate);
+                }
+                Ok(original)
+            },
+        )
+        .map_err(error::core)
+    }
     /// Candidate evaluation never authorizes a node API, queue or network path.
     pub(crate) fn payment_id(&self, payment: &[u8]) -> Result<Id> {
         self.descriptor.payment_id(payment).map_err(error::ledger)
@@ -423,6 +490,70 @@ impl Node {
             }
         }
     }
+    /// Historical validator exports are DATA for the later native verifier.
+    /// Only the independently admitted original I5 genesis selects this source.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    async fn native_validators(self: &Arc<Self>, height: u64) -> Result<Value> {
+        let original = self.genesis.ledger();
+        let descriptor = original.descriptor();
+        if self.context != original.context() || self.descriptor.bytes() != descriptor.bytes() {
+            return Err(Code::WrongNetwork);
+        }
+        if !descriptor.network_admission_allowed()
+            || !descriptor.nam_genesis().partition().is_dpos()
+            || descriptor.staking_config().is_none_or(|config| {
+                config.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+            })
+            || descriptor.members().len() != 1
+        {
+            return Err(Code::WrongProfile);
+        }
+        let key = descriptor.members()[0].comet_public_key;
+        let staking = original.staking().ok_or(Code::WrongProfile)?;
+        if staking
+            .authority_at(1)
+            .map_err(|_| Code::SafetyHalt)?
+            .consensus
+            != key
+        {
+            return Err(Code::WrongProfile);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(Code::WrongProfile)?;
+        native_validators_source(permit.manifest(), &self.engine, &key)?;
+        if self.engine.expected_chain_id != original.chain_id() {
+            return Err(Code::WrongNetwork);
+        }
+
+        self.read(move |node| {
+            let ledger = node.writer.snapshot().map_err(error::store)?;
+            if ledger.context() != node.context
+                || ledger.descriptor().bytes() != node.genesis.ledger().descriptor().bytes()
+            {
+                return Err(Code::WrongNetwork);
+            }
+            let staking = ledger.staking().ok_or(Code::WrongProfile)?;
+            // The guarded writer admits DPoS commits only with authenticated
+            // native input. Its retained finalized input, rather than an RPC
+            // tip or a caller's height, establishes the historical ceiling.
+            if staking.height() != ledger.height() {
+                return Err(Code::SafetyHalt);
+            }
+            if ledger.height() > 0 {
+                staking
+                    .finalized_native_input(ledger.height())
+                    .map_err(|_| Code::SafetyHalt)?;
+            }
+            native_validators_height(height, ledger.height())
+        })
+        .await?;
+        self.engine.validators_raw(height, &key).await
+    }
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    async fn native_validators(self: &Arc<Self>, _height: u64) -> Result<Value> {
+        Err(Code::WrongProfile)
+    }
     async fn operation(
         self: &Arc<Self>,
         request: Request,
@@ -443,6 +574,7 @@ impl Node {
             Request::GetNetwork => Ok(
                 json!({"network_descriptor_b64":cec_api::encode(self.descriptor.bytes()),"crypto_profile_b64":cec_api::encode(include_bytes!("../../../artifacts/crypto-profile.json")),"network_id_hex":hex::encode(self.context.network),"config_hash_hex":hex::encode(self.context.config),"profile_id_hex":hex::encode(self.context.profile),"genesis_hash_hex":hex::encode(self.genesis.ledger().genesis_hash()),"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"mode":if self.descriptor.mode()==Mode::Cec{"cec"}else{"bft-control"}}),
             ),
+            Request::GetNativeValidators { height } => self.native_validators(height).await,
             Request::DryRun { payment_b64 } => {
                 let payment =
                     cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)?;
@@ -579,6 +711,42 @@ impl Node {
     }
 }
 
+#[cfg(any(test, feature = "pndr-local-network-candidate"))]
+fn native_validators_height(height: u64, committed_native_height: u64) -> Result<()> {
+    if height == 0 {
+        return Err(Code::Malformed);
+    }
+    if height
+        > committed_native_height
+            .checked_add(1)
+            .ok_or(Code::SafetyHalt)?
+    {
+        return Err(Code::NotFound);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn native_validators_source(manifest: &Value, engine: &engine::Engine, key: &Id) -> Result<()> {
+    if manifest["schema_version"] != "cec-dpos-i5-local-network-authorization-v1" {
+        return Err(Code::WrongProfile);
+    }
+    let nodes = manifest["nodes"]
+        .as_array()
+        .filter(|nodes| nodes.len() == 1)
+        .ok_or(Code::WrongProfile)?;
+    let node = &nodes[0];
+    if !engine.address.ip().is_loopback()
+        || engine.address.port() == 0
+        || node["engine_rpc"].as_str() != Some(engine.address.to_string().as_str())
+        || node["engine_node_id"].as_str() != Some(engine.expected_node_id.as_str())
+        || node["comet_public_key_hex"].as_str() != Some(hex::encode(key).as_str())
+    {
+        return Err(Code::WrongNetwork);
+    }
+    Ok(())
+}
+
 /// Shared production policy guard, checked before action or API projection.
 pub fn require_network_admission(descriptor: &NetworkDescriptor) -> Result<()> {
     if !descriptor.network_admission_allowed() {
@@ -613,4 +781,66 @@ fn assert_json_response(response: cec_api::http::ServerResponse) -> cec_api::Res
         panic!("non-checkpoint operation returned checkpoint data");
     };
     response
+}
+
+#[cfg(test)]
+#[test]
+fn native_validators_height_uses_committed_native_head_plus_one() {
+    assert_eq!(native_validators_height(1, 0), Ok(()));
+    assert_eq!(native_validators_height(242, 241), Ok(()));
+    assert_eq!(native_validators_height(1, 540), Ok(()));
+    assert_eq!(native_validators_height(0, 540), Err(Code::Malformed));
+    assert_eq!(native_validators_height(542, 540), Err(Code::NotFound));
+    assert_eq!(native_validators_height(1, u64::MAX), Err(Code::SafetyHalt));
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn native_validators_source_requires_original_i5_permit_and_bound_loopback() {
+    let key = [7; 32];
+    let engine = engine::Engine {
+        address: "127.0.0.1:26657".parse().unwrap(),
+        max_response: cec_api::MAX_NATIVE_VALIDATORS,
+        expected_chain_id: "original-chain".into(),
+        expected_node_id: "original-node".into(),
+    };
+    let valid = json!({"schema_version":"cec-dpos-i5-local-network-authorization-v1","nodes":[{
+        "engine_rpc":"127.0.0.1:26657","engine_node_id":"original-node","comet_public_key_hex":hex::encode(key)
+    }]});
+    assert_eq!(native_validators_source(&valid, &engine, &key), Ok(()));
+    for (pointer, replacement, expected) in [
+        (
+            "/schema_version",
+            json!("cec-nam-local-network-authorization-v1"),
+            Code::WrongProfile,
+        ),
+        ("/nodes", json!([]), Code::WrongProfile),
+        (
+            "/nodes/0/engine_rpc",
+            json!("127.0.0.1:26658"),
+            Code::WrongNetwork,
+        ),
+        (
+            "/nodes/0/engine_node_id",
+            json!("other-node"),
+            Code::WrongNetwork,
+        ),
+        (
+            "/nodes/0/comet_public_key_hex",
+            json!(hex::encode([8; 32])),
+            Code::WrongNetwork,
+        ),
+    ] {
+        let mut bad = valid.clone();
+        *bad.pointer_mut(pointer).unwrap() = replacement;
+        assert_eq!(native_validators_source(&bad, &engine, &key), Err(expected));
+    }
+    let unbound = engine::Engine {
+        address: "192.0.2.1:26657".parse().unwrap(),
+        ..engine
+    };
+    assert_eq!(
+        native_validators_source(&valid, &unbound, &key),
+        Err(Code::WrongNetwork)
+    );
 }

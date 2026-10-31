@@ -30,6 +30,8 @@ pub(crate) enum Event {
         history: Id,
         tree_size: u64,
         engine_block_hash: Id,
+        native_input: Option<cec_ledger::NativeBlockInput>,
+        validator_update: Option<cec_ledger::staking::Power>,
         entries: Vec<Vec<u8>>,
     },
     Activate {
@@ -96,9 +98,22 @@ impl Event {
                 history,
                 tree_size,
                 engine_block_hash,
+                native_input,
+                validator_update,
                 entries,
             } => {
-                b.push(if time.is_some() { 13 } else { 6 });
+                if (native_input.is_some() && time.is_none())
+                    || (validator_update.is_some() && native_input.is_none())
+                {
+                    return Err(StoreError::Integrity);
+                }
+                b.push(if native_input.is_some() {
+                    14
+                } else if time.is_some() {
+                    13
+                } else {
+                    6
+                });
                 b.extend(height.to_le_bytes());
                 if let Some(time) = time {
                     time.validate()?;
@@ -112,6 +127,15 @@ impl Event {
                 b.extend(history);
                 b.extend(tree_size.to_le_bytes());
                 b.extend(engine_block_hash);
+                if let Some(input) = native_input {
+                    codec::bytes(&mut b, &input.encode()?)?;
+                    b.push(u8::from(validator_update.is_some()));
+                    if let Some(update) = validator_update {
+                        b.extend(update.pool);
+                        b.extend(update.consensus);
+                        b.extend(update.power.to_le_bytes());
+                    }
+                }
                 b.extend(
                     u32::try_from(entries.len())
                         .map_err(|_| StoreError::Limit)?
@@ -153,9 +177,9 @@ impl Event {
             3 => Self::Receipt(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             4 => Self::Signed(r.bytes(cec_core::certificate::Vote::SIZE)?.to_vec()),
             5 => Self::Delivered(r.u64()?),
-            6 | 13 => {
+            6 | 13 | 14 => {
                 let height = r.u64()?;
-                let time = if tag == 13 {
+                let time = if matches!(tag, 13 | 14) {
                     Some(
                         ConsensusTime {
                             seconds: i64::from_le_bytes(r.fixed()?),
@@ -173,6 +197,35 @@ impl Event {
                 let history = r.fixed()?;
                 let tree_size = r.u64()?;
                 let engine_block_hash = r.fixed()?;
+                let native_input = if tag == 14 {
+                    Some(cec_ledger::NativeBlockInput::decode(
+                        r.bytes(MAX_RECORD_BYTES)?,
+                    )?)
+                } else {
+                    None
+                };
+                let validator_update = if tag == 14 {
+                    match r.u8()? {
+                        0 => None,
+                        1 => {
+                            let update = cec_ledger::staking::Power {
+                                pool: r.fixed()?,
+                                consensus: r.fixed()?,
+                                power: r.u64()?,
+                            };
+                            if update.pool == [0; 32]
+                                || update.consensus == [0; 32]
+                                || update.power == 0
+                            {
+                                return Err(StoreError::Integrity);
+                            }
+                            Some(update)
+                        }
+                        _ => return Err(StoreError::Integrity),
+                    }
+                } else {
+                    None
+                };
                 let count = r.u32()? as usize;
                 if count > crate::codec::MAX_BATCH_ITEMS || count > raw.len() / 4 {
                     return Err(StoreError::Limit);
@@ -191,6 +244,8 @@ impl Event {
                     history,
                     tree_size,
                     engine_block_hash,
+                    native_input,
+                    validator_update,
                     entries,
                 }
             }
@@ -227,6 +282,8 @@ mod consensus_time_tests {
             history: [5; 32],
             tree_size: 8,
             engine_block_hash: [6; 32],
+            native_input: None,
+            validator_update: None,
             entries: vec![vec![7, 8, 9]],
         }
     }
@@ -263,5 +320,60 @@ mod consensus_time_tests {
             .is_err()
         );
         assert!(Event::decode(&timed[..timed.len() - 1]).is_err());
+    }
+    #[test]
+    fn native_stage_retains_complete_input_and_original_validator_update() {
+        let input = cec_ledger::NativeBlockInput {
+            current: vec![cec_ledger::NativePower {
+                consensus: [8; 32],
+                power: 40,
+            }],
+            next: vec![cec_ledger::NativePower {
+                consensus: [8; 32],
+                power: 40,
+            }],
+            evidence_hash: [9; 32],
+            evidence: vec![],
+        };
+        let update = cec_ledger::staking::Power {
+            pool: [7; 32],
+            consensus: [8; 32],
+            power: 31,
+        };
+        let mut event = stage(Some(ConsensusTime {
+            seconds: 123,
+            nanos: 456,
+        }));
+        if let Event::Stage {
+            native_input,
+            validator_update,
+            ..
+        } = &mut event
+        {
+            *native_input = Some(input);
+            *validator_update = Some(update);
+        }
+        let encoded = event.encode().unwrap();
+        assert_eq!(&encoded[..2], &[1, 14]);
+        assert!(Event::decode(&encoded).unwrap() == event);
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(Event::decode(&trailing).is_err());
+        assert!(Event::decode(&encoded[..encoded.len() - 1]).is_err());
+        if let Event::Stage { time, .. } = &mut event {
+            *time = None;
+        }
+        assert!(event.encode().is_err());
+        if let Event::Stage {
+            time, native_input, ..
+        } = &mut event
+        {
+            *time = Some(ConsensusTime {
+                seconds: 123,
+                nanos: 456,
+            });
+            *native_input = None;
+        }
+        assert!(event.encode().is_err());
     }
 }

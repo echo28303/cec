@@ -480,6 +480,7 @@ struct VerifiedInner {
     bytes: Arc<[u8]>,
     body: Body,
     identity: Id,
+    dpos: Option<crate::dpos::CheckedClaim>,
 }
 impl VerifiedOperation {
     pub fn bytes(&self) -> &[u8] {
@@ -491,8 +492,22 @@ impl VerifiedOperation {
     pub fn identity(&self) -> Id {
         self.0.identity
     }
+    pub fn dpos_claim(&self) -> Option<&crate::dpos::CheckedClaim> {
+        self.0.dpos.as_ref()
+    }
     pub fn effects(&self) -> Effects<'_> {
         match &self.0.body.kind {
+            Kind::DposClaim { .. } => {
+                let claim = self
+                    .0
+                    .dpos
+                    .as_ref()
+                    .expect("compiled claim verifier result");
+                Effects::DposClaim {
+                    claim,
+                    payout: claim.statement().payout_commitment.as_ref(),
+                }
+            }
             Kind::Transfer => Effects::Payment {
                 nullifiers: &self.0.body.nullifiers,
                 outputs: &self.0.body.outputs,
@@ -533,6 +548,10 @@ impl VerifiedOperation {
 }
 /// A view of immutable evidence, not an independently applicable effect object.
 pub enum Effects<'a> {
+    DposClaim {
+        claim: &'a crate::dpos::CheckedClaim,
+        payout: Option<&'a FieldBytes>,
+    },
     Mint {
         asset: Id,
         amount: u128,
@@ -580,26 +599,45 @@ impl Verifier {
         if candidate.body.context != self.context {
             return Err(Reject::Context);
         }
-        let public = statement(&candidate.body)?;
-        let mut reader = Cursor::new(candidate.proof.as_slice());
-        {
-            let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&mut reader);
-            verify_proof(
-                &self.artifacts.params,
-                &self.artifacts.vk,
-                SingleVerifier::new(&self.artifacts.params),
-                &[&[&public]],
-                &mut transcript,
+        let dpos = if let Kind::DposClaim { statement: bytes } = &candidate.body.kind {
+            let statement = crate::dpos::Statement::decode(bytes).map_err(|_| Reject::Encoding)?;
+            if statement.nam_context != self.context.identity() {
+                return Err(Reject::Context);
+            }
+            let evidence = crate::dpos::Evidence {
+                statement,
+                proof: candidate.proof.clone(),
+            };
+            Some(
+                crate::dpos::Artifacts::shared()
+                    .map_err(|_| Reject::Artifact)?
+                    .verify(&evidence)
+                    .map_err(|_| Reject::Proof)?,
             )
-            .map_err(|_| Reject::Proof)?;
-        }
-        if reader.position() as usize != candidate.proof.len() {
-            return Err(Reject::Proof);
-        }
+        } else {
+            let public = statement(&candidate.body)?;
+            let mut reader = Cursor::new(candidate.proof.as_slice());
+            {
+                let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&mut reader);
+                verify_proof(
+                    &self.artifacts.params,
+                    &self.artifacts.vk,
+                    SingleVerifier::new(&self.artifacts.params),
+                    &[&[&public]],
+                    &mut transcript,
+                )
+                .map_err(|_| Reject::Proof)?;
+            }
+            if reader.position() as usize != candidate.proof.len() {
+                return Err(Reject::Proof);
+            }
+            None
+        };
         Ok(VerifiedOperation(Arc::new(VerifiedInner {
             identity: candidate.identity()?,
             body: candidate.body,
             bytes: Arc::from(bytes),
+            dpos,
         })))
     }
 }

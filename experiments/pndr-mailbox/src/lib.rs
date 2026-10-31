@@ -633,7 +633,7 @@ impl Node {
                                     return Ok(catalog::page_batch_response(&queries, Ok(pages))?
                                         .to_vec());
                                 }
-                                let count = protocol::parse_get_batch_header(declared, &fixed)?;
+                                let (capacity, count) = protocol::parse_get_batch_header(declared, &fixed)?;
                                 let mut requests = Vec::with_capacity(count);
                                 for _ in 0..count {
                                     let mut inner = [0; REQUEST_FIXED];
@@ -647,7 +647,7 @@ impl Node {
                                     if h.op != 2
                                         || h.length != 0
                                         || h.capability.grant().capacity
-                                            != protocol::Capacity::S28LocalV1
+                                            != capacity
                                     {
                                         return Err(Error::Denied);
                                     }

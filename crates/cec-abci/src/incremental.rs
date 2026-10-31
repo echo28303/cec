@@ -14,7 +14,7 @@ use cec_ledger::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
@@ -301,6 +301,23 @@ impl VerifiedIncremental {
         self.check_current()?;
         Ok(registry)
     }
+    /// Current checked staking state under the same protected selection lease.
+    pub fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>, ReplayError> {
+        self.check_current()?;
+        let state = self.ledger.staking().cloned();
+        self.check_current()?;
+        Ok(state)
+    }
+    /// Recheck exact retained candidate bytes against this protected selection.
+    /// The identity is a read-only verdict, never an application capability.
+    pub fn validate_retained_payment(&mut self, bytes: &[u8]) -> Result<Id, ReplayError> {
+        self.read(|ledger| {
+            let descriptor = ledger.network_descriptor().clone();
+            let context = ledger.context();
+            cec_ledger::state_view::Evaluator::new(ledger, &descriptor, context)
+                .validate_candidate(&cec_crypto::NativeCrypto::new(), bytes)
+        })
+    }
     pub fn context(&self) -> Context {
         self.ledger.context()
     }
@@ -309,9 +326,7 @@ impl VerifiedIncremental {
     }
     /// Swap time is read from the authenticated selected native prefix.
     pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
-        self.ledger
-            .network_descriptor()
-            .swaps_enabled()
+        (self.ledger.network_descriptor().swaps_enabled() || self.ledger.staking().is_some())
             .then(|| self.prefix.consensus_time())
     }
     pub fn height(&self) -> u64 {
@@ -414,11 +429,9 @@ fn restore_public(
             != (cec_core::block_context::BlockContext {
                 engine_hash: Some(data.block_hash),
                 height: data.height,
-                time: genesis
-                    .ledger()
-                    .descriptor()
-                    .swaps_enabled()
-                    .then(|| prefix.consensus_time()),
+                time: (genesis.ledger().descriptor().swaps_enabled()
+                    || genesis.ledger().staking().is_some())
+                .then(|| prefix.consensus_time()),
             })
     {
         return Err(ReplayError::ProtectedState);
@@ -441,11 +454,9 @@ fn restore_public(
             || last.result_hash != data.result_hash
             || last.validator_hash != data.validators_hash
             || last.consensus_time
-                != genesis
-                    .ledger()
-                    .descriptor()
-                    .swaps_enabled()
-                    .then(|| prefix.consensus_time())
+                != (genesis.ledger().descriptor().swaps_enabled()
+                    || genesis.ledger().staking().is_some())
+                .then(|| prefix.consensus_time())
         {
             return Err(ReplayError::ProtectedState);
         }
@@ -628,6 +639,7 @@ pub struct CompletedReplay {
     genesis_state_hash: Id,
     candidate_tree_work: TreeWorkSummary,
     work: ReplayWork,
+    history_sources: Vec<(crate::recovery_history::Object, PathBuf)>,
 }
 impl CompletedReplay {
     pub fn authenticated_native_cursor(&mut self) -> Result<(Id, Id), ReplayError> {
@@ -681,6 +693,9 @@ impl CompletedReplay {
     pub(crate) fn block_evidence_descriptor(&self) -> &[u8] {
         &self.block_evidence_descriptor
     }
+    pub(crate) fn history_sources(&self) -> &[(crate::recovery_history::Object, PathBuf)] {
+        &self.history_sources
+    }
     pub(crate) fn block_evidence_root(&self) -> Id {
         self.evidence_root.commitment()
     }
@@ -695,9 +710,7 @@ impl CompletedReplay {
     }
     /// Swap time is read from the authenticated selected native prefix.
     pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
-        self.ledger
-            .network_descriptor()
-            .swaps_enabled()
+        (self.ledger.network_descriptor().swaps_enabled() || self.ledger.staking().is_some())
             .then(|| self.prefix.consensus_time())
     }
     pub fn height(&self) -> u64 {
@@ -836,22 +849,46 @@ fn complete(
     };
     let mut candidate_tree_work = TreeWorkSummary::default();
     let mut previous_app_hash = retained_header_app_hash;
+    // Freeze the complete input before native verification. The observer hashes
+    // these exact immutable bytes; a moving RPC cache is never archived later.
+    let captured = if end_height > start {
+        crate::recovery_history::Captured::freeze(
+            directory,
+            blocks_directory,
+            start + 1,
+            end_height,
+            &cancel,
+            deadline,
+            evidence.publication_budget(),
+        )
+        .map_err(|_| ReplayError::ProtectedState)?
+    } else {
+        crate::recovery_history::Captured {
+            directory: blocks_directory.to_path_buf(),
+            objects: Vec::new(),
+        }
+    };
     if end_height > start {
         let batch = observer::replay_batch_controlled(
             genesis,
             helper,
             engine_genesis_file,
-            blocks_directory,
+            &captured.directory,
             Some(&prefix),
             end_height,
             cancel.clone(),
             deadline,
-            |context, app_hash, entries| {
+            |context, app_hash, entries, native| {
                 crate::native::check_control(&cancel, deadline)?;
                 if app_hash != ledger.state_hash() {
                     return Err(ReplayError::Evidence);
                 }
-                let prepared = ledger.prepare_with_context(&crypto, context, entries);
+                observer::check_staking_authority(ledger.staking(), context.height, native)?;
+                let prepared = if ledger.staking().is_some() {
+                    ledger.prepare_with_native_context(&crypto, context, entries, native)
+                } else {
+                    ledger.prepare_with_context(&crypto, context, entries)
+                };
                 candidate_tree_work.record(ledger.last_candidate_tree_work())?;
                 let prepared = prepared.map_err(|source| ReplayError::PagedAttempt {
                     source,
@@ -873,6 +910,9 @@ fn complete(
                 Ok(ledger.state_hash())
             },
         )?;
+        captured
+            .check_observed(&batch.evidence)
+            .map_err(|_| ReplayError::ProtectedState)?;
         // Native Complete/EOF/exit succeeded before evidence root publication.
         // All roots remain unselected if any following write or head check fails.
         for chunk in batch.evidence.chunks(64) {
@@ -922,6 +962,7 @@ fn complete(
         genesis_state_hash: genesis.ledger().state_hash(),
         candidate_tree_work,
         work,
+        history_sources: captured.objects,
     })
 }
 
@@ -1141,6 +1182,7 @@ fn full_from_genesis(
             .min(end_height);
         let cumulative = completed.work.clone();
         let cumulative_tree = completed.candidate_tree_work;
+        let mut cumulative_sources = std::mem::take(&mut completed.history_sources);
         completed = complete(
             genesis,
             directory,
@@ -1160,6 +1202,8 @@ fn full_from_genesis(
         .map_err(|source| with_prior_work(source, &cumulative))?;
         completed.work.add(&cumulative)?;
         completed.candidate_tree_work.add(&cumulative_tree)?;
+        cumulative_sources.append(&mut completed.history_sources);
+        completed.history_sources = cumulative_sources;
     }
     Ok(completed)
 }
@@ -1601,12 +1645,32 @@ pub fn recover_joint_with_cancel(
     .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
     validate_reconstruction_target(genesis, &retained)
         .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
+    // The RPC cache may contain a later byte presentation of an equal signed
+    // commit. Rebuild the protected prefix solely from its imported originals.
+    let retained_blocks = new_public_directory.with_file_name(format!(
+        "{}.original-sources",
+        new_public_directory
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| recovery_failure(
+                JointRecoveryStage::Basis,
+                ReplayError::ProtectedState
+            ))?
+    ));
+    head.materialize_public_history(
+        &retained_blocks,
+        &cancel,
+        deadline,
+        head.publication_budget(),
+    )
+    .map_err(|_| recovery_failure(JointRecoveryStage::Basis, ReplayError::ProtectedState))?;
+    let _ = blocks_directory; // Fresh suffix retrieval is a separate DATA source.
     let completed = full_from_genesis(
         genesis,
         new_public_directory,
         helper,
         engine_genesis_file,
-        blocks_directory,
+        &retained_blocks,
         retained.height,
         basis,
         cancel.clone(),
@@ -1754,12 +1818,22 @@ fn repair_with_cancel_inner(
         genesis_hash: genesis.ledger().genesis_hash(),
     };
     validate_reconstruction_target(genesis, &retained)?;
+    let retained_blocks = new_public_directory.with_file_name(format!(
+        "{}.original-sources",
+        new_public_directory
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(ReplayError::ProtectedState)?
+    ));
+    head.materialize_public_history(&retained_blocks, &cancel, deadline, publication.clone())
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let _ = blocks_directory;
     let completed = full_from_genesis(
         genesis,
         new_public_directory,
         helper,
         engine_genesis_file,
-        blocks_directory,
+        &retained_blocks,
         selected_height,
         basis,
         cancel.clone(),

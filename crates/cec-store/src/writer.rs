@@ -16,7 +16,7 @@ use crate::{
 use cec_core::block_context::{BlockContext, ConsensusTime};
 use cec_core::{
     Id,
-    certificate::{Certificate, Receipt, Vote},
+    certificate::{AuthorityTag, Certificate, Receipt, Roster, Vote},
     protocol::{LocalState, Outcome, PaymentFacts},
     recovery_v2::{Candidate, Report},
     wire::{Phase, Reader},
@@ -99,6 +99,8 @@ pub struct CheckpointRecord {
     pub history: Id,
     pub tree_size: u64,
     pub engine_block_hash: Id,
+    pub native_input: Option<cec_ledger::NativeBlockInput>,
+    pub validator_update: Option<cec_ledger::staking::Power>,
     pub entries: Vec<Vec<u8>>,
     pub committed: bool,
 }
@@ -585,17 +587,61 @@ fn vote_location(phase: Phase, tx: Id) -> (&'static str, Vec<u8>) {
         Phase::Recover => ("meta", recovery_vote_key(tx)),
     }
 }
-fn intent_value(state: &State, phase: Phase, tx: Id) -> Vec<u8> {
+pub(crate) fn historical_roster(
+    ledger: &Ledger,
+    tag: Option<AuthorityTag>,
+) -> Result<Roster, StoreError> {
+    match (ledger.staking().is_some(), tag) {
+        (false, None) => Ok(ledger.descriptor().roster().clone()),
+        (true, Some(tag)) => {
+            if tag.effective_height > ledger.height().checked_add(1).ok_or(StoreError::Limit)? {
+                return Err(StoreError::Configuration);
+            }
+            let roster = ledger.cec_roster_at(tag.effective_height)?;
+            if roster.authority_tag() != Some(tag) {
+                return Err(StoreError::Configuration);
+            }
+            Ok(roster)
+        }
+        _ => Err(StoreError::Configuration),
+    }
+}
+pub(crate) fn certificate_roster(ledger: &Ledger, raw: &[u8]) -> Result<Roster, StoreError> {
+    historical_roster(ledger, Certificate::authority_tag_from_bytes(raw)?)
+}
+pub(crate) fn decode_receipt<'a>(
+    ledger: &Ledger,
+    raw: &'a [u8],
+) -> Result<Receipt<'a>, StoreError> {
+    let current = ledger.cec_roster_at(ledger.height().checked_add(1).ok_or(StoreError::Limit)?)?;
+    Ok(Receipt::decode_selected_resolved(
+        raw,
+        &ledger.context(),
+        &current,
+        ledger.descriptor().limits().max_transaction_bytes,
+        ledger.descriptor().receipt_profile(),
+        |tag| historical_roster(ledger, Some(tag)).map_err(|_| cec_core::Error::InvalidCertificate),
+    )?)
+}
+fn intent_value(state: &State, phase: Phase, tx: Id) -> Result<Vec<u8>, StoreError> {
     let mut b = vec![1, 0];
     b.extend(state.signer.to_le_bytes());
-    b.extend(state.ledger.context().statement(phase, tx));
-    b
+    b.extend(
+        state
+            .intent_roster(phase, tx)?
+            .statement(&state.ledger.context(), phase, tx),
+    );
+    Ok(b)
 }
-fn vote_value(state: &State, v: &Vote) -> Vec<u8> {
+fn vote_value(state: &State, v: &Vote) -> Result<Vec<u8>, StoreError> {
     let mut b = vec![1, 1];
-    b.extend(state.ledger.context().statement(v.phase, v.tx));
+    b.extend(
+        state
+            .intent_roster(v.phase, v.tx)?
+            .statement(&state.ledger.context(), v.phase, v.tx),
+    );
     b.extend(v.encode());
-    b
+    Ok(b)
 }
 fn outbox_value(v: &PendingVote) -> Vec<u8> {
     let mut b = vec![1, u8::from(v.delivered)];
@@ -652,6 +698,13 @@ fn ledger_records_reference_counted(
             .encode()
             .map_err(cec_ledger::LedgerError::Nam)?,
     ));
+    if let Some(staking) = l.staking() {
+        out.push(Record::new(
+            "tree_state",
+            b"dpos/live-staking",
+            staking.encode().map_err(cec_ledger::LedgerError::Staking)?,
+        ));
+    }
     for (block, holding) in l.fee_holdings() {
         if previous.is_none_or(|p| p.fee_holding(block).is_none()) {
             out.push(fee_holding_record(holding));
@@ -874,6 +927,13 @@ fn ledger_records(
             .encode()
             .map_err(cec_ledger::LedgerError::Nam)?,
     ));
+    if let Some(staking) = l.staking() {
+        out.push(Record::new(
+            "tree_state",
+            b"dpos/live-staking",
+            staking.encode().map_err(cec_ledger::LedgerError::Staking)?,
+        ));
+    }
     if delta.is_some() {
         let block = l.block_context().engine_hash.ok_or(StoreError::Integrity)?;
         let holding = l.fee_holding(&block).ok_or(StoreError::Integrity)?;
@@ -1050,11 +1110,8 @@ impl State {
             .position(|x| x == key)
             .ok_or(StoreError::Configuration)? as u32;
         let initialization = initialization(&genesis, signer, nonce)?;
-        let mut local = LocalState::new(
-            genesis.context(),
-            genesis.tree_size(),
-            genesis.descriptor().roster(),
-        )?;
+        let initial_roster = genesis.cec_roster_at(1)?;
+        let mut local = LocalState::new(genesis.context(), genesis.tree_size(), &initial_roster)?;
         if genesis.descriptor().recovery_enabled() {
             local.enable_recovery(MAX_RECOVERY_INTENTS)?;
         } else if genesis.descriptor().recovery_v2_enabled() {
@@ -1089,6 +1146,14 @@ impl State {
     fn vote_permitted(&self, phase: Phase, tx: Id) -> bool {
         !self.integrity_halt && !self.local.halted() && self.local.signing_permitted(phase, tx)
     }
+    fn intent_roster(&self, phase: Phase, tx: Id) -> Result<Roster, StoreError> {
+        historical_roster(&self.ledger, self.local.signing_authority(phase, tx)?)
+    }
+    fn current_intent(&self, phase: Phase, tx: Id) -> bool {
+        self.local
+            .signing_authority(phase, tx)
+            .is_ok_and(|tag| tag == self.local.authority_tag())
+    }
     fn retain_candidate(&mut self, payment: &CheckedPayment, rc: &[u8]) -> Result<(), StoreError> {
         if !self.ledger.descriptor().recovery_v2_enabled()
             || payment.kind() != PaymentKind::Ordinary
@@ -1102,8 +1167,9 @@ impl State {
             }
             return Ok(());
         }
-        let reserve = Certificate::decode(rc, self.ledger.descriptor().roster())?;
-        let verified = reserve.verify(&self.ledger.context(), self.ledger.descriptor().roster())?;
+        let roster = certificate_roster(&self.ledger, rc)?;
+        let reserve = Certificate::decode(rc, &roster)?;
+        let verified = reserve.verify(&self.ledger.context(), &roster)?;
         if verified.phase() != Phase::Reserve || verified.tx_id() != tx {
             return Err(StoreError::Integrity);
         }
@@ -1315,7 +1381,15 @@ impl State {
                     self.ledger.genesis_rights_bytes().to_vec(),
                 ));
                 records.extend([
-                    Record::new("meta", b"schema", b"CEC-STORE-NAM-4"),
+                    Record::new(
+                        "meta",
+                        b"schema",
+                        if self.ledger.staking().is_some() {
+                            b"CEC-STORE-DPOS-I5-1".as_slice()
+                        } else {
+                            b"CEC-STORE-NAM-4".as_slice()
+                        },
+                    ),
                     Record::new("meta", b"network", self.ledger.context().network),
                     Record::new("meta", b"config", self.ledger.context().config),
                     Record::new("meta", b"profile", self.ledger.context().profile),
@@ -1350,7 +1424,7 @@ impl State {
                         records.push(Record::new(
                             "reserve_votes",
                             tx,
-                            intent_value(self, Phase::Reserve, tx),
+                            intent_value(self, Phase::Reserve, tx)?,
                         ));
                     }
                     records.extend(counter_records(self));
@@ -1371,7 +1445,7 @@ impl State {
                         records.push(Record::new(
                             "meta",
                             recovery_vote_key(tx),
-                            intent_value(self, Phase::Recover, tx),
+                            intent_value(self, Phase::Recover, tx)?,
                         ));
                     }
                     records.extend(counter_records(self));
@@ -1403,7 +1477,7 @@ impl State {
                         records.push(Record::new(
                             "publish_votes",
                             tx,
-                            intent_value(self, Phase::Publish, tx),
+                            intent_value(self, Phase::Publish, tx)?,
                         ));
                     }
                 }
@@ -1469,9 +1543,7 @@ impl State {
                 {
                     return Err(StoreError::Integrity);
                 }
-                self.ledger
-                    .descriptor()
-                    .roster()
+                self.intent_roster(vote.phase, vote.tx)?
                     .verify_vote(&self.ledger.context(), &vote)?;
                 let pending = PendingVote {
                     id: seq,
@@ -1479,7 +1551,7 @@ impl State {
                     delivered: false,
                 };
                 let (cf, key) = vote_location(vote.phase, vote.tx);
-                records.push(Record::new(cf, key, vote_value(self, &vote)));
+                records.push(Record::new(cf, key, vote_value(self, &vote)?));
                 records.push(Record::new(
                     "outbox",
                     seq.to_be_bytes(),
@@ -1569,6 +1641,8 @@ impl State {
                 history,
                 tree_size,
                 engine_block_hash,
+                native_input,
+                validator_update,
                 entries,
             } => {
                 if self.checkpoints.contains_key(height) {
@@ -1590,6 +1664,9 @@ impl State {
                     || prepared.root() != *root
                     || prepared.history() != *history
                     || prepared.tree_size() != *tree_size
+                    || (self.ledger.staking().is_some() && !prepared.native_authenticated())
+                    || prepared.native_block_input()?.as_ref() != native_input.as_ref()
+                    || prepared.validator_update() != *validator_update
                 {
                     return Err(StoreError::Integrity);
                 }
@@ -1605,6 +1682,8 @@ impl State {
                         history: *history,
                         tree_size: *tree_size,
                         engine_block_hash: *engine_block_hash,
+                        native_input: native_input.clone(),
+                        validator_update: *validator_update,
                         entries: entries.clone(),
                         committed: false,
                     }),
@@ -1632,6 +1711,15 @@ impl State {
                 }
                 let previous = self.ledger.clone();
                 Arc::make_mut(&mut self.ledger).activate(&prepared)?;
+                if self.ledger.staking().is_some() {
+                    let next = self.ledger.cec_roster_at(
+                        self.ledger
+                            .height()
+                            .checked_add(1)
+                            .ok_or(StoreError::Limit)?,
+                    )?;
+                    self.local.transition_authority(&next)?;
+                }
                 if self.ledger.descriptor().recovery_v2_enabled() {
                     for seal in prepared.delta().recovery_seals() {
                         self.local.apply_committed_seal(seal.scope())?;
@@ -1710,13 +1798,7 @@ impl State {
                         {
                             continue;
                         }
-                        let decoded = Receipt::decode_selected(
-                            receipt,
-                            &self.ledger.context(),
-                            self.ledger.descriptor().roster(),
-                            limits.max_transaction_bytes,
-                            self.ledger.descriptor().receipt_profile(),
-                        )?;
+                        let decoded = decode_receipt(&self.ledger, receipt)?;
                         let tx = decoded.reserve.tx_id();
                         let rc = decoded.reserve.certificate().encode()?;
                         records.push(Record::new("rc", keyed_variant(tx, &rc), rc));
@@ -1813,11 +1895,16 @@ fn stage_event(p: &CheckpointRecord) -> Event {
         history: p.history,
         tree_size: p.tree_size,
         engine_block_hash: p.engine_block_hash,
+        native_input: p.native_input.clone(),
+        validator_update: p.validator_update,
         entries: p.entries.clone(),
     }
 }
-fn record_for(prepared: &PreparedCheckpoint, engine_block_hash: Id) -> CheckpointRecord {
-    CheckpointRecord {
+fn record_for(
+    prepared: &PreparedCheckpoint,
+    engine_block_hash: Id,
+) -> Result<CheckpointRecord, StoreError> {
+    Ok(CheckpointRecord {
         height: prepared.height(),
         time: prepared.block_context().time,
         input_hash: prepared.input_hash(),
@@ -1827,9 +1914,11 @@ fn record_for(prepared: &PreparedCheckpoint, engine_block_hash: Id) -> Checkpoin
         history: prepared.history(),
         tree_size: prepared.tree_size(),
         engine_block_hash,
+        native_input: prepared.native_block_input()?,
+        validator_update: prepared.validator_update(),
         entries: prepared.entries().to_vec(),
         committed: false,
-    }
+    })
 }
 fn normalized_paths(config: &WriterConfig) -> Result<(PathBuf, PathBuf), StoreError> {
     check_private(&config.identity, true)?;
@@ -1973,7 +2062,7 @@ impl Inner {
                 != Some(marker(self.guard.committed_seq, self.guard.committed_hash))
                 || self.store.get("tx", &tx)? != Some(payment.clone())
                 || self.store.get("publish_votes", &tx)?
-                    != Some(vote_value(&self.state, &vote.vote))
+                    != Some(vote_value(&self.state, &vote.vote)?)
                 || self.store.get("outbox", &vote.id.to_be_bytes())? != Some(outbox_value(vote))
             {
                 return Err(StoreError::HistoryUnavailable);
@@ -2222,6 +2311,15 @@ impl Inner {
         if !self.state.local.signing_permitted(phase, tx) {
             return Err(StoreError::Core(cec_core::Error::CertifiedConflict));
         }
+        if !self.state.current_intent(phase, tx)
+            || self
+                .state
+                .intent_roster(phase, tx)?
+                .power(self.state.signer)
+                == 0
+        {
+            return Err(StoreError::Configuration);
+        }
         if let Some(old) = self.state.votes.get(&(phase, tx)).cloned() {
             #[cfg(test)]
             self.hit(crate::tests::Point::BeforeReturn)?;
@@ -2242,7 +2340,7 @@ impl Inner {
                 return Err(error);
             }
         };
-        if approved != intent_value(&self.state, phase, tx) {
+        if approved != intent_value(&self.state, phase, tx)? {
             self.failed = true;
             return Err(StoreError::Integrity);
         }
@@ -2353,7 +2451,7 @@ impl DurableWriter {
         );
         let (family, key) = vote_location(phase, tx);
         let approved = g.store.get(family, &key).unwrap().unwrap();
-        assert_eq!(approved, intent_value(&g.state, phase, tx));
+        assert_eq!(approved, intent_value(&g.state, phase, tx).unwrap());
         // The test computes a size only after a real durable unsigned intent;
         // no signature or mutable signing state escapes this helper.
         let vote = Vote {
@@ -2929,6 +3027,12 @@ impl DurableWriter {
         g.state
             .pending_outbox
             .iter()
+            .filter(|id| {
+                g.state
+                    .outbox
+                    .get(id)
+                    .is_some_and(|v| g.state.current_intent(v.vote.phase, v.vote.tx))
+            })
             .map(|id| g.state.outbox.get(id).cloned().ok_or(StoreError::Integrity))
             .collect()
     }
@@ -2942,6 +3046,9 @@ impl DurableWriter {
         }
         let todo = g.state.unsigned_intents.iter().copied().collect::<Vec<_>>();
         for (phase, tx) in todo {
+            if !g.state.current_intent(phase, tx) {
+                continue;
+            }
             g.sign(&self.crypto, phase, tx)?;
         }
         if g.failed || g.state.integrity_halt || g.state.local.halted() {
@@ -2950,6 +3057,12 @@ impl DurableWriter {
         g.state
             .pending_outbox
             .iter()
+            .filter(|id| {
+                g.state
+                    .outbox
+                    .get(id)
+                    .is_some_and(|v| g.state.current_intent(v.vote.phase, v.vote.tx))
+            })
             .map(|id| g.state.outbox.get(id).cloned().ok_or(StoreError::Integrity))
             .collect()
     }
@@ -2977,7 +3090,10 @@ impl DurableWriter {
             return Err(StoreError::Configuration);
         }
         self.metrics.increment(Counter::StageCalls);
-        let proposed = record_for(&prepared, engine_block_hash);
+        if prepared.staking().is_some() && !prepared.native_authenticated() {
+            return Err(StoreError::Configuration);
+        }
+        let proposed = record_for(&prepared, engine_block_hash)?;
         let mut g = self.lock()?;
         if let Some(old) = g.state.checkpoints.get(&proposed.height).cloned() {
             let mut compare = old.as_ref().clone();
@@ -3018,9 +3134,29 @@ impl DurableWriter {
     /// Repeated finalization must match time, entries and native block identity.
     pub fn prepare_checkpoint_with_context(
         &self,
+        context: BlockContext,
+        entries: &[Vec<u8>],
+        engine_block_hash: Id,
+    ) -> Result<CheckpointRecord, StoreError> {
+        self.prepare_checkpoint_selected(context, entries, engine_block_hash, None)
+    }
+    /// Complete authenticated native context is required for every DPoS block,
+    /// including empty blocks and exact repeated FinalizeBlock callbacks.
+    pub fn prepare_checkpoint_with_native_context(
+        &self,
+        context: BlockContext,
+        entries: &[Vec<u8>],
+        engine_block_hash: Id,
+        native_input: &cec_ledger::NativeBlockInput,
+    ) -> Result<CheckpointRecord, StoreError> {
+        self.prepare_checkpoint_selected(context, entries, engine_block_hash, Some(native_input))
+    }
+    fn prepare_checkpoint_selected(
+        &self,
         mut context: BlockContext,
         entries: &[Vec<u8>],
         engine_block_hash: Id,
+        native_input: Option<&cec_ledger::NativeBlockInput>,
     ) -> Result<CheckpointRecord, StoreError> {
         if engine_block_hash == [0; 32]
             || context
@@ -3031,7 +3167,10 @@ impl DurableWriter {
         }
         context.engine_hash = Some(engine_block_hash);
         let snapshot = self.snapshot()?;
-        if !snapshot.descriptor().swaps_enabled() {
+        if snapshot.staking().is_some() != native_input.is_some() {
+            return Err(StoreError::Configuration);
+        }
+        if !snapshot.descriptor().swaps_enabled() && snapshot.staking().is_none() {
             context.time = None;
         } else {
             context.time.ok_or(StoreError::Configuration)?.validate()?;
@@ -3041,6 +3180,7 @@ impl DurableWriter {
             if old.time == context.time
                 && old.entries == entries
                 && old.engine_block_hash == engine_block_hash
+                && old.native_input.as_ref() == native_input
             {
                 return Ok(old);
             }
@@ -3050,13 +3190,21 @@ impl DurableWriter {
                 evidence.extend(time.seconds.to_le_bytes());
                 evidence.extend(time.nanos.to_le_bytes());
             }
+            if let Some(input) = native_input {
+                codec::bytes(&mut evidence, &input.encode()?)?;
+            }
             for e in entries {
                 codec::bytes(&mut evidence, e)?;
             }
             self.lock()?.replay_halt(&self.crypto, evidence)?;
             unreachable!();
         }
-        let prepared = snapshot.prepare_with_context(&self.crypto, context, entries)?;
+        let prepared = match native_input {
+            Some(input) => {
+                snapshot.prepare_with_native_context(&self.crypto, context, entries, input)?
+            }
+            None => snapshot.prepare_with_context(&self.crypto, context, entries)?,
+        };
         self.stage_checkpoint(prepared, engine_block_hash)
     }
     pub fn commit_checkpoint(
@@ -3209,6 +3357,9 @@ impl DurableWriter {
     pub fn recovery_report(&self, seal_id: Id) -> Result<RecoveryReportArtifact, StoreError> {
         let mut g = self.lock()?;
         g.state.require_fast_path()?;
+        if g.state.ledger.staking().is_some() {
+            return Err(StoreError::FastPathDisabled);
+        }
         if g.failed {
             return Err(StoreError::SigningHalted);
         }
@@ -3532,6 +3683,7 @@ impl DurableWriter {
                 });
             };
             if g.state.ledger.applied().contains_key(tx)
+                || !g.state.current_intent(Phase::Publish, *tx)
                 || !g.state.local.signing_permitted(Phase::Publish, *tx)
                 || !g.store.variants("receipts", tx, 1)?.is_empty()
             {

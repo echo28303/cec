@@ -310,8 +310,23 @@ fn load_admitted_genesis(
         #[cfg(feature = "pndr-local-network-candidate")]
         {
             let authorization = private(path, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64)?;
+            // The canonical schema selects a parser, never authority. Each
+            // loader independently verifies the original genesis/profile pins
+            // and requires its distinct descriptor-bound local permit.
+            let permit = cec_core::cj::parse(
+                &authorization,
+                cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES,
+            )
+            .map_err(|_| Code::SafetyHalt)?;
+            let load = match permit.get("schema_version").and_then(|value| value.as_str()) {
+                Some("cec-dpos-i5-local-network-authorization-v1") => {
+                    ApplicationGenesis::load_dpos_i5_local
+                }
+                Some("cec-nam-local-network-authorization-v1") => ApplicationGenesis::load_nam_local,
+                _ => return Err(Code::SafetyHalt),
+            };
             let genesis = Arc::new(
-                ApplicationGenesis::load_nam_local(
+                load(
                     &config.native_observer,
                     &config.engine_genesis,
                     cec_api::id(&config.engine_genesis_sha256_hex)?,
@@ -346,6 +361,26 @@ fn load_admitted_genesis(
     Ok(genesis)
 }
 
+/// Complete the admitted application's native-evidence join once. The original
+/// configuration was authenticated by load_admitted_genesis before this seam.
+fn assemble_application(
+    config: &Config,
+    writer: Arc<DurableWriter>,
+    genesis: Arc<ApplicationGenesis>,
+) -> Result<CecApplication> {
+    if genesis.ledger().descriptor().dpos_enabled() {
+        CecApplication::new_dpos_i5(
+            writer,
+            genesis,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+        )
+    } else {
+        CecApplication::new(writer, genesis)
+    }
+    .map_err(error::store)
+}
+
 async fn run_inner<App, Wrap>(config: Config, create: bool, wrap: Wrap) -> Result<()>
 where
     App: cec_abci::NativeApplication,
@@ -358,6 +393,11 @@ where
     }
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
+    // Prepare the unchanged claim verifier before this admitted I5 node serves
+    // requests. First-use setup must not consume a submit response deadline.
+    if genesis.ledger().descriptor().dpos_enabled() {
+        cec_nam::dpos::Artifacts::shared().map_err(|_| Code::SafetyHalt)?;
+    }
     // Select the finite guard-aware HTTP window only after the existing local
     // authorization and pinned configuration have passed admission. Merely
     // setting an option in untrusted config cannot widen the server window.
@@ -467,7 +507,7 @@ where
     {
         return Err(Code::WrongNetwork);
     }
-    let application = CecApplication::new(writer.clone(), genesis.clone()).map_err(error::store)?;
+    let application = assemble_application(&config, writer.clone(), genesis.clone())?;
     let limits = TransportLimits {
         max_frame_bytes: genesis.transport_frame_bytes(),
         ..Default::default()
@@ -955,4 +995,102 @@ fn nam_runtime_startup_requires_exact_local_permit_before_state_or_listener() {
         load_admitted_genesis(&config, &profile),
         Err(Code::FastPathDisabled)
     ));
+}
+
+/// The actual retained I5 genesis must reach the production admission seam;
+/// an ordinary NAM loader or absent permit cannot admit that same context.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+#[ignore = "requires selected original I5 native configuration; read-only"]
+fn dpos_i5_runtime_startup_requires_distinct_original_permit() {
+    let path = PathBuf::from(std::env::var_os("CEC_DPOS_I5_NODE_CONFIG").expect("DPOS_NODE_CONFIG"));
+    let mut config = read_config(&path).unwrap();
+    let profile = NamProfileFiles::load(&config.profile_dir).unwrap();
+    let selected = load_admitted_genesis(&config, &profile).unwrap();
+    assert!(selected.ledger().descriptor().dpos_enabled());
+    assert!(selected.ledger().descriptor().network_admission_allowed());
+    let authorization = private(
+        config.pndr_local_authorization.as_ref().unwrap(),
+        cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64,
+    )
+    .unwrap();
+    assert!(ApplicationGenesis::load_nam_local(
+        &config.native_observer,
+        &config.engine_genesis,
+        cec_api::id(&config.engine_genesis_sha256_hex).unwrap(),
+        cec_api::id(&config.config_hash_hex).unwrap(),
+        profile.artifacts(),
+        profile.trust(),
+        &authorization,
+    )
+    .is_err());
+    config.pndr_local_authorization = None;
+    assert!(matches!(
+        load_admitted_genesis(&config, &profile),
+        Err(Code::FastPathDisabled)
+    ));
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+#[ignore = "requires original I5 writer; no engine, signing or financial operation"]
+fn dpos_i5_retained_application_joins_original_native_evidence_source() {
+    use sha2::{Digest, Sha256};
+    let path = PathBuf::from(std::env::var_os("CEC_DPOS_I5_NODE_CONFIG").expect("DPOS_NODE_CONFIG"));
+    let config = read_config(&path).unwrap();
+    let profile = NamProfileFiles::load(&config.profile_dir).unwrap();
+    let genesis = load_admitted_genesis(&config, &profile).unwrap();
+    assert!(genesis.ledger().descriptor().dpos_enabled());
+    let continuity = config.identity.join("cec-continuity.bin");
+    let before = Sha256::digest(fs::read(&continuity).unwrap());
+    let writer = Arc::new(DurableWriter::open_nam_with_limits(
+        WriterConfig {
+            database: config.database.clone(),
+            identity: config.identity.clone(),
+        },
+        genesis.ledger().clone(),
+        WriterResourceLimits {
+            proof_workers: config.verification_workers,
+            queued_verifications: config.max_pending,
+            ..Default::default()
+        },
+    ).unwrap());
+    assert_eq!(writer.committed_head().unwrap().height, 0);
+    assert!(matches!(
+        CecApplication::new(writer.clone(), genesis.clone()),
+        Err(cec_store::StoreError::Configuration)
+    ));
+    let application = assemble_application(&config, writer.clone(), genesis).unwrap();
+    assert_eq!(writer.committed_head().unwrap().height, 0);
+    drop(application);
+    drop(writer);
+    assert_eq!(Sha256::digest(fs::read(continuity).unwrap()), before);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "one-thread setup-only deadline diagnostic; no proof, state or service"]
+fn dpos_i5_cold_claim_artifacts_setup_diagnostic() {
+    assert_eq!(std::env::var("RAYON_NUM_THREADS").unwrap(), "1");
+    let started = Instant::now();
+    let cold = cec_nam::dpos::Artifacts::shared().unwrap();
+    let cold_elapsed = started.elapsed();
+    let started = Instant::now();
+    let warm = cec_nam::dpos::Artifacts::shared().unwrap();
+    let warm_elapsed = started.elapsed();
+    assert!(Arc::ptr_eq(&cold, &warm));
+    assert_eq!(cold.setup.len(), 4);
+    eprintln!(
+        "DPOS_I5_SETUP_DIAGNOSTIC threads=1 cold_ms={} warm_us={} fits_30000ms={} profile={}",
+        cold_elapsed.as_millis(),
+        warm_elapsed.as_micros(),
+        cold_elapsed < Duration::from_secs(30),
+        hex::encode(cec_nam::dpos::Artifacts::profile()),
+    );
+    for (inputs, outputs, elapsed) in &cold.setup {
+        eprintln!(
+            "DPOS_I5_SETUP_SHAPE inputs={inputs} outputs={outputs} elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
 }

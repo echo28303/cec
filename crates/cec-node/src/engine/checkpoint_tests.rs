@@ -8,6 +8,8 @@ use std::future::ready;
 
 fn record(height: u64, tree_size: u64) -> cec_store::CheckpointRecord {
     cec_store::CheckpointRecord {
+        native_input: None,
+        validator_update: None,
         height,
         time: None,
         input_hash: [1; 32],

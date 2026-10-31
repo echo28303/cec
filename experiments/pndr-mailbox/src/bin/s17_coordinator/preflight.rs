@@ -2,6 +2,27 @@
 use super::*;
 #[derive(Clone, Copy, Debug)]
 pub(in super::super) enum Stage {
+    RoutedCapacity,
+    WorkflowHeader,
+    WorkflowBudget,
+    WorkflowOwnerKeyBinding,
+    WorkflowClock,
+    WorkflowSenderCatalog(usize),
+    WorkflowRecipientCatalog(usize),
+    WorkflowRetainedStages(usize),
+    WorkflowRecipientOutputs(usize),
+    WorkflowSenderOutputs(usize),
+    WorkflowObserve(usize),
+    WorkflowSnapshot(usize),
+    WorkflowSenderPolicy(usize),
+    WorkflowRecipientPolicy(usize),
+    WorkflowProjectSender(usize),
+    WorkflowProjectRecipient(usize),
+    ProjectionQuota,
+    ProjectionPut,
+    ProjectionSponsor,
+    ProjectionArchive,
+    ProjectionFunding,
     ParentInitial,
     ParentRechecked,
     ControlLength,
@@ -16,6 +37,42 @@ pub(in super::super) enum Stage {
 }
 #[derive(Clone, Copy, Debug)]
 pub(in super::super) enum Reason {
+    OutputCount,
+    CompletionMode,
+    PolicyCapacity,
+    PolicyAccount,
+    PolicyIdentity,
+    ClockPositive,
+    AdmissionWindow,
+    MonetaryAdmissionWindow,
+    FundedAfterNow,
+    FundedHorizon,
+    DrainHorizon,
+    StageObjects,
+    StageBytes,
+    StageLifetime,
+    CompletionRecords,
+    CompletionObjects,
+    CompletionBytes,
+    PutScopeCount,
+    S26Mode,
+    LocalProfile,
+    RetainedProfile,
+    ReadGrant,
+    PriorRenewal,
+    PriorGrantAssociation,
+    PutGrant,
+    SlotObject,
+    SlotCount,
+    SlotBytes,
+    ProtectedSets,
+    ProtectedMembers,
+    ProtectedBytes,
+    LifetimeReservations,
+    ReadObjects,
+    ReadBytes,
+    CatalogEvents,
+    ChargePrepaid,
     Propagated,
     InvalidInput,
     ReceiptCountOverflow,
@@ -88,6 +145,14 @@ const S25_CAPACITY_RESULT: &[u8] = b"PNDRS25CAPR\x01";
 
 fn quota(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Busy) }
+}
+// Identity annotation: each original operand is evaluated once in its original
+// short-circuit position. Only the existing scoped failure logger observes false.
+fn quota_condition(reason: Reason, ok: bool) -> bool {
+    if !ok {
+        failure(Stage::ProjectionQuota, reason, Error::Busy);
+    }
+    ok
 }
 fn add(a: u64, b: u64) -> Result<u64> {
     a.checked_add(b).ok_or(Error::Busy)
@@ -316,7 +381,7 @@ pub(super) fn completed_outputs(
     recipient_only: bool,
 ) -> Result<()> {
     quota(
-        put.grant().capacity == w::Capacity::S28LocalV1
+        put.grant().capacity.is_extended_local()
             && put.grant().right == 1
             && key_length > 0
             && key_length <= 65536
@@ -509,85 +574,124 @@ fn project_mode_inner(
     note_count: usize,
     metrics: &Metrics,
 ) -> Result<[u64; 6]> {
-    quota(note_count <= 7)?;
+    quota(quota_condition(Reason::OutputCount, note_count <= 7))?;
+    quota(quota_condition(
+        Reason::CompletionMode,
+        !completion || (current_local && !retained && !s26 && policy.capacity.is_extended_local()),
+    ))?;
     quota(
-        !completion
-            || (current_local && !retained && !s26 && policy.capacity == w::Capacity::S28LocalV1),
-    )?;
-    quota(
-        (policy.capacity == w::Capacity::S18LabV1
-            || (current_local && policy.capacity == w::Capacity::S28LocalV1))
-            && policy.account == *enrollment.account()
-            && policy.id == *enrollment.policy()
-            && now > 0
-            && now < policy.new_admission_until
-            && (policy.capacity != w::Capacity::S28LocalV1
-                || now < policy.monetary_admission_until()?)
-            && until > now
-            && until <= policy.max_funded_until
-            && until - now >= policy.drain
-            && policy.stage_objects >= 8
-            && policy.stage_bytes >= 8 * 65536
-            && policy.stage_lifetime >= 40
-            && policy.completion_records >= 64
-            && policy.completion_objects >= 8
-            && policy.completion_bytes >= 8 * 65536
-            && puts.len() == if sender { 3 } else { 1 },
+        quota_condition(
+            Reason::PolicyCapacity,
+            (policy.capacity == w::Capacity::S18LabV1
+                || (current_local && policy.capacity.is_extended_local())),
+        ) && quota_condition(
+            Reason::PolicyAccount,
+            policy.account == *enrollment.account(),
+        ) && quota_condition(Reason::PolicyIdentity, policy.id == *enrollment.policy())
+            && quota_condition(Reason::ClockPositive, now > 0)
+            && quota_condition(Reason::AdmissionWindow, now < policy.new_admission_until)
+            && quota_condition(
+                Reason::MonetaryAdmissionWindow,
+                (!policy.capacity.is_extended_local()
+                    || now < policy.monetary_admission_until()?),
+            )
+            && quota_condition(Reason::FundedAfterNow, until > now)
+            && quota_condition(Reason::FundedHorizon, until <= policy.max_funded_until)
+            && quota_condition(Reason::DrainHorizon, until - now >= policy.drain)
+            && quota_condition(Reason::StageObjects, policy.stage_objects >= 8)
+            && quota_condition(Reason::StageBytes, policy.stage_bytes >= 8 * 65536)
+            && quota_condition(Reason::StageLifetime, policy.stage_lifetime >= 40)
+            && quota_condition(Reason::CompletionRecords, policy.completion_records >= 64)
+            && quota_condition(Reason::CompletionObjects, policy.completion_objects >= 8)
+            && quota_condition(
+                Reason::CompletionBytes,
+                policy.completion_bytes >= 8 * 65536,
+            )
+            && quota_condition(
+                Reason::PutScopeCount,
+                puts.len() == if sender { 3 } else { 1 },
+            ),
     )?;
     // Only the S26 recipient has a prospectively protected key. The sender
     // retains its complete key and final-output projection.
-    quota(!s26 || (!sender && !retained))?;
-    quota(
+    quota(quota_condition(
+        Reason::S26Mode,
+        !s26 || (!sender && !retained),
+    ))?;
+    quota(quota_condition(
+        Reason::LocalProfile,
         !current_local
             || (!retained
                 && !s26
                 && sealed_stream_limit
-                    == if policy.capacity == w::Capacity::S28LocalV1 {
+                    == if policy.capacity.is_extended_local() {
                         w::S28Local::SEALED_ARCHIVE_BYTES as u32
                     } else {
                         super::current_local::STREAM_LIMIT
                     }
-                && (1..=if policy.capacity == w::Capacity::S28LocalV1 {
+                && (1..=if policy.capacity.is_extended_local() {
                     w::S28Local::MAX_PUBLICATIONS
                 } else {
                     6
                 })
                     .contains(&snapshots)),
-    )?;
-    quota(if retained {
-        sender && snapshots == 2 && sealed_stream_limit == 1_638_400
-    } else {
-        sealed_stream_limit != 1_638_400
-    })?;
+    ))?;
+    quota(quota_condition(
+        Reason::RetainedProfile,
+        if retained {
+            sender && snapshots == 2 && sealed_stream_limit == 1_638_400
+        } else {
+            sealed_stream_limit != 1_638_400
+        },
+    ))?;
     let read = enrollment.read().grant();
-    quota(read.capacity == policy.capacity && read.right == 2)?;
+    quota(quota_condition(
+        Reason::ReadGrant,
+        read.capacity == policy.capacity && read.right == 2,
+    ))?;
     if completion {
         // A zero-new-object projection still authenticates the unchanged PUT
         // and sponsoring credentials whose already protected objects it reuses.
         for put in puts {
-            let cap = p::Capability::parse_for_capacity(
-                put.bytes(),
-                enrollment.pin(),
-                metrics,
-                policy.capacity,
-            )?;
-            quota(cap.grant().right == 1 && cap.grant().namespace == *enrollment.namespace())?;
-            a::Permission::verify(
-                sponsor(permissions, cap.grant(), enrollment)?.bytes(),
-                enrollment.pin(),
-                metrics,
-            )?;
+            let cap = at(Stage::ProjectionPut, || {
+                p::Capability::parse_for_capacity(
+                    put.bytes(),
+                    enrollment.pin(),
+                    metrics,
+                    policy.capacity,
+                )
+            })?;
+            quota(quota_condition(
+                Reason::PutGrant,
+                cap.grant().right == 1 && cap.grant().namespace == *enrollment.namespace(),
+            ))?;
+            at(Stage::ProjectionSponsor, || {
+                a::Permission::verify(
+                    sponsor(permissions, cap.grant(), enrollment)?.bytes(),
+                    enrollment.pin(),
+                    metrics,
+                )
+            })?;
         }
     }
     let mut used = vec![(0u64, 0u64); puts.len()];
     if retained || s26 || current_local {
-        quota(prefix.renewal_count() == 0)?;
+        quota(quota_condition(
+            Reason::PriorRenewal,
+            prefix.renewal_count() == 0,
+        ))?;
         for receipt in prefix.objects() {
             let fields = receipt.fields();
             let slot = puts
                 .iter()
                 .position(|put| put.grant().id == fields.put_grant)
-                .ok_or(Error::Busy)?;
+                .ok_or_else(|| {
+                    failure(
+                        Stage::ProjectionPut,
+                        Reason::PriorGrantAssociation,
+                        Error::Busy,
+                    )
+                })?;
             used[slot].0 = add(used[slot].0, 1)?;
             used[slot].1 = add(used[slot].1, u64::from(fields.length))?;
         }
@@ -596,18 +700,29 @@ fn project_mode_inner(
     let mut plan = Vec::new();
     let mut serial = 0u64;
     let mut append = |slot: usize, lengths: Vec<u32>| -> Result<()> {
-        let capability = puts.get(slot).ok_or(Error::Busy)?;
+        let capability = puts
+            .get(slot)
+            .ok_or_else(|| failure(Stage::ProjectionPut, Reason::PutScopeCount, Error::Busy))?;
         // Reparse every loaded grant and permission against the original pin.
-        let checked_put = p::Capability::parse_for_capacity(
-            capability.bytes(),
-            enrollment.pin(),
-            metrics,
-            policy.capacity,
-        )?;
+        let checked_put = at(Stage::ProjectionPut, || {
+            p::Capability::parse_for_capacity(
+                capability.bytes(),
+                enrollment.pin(),
+                metrics,
+                policy.capacity,
+            )
+        })?;
         let grant = checked_put.grant();
-        quota(grant.right == 1 && grant.namespace == *enrollment.namespace())?;
-        let funded = sponsor(permissions, grant, enrollment)?;
-        a::Permission::verify(funded.bytes(), enrollment.pin(), metrics)?;
+        quota(quota_condition(
+            Reason::PutGrant,
+            grant.right == 1 && grant.namespace == *enrollment.namespace(),
+        ))?;
+        let funded = at(Stage::ProjectionSponsor, || {
+            sponsor(permissions, grant, enrollment)
+        })?;
+        at(Stage::ProjectionSponsor, || {
+            a::Permission::verify(funded.bytes(), enrollment.pin(), metrics)
+        })?;
         let bytes = lengths
             .iter()
             .try_fold(0u64, |sum, length| add(sum, u64::from(*length)))?;
@@ -623,7 +738,25 @@ fn project_mode_inner(
                 grant.max_bytes,
             ),
         );
-        quota(eligible.0 && eligible.1 && eligible.2)?;
+        if !(eligible.0 && eligible.1 && eligible.2) {
+            self::slot(
+                slot,
+                (lengths.len() as u64, bytes),
+                used[slot],
+                (0, 0),
+                (
+                    u64::from(grant.max_objects),
+                    grant.max_bytes,
+                    grant.max_object,
+                ),
+                eligible,
+            );
+        }
+        quota(
+            quota_condition(Reason::SlotObject, eligible.0)
+                && quota_condition(Reason::SlotCount, eligible.1)
+                && quota_condition(Reason::SlotBytes, eligible.2),
+        )?;
         used[slot] = (
             add(used[slot].0, lengths.len() as u64)?,
             add(used[slot].1, bytes)?,
@@ -653,7 +786,9 @@ fn project_mode_inner(
         }
     }
     if sender {
-        let archive = archive_lengths_for_capacity(sealed_stream_limit, policy.capacity)?;
+        let archive = at(Stage::ProjectionArchive, || {
+            archive_lengths_for_capacity(sealed_stream_limit, policy.capacity)
+        })?;
         let archive_objects = archive.len() as u64;
         // The current output collection occupies grant0; complete archives use the same
         // fixed next-fit preference as native_archive_slot, never split grants.
@@ -714,12 +849,32 @@ fn project_mode_inner(
                         grant.max_bytes,
                     ),
                 );
+                if !(eligible.0 && eligible.1 && eligible.2) {
+                    self::slot(
+                        slot,
+                        (archive_objects, archive_bytes),
+                        (occupied_objects, occupied_bytes),
+                        (0, 0),
+                        (
+                            u64::from(grant.max_objects),
+                            grant.max_bytes,
+                            grant.max_object,
+                        ),
+                        eligible,
+                    );
+                }
                 if eligible.0 && eligible.1 && eligible.2 {
                     selected = Some(slot);
                     break;
                 }
             }
-            let slot = selected.ok_or(Error::Busy)?;
+            let slot = selected.ok_or_else(|| {
+                failure(
+                    Stage::SlotSelect,
+                    Reason::NoEligibleWholeArchive,
+                    Error::Busy,
+                )
+            })?;
             append(slot, archive.clone())?;
             assigned[slot] = add(assigned[slot], 1)?;
             append(2, vec![control_bytes(policy.capacity) as u32])?;
@@ -736,20 +891,31 @@ fn project_mode_inner(
     let new_objects = plan
         .iter()
         .try_fold(0u64, |sum, (_, _, lengths)| add(sum, lengths.len() as u64))?;
-    let checked = l::schedule_preflight_for_capacity(prefix, &plan, new_objects, policy.capacity)?;
+    let checked = at(Stage::SchedulePreflight, || {
+        l::schedule_preflight_for_capacity(prefix, &plan, new_objects, policy.capacity)
+    })?;
     let events = if retained || s26 || current_local {
         add(prefix.count(), add(new_objects, plan.len() as u64)?)?
     } else {
         add(objects, plan.len() as u64)?
     };
     quota(
-        checked[0] <= policy.protected_sets
-            && checked[1] <= policy.protected_members
-            && checked[2] <= policy.protected_bytes
-            && checked[3] <= policy.lifetime_reservations
-            && objects <= u64::from(read.max_objects)
-            && bytes <= read.max_bytes
-            && add(events, policy.completion_records)? <= enrollment.max_events(),
+        quota_condition(Reason::ProtectedSets, checked[0] <= policy.protected_sets)
+            && quota_condition(
+                Reason::ProtectedMembers,
+                checked[1] <= policy.protected_members,
+            )
+            && quota_condition(Reason::ProtectedBytes, checked[2] <= policy.protected_bytes)
+            && quota_condition(
+                Reason::LifetimeReservations,
+                checked[3] <= policy.lifetime_reservations,
+            )
+            && quota_condition(Reason::ReadObjects, objects <= u64::from(read.max_objects))
+            && quota_condition(Reason::ReadBytes, bytes <= read.max_bytes)
+            && quota_condition(
+                Reason::CatalogEvents,
+                add(events, policy.completion_records)? <= enrollment.max_events(),
+            ),
     )?;
     let units = plan.iter().try_fold(0u64, |sum, (_, _, lengths)| {
         let kib = lengths.iter().try_fold(0u64, |sum, length| {
@@ -772,7 +938,9 @@ fn project_mode_inner(
         if completion && units == 0 {
             0
         } else {
-            a::cost(units, now, policy.max_funded_until)?
+            at(Stage::ProjectionFunding, || {
+                a::cost(units, now, policy.max_funded_until)
+            })?
         },
     )?;
     let publication_units = add(
@@ -790,7 +958,10 @@ fn project_mode_inner(
         0
     };
     let charge = add(add(protection_charge, publication_charge)?, reserve)?;
-    quota(charge <= policy.prepaid)?;
+    quota(quota_condition(
+        Reason::ChargePrepaid,
+        charge <= policy.prepaid,
+    ))?;
     Ok([
         policy.prepaid,
         charge,
@@ -869,7 +1040,7 @@ fn mixed_j6_bounds() -> Result<(u64, u64, u64)> {
 // also the grouping used by actual native-publication preflight, before the
 // separate encrypted control object/set is appended.
 fn archive_lengths_for_capacity(limit: u32, capacity: w::Capacity) -> Result<Vec<u32>> {
-    if capacity != w::Capacity::S28LocalV1 {
+    if !capacity.is_extended_local() {
         return archive_lengths(limit);
     }
     quota(u64::from(limit) == w::S28Local::SEALED_ARCHIVE_BYTES)?;

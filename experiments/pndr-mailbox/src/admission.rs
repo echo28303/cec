@@ -672,6 +672,7 @@ enum FundedProfile {
     S18LabV1,
     S21MigrationV1,
     S28LocalV1,
+    DposI5LocalV1,
 }
 #[derive(Clone)]
 pub struct Policy {
@@ -771,8 +772,15 @@ impl Policy {
         policy.completion_bytes = n[14];
         Ok(policy)
     }
+    pub fn dpos_i5_local(account: Id, id: Id, origin: u64) -> Result<Self> {
+        let mut policy = Self::s28_local(account, id, origin)?;
+        policy.profile = FundedProfile::DposI5LocalV1;
+        policy.capacity = Capacity::DposI5LocalV1;
+        Ok(policy)
+    }
     pub fn is_s28_local(&self) -> bool {
-        self.profile == FundedProfile::S28LocalV1
+        // Common finite tariff family, not authority to substitute identities.
+        matches!(self.profile, FundedProfile::S28LocalV1 | FundedProfile::DposI5LocalV1)
     }
     pub fn origin(&self) -> Result<u64> {
         if !self.is_s28_local() {
@@ -829,7 +837,7 @@ impl Policy {
     fn validate(&self, limits: Limits) -> Result<()> {
         let n = self.numbers();
         let s18 = self.capacity == Capacity::S18LabV1;
-        let reservations_cap = if self.capacity == Capacity::S28LocalV1 {
+        let reservations_cap = if self.capacity.is_extended_local() {
             super::publication::wire::S28Local::MAX_MEMBERS as u64
         } else if s18 {
             160
@@ -850,10 +858,14 @@ impl Policy {
                     self.capacity != Capacity::S28LocalV1
                         || n != Self::s28_local(self.account, self.id, self.origin()?)?.numbers()
                 }
+                FundedProfile::DposI5LocalV1 => {
+                    self.capacity != Capacity::DposI5LocalV1
+                        || n != Self::dpos_i5_local(self.account, self.id, self.origin()?)?.numbers()
+                }
             }
             || self.protected_sets > self.capacity.max_sets() as u64
             || self.protected_members
-                > if self.capacity == Capacity::S28LocalV1 {
+                > if self.capacity.is_extended_local() {
                     self.capacity.max_members() as u64
                 } else {
                     256
@@ -895,6 +907,10 @@ impl Policy {
                 v.extend_from_slice(b"PNDRS10F\x04");
                 v.extend_from_slice(&Capacity::S28LocalV1.identity());
             }
+            FundedProfile::DposI5LocalV1 => {
+                v.extend_from_slice(b"PNDRS10F\x05");
+                v.extend_from_slice(&Capacity::DposI5LocalV1.identity());
+            }
         }
         v.extend_from_slice(&self.account);
         v.extend_from_slice(&self.id);
@@ -922,6 +938,12 @@ impl Policy {
                     return Err(Error::Invalid);
                 }
                 (Capacity::S28LocalV1, FundedProfile::S28LocalV1)
+            }
+            b"PNDRS10F\x05" => {
+                if c.id()? != Capacity::DposI5LocalV1.identity() {
+                    return Err(Error::Invalid);
+                }
+                (Capacity::DposI5LocalV1, FundedProfile::DposI5LocalV1)
             }
             _ => return Err(Error::Invalid),
         };
@@ -3501,6 +3523,30 @@ mod completion_tests;
 #[cfg(test)]
 mod s28_local_policy_tests {
     use super::*;
+    #[test]
+    fn i5_policy_uses_distinct_signed_profile_with_identical_finite_numbers() {
+        let old = Policy::s28_local([1; 32], [2; 32], 100).unwrap();
+        let selected = Policy::dpos_i5_local([1; 32], [2; 32], 100).unwrap();
+        assert_eq!(selected.numbers(), old.numbers());
+        let limits = Limits {
+            objects: crate::publication::wire::S28Local::NAMESPACE_OBJECTS,
+            bytes: crate::publication::wire::S28Local::NAMESPACE_BYTES,
+        };
+        selected.validate(limits).unwrap();
+        let mut raw = Vec::new();
+        selected.encode(&mut raw);
+        assert_eq!(&raw[..9], b"PNDRS10F\x05");
+        assert_eq!(&raw[9..41], Capacity::DposI5LocalV1.identity());
+        let decoded = Policy::read(&mut Cursor::new(&raw)).unwrap();
+        assert_eq!(decoded.capacity, Capacity::DposI5LocalV1);
+        let mut disguised = raw;
+        disguised[8] = 4;
+        assert!(Policy::read(&mut Cursor::new(&disguised)).is_err());
+        let mut mismatched = selected;
+        mismatched.capacity = Capacity::S28LocalV1;
+        assert!(mismatched.validate(limits).is_err());
+    }
+
     #[test]
     fn seven_day_policy_is_finite_exact_and_does_not_reinterpret_old_profiles() {
         let p = Policy::s28_local([1; 32], [2; 32], 100).unwrap();

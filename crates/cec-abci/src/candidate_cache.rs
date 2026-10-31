@@ -174,6 +174,11 @@ impl CandidateCache {
         prepared
     }
     pub(crate) fn insert(&mut self, ledger: &Ledger, prepared: PreparedCheckpoint) {
+        // DPoS proposal checks have no authenticated full evidence or finalized
+        // economic effects. FinalizeBlock always takes the explicit native path.
+        if ledger.staking().is_some() {
+            return;
+        }
         self.retain_parent(ledger);
         if prepared.context() != ledger.context()
             || prepared.previous_hash() != ledger.state_hash()

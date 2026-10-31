@@ -5,6 +5,7 @@ use crate::{
     wire::{Context, HEADER_SIZE, Phase, Reader, hash, put_bytes},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
@@ -31,6 +32,39 @@ pub struct Roster {
     cache: Arc<CertificateCache>,
     q: usize,
     f: usize,
+    powers: Arc<Vec<u64>>,
+    authority: Option<AuthorityTag>,
+}
+
+/// Immutable authenticated staking snapshot selection, not caller authority.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityTag {
+    pub effective_height: u64,
+    pub identity: Id,
+}
+impl AuthorityTag {
+    pub const SIZE: usize = 40;
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut out = [0; Self::SIZE];
+        out[..8].copy_from_slice(&self.effective_height.to_le_bytes());
+        out[8..].copy_from_slice(&self.identity);
+        out
+    }
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut reader = Reader::new(raw, Self::SIZE)?;
+        let tag = Self {
+            effective_height: reader.u64()?,
+            identity: reader.fixed()?,
+        };
+        reader.finish()?;
+        if tag.effective_height == 0 || tag.identity == [0; 32] {
+            return Err(Error::InvalidRoster);
+        }
+        Ok(tag)
+    }
 }
 
 impl Roster {
@@ -63,7 +97,80 @@ impl Roster {
             q,
             f,
             cache: Arc::new(CertificateCache::default()),
+            powers: Arc::new(vec![1; n]),
+            authority: None,
         })
+    }
+    /// Keys retain descriptor order, including zero-power inactive members.
+    /// The caller must derive all inputs from the authenticated historical state.
+    pub fn from_weighted_keys(
+        keys: &[(Id, u64)],
+        effective_height: u64,
+        snapshot: Id,
+    ) -> Result<Self> {
+        if effective_height == 0 || snapshot == [0; 32] || keys.iter().all(|(_, power)| *power == 0)
+        {
+            return Err(Error::InvalidRoster);
+        }
+        let mut roster = Self::from_keys(&keys.iter().map(|(key, _)| *key).collect::<Vec<_>>())?;
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-DPOS-WEIGHTED-AUTHORITY-v1\0");
+        digest.update(effective_height.to_le_bytes());
+        digest.update(snapshot);
+        digest.update((keys.len() as u64).to_le_bytes());
+        for (key, power) in keys {
+            digest.update(key);
+            digest.update(power.to_le_bytes());
+        }
+        roster.powers = Arc::new(keys.iter().map(|(_, power)| *power).collect());
+        roster.authority = Some(AuthorityTag {
+            effective_height,
+            identity: digest.finalize().into(),
+        });
+        let mut powers = roster.powers.as_ref().clone();
+        powers.sort_unstable_by(|a, b| b.cmp(a));
+        let total = powers.iter().map(|power| u128::from(*power)).sum::<u128>();
+        let mut accumulated = 0u128;
+        roster.q = powers
+            .iter()
+            .position(|power| {
+                accumulated += u128::from(*power);
+                accumulated * 3 > total * 2
+            })
+            .ok_or(Error::InvalidRoster)?
+            + 1;
+        Ok(roster)
+    }
+    pub fn authority_tag(&self) -> Option<AuthorityTag> {
+        self.authority
+    }
+    pub fn power(&self, signer: u32) -> u64 {
+        self.powers.get(signer as usize).copied().unwrap_or(0)
+    }
+    pub fn has_quorum(&self, signers: impl IntoIterator<Item = u32>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut signed = 0u128;
+        for signer in signers {
+            let power = self.power(signer);
+            if power == 0 || !seen.insert(signer) {
+                return false;
+            }
+            signed += u128::from(power);
+        }
+        let total = self
+            .powers
+            .iter()
+            .map(|power| u128::from(*power))
+            .sum::<u128>();
+        signed * 3 > total * 2
+    }
+    pub fn statement(&self, context: &Context, phase: Phase, tx: Id) -> Vec<u8> {
+        let mut statement = context.statement(phase, tx).to_vec();
+        if let Some(authority) = self.authority {
+            statement.extend(b"CEC-DPOS-AUTHORITY-v1\0");
+            statement.extend(authority.encode());
+        }
+        statement
     }
     pub fn verification_metrics(&self) -> serde_json::Value {
         self.cache.snapshot()
@@ -106,6 +213,9 @@ impl Roster {
         Ok(())
     }
     pub fn verify_vote(&self, context: &Context, vote: &Vote) -> Result<()> {
+        if self.power(vote.signer) == 0 {
+            return Err(Error::InvalidCertificate);
+        }
         let key = self
             .keys
             .get(vote.signer as usize)
@@ -113,7 +223,7 @@ impl Roster {
         self.cache.signatures.fetch_add(1, Ordering::Relaxed);
         timed_strict_verify(
             key,
-            &context.statement(vote.phase, vote.tx),
+            &self.statement(context, vote.phase, vote.tx),
             &Signature::from_bytes(&vote.signature),
             &self.cache.signature_ns,
         )
@@ -153,6 +263,7 @@ impl Vote {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
+    authority: Option<AuthorityTag>,
     phase: Phase,
     tx: Id,
     bitmap: Vec<u8>,
@@ -183,6 +294,9 @@ impl std::fmt::Debug for VerifiedCertificate {
 }
 
 impl VerifiedCertificate {
+    pub fn authority_tag(&self) -> Option<AuthorityTag> {
+        self.data.certificate.authority
+    }
     pub fn phase(&self) -> Phase {
         self.data.certificate.phase
     }
@@ -201,14 +315,33 @@ impl VerifiedCertificate {
 }
 
 impl Certificate {
+    pub fn authority_tag(&self) -> Option<AuthorityTag> {
+        self.authority
+    }
+    /// Structural lookup only. The selected original roster must still verify.
+    pub fn authority_tag_from_bytes(raw: &[u8]) -> Result<Option<AuthorityTag>> {
+        let phase = *raw.first().ok_or(Error::Malformed)?;
+        Phase::try_from(phase & 0x7f)?;
+        if phase & 0x80 == 0 {
+            return Ok(None);
+        }
+        Ok(Some(AuthorityTag::decode(
+            raw.get(1..1 + AuthorityTag::SIZE).ok_or(Error::Malformed)?,
+        )?))
+    }
     pub fn signature_count(&self) -> usize {
         self.signatures.len()
     }
     pub fn max_size(roster: &Roster) -> Result<usize> {
-        41usize
-            .checked_add(roster.len().div_ceil(8))
-            .and_then(|x| x.checked_add(roster.len().checked_mul(64)?))
-            .ok_or(Error::LimitExceeded)
+        (41usize
+            + if roster.authority.is_some() {
+                AuthorityTag::SIZE
+            } else {
+                0
+            })
+        .checked_add(roster.len().div_ceil(8))
+        .and_then(|x| x.checked_add(roster.len().checked_mul(64)?))
+        .ok_or(Error::LimitExceeded)
     }
     pub fn phase(&self) -> Phase {
         self.phase
@@ -236,6 +369,9 @@ impl Certificate {
             }
             roster.verify_vote(context, vote)?;
         }
+        if !roster.has_quorum(sorted.keys().copied()) {
+            return Err(Error::InvalidCertificate);
+        }
         let mut bitmap = vec![0; roster.len().div_ceil(8)];
         let mut signatures = Vec::with_capacity(votes.len());
         for (i, sig) in sorted {
@@ -243,6 +379,7 @@ impl Certificate {
             signatures.push(sig);
         }
         Ok(Self {
+            authority: roster.authority,
             phase,
             tx,
             bitmap,
@@ -250,7 +387,8 @@ impl Certificate {
         })
     }
     fn shape(&self, roster: &Roster) -> Result<()> {
-        if self.bitmap.len() != roster.len().div_ceil(8)
+        if self.authority != roster.authority
+            || self.bitmap.len() != roster.len().div_ceil(8)
             || self.signatures.len() < roster.quorum()
             || self.signatures.len() > roster.len()
         {
@@ -269,16 +407,23 @@ impl Certificate {
         {
             return Err(Error::InvalidCertificate);
         }
+        if !roster.has_quorum(
+            (0..roster.len())
+                .filter(|i| self.bitmap[*i / 8] & (1 << (*i % 8)) != 0)
+                .map(|i| i as u32),
+        ) {
+            return Err(Error::InvalidCertificate);
+        }
         Ok(())
     }
     pub fn verify(&self, context: &Context, roster: &Roster) -> Result<VerifiedCertificate> {
         self.shape(roster)?;
         let raw = self.encode()?;
-        let cache_key = CertificateCache::key(context, &raw);
+        let cache_key = CertificateCache::key(context, roster.authority, &raw);
         if let Some(verified) = roster.cache.get(cache_key, context, &raw) {
             return Ok(verified);
         }
-        let statement = context.statement(self.phase, self.tx);
+        let statement = roster.statement(context, self.phase, self.tx);
         let mut sigs = self.signatures.iter();
         for (i, key) in roster.keys.iter().enumerate() {
             if self.bitmap[i / 8] & (1 << (i % 8)) != 0 {
@@ -306,7 +451,10 @@ impl Certificate {
         Ok(verified)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = vec![self.phase as u8];
+        let mut out = vec![self.phase as u8 | if self.authority.is_some() { 0x80 } else { 0 }];
+        if let Some(authority) = self.authority {
+            out.extend(authority.encode());
+        }
         out.extend(self.tx);
         put_bytes(&mut out, &self.bitmap)?;
         out.extend(
@@ -321,7 +469,16 @@ impl Certificate {
     }
     pub fn decode(raw: &[u8], roster: &Roster) -> Result<Self> {
         let mut r = Reader::new(raw, Self::max_size(roster)?)?;
-        let phase = r.u8()?.try_into()?;
+        let phase_byte = r.u8()?;
+        let phase = (phase_byte & 0x7f).try_into()?;
+        let authority = if phase_byte & 0x80 != 0 {
+            Some(AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?)
+        } else {
+            None
+        };
+        if authority != roster.authority {
+            return Err(Error::InvalidCertificate);
+        }
         let tx = r.fixed()?;
         let bitmap = r.bytes(roster.len().div_ceil(8))?.to_vec();
         let count = r.u32()? as usize;
@@ -333,6 +490,7 @@ impl Certificate {
         r.finish()?;
         let signatures = raw_sigs.as_chunks::<64>().0.to_vec();
         let cert = Self {
+            authority,
             phase,
             tx,
             bitmap,
@@ -377,7 +535,40 @@ impl<'a> Receipt<'a> {
         max_payment: usize,
         profile: ReceiptProfile,
     ) -> Result<Self> {
-        let max_cert = Certificate::max_size(roster)?;
+        Self::decode_selected_resolved(raw, context, roster, max_payment, profile, |tag| {
+            if roster.authority_tag() == Some(tag) {
+                Ok(roster.clone())
+            } else {
+                Err(Error::InvalidCertificate)
+            }
+        })
+    }
+
+    /// Resolve each explicit certificate tag against its original authenticated
+    /// staking snapshot. Untagged certificates require an ordinary baseline.
+    pub fn decode_selected_resolved(
+        raw: &'a [u8],
+        context: &Context,
+        roster: &Roster,
+        max_payment: usize,
+        profile: ReceiptProfile,
+        mut resolve: impl FnMut(AuthorityTag) -> Result<Roster>,
+    ) -> Result<Self> {
+        let max_cert = Certificate::max_size(roster)?
+            .checked_add(if roster.authority_tag().is_none() {
+                AuthorityTag::SIZE
+            } else {
+                0
+            })
+            .ok_or(Error::LimitExceeded)?;
+        let mut verify = |bytes: &[u8]| -> Result<VerifiedCertificate> {
+            let selected = match Certificate::authority_tag_from_bytes(bytes)? {
+                Some(tag) => resolve(tag)?,
+                None if roster.authority_tag().is_none() => roster.clone(),
+                None => return Err(Error::InvalidCertificate),
+            };
+            Certificate::decode(bytes, &selected)?.verify(context, &selected)
+        };
         let max = max_payment
             .checked_add(max_cert.checked_mul(2).ok_or(Error::LimitExceeded)?)
             .and_then(|n| n.checked_add(12))
@@ -391,6 +582,7 @@ impl<'a> Receipt<'a> {
                 if !matches!(
                     candidate.body.kind,
                     cec_nam::operation::Kind::Transfer
+                        | cec_nam::operation::Kind::DposClaim { .. }
                         | cec_nam::operation::Kind::Register { .. }
                         | cec_nam::operation::Kind::Mint { .. }
                         | cec_nam::operation::Kind::Burn { .. }
@@ -402,19 +594,15 @@ impl<'a> Receipt<'a> {
                     return Err(Error::WrongProfile);
                 }
                 let id = candidate.identity().map_err(|_| Error::Malformed)?;
-                let reserve =
-                    Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
-                let publish =
-                    Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
+                let reserve = verify(r.bytes(max_cert)?)?;
+                let publish = verify(r.bytes(max_cert)?)?;
                 r.finish()?;
                 (reserve, publish, id, 1)
             }
             ReceiptProfile::Legacy => {
                 // Preserve established legacy parsing/error precedence.
-                let reserve =
-                    Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
-                let publish =
-                    Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
+                let reserve = verify(r.bytes(max_cert)?)?;
+                let publish = verify(r.bytes(max_cert)?)?;
                 r.finish()?;
                 (
                     reserve,
@@ -430,10 +618,8 @@ impl<'a> Receipt<'a> {
                 r.finish()?;
                 // Fail exact framing before certificate crypto/cache work.
                 let id = crate::pndr_public_framing::receipt_identity(payment, context)?;
-                let reserve =
-                    Certificate::decode(reserve_bytes, roster)?.verify(context, roster)?;
-                let publish =
-                    Certificate::decode(publish_bytes, roster)?.verify(context, roster)?;
+                let reserve = verify(reserve_bytes)?;
+                let publish = verify(publish_bytes)?;
                 (reserve, publish, id, 1)
             }
         };
@@ -476,6 +662,7 @@ impl<'a> Receipt<'a> {
             if !matches!(
                 candidate.body.kind,
                 cec_nam::operation::Kind::Transfer
+                    | cec_nam::operation::Kind::DposClaim { .. }
                     | cec_nam::operation::Kind::Register { .. }
                     | cec_nam::operation::Kind::Mint { .. }
                     | cec_nam::operation::Kind::Burn { .. }

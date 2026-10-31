@@ -1115,6 +1115,9 @@ mod batch_tests {
     }
     impl Fixture {
         fn new(seed: u8) -> Result<(Self, Store)> {
+            Self::new_for_capacity(seed, Capacity::S28LocalV1)
+        }
+        fn new_for_capacity(seed: u8, capacity: Capacity) -> Result<(Self, Store)> {
             let mut random = [0; 8];
             getrandom::fill(&mut random).map_err(|_| Error::StorageUnavailable)?;
             let root = std::env::temp_dir().join(format!(
@@ -1128,13 +1131,17 @@ mod batch_tests {
                 .map_err(|_| Error::StorageUnavailable)?;
             let metrics = Arc::new(Metrics::default());
             let namespace = [seed; 32];
-            let policy = admission::Policy::s28_local([3; 32], [4; 32], 100)?;
+            let policy = match capacity {
+                Capacity::S28LocalV1 => admission::Policy::s28_local([3; 32], [4; 32], 100)?,
+                Capacity::DposI5LocalV1 => admission::Policy::dpos_i5_local([3; 32], [4; 32], 100)?,
+                _ => return Err(Error::Invalid),
+            };
             let stage = [5; 32];
             let lane = [10; 32];
             let grants = [(1, stage), (2, [7; 32])]
                 .into_iter()
                 .map(|(right, id)| Grant {
-                    capacity: Capacity::S28LocalV1,
+                    capacity,
                     namespace,
                     id,
                     right,
@@ -1177,12 +1184,7 @@ mod batch_tests {
                 reserved_metadata(&policy)?,
                 journal::LaneFields {
                     lane,
-                    config: Capacity::S28LocalV1.config_binding(
-                        namespace,
-                        policy.account,
-                        policy.id,
-                        lane,
-                    ),
+                    config: capacity.config_binding(namespace, policy.account, policy.id, lane),
                     writer_generation: 1,
                     writer_session: [11; 32],
                     writer_grant: [12; 32],
@@ -1328,6 +1330,34 @@ mod batch_tests {
             }
             verifier.finish().map_err(|_| Error::Denied)
         }
+    }
+
+    #[test]
+    fn i5_catalogue_keeps_authenticated_single_pages_and_refuses_nam_batch() -> Result<()> {
+        let (fixture, store) = Fixture::new_for_capacity(27, Capacity::DposI5LocalV1)?;
+        let head = fixture.head(&store)?;
+        let pages = fixture.pages(&head, 8);
+        let before = store.test_oracle()?;
+        assert!(matches!(store.handle11_pages(&pages), Err(Error::Denied)));
+        let mut verifier = Verifier::begin(
+            fixture.enrollment.clone(),
+            head.bytes(),
+            [200; 32],
+            None,
+            &fixture.metrics,
+        )
+        .map_err(|_| Error::Denied)?;
+        for (header, request) in &pages {
+            let body = store.handle11(header, request)?;
+            verifier
+                .accept(&body, header.query, request[HEAD_LEN + 8], &fixture.metrics)
+                .map_err(|_| Error::Denied)?;
+        }
+        let verified = verifier.finish().map_err(|_| Error::Denied)?;
+        assert_eq!(verified.count(), head.count());
+        assert_eq!(verified.objects().len(), 8);
+        assert_eq!(store.test_oracle()?, before);
+        Ok(())
     }
 
     #[test]
@@ -1792,7 +1822,7 @@ impl Store {
         self.authorize_catalog_access(cap.bytes(), Access::Discover)
     }
     pub(super) fn catalog_row_limit(&self) -> Result<usize> {
-        let original = if self.config.capacity == super::publication::wire::Capacity::S28LocalV1 {
+        let original = if self.config.capacity.is_extended_local() {
             // Every lifetime reservation, protected member/set, catalog event,
             // completion record and publication journal row has a finite slot.
             let l = super::publication::wire::S28Local::MAX_MEMBERS;
@@ -1997,7 +2027,9 @@ impl Store {
         &self,
         requests: &[(Header11, [u8; PAGE_REQUEST])],
     ) -> Result<Vec<Vec<u8>>> {
-        self.authorize_get_batch_profile()?;
+        if self.config.capacity != Capacity::S28LocalV1 {
+            return Err(Error::Denied);
+        }
         if requests.is_empty() || requests.len() > PAGE_BATCH_MAX_COUNT {
             return Err(Error::Invalid);
         }

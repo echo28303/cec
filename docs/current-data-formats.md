@@ -38,10 +38,67 @@ private signed operation identities, route/guard binding, SOCKS, parent deadline
 cancellation and transport ownership checks remain. Current metrics count
 checkpoint responses/body bytes and existing raw-file/publication work.
 
+The isolated, independently admitted single-validator I5 profile additionally
+accepts JSON `get_native_validators` with a positive `height` no later than its
+durable committed native head plus one. `data` contains the complete native
+JSON-RPC validator export; the carrier is bounded to 1 MiB and must contain the
+complete one-entry set for that exact height and original Ed25519 key. Other
+profiles and private history endpoints refuse this operation. Checkpoint framing
+is unchanged. The maintained wallet downloader fills missing
+`validators-(height+1).json` when a native header changes its next validator
+hash, including matching checkpoints retained from interrupted downloads.
+Existing conflicting or malformed cache data is retained and refused.
+These exports are public DATA: the pinned native verifier still checks original
+keys, bounded powers, signatures and the signed header hash, and CEC replay still
+checks the authenticated committed staking powers. A download or cache filename
+conveys no financial or history authority.
+
 The retained-history service accepts only its current v3 manifest, whose explicit
 file contract selects native Comet Result or RPC files and whose records bind
 exact lengths/hashes plus mandatory committed replay metadata. That manifest
 version is distinct from the paged ledger descriptor version below.
+
+## Protected public replay sources
+
+The current protected Joint replay record is version 5. Its `public_history`
+hash selects `CEC-PUBLIC-REPLAY-SOURCES-v1`, a bounded binary manifest binding
+the original network/config/profile/genesis, engine-genesis hash, selected height
+and exact evidence-root descriptor. Its ordered source set contains block and
+commit bytes for every height 1..H, plus validators-(h+1) at each native validator
+transition. Native verification reads a frozen source snapshot before the record
+is constructed. Immutable prefix objects are reused by hash.
+
+`CEC-WALLET-JOINT-EXPORT-v3` carries four metadata objects, explicit typed public
+source frames, and the existing encrypted private ancestry. Every source frame
+must match its manifest type/height/length/hash and order. Missing, extra,
+truncated, substituted or unsupported input refuses. Record v4 and export v2
+have no conversion or fallback. The original software-kit container is unchanged:
+it authenticates enrollment/factors/bootstrap trust, while its services supply
+the current complete archive. Retained old kits and archives are not upgraded.
+
+Metadata frames follow the current producer's canonical order: rooted private
+selection, public replay record, public descriptor, then public-source manifest.
+Each entry's identity and bound come from the selected head and validated replay
+record through the shared Joint metadata contract. A valid public replay record
+can exceed 1 MiB; the archive must use its existing record bound instead of a
+blanket 1 MiB metadata limit. This does not raise the whole-archive, source,
+profile, ciphertext or service quotas. Frame hashes, contexts, roots and full
+private/native audits remain required.
+
+Current source bounds are 48 MiB/block, 4 MiB/commit, 1 MiB/validator, 1 MiB
+manifest, at most 3*4096 source references, and 64 MiB total source bytes. The
+profile's existing lower native-height, archive, ciphertext, object-count and
+provider quotas still apply; public source frames count toward export marks and
+total archive bytes. Required objects remain reachable from every retained
+protected record; this change adds no pruning or still-required-object cleanup.
+
+Clean recovery retrieves these original objects through the protected archive
+and materializes a fresh prefix directory. The unchanged native verifier and
+CEC evaluator reconstruct evidence pages and must match the original protected
+root; no duplicate derived-page archive is needed. A later equivalent signed
+RPC presentation cannot replace byte-hashed originals. Hashes and provider DATA
+do not replace signatures, historical powers, context/private audit, currentness,
+anti-rewind or FENCE. An incomplete publication cannot select a protected head.
 
 ## Paged payment state
 
@@ -126,3 +183,26 @@ current-format state. Preserve old histories with their source-bound old
 executables as evidence; swapping binaries does not upgrade them. Phase 4's
 fixed-base qualification and later integration with accepted S28 are distinct.
 See [Phase 4 evidence](efficiency-phase4.md) for executed scope and limitations.
+
+## Isolated native DPoS profile
+
+The selected I5 descriptor is `cec-network-dpos-i5-local-v1`; its exact additional
+`staking` object binds height, protocol minimum, trust/evidence/unbonding windows
+and local capacity identity. The ordinary NAM permit cannot authorize this
+schema. The separate `cec-dpos-i5-local-network-authorization-v1` permit binds the
+original guarded native genesis and loopback cohort. Monetary and claim state
+remain in the common authenticated ledger/writer; owner recovery retains the
+required private claim material. See the [native exit contract](dpos-native-exit.md).
+
+I5 uses the explicit paged schema `cec-paged-ledger-dpos-i5-v1` and guarded
+store schema `CEC-STORE-DPOS-I5-1`. Journal stage tag 14 retains the complete
+authenticated native input and the original validator update; proposal previews
+cannot produce an activatable record. Ordinary NAM stage formats remain unchanged.
+Claim statements bind the outer native root as well as the full NAM context.
+The canonical claim formats are `DPCM`, `DPCS`, `DPCC` and `DPCE`, version 1;
+there is no predecessor conversion or runtime experiment reader.
+
+Original I5 recovery kits protect HistoryTrust v2 with independent genesis,
+proof, policy and descriptor pins and the canonical original permit. Missing
+current trust refuses restoration before writer takeover or credit. Retained
+v1 trust remains inspectable as historical evidence only.

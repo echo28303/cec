@@ -19,7 +19,7 @@ use std::{
 };
 use tendermint_proto::v0_38::{abci::RequestInitChain, crypto::public_key::Sum};
 
-use crate::native::{NativeError, NativeProcess, VerifierPinWork, check_control};
+use crate::native::{NativeError, NativeExecutable, NativeProcess, check_control};
 
 pub const APP_STATE_SCHEMA: &str = "cec-engine-app-state-nam-v1";
 pub const MAX_APPLICATION_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -87,11 +87,12 @@ pub struct ApplicationGenesis {
     engine_sha256: Id,
     transport_frame_bytes: usize,
     initialization_trust: InitializationTrust,
+    native_executable: Option<Arc<NativeExecutable>>,
 }
 
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
     let mut validators = BTreeMap::new();
-    let mut equal_power = None;
+    let mut total = 0i64;
     for validator in &request.validators {
         let Some(Sum::Ed25519(key)) = validator.pub_key.as_ref().and_then(|key| key.sum.as_ref())
         else {
@@ -102,12 +103,12 @@ fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, Bo
             .try_into()
             .map_err(|_| BootstrapError::Contract)?;
         if validator.power <= 0
-            || equal_power.is_some_and(|power| power != validator.power)
+            || validator.power > i64::MAX / 8 - total
             || validators.insert(key, validator.power).is_some()
         {
             return Err(BootstrapError::Contract);
         }
-        equal_power = Some(validator.power);
+        total += validator.power;
     }
     if validators.is_empty() {
         return Err(BootstrapError::Contract);
@@ -166,6 +167,62 @@ impl ApplicationGenesis {
         genesis
             .ledger
             .authorize_pndr_local(authorization, expected_engine_sha256)?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+    /// A separate, descriptor-bound local permit selects DPoS admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_i5_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_i5_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_i5_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+        )?;
+        check_control(&cancel, deadline)?;
+        if genesis.ledger.staking().is_none() {
+            return Err(BootstrapError::Contract);
+        }
+        genesis
+            .ledger
+            .authorize_dpos_i5_local(authorization, expected_engine_sha256)?;
         check_control(&cancel, deadline)?;
         Ok(genesis)
     }
@@ -246,6 +303,7 @@ impl ApplicationGenesis {
             engine_sha256: [0; 32],
             transport_frame_bytes: 32 * 1024 * 1024,
             initialization_trust,
+            native_executable: None,
         }
     }
     pub fn load(
@@ -372,9 +430,13 @@ impl ApplicationGenesis {
         let crypto = Arc::new(NativeCrypto::new());
         check_control(&cancel, deadline)?;
         let hash = hex::encode(expected_engine_sha256);
-        let mut pin_work = VerifierPinWork::default();
-        let mut process = NativeProcess::spawn_controlled(
+        let native_executable = Arc::new(NativeExecutable::pin_controlled(
             helper,
+            cancel.clone(),
+            deadline,
+        )?);
+        let mut process = NativeProcess::spawn_pinned(
+            &native_executable,
             &[
                 OsStr::new("--inspect-genesis"),
                 OsStr::new("--genesis"),
@@ -383,7 +445,6 @@ impl ApplicationGenesis {
                 OsStr::new(&hash),
             ],
             None,
-            &mut pin_work,
             cancel.clone(),
             deadline,
         )?;
@@ -428,6 +489,21 @@ impl ApplicationGenesis {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        if let Some(staking) = ledger.staking() {
+            let power = staking
+                .authority_at(1)
+                .map_err(|_| BootstrapError::Contract)?;
+            if validators.len() != 1
+                || validators.get(&power.consensus).copied() != i64::try_from(power.power).ok()
+            {
+                return Err(BootstrapError::Contract);
+            }
+        } else if validators
+            .values()
+            .any(|power| Some(power) != validators.values().next())
         {
             return Err(BootstrapError::Contract);
         }
@@ -480,6 +556,7 @@ impl ApplicationGenesis {
             engine_sha256: expected_engine_sha256,
             transport_frame_bytes,
             initialization_trust: *trusted,
+            native_executable: Some(native_executable),
         })
     }
 
@@ -514,6 +591,9 @@ impl ApplicationGenesis {
     /// cannot appoint either the genesis or its finality roster/limits.
     pub fn initialization_trust(&self) -> &InitializationTrust {
         &self.initialization_trust
+    }
+    pub(crate) fn native_executable(&self) -> Option<Arc<NativeExecutable>> {
+        self.native_executable.clone()
     }
     pub fn engine_sha256(&self) -> Id {
         self.engine_sha256

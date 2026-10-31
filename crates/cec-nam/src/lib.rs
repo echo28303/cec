@@ -3,6 +3,7 @@
 //! The common runtime joins checked effects; default network admission stays off.
 pub mod amount;
 mod circuit;
+pub mod dpos;
 #[cfg(test)]
 mod constraint_tests;
 pub mod fees;

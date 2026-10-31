@@ -124,7 +124,7 @@ pub(super) fn native_inventory(
     l::need(
         !statements.is_empty()
             && statements.len()
-                <= if pair.capacity == w::Capacity::S28LocalV1 {
+                <= if pair.capacity.is_extended_local() {
                     w::S28Local::MAX_PUBLICATIONS
                 } else {
                     64
@@ -225,7 +225,7 @@ fn native_inventory_entries(
         let mut archive = [false; 2];
         for domain in 0..2 {
             let closure = &statement.closure[domain];
-            let capsule = if current.capacity == w::Capacity::S28LocalV1 {
+            let capsule = if current.capacity.is_extended_local() {
                 object(domain, &closure.root)?.starts_with(b"PNDRS12R\x28")
             } else {
                 native_capsule(object(domain, &closure.root)?, version)?
@@ -343,7 +343,11 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     preflight::s26_workflow(driver, body)
 }
 pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
-    l::need(j6(&driver.sender.work))?;
+    let imported = current_local::i5_recovery_inputs(driver)?;
+    l::need(j6(&driver.sender.work) || imported.is_some())?;
+    if let Some([original, backend, _]) = imported {
+        l::need(driver.sender.original == original && driver.owner_backend == backend)?;
+    }
     // Explicit local restore has already opened the owner recovery factor.
     // Authenticate the retained complete original catalog before relinquishing
     // the working server's old epoch. Old actor Authorities remain fenced.
@@ -354,25 +358,37 @@ pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
     s19::takeover(driver)
 }
 pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
-    l::need(j6(&driver.sender.work))?;
+    let imported = current_local::i5_recovery_inputs(driver)?;
+    l::need(j6(&driver.sender.work) || imported.is_some())?;
     let mut request = l::Cursor::new(body);
     let original = request.path()?;
     let backend = request.path()?;
     let kit = request.path()?;
     request.end()?;
     let inputs = original.parent().ok_or(Error::Denied)?;
-    l::need(
-        l::is_s26_path(inputs)
-            && inputs
-                .file_name()
-                .is_some_and(|name| name == "original-inputs")
-            && original.file_name().is_some_and(|name| name == "original")
-            && backend == inputs.join("software-backend")
-            && kit == inputs.join("service-recovery"),
-    )?;
+    if let Some(expected) = &imported {
+        l::need([&original, &backend, &kit] == expected.each_ref())?;
+    } else {
+        l::need(
+            l::is_s26_path(inputs)
+                && inputs
+                    .file_name()
+                    .is_some_and(|name| name == "original-inputs")
+                && original.file_name().is_some_and(|name| name == "original")
+                && backend == inputs.join("software-backend")
+                && kit == inputs.join("service-recovery"),
+        )?;
+    }
     l::need(l::read(&original, 160)?.as_slice() == driver.sender.pair.original)?;
     let root = driver.sender.work.parent().ok_or(Error::Denied)?;
-    l::need(root == Path::new(l::PRIVATE_S26).join("q"))?;
+    l::need(
+        root == Path::new(if imported.is_some() {
+            l::PRIVATE_DPOS_I5
+        } else {
+            l::PRIVATE_S26
+        })
+        .join(if imported.is_some() { "r" } else { "q" }),
+    )?;
     let pin = l::read(&root.join("archive-worker-pin"), 2048)?;
     let mut pin = l::Cursor::new(&pin);
     let worker = PathBuf::from(std::str::from_utf8(pin.blob(1000)?).map_err(|_| Error::Invalid)?);
@@ -382,7 +398,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let mut proposed = s19::load_original_bytes(
         &raw,
         root,
-        backend,
+        backend.clone(),
         driver.sender.clock.clone(),
         &worker,
         worker_hash,
@@ -392,7 +408,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         proposed.sender.pair == driver.sender.pair
             && proposed.recipient.pair == driver.recipient.pair,
     )?;
-    proposed.sender.original = original;
+    proposed.sender.original = original.clone();
     // Open a real existing owner control in fresh capture paths. An old cached
     // successful decrypt cannot validate a wrong or changed imported factor.
     let prefix = proposed.sender.catalog(0)?;
@@ -416,7 +432,15 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         proposed.sender.pair.capacity,
     ))?;
     l::need(intent.template().pair == checked(proposed.sender.pair.identity())?)?;
-    *driver = proposed;
+    if imported.is_some() {
+        // The fresh real factor opening above is the only gate for replacing
+        // these sources. Keep every current route, inventory, session, epoch,
+        // native publication and child record of the existing I5 coordinator.
+        driver.sender.original = original;
+        driver.owner_backend = backend;
+    } else {
+        *driver = proposed;
+    }
     Ok(b"PNDRS26REBIND\x01".to_vec())
 }
 pub(super) fn directory(path: &Path) -> Result<()> {
@@ -696,14 +720,16 @@ pub(super) fn restore_inventory(driver: &mut Driver) -> Result<()> {
 }
 pub(super) fn restore_current_startup_inventory(driver: &mut Driver) -> Result<()> {
     l::need(
-        driver.sender.pair.capacity == w::Capacity::S28LocalV1
+        driver.sender.pair.capacity.is_extended_local()
+            && driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
             && l::is_s28_capacity_path(&driver.sender.work),
     )?;
     restore_inventory_mode(driver, true, true)
 }
 pub(super) fn restore_current_complete_inventory(driver: &mut Driver) -> Result<()> {
     l::need(
-        driver.sender.pair.capacity == w::Capacity::S28LocalV1
+        driver.sender.pair.capacity.is_extended_local()
+            && driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
             && l::is_s28_capacity_path(&driver.sender.work),
     )?;
     restore_inventory_mode(driver, false, true)
@@ -864,7 +890,7 @@ pub(super) fn key_upload_body(
     receive: Option<&[u8]>,
     change: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let expanded = capacity == w::Capacity::S28LocalV1;
+    let expanded = capacity.is_extended_local();
     let count = u8::from(receive.is_some()) + u8::from(change.is_some());
     let mut objects = if expanded {
         let mut bytes = b"PNDRS28UP\x01".to_vec();
@@ -959,7 +985,7 @@ pub(super) fn protect_keys(
     let quarantined = driver.startup_pending.is_some();
     if quarantined {
         l::need(
-            driver.sender.pair.capacity == w::Capacity::S28LocalV1
+            driver.sender.pair.capacity.is_extended_local()
                 && l::is_s28_capacity_path(&driver.sender.work),
         )?;
     } else {

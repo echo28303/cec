@@ -211,20 +211,38 @@ impl CurrentWallet {
             {
                 return Err(WalletError::History);
             }
-            let mut scan = self.wallet.begin_runtime_scan(completed)?;
-            loop {
-                match self.wallet.scan_runtime_chunk(crypto, &mut scan, 32) {
-                    Ok(true) => break,
-                    Ok(false) => (),
-                    Err(error) => {
-                        self.wallet.cancel_runtime_scan(scan)?;
-                        return Err(error);
+            if self.genesis.ledger().descriptor().dpos_enabled() {
+                if !self.genesis.ledger().descriptor().network_admission_allowed()
+                    || completed.network_descriptor().bytes()
+                        != self.genesis.ledger().descriptor().bytes()
+                {
+                    return Err(WalletError::Network);
+                }
+                // Install current NAM public effects through its existing
+                // coherent path. Private claim successors still require the
+                // separate authenticated owner Confirm operation.
+                self.view = crate::pndr_import_history::advance_completed(
+                    &mut self.wallet,
+                    &self.genesis,
+                    completed,
+                    &pages,
+                )?;
+            } else {
+                let mut scan = self.wallet.begin_runtime_scan(completed)?;
+                loop {
+                    match self.wallet.scan_runtime_chunk(crypto, &mut scan, 32) {
+                        Ok(true) => break,
+                        Ok(false) => (),
+                        Err(error) => {
+                            self.wallet.cancel_runtime_scan(scan)?;
+                            return Err(error);
+                        }
                     }
                 }
+                self.view = self
+                    .wallet
+                    .commit_runtime_replay(scan, &self.genesis, &pages)?;
             }
-            self.view = self
-                .wallet
-                .commit_runtime_replay(scan, &self.genesis, &pages)?;
         }
         if expected.is_some_and(|hash| hash != self.view.state_hash()) {
             return Err(WalletError::History);

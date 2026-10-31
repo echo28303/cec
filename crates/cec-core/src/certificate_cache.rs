@@ -1,5 +1,9 @@
 //! Disposable positive certificate evidence, scoped to one authenticated roster.
-use crate::{Id, certificate::VerifiedCertificate, wire::Context};
+use crate::{
+    Id,
+    certificate::{AuthorityTag, VerifiedCertificate},
+    wire::Context,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -35,12 +39,15 @@ pub(crate) struct CertificateCache {
     pub evictions: AtomicU64,
 }
 impl CertificateCache {
-    pub fn key(context: &Context, raw: &[u8]) -> Id {
+    pub fn key(context: &Context, authority: Option<AuthorityTag>, raw: &[u8]) -> Id {
         let mut digest = Sha256::new();
         digest.update(b"CEC-CERTIFICATE-CACHE-v1\0");
         digest.update(context.network);
         digest.update(context.config);
         digest.update(context.profile);
+        if let Some(authority) = authority {
+            digest.update(authority.encode());
+        }
         digest.update((raw.len() as u64).to_le_bytes());
         digest.update(raw);
         digest.finalize().into()

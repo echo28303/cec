@@ -177,7 +177,8 @@ func bindFresh(opts launchOptions) error {
 		return err
 	}
 	defer g.Close()
-	if g.bound != nil || g.journal.sequence != 1 {
+	if g.bound != nil || !((g.journal.sequence == 1 && g.genesisPopIntent == nil && g.genesisPopResult == nil) ||
+		(g.journal.sequence == 3 && g.genesisPopIntent != nil && g.genesisPopResult != nil)) {
 		return errors.New("identity already bound")
 	}
 	_, b, err := validatedGenesis(opts.Home, g.id, opts)

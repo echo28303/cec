@@ -1,0 +1,187 @@
+# Maintained native DPoS exit contract
+
+The I5 integration selects one isolated development network explicitly. Public
+and default admission remain disabled. A NAM development permit does not admit
+DPoS: `cec-network-dpos-i5-local-v1` requires the separate
+`cec-dpos-i5-local-network-authorization-v1` permit. Both bind the same exact
+network, complete genesis, proof profile, resource policy, configuration,
+roster, guarded native genesis and loopback endpoints.
+
+The supported cohort has one retained operator/pool, zero commission and one
+finite set of genesis entitlements. One-validator execution demonstrates native
+engine integration; it supplies no Byzantine-resilience or disjoint-roster
+handover evidence. Arbitrary deposits, redelegation, general commission and
+negative-slash policy remain outside this profile.
+
+The descriptor's `staking` object binds `initial_height`, `protocol_minimum`,
+`trust_seconds`, `evidence_seconds`, `unbonding_seconds` and `local_profile_hex`.
+Initial height is one; the epoch remains 240 blocks. Accelerated elapsed-time
+windows must retain the exact 5:6:7 trust/evidence/unbonding ratio and use real
+finalized native timestamps. The I5 capacity identity retains the S28 storage,
+funding, transport and command bounds and changes only the native replay horizon
+to 4096. Merely possessing that identity does not authorize admission.
+
+Authenticated `NAMI2` initialization partitions 200T already-issued native CEC:
+151T liquid, 3T operator self bond, 1T delegation and 45T locked; 800T remains
+unissued authorization. Bonded entitlements and locked allocations are not
+ordinary spendable notes. Token issuance retains its own precision and policy.
+The finalizer signs the closed adopted input set. Each registration has real
+administration and native consensus possession signatures, and each ownership
+instruction has its genuine owner proof. Local construction supplies no finality
+or authority to bypass these checks.
+
+Owner claim operations pass the current compiled relation, common evaluator and
+guarded writer. They reserve and consume actual entitlement/claim lineage.
+Requests enter through ordinary native dispatch. At H the scheduler fixes the
+H+2 update; H+1 rewards cannot rewrite it. At E the exit settles before E's
+reward, fixes its protected reserve, residual ownership and original maturity,
+and leaves the operator and a nonempty roster. Each eligible finalized block,
+including an empty one, creates exactly 4M CEC subject to the confirmed supply
+counters and caps. Existing issued fees are distributed once, without minting.
+
+Native history authenticates current and next validator powers and the delayed
+last-commit interpretation. Finalization obtains complete native evidence bound
+to the actual block; an empty ABCI misbehavior list alone cannot establish that
+history is complete. Realized assets and maturity come from the immutable E
+result. Maturity and absence of unresolved timely liabilities come from the
+supported finalized evidence history, never a caller-created cleared token.
+Unknown or unsupported unresolved misconduct refuses closure.
+
+Recovery in this fixed-key fixture verifies the complete signed history from
+the independently pinned original genesis. The descriptor's trust duration is
+not a saved-kit expiry rule in this path. Skipping light-client verification,
+weak-subjectivity refresh and changed-key recovery are not qualified by I5.
+
+The CEC liability deadline is offense to finalized evidence inclusion, independently
+of native evidence retention. Comet's native expiry requires both its block-age
+and time limits to expire; the local 4096-block retention does not extend CEC's
+configured finalization deadline. Observed unsupported evidence retains a hold.
+This profile does not qualify general slashing or recovery from a halted chain.
+
+A restart reopens the same guarded node, monetary state, original identities,
+scheduled/history state and private signing history. Restoring the offline
+owner uses its original saved recovery material, authenticated PNDR services and
+verified native history in a clean environment. It does not copy the original
+working wallet or a runner's claim openings. Missing protected data or
+unverified history must refuse realization/redemption.
+
+Before deliberate device loss, the controller stops its exact owned engine
+through the maintained guarded lifecycle while retaining the same live node.
+The stopped signer's highest exposed signing height S and local committed head
+H must both remain below E. A queued earlier commit may advance H monotonically
+up to S; fixed context, unchanged stopped signing state and equal state hashes
+at equal heights remain required. This bounds native progress during the complete
+inventory and inode-preserving device move without a timing margin or clock
+change. Ordinary guarded restart follows a durable successful owner-loss record;
+a failed boundary does not restart automatically. The distinct required full
+interruption after E remains part of the journey.
+
+The paused node observations are provisional. The final full signed native
+replay must bind the observed post-move state hash at H to the signed header's
+application hash at H+1 under the original context. No native RPC or checkpoint
+is requested while its engine is stopped.
+
+R1 protects the exact original public source graph under replay record v5 and
+Joint export v3. Each selected H retains original blocks/commits 1..H and every
+required transition-validator export, bound to the original context and evidence
+root. Clean restore reconstructs the evidence pages with the existing verifier;
+equivalent signed RPC contents are insufficient to replace original raw bytes.
+Existing two-copy protection must cover the complete archive before selection.
+See [the current source and size bounds](current-data-formats.md#protected-public-replay-sources).
+
+The fresh isolated R1 fixture inventories complete protected dependencies before
+each original kit export and before loss. Original admitted genesis, permit,
+HistoryTrust and setup-input expectations are retained independently during
+normal setup before the r kit exists. They are never inferred from imported kit
+DATA or current RPC. Loss makes the entire original owner directory unavailable;
+recovery receives only original saved materials, authenticated services and
+permitted public initialization data. The original BLOCKED run is unchanged.
+
+An interrupted R1 restoration can finish its already-published owner state only
+under the saved FENCE's exact successor epoch and session, with the signed FENCE
+and current PUBLISH in authenticated history. The maintained opener still checks
+the selected head or exact retained WAL, replay, complete private state and fresh
+provider currentness. The incomplete marker remains until discovery, import,
+disk reopen and eligibility checks finish; resumption never creates another FENCE.
+Imported receiving and change discovery capabilities remain the original kit's
+bytes and are authenticated against their original service scopes before use.
+
+Before the first kit export, I5 protects HistoryTrust v2 containing the original
+genesis, compiled proof, policy and descriptor pins, plus the canonical original
+local permit. Clean restore uses those protected independent pins. A v1 kit may
+be inspected as retained evidence; missing current trust cannot be filled from
+the current device or RPC response.
+
+Same-key power changes retain every existing signing intent and obligation.
+Incomplete prior-authority delivery remains held and is not emitted as a current
+vote; cross-epoch completion of that unfinished delivery is not qualified here.
+
+The native guard's operational STATUS accepts changing positive bounded powers
+only for the original sole I5 consensus key. Selection requires the hash-bound
+original genesis/profile and its completed mandatory PoP/BIND journal. Ordinary
+NAM retains exact genesis power hashes and the existing signed catch-up checks.
+STATUS supplies no financial authority: native finalization and signed replay
+independently bind actual current/next validator hashes to authenticated staking
+powers, and CEC receipts retain historical weighted quorum verification. Runtime
+readiness separately requires the actual committed CEC height and app hash.
+
+Redemption atomically consumes the actual exit lineage, debits its reserve,
+appends the proof-bound ordinary native note and preserves any owner-controlled
+carry. Required private outputs must be protected before financial release.
+An onward ordinary payment must spend that exact redeemed note and independently
+establish native inclusion, recipient import/spendability, change and exact fee
+disposition. A released integer, manually imported opening or genesis-funded
+replacement is insufficient evidence.
+
+The maintained entry point is `python3 scripts/dpos-i5.py`. It owns one selected
+root, `.local/CEC-DPoS/S04-I5/run-r3-01`, and coordinates maintained native, owner,
+provider, replay and immutable-artifact interfaces. It does not implement a
+second accountant, scheduler, writer, clock or wallet. Retained failures and
+uncertain submissions stay attached to that original journey; a restart does
+not grant another financial attempt. Functional acceptance and exact observed
+height/time/accounting results belong in the single support summary. Production
+activation and any successor slice require separate authority.
+
+The current driver exposes `plan`, `preflight` and `run`. A run requires the
+exact owner decision and reviewed source/runtime/worker gate, then durably
+consumes one fixture allowance before creating identities or native state.
+Coherent role sets pin the primary archive verifier from first enrollment.
+Historical run-01, run-r1-01 and run-r2-01 retain their original artifacts, histories and
+outcomes. The DPoS node readiness watchdog is 300 seconds; financial, service,
+proof and consensus limits retain their existing contracts.
+
+The maintained claim relation and Q4096 arithmetic live in `cec-nam::dpos` and
+the funded state machine in `cec-ledger::staking`. The historical experiment
+reuses the promoted arithmetic; its retained I2/I3/I4 fixture models are not
+imported by the native admission, owner or ledger paths.
+
+A restored I5 claim owner retains its own original history cache. Claim Sync
+retrieves only the requested missing suffix through the maintained runtime
+history downloader and holds its cache lease through authenticated replay.
+The requested height is never a finality assertion, and no controller cache
+is copied into recovery. Rewind, failed retrieval and invalid replay refuse;
+one absolute 1800-second invocation bound covers retrieval and selection.
+
+Native archive retention uses the already declared capacity bound, including
+archives above the inherited small reader ceiling. An exact unsealed I5 history
+candidate remains quarantined as DATA until its unchanged durable wallet intent
+is replayed and the ordinary publication completes. Its three-file prefix grants
+no writer authority; full signed inventory, saved FENCE successor credentials,
+fresh CURRENT and exact request bytes are required. Failed redemption Sync
+retains the original proof, candidate and locks; only original Confirm can
+record the redeemed note after exact pending-publication recovery.
+
+For the retained R1 cold-node observation, one managed node may take up to
+300 seconds to open its original ABCI socket while CPU/RSS/I/O counters are
+recorded. The original 75-second startup failure remains retained. No engine
+starts during observation; actual socket readiness precedes the unchanged frozen
+Run.start guard and health checks. This explicit operational watchdog leaves
+financial, service, proof and native-height limits unchanged.
+
+Before quarantining an unsealed candidate, I5 startup may retain the exact
+already signed settlement on B through the existing recovery API. It validates
+the complete copy plan from fresh A and B reads before writing: A must match
+the retained full certificate, and B must have that exact certificate or its
+ordered four-record prefix. Fresh complete equality and unchanged CURRENT are
+required afterward, before strict discovery. This creates no decision, grant,
+publication or ledger effect; pending op32 remains read only.

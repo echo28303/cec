@@ -16,6 +16,7 @@ pub mod pndr_archive;
 pub mod pndr_publication;
 pub mod pndr_transport;
 pub mod probe;
+pub mod recovery_history;
 pub mod transport;
 pub use probe::{ProbeApplication, ProbeCrash, ProbeStore, verify_snapshot};
 // Expose the selected native application interface to independent composition

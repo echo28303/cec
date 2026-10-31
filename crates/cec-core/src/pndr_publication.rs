@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 #[path = "pndr_s28_capacity.rs"]
 pub mod s28_capacity;
-pub use s28_capacity::S28Local;
+pub use s28_capacity::{DposI5Local, S28Local};
 
 pub type Id = [u8; 32];
 pub const MAX_MEMBERS: usize = 54;
@@ -40,41 +40,53 @@ pub enum Capacity {
     Legacy,
     S18LabV1,
     S28LocalV1,
+    DposI5LocalV1,
 }
 impl Capacity {
+    pub const fn is_extended_local(self) -> bool {
+        matches!(self, Self::S28LocalV1 | Self::DposI5LocalV1)
+    }
+    /// Bound selected by authenticated enrollment/profile, never a timer.
+    pub const fn max_native_height(self) -> u64 {
+        match self {
+            Self::S28LocalV1 => S28Local::MAX_NATIVE_HEIGHT,
+            Self::DposI5LocalV1 => DposI5Local::MAX_NATIVE_HEIGHT,
+            Self::Legacy | Self::S18LabV1 => u64::MAX,
+        }
+    }
     pub const fn max_members(self) -> usize {
         match self {
             Self::Legacy => MAX_MEMBERS,
             Self::S18LabV1 => 160,
-            Self::S28LocalV1 => S28Local::MAX_MEMBERS,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => S28Local::MAX_MEMBERS,
         }
     }
     pub const fn max_sets(self) -> usize {
         match self {
             Self::Legacy => MAX_SETS,
             Self::S18LabV1 => 32,
-            Self::S28LocalV1 => S28Local::MAX_SETS,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => S28Local::MAX_SETS,
         }
     }
     pub const fn max_statement(self) -> usize {
         match self {
             Self::Legacy => MAX_STATEMENT,
             Self::S18LabV1 => 50 * 1024,
-            Self::S28LocalV1 => S28Local::MAX_STATEMENT_BYTES,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => S28Local::MAX_STATEMENT_BYTES,
         }
     }
     pub const fn max_body(self) -> usize {
         match self {
             Self::Legacy => 32768,
             Self::S18LabV1 => 65536 - 420,
-            Self::S28LocalV1 => S28Local::MAX_BODY_BYTES,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => S28Local::MAX_BODY_BYTES,
         }
     }
     pub const fn reserved_metadata(self) -> usize {
         match self {
             Self::Legacy => RESERVED_METADATA,
             Self::S18LabV1 => 2 * 1024 * 1024,
-            Self::S28LocalV1 => S28Local::METADATA_BYTES,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => S28Local::METADATA_BYTES,
         }
     }
     pub fn identity(self) -> Id {
@@ -82,30 +94,35 @@ impl Capacity {
             Self::Legacy => [0; 32],
             Self::S18LabV1 => digest(b"CEC-PNDR-S18-LAB-CAPACITY-v1\0members=160;sets=32;statement=51200;body=65116;transactions=16;metadata=2097152"),
             Self::S28LocalV1 => S28Local::identity(),
+            Self::DposI5LocalV1 => DposI5Local::identity(),
         }
     }
     pub const fn max_transactions(self) -> usize {
         match self {
-            Self::S28LocalV1 => S28Local::MAX_PUBLICATIONS,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => S28Local::MAX_PUBLICATIONS,
             _ => MAX_TRANSACTIONS,
         }
     }
     pub const fn max_object(self) -> usize {
         match self {
-            Self::S28LocalV1 => S28Local::MAX_OBJECT_BYTES,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => S28Local::MAX_OBJECT_BYTES,
             _ => 65536,
         }
     }
     pub const fn max_catalog_events(self) -> usize {
         match self {
-            Self::S28LocalV1 => S28Local::MAX_CATALOG_EVENTS,
+            Self::S28LocalV1 | Self::DposI5LocalV1 => S28Local::MAX_CATALOG_EVENTS,
             Self::S18LabV1 | Self::Legacy => 256,
         }
     }
     pub fn config_binding(self, namespace: Id, account: Id, policy: Id, lane: Id) -> Id {
         match self {
-            Self::S28LocalV1 => {
-                let mut bytes = b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec();
+            Self::S28LocalV1 | Self::DposI5LocalV1 => {
+                let mut bytes = if self == Self::DposI5LocalV1 {
+                    b"CEC-PNDR-DPOS-I5-LOCAL-SERVICE-CONFIG-v1\0".to_vec()
+                } else {
+                    b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec()
+                };
                 bytes.extend(self.identity());
                 for id in [namespace, account, policy, lane] {
                     bytes.extend(id);
@@ -118,8 +135,11 @@ impl Capacity {
     fn prefix(self, legacy: &[u8]) -> Vec<u8> {
         let mut out = legacy.to_vec();
         if self != Self::Legacy {
-            *out.last_mut().expect("nonempty wire tag") =
-                if self == Self::S28LocalV1 { 3 } else { 2 };
+            *out.last_mut().expect("nonempty wire tag") = match self {
+                Self::DposI5LocalV1 => 4,
+                Self::S28LocalV1 => 3,
+                _ => 2,
+            };
             out.extend(self.identity());
         }
         out
@@ -138,13 +158,20 @@ impl Capacity {
             return Ok(Self::S18LabV1);
         }
         *extended.last_mut().ok_or(Error::Encoding)? = 3;
+        if tag == extended {
+            if r.array::<32>()? != Self::S28LocalV1.identity() {
+                return Err(Error::Context);
+            }
+            return Ok(Self::S28LocalV1);
+        }
+        *extended.last_mut().ok_or(Error::Encoding)? = 4;
         if tag != extended {
             return Err(Error::Encoding);
         }
-        if r.array::<32>()? != Self::S28LocalV1.identity() {
+        if r.array::<32>()? != Self::DposI5LocalV1.identity() {
             return Err(Error::Context);
         }
-        Ok(Self::S28LocalV1)
+        Ok(Self::DposI5LocalV1)
     }
 }
 
@@ -320,10 +347,10 @@ impl Closure {
     fn encode_to(&self, v: &mut Vec<u8>, capacity: Capacity) -> Result<()> {
         if self.members.is_empty()
             || self.members.len() > capacity.max_members()
-            || (capacity != Capacity::S28LocalV1 && self.members.len() > u8::MAX as usize)
+            || (!capacity.is_extended_local() && self.members.len() > u8::MAX as usize)
             || self.sets.is_empty()
             || self.sets.len() > capacity.max_sets()
-            || (capacity != Capacity::S28LocalV1 && self.sets.len() > u8::MAX as usize)
+            || (!capacity.is_extended_local() && self.sets.len() > u8::MAX as usize)
             || !self.members.contains(&self.root)
             || self.members.iter().collect::<BTreeSet<_>>().len() != self.members.len()
             || self.sets.iter().collect::<BTreeSet<_>>().len() != self.sets.len()
@@ -331,7 +358,7 @@ impl Closure {
             return Err(Error::Bounds);
         }
         v.extend(self.root);
-        if capacity == Capacity::S28LocalV1 {
+        if capacity.is_extended_local() {
             v.extend(
                 u32::try_from(self.members.len())
                     .map_err(|_| Error::Bounds)?
@@ -343,7 +370,7 @@ impl Closure {
         for m in &self.members {
             v.extend(m);
         }
-        if capacity == Capacity::S28LocalV1 {
+        if capacity.is_extended_local() {
             v.extend(
                 u32::try_from(self.sets.len())
                     .map_err(|_| Error::Bounds)?
@@ -359,7 +386,7 @@ impl Closure {
     }
     fn read(r: &mut Reader<'_>, capacity: Capacity) -> Result<Self> {
         let root = r.array()?;
-        let n = if capacity == Capacity::S28LocalV1 {
+        let n = if capacity.is_extended_local() {
             u32::from_be_bytes(r.array()?) as usize
         } else {
             r.byte()? as usize
@@ -368,7 +395,7 @@ impl Closure {
             return Err(Error::Bounds);
         }
         let members = (0..n).map(|_| r.array()).collect::<Result<Vec<_>>>()?;
-        let n = if capacity == Capacity::S28LocalV1 {
+        let n = if capacity.is_extended_local() {
             u32::from_be_bytes(r.array()?) as usize
         } else {
             r.byte()? as usize
@@ -948,6 +975,37 @@ mod capacity_tests {
             expected: [[0; 112]; 2],
             next_session: [0; 32],
             next_grants: [[0; 32]; 2],
+        }
+    }
+
+    #[test]
+    fn i5_capacity_is_distinct_and_preserves_existing_local_quotas() {
+        let old = Capacity::S28LocalV1;
+        let i5 = Capacity::DposI5LocalV1;
+        assert_eq!(old.max_native_height(), 128);
+        assert_eq!(i5.max_native_height(), 4096);
+        assert_ne!(old.identity(), i5.identity());
+        assert_eq!(old.max_members(), i5.max_members());
+        assert_eq!(old.max_sets(), i5.max_sets());
+        assert_eq!(old.max_statement(), i5.max_statement());
+        assert_eq!(old.max_body(), i5.max_body());
+        assert_eq!(old.max_object(), i5.max_object());
+        assert_eq!(old.max_transactions(), i5.max_transactions());
+        assert_eq!(old.max_catalog_events(), i5.max_catalog_events());
+        assert_eq!(old.reserved_metadata(), i5.reserved_metadata());
+        assert_ne!(
+            old.config_binding([1; 32], [2; 32], [3; 32], [4; 32]),
+            i5.config_binding([1; 32], [2; 32], [3; 32], [4; 32]),
+        );
+        for selected in [old, i5] {
+            let value = statement(selected, 300, 1);
+            let raw = value.encode().unwrap();
+            assert!(Statement::parse_for_capacity(&raw, selected).unwrap() == value);
+            let foreign = if selected == old { i5 } else { old };
+            assert!(Statement::parse_for_capacity(&raw, foreign).is_err());
+            let mut disguised = raw;
+            disguised[8] = if selected == old { 4 } else { 3 };
+            assert!(Statement::parse_any(&disguised).is_err());
         }
     }
 

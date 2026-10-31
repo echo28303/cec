@@ -18,6 +18,7 @@ pub const TAGS: &[&str] = &[
     "HISTORY",
     "NAM-HISTORY",
     "NAM-STATE-v1",
+    "CEC-DPOS-STATE-v1",
     "STATE",
     "KEY-POSSESSION",
     "SWAP-CONTROL-v1",

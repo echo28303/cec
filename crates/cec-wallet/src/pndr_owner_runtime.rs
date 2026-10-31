@@ -111,7 +111,11 @@ fn local_api_endpoint(
     if !address.ip().is_loopback()
         || address.port() == 0
         || address.to_string() != selected
-        || !matches!(nodes.len(), 4 | 9)
+        || if manifest["schema_version"] == "cec-dpos-i5-local-network-authorization-v1" {
+            nodes.len() != 1
+        } else {
+            !matches!(nodes.len(), 4 | 9)
+        }
         || nodes
             .iter()
             .filter(|node| node["api_address"].as_str() == Some(selected))
@@ -148,12 +152,30 @@ fn local_selection_pin(
 
 #[cfg(feature = "pndr-local-network-candidate")]
 impl CheckedLocalSelection {
-    fn check(genesis: &ApplicationGenesis, authorization: Id, selected: &str) -> Result<Self> {
+    pub(crate) fn check(
+        genesis: &ApplicationGenesis,
+        authorization: Id,
+        selected: &str,
+    ) -> Result<Self> {
         let permit = genesis
             .ledger()
             .descriptor()
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
+        let descriptor = genesis.ledger().descriptor();
+        let expected_schema = if descriptor.dpos_enabled() {
+            if !descriptor.nam_genesis().partition().is_dpos()
+                || !descriptor.network_admission_allowed()
+            {
+                return Err(Error::Configuration);
+            }
+            "cec-dpos-i5-local-network-authorization-v1"
+        } else {
+            "cec-nam-local-network-authorization-v1"
+        };
+        if permit.manifest()["schema_version"] != expected_schema {
+            return Err(Error::Configuration);
+        }
         let raw = cec_core::cj::encode(permit.manifest()).map_err(|_| Error::Configuration)?;
         if <Id>::from(Sha256::digest(&raw)) != authorization {
             return Err(Error::ArtifactPin);
@@ -317,6 +339,8 @@ pub enum ArchiveCodecSettings {
     J5,
     J6,
     S28LocalV1,
+    #[serde(rename = "dpos_i5_local_v1")]
+    DposI5LocalV1,
 }
 impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
     fn from(value: ArchiveCodecSettings) -> Self {
@@ -326,6 +350,7 @@ impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
             ArchiveCodecSettings::J5 => Self::J5,
             ArchiveCodecSettings::J6 => Self::J6,
             ArchiveCodecSettings::S28LocalV1 => Self::S28LocalV1,
+            ArchiveCodecSettings::DposI5LocalV1 => Self::DposI5LocalV1,
         }
     }
 }
@@ -743,7 +768,15 @@ impl OwnerRuntimeHandle {
             if let ReleaseSettings::Local { authorization, .. } = &config.release {
                 let raw =
                     authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
-                ApplicationGenesis::load_nam_local_with_cancel(
+                let load = if matches!(
+                    config.services.archive_codec,
+                    ArchiveCodecSettings::DposI5LocalV1
+                ) {
+                    ApplicationGenesis::load_dpos_i5_local_with_cancel
+                } else {
+                    ApplicationGenesis::load_nam_local_with_cancel
+                };
+                load(
                     &helper.path,
                     &config.engine_genesis.path,
                     engine_sha,
@@ -807,9 +840,22 @@ impl OwnerRuntimeHandle {
                 .map_err(|_| Error::ArtifactPin)?,
         };
         let service = config.services;
+        let restored_receive = matches!(service.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
+            && service.current_local_plan.is_none()
+            && service.replacement_bootstrap.is_none()
+            && crate::pndr_owner_services::i5_same_pair_restore_layout(
+                &service.original.path,
+                &service.endpoint_root,
+                &service.writer_context.path,
+                &config.owner_root,
+            )
+            .is_some_and(|restored| {
+                service.receive_enrollment.path == restored.join("original-inputs/enrollment")
+            });
         if service.enrollment.path != service.endpoint_root.join("enrollment")
-            || service.receive_enrollment.path
-                != service.endpoint_root.join("own-receive-enrollment")
+            || (!restored_receive
+                && service.receive_enrollment.path
+                    != service.endpoint_root.join("own-receive-enrollment"))
             || !service.writer_context.path.starts_with(&config.owner_root)
         {
             return Err(Error::Configuration);
@@ -1446,5 +1492,30 @@ mod archive_codec_settings_tests {
         let j6: ArchiveCodecSettings = serde_json::from_str("\"j6\"").unwrap();
         assert_eq!(ArchiveCodec::from(j6), ArchiveCodec::J6);
         assert!(serde_json::from_str::<ArchiveCodecSettings>("\"unknown\"").is_err());
+    }
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod dpos_i5_local_selection_tests {
+    use super::*;
+    #[test]
+    fn single_endpoint_requires_explicit_i5_manifest_shape_and_loopback() {
+        let mut manifest = serde_json::json!({"schema_version":"cec-dpos-i5-local-network-authorization-v1","nodes":[{"api_address":"127.0.0.1:40000"}]});
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:40000").is_ok());
+        manifest["schema_version"] = serde_json::json!("cec-nam-local-network-authorization-v1");
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:40000").is_err());
+        manifest["schema_version"] =
+            serde_json::json!("cec-dpos-i5-local-network-authorization-v1");
+        manifest["nodes"] = serde_json::json!([{"api_address":"127.0.0.1:40000"},{"api_address":"127.0.0.1:40001"}]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:40000").is_err());
+        manifest["nodes"] = serde_json::json!([{"api_address":"192.0.2.1:40000"}]);
+        assert!(local_api_endpoint(&manifest, "192.0.2.1:40000").is_err());
+        manifest["nodes"] = serde_json::json!([{"api_address":"127.0.0.1:0"}]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:0").is_err());
+        let codec: ArchiveCodecSettings = serde_json::from_str("\"dpos_i5_local_v1\"").unwrap();
+        assert_eq!(
+            cec_abci::pndr_transport::ArchiveCodec::from(codec),
+            cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+        );
     }
 }

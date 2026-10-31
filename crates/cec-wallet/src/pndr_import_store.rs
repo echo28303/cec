@@ -632,7 +632,7 @@ impl WalletStore {
         Ok(notes)
     }
 
-    fn nam_stage_note(&mut self, batch: &mut Batch, note: &NamNoteData) -> Result<bool> {
+    pub(super) fn nam_stage_note(&mut self, batch: &mut Batch, note: &NamNoteData) -> Result<bool> {
         note.opening()?;
         if note.origin
             != self
@@ -667,7 +667,7 @@ impl WalletStore {
         Ok(true)
     }
 
-    fn nam_append_owned_note(
+    pub(super) fn nam_append_owned_note(
         &mut self,
         batch: &mut Batch,
         note: &NamNoteData,

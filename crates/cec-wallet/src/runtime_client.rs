@@ -733,14 +733,13 @@ impl RuntimeClient {
         })
     }
 
-    /// One explicit continuation of the original attempted approval. This does
-    /// not redeliver Confirm, renew its quote, or create another local action.
-    /// After any missing reply, query_original observes this same operation.
+    /// Read the original approval and attempted receipt without delivering IPC.
+    /// The returned command is retained DATA, not fresh release authority.
     #[cfg(feature = "pndr-send-candidate")]
-    pub fn continue_original_contact_payment(
+    pub(crate) fn validate_original_contact_attempt(
         &self,
         retained: &RetainedCommand,
-    ) -> Result<RuntimeResponse> {
+    ) -> Result<crate::pndr_api::Command> {
         let current = self.load(retained.local_request_id())?;
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
@@ -768,11 +767,24 @@ impl RuntimeClient {
         {
             return Err(ClientError::Context);
         }
+        Ok(original.clone())
+    }
+
+    /// One explicit continuation of the original attempted approval. This does
+    /// not redeliver Confirm, renew its quote, or create another local action.
+    /// After any missing reply, query_original observes this same operation.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn continue_original_contact_payment(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<RuntimeResponse> {
+        let original = self.validate_original_contact_attempt(retained)?;
+        let command_id = original.command_id().ok_or(ClientError::Invalid)?;
         let response = runtime_ipc::call(
             &self.socket,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Continue {
-                    command_id: command_id.clone(),
+                    command_id: command_id.into(),
                 },
             },
         )
@@ -780,7 +792,7 @@ impl RuntimeClient {
         if response
             .contact_payment
             .as_ref()
-            .is_some_and(|operation| !operation.valid_for(original))
+            .is_some_and(|operation| !operation.valid_for(&original))
             || matches!(
                 response.status,
                 ResponseStatus::Accepted | ResponseStatus::Observed
@@ -1108,6 +1120,7 @@ mod tests {
             client.retain_contact_confirmation(id.clone(), altered),
             Err(ClientError::Context)
         ));
+        assert!(client.validate_original_contact_attempt(&retained).is_err());
         assert!(client.continue_original_contact_payment(&retained).is_err());
         let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
         assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
@@ -1133,6 +1146,13 @@ mod tests {
         });
         let reopened = fixture.client();
         let same = reopened.load(&id).unwrap();
+        assert_eq!(
+            reopened
+                .validate_original_contact_attempt(&same)
+                .unwrap()
+                .command_id(),
+            Some(id.as_str())
+        );
         assert!(
             reopened
                 .continue_original_contact_payment(&same)
@@ -1153,6 +1173,15 @@ mod tests {
             fs::read(reopened.receipt_file(&same).unwrap()).unwrap(),
             receipt_before
         );
+        let receipt_path = reopened.receipt_file(&same).unwrap();
+        let mut changed_receipt: ReceiptRecord = serde_json::from_slice(&receipt_before).unwrap();
+        changed_receipt.request_sha256_hex = "ff".repeat(32);
+        fs::write(&receipt_path, encode(&changed_receipt).unwrap()).unwrap();
+        assert!(matches!(
+            reopened.validate_original_contact_attempt(&same),
+            Err(ClientError::Context)
+        ));
+        fs::write(&receipt_path, &receipt_before).unwrap();
         let unrelated = reopened.retain(command()).unwrap();
         assert!(matches!(
             reopened.continue_original_contact_payment(&unrelated),

@@ -8,6 +8,9 @@ pub mod checkpoints;
 pub mod http;
 pub mod private_transport;
 
+/// Existing public native-export DATA allowance; this carries no authority.
+pub const MAX_NATIVE_VALIDATORS: usize = 1 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[repr(u16)]
@@ -171,6 +174,9 @@ pub enum Request {
     GetCheckpoint {
         height: u64,
     },
+    GetNativeValidators {
+        height: u64,
+    },
     StreamCheckpoints {
         from_height: u64,
         limit: u16,
@@ -199,6 +205,7 @@ impl Request {
             Self::GetPaymentStatus { .. } => "get_payment_status",
             Self::GetArtifact { .. } => "get_artifact",
             Self::GetCheckpoint { .. } => "get_checkpoint",
+            Self::GetNativeValidators { .. } => "get_native_validators",
             Self::StreamCheckpoints { .. } => "stream_checkpoints",
             Self::GetHealth => "get_health",
             Self::GetMetrics => "get_metrics",
@@ -265,6 +272,9 @@ enum StrictRequest {
     GetCheckpoint {
         height: u64,
     },
+    GetNativeValidators {
+        height: u64,
+    },
     StreamCheckpoints {
         from_height: u64,
         limit: u16,
@@ -308,6 +318,7 @@ impl<'de> Deserialize<'de> for Request {
             StrictRequest::GetPaymentStatus { tx_id_hex } => Self::GetPaymentStatus { tx_id_hex },
             StrictRequest::GetArtifact { tx_id_hex, kind } => Self::GetArtifact { tx_id_hex, kind },
             StrictRequest::GetCheckpoint { height } => Self::GetCheckpoint { height },
+            StrictRequest::GetNativeValidators { height } => Self::GetNativeValidators { height },
             StrictRequest::StreamCheckpoints { from_height, limit } => {
                 Self::StreamCheckpoints { from_height, limit }
             }
@@ -394,6 +405,7 @@ mod tests {
                 from_height: 1,
                 limit: 1,
             },
+            Request::GetNativeValidators { height: 242 },
             Request::GetArtifact {
                 tx_id_hex: "00".repeat(32),
                 kind: ArtifactKind::Receipt,
@@ -402,6 +414,34 @@ mod tests {
             let wire = serde_json::to_value(&request).unwrap();
             assert_eq!(wire["operation"].as_str(), Some(request.operation_name()));
         }
+    }
+
+    #[test]
+    fn native_validators_request_is_exact_read_only_data() {
+        let raw = r#"{"operation":"get_native_validators","height":242}"#;
+        let request: Request = serde_json::from_str(raw).unwrap();
+        assert!(matches!(
+            request,
+            Request::GetNativeValidators { height: 242 }
+        ));
+        assert_eq!(request.operation_name(), "get_native_validators");
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::from_str::<Value>(raw).unwrap()
+        );
+        for raw in [
+            r#"{"operation":"get_native_validators"}"#,
+            r#"{"operation":"get_native_validators","height":"242"}"#,
+            r#"{"operation":"get_native_validators","height":-1}"#,
+            r#"{"operation":"get_native_validators","height":1.5}"#,
+            r#"{"operation":"get_native_validators","height":18446744073709551616}"#,
+            r#"{"operation":"get_native_validators","height":242,"height":243}"#,
+            r#"{"operation":"get_native_validators","height":242,"url":"http://127.0.0.1"}"#,
+            r#"{"operation":"get_native_validators","height":242,"page":2}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(raw).is_err());
+        }
+        assert_eq!(MAX_NATIVE_VALIDATORS, 1024 * 1024);
     }
 
     #[test]

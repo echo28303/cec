@@ -3,6 +3,16 @@
 pub mod address;
 pub mod bench_events;
 pub mod cli;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod dpos_genesis;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod dpos_i5_journey;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod dpos_i5_native;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod dpos_owner;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod dpos_owner_tests;
 mod indexed_store;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_checks;

@@ -581,8 +581,9 @@ fn authenticate_own_receive_original(
     own_enrollment: &[u8],
 ) -> Result<()> {
     let run = l::current_local_root(root).ok_or(Error::Denied)?;
+    let capacity = current_local::capacity(&run);
     l::need(
-        l::is_current_nam_root(&run)
+        l::is_current_local_owner_root(&run)
             && ["p", "q", "r"]
                 .iter()
                 .any(|role| root.as_os_str() == run.join(role).as_os_str())
@@ -590,20 +591,17 @@ fn authenticate_own_receive_original(
     )?;
     // Independent original archive authority anchors this owner's sender Pair,
     // both provider identities, original context and failure-domain references.
-    pndr_mailbox::pndr_s28_grant::verify_s28_endpoint_files(&root.join("c.sock"))
-        .map_err(|_| Error::Denied)?;
+    pndr_mailbox::pndr_s28_grant::verify_local_endpoint_files(
+        &root.join("c.sock"),
+        capacity.identity(),
+    )
+    .map_err(|_| Error::Denied)?;
     let anchored = l::read(&root.join("enrollment"), 16384)?;
     let mut original = l::Cursor::new(&anchored);
     original.tag(b"PNDRS17EN\x01")?;
     let sender_bytes = original.blob(4096)?;
-    let sender = checked(w::Pair::parse_for_capacity(
-        sender_bytes,
-        w::Capacity::S28LocalV1,
-    ))?;
-    checked(w::Pair::parse_for_capacity(
-        original.blob(4096)?,
-        w::Capacity::S28LocalV1,
-    ))?;
+    let sender = checked(w::Pair::parse_for_capacity(sender_bytes, capacity))?;
+    checked(w::Pair::parse_for_capacity(original.blob(4096)?, capacity))?;
     let mut sender_references = Vec::new();
     for _ in 0..2 {
         original_reference(&mut original)?;
@@ -614,10 +612,7 @@ fn authenticate_own_receive_original(
     let mut own = l::Cursor::new(own_enrollment);
     own.tag(b"PNDRS17EN\x01")?;
     l::need(own.blob(4096)? == sender_bytes)?;
-    let receiving = checked(w::Pair::parse_for_capacity(
-        own.blob(4096)?,
-        w::Capacity::S28LocalV1,
-    ))?;
+    let receiving = checked(w::Pair::parse_for_capacity(own.blob(4096)?, capacity))?;
     l::need(receiving.original == sender.original)?;
     let metrics = Metrics::default();
     let mut namespaces = std::collections::BTreeSet::new();
@@ -638,7 +633,7 @@ fn authenticate_own_receive_original(
                 && *e.pin().network() == sender.original[..32]
                 && *e.pin().service() == provider.service
                 && *e.pin().public_key() == provider.key
-                && e.read().grant().capacity == w::Capacity::S28LocalV1
+                && e.read().grant().capacity == capacity
                 && e.generation() == 1
                 && receive_reference.0[3] == sender_reference.0[3]
                 && namespaces.insert(*e.namespace())
@@ -669,8 +664,98 @@ fn authenticate_own_receive_original(
 
 // The kit's new-profile read capabilities select finite response framing only
 // after the maintained endpoint's complete original grant/configuration proof.
+fn i5_restored_original_role(kit: &Path) -> Option<bool> {
+    let inputs = Path::new(l::PRIVATE_DPOS_I5).join("recovery/r/original-inputs");
+    if kit.as_os_str() == inputs.join("receive-discovery").as_os_str() {
+        Some(true)
+    } else if kit.as_os_str() == inputs.join("change-discovery").as_os_str() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn check_i5_restored_original_inputs(
+    kit: &Path,
+    scopes: &[OriginalReadScope],
+    original: &[u8],
+    retained_original: &[u8],
+    imported_enrollment: &[u8],
+    own_enrollment: &[u8],
+    anchored_enrollment: &[u8],
+) -> Result<bool> {
+    let receive = i5_restored_original_role(kit).ok_or(Error::Denied)?;
+    l::need(
+        original.len() == 160
+            && original == retained_original
+            && imported_enrollment == own_enrollment
+            && scopes.len() == 2,
+    )?;
+    let capacity = w::Capacity::DposI5LocalV1;
+    let mut imported = l::Cursor::new(imported_enrollment);
+    imported.tag(b"PNDRS17EN\x01")?;
+    let sender_raw = imported.blob(4096)?;
+    let sender = checked(w::Pair::parse_for_capacity(sender_raw, capacity))?;
+    let receiving = checked(w::Pair::parse_for_capacity(imported.blob(4096)?, capacity))?;
+    let mut anchored = l::Cursor::new(anchored_enrollment);
+    anchored.tag(b"PNDRS17EN\x01")?;
+    l::need(
+        sender_raw == anchored.blob(4096)?
+            && sender.original.as_slice() == original
+            && receiving.original.as_slice() == original,
+    )?;
+    checked(w::Pair::parse_for_capacity(anchored.blob(4096)?, capacity))?;
+    let root = Path::new(l::PRIVATE_DPOS_I5).join("r");
+    for domain in 0..2 {
+        let receiving = original_reference(&mut imported)?;
+        let sending = original_reference(&mut imported)?;
+        original_reference(&mut anchored)?;
+        let anchored_sender = original_reference(&mut anchored)?;
+        let expected = if receive { receiving } else { sending };
+        let e = &scopes[domain].enrollment;
+        let service = if receive { ["ra", "rb"] } else { ["sa", "sb"] };
+        l::need(
+            scopes[domain].endpoint.as_os_str()
+                == root.join(service[domain]).join("m.sock").as_os_str()
+                && e.read().grant().capacity == capacity
+                && sending == anchored_sender
+                && receiving.0[3] == sending.0[3]
+                && original_reference_matches(&expected.0, expected.1, e),
+        )?;
+    }
+    imported.end()?;
+    anchored.end()?;
+    Ok(receive)
+}
+
 fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
+    if i5_restored_original_role(kit).is_some() {
+        let inputs = kit.parent().ok_or(Error::Denied)?;
+        let root = Path::new(l::PRIVATE_DPOS_I5).join("r");
+        let original = l::read(&inputs.join("original"), 160)?;
+        let retained_original = l::read(&root.join("original"), 160)?;
+        let imported = l::read(&inputs.join("enrollment"), 16384)?;
+        let own = l::read(&root.join("own-receive-enrollment"), 16384)?;
+        let anchored = l::read(&root.join("enrollment"), 16384)?;
+        let receive = check_i5_restored_original_inputs(
+            kit,
+            scopes,
+            &original,
+            &retained_original,
+            &imported,
+            &own,
+            &anchored,
+        )?;
+        // The scopes still contain the imported kit's actual signed READs.
+        // Reuse only the original service's authentication, never its kit bytes.
+        return if receive {
+            authenticate_own_receive_original(&root, scopes, &imported)
+        } else {
+            authenticate_current_original(&root.join("sender-original"), scopes)
+        };
+    }
     let root = kit.parent().ok_or(Error::Denied)?;
+    let capacity = current_local::capacity(root);
     if kit.file_name().is_some_and(|n| n == "own-receive-original") {
         let own = l::read(&root.join("own-receive-enrollment"), 16384)?;
         return authenticate_own_receive_original(root, scopes, &own);
@@ -682,16 +767,16 @@ fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Re
     } else {
         return Err(Error::Denied);
     };
-    pndr_mailbox::pndr_s28_grant::verify_s28_endpoint_files(&root.join("c.sock"))
-        .map_err(|_| Error::Denied)?;
+    pndr_mailbox::pndr_s28_grant::verify_local_endpoint_files(
+        &root.join("c.sock"),
+        capacity.identity(),
+    )
+    .map_err(|_| Error::Denied)?;
     let raw = l::read(&root.join("enrollment"), 16384)?;
     let mut r = l::Cursor::new(&raw);
     r.tag(b"PNDRS17EN\x01")?;
     for _ in 0..2 {
-        checked(w::Pair::parse_for_capacity(
-            r.blob(4096)?,
-            w::Capacity::S28LocalV1,
-        ))?;
+        checked(w::Pair::parse_for_capacity(r.blob(4096)?, capacity))?;
     }
     l::need(scopes.len() == 2)?;
     for domain in 0..2 {
@@ -719,7 +804,7 @@ fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Re
 }
 fn original_domain_count(capacity: w::Capacity, count: usize) -> Result<Vec<u8>> {
     l::need(count <= capacity.max_members())?;
-    if capacity == w::Capacity::S28LocalV1 {
+    if capacity.is_extended_local() {
         Ok(u16::try_from(count)
             .map_err(|_| Error::Invalid)?
             .to_be_bytes()
@@ -729,7 +814,7 @@ fn original_domain_count(capacity: w::Capacity, count: usize) -> Result<Vec<u8>>
     }
 }
 fn original_response_tag(capacity: w::Capacity) -> &'static [u8] {
-    if capacity == w::Capacity::S28LocalV1 {
+    if capacity.is_extended_local() {
         b"PNDRS17RD\x02"
     } else {
         b"PNDRS17RD\x01"
@@ -747,7 +832,7 @@ fn retrieve_original_domain(
         None => catalog(&scope.endpoint, e, &m)?,
     };
     l::need(prefix.objects().len() <= selected.max_members())?;
-    let expanded = selected == w::Capacity::S28LocalV1;
+    let expanded = selected.is_extended_local();
     if expanded {
         let grant = e.read().grant();
         let bytes = prefix.objects().iter().try_fold(0u64, |sum, r| {
@@ -807,7 +892,7 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     r.end()?;
     let raw = l::read(&kit, 4096)?;
     let (capacity, scopes) = parse_original_scopes(&raw)?;
-    if capacity == w::Capacity::S28LocalV1 {
+    if capacity.is_extended_local() {
         authenticate_current_original(&kit, &scopes)?;
     }
     let deadline =
@@ -815,7 +900,7 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     let domains = original_domains(deadline, |domain| {
         retrieve_original_domain(&scopes[domain], deadline)
     })?;
-    let limit = if capacity == w::Capacity::S28LocalV1 {
+    let limit = if capacity.is_extended_local() {
         w::S28Local::MAX_INVENTORY_BYTES
     } else {
         10 + 2 * (1 + capacity.max_members() * (140 + 4 + 65536))
@@ -871,6 +956,215 @@ fn parse_original_scopes(raw: &[u8]) -> Result<(w::Capacity, Vec<OriginalReadSco
 #[cfg(test)]
 mod parallel_original_tests {
     use super::*;
+    #[test]
+    fn i5_restored_original_paths_admit_only_exact_original_inputs() {
+        let run = Path::new(l::PRIVATE_DPOS_I5);
+        let inputs = run.join("recovery/r/original-inputs");
+        assert_eq!(
+            i5_restored_original_role(&inputs.join("receive-discovery")),
+            Some(true)
+        );
+        assert_eq!(
+            i5_restored_original_role(&inputs.join("change-discovery")),
+            Some(false)
+        );
+        for path in [
+            inputs.join("receive-discovery-other"),
+            inputs.join("sender-original"),
+            run.join("recovery/q/original-inputs/receive-discovery"),
+            run.join("r/receive-discovery"),
+            run.join("other/receive-discovery"),
+            PathBuf::from(format!(
+                "{}/recovery/r/original-inputs/./receive-discovery",
+                run.display()
+            )),
+            PathBuf::from(format!(
+                "{}/recovery/r//original-inputs/receive-discovery",
+                run.display()
+            )),
+            PathBuf::from(format!(
+                "{}/recovery/r/original-inputs/../original-inputs/receive-discovery",
+                run.display()
+            )),
+            PathBuf::from(format!(
+                "{}-other/recovery/r/original-inputs/receive-discovery",
+                run.display()
+            )),
+        ] {
+            assert!(i5_restored_original_role(&path).is_none());
+        }
+    }
+    #[test]
+    #[ignore = "authorized fresh I5 R1 original-inputs/public service authority read-only; no services"]
+    fn i5_restored_original_authenticates_imported_scopes_without_retrieval() -> Result<()> {
+        let run = Path::new(l::PRIVATE_DPOS_I5);
+        let root = run.join("r");
+        let inputs = run.join("recovery/r/original-inputs");
+        let paths = [
+            inputs.join("original"),
+            inputs.join("enrollment"),
+            inputs.join("receive-discovery"),
+            inputs.join("change-discovery"),
+            root.join("original"),
+            root.join("enrollment"),
+            root.join("own-receive-enrollment"),
+            root.join("original-recovery-kit"),
+            root.join("sa/config"),
+            root.join("sb/config"),
+            root.join("ra/config"),
+            root.join("rb/config"),
+        ];
+        let snapshot = || -> Result<Vec<p::Id>> {
+            paths
+                .iter()
+                .map(|path| {
+                    Ok(p::hash(
+                        &l::read(path, j::MAX_CONFIG12)?,
+                        &Metrics::default(),
+                    ))
+                })
+                .collect()
+        };
+        let before = snapshot()?;
+        let original = l::read(&inputs.join("original"), 160)?;
+        let retained = l::read(&root.join("original"), 160)?;
+        let imported = l::read(&inputs.join("enrollment"), 16384)?;
+        let own = l::read(&root.join("own-receive-enrollment"), 16384)?;
+        let anchored = l::read(&root.join("enrollment"), 16384)?;
+        for (name, receive) in [("receive-discovery", true), ("change-discovery", false)] {
+            let kit = inputs.join(name);
+            let raw = l::read(&kit, 4096)?;
+            let (capacity, scopes) = parse_original_scopes(&raw)?;
+            assert_eq!(capacity, w::Capacity::DposI5LocalV1);
+            // This is the only full retained-file authentication per role. No
+            // retrieval worker, socket, database or object output is invoked.
+            authenticate_current_original(&kit, &scopes)?;
+            let check = |path: &Path,
+                         scopes: &[OriginalReadScope],
+                         original: &[u8],
+                         retained: &[u8],
+                         imported: &[u8],
+                         own: &[u8],
+                         anchored: &[u8]| {
+                check_i5_restored_original_inputs(
+                    path, scopes, original, retained, imported, own, anchored,
+                )
+            };
+            assert_eq!(
+                check(
+                    &kit, &scopes, &original, &retained, &imported, &own, &anchored
+                )?,
+                receive
+            );
+            let mut wrong_scopes = scopes.clone();
+            wrong_scopes.swap(0, 1);
+            assert!(
+                check(
+                    &kit,
+                    &wrong_scopes,
+                    &original,
+                    &retained,
+                    &imported,
+                    &own,
+                    &anchored
+                )
+                .is_err()
+            );
+            let mut wrong_scopes = scopes.clone();
+            wrong_scopes[0].enrollment = scopes[1].enrollment.clone();
+            assert!(
+                check(
+                    &kit,
+                    &wrong_scopes,
+                    &original,
+                    &retained,
+                    &imported,
+                    &own,
+                    &anchored
+                )
+                .is_err()
+            );
+            let mut wrong_scopes = scopes.clone();
+            wrong_scopes[0].endpoint = root.join("wrong/m.sock");
+            assert!(
+                check(
+                    &kit,
+                    &wrong_scopes,
+                    &original,
+                    &retained,
+                    &imported,
+                    &own,
+                    &anchored
+                )
+                .is_err()
+            );
+            for offset in [0, 32, 64, 96, 128] {
+                let mut wrong = original.to_vec();
+                wrong[offset] ^= 1;
+                assert!(
+                    check(&kit, &scopes, &wrong, &retained, &imported, &own, &anchored).is_err()
+                );
+                assert!(check(&kit, &scopes, &wrong, &wrong, &imported, &own, &anchored).is_err());
+            }
+            assert!(
+                check(
+                    &kit,
+                    &scopes,
+                    &original[..159],
+                    &retained,
+                    &imported,
+                    &own,
+                    &anchored
+                )
+                .is_err()
+            );
+            assert!(
+                check(
+                    &kit,
+                    &scopes,
+                    &original,
+                    &retained,
+                    &imported[..imported.len() - 1],
+                    &own,
+                    &anchored
+                )
+                .is_err()
+            );
+            let references = imported.len().checked_sub(4 * 296).ok_or(Error::Invalid)?;
+            for field in [0, 32, 64, 96, 128, 160, 192, 224, 256, 288] {
+                let mut wrong = imported.to_vec();
+                wrong[references + if receive { 0 } else { 296 } + field] ^= 1;
+                assert!(
+                    check(
+                        &kit, &scopes, &original, &retained, &wrong, &wrong, &anchored
+                    )
+                    .is_err()
+                );
+            }
+            let mut wrong = anchored.to_vec();
+            wrong[0] ^= 1;
+            assert!(check(&kit, &scopes, &original, &retained, &imported, &own, &wrong).is_err());
+            let mut wrong = raw.to_vec();
+            *wrong.last_mut().ok_or(Error::Invalid)? ^= 1;
+            assert!(parse_original_scopes(&wrong).is_err());
+            assert!(parse_original_scopes(&raw[..raw.len() - 1]).is_err());
+            assert!(
+                check(
+                    &inputs.join("other-discovery"),
+                    &scopes,
+                    &original,
+                    &retained,
+                    &imported,
+                    &own,
+                    &anchored
+                )
+                .is_err()
+            );
+        }
+        // Boolean comparison avoids formatting any retained credential bytes.
+        assert!(snapshot()? == before);
+        Ok(())
+    }
     #[test]
     #[ignore = "read-only retained current NAM own-receive authority; no services"]
     fn nam_own_receive_original_authenticates_actual_scopes_and_refuses_substitution() -> Result<()>
