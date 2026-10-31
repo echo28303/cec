@@ -3,21 +3,22 @@
 mod accountant;
 mod codec;
 mod registry;
+mod rewards;
 mod scheduler;
 #[cfg(test)]
 mod tests;
 
 pub use accountant::ClaimEffects;
 use cec_nam::{
-    digest,
+    Id, digest,
     dpos::{Class, Metadata, Pool, Reject, Result, Units},
     genesis::{Genesis, Trust},
     genesis_partition::{Entitlement, Role},
     note::FieldBytes,
-    Id,
 };
 pub use codec::MAX_STATE_BYTES;
 pub use registry::{AuthoritySnapshot, Power};
+pub use rewards::{CommissionCredit, CommissionKind, commission_core_profile};
 pub use scheduler::{
     BlockEffects, EvidenceAssessment, EvidenceStatus, ExitResult, ObservedEvidence,
 };
@@ -48,7 +49,8 @@ impl Config {
                 .checked_add(MAX_BLOCKS as u64 + 2)
                 .is_none()
             || self.protocol_minimum == 0
-            || self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+            || (self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+                && self.local_profile != commission_core_profile())
             || self.trust_seconds == 0
             || u128::from(self.trust_seconds) * 6 != u128::from(self.evidence_seconds) * 5
             || u128::from(self.trust_seconds) * 7 != u128::from(self.unbonding_seconds) * 5
@@ -74,6 +76,7 @@ pub struct State {
     pool: Pool,
     operator: Units,
     delegation: Units,
+    commission: rewards::Commission,
     held: Units,
     // Diagnostics of actual transfers out of this module, never spendable balances.
     paid_native: u128,
@@ -102,6 +105,11 @@ pub struct Diagnostics {
     pub funded_rewards: u128,
     pub operator_units: Units,
     pub delegator_units: Units,
+    pub commission_units: Units,
+    pub commission_reserve: Units,
+    pub commission_materialized_units: Units,
+    pub commission_materialized_reserve: Units,
+    pub commission_rate_carry: u32,
     pub claim_count: usize,
     pub reserved_slots: u32,
     pub evidence: EvidenceStatus,
@@ -124,9 +132,8 @@ impl State {
         let p = &pools[0];
         let r = &p.registration;
         if !p.selected
-            || r.commission != 0
-            || r.initial_commission != 0
-            || r.maximum_commission != 0
+            || (config.local_profile != commission_core_profile()
+                && (r.commission != 0 || r.initial_commission != 0 || r.maximum_commission != 0))
             || r.paused
             || r.retired
             || r.sequence != 0
@@ -174,13 +181,19 @@ impl State {
             pool: Pool::new(total, total)?,
             operator,
             delegation,
+            commission: rewards::Commission::default(),
             held: Units::ZERO,
             paid_native: 0,
             funded_rewards: 0,
             commitments: vec![],
             spent: BTreeSet::new(),
             consumed: BTreeSet::new(),
-            reserved_slots: (genesis.partition().entitlements().len() * 8) as u32,
+            reserved_slots: (genesis.partition().entitlements().len() * 8) as u32
+                + if config.local_profile == commission_core_profile() {
+                    16
+                } else {
+                    0
+                },
             requests: BTreeMap::new(),
             height: config.initial_height - 1,
             seconds: 0,
@@ -278,6 +291,11 @@ impl State {
             funded_rewards: self.funded_rewards,
             operator_units: self.operator,
             delegator_units: self.delegation,
+            commission_units: self.commission.minted,
+            commission_reserve: self.commission.reserve,
+            commission_materialized_units: self.commission.claimed_units,
+            commission_materialized_reserve: self.commission.claimed_reserve,
+            commission_rate_carry: self.commission.rate_carry,
             claim_count: self.commitments.len(),
             reserved_slots: self.reserved_slots,
             evidence: self.evidence_status(),
@@ -288,7 +306,8 @@ impl State {
         Pool::new(self.pool.backing, self.pool.supply)?;
         if self.operator.checked_add(self.delegation)? != self.pool.supply
             || u128::from(self.pool.backing.get())
-                .checked_add(u128::from(self.held.get()))
+                .checked_add(u128::from(self.commission.reserve.get()))
+                .and_then(|v| v.checked_add(u128::from(self.held.get())))
                 .and_then(|v| v.checked_add(self.paid_native))
                 .ok_or(Reject::Bounds)?
                 != u128::from(self.initial_assets.get())
@@ -301,6 +320,7 @@ impl State {
         {
             return Err(Reject::State);
         }
+        self.validate_commission()?;
         self.root()?;
         let reserved = self
             .requests

@@ -378,7 +378,7 @@ impl PagedStateDescriptor {
         let mut value = json!({"schema":"cec-paged-ledger-nam-v3","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),"nam_genesis":hex::encode(&self.nam_genesis),"genesis_rights":hex::encode(&self.genesis_rights),"genesis_rights_digest":hex::encode(s.genesis_rights_digest),"registry":hex::encode(&self.registry),"registry_digest":hex::encode(s.registry_digest),
         "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"fees":s.fees.to_string(),"fee_digest":hex::encode(s.fee_digest),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
         if let Some(staking) = &self.staking {
-            value["schema"] = json!("cec-paged-ledger-dpos-i5-v1");
+            value["schema"] = json!("cec-paged-ledger-dpos-v2");
             value["staking"] = json!(hex::encode(staking));
             value["native_context"] = json!(hex::encode(self.native_context.unwrap_or([0; 32])));
         }
@@ -433,7 +433,7 @@ impl PagedStateDescriptor {
             "indexes",
             "block_context",
         ];
-        let dpos = v["schema"] == "cec-paged-ledger-dpos-i5-v1";
+        let dpos = v["schema"] == "cec-paged-ledger-dpos-v2";
         if !dpos && v["schema"] != "cec-paged-ledger-nam-v3" {
             return corrupt();
         }

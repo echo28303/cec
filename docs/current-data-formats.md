@@ -194,8 +194,16 @@ original guarded native genesis and loopback cohort. Monetary and claim state
 remain in the common authenticated ledger/writer; owner recovery retains the
 required private claim material. See the [native exit contract](dpos-native-exit.md).
 
-I5 uses the explicit paged schema `cec-paged-ledger-dpos-i5-v1` and guarded
-store schema `CEC-STORE-DPOS-I5-1`. Journal stage tag 14 retains the complete
+The current DPoS codec is `CECSTK` v2 and includes commission, owned residuals,
+materialization provenance and replay arithmetic. `DPCM` adds BondedReserve class8;
+`DPCS` adds AdoptCommission action10 using the existing 0-input/1-output proof
+shape. Compiled claim profiles change; old stores/proofs have no conversion or
+fallback. The separate `cec-network-dpos-s05-p1-core-v1` descriptor binds the
+core-only commission rules identity and cannot obtain an I5 permit. See the
+[fixed commission contract](dpos-commission.md).
+
+Current DPoS uses the explicit paged schema `cec-paged-ledger-dpos-v2` and guarded
+store schema `CEC-STORE-DPOS-2`. Journal stage tag 14 retains the complete
 authenticated native input and the original validator update; proposal previews
 cannot produce an activatable record. Ordinary NAM stage formats remain unchanged.
 Claim statements bind the outer native root as well as the full NAM context.

@@ -2,10 +2,10 @@
 //! metadata and decoded seals are DATA; only genuine native/certificate checks
 //! produce monetary effects. Every lookup is against the same prior snapshot.
 use crate::{
-    ensure_capacity, hash, Context, Id, Ledger, LedgerError, Mode, NativeCrypto, NetworkDescriptor,
-    PaymentContext, Reader, Receipt, Result, SealRecord, VerifiedPayment,
+    Context, Id, Ledger, LedgerError, Mode, NativeCrypto, NetworkDescriptor, PaymentContext,
+    Reader, Receipt, Result, SealRecord, VerifiedPayment, ensure_capacity, hash,
 };
-use cec_core::recovery_v2::{Candidate, Control, Disposition, Resolve, ENTRY_PREFIX};
+use cec_core::recovery_v2::{Candidate, Control, Disposition, ENTRY_PREFIX, Resolve};
 use cec_crypto::{PaymentKind, RootMembership};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,7 +97,7 @@ pub trait StateView {
     fn visit_sealed(&mut self, visit: &mut dyn FnMut(Id, Id) -> Result<()>) -> Result<()>;
     fn visit_seals(&mut self, visit: &mut dyn FnMut(SealData) -> Result<()>) -> Result<()>;
     fn visit_controls(&mut self, visit: &mut dyn FnMut(Id, (u64, u32)) -> Result<()>)
-        -> Result<()>;
+    -> Result<()>;
 }
 pub(crate) struct MemoryView<'a> {
     pub ledger: &'a Ledger,
@@ -777,6 +777,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         mut check: impl FnMut(&mut Self, usize, &[u8]) -> Result<CheckedEntry>,
     ) -> Result<Evaluation> {
         let base = self.preflight(height, entries)?;
+        let mut deferred_commission = Vec::new();
         let mut effects = Overlay {
             ordinary_outcomes: base.ordinary_outcomes,
             fees: base.fees,
@@ -891,7 +892,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         .staking
                         .as_mut()
                         .ok_or(LedgerError::UnsupportedKind)?;
-                    staking.apply_checked(claim).map_err(LedgerError::Staking)?;
+                    if claim.statement().action == cec_nam::dpos::Action::AdoptCommission {
+                        if !native_authenticated {
+                            return Err(LedgerError::UnsupportedKind);
+                        }
+                        deferred_commission.push(claim.clone());
+                    } else {
+                        staking.apply_checked(claim).map_err(LedgerError::Staking)?;
+                    }
                 }
 
                 for nf in p.nullifiers() {
@@ -1092,6 +1100,16 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .finish_finalized(subsidy, fee_atoms)
                 .map_err(LedgerError::Staking)?
                 .validator_update;
+            let anchor = self
+                .view
+                .staking()
+                .ok_or(LedgerError::UnsupportedKind)?
+                .checkpoint();
+            for claim in &deferred_commission {
+                staking
+                    .apply_commission_after_reward(claim, anchor)
+                    .map_err(LedgerError::Staking)?;
+            }
             // Debit THIS block's exact real holding in the same common prepared state.
             effects.fees = effects
                 .fees

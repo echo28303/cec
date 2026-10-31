@@ -7,7 +7,7 @@ DPoS: `cec-network-dpos-i5-local-v1` requires the separate
 network, complete genesis, proof profile, resource policy, configuration,
 roster, guarded native genesis and loopback endpoints.
 
-The supported cohort has one retained operator/pool, zero commission and one
+The qualified I5 cohort has one retained operator/pool, zero commission and one
 finite set of genesis entitlements. One-validator execution demonstrates native
 engine integration; it supplies no Byzantine-resilience or disjoint-roster
 handover evidence. Arbitrary deposits, redelegation, general commission and
@@ -149,6 +149,11 @@ Coherent role sets pin the primary archive verifier from first enrollment.
 Historical run-01, run-r1-01 and run-r2-01 retain their original artifacts, histories and
 outcomes. The DPoS node readiness watchdog is 300 seconds; financial, service,
 proof and consensus limits retain their existing contracts.
+
+S05-P1 adds a separately pinned core-only fixed commission construction in
+[the commission contract](dpos-commission.md). It does not broaden the retained
+I5 permit or qualify a nonzero-commission native network. Current codecs require
+fresh current-format test state; retained I5 stores and artifacts remain evidence.
 
 The maintained claim relation and Q4096 arithmetic live in `cec-nam::dpos` and
 the funded state machine in `cec-ledger::staking`. The historical experiment

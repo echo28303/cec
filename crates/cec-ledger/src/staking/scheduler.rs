@@ -82,6 +82,13 @@ pub(super) struct BlockRecord {
     pub evidence_hash: Id,
     pub reward_atoms: u64,
     pub fee_atoms: u64,
+    pub quote_backing: Units,
+    pub quote_supply: Units,
+    pub reserve_before: Units,
+    pub commission: Units,
+    pub minted: Units,
+    pub cost: Units,
+    pub rate_carry: u32,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEffects {
@@ -263,6 +270,13 @@ impl State {
                 evidence_hash,
                 reward_atoms: 0,
                 fee_atoms: 0,
+                quote_backing: Units::ZERO,
+                quote_supply: Units::ZERO,
+                reserve_before: Units::ZERO,
+                commission: Units::ZERO,
+                minted: Units::ZERO,
+                cost: Units::ZERO,
+                rate_carry: 0,
             },
         );
         let mut exits = Vec::new();
@@ -331,12 +345,29 @@ impl State {
         let mut next = self.clone();
         let begun = next.in_progress.take().ok_or(Reject::Context)?;
         let height = next.height;
+        let reward = Units::from_atoms(reward_atoms)?.checked_add(Units::from_atoms(fee_atoms)?)?;
+        let accrual = rewards::accrue(
+            next.pool,
+            next.commission.reserve,
+            reward,
+            next.commission_rate(),
+            next.commission.rate_carry,
+        )?;
         let record = next.blocks.get_mut(&height).ok_or(Reject::State)?;
         record.reward_atoms = reward_atoms;
         record.fee_atoms = fee_atoms;
-        // A nonempty retained operator makes every valid allocated reward representable.
-        let reward = Units::from_atoms(reward_atoms)?.checked_add(Units::from_atoms(fee_atoms)?)?;
-        next.pool = Pool::new(next.pool.backing.checked_add(reward)?, next.pool.supply)?;
+        record.quote_backing = next.pool.backing;
+        record.quote_supply = next.pool.supply;
+        record.reserve_before = next.commission.reserve;
+        record.commission = accrual.commission;
+        record.minted = accrual.minted;
+        record.cost = accrual.cost;
+        record.rate_carry = accrual.rate_carry;
+        next.pool = accrual.pool;
+        next.operator = next.operator.checked_add(accrual.minted)?;
+        next.commission.minted = next.commission.minted.checked_add(accrual.minted)?;
+        next.commission.reserve = accrual.reserve;
+        next.commission.rate_carry = accrual.rate_carry;
         next.funded_rewards = next
             .funded_rewards
             .checked_add(u128::from(reward.get()))

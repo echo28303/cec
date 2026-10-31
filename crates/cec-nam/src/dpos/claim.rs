@@ -30,6 +30,8 @@ pub enum Class {
     Mature = 5,
     Resolved = 6,
     Reserved = 7,
+    /// Owned commission asset quanta, still bonded; no exit/clearance is selected.
+    BondedReserve = 8,
 }
 impl Class {
     pub fn is_shares(self) -> bool {
@@ -154,6 +156,7 @@ impl Metadata {
                 5 => Class::Mature,
                 6 => Class::Resolved,
                 7 => Class::Reserved,
+                8 => Class::BondedReserve,
                 _ => return Err(Reject::Encoding),
             },
             units: Units::decode(&b[40..48])?,
@@ -239,6 +242,8 @@ pub enum Action {
     Settle = 7,
     RequestExit = 8,
     RealizeExit = 9,
+    /// Owner association checked after this block's funded rewards by the common reducer.
+    AdoptCommission = 10,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Statement {
@@ -279,7 +284,7 @@ impl Statement {
         }
         let shape = (self.inputs.len(), self.outputs.len());
         let valid = match self.action {
-            Action::Adopt => shape == (0, 1),
+            Action::Adopt | Action::AdoptCommission => shape == (0, 1),
             Action::Split => shape == (1, 2),
             Action::AttachSelectedHistory | Action::RequestExit => {
                 matches!(shape, (1, 1) | (1, 2))
@@ -303,7 +308,7 @@ impl Statement {
             vec![Fp::from(self.action as u64), Fp::from(self.payout_atoms)],
         ]
         .concat();
-        if self.action == Action::Adopt {
+        if matches!(self.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement == [0; 32]
                 || self.genesis_owner.is_zero()
                 || !self.root.is_zero()
@@ -392,6 +397,7 @@ impl Statement {
         }
         let action = match b[102] {
             1 => Action::Adopt,
+            10 => Action::AdoptCommission,
             2 => Action::Split,
             3 => Action::AttachSelectedHistory,
             4 => Action::Exit,
@@ -402,7 +408,7 @@ impl Statement {
             9 => Action::RealizeExit,
             _ => return Err(Reject::Encoding),
         };
-        let ni = if action == Action::Adopt {
+        let ni = if matches!(action, Action::Adopt | Action::AdoptCommission) {
             0
         } else if action == Action::Merge {
             2
@@ -643,6 +649,30 @@ impl Witness {
             statement,
         })
     }
+    /// Post-reward projection; only the common finalized reducer grants economic adoption.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commission_adoption(
+        binding: Id,
+        checkpoint: Id,
+        entitlement: Id,
+        secret: Fp,
+        metadata: Metadata,
+        nam_context: Id,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        let mut witness = Self::adoption(
+            binding,
+            checkpoint,
+            entitlement,
+            secret,
+            metadata,
+            nam_context,
+            native_root,
+        )?;
+        witness.statement.action = Action::AdoptCommission;
+        witness.statement.fields()?;
+        Ok(witness)
+    }
     /// Supply actual retained claims and paths. Economic outputs and the claim-state
     /// anchor remain subject to independent live ledger checks after proof verification.
     #[allow(clippy::too_many_arguments)]
@@ -662,7 +692,7 @@ impl Witness {
         if inputs.is_empty()
             || inputs.len() > 2
             || memberships.len() != inputs.len()
-            || action == Action::Adopt
+            || matches!(action, Action::Adopt | Action::AdoptCommission)
         {
             return Err(Reject::Encoding);
         }
@@ -810,7 +840,9 @@ impl Witness {
                 return Err(Reject::Authorization);
             }
         }
-        if statement.action == Action::Adopt && statement.genesis_owner != owner {
+        if matches!(statement.action, Action::Adopt | Action::AdoptCommission)
+            && statement.genesis_owner != owner
+        {
             return Err(Reject::Authorization);
         }
         match &payout {

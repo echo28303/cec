@@ -385,6 +385,17 @@ fn dpos_fixture(
     cec_nam::registry::AllocationState,
     gp::OwnerArtifacts,
 ) {
+    dpos_fixture_mode(writer_key, false)
+}
+fn dpos_fixture_mode(
+    writer_key: Id,
+    commissioned: bool,
+) -> (
+    Fixture,
+    gp::Plan,
+    cec_nam::registry::AllocationState,
+    gp::OwnerArtifacts,
+) {
     let artifacts = Arc::new(Artifacts::derive().unwrap());
     let prover = Prover::new(artifacts.clone()).unwrap();
     let policy = ResourcePolicy {
@@ -476,7 +487,10 @@ fn dpos_fixture(
         .registration_context(&state, artifacts.identity(), policy.id().unwrap())
         .unwrap();
     let mut pool_ids = vec![];
-    for (admin_seed, consensus_seed, financial_secret) in [(61, 71, 77), (62, 72, 44)] {
+    for (admin_seed, consensus_seed, financial_secret) in [(61, 71, 77), (62, 72, 44)]
+        .into_iter()
+        .take(if commissioned { 1 } else { 2 })
+    {
         let admin = SigningKey::from_bytes(&[admin_seed; 32]);
         let consensus = SigningKey::from_bytes(&[consensus_seed; 32]);
         let registration = gp::Registration {
@@ -511,18 +525,26 @@ fn dpos_fixture(
         .instruction_context(&state, artifacts.identity(), policy.id().unwrap())
         .unwrap();
     let owner_artifacts = gp::OwnerArtifacts::derive().unwrap();
-    let mut final_legs = vec![
-        gp::Leg {
+    let mut final_legs = if commissioned {
+        vec![gp::Leg {
             pool: pool_ids[0],
-            amount: t,
+            amount: 3,
             role: Role::SelfBond,
-        },
-        gp::Leg {
-            pool: pool_ids[1],
-            amount: 2 * t,
-            role: Role::Delegation,
-        },
-    ];
+        }]
+    } else {
+        vec![
+            gp::Leg {
+                pool: pool_ids[0],
+                amount: t,
+                role: Role::SelfBond,
+            },
+            gp::Leg {
+                pool: pool_ids[1],
+                amount: 2 * t,
+                role: Role::Delegation,
+            },
+        ]
+    };
     final_legs.sort_by_key(|leg| leg.pool);
     for (ordinal, revision, secret, legs) in [
         (
@@ -541,9 +563,13 @@ fn dpos_fixture(
             1,
             44,
             vec![gp::Leg {
-                pool: pool_ids[1],
-                amount: t,
-                role: Role::SelfBond,
+                pool: pool_ids[if commissioned { 0 } else { 1 }],
+                amount: if commissioned { 1 } else { t },
+                role: if commissioned {
+                    Role::Delegation
+                } else {
+                    Role::SelfBond
+                },
             }],
         ),
     ] {
@@ -578,7 +604,20 @@ fn dpos_fixture(
     )
     .unwrap();
     (
-        Fixture::complete(writer_key, artifacts, prover, bytes, policy),
+        {
+            let mut f = Fixture::complete(writer_key, artifacts, prover, bytes, policy);
+            if commissioned {
+                let consensus = f.genesis.partition().pools()[0].registration.consensus;
+                let mut descriptor: serde_json::Value =
+                    serde_json::from_slice(&f.descriptor).unwrap();
+                descriptor["schema_version"] = json!("cec-network-dpos-s05-p1-core-v1");
+                descriptor["roster"] = json!([{"cec_public_key_hex":hex::encode(writer_key),"comet_public_key_hex":hex::encode(consensus),"transport_peer_id":Keypair::ed25519_from_bytes([21;32]).unwrap().public().to_peer_id().to_string()}]);
+                descriptor["staking"] = json!({"initial_height":1,"protocol_minimum":1,"trust_seconds":5,"evidence_seconds":6,"unbonding_seconds":7,"local_profile_hex":hex::encode(cec_ledger::staking::commission_core_profile())});
+                f.descriptor = cj::encode(&descriptor).unwrap();
+                f.trust.descriptor = cec_ledger::descriptor_digest(&f.descriptor);
+            }
+            f
+        },
         plan,
         state,
         owner_artifacts,
@@ -2273,3 +2312,6 @@ fn genuine_supply_registry_notes_fees_reopen_and_replay() {
     }
     assert_same(&replay, &mut paged);
 }
+
+#[path = "nam/dpos_commission.rs"]
+mod dpos_commission;

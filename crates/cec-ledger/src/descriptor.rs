@@ -2,8 +2,9 @@
 //! authenticated by the caller before this data can select a ledger context.
 use crate::{LedgerError, Result};
 use cec_core::{
+    Id,
     certificate::{Certificate, Roster},
-    cj, Id,
+    cj,
 };
 use cec_nam::{
     fees::{ResourcePolicy, ResourceUsage},
@@ -104,7 +105,8 @@ impl NetworkDescriptor {
             return Err(LedgerError::Descriptor);
         }
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
-        let dpos = v["schema_version"] == "cec-network-dpos-i5-local-v1";
+        let core_commission = v["schema_version"] == "cec-network-dpos-s05-p1-core-v1";
+        let dpos = core_commission || v["schema_version"] == "cec-network-dpos-i5-local-v1";
         let mut names = vec![
             "schema_version",
             "genesis_artifact",
@@ -147,7 +149,12 @@ impl NetworkDescriptor {
             };
             if !genesis.partition().is_dpos()
                 || config.initial_height != 1
-                || config.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+                || config.local_profile
+                    != if core_commission {
+                        crate::staking::commission_core_profile()
+                    } else {
+                        cec_core::pndr_s28_capacity::DposI5Local::identity()
+                    }
             {
                 return Err(LedgerError::Descriptor);
             }

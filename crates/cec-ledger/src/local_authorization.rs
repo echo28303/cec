@@ -1,8 +1,8 @@
 //! Explicit isolated local-network authority. Never part of descriptor bytes,
 //! consensus hashes or public replay state; reconstructed against verified
 //! genesis at each startup. Compilation and caller assertions grant no permit.
-use crate::{descriptor, Ledger, LedgerError, Result};
-use cec_core::{cj, Id};
+use crate::{Ledger, LedgerError, Result, descriptor};
+use cec_core::{Id, cj};
 use serde_json::Value;
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, sync::Arc};
 
@@ -30,7 +30,9 @@ fn endpoint(value: &Value) -> Result<SocketAddr> {
 impl Ledger {
     /// Separate owner-bound I5 local authority. An ordinary NAM permit cannot enter here.
     pub fn authorize_dpos_i5_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
-        if !self.descriptor().dpos_enabled() {
+        if self.descriptor().staking_config().map(|c| c.local_profile)
+            != Some(cec_core::pndr_s28_capacity::DposI5Local::identity())
+        {
             return Err(LedgerError::Descriptor);
         }
         let authorization = LocalPndrAuthorization::verify(
@@ -415,14 +417,16 @@ mod binding_tests {
             assert!(descriptor.network_admission_allowed());
             // Neither the bytes nor an unrelated parser acquire the in-memory permit.
             assert_eq!(descriptor.bytes(), bytes);
-            assert!(!crate::NetworkDescriptor::parse_nam(
-                &bytes,
-                descriptor.nam_genesis(),
-                descriptor.nam_artifacts(),
-                crate::descriptor_digest(&bytes)
-            )
-            .unwrap()
-            .network_admission_allowed());
+            assert!(
+                !crate::NetworkDescriptor::parse_nam(
+                    &bytes,
+                    descriptor.nam_genesis(),
+                    descriptor.nam_artifacts(),
+                    crate::descriptor_digest(&bytes)
+                )
+                .unwrap()
+                .network_admission_allowed()
+            );
             assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
         }
     }

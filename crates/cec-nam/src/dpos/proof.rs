@@ -45,7 +45,7 @@ pub(crate) fn shape_k(inputs: usize, outputs: usize) -> Result<u32> {
 fn statement_shape(s: &Statement) -> Result<(usize, usize)> {
     let shape = (s.inputs.len(), s.outputs.len());
     match (s.action, shape) {
-        (Action::Adopt, (0, 1)) | (Action::Merge, (2, 1)) => Ok(shape),
+        (Action::Adopt | Action::AdoptCommission, (0, 1)) | (Action::Merge, (2, 1)) => Ok(shape),
         (
             Action::Split
             | Action::AttachSelectedHistory

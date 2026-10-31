@@ -1,5 +1,5 @@
 use super::*;
-use cec_nam::dpos::{split_metadata, Action, Artifacts, CheckedClaim, Metadata, Statement};
+use cec_nam::dpos::{Action, Artifacts, CheckedClaim, Metadata, Statement, split_metadata};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClaimEffects {
@@ -129,6 +129,9 @@ impl State {
         Ok((output, atoms))
     }
     pub fn check(&self, s: &Statement) -> Result<()> {
+        self.check_at(s, self.checkpoint())
+    }
+    fn check_at(&self, s: &Statement, checkpoint: Id) -> Result<()> {
         s.encode()?;
         if s.nam_context != self.genesis.context().identity()
             || s.binding != self.binding
@@ -136,22 +139,31 @@ impl State {
         {
             return Err(Reject::Context);
         }
-        if (s.action == Action::Adopt && self.consumed.contains(&s.entitlement))
+        if (matches!(s.action, Action::Adopt | Action::AdoptCommission)
+            && self.consumed.contains(&s.entitlement))
             || s.nullifiers.iter().any(|n| self.spent.contains(&n.bytes()))
         {
             return Err(Reject::Conflict);
         }
-        if s.checkpoint != self.checkpoint() {
+        if s.checkpoint != checkpoint {
             return Err(Reject::Context);
         }
         let outputs = s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
-        if s.action == Action::Adopt {
+        if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.consumed.contains(&s.entitlement) {
                 return Err(Reject::Conflict);
             }
-            if self.entitlement(s.entitlement)?.owner != s.genesis_owner
-                || outputs != vec![self.initial_metadata(s.entitlement)?]
+            let (owner, metadata) = if s.action == Action::Adopt
+                && let Ok(e) = self.entitlement(s.entitlement)
             {
+                (e.owner, self.initial_metadata(s.entitlement)?)
+            } else {
+                (
+                    self.financial_owner(),
+                    self.pending_credit(s.entitlement)?.metadata,
+                )
+            };
+            if owner != s.genesis_owner || outputs != vec![metadata] {
                 return Err(Reject::Context);
             }
         } else {
@@ -198,8 +210,12 @@ impl State {
         if s.payout_atoms > 0 && Units::from_atoms(s.payout_atoms)? > self.held {
             return Err(Reject::Bounds);
         }
-        let freed = if s.action == Action::Adopt {
-            8
+        let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+            if self.entitlement(s.entitlement).is_ok() {
+                8
+            } else {
+                self.commission_claim_budget(s.entitlement)?
+            }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
         };
@@ -220,14 +236,35 @@ impl State {
     /// Opaque proof verification is mandatory before this transactional state update.
     /// The caller appends the returned native commitment in its SAME prepared clone.
     pub fn apply_checked(&mut self, checked: &CheckedClaim) -> Result<ClaimEffects> {
+        if checked.statement().action == Action::AdoptCommission {
+            return Err(Reject::Authorization);
+        }
+        self.apply_checked_at(checked, self.checkpoint())
+    }
+    /// Deferred association, after exact finalized funding, in the same common transition.
+    pub(crate) fn apply_commission_after_reward(
+        &mut self,
+        checked: &CheckedClaim,
+        checkpoint: Id,
+    ) -> Result<ClaimEffects> {
+        if self.in_progress.is_some() || checked.statement().action != Action::AdoptCommission {
+            return Err(Reject::Authorization);
+        }
+        self.apply_checked_at(checked, checkpoint)
+    }
+    fn apply_checked_at(&mut self, checked: &CheckedClaim, checkpoint: Id) -> Result<ClaimEffects> {
         let s = checked.statement();
         if checked.profile() != Artifacts::profile() {
             return Err(Reject::Context);
         }
-        self.check(s)?;
+        self.check_at(s, checkpoint)?;
         let mut next = self.clone();
-        let freed = if s.action == Action::Adopt {
-            8
+        let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+            if self.entitlement(s.entitlement).is_ok() {
+                8
+            } else {
+                self.commission_claim_budget(s.entitlement)?
+            }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
         };
@@ -238,7 +275,10 @@ impl State {
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
         next.commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
-        if s.action == Action::Adopt {
+        if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+            if self.entitlement(s.entitlement).is_err() {
+                next.materialize_credit(s.entitlement, s.action == Action::AdoptCommission)?;
+            }
             next.consumed.insert(s.entitlement);
         } else {
             next.spent.extend(s.nullifiers.iter().map(|n| n.bytes()));

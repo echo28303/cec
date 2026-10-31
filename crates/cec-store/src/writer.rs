@@ -1385,7 +1385,7 @@ impl State {
                         "meta",
                         b"schema",
                         if self.ledger.staking().is_some() {
-                            b"CEC-STORE-DPOS-I5-1".as_slice()
+                            b"CEC-STORE-DPOS-2".as_slice()
                         } else {
                             b"CEC-STORE-NAM-4".as_slice()
                         },

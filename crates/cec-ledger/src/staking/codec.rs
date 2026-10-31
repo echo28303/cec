@@ -1,6 +1,6 @@
 use super::*;
 use scheduler::{BlockRecord, ExitResult, ObservedEvidence, Request, Scheduled};
-const MAGIC: &[u8; 8] = b"CECSTK\x01\x00";
+const MAGIC: &[u8; 8] = b"CECSTK\x02\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) fn config_bytes(c: Config) -> Vec<u8> {
     let mut b = Vec::new();
@@ -66,6 +66,28 @@ impl State {
         }
         b.extend(self.paid_native.to_le_bytes());
         b.extend(self.funded_rewards.to_le_bytes());
+        for u in [
+            self.commission.minted,
+            self.commission.reserve,
+            self.commission.claimed_units,
+            self.commission.claimed_reserve,
+        ] {
+            b.extend(u.encode());
+        }
+        b.extend(self.commission.rate_carry.to_le_bytes());
+        count(&mut b, self.commission.credits.len())?;
+        for (id, c) in &self.commission.credits {
+            b.extend(id);
+            b.push(match c.kind {
+                CommissionKind::Shares => 1,
+                CommissionKind::Reserve => 2,
+            });
+            u64b(&mut b, c.from_height);
+            u64b(&mut b, c.through_height);
+            u64b(&mut b, c.applied_height);
+            b.push(u8::from(c.after_reward));
+            bytes(&mut b, &c.metadata.encode()?)?;
+        }
         count(&mut b, self.commitments.len())?;
         for c in &self.commitments {
             b.extend(c.bytes());
@@ -106,6 +128,17 @@ impl State {
             b.extend(r.evidence_hash);
             u64b(&mut b, r.reward_atoms);
             u64b(&mut b, r.fee_atoms);
+            for u in [
+                r.quote_backing,
+                r.quote_supply,
+                r.reserve_before,
+                r.commission,
+                r.minted,
+                r.cost,
+            ] {
+                b.extend(u.encode());
+            }
+            b.extend(r.rate_carry.to_le_bytes());
         }
         power(&mut b, self.current);
         count(&mut b, self.schedules.len())?;
@@ -176,6 +209,32 @@ impl State {
         s.held = r.units()?;
         s.paid_native = r.u128()?;
         s.funded_rewards = r.u128()?;
+        s.commission.minted = r.units()?;
+        s.commission.reserve = r.units()?;
+        s.commission.claimed_units = r.units()?;
+        s.commission.claimed_reserve = r.units()?;
+        s.commission.rate_carry = r.u32()?;
+        let n = r.count(MAX_CLAIMS)?;
+        for _ in 0..n {
+            let identity = r.id()?;
+            let kind = match r.take(1)?[0] {
+                1 => CommissionKind::Shares,
+                2 => CommissionKind::Reserve,
+                _ => return Err(Reject::Encoding),
+            };
+            let credit = CommissionCredit {
+                identity,
+                kind,
+                from_height: r.u64()?,
+                through_height: r.u64()?,
+                applied_height: r.u64()?,
+                after_reward: r.boolean()?,
+                metadata: r.metadata()?,
+            };
+            if s.commission.credits.insert(identity, credit).is_some() {
+                return Err(Reject::Encoding);
+            }
+        }
         let n = r.count(MAX_CLAIMS)?;
         s.commitments = Vec::with_capacity(n);
         for _ in 0..n {
@@ -236,6 +295,13 @@ impl State {
                 evidence_hash: r.id()?,
                 reward_atoms: r.u64()?,
                 fee_atoms: r.u64()?,
+                quote_backing: r.units()?,
+                quote_supply: r.units()?,
+                reserve_before: r.units()?,
+                commission: r.units()?,
+                minted: r.units()?,
+                cost: r.units()?,
+                rate_carry: r.u32()?,
             };
             if s.blocks.insert(h, v).is_some() {
                 return Err(Reject::Encoding);
@@ -322,6 +388,10 @@ impl State {
         }
         let mut time = (0, 0);
         let mut funded = 0_u128;
+        let mut pool = Pool::new(self.initial_assets, self.initial_assets)?;
+        let mut reserve = Units::ZERO;
+        let mut rate_carry = 0;
+        let mut minted = Units::ZERO;
         for (index, (h, b)) in self.blocks.iter().enumerate() {
             if *h != self.config.initial_height + index as u64
                 || b.nanos >= 1_000_000_000
@@ -332,6 +402,54 @@ impl State {
                 return Err(Reject::State);
             }
             time = (b.seconds, b.nanos);
+            // Replay the actual economic order: E exits, owner materialization, net and commission.
+            for r in self
+                .requests
+                .values()
+                .filter_map(|r| r.result.as_ref())
+                .filter(|r| r.effective_height == *h)
+            {
+                if pool.backing != r.quote_backing || pool.supply != r.quote_supply {
+                    return Err(Reject::State);
+                }
+                pool = pool.exit(r.requested_units)?.0;
+            }
+            for c in self.commission.credits.values().filter(|c| {
+                c.applied_height == *h && !c.after_reward && c.kind == CommissionKind::Reserve
+            }) {
+                if reserve != c.metadata.units {
+                    return Err(Reject::State);
+                }
+                reserve = reserve.checked_sub(c.metadata.units)?;
+            }
+            if pool.backing != b.quote_backing
+                || pool.supply != b.quote_supply
+                || reserve != b.reserve_before
+            {
+                return Err(Reject::State);
+            }
+            let gross =
+                Units::from_atoms(b.reward_atoms)?.checked_add(Units::from_atoms(b.fee_atoms)?)?;
+            let a = rewards::accrue(pool, reserve, gross, self.commission_rate(), rate_carry)?;
+            if a.commission != b.commission
+                || a.minted != b.minted
+                || a.cost != b.cost
+                || a.rate_carry != b.rate_carry
+            {
+                return Err(Reject::State);
+            }
+            pool = a.pool;
+            reserve = a.reserve;
+            rate_carry = a.rate_carry;
+            minted = minted.checked_add(a.minted)?;
+            for c in self.commission.credits.values().filter(|c| {
+                c.applied_height == *h && c.after_reward && c.kind == CommissionKind::Reserve
+            }) {
+                if reserve != c.metadata.units {
+                    return Err(Reject::State);
+                }
+                reserve = reserve.checked_sub(c.metadata.units)?;
+            }
             let reward = u128::from(Units::from_atoms(b.reward_atoms)?.get());
             let fees = u128::from(Units::from_atoms(b.fee_atoms)?.get());
             funded = funded
@@ -339,7 +457,13 @@ impl State {
                 .and_then(|v| v.checked_add(fees))
                 .ok_or(Reject::Bounds)?;
         }
-        if time != (self.seconds, self.nanos) || funded != self.funded_rewards {
+        if pool != self.pool
+            || reserve != self.commission.reserve
+            || rate_carry != self.commission.rate_carry
+            || minted != self.commission.minted
+            || time != (self.seconds, self.nanos)
+            || funded != self.funded_rewards
+        {
             return Err(Reject::State);
         }
         let valid_power = |p: Power| {
@@ -454,6 +578,7 @@ impl State {
             != Units::from_atoms(
                 u64::try_from(genesis_pool.self_bond).map_err(|_| Reject::Bounds)?,
             )?
+            .checked_add(self.commission.minted)?
             || self.delegation.checked_add(exited)?
                 != Units::from_atoms(
                     u64::try_from(genesis_pool.delegation).map_err(|_| Reject::Bounds)?,
@@ -462,6 +587,8 @@ impl State {
             return Err(Reject::State);
         }
         if results
+            .checked_add(u128::from(self.commission.claimed_reserve.get()))
+            .ok_or(Reject::Bounds)?
             != u128::from(self.held.get())
                 .checked_add(self.paid_native)
                 .ok_or(Reject::Bounds)?
@@ -469,7 +596,9 @@ impl State {
             return Err(Reject::State);
         }
         for id in &self.consumed {
-            self.entitlement(*id)?;
+            if !self.commission.credits.contains_key(id) {
+                self.entitlement(*id)?;
+            }
         }
         let mut seen = BTreeSet::new();
         for e in &self.evidence {

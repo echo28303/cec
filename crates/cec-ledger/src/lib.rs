@@ -30,7 +30,12 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
     payment.nam_candidate().and_then(|c| match c.body.kind {
         Kind::DposClaim { ref statement } => cec_nam::dpos::Statement::decode(statement)
             .ok()
-            .filter(|s| s.action == cec_nam::dpos::Action::Adopt)
+            .filter(|s| {
+                matches!(
+                    s.action,
+                    cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::AdoptCommission
+                )
+            })
             .map(|s| AuthorityClaim::Entitlement {
                 identity: s.entitlement,
             }),
