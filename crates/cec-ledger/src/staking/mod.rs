@@ -20,7 +20,8 @@ pub use codec::MAX_STATE_BYTES;
 pub use registry::{AuthoritySnapshot, Power};
 pub use rewards::{CommissionCredit, CommissionKind, commission_core_profile};
 pub use scheduler::{
-    BlockEffects, EvidenceAssessment, EvidenceStatus, ExitResult, ObservedEvidence,
+    BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitResult, ObservedEvidence,
+    PoolAccrual as PoolFunding,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +43,9 @@ pub struct Config {
     pub local_profile: Id,
 }
 impl Config {
+    pub fn reward_only(self) -> bool {
+        self.local_profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
+    }
     pub(crate) fn validate(self) -> Result<()> {
         if self.initial_height == 0
             || self
@@ -50,7 +54,8 @@ impl Config {
                 .is_none()
             || self.protocol_minimum == 0
             || (self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
-                && self.local_profile != commission_core_profile())
+                && self.local_profile != commission_core_profile()
+                && self.local_profile != cec_core::pndr_s28_capacity::DposP3Local::identity())
             || self.trust_seconds == 0
             || u128::from(self.trust_seconds) * 6 != u128::from(self.evidence_seconds) * 5
             || u128::from(self.trust_seconds) * 7 != u128::from(self.unbonding_seconds) * 5
@@ -138,7 +143,11 @@ impl State {
                 .checked_mul(8)
                 .and_then(|n| n.checked_add(pools.len() * 16))
                 .is_none_or(|n| n > MAX_CLAIMS)
-            || (config.local_profile != commission_core_profile() && pools.len() != 1)
+            || (config.reward_only()
+                && pools.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS)
+            || (!config.reward_only()
+                && config.local_profile != commission_core_profile()
+                && pools.len() != 1)
         {
             return Err(Reject::Bounds);
         }
@@ -154,7 +163,8 @@ impl State {
         let mut accounts = BTreeMap::new();
         for p in pools {
             let r = &p.registration;
-            if (config.local_profile != commission_core_profile()
+            if (!config.reward_only()
+                && config.local_profile != commission_core_profile()
                 && (r.commission != 0 || r.initial_commission != 0 || r.maximum_commission != 0))
                 || r.retired
                 || r.sequence != 0
@@ -377,6 +387,26 @@ impl State {
         }
         d
     }
+    fn validate_fixed_members(&self, powers: &[Power]) -> Result<()> {
+        registry::validate(powers)?;
+        let pools = self.genesis.partition().pools();
+        if powers.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+            || pools.len() != powers.len()
+            || powers.iter().any(|power| {
+                !pools.iter().any(|p| {
+                    p.registration.pool == power.pool
+                        && p.registration.consensus == power.consensus
+                        && p.selected
+                        && p.power > 0
+                        && !p.registration.paused
+                        && !p.registration.retired
+                })
+            })
+        {
+            return Err(Reject::Authorization);
+        }
+        Ok(())
+    }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
         if self.commitments.len() + self.reserved_slots as usize > MAX_CLAIMS
@@ -385,6 +415,31 @@ impl State {
             || self.evidence.len() > MAX_CLAIMS
         {
             return Err(Reject::State);
+        }
+        if self.config.reward_only() {
+            if !self.commitments.is_empty()
+                || !self.spent.is_empty()
+                || !self.consumed.is_empty()
+                || !self.requests.is_empty()
+                || !self.evidence.is_empty()
+                || self.blocks.values().any(|b| b.fee_atoms != 0)
+                || self
+                    .pools
+                    .values()
+                    .any(|p| !p.commission.credits.is_empty())
+            {
+                return Err(Reject::Authorization);
+            }
+            self.validate_fixed_members(&self.current)?;
+            for powers in self.history.values() {
+                self.validate_fixed_members(powers)?;
+            }
+            for scheduled in self.schedules.values() {
+                self.validate_fixed_members(&scheduled.powers)?;
+                if !scheduled.requests.is_empty() {
+                    return Err(Reject::Authorization);
+                }
+            }
         }
         let mut total = 0u128;
         for (id, p) in &self.pools {

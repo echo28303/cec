@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -200,7 +201,7 @@ func dynamicNativeFixture(t *testing.T) (string, string, string, nativePrefix, *
 	for i := 0; i < 4; i++ {
 		key := ed25519.GenPrivKeyFromSecret([]byte(fmt.Sprintf("CEC PUBLIC DYNAMIC TEST KEY %d", i)))
 		keys[string(key.PubKey().Address())] = key
-		genesis.Validators = append(genesis.Validators, types.GenesisValidator{PubKey: key.PubKey(), Address: key.PubKey().Address(), Power: 10})
+		genesis.Validators = append(genesis.Validators, types.GenesisValidator{PubKey: key.PubKey(), Address: key.PubKey().Address(), Power: int64(40 - i*10)})
 	}
 	raw, err := cmtjson.Marshal(genesis)
 	if err != nil {
@@ -211,7 +212,7 @@ func dynamicNativeFixture(t *testing.T) (string, string, string, nativePrefix, *
 		t.Fatal(err)
 	}
 	powers := powersFor(genesis, old)
-	powers[0] = 31
+	powers[2] += 31
 	changed, err := setForPowers(genesis, powers)
 	if err != nil {
 		t.Fatal(err)
@@ -381,15 +382,25 @@ func TestFinalizedBlockInspectionAuthenticatesCompleteEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/block" || r.URL.RawQuery != "height=2" {
-			t.Error("wrong exact RPC request")
+		if r.URL.Path != "/block" {
+			t.Error("wrong exact RPC path")
 		}
-		w.Write(encoded)
+		if r.URL.RawQuery == "height=1" {
+			previous, err := os.ReadFile(filepath.Join(directory, "block-1.json"))
+			if err != nil {
+				t.Error(err)
+			}
+			w.Write(previous)
+		} else if r.URL.RawQuery == "height=2" {
+			w.Write(encoded)
+		} else {
+			t.Error("wrong exact RPC height")
+		}
 	}))
 	defer server.Close()
 	genesisRaw, _ := os.ReadFile(genesisFile)
 	genesis, _, _ := loadGenesis(genesisRaw)
-	authority, _ := json.Marshal(map[string]interface{}{"current_powers": powersFor(genesis, old), "next_powers": powersFor(genesis, changed), "app_hash_hex": hex.EncodeToString(block.AppHash)})
+	authority, _ := json.Marshal(map[string]interface{}{"current_powers": powersFor(genesis, old), "next_powers": powersFor(genesis, changed), "last_commit_powers": powersFor(genesis, old), "app_hash_hex": hex.EncodeToString(block.AppHash)})
 	var output bytes.Buffer
 	hash := hex.EncodeToString(block.Hash())
 	if err = inspectFinalizedBlock(genesisFile, sha, server.URL, hash, 2, block.Time.Unix(), block.Time.Nanosecond(), bytes.NewReader(authority), &output); err != nil {
@@ -412,5 +423,117 @@ func TestFinalizedBlockInspectionAuthenticatesCompleteEvidence(t *testing.T) {
 		if inspectFinalizedBlock(genesisFile, sha, bad.rpc, bad.hash, 2, bad.seconds, block.Time.Nanosecond(), bytes.NewReader(authority), io.Discard) == nil {
 			t.Fatal("unbound native inspection accepted")
 		}
+	}
+}
+
+// Genuine signatures cover a complete unequal fixed-key cohort through H+2
+// activation and H+3 prior-commit interpretation; this is not a native run.
+func TestP3FinalizedFullAuthorityAndLastCommit(t *testing.T) {
+	genesisFile, sha, directory, _, _, old, changed := dynamicNativeFixture(t)
+	raw, _ := os.ReadFile(genesisFile)
+	genesis, _, err := loadGenesis(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/block" {
+			http.Error(w, "path", 400)
+			return
+		}
+		h, err := strconv.ParseInt(r.URL.Query().Get("height"), 10, 64)
+		if err != nil || h < 1 || h > 4 {
+			http.Error(w, "height", 400)
+			return
+		}
+		data, err := os.ReadFile(filepath.Join(directory, fmt.Sprintf("block-%d.json", h)))
+		if err != nil {
+			http.Error(w, "missing", 404)
+			return
+		}
+		w.Write(data)
+	}))
+	defer server.Close()
+	for height := int64(1); height <= 4; height++ {
+		blockRaw, _ := os.ReadFile(filepath.Join(directory, fmt.Sprintf("block-%d.json", height)))
+		var result rpctypes.ResultBlock
+		if err := decodeResult(blockRaw, &result); err != nil {
+			t.Fatal(err)
+		}
+		current, next, last := old, old, old
+		if height >= 2 {
+			next = changed
+		}
+		if height >= 3 {
+			current = changed
+		}
+		if height >= 4 {
+			last = changed
+		}
+		lastPowers := powersFor(genesis, last)
+		if height == 1 {
+			lastPowers = []uint64{}
+		}
+		authority := map[string]interface{}{"current_powers": powersFor(genesis, current), "next_powers": powersFor(genesis, next), "last_commit_powers": lastPowers, "app_hash_hex": hex.EncodeToString(result.Block.AppHash)}
+		inspect := func(value map[string]interface{}) error {
+			encoded, _ := json.Marshal(value)
+			return inspectFinalizedBlock(genesisFile, sha, server.URL, hex.EncodeToString(result.Block.Hash()), height, result.Block.Time.Unix(), result.Block.Time.Nanosecond(), bytes.NewReader(encoded), io.Discard)
+		}
+		if err := inspect(authority); err != nil {
+			t.Fatalf("height %d: %v", height, err)
+		}
+		for _, field := range []string{"current_powers", "next_powers", "last_commit_powers"} {
+			original := authority[field].([]uint64)
+			if len(original) == 0 {
+				continue
+			}
+			mutated := append([]uint64(nil), original...)
+			mutated[2]++ // A non-first key must never be ignored.
+			authority[field] = mutated
+			if inspect(authority) == nil {
+				t.Fatalf("height %d accepted altered %s", height, field)
+			}
+			authority[field] = original
+		}
+	}
+}
+
+func TestP3NativeVectorBoundsAndCanonicalKeyMapping(t *testing.T) {
+	genesisFile, _, directory, _, exported, _, changed := dynamicNativeFixture(t)
+	raw, _ := os.ReadFile(genesisFile)
+	genesis, _, err := loadGenesis(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	powers := powersFor(genesis, changed)
+	for _, invalid := range [][]uint64{nil, powers[:3], append(append([]uint64{}, powers...), 1), {0, 1, 1, 1}, {uint64(types.MaxTotalVotingPower), 1, 1, 1}} {
+		if _, err := setForPowers(genesis, invalid); err == nil {
+			t.Fatal("invalid vector accepted")
+		}
+	}
+	limit := []uint64{uint64(types.MaxTotalVotingPower) - 3, 1, 1, 1}
+	if _, err := setForPowers(genesis, limit); err != nil {
+		t.Fatal("exact total limit:", err)
+	}
+	expectedHash := append([]byte(nil), changed.Hash()...)
+	exported.Validators = append([]*types.Validator(nil), exported.Validators...)
+	// RPC array order is presentation data. Full key identity, not array index,
+	// binds each power; CometBFT reconstructs its own canonical voting order.
+	for i, j := 0, len(exported.Validators)-1; i < j; i, j = i+1, j-1 {
+		exported.Validators[i], exported.Validators[j] = exported.Validators[j], exported.Validators[i]
+	}
+	write := func() {
+		data, _ := cmtjson.Marshal(exported)
+		if err := os.WriteFile(filepath.Join(directory, "validators-3.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	if _, _, err := loadNextValidators(directory, 3, genesis, expectedHash); err != nil {
+		t.Fatal("key-authenticated RPC order:", err)
+	}
+	exported.Validators[2] = exported.Validators[1]
+	write()
+	if _, _, err := loadNextValidators(directory, 3, genesis, expectedHash); err == nil {
+		t.Fatal("duplicate non-first validator accepted")
 	}
 }

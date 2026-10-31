@@ -1,0 +1,278 @@
+//! Fixed-member admission tests reuse the genuine authenticated partition fixture.
+use super::*;
+use cec_core::pndr_s28_capacity::{DposI5Local, DposP3Local};
+use serde_json::{Value, json};
+
+fn fixture_p3() -> &'static Fixture {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| build_fixture_count(100_000, false, 4))
+}
+fn descriptor_value(f: &Fixture) -> Value {
+    let roster = f.state.genesis.partition().pools().iter().enumerate().map(|(i, p)| {
+        json!({
+            "cec_public_key_hex": hex::encode(SigningKey::from_bytes(&[100+i as u8;32]).verifying_key().to_bytes()),
+            "comet_public_key_hex": hex::encode(p.registration.consensus),
+            "transport_peer_id": libp2p_identity::Keypair::generate_ed25519().public().to_peer_id().to_string()
+        })
+    }).collect::<Vec<_>>();
+    let c = f.state.config;
+    json!({"schema_version":"cec-network-dpos-s05-p3-local-v1",
+        "genesis_artifact":hex::encode(f.trust.artifact),"profile_id":hex::encode(f.trust.proof),"roster":roster,
+        "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":2*1024*1024,"max_checkpoint_bytes":8*1024*1024,"max_checkpoint_transactions":64},
+        "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":resource_policy().max_public_bytes,"max_work":resource_policy().max_work.to_string()},
+        "staking":{"initial_height":c.initial_height,"protocol_minimum":c.protocol_minimum,"trust_seconds":c.trust_seconds,"evidence_seconds":c.evidence_seconds,"unbonding_seconds":c.unbonding_seconds,"local_profile_hex":hex::encode(DposP3Local::identity())}})
+}
+fn ledger_p3() -> crate::Ledger {
+    let f = fixture_p3();
+    let bytes = cec_core::cj::encode(&descriptor_value(f)).unwrap();
+    crate::Ledger::initialize_nam(
+        &crate::NativeCrypto::new(),
+        nam_artifacts(),
+        &bytes,
+        f.state.genesis.bytes(),
+        &crate::InitializationTrust {
+            genesis: f.trust,
+            descriptor: crate::descriptor_digest(&bytes),
+        },
+    )
+    .unwrap()
+}
+fn block_context() -> crate::BlockContext {
+    crate::BlockContext {
+        height: 1,
+        engine_hash: Some([71; 32]),
+        time: Some(crate::ConsensusTime {
+            seconds: 100,
+            nanos: 333,
+        }),
+    }
+}
+#[test]
+fn p3_profile_is_distinct_and_requires_all_four_members() {
+    assert_ne!(DposP3Local::identity(), DposI5Local::identity());
+    assert_ne!(DposP3Local::identity(), commission_core_profile());
+    let f = fixture_p3();
+    let original = descriptor_value(f);
+    let parse = |v: &Value| {
+        let bytes = cec_core::cj::encode(v).unwrap();
+        crate::NetworkDescriptor::parse_nam(
+            &bytes,
+            &f.state.genesis,
+            nam_artifacts(),
+            crate::descriptor_digest(&bytes),
+        )
+    };
+    assert!(parse(&original).unwrap().dpos_reward_only());
+    for identity in [DposI5Local::identity(), commission_core_profile()] {
+        let mut wrong = original.clone();
+        wrong["staking"]["local_profile_hex"] = json!(hex::encode(identity));
+        assert!(parse(&wrong).is_err());
+    }
+    let mut wrong = original.clone();
+    wrong["roster"].as_array_mut().unwrap().pop();
+    assert!(parse(&wrong).is_err());
+    let mut wrong = original.clone();
+    wrong["roster"][3] = original["roster"][0].clone();
+    assert!(parse(&wrong).is_err());
+    let mut wrong = original;
+    wrong["roster"][3]["comet_public_key_hex"] = json!(hex::encode([99; 32]));
+    assert!(parse(&wrong).is_err());
+}
+#[test]
+fn p3_empty_native_reward_and_raw_financial_refusal() {
+    let mut ledger = ledger_p3();
+    let crypto = crate::NativeCrypto::new();
+    let before = ledger.state_hash();
+    // Malformed candidate bytes produce the profile refusal before even decoding
+    // framing/proofs or asking the state view for monetary data.
+    let raw = [0xff];
+    assert!(matches!(
+        ledger.descriptor().payment_id(&raw),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    assert!(matches!(
+        ledger.validate_retained_payment(&crypto, &raw),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    assert!(matches!(
+        ledger.validate_entry(&crypto, &raw),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    let entries = vec![raw.to_vec()];
+    assert!(matches!(
+        ledger.prepare_with_context(&crypto, block_context(), &entries),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    {
+        let mut view = crate::state_view::MemoryView { ledger: &ledger };
+        let mut evaluator =
+            crate::state_view::Evaluator::new(&mut view, ledger.descriptor(), ledger.context())
+                .with_block_context(block_context());
+        assert!(matches!(
+            evaluator.evaluate(&crypto, 1, &entries),
+            Err(crate::LedgerError::UnsupportedKind)
+        ));
+        assert!(matches!(
+            evaluator.validate_checkpoint_entry(&crypto, &raw),
+            Err(crate::LedgerError::UnsupportedKind)
+        ));
+    }
+    assert_eq!(ledger.state_hash(), before);
+    let issued = ledger.issued();
+    let tree = ledger.tree_size();
+    let state = ledger.staking().unwrap();
+    let native = crate::NativeBlockInput {
+        current: scheduler::native_powers(state.authority_at(1).unwrap()),
+        next: scheduler::native_powers(state.authority_at(2).unwrap()),
+        evidence_hash: [72; 32],
+        evidence: vec![],
+    };
+    let mut wrong = native.clone();
+    wrong.next[3].power += 1;
+    assert!(
+        ledger
+            .prepare_with_native_context(&crypto, block_context(), &[], &wrong)
+            .is_err()
+    );
+    let prepared = ledger
+        .prepare_with_native_context(&crypto, block_context(), &[], &native)
+        .unwrap();
+    ledger.activate(&prepared).unwrap();
+    assert_eq!(ledger.issued(), issued + 4_000_000);
+    assert_eq!(ledger.tree_size(), tree);
+    assert_eq!(ledger.fees(), 0);
+    let state = ledger.staking().unwrap();
+    assert_eq!(state.current().len(), 4);
+    assert_eq!(state.funded_subsidy_atoms(), 4_000_000);
+    let funding = state.funding_record(1).unwrap();
+    assert_eq!(funding.reward_atoms, 4_000_000);
+    assert_eq!(funding.fee_atoms, 0);
+    assert_eq!(funding.allocations.len(), 4);
+    assert_eq!(
+        funding
+            .allocations
+            .values()
+            .map(|p| p.allocation_atoms)
+            .sum::<u64>(),
+        4_000_000
+    );
+    assert!(state.funding_record(2).is_err());
+    let mut altered = state.clone();
+    altered.current[3].consensus = [99; 32];
+    assert!(altered.validate().is_err());
+    let mut altered = state.clone();
+    altered.current[3].power = 0;
+    assert!(altered.validate().is_err());
+    for p in state.current() {
+        assert!(
+            state
+                .commission_credit(p.pool, CommissionKind::Shares)
+                .is_err()
+        );
+        assert!(
+            state
+                .commission_credit(p.pool, CommissionKind::Reserve)
+                .is_err()
+        );
+    }
+    assert!(
+        State::decode(
+            &state.genesis,
+            &fixture_p3().trust,
+            state.config(),
+            &state.encode().unwrap()
+        )
+        .is_ok()
+    );
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn manifest(ledger: &crate::Ledger) -> Value {
+    let descriptor = ledger.descriptor();
+    let nodes = descriptor.members().iter().enumerate().map(|(i,m)| {
+        let p = descriptor.nam_genesis().partition().pools().iter().find(|p| p.registration.consensus==m.comet_public_key).unwrap();
+        let port=40000+i*5;
+        json!({"cec_public_key_hex":hex::encode(m.cec_public_key),"comet_public_key_hex":hex::encode(m.comet_public_key),"transport_peer_id":m.transport_peer_id.to_string(),"pool_id_hex":hex::encode(p.registration.pool),"operator_public_key_hex":hex::encode(p.registration.operator),"initial_power":u64::try_from(p.power).unwrap(),
+            "engine_node_id":format!("{:040x}",i+1),"api_address":format!("127.0.0.1:{port}"),"abci_address":format!("127.0.0.1:{}",port+1),"engine_rpc":format!("127.0.0.1:{}",port+2),"engine_p2p_address":format!("127.0.0.1:{}",port+3),"transport_address":format!("/ip4/127.0.0.1/tcp/{}",port+4),"engine_config_path":format!("/public-test/p3-{i}.toml"),"engine_config_sha256_hex":hex::encode([4;32])})
+    }).collect::<Vec<_>>();
+    json!({"schema_version":"cec-dpos-s05-p3-local-network-authorization-v1","local_profile_hex":hex::encode(DposP3Local::identity()),"run_id":"11".repeat(16),"network_id_hex":hex::encode(descriptor.network_id()),"config_hash_hex":hex::encode(ledger.context().config),"genesis_hash_hex":hex::encode(ledger.genesis_hash()),"engine_genesis_sha256_hex":hex::encode([3;32]),"proof_profile_id_hex":hex::encode(descriptor.profile_id()),"genesis_artifact_hex":hex::encode(descriptor.nam_genesis().artifact_identity()),"resource_policy_id_hex":hex::encode(descriptor.nam_context().policy),"descriptor_id_hex":hex::encode(crate::descriptor_digest(descriptor.bytes())),"nodes":nodes})
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+fn p3_separate_permit_binds_nonfirst_candidate_and_all_pins() {
+    let mut ledger = ledger_p3();
+    assert!(!ledger.descriptor().network_admission_allowed());
+    let original = manifest(&ledger);
+    for field in [
+        "local_profile_hex",
+        "network_id_hex",
+        "config_hash_hex",
+        "genesis_hash_hex",
+        "engine_genesis_sha256_hex",
+        "proof_profile_id_hex",
+        "genesis_artifact_hex",
+        "resource_policy_id_hex",
+        "descriptor_id_hex",
+    ] {
+        let mut wrong = original.clone();
+        wrong[field] = json!(hex::encode([0; 32]));
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_p3_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
+                .is_err(),
+            "{field}"
+        );
+    }
+    for field in [
+        "pool_id_hex",
+        "operator_public_key_hex",
+        "comet_public_key_hex",
+        "cec_public_key_hex",
+    ] {
+        let mut wrong = original.clone();
+        wrong["nodes"][3][field] = original["nodes"][0][field].clone();
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_p3_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
+                .is_err(),
+            "{field}"
+        );
+    }
+    let mut wrong = original.clone();
+    wrong["nodes"][3]["initial_power"] = json!(0);
+    assert!(
+        ledger
+            .clone()
+            .authorize_dpos_p3_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
+            .is_err()
+    );
+    for schema in [
+        "cec-nam-local-network-authorization-v1",
+        "cec-dpos-i5-local-network-authorization-v1",
+    ] {
+        let mut wrong = original.clone();
+        wrong["schema_version"] = json!(schema);
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_p3_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
+                .is_err()
+        );
+    }
+    let raw = cec_core::cj::encode(&original).unwrap();
+    assert!(ledger.clone().authorize_pndr_local(&raw, [3; 32]).is_err());
+    assert!(
+        ledger
+            .clone()
+            .authorize_dpos_i5_local(&raw, [3; 32])
+            .is_err()
+    );
+    ledger.authorize_dpos_p3_local(&raw, [3; 32]).unwrap();
+    assert!(ledger.descriptor().network_admission_allowed());
+    assert!(matches!(
+        ledger.validate_entry(&crate::NativeCrypto::new(), &[0xff]),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+}

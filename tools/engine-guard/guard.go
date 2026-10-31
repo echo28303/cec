@@ -264,6 +264,17 @@ func (g *guard) GetPubKey() (crypto.PubKey, error) {
 	return ed25519.PubKey(b), nil
 }
 
+// The native index is a presentation position which may change when fixed P3
+// keys are reweighted. It is not part of VoteSignBytes. The adjacent address
+// check authenticates the signing identity; the H/R/S journal still fences
+// conflicting signed bytes. Other profiles retain the original exact index.
+func (g *guard) validVoteIndex(index int32) bool {
+	if g.genesisPopIntent != nil && g.genesisPopResult != nil && g.genesisPopIntent.Schema == "cec-dpos-s05-p3-genesis-pop-v1" {
+		return index >= 0 && index < 4
+	}
+	return g.bound != nil && index == g.bound.ValidatorIndex
+}
+
 func (g *guard) decodeRequest(kind, encoded string) (interface{}, error) {
 	if len(encoded) > 2*maxRequest {
 		return nil, errors.New("native request bound")
@@ -284,7 +295,7 @@ func (g *guard) decodeRequest(kind, encoded string) (interface{}, error) {
 		}
 		canonical, _ := v.Marshal()
 		block, err := types.BlockIDFromProto(&v.BlockID)
-		if err != nil || !bytes.Equal(raw, canonical) || (v.Type != cmtproto.PrevoteType && v.Type != cmtproto.PrecommitType) || v.Height < 1 || v.Round < 0 || v.ValidatorIndex != g.bound.ValidatorIndex || !bytes.Equal(v.ValidatorAddress, ed25519.PubKey(pub).Address()) || len(v.Signature) > 64 || len(v.ExtensionSignature) > 64 || len(v.Extension) > 0 || (!block.IsZero() && !block.IsComplete()) {
+		if err != nil || !bytes.Equal(raw, canonical) || (v.Type != cmtproto.PrevoteType && v.Type != cmtproto.PrecommitType) || v.Height < 1 || v.Round < 0 || !g.validVoteIndex(v.ValidatorIndex) || !bytes.Equal(v.ValidatorAddress, ed25519.PubKey(pub).Address()) || len(v.Signature) > 64 || len(v.ExtensionSignature) > 64 || len(v.Extension) > 0 || (!block.IsZero() && !block.IsComplete()) {
 			return nil, errors.New("native vote context/shape")
 		}
 		return &v, nil

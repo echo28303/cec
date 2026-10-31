@@ -85,8 +85,8 @@ pub(super) struct BlockRecord {
     pub authority: Id,
     pub allocations: BTreeMap<Id, PoolAccrual>,
 }
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct PoolAccrual {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolAccrual {
     pub allocation_atoms: u64,
     pub quote_backing: Units,
     pub quote_supply: Units,
@@ -95,6 +95,14 @@ pub(super) struct PoolAccrual {
     pub minted: Units,
     pub cost: Units,
     pub rate_carry: u32,
+}
+/// Read-only funded accounting from an actual finalized block, in stable pool order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockFunding {
+    pub reward_atoms: u64,
+    pub fee_atoms: u64,
+    pub authority: Id,
+    pub allocations: BTreeMap<Id, PoolAccrual>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEffects {
@@ -106,6 +114,18 @@ pub struct BlockEffects {
     pub fee_atoms: u64,
 }
 impl State {
+    pub fn funding_record(&self, height: u64) -> Result<BlockFunding> {
+        if self.in_progress.is_some() && height == self.height {
+            return Err(Reject::Context);
+        }
+        let block = self.blocks.get(&height).ok_or(Reject::Context)?;
+        Ok(BlockFunding {
+            reward_atoms: block.reward_atoms,
+            fee_atoms: block.fee_atoms,
+            authority: block.authority,
+            allocations: block.allocations.clone(),
+        })
+    }
     pub fn funded_subsidy_atoms(&self) -> u128 {
         self.blocks
             .values()
@@ -230,7 +250,8 @@ impl State {
         evidence_hash: Id,
         evidence: &[ObservedEvidence],
     ) -> Result<BlockEffects> {
-        if self.in_progress.is_some()
+        if (self.config.reward_only() && !evidence.is_empty())
+            || self.in_progress.is_some()
             || height != self.height.checked_add(1).ok_or(Reject::Bounds)?
             || nanos >= 1_000_000_000
             || (seconds, nanos) < (self.seconds, self.nanos)
@@ -331,6 +352,9 @@ impl State {
         reward_atoms: u64,
         fee_atoms: u64,
     ) -> Result<BlockEffects> {
+        if self.config.reward_only() && fee_atoms != 0 {
+            return Err(Reject::Authorization);
+        }
         let mut next = self.clone();
         let mut begun = next.in_progress.take().ok_or(Reject::Context)?;
         let height = next.height;

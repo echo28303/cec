@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -268,7 +269,7 @@ func TestLLWRCompetingSignedTargetsAndOldCommonPrefix(t *testing.T) {
 	firstB := llwrCompetingReplayFrom(t, fixture, fixture.b, 1, nil)
 	commonA, commonB := firstA.blocks[1], firstB.blocks[1]
 	a, b := fullA.blocks[2], fullB.blocks[2]
-	if commonA != commonB || commonA != fullA.blocks[1] || commonB != fullB.blocks[1] || a.BlockHash == b.BlockHash || a.PartSetHash == b.PartSetHash || fullA.blocks[3].BlockHash == fullB.blocks[3].BlockHash {
+	if !reflect.DeepEqual(commonA, commonB) || !reflect.DeepEqual(commonA, fullA.blocks[1]) || !reflect.DeepEqual(commonB, fullB.blocks[1]) || a.BlockHash == b.BlockHash || a.PartSetHash == b.PartSetHash || fullA.blocks[3].BlockHash == fullB.blocks[3].BlockHash {
 		t.Fatal("fixture lacks common prefix and incompatible full native target identities")
 	}
 	// Isolate full BlockID linkage: other retained native contexts, times and
@@ -302,8 +303,8 @@ func TestLLWRCompetingSignedTargetsAndOldCommonPrefix(t *testing.T) {
 		old := llwrCompetingReplayFrom(t, fixture, test.suffix, 3, &test.common)
 		first := llwrCompetingReplayFrom(t, fixture, test.suffix, 2, &test.common)
 		last := llwrCompetingReplayFrom(t, fixture, test.suffix, 3, &test.own)
-		if old.blocks[3] != test.full.blocks[3] || first.blocks[2] != test.own || last.blocks[3] != test.full.blocks[3] ||
-			old.start != test.common || last.start != test.own || first.blockBytes+last.blockBytes != old.blockBytes ||
+		if !reflect.DeepEqual(old.blocks[3], test.full.blocks[3]) || !reflect.DeepEqual(first.blocks[2], test.own) || !reflect.DeepEqual(last.blocks[3], test.full.blocks[3]) ||
+			!reflect.DeepEqual(old.start, test.common) || !reflect.DeepEqual(last.start, test.own) || first.blockBytes+last.blockBytes != old.blockBytes ||
 			first.commitBytes+last.commitBytes != old.commitBytes || first.commitsVerified+last.commitsVerified != old.commitsVerified {
 			t.Fatal("completed full and batched old-prefix suffix native results/work differ")
 		}
@@ -322,7 +323,7 @@ func TestLLWRCompetingSignedTargetsWithDifferentResults(t *testing.T) {
 	a := llwrCompetingReplayFrom(t, fixture, fixture.a, 3, nil)
 	b := llwrCompetingReplayFrom(t, fixture, fixture.b, 3, nil)
 	firstA, firstB := a.blocks[2], b.blocks[2]
-	if a.blocks[1] != b.blocks[1] || firstA.ResultsHash == firstB.ResultsHash {
+	if !reflect.DeepEqual(a.blocks[1], b.blocks[1]) || firstA.ResultsHash == firstB.ResultsHash {
 		t.Fatal("different-count genuinely signed fixture lacks changed result commitment")
 	}
 	llwrCompetingAssertRefused(t, fixture, fixture.b, &firstA, 0)
@@ -345,7 +346,7 @@ func TestLLWRNativeNoChangeDoesNotStartMissingHistoryReplay(t *testing.T) {
 	lastOnly := llwrCompetingCopy(t, map[int64]string{3: fixture.a})
 	prefix := full.blocks[2]
 	last := llwrCompetingReplayFrom(t, fixture, lastOnly, 3, &prefix)
-	if last.blocks[3] != actual || last.commitsVerified != 2 || len(last.blocks) != 1 {
+	if !reflect.DeepEqual(last.blocks[3], actual) || last.commitsVerified != 2 || len(last.blocks) != 1 {
 		t.Fatal("missing-old-files native suffix population mismatch")
 	}
 }

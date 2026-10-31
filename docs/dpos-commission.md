@@ -1,6 +1,8 @@
 # S05-P2 effective-power allocation and fixed commission
 
-This is a core-only development construction, not native or mainnet admission.
+P2 established this development accountant through core inputs. P3 reuses it
+in the separately authorized [fixed-member native reward-only profile](dpos-native-authority.md).
+Financial runtime admission and mainnet activation remain closed.
 The independently pinned genesis discloses rate r with denominator D=1,000,000,
 financial owner, initial ceiling and maximum ceiling. Registration verifies
 0 <= r <= min(initial,maximum) <= D. No rate editing is supported. Positive

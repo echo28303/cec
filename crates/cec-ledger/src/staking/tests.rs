@@ -1582,3 +1582,6 @@ fn s05_p2_membership_change_retains_local_carry_and_emitted_backing() {
         bytes
     );
 }
+
+#[path = "p3_tests.rs"]
+mod p3_tests;

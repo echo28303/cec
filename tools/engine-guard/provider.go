@@ -144,14 +144,20 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 	}
 	vals := make([]*types.Validator, 0, len(gen.Validators))
 	seen := map[string]bool{}
+	p3, p3err := dposP3Descriptor(&gen, opts.CECConfigHash)
+	if p3err != nil {
+		return nil, b, p3err
+	}
 	power := gen.Validators[0].Power
-	if power < 1 || power > types.MaxTotalVotingPower/int64(len(gen.Validators)) {
+	total := int64(0)
+	if !p3 && (power < 1 || power > types.MaxTotalVotingPower/int64(len(gen.Validators))) {
 		return nil, b, errors.New("native equal power bound")
 	}
 	for _, v := range gen.Validators {
-		if v.PubKey == nil || v.PubKey.Type() != "ed25519" || len(v.PubKey.Bytes()) != 32 || v.Power != power || seen[string(v.PubKey.Address())] || (len(v.Address) != 0 && !bytes.Equal(v.Address, v.PubKey.Address())) {
+		if v.PubKey == nil || v.PubKey.Type() != "ed25519" || len(v.PubKey.Bytes()) != 32 || (!p3 && v.Power != power) || v.Power < 1 || v.Power > types.MaxTotalVotingPower || total > types.MaxTotalVotingPower-v.Power || seen[string(v.PubKey.Address())] || (len(v.Address) != 0 && !bytes.Equal(v.Address, v.PubKey.Address())) {
 			return nil, b, errors.New("native static roster mismatch")
 		}
+		total += v.Power
 		seen[string(v.PubKey.Address())] = true
 		vals = append(vals, types.NewValidator(v.PubKey, v.Power))
 	}
@@ -181,8 +187,11 @@ func bindFresh(opts launchOptions) error {
 		(g.journal.sequence == 3 && g.genesisPopIntent != nil && g.genesisPopResult != nil)) {
 		return errors.New("identity already bound")
 	}
-	_, b, err := validatedGenesis(opts.Home, g.id, opts)
+	gen, b, err := validatedGenesis(opts.Home, g.id, opts)
 	if err != nil {
+		return err
+	}
+	if _, err = dposP3SyncKeys(gen, b, g.id, g.genesisPopIntent, g.genesisPopResult); err != nil {
 		return err
 	}
 	configuration, err := loadConfiguration(opts.Home)
@@ -299,6 +308,10 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 	if *g.bound != expected {
 		g.Close()
 		return nil, errors.New("bound native startup context changed")
+	}
+	if _, err = dposP3SyncKeys(gen, expected, g.id, g.genesisPopIntent, g.genesisPopResult); err != nil {
+		g.Close()
+		return nil, err
 	}
 	_, _, nodePath := nativePaths(p.options.Home)
 	key, err := p2p.LoadNodeKey(nodePath)

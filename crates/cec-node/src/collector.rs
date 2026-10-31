@@ -192,6 +192,8 @@ async fn phase(
     let mut summary = Diagnostic::new(Some(tx), stage, Origin::Collector, Outcome::Started);
     summary.attempt = Some(attempt);
     summary.verified_votes = Some(0);
+    // A diagnostic lower-bound count only: weighted acceptance is decided by
+    // has_quorum over the authenticated signer identities below.
     summary.quorum = Some(roster.quorum() as u32);
     node.metrics.diagnostic(summary);
     let mut body = Vec::new();

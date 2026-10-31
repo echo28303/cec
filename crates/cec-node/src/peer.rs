@@ -74,6 +74,9 @@ pub fn payment_kind(node: &Node, raw: &[u8]) -> Result<u8> {
 }
 pub fn cheap_payment_for(node: &Node, raw: &[u8], kind: u8) -> Result<()> {
     node.require_network_admission()?;
+    if node.descriptor.dpos_reward_only() {
+        return Err(Code::FastPathDisabled);
+    }
     if kind != 1 {
         return Err(Code::FastPathDisabled);
     }
@@ -112,6 +115,9 @@ fn vote(node: &Node, raw: &[u8], rc: Option<&[u8]>) -> Result<(u8, Vec<u8>)> {
 }
 pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
     node.require_network_admission()?;
+    if node.descriptor.dpos_reward_only() {
+        return Err(Code::FastPathDisabled);
+    }
     let limits = node.descriptor.limits();
     let frame = Frame::decode(bytes, &node.context, limits.max_frame_bytes).map_err(error::core)?;
     if node.descriptor.mode() == cec_ledger::Mode::BftControl
@@ -198,6 +204,9 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
 /// extracting its payment. This hint never changes the original rejection.
 pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
     node.require_network_admission().ok()?;
+    if node.descriptor.dpos_reward_only() {
+        return None;
+    }
     let limits = node.descriptor.limits();
     let frame = Frame::decode(bytes, &node.context, limits.max_frame_bytes).ok()?;
     let mut reader = Reader::new(frame.body, limits.max_frame_bytes).ok()?;

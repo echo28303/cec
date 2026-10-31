@@ -1,0 +1,61 @@
+{
+  "schema": "cec-native-engine-guard-candidate-v0",
+  "status": "COMPONENT_TESTS_PASS",
+  "scope": "guard and sync-control components only; native daemon/same-image-exec integration NOT_RUN; no physical power-loss claim",
+  "native_sync_control": {
+    "schema": "cec-native-sync-control-v0",
+    "socket_name": "sync-control.sock",
+    "status_epoch_barrier": true,
+    "lifecycle": "guarded-same-inode-self-exec-v0"
+  },
+  "native_storage_observation": {
+    "request_schema": "cec-native-storage-request-v1",
+    "response_schema": "cec-native-storage-response-v1",
+    "snapshot_schema": "cec-native-storage-snapshot-v1",
+    "socket_name": "sync-control.sock",
+    "read_only": true
+  },
+  "upstream_commit": "94d77f9f51a72e2b7d832798859f6222f08028f8",
+  "original_engine_lock_sha256": "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097",
+  "go_mod_sha256": "de45a74f02eda50d5285a0a297993212586dc47f343482f5a3be49260062d6f6",
+  "go_sum_sha256": "fcb08779131fa9ea99ad9e418585f67f3592a9b530ae53b0585b48bfb728f81a",
+  "go_toolchain": {
+    "version": "go1.27.1",
+    "os": "linux",
+    "arch": "amd64",
+    "url": "https://go.dev/dl/go1.27.1.linux-amd64.tar.gz",
+    "archive_sha256": "63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445",
+    "bin_go_sha256": "30969f97169d7f43fe6a085873d75613adc21e30818a8c61d95bd27275df4624"
+  },
+  "source_sha256": {
+    "files.go": "bc30b56944e69e5aa868137f6cd6fd1064624eb2e5b33345c48acf9fa663a9a9",
+    "journal.go": "20f9506f6838053d482bffc2c00cd8c4a49a3825563bfac3fdd2be0074258998",
+    "guard.go": "d49778f9c315128fab7d161749cdd50d31a0be01754357c277d41d43f7e8493e",
+    "provider.go": "a5d4ae757aec7e2ba96d77ba341c792bcc53fcb6c519fc03fd75f95f8b3cc137",
+    "main.go": "ac459d7b1e8654b6636f3a52fb34447040a7624187340afa8b95ed62c9609e40",
+    "genesis_pop.go": "ee852b2679bd4e17b5f9ca5bdb5ccdd42bf018651879ac5937bdace00e5f9fbc",
+    "sync_protocol.go": "a0f3acd6a47b9e272b1e522ccf0a5c224db113765adc98d630167b3e6440239d",
+    "sync_control.go": "43cb3fd8893853a2392663fbde6af4ad102e440906f55b5c8f6c6d6081050e97",
+    "sync_socket.go": "a3486d89b05f50a222508f93e990b72fcc11ee3e0c13c0a015f025edb00e0171",
+    "sync_lifecycle.go": "17f2605059267ba161aa046d9229dcc3c7607ccae52688586c68e946eb1532fd",
+    "sync_native.go": "9a7dde7c61d92b418d26a918651d009790d26def6f05d192878f5793bf5c4e1b",
+    "native_storage.go": "9584a8106117b665259dd2f84d240604ceb88c897f6e63e47c9d65bddaeec82c",
+    "native_storage_protocol.go": "25984e6695041d97e502511e2d84f04fc8b14569bb79b127b16182751f51e29a",
+    "dpos_p3.go": "43195256947a6b62101abb2710fd5e3cff38b4c582d296b810d5a1b3a5ba7639",
+    "guard_test.go": "99d00e4190121923c6017df825d6dc601e0188c832cf1a269843102db6a10446",
+    "genesis_pop_test.go": "8da97ecebb8651aface882b5ec45c909a012ee1f20eb44606adf94c068d88192",
+    "sync_protocol_test.go": "751662000e5d309d7d59c4bd1967e6d63d9dbb01ec3aaaf6cedf5f96e334dcb6",
+    "sync_control_test.go": "8c0cb41610270a843e11dc69345a097570f5fc4fd7d7a1d081f194a810255e40",
+    "sync_socket_test.go": "5045b895077ee2c1d3958d7d8b6b9fb726383bb4e5d8d55dffcc06b6459451f6",
+    "sync_lifecycle_test.go": "3d02163ffa5b6dd6d0e72ef8f63bf75d8b1264448cbc72fbb28415e3872604cc",
+    "sync_native_test.go": "4be75dd3ab5c891ee1693adaacb1bbf7cca67fe90f83c57c38e523183fe7eba4",
+    "native_storage_test.go": "96de6c5d5d1438c058d28c85d8ca174fcdef84371cfde686e775b70f926092b9",
+    "sync_native_logging_test.go": "171b8c0ae9ef968aa8a88f308a42dfb27d5213307020890ef8f325b7c4e2b9dd",
+    "dpos_p3_test.go": "62f9e6f72559573e3766b86037a18d25ca6ae4ec509ab26fa8dde153eee11b8e"
+  },
+  "binary": "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/engine-guard-builds/dpos-s05-p3-02/bin/cec-engine-guard",
+  "binary_sha256": "812e5671e6aa50540c569a9b4dc0e0008f792f931b688ceedb629d64f78e5497",
+  "test_binary_sha256": "accd568dfe4af5f83e6e4c65e7b3bc216846b7b3760eb3136f3b7431e127c28d",
+  "private_tests": "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/engine-guard-builds/dpos-s05-p3-02/private-tests",
+  "evidence": "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/engine-guard-builds/dpos-s05-p3-02/evidence"
+}

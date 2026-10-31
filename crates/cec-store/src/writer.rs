@@ -4187,3 +4187,7 @@ mod authority_signing_tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "weighted_history_tests.rs"]
+mod weighted_history_tests;

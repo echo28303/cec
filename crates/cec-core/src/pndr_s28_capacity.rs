@@ -139,6 +139,23 @@ impl DposI5Local {
     }
 }
 
+/// Fixed-four-member native consensus and reward-only development profile.
+/// This identity grants no client financial, PNDR or membership authority.
+/// The native history horizon remains the existing bounded local horizon.
+pub struct DposP3Local;
+impl DposP3Local {
+    pub const MEMBERS: usize = 4;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P3-LOCAL-REWARD-ONLY-v1\0");
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        hash.update(Self::MAX_NATIVE_HEIGHT.to_be_bytes());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;

@@ -26,10 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = _default_support()
 SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go", "genesis_pop.go",
                 "sync_protocol.go", "sync_control.go", "sync_socket.go",
-                "sync_lifecycle.go", "sync_native.go", "native_storage.go", "native_storage_protocol.go"]
+                "sync_lifecycle.go", "sync_native.go", "native_storage.go", "native_storage_protocol.go", "dpos_p3.go"]
 TEST_FILES = ["guard_test.go", "genesis_pop_test.go", "sync_protocol_test.go", "sync_control_test.go",
               "sync_socket_test.go", "sync_lifecycle_test.go", "sync_native_test.go", "native_storage_test.go",
-              "sync_native_logging_test.go"]
+              "sync_native_logging_test.go", "dpos_p3_test.go"]
 
 
 def sha(path: Path) -> str:
@@ -50,6 +50,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", required=True, help="new finite build/evidence name")
     parser.add_argument("--timeout-seconds", type=int, default=180)
+    parser.add_argument("--shared-build-root", type=Path,
+                        help="reuse the reviewed checkout's pinned toolchain and caches")
+    parser.add_argument("--isolated", action="store_true",
+                        help="retain build evidence locally without support writes")
+    parser.add_argument("--test-filter", default=".", help="focused Go test selection")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.name) or not 30 <= args.timeout_seconds <= 600:
         raise ValueError("invalid bounded build name/timeout")
@@ -62,7 +67,8 @@ def main() -> None:
     lock = json.loads(lock_path.read_text())
     engine = lock["engine"]
     source = SUPPORT / "upstream/cometbft-v0.38.26-cec-reference"
-    go = ROOT / ".local/toolchains" / lock["go_toolchain"]["version"] / "go/bin/go"
+    build_root = args.shared_build_root.resolve(strict=True) if args.shared_build_root else ROOT
+    go = build_root / ".local/toolchains" / lock["go_toolchain"]["version"] / "go/bin/go"
     if sha(go) != lock["go_toolchain"]["bin_go_sha256"]:
         raise RuntimeError("pinned Go executable mismatch")
     for filename, field in [("go.mod", "go_mod_sha256"), ("go.sum", "go_sum_sha256")]:
@@ -70,8 +76,8 @@ def main() -> None:
             raise RuntimeError("native dependency lock mismatch")
     environment = os.environ.copy()
     environment.update(GOTOOLCHAIN="local", GOMAXPROCS="2", GOWORK="off", GOENV="off", GOFLAGS="",
-                       GOPATH=str(ROOT / ".local/go-mod"), GOMODCACHE=str(ROOT / ".local/go-mod/pkg/mod"),
-                       GOCACHE=str(ROOT / ".local/go-cache"), GOPROXY="off", GOSUMDB="sum.golang.org",
+                       GOPATH=str(build_root / ".local/go-mod"), GOMODCACHE=str(build_root / ".local/go-mod/pkg/mod"),
+                       GOCACHE=str(build_root / ".local/go-cache"), GOPROXY="off", GOSUMDB="sum.golang.org",
                        GOPRIVATE="", GONOSUMDB="", GONOPROXY="", GOINSECURE="")
     # These read-only commands run before creating any build destination.
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source, capture_output=True, check=True,
@@ -85,10 +91,10 @@ def main() -> None:
     if native_diff.returncode:
         raise RuntimeError("native source was changed")
     run = ROOT / ".local/engine-guard-builds" / args.name
-    evidence = SUPPORT / "evidence/native-guard" / args.name
+    evidence = run / "evidence" if args.isolated else SUPPORT / "evidence/native-guard" / args.name
     run.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    evidence.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     run.mkdir(mode=0o700)
+    evidence.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     evidence.mkdir(mode=0o700)
     (evidence / "cpu-envelope.json").write_text(json.dumps(envelope, indent=2) + "\n")
     write_json(evidence / "resource-policy.json", policy)
@@ -155,7 +161,7 @@ def main() -> None:
     command("vet", [str(go), "vet", "-mod=readonly", "-p", "2", *files, *tests])
     command("compile-tests", [str(go), "test", "-c", "-mod=readonly", "-p", "2", "-trimpath", "-o", str(test_binary), *files, *tests])
     test_binary.chmod(0o500)
-    command("guard-tests", [str(test_binary), "-test.v", "-test.count=1", "-test.parallel=1", "-test.timeout=120s"])
+    command("guard-tests", [str(test_binary), "-test.v", "-test.count=1", "-test.parallel=1", "-test.timeout=120s", "-test.run=" + args.test_filter])
     command("upstream-native-semantics", [str(go), "test", "-mod=readonly", "-p", "2", "./privval", "-count=1", "-parallel=1",
                                          "-timeout=60s", "-run=^Test(SignVote|SignProposal|DifferByTimestamp|VoteExtensionsAreAlwaysSigned)$"])
     for filename, field in [("go.mod", "go_mod_sha256"), ("go.sum", "go_sum_sha256")]:

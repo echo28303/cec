@@ -149,6 +149,9 @@ impl State {
         self.check_at(s, self.checkpoint())
     }
     fn check_at(&self, s: &Statement, checkpoint: Id) -> Result<()> {
+        if self.config.reward_only() {
+            return Err(Reject::Authorization);
+        }
         s.encode()?;
         if s.nam_context != self.genesis.context().identity()
             || s.binding != self.binding

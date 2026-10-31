@@ -10,10 +10,14 @@ fn base64_bytes(bytes: usize) -> Option<usize> {
     bytes.checked_add(2)?.checked_div(3)?.checked_mul(4)
 }
 
-/// Sanity-check one complete original-key export as untrusted public DATA.
+/// Sanity-check a complete fixed-member export as untrusted public DATA.
 /// The pinned native verifier must still authenticate its header hash, current
 /// and next powers, and commit; this parser never establishes finality.
+#[cfg(test)]
 fn validators_data(height: u64, raw: &[u8], expected_key: &[u8; 32]) -> Result<Value> {
+    validators_members_data(height, raw, &[*expected_key])
+}
+fn validators_members_data(height: u64, raw: &[u8], expected_keys: &[[u8; 32]]) -> Result<Value> {
     if raw.len() > cec_api::MAX_NATIVE_VALIDATORS {
         return Err(Code::Busy);
     }
@@ -30,29 +34,54 @@ fn validators_data(height: u64, raw: &[u8], expected_key: &[u8; 32]) -> Result<V
             .as_str()
             .and_then(|value| value.parse::<u64>().ok())
     };
-    let validators = result["validators"]
-        .as_array()
-        .filter(|validators| validators.len() == 1)
-        .ok_or(Code::Malformed)?;
-    if number("block_height") != Some(height)
-        || number("count") != Some(1)
-        || number("total") != Some(1)
+    let validators = result["validators"].as_array().ok_or(Code::Malformed)?;
+    if expected_keys.is_empty()
+        || expected_keys.len() > 32
+        || validators.len() != expected_keys.len()
+        || number("block_height") != Some(height)
+        || number("count") != Some(expected_keys.len() as u64)
+        || number("total") != Some(expected_keys.len() as u64)
     {
         return Err(Code::Malformed);
     }
-    let validator = &validators[0];
-    let key = &validator["pub_key"];
-    let exported_key = cec_api::decode(key["value"].as_str().ok_or(Code::Malformed)?, 32)?;
-    let power = validator["voting_power"]
-        .as_str()
-        .and_then(|value| value.parse::<i64>().ok())
-        .ok_or(Code::Malformed)?;
-    if key["type"] != "tendermint/PubKeyEd25519"
-        || exported_key.as_slice() != expected_key
-        || power <= 0
-        || power > i64::MAX / 8
-    {
+    let expected = expected_keys
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    if expected.len() != expected_keys.len() {
         return Err(Code::Malformed);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0i64;
+    for validator in validators {
+        let key = &validator["pub_key"];
+        let exported_key: [u8; 32] =
+            cec_api::decode(key["value"].as_str().ok_or(Code::Malformed)?, 32)?
+                .try_into()
+                .map_err(|_| Code::Malformed)?;
+        let power = validator["voting_power"]
+            .as_str()
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or(Code::Malformed)?;
+        total = total.checked_add(power).ok_or(Code::Malformed)?;
+        if key["type"] != "tendermint/PubKeyEd25519"
+            || !expected.contains(&exported_key)
+            || !seen.insert(exported_key)
+            || power <= 0
+            || total > i64::MAX / 8
+        {
+            return Err(Code::Malformed);
+        }
+        // Preserve exact native ordering and bytes. The independent verifier
+        // subsequently binds these keys and powers to the signed header hash.
+        if expected_keys.len() > 1 {
+            use sha2::{Digest, Sha256};
+            if validator["address"].as_str()
+                != Some(hex::encode_upper(&Sha256::digest(exported_key)[..20]).as_str())
+            {
+                return Err(Code::Malformed);
+            }
+        }
     }
     Ok(value)
 }
@@ -243,16 +272,18 @@ impl Engine {
         height: u64,
         expected_key: &[u8; 32],
     ) -> Result<Value> {
-        if height == 0 {
+        self.validators_raw_members(height, &[*expected_key]).await
+    }
+    pub(crate) async fn validators_raw_members(
+        &self,
+        height: u64,
+        expected_keys: &[[u8; 32]],
+    ) -> Result<Value> {
+        if height == 0 || expected_keys.is_empty() || expected_keys.len() > 32 {
             return Err(Code::Malformed);
         }
-        let raw = self
-            .raw(
-                "validators",
-                json!({"height":height.to_string(),"page":"1","per_page":"1"}),
-            )
-            .await?;
-        validators_data(height, &raw, expected_key)
+        let raw = self.raw("validators", json!({"height":height.to_string(),"page":"1","per_page":expected_keys.len().to_string()})).await?;
+        validators_members_data(height, &raw, expected_keys)
     }
 }
 
@@ -297,6 +328,59 @@ mod tests {
             "block_height":height.to_string(),"count":"1","total":"1",
             "validators":[{"pub_key":{"type":"tendermint/PubKeyEd25519","value":cec_api::encode(key)},"voting_power":power.to_string()}]
         }})
+    }
+
+    #[test]
+    fn dpos_p3_native_validators_data_checks_all_members_and_bounds() {
+        use sha2::{Digest, Sha256};
+        let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let validators = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                json!({
+                    "address": hex::encode_upper(&Sha256::digest(key)[..20]),
+                    "pub_key":{"type":"tendermint/PubKeyEd25519", "value":cec_api::encode(key)},
+                    "voting_power": (40-i*10).to_string()
+                })
+            })
+            .collect::<Vec<_>>();
+        let valid = json!({"result":{"block_height":"242","count":"4","total":"4","validators":validators}});
+        let parse =
+            |v: &Value| validators_members_data(242, &serde_json::to_vec(v).unwrap(), &keys);
+        assert_eq!(parse(&valid), Ok(valid.clone()));
+        // This is public DATA: preserve array ordering for the actual native
+        // verifier, which authenticates the signed hash and canonical order.
+        let mut reordered = valid.clone();
+        reordered["result"]["validators"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        assert_eq!(parse(&reordered), Ok(reordered.clone()));
+        for (path, value) in [
+            (
+                "/result/validators/3/pub_key/value",
+                json!(cec_api::encode(&[9; 32])),
+            ),
+            ("/result/validators/3/address", json!("00")),
+            ("/result/validators/3/voting_power", json!("0")),
+            (
+                "/result/validators/3/voting_power",
+                json!((i64::MAX / 8).to_string()),
+            ),
+            ("/result/total", json!("5")),
+            ("/result/block_height", json!("241")),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert_eq!(parse(&bad), Err(Code::Malformed));
+        }
+        let mut duplicate = valid.clone();
+        duplicate["result"]["validators"][3] = duplicate["result"]["validators"][2].clone();
+        assert_eq!(parse(&duplicate), Err(Code::Malformed));
+        let mut exact = valid.clone();
+        exact["result"]["validators"][3]["voting_power"] = json!((i64::MAX / 8 - 90).to_string());
+        assert!(parse(&exact).is_ok());
     }
 
     #[test]

@@ -313,16 +313,22 @@ fn load_admitted_genesis(
             // The canonical schema selects a parser, never authority. Each
             // loader independently verifies the original genesis/profile pins
             // and requires its distinct descriptor-bound local permit.
-            let permit = cec_core::cj::parse(
-                &authorization,
-                cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES,
-            )
-            .map_err(|_| Code::SafetyHalt)?;
-            let load = match permit.get("schema_version").and_then(|value| value.as_str()) {
+            let permit =
+                cec_core::cj::parse(&authorization, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)
+                    .map_err(|_| Code::SafetyHalt)?;
+            let load = match permit
+                .get("schema_version")
+                .and_then(|value| value.as_str())
+            {
+                Some("cec-dpos-s05-p3-local-network-authorization-v1") => {
+                    ApplicationGenesis::load_dpos_p3_local
+                }
                 Some("cec-dpos-i5-local-network-authorization-v1") => {
                     ApplicationGenesis::load_dpos_i5_local
                 }
-                Some("cec-nam-local-network-authorization-v1") => ApplicationGenesis::load_nam_local,
+                Some("cec-nam-local-network-authorization-v1") => {
+                    ApplicationGenesis::load_nam_local
+                }
                 _ => return Err(Code::SafetyHalt),
             };
             let genesis = Arc::new(
@@ -368,7 +374,14 @@ fn assemble_application(
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
 ) -> Result<CecApplication> {
-    if genesis.ledger().descriptor().dpos_enabled() {
+    if genesis.ledger().descriptor().dpos_reward_only() {
+        CecApplication::new_dpos_p3(
+            writer,
+            genesis,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+        )
+    } else if genesis.ledger().descriptor().dpos_enabled() {
         CecApplication::new_dpos_i5(
             writer,
             genesis,
@@ -395,7 +408,9 @@ where
     let genesis = load_admitted_genesis(&config, &profile)?;
     // Prepare the unchanged claim verifier before this admitted I5 node serves
     // requests. First-use setup must not consume a submit response deadline.
-    if genesis.ledger().descriptor().dpos_enabled() {
+    if genesis.ledger().descriptor().dpos_enabled()
+        && !genesis.ledger().descriptor().dpos_reward_only()
+    {
         cec_nam::dpos::Artifacts::shared().map_err(|_| Code::SafetyHalt)?;
     }
     // Select the finite guard-aware HTTP window only after the existing local
@@ -653,7 +668,7 @@ where
     let monitor = tokio::spawn(async move {
         loop {
             let recovery = monitor_node.anchor_sync.admission.recovery_token();
-            let barrier = if recovery.is_some() {
+            let barrier = if recovery.is_some() || monitor_node.descriptor.dpos_reward_only() {
                 sync_control.status(None, Duration::from_secs(2)).await.ok()
             } else {
                 None
@@ -665,6 +680,23 @@ where
                 monitor_node.readers.clone(),
             )
             .await;
+            let ready = if ready && monitor_node.descriptor.dpos_reward_only() {
+                if let Some(status) = &barrier {
+                    if let Ok(head) = monitor_node
+                        .read(|node| node.writer.committed_head().map_err(error::store))
+                        .await
+                    {
+                        status.usable_height() == Some(head.height)
+                            && status.app_hash == hex::encode(head.state_hash)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                ready
+            };
             if ready
                 && let (Some(token), Some(status)) = (recovery, barrier)
                 && let Some(height) = status.usable_height()
@@ -698,7 +730,9 @@ where
         // Only independently committed IDs leave this retry cache.
         let mut attempts = BTreeMap::<cec_core::Id, (u8, Instant)>::new();
         loop {
-            if relay_node.ready.load(Ordering::Acquire) && relay_node.descriptor.mode() == Mode::Cec
+            if relay_node.ready.load(Ordering::Acquire)
+                && relay_node.descriptor.mode() == Mode::Cec
+                && !relay_node.descriptor.dpos_reward_only()
             {
                 let ids = attempts.keys().copied().collect::<Vec<_>>();
                 let writer = relay_node.writer.clone();

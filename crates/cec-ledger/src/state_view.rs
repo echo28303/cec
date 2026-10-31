@@ -337,6 +337,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         Ok(receipt)
     }
     pub fn entry_payment<'b>(&self, raw: &'b [u8]) -> Result<&'b [u8]> {
+        if self.descriptor.dpos_reward_only() {
+            return Err(LedgerError::UnsupportedKind);
+        }
         let mut reader = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let framed = reader.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         reader.finish()?;
@@ -375,6 +378,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         )?))
     }
     fn verify(&mut self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
+        if self.descriptor.dpos_reward_only() {
+            return Err(LedgerError::UnsupportedKind);
+        }
         let candidate = cec_nam::operation::Candidate::decode(raw).map_err(LedgerError::Nam)?;
         if !matches!(
             candidate.body.kind,
@@ -553,6 +559,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         crypto: &NativeCrypto,
         raw: &[u8],
     ) -> Result<CheckedEntry> {
+        if self.descriptor.dpos_reward_only() {
+            return Err(LedgerError::UnsupportedKind);
+        }
         let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         outer.finish()?;
@@ -712,6 +721,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     /// Validate resource envelopes before starting independently bounded proof
     /// workers. Both replay backends execute this same preflight and fold.
     pub(crate) fn preflight(&self, height: u64, entries: &[Vec<u8>]) -> Result<StateSummary> {
+        if self.descriptor.dpos_reward_only() && !entries.is_empty() {
+            return Err(LedgerError::UnsupportedKind);
+        }
         let base = self.view.summary();
         if base.height.checked_add(1) != Some(height) {
             return Err(LedgerError::Height);

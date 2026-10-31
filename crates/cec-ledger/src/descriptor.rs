@@ -106,7 +106,9 @@ impl NetworkDescriptor {
         }
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
-        let dpos = core_commission || v["schema_version"] == "cec-network-dpos-i5-local-v1";
+        let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
+        let dpos =
+            core_commission || reward_only || v["schema_version"] == "cec-network-dpos-i5-local-v1";
         let mut names = vec![
             "schema_version",
             "genesis_artifact",
@@ -152,6 +154,8 @@ impl NetworkDescriptor {
                 || config.local_profile
                     != if core_commission {
                         crate::staking::commission_core_profile()
+                    } else if reward_only {
+                        cec_core::pndr_s28_capacity::DposP3Local::identity()
                     } else {
                         cec_core::pndr_s28_capacity::DposI5Local::identity()
                     }
@@ -255,7 +259,15 @@ impl NetworkDescriptor {
                 .collect::<BTreeSet<_>>();
             if registered != configured
                 || registered.len() != genesis.partition().pools().len()
-                || (!core_commission && members.len() != 1)
+                || (reward_only
+                    && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+                        || genesis.partition().pools().iter().any(|p| {
+                            !p.selected
+                                || p.power == 0
+                                || p.registration.paused
+                                || p.registration.retired
+                        })))
+                || (!core_commission && !reward_only && members.len() != 1)
             {
                 return Err(LedgerError::Descriptor);
             }
@@ -354,6 +366,13 @@ impl NetworkDescriptor {
     pub fn dpos_enabled(&self) -> bool {
         self.staking.is_some()
     }
+    /// P3 admits native empty reward blocks only. Startup authority is separate
+    /// from client financial admission, including raw evaluator entry points.
+    pub fn dpos_reward_only(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
+        })
+    }
     pub fn bytes(&self) -> &[u8] {
         &self.raw
     }
@@ -416,6 +435,9 @@ impl NetworkDescriptor {
         cec_nam::operation::MAX_CANDIDATE
     }
     pub fn payment_id(&self, bytes: &[u8]) -> Result<Id> {
+        if self.dpos_reward_only() {
+            return Err(LedgerError::UnsupportedKind);
+        }
         let c = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
         if c.body.context != *self.nam_context()
             || !matches!(

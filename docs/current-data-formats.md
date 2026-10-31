@@ -194,6 +194,16 @@ original guarded native genesis and loopback cohort. Monetary and claim state
 remain in the common authenticated ledger/writer; owner recovery retains the
 required private claim material. See the [native exit contract](dpos-native-exit.md).
 
+The independent P3 descriptor is `cec-network-dpos-s05-p3-local-v1`, with the
+same exact staking fields and a distinct `DposP3Local` identity. Its separate
+`cec-dpos-s05-p3-local-network-authorization-v1` permit additionally requires
+`local_profile_hex` and all four nodes' authenticated `pool_id_hex`,
+`operator_public_key_hex` and integer `initial_power`, alongside the existing
+context, key, endpoint and configuration pins. It permits fixed-member empty
+reward blocks; client financial admission and signing remain closed. Complete
+native powers map by key, while validator hashes use the pinned engine's native
+representation. See the [native authority contract](dpos-native-authority.md).
+
 The current DPoS codec is `CECSTK` v3 and includes commission, owned residuals,
 materialization provenance and replay arithmetic. `DPCM` adds BondedReserve class8;
 `DPCS` adds AdoptCommission action10 using the existing 0-input/1-output proof

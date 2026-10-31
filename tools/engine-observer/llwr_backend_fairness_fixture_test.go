@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"testing"
 	"time"
@@ -502,7 +503,7 @@ func TestS2BoundedSignedTimestampSchedules(t *testing.T) {
 			if err := runFrom(path, digest(encoded), directory, int64(count), &first, &suffix); err != nil {
 				t.Fatal(err)
 			}
-			if prefix(suffix.Bytes(), int64(count)) != tip {
+			if !reflect.DeepEqual(prefix(suffix.Bytes(), int64(count)), tip) {
 				t.Fatal("signed suffix timestamp differs")
 			}
 		}

@@ -151,6 +151,9 @@ impl Node {
     }
     pub fn require_ready(&self) -> Result<()> {
         self.require_network_admission()?;
+        if self.descriptor.dpos_reward_only() {
+            return Err(Code::FastPathDisabled);
+        }
         metrics::readiness(self.ready.load(Ordering::Acquire), || {
             self.anchor_sync.admission.paused()
         })
@@ -491,7 +494,7 @@ impl Node {
         }
     }
     /// Historical validator exports are DATA for the later native verifier.
-    /// Only the independently admitted original I5 genesis selects this source.
+    /// Only independently admitted I5/P3 genesis selects this fixed-member source.
     #[cfg(feature = "pndr-local-network-candidate")]
     async fn native_validators(self: &Arc<Self>, height: u64) -> Result<Value> {
         let original = self.genesis.ledger();
@@ -499,28 +502,42 @@ impl Node {
         if self.context != original.context() || self.descriptor.bytes() != descriptor.bytes() {
             return Err(Code::WrongNetwork);
         }
+        let p3 = descriptor.dpos_reward_only();
+        let expected_profile = if p3 {
+            cec_core::pndr_s28_capacity::DposP3Local::identity()
+        } else {
+            cec_core::pndr_s28_capacity::DposI5Local::identity()
+        };
         if !descriptor.network_admission_allowed()
             || !descriptor.nam_genesis().partition().is_dpos()
-            || descriptor.staking_config().is_none_or(|config| {
-                config.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
-            })
-            || descriptor.members().len() != 1
+            || descriptor
+                .staking_config()
+                .is_none_or(|config| config.local_profile != expected_profile)
+            || descriptor.members().len() != if p3 { 4 } else { 1 }
         {
             return Err(Code::WrongProfile);
         }
-        let key = descriptor.members()[0].comet_public_key;
-        let staking = original.staking().ok_or(Code::WrongProfile)?;
-        let initial = staking.authority_at(1).map_err(|_| Code::SafetyHalt)?;
-        let [initial] = initial.as_slice() else {
-            return Err(Code::WrongProfile);
-        };
-        if initial.consensus != key {
+        let keys = descriptor
+            .members()
+            .iter()
+            .map(|member| member.comet_public_key)
+            .collect::<Vec<_>>();
+        let initial = original
+            .staking()
+            .ok_or(Code::WrongProfile)?
+            .authority_at(1)
+            .map_err(|_| Code::SafetyHalt)?;
+        let initial_keys = initial
+            .iter()
+            .map(|member| member.consensus)
+            .collect::<BTreeSet<_>>();
+        if initial.len() != keys.len() || initial_keys != keys.iter().copied().collect() {
             return Err(Code::WrongProfile);
         }
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        native_validators_source(permit.manifest(), &self.engine, &key)?;
+        native_validators_members_source(permit.manifest(), &self.engine, &keys, p3)?;
         if self.engine.expected_chain_id != original.chain_id() {
             return Err(Code::WrongNetwork);
         }
@@ -547,7 +564,7 @@ impl Node {
             native_validators_height(height, ledger.height())
         })
         .await?;
-        self.engine.validators_raw(height, &key).await
+        self.engine.validators_raw_members(height, &keys).await
     }
     #[cfg(not(feature = "pndr-local-network-candidate"))]
     async fn native_validators(self: &Arc<Self>, _height: u64) -> Result<Value> {
@@ -559,6 +576,11 @@ impl Node {
         authorization: Option<String>,
     ) -> Result<Value> {
         self.require_network_admission()?;
+        // Reward-only admission is enforced before decoding client candidates,
+        // scheduling proofs or creating any durable financial reservation.
+        if self.descriptor.dpos_reward_only() && !reward_only_read_request(&request) {
+            return Err(Code::FastPathDisabled);
+        }
         match request {
             Request::GetSwapCapabilities => Ok(swap::capabilities(self)),
             Request::SubmitSwapSeal { lock_b64 } => swap::seal(self.clone(), lock_b64).await,
@@ -727,23 +749,109 @@ fn native_validators_height(height: u64, committed_native_height: u64) -> Result
 
 #[cfg(feature = "pndr-local-network-candidate")]
 fn native_validators_source(manifest: &Value, engine: &engine::Engine, key: &Id) -> Result<()> {
-    if manifest["schema_version"] != "cec-dpos-i5-local-network-authorization-v1" {
+    native_validators_members_source(manifest, engine, &[*key], false)
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn native_validators_members_source(
+    manifest: &Value,
+    engine: &engine::Engine,
+    keys: &[Id],
+    p3: bool,
+) -> Result<()> {
+    let schema = if p3 {
+        "cec-dpos-s05-p3-local-network-authorization-v1"
+    } else {
+        "cec-dpos-i5-local-network-authorization-v1"
+    };
+    if manifest["schema_version"] != schema || keys.len() != if p3 { 4 } else { 1 } {
         return Err(Code::WrongProfile);
     }
     let nodes = manifest["nodes"]
         .as_array()
-        .filter(|nodes| nodes.len() == 1)
+        .filter(|nodes| nodes.len() == keys.len())
         .ok_or(Code::WrongProfile)?;
-    let node = &nodes[0];
-    if !engine.address.ip().is_loopback()
+    let expected = keys.iter().map(hex::encode).collect::<BTreeSet<_>>();
+    let actual = nodes
+        .iter()
+        .map(|node| {
+            node["comet_public_key_hex"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(Code::WrongNetwork)
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    if expected.len() != keys.len()
+        || actual != expected
+        || !engine.address.ip().is_loopback()
         || engine.address.port() == 0
-        || node["engine_rpc"].as_str() != Some(engine.address.to_string().as_str())
-        || node["engine_node_id"].as_str() != Some(engine.expected_node_id.as_str())
-        || node["comet_public_key_hex"].as_str() != Some(hex::encode(key).as_str())
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let own = nodes
+        .iter()
+        .filter(|node| node["engine_node_id"].as_str() == Some(engine.expected_node_id.as_str()))
+        .collect::<Vec<_>>();
+    if own.len() != 1 || own[0]["engine_rpc"].as_str() != Some(engine.address.to_string().as_str())
     {
         return Err(Code::WrongNetwork);
     }
     Ok(())
+}
+
+/// A P3 node exposes only native observation and operational health. Checkpoint
+/// exports use their separate public read route; no client financial operation
+/// reaches candidate decoding, CEC collection, or a durable writer command.
+fn reward_only_read_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::GetNetwork
+            | Request::GetNativeValidators { .. }
+            | Request::GetHealth
+            | Request::GetMetrics
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn dpos_p3_client_admission_is_read_only_before_candidate_decode() {
+    for request in [
+        Request::GetNetwork,
+        Request::GetNativeValidators { height: 1 },
+        Request::GetHealth,
+        Request::GetMetrics,
+    ] {
+        assert!(reward_only_read_request(&request));
+    }
+    for request in [
+        Request::DryRun {
+            payment_b64: "invalid".into(),
+        },
+        Request::SubmitPayment {
+            payment_b64: "invalid".into(),
+        },
+        Request::SubmitRecovery {
+            payment_b64: "invalid".into(),
+        },
+        Request::ResolveRecovery {
+            seal_id_hex: "invalid".into(),
+        },
+        Request::SubmitSwapSeal {
+            lock_b64: "invalid".into(),
+        },
+        Request::FundSwap {
+            seal_id_hex: "invalid".into(),
+        },
+        Request::ClaimSwap {
+            lock_id_hex: "invalid".into(),
+            secret_b64: "invalid".into(),
+        },
+        Request::RefundSwap {
+            lock_id_hex: "invalid".into(),
+        },
+    ] {
+        assert!(!reward_only_read_request(&request));
+    }
 }
 
 /// Shared production policy guard, checked before action or API projection.
@@ -841,5 +949,50 @@ fn native_validators_source_requires_original_i5_permit_and_bound_loopback() {
     assert_eq!(
         native_validators_source(&valid, &unbound, &key),
         Err(Code::WrongNetwork)
+    );
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn dpos_p3_native_validators_source_binds_all_members() {
+    let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let engine = engine::Engine {
+        address: "127.0.0.1:26657".parse().unwrap(),
+        max_response: cec_api::MAX_NATIVE_VALIDATORS,
+        expected_chain_id: "p3-chain".into(),
+        expected_node_id: "node-2".into(),
+    };
+    let nodes = keys.iter().enumerate().map(|(i,key)| json!({
+        "engine_node_id":format!("node-{i}"),
+        "engine_rpc":if i==2 {"127.0.0.1:26657".to_string()} else {format!("127.0.0.1:{}",27000+i)},
+        "comet_public_key_hex":hex::encode(key)
+    })).collect::<Vec<_>>();
+    let valid =
+        json!({"schema_version":"cec-dpos-s05-p3-local-network-authorization-v1", "nodes":nodes});
+    assert_eq!(
+        native_validators_members_source(&valid, &engine, &keys, true),
+        Ok(())
+    );
+    assert_eq!(
+        native_validators_members_source(&valid, &engine, &keys, false),
+        Err(Code::WrongProfile)
+    );
+    let mut wrong = valid.clone();
+    wrong["nodes"][3]["comet_public_key_hex"] = json!(hex::encode([9; 32]));
+    assert_eq!(
+        native_validators_members_source(&wrong, &engine, &keys, true),
+        Err(Code::WrongNetwork)
+    );
+    wrong = valid.clone();
+    wrong["nodes"][3] = wrong["nodes"][2].clone();
+    assert_eq!(
+        native_validators_members_source(&wrong, &engine, &keys, true),
+        Err(Code::WrongNetwork)
+    );
+    wrong = valid.clone();
+    wrong["schema_version"] = json!("cec-dpos-i5-local-network-authorization-v1");
+    assert_eq!(
+        native_validators_members_source(&wrong, &engine, &keys, true),
+        Err(Code::WrongProfile)
     );
 }

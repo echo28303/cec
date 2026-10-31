@@ -1,4 +1,4 @@
-//! Fresh isolated I5 genesis composition. Existing owner identities/proofs and
+//! Fresh isolated I5 and P3 genesis composition. Existing owner identities/proofs and
 //! the current authenticated initializer retain all monetary authority.
 use crate::pndr_owner_setup as setup;
 use cec_nam::{
@@ -523,11 +523,595 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         input.is_absolute() && output.is_absolute(),
         "DPOS_GENESIS_ABSOLUTE_PATHS",
     )?;
+    if input.starts_with(p3::ROOT) || output.starts_with(p3::ROOT) {
+        return p3::run(stage, input, output);
+    }
     match stage {
         "identity" => identities(input, output),
         "prepare" => prepare(input, output),
         "finish" => finish(input, output),
         _ => Err("DPOS_GENESIS_STAGE".into()),
+    }
+}
+
+/// The separate exact root and schemas do not expand I5's private-state authority.
+mod p3 {
+    use super::*;
+    use cec_core::pndr_s28_capacity::DposP3Local;
+    use std::collections::BTreeSet;
+
+    pub(super) const ROOT: &str =
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P3/run-01";
+    const OWNERS: [(&str, &str); 4] = [("p", "alice"), ("q", "bob"), ("r", "carol"), ("s", "dave")];
+    const BONDS: [u64; 4] = [
+        1_600_000_000_000,
+        1_200_000_000_000,
+        800_000_000_000,
+        400_000_000_000,
+    ];
+    const RATES: [u32; 4] = [0, 250_000, 500_000, 1_000_000];
+    const ORDINALS: [u32; 4] = [0, 2, 3, 4];
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreparedP3 {
+        schema: String,
+        bootstrap_hex: String,
+        registry_hex: String,
+        allocations_hex: String,
+        proof_hex: String,
+        policy_hex: String,
+        registration_context_hex: String,
+        registrations: Vec<Registration>,
+        protocol_minimum: u64,
+    }
+
+    fn authority(root: &Path, purpose: &str) -> Check<SigningKey> {
+        need(
+            [
+                "admission",
+                "finalizer",
+                "operator-v000",
+                "operator-v001",
+                "operator-v002",
+                "operator-v003",
+            ]
+            .contains(&purpose),
+            "DPOS_P3_KEY_PURPOSE",
+        )?;
+        let master = ck(
+            setup::read(&root.join("w/p/setup-secrets"), 224),
+            "DPOS_P3_SETUP_SECRET",
+        )?;
+        need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
+        let mut h = Sha256::new();
+        h.update(b"CEC-DPOS-S05-P3-FRESH-GENESIS-KEY-v1\0");
+        h.update(purpose.as_bytes());
+        h.update(&master[..96]);
+        let seed = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
+        Ok(SigningKey::from_bytes(&seed))
+    }
+
+    fn identities(root: &Path, input: &Path, output: &Path) -> Check<Value> {
+        let request: IdentityInput = read(input)?;
+        need(
+            request.schema == "cec-dpos-s05-p3-identity-v1" && request.root == root,
+            "DPOS_P3_IDENTITY_SCOPE",
+        )?;
+        directory(&root.join("w"))?;
+        let mut owners = BTreeMap::new();
+        for (name, label) in OWNERS.into_iter().chain([("reserve", "reserve")]) {
+            let path = root.join("w").join(name);
+            directory(&path)?;
+            need(
+                !path.join("setup-command").exists(),
+                "DPOS_P3_PRE_ENROLLMENT_ONLY",
+            )?;
+            owners.insert(
+                label,
+                hex::encode(ck(
+                    setup::prepare_wallet_identity(&path),
+                    "DPOS_P3_OWNER_IDENTITY",
+                )?),
+            );
+        }
+        let result = json!({"schema":"cec-dpos-s05-p3-identities-v1", "owners":owners,
+            "admission_key_hex":hex::encode(authority(root,"admission")?.verifying_key().to_bytes())});
+        save(output, &result)?;
+        Ok(result)
+    }
+
+    fn genesis_plan(prepared: &PreparedP3, finalizer: [u8; 32]) -> Check<gp::Plan> {
+        let bootstrap = ck(
+            Bootstrap::decode(&ck(hex::decode(&prepared.bootstrap_hex), "DPOS_P3_HEX")?),
+            "DPOS_P3_BOOTSTRAP",
+        )?;
+        need(
+            prepared.schema == "cec-dpos-s05-p3-genesis-prepared-v1"
+                && prepared.registrations.len() == DposP3Local::MEMBERS
+                && prepared.protocol_minimum > 0
+                && prepared.protocol_minimum <= BONDS[3]
+                && bootstrap.native_precision == 0,
+            "DPOS_P3_PREPARED",
+        )?;
+        let network = bootstrap.network;
+        let mut keys = BTreeSet::new();
+        let mut owners = BTreeSet::new();
+        let mut registrations = prepared
+            .registrations
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let registration = r.native()?;
+                need(
+                    registration.pool == gp::stable_pool_id(network, registration.operator)
+                        && registration.initial_commission == RATES[i]
+                        && registration.commission == RATES[i]
+                        && registration.maximum_commission == RATES[i]
+                        && registration.self_bond_minimum == prepared.protocol_minimum
+                        && registration.metadata == "CEC DPoS S05 P3 isolated development"
+                        && registration.sequence == 0
+                        && !registration.paused
+                        && !registration.retired
+                        && keys.insert(registration.consensus)
+                        && owners.insert(registration.financial_owner.bytes()),
+                    "DPOS_P3_FIXED_REGISTRATION",
+                )?;
+                Ok(gp::SignedRegistration {
+                    registration,
+                    admin_signature: [0; 64],
+                    consensus_pop: [0; 64],
+                })
+            })
+            .collect::<Check<Vec<_>>>()?;
+        // The canonical partition order is by authenticated pool ID, not native position.
+        registrations.sort_by_key(|r| r.registration.pool);
+        Ok(gp::Plan {
+            config: gp::Config {
+                network,
+                campaign: cec_nam::digest(b"CEC/DPoS/S05-P3/campaign", &[&network]),
+                rules: cec_nam::digest(b"CEC/DPoS/S05-P3/rules", &[&network]),
+                cutoff_policy: cec_nam::digest(b"CEC/DPoS/S05-P3/cutoff", &[&network]),
+                finalizer,
+                protocol_self_bond_minimum: prepared.protocol_minimum,
+                schedule: gp::Schedule {
+                    origin_height: 0,
+                    interval_blocks: 1_000_000,
+                },
+                classes: vec![
+                    gp::AllocationClass::PublicRecipient,
+                    gp::AllocationClass::PublicInventory,
+                    gp::AllocationClass::PeerLync,
+                    gp::AllocationClass::PublicRecipient,
+                    gp::AllocationClass::PublicRecipient,
+                ],
+            },
+            registrations,
+            instructions: vec![],
+            finalizer_signature: [0; 64],
+        })
+    }
+
+    fn prepare(root: &Path, input: &Path, output: &Path) -> Check<Value> {
+        let native = root.join("native");
+        let request: Value = read(input)?;
+        need(
+            request["schema"] == "cec-lab-generation-request-v0"
+                && request["run_directory"].as_str() == native.to_str()
+                && input == native.join("generation-request.json")
+                && output == native.join("dpos-genesis-prepared.json"),
+            "DPOS_P3_REQUEST_SCOPE",
+        )?;
+        let plan = &request["plan"];
+        let selected = &plan["dpos_p3"];
+        let validators = request["validators"].as_array().ok_or("DPOS_P3_TOPOLOGY")?;
+        need(
+            plan["validator_count"].as_u64() == Some(4)
+                && validators.len() == 4
+                && selected["initial_height"].as_u64() == Some(1)
+                && plan["dpos_i5"].is_null()
+                && selected["local_profile_hex"].as_str()
+                    == Some(hex::encode(DposP3Local::identity()).as_str()),
+            "DPOS_P3_PROFILE",
+        )?;
+        let minimum = selected["protocol_minimum"]
+            .as_u64()
+            .ok_or("DPOS_P3_MINIMUM")?;
+        need(minimum > 0 && minimum <= BONDS[3], "DPOS_P3_MINIMUM")?;
+        let admission = authority(root, "admission")?.verifying_key().to_bytes();
+        need(
+            plan["nam_admission_key_hex"].as_str() == Some(hex::encode(admission).as_str()),
+            "DPOS_P3_ADMISSION",
+        )?;
+        let owner = |label: &str| -> Check<FieldBytes> {
+            ck(
+                FieldBytes::new(id(plan["nam_owners"][label]
+                    .as_str()
+                    .ok_or("DPOS_P3_OWNER")?)?),
+                "DPOS_P3_OWNER",
+            )
+        };
+        let owners = OWNERS
+            .map(|(_, label)| owner(label))
+            .into_iter()
+            .collect::<Check<Vec<_>>>()?;
+        need(
+            owners
+                .iter()
+                .map(|o| o.bytes())
+                .collect::<BTreeSet<_>>()
+                .len()
+                == 4,
+            "DPOS_P3_DISTINCT_OWNERS",
+        )?;
+        let mut network = [0; 32];
+        OsRng.fill_bytes(&mut network);
+        let bootstrap = ck(
+            Bootstrap {
+                network,
+                native_precision: 0,
+                admission_key: admission,
+            }
+            .encode(),
+            "DPOS_P3_BOOTSTRAP",
+        )?;
+        // Use the common 200T initializer. No extra token or duplicated bonded allocations.
+        let registry = ck(
+            supply::encode_registry(
+                &NativeSupply {
+                    precision: 0,
+                    genesis_issued: supply::GENESIS_CEC,
+                    future_issued: 0,
+                    burned: 0,
+                    eligible_rewards: 0,
+                },
+                &[],
+            ),
+            "DPOS_P3_REGISTRY",
+        )?;
+        let allocations = [
+            (0, 100_000_000_000_000, owners[0]),
+            (1, 48_000_000_000_000, owner("reserve")?),
+            (2, 50_000_000_000_000, owners[1]),
+            (3, 1_000_000_000_000, owners[2]),
+            (4, 1_000_000_000_000, owners[3]),
+        ]
+        .map(|(ordinal, amount, owner)| Allocation {
+            asset: NATIVE,
+            ordinal,
+            amount,
+            owner,
+        });
+        let allocations = ck(
+            supply::encode_allocations(&allocations),
+            "DPOS_P3_ALLOCATIONS",
+        )?;
+        let config = GenesisConfig {
+            bootstrap: &bootstrap,
+            registry: &registry,
+            allocations: &allocations,
+        };
+        let state = ck(
+            AllocationState::initialize(&config, &config),
+            "DPOS_P3_DECLARATIONS",
+        )?;
+        let profile = ck(Artifacts::derive(), "DPOS_P3_PROFILE")?;
+        let policy = cec_nam::fees::ResourcePolicy {
+            weights: cec_nam::fees::ResourceUsage {
+                public_bytes: 1,
+                decode_items: 1,
+                monetary_proofs: 1,
+                auth_signatures: 1,
+                state_queries: 1,
+                nullifier_writes: 1,
+                output_appends: 1,
+            },
+            max_public_bytes: plan["consensus_limits"]["max_checkpoint_bytes"]
+                .as_u64()
+                .ok_or("DPOS_P3_LIMIT")?,
+            max_work: 2_000_000,
+        };
+        let mut registrations = Vec::with_capacity(4);
+        let mut consensus_keys = BTreeSet::new();
+        for (i, validator) in validators.iter().enumerate() {
+            need(
+                validator["operator_id"].as_str() == Some(format!("v{i:03}").as_str()),
+                "DPOS_P3_MEMBER_ORDER",
+            )?;
+            let consensus = id(validator["comet_public_key_hex"]
+                .as_str()
+                .ok_or("DPOS_P3_NATIVE_KEY")?)?;
+            ck(supply::key(consensus), "DPOS_P3_NATIVE_KEY")?;
+            need(consensus_keys.insert(consensus), "DPOS_P3_DUPLICATE_KEY")?;
+            let operator = authority(root, &format!("operator-v{i:03}"))?
+                .verifying_key()
+                .to_bytes();
+            registrations.push(Registration {
+                pool_hex: hex::encode(gp::stable_pool_id(network, operator)),
+                operator_hex: hex::encode(operator),
+                consensus_hex: hex::encode(consensus),
+                financial_owner_hex: hex::encode(owners[i].bytes()),
+                initial_commission: RATES[i],
+                commission: RATES[i],
+                maximum_commission: RATES[i],
+                self_bond_minimum: minimum,
+                metadata: "CEC DPoS S05 P3 isolated development".into(),
+                sequence: 0,
+                paused: false,
+                retired: false,
+            });
+        }
+        let mut prepared = PreparedP3 {
+            schema: "cec-dpos-s05-p3-genesis-prepared-v1".into(),
+            bootstrap_hex: hex::encode(bootstrap),
+            registry_hex: hex::encode(registry),
+            allocations_hex: hex::encode(allocations),
+            proof_hex: hex::encode(profile.identity()),
+            policy_hex: hex::encode(ck(policy.id(), "DPOS_P3_POLICY")?),
+            registration_context_hex: String::new(),
+            registrations,
+            protocol_minimum: minimum,
+        };
+        let genesis = genesis_plan(
+            &prepared,
+            authority(root, "finalizer")?.verifying_key().to_bytes(),
+        )?;
+        let context = ck(
+            genesis.registration_context(
+                &state,
+                profile.identity(),
+                ck(policy.id(), "DPOS_P3_POLICY")?,
+            ),
+            "DPOS_P3_CONTEXT",
+        )?;
+        prepared.registration_context_hex = hex::encode(context);
+        for (i, registration) in prepared.registrations.iter().enumerate() {
+            save(
+                &native.join(format!("dpos-genesis-pop-request-v{i:03}.json")),
+                &json!({
+                "schema":"cec-dpos-s05-p3-genesis-pop-v1", "context_hex":hex::encode(context), "registration":registration }),
+            )?;
+        }
+        save(output, &prepared)?;
+        Ok(json!({"status":"PUBLIC_GENESIS_CONTEXT_PREPARED", "members":4}))
+    }
+
+    fn finish(root: &Path, input: &Path, output: &Path) -> Check<Value> {
+        let native = root.join("native");
+        need(
+            input == native.join("dpos-genesis-prepared.json")
+                && output == native.join("dpos-genesis-output.json"),
+            "DPOS_P3_FINISH_SCOPE",
+        )?;
+        let prepared: PreparedP3 = read(input)?;
+        let bootstrap = ck(hex::decode(&prepared.bootstrap_hex), "DPOS_P3_HEX")?;
+        let registry = ck(hex::decode(&prepared.registry_hex), "DPOS_P3_HEX")?;
+        let allocations = ck(hex::decode(&prepared.allocations_hex), "DPOS_P3_HEX")?;
+        let config = GenesisConfig {
+            bootstrap: &bootstrap,
+            registry: &registry,
+            allocations: &allocations,
+        };
+        let state = ck(
+            AllocationState::initialize(&config, &config),
+            "DPOS_P3_DECLARATIONS",
+        )?;
+        let finalizer = authority(root, "finalizer")?;
+        let mut plan = genesis_plan(&prepared, finalizer.verifying_key().to_bytes())?;
+        let proof = id(&prepared.proof_hex)?;
+        let policy = id(&prepared.policy_hex)?;
+        let context = ck(
+            plan.registration_context(&state, proof, policy),
+            "DPOS_P3_CONTEXT",
+        )?;
+        need(
+            id(&prepared.registration_context_hex)? == context,
+            "DPOS_P3_CONTEXT",
+        )?;
+        for (i, registration) in prepared.registrations.iter().enumerate() {
+            let pop: Value = read(&native.join(format!("dpos-genesis-pop-result-v{i:03}.json")))?;
+            need(
+                pop["schema"] == "cec-dpos-s05-p3-genesis-pop-result-v1"
+                    && pop["context_hex"] == prepared.registration_context_hex
+                    && pop["public_key_hex"] == registration.consensus_hex,
+                "DPOS_P3_POP_BINDING",
+            )?;
+            let signature: [u8; 64] = ck(
+                ck(
+                    hex::decode(pop["signature_hex"].as_str().ok_or("DPOS_P3_POP")?),
+                    "DPOS_P3_POP",
+                )?
+                .try_into(),
+                "DPOS_P3_POP",
+            )?;
+            let registration = registration.native()?;
+            ck(
+                ck(supply::key(registration.consensus), "DPOS_P3_NATIVE_KEY")?.verify_strict(
+                    &ck(registration.pop_message(context), "DPOS_P3_POP")?,
+                    &Signature::from_bytes(&signature),
+                ),
+                "DPOS_P3_POP",
+            )?;
+            let operator = authority(root, &format!("operator-v{i:03}"))?;
+            need(
+                registration.operator == operator.verifying_key().to_bytes(),
+                "DPOS_P3_OPERATOR_BINDING",
+            )?;
+            let signed = plan
+                .registrations
+                .iter_mut()
+                .find(|r| r.registration.pool == registration.pool)
+                .ok_or("DPOS_P3_POOL")?;
+            signed.consensus_pop = signature;
+            signed.admin_signature = operator
+                .sign(&ck(registration.admin_message(context), "DPOS_P3_ADMIN")?)
+                .to_bytes();
+        }
+        let context = ck(
+            plan.instruction_context(&state, proof, policy),
+            "DPOS_P3_INSTRUCTION_CONTEXT",
+        )?;
+        let artifacts = ck(gp::OwnerArtifacts::derive(), "DPOS_P3_OWNER_RELATION")?;
+        // Ordinal order is canonical even though validator/pool order need not be.
+        for (i, (owner, _)) in OWNERS.iter().enumerate() {
+            let directory = root.join("w").join(owner);
+            need(
+                !directory.join("setup-command").exists(),
+                "DPOS_P3_PRE_ENROLLMENT_ONLY",
+            )?;
+            let master = ck(
+                setup::read(&directory.join("setup-secrets"), 224),
+                "DPOS_P3_OWNER_SECRET",
+            )?;
+            need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
+            let seed: &[u8; 32] = ck(master[..32].try_into(), "DPOS_P3_SEED")?;
+            let secret = ck(crate::nam_spending_secret(seed), "DPOS_P3_OWNER_SECRET")?;
+            let instruction = gp::Instruction {
+                allocation: gp::AllocationKey {
+                    asset: NATIVE,
+                    ordinal: ORDINALS[i],
+                },
+                revision: 1,
+                legs: vec![gp::Leg {
+                    pool: id(&prepared.registrations[i].pool_hex)?,
+                    amount: BONDS[i],
+                    role: gp::Role::SelfBond,
+                }],
+            };
+            let evidence = ck(
+                artifacts.prove(
+                    secret.field(),
+                    ck(instruction.message(context), "DPOS_P3_INSTRUCTION")?,
+                ),
+                "DPOS_P3_OWNER_PROOF",
+            )?;
+            plan.instructions.push(gp::SignedInstruction {
+                instruction,
+                evidence,
+            });
+        }
+        plan.finalizer_signature = finalizer
+            .sign(&ck(
+                plan.manifest_message(&state, proof, policy),
+                "DPOS_P3_MANIFEST",
+            )?)
+            .to_bytes();
+        let partition = ck(plan.encode(), "DPOS_P3_PLAN")?;
+        let authenticated_partition = ck(
+            gp::Partition::authenticate(&partition, &state, proof, policy),
+            "DPOS_P3_AUTHENTICATION",
+        )?;
+        need(
+            authenticated_partition.totals().liquid == 151_000_000_000_000
+                && authenticated_partition.totals().bonded == 4_000_000_000_000
+                && authenticated_partition.totals().locked == 45_000_000_000_000
+                && authenticated_partition.pools().len() == 4
+                && authenticated_partition.pools().iter().all(|p| p.selected),
+            "DPOS_P3_PARTITION",
+        )?;
+        let genesis = ck(
+            genesis::build_partitioned(&config, proof, policy, &partition),
+            "DPOS_P3_GENESIS",
+        )?;
+        let result = json!({"schema":"cec-dpos-s05-p3-genesis-bundle-v1", "bootstrap_hex":prepared.bootstrap_hex,
+            "registry_hex":prepared.registry_hex,"allocations_hex":prepared.allocations_hex,"partition_hex":hex::encode(partition),
+            "genesis_artifact_hex":hex::encode(genesis::artifact_identity(&genesis))});
+        save(output, &result)?;
+        Ok(
+            json!({"status":"AUTHENTICATED_GENESIS_BUNDLE_CREATED", "owner_proofs_generated":4,
+            "consensus_pops_verified":4, "admin_signatures_generated":4, "finalizer_signatures_generated":1}),
+        )
+    }
+
+    pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
+        let root = PathBuf::from(ROOT);
+        ck(setup::private_directory(&root), "DPOS_P3_PRIVATE_ROOT")?;
+        need(
+            input.starts_with(&root) && output.starts_with(&root),
+            "DPOS_P3_EXACT_ROOT",
+        )?;
+        match stage {
+            "identity" => identities(&root, input, output),
+            "prepare" => prepare(&root, input, output),
+            "finish" => finish(&root, input, output),
+            _ => Err("DPOS_P3_STAGE".into()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn prepared() -> PreparedP3 {
+            let network = [31; 32];
+            let key = |n| SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes();
+            PreparedP3 {
+                schema: "cec-dpos-s05-p3-genesis-prepared-v1".into(),
+                bootstrap_hex: hex::encode(
+                    Bootstrap {
+                        network,
+                        native_precision: 0,
+                        admission_key: key(32),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+                registry_hex: String::new(),
+                allocations_hex: String::new(),
+                proof_hex: String::new(),
+                policy_hex: String::new(),
+                registration_context_hex: String::new(),
+                protocol_minimum: 1_000_000,
+                registrations: (0..4)
+                    .map(|i| Registration {
+                        pool_hex: hex::encode(gp::stable_pool_id(network, key(40 + i))),
+                        operator_hex: hex::encode(key(40 + i)),
+                        consensus_hex: hex::encode(key(50 + i)),
+                        financial_owner_hex: hex::encode({
+                            let mut owner = [0; 32];
+                            owner[0] = i + 1;
+                            owner
+                        }),
+                        initial_commission: RATES[i as usize],
+                        commission: RATES[i as usize],
+                        maximum_commission: RATES[i as usize],
+                        self_bond_minimum: 1_000_000,
+                        metadata: "CEC DPoS S05 P3 isolated development".into(),
+                        sequence: 0,
+                        paused: false,
+                        retired: false,
+                    })
+                    .collect(),
+            }
+        }
+
+        #[test]
+        fn fixed_four_registration_mapping_and_nonfirst_refusals() {
+            let mut prepared = prepared();
+            let plan = genesis_plan(&prepared, [1; 32]).unwrap();
+            assert_eq!(plan.registrations.len(), 4);
+            assert!(
+                plan.registrations
+                    .windows(2)
+                    .all(|p| p[0].registration.pool < p[1].registration.pool)
+            );
+            for original in &prepared.registrations {
+                let original = original.native().unwrap();
+                assert!(
+                    plan.registrations
+                        .iter()
+                        .any(|r| r.registration == original)
+                );
+            }
+            prepared.registrations[3].commission = 1;
+            assert!(genesis_plan(&prepared, [1; 32]).is_err());
+            prepared.registrations[3].commission = RATES[3];
+            prepared.registrations[3].consensus_hex =
+                prepared.registrations[0].consensus_hex.clone();
+            assert!(genesis_plan(&prepared, [1; 32]).is_err());
+            prepared.registrations.pop();
+            assert!(genesis_plan(&prepared, [1; 32]).is_err());
+        }
     }
 }
 

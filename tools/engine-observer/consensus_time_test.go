@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -66,7 +67,7 @@ func TestS2ConsensusTimeSignedNanosFullSuffix(t *testing.T) {
 	if err = runFrom(genesisFile, digest(raw), blocks, 2, &first, &suffix); err != nil {
 		t.Fatal(err)
 	}
-	if llwrSuffixPrefix(t, suffix.Bytes(), 2) != last {
+	if !reflect.DeepEqual(llwrSuffixPrefix(t, suffix.Bytes(), 2), last) {
 		t.Fatal("full/suffix authenticated time differs")
 	}
 	// Even a quorum-authenticated changed timestamp cannot replace the exact
@@ -198,7 +199,7 @@ func TestS2ExportSignedReleaseFixture(t *testing.T) {
 	if err = runFrom(filepath.Join(root, "engine-genesis.json"), digest(encoded), blocks, 3, &prefix, &suffix); err != nil {
 		t.Fatal(err)
 	}
-	if llwrSuffixPrefix(t, full.Bytes(), 3) != llwrSuffixPrefix(t, suffix.Bytes(), 3) {
+	if !reflect.DeepEqual(llwrSuffixPrefix(t, full.Bytes(), 3), llwrSuffixPrefix(t, suffix.Bytes(), 3)) {
 		t.Fatal("release signed suffix disagrees")
 	}
 	manifest["engine_genesis_sha256"] = digest(encoded)
