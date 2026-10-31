@@ -22,6 +22,7 @@ import tempfile
 import time
 import types
 import unittest
+import uuid
 from unittest import mock
 
 
@@ -57,13 +58,14 @@ SUBJECT = subject_code()
 
 def lifecycle_subject_code():
     tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+    names = {"LabError", "require", "encoded", "write_new", "atomic_json"}
     body = [node for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in {"LabError", "require"}]
-    assert len(body) == 2
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
+    assert {node.name for node in body} == names
     run = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Run")
     methods = [node for node in run.body if isinstance(node, ast.FunctionDef)
-               and node.name in {"check_process", "terminate"}]
-    assert len(methods) == 2
+               and node.name in {"check_process", "terminate", "spawn", "save_processes", "latest"}]
+    assert len(methods) == 5
     body.append(ast.ClassDef(name="Run", bases=[], keywords=[], body=methods, decorator_list=[]))
     return compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(DRIVER), "exec")
 
@@ -495,6 +497,205 @@ class LifecycleTerminationTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[1], signal.SIGTERM)
         self.assertIsNone(self.record["terminal"])
         self.assertIsNone(self.child.poll())
+
+
+class LifecycleSpawnTests(unittest.TestCase):
+    """Real disposable children through the maintained spawn/publication path."""
+    class Expired(BaseException):
+        pass
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cec-lab-spawn-")
+        self.addCleanup(temporary.cleanup)
+        self.run_path = Path(temporary.name)
+        (self.run_path / "logs").mkdir(mode=0o700)
+        scope = {"__file__": str(DRIVER), "Path": Path, "ROOT": self.run_path,
+                 "os": os, "signal": signal, "select": select, "subprocess": subprocess,
+                 "uuid": uuid, "time": time, "json": json,
+                 "node_bench_event_path": lambda *_args: None}
+        exec(LIFECYCLE_SUBJECT, scope)
+        self.subject = types.SimpleNamespace(**scope)
+        self.run = self.subject.Run()
+        self.run.path = self.run_path
+        self.run.manifest = {"run_id": "disposable-spawn", "resources": {
+            "engine_workers": 1, "node_proof_threads": 1}}
+        self.run.manifest_hash = "1" * 64
+        self.run.require_reference_signing = lambda: None
+        self.argv = ["/bin/sleep", "60"]
+        self.run.launch_arguments = lambda *_args: self.argv
+        self.native_state = {"retained_test_history": "unchanged"}
+        self.guard_saves = []
+        self.run.native_preflight = lambda _operator: self.native_state
+        self.run.save_native_guard = lambda *args: self.guard_saves.append(args)
+        self.children = []
+        self.addCleanup(self.reap_children)
+        real_popen = subprocess.Popen
+
+        def tracked(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            self.children.append(child)
+            return child
+
+        self.real_popen = real_popen
+        self.tracked_popen = tracked
+        patcher = mock.patch.object(subprocess, "Popen", side_effect=tracked)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.rows = []
+
+    def reap_children(self):
+        for child in self.children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+    def raising_handlers(self):
+        def expired(signum, _frame):
+            raise self.Expired(str(signum))
+
+        for signum in (signal.SIGALRM, signal.SIGTERM):
+            old = signal.signal(signum, expired)
+            self.addCleanup(signal.signal, signum, old)
+        return expired, {s: signal.getsignal(s) for s in (
+            signal.SIGALRM, signal.SIGTERM, signal.SIGINT)}
+
+    def assert_reaped(self):
+        self.assertTrue(self.children)
+        for child in self.children:
+            self.assertIsNotNone(child.returncode)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child.pid, os.WNOHANG)
+
+    def spawn(self, kind="node"):
+        return self.run.spawn({"operator_id": "disposable"}, kind, self.rows)
+
+    def test_raised_alarm_immediately_after_popen_captures_and_reaps_handle(self):
+        _, handlers = self.raising_handlers()
+        descriptors = len(os.listdir("/proc/self/fd"))
+
+        def interrupted(*args, **kwargs):
+            child = self.tracked_popen(*args, **kwargs)
+            signal.raise_signal(signal.SIGALRM)
+            return child
+
+        with mock.patch.object(subprocess, "Popen", side_effect=interrupted):
+            with self.assertRaises(self.Expired):
+                self.spawn()
+        self.assert_reaped()
+        self.assertEqual(self.rows, [])
+        self.assertFalse((self.run_path / "processes.json").exists())
+        self.assertEqual({s: signal.getsignal(s) for s in handlers}, handlers)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), descriptors)
+
+    def test_proc_identity_failure_reaps_without_inventing_record(self):
+        read_text = Path.read_text
+
+        def failed(path, *args, **kwargs):
+            if self.children and path == Path(f"/proc/{self.children[-1].pid}/stat"):
+                raise OSError("disposable proc read refused")
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", failed):
+            with self.assertRaisesRegex(OSError, "disposable proc read refused"):
+                self.spawn()
+        self.assert_reaped()
+        self.assertEqual(self.rows, [])
+
+    def test_interrupted_publication_retains_reaped_record_and_native_guard(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                self.rows = []
+                save = self.run.save_processes
+                calls = []
+
+                def interrupted(rows):
+                    calls.append(copy.deepcopy(rows))
+                    if len(calls) == 1:
+                        if published:
+                            save(rows)
+                        raise self.Expired("disposable publication interrupted")
+                    save(rows)
+
+                with mock.patch.object(self.run, "save_processes", side_effect=interrupted):
+                    with self.assertRaisesRegex(self.Expired, "disposable publication interrupted"):
+                        self.spawn("engine")
+                self.assert_reaped()
+                self.assertEqual(len(calls), 2)
+                self.assertIsNone(calls[0][0]["terminal"])
+                self.assertEqual(self.rows[0]["terminal"], "STOPPED_STARTUP_FAILURE_REAPED")
+                stored = json.loads((self.run_path / "processes.json").read_bytes())
+                self.assertEqual(stored["processes"], self.rows)
+                self.assertEqual(self.rows[0]["native_signing_state_before"], self.native_state)
+                self.assertTrue(all(args[2:] == (True, "before_owned_engine_launch")
+                                    for args in self.guard_saves))
+
+    def test_persistent_publication_failure_still_reaps_and_preserves_uncertainty(self):
+        def failed(_rows):
+            raise OSError("disposable publication unavailable")
+
+        with mock.patch.object(self.run, "save_processes", side_effect=failed):
+            with self.assertRaisesRegex(OSError, "disposable publication unavailable"):
+                self.spawn()
+        self.assert_reaped()
+        self.assertEqual(len(self.rows), 1)
+        self.assertEqual(self.rows[0]["terminal"], "STOPPED_STARTUP_FAILURE_REAPED")
+        self.assertFalse((self.run_path / "processes.json").exists())
+
+    def test_signal_during_restoration_and_second_signal_during_cleanup(self):
+        expired, handlers = self.raising_handlers()
+        real_signal = signal.signal
+        injected = False
+
+        def restore(signum, handler):
+            nonlocal injected
+            old = real_signal(signum, handler)
+            if signum == signal.SIGTERM and handler is expired and not injected:
+                injected = True
+                signal.raise_signal(signal.SIGTERM)
+            return old
+
+        def tracked(*args, **kwargs):
+            child = self.tracked_popen(*args, **kwargs)
+            terminate = child.terminate
+
+            def interrupted_cleanup():
+                signal.raise_signal(signal.SIGALRM)
+                terminate()
+
+            child.terminate = interrupted_cleanup
+            return child
+
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        with mock.patch.object(signal, "signal", side_effect=restore), \
+                mock.patch.object(subprocess, "Popen", side_effect=tracked):
+            with self.assertRaises(self.Expired):
+                self.spawn()
+        self.assertTrue(injected)
+        self.assert_reaped()
+        self.assertEqual({s: signal.getsignal(s) for s in handlers}, handlers)
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), mask)
+
+    def test_success_preserves_child_signal_mask_and_ignored_disposition(self):
+        old_handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_handler)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, mask)
+        expected = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        result = self.run_path / "child-signals.json"
+        self.argv = [sys.executable, "-c", "import json,signal,time; "
+            f"open({str(result)!r},'w').write(json.dumps(["
+            "sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK,set())),"
+            "signal.getsignal(signal.SIGTERM)==signal.SIG_IGN])); time.sleep(60)"]
+        row = self.spawn()
+        deadline = time.monotonic()+5
+        while not result.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        observed = json.loads(result.read_bytes())
+        self.assertEqual(observed, [sorted(int(s) for s in expected), True])
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), expected)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        self.assertIsNone(row["terminal"])
+        self.assertEqual(json.loads((self.run_path / "processes.json").read_bytes())["processes"], [row])
 
 
 class RenewedAdmissionTests(unittest.TestCase):

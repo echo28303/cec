@@ -1885,26 +1885,77 @@ class Run:
         bench_path = node_bench_event_path(self.path, name, kind)
         if bench_path is not None:
             environment["CEC_BENCH_NODE_EVENTS"] = str(bench_path)
-        with log_path.open("xb") as log:
-            process = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log,
-                                       stderr=subprocess.STDOUT, start_new_session=True, env=environment)
-        fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
-        record = {"operator": name, "kind": kind, "pid": process.pid, "start_ticks": fields[19],
-                  "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                  "executable": executable, "argv": argv, "log": "logs/" + name_log,
-                  "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
-        if kind == "node" and getattr(self, "_s28_node_selection", None) is not None:
-            selected = self._s28_node_selection
-            record["node_selection_sha256"] = selected["sha256"]
-            record["node_binary_sha256"] = selected["value"]["roles"]["node"]["sha256"]
-            record["native_launcher_sha256"] = selected["value"]["roles"]["native_launcher"]["sha256"]
-        if bench_path is not None:
-            record["bench_events"] = str(bench_path.relative_to(self.path))
-        if kind == "engine":
-            record["native_signing_state_before"] = native_state
-        processes.append(record)
-        self.save_processes(processes)
-        return record
+        import threading
+        process = record = None
+        launch_signals = {signal.SIGALRM, signal.SIGTERM, signal.SIGINT}
+        try:
+            with log_path.open("xb") as log:
+                handlers, pending = {}, []
+
+                def defer(signum, frame):
+                    pending.append((signum, frame))
+
+                try:
+                    # A raising Python handler must not lose the Popen handle
+                    # between CALL and STORE_FAST. Do not block exec's inherited
+                    # signal mask or alter default/ignored signal dispositions.
+                    if threading.current_thread() is threading.main_thread():
+                        for signum in launch_signals:
+                            handler = signal.getsignal(signum)
+                            if callable(handler):
+                                handlers[signum] = handler
+                                signal.signal(signum, defer)
+                    process = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log,
+                                               stderr=subprocess.STDOUT, start_new_session=True, env=environment)
+                finally:
+                    # The handle is now captured (or Popen itself failed).
+                    # Restore every handler before a pending signal can raise.
+                    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, set(handlers))
+                    try:
+                        for signum, handler in handlers.items():
+                            signal.signal(signum, handler)
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+                    for signum, frame in pending:
+                        handlers[signum](signum, frame)
+            fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+            record = {"operator": name, "kind": kind, "pid": process.pid, "start_ticks": fields[19],
+                      "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                      "executable": executable, "argv": argv, "log": "logs/" + name_log,
+                      "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
+            if kind == "node" and getattr(self, "_s28_node_selection", None) is not None:
+                selected = self._s28_node_selection
+                record["node_selection_sha256"] = selected["sha256"]
+                record["node_binary_sha256"] = selected["value"]["roles"]["node"]["sha256"]
+                record["native_launcher_sha256"] = selected["value"]["roles"]["native_launcher"]["sha256"]
+            if bench_path is not None:
+                record["bench_events"] = str(bench_path.relative_to(self.path))
+            if kind == "engine":
+                record["native_signing_state_before"] = native_state
+            processes.append(record)
+            self.save_processes(processes)
+            return record
+        except BaseException:
+            if process is not None:
+                # This unreaped, exclusively owned Popen handle is authority to
+                # stop this child even when no /proc identity could be published.
+                # A second controller signal cannot interrupt owned cleanup.
+                blocked = signal.pthread_sigmask(signal.SIG_BLOCK, launch_signals)
+                try:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                    if record is not None:
+                        record["terminal"] = "STOPPED_STARTUP_FAILURE_REAPED"
+                        if not any(row is record for row in processes):
+                            processes.append(record)
+                        self.save_processes(processes)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+            raise
 
     def terminate(self, record: dict) -> None:
         require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
