@@ -569,6 +569,7 @@ impl Node {
                         let mut s28_maintenance_work = false;
                         let mut s28_publication_work = false;
                         let mut s28_read_work = false;
+                        let mut s28_admission_work = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
@@ -845,6 +846,7 @@ impl Node {
                                 metrics.add(metric::BODY_ALLOCS, 1);
                                 let mut bytes = Zeroizing::new(vec![0; h.length]);
                                 read_deadline(&mut stream, &mut bytes, deadline, &metrics)?;
+                                s28_admission_work = current_s28;
                                 #[cfg(test)]
                                 if let Some(hook) = &store.hook {
                                     hook(if matches!(h.op, 3 | 4) {
@@ -903,6 +905,8 @@ impl Node {
                             Some("S11")
                         } else if current_s28 && s09 && op == 2 {
                             Some("S09")
+                        } else if current_s28 && s10 {
+                            Some("S10")
                         } else {
                             None
                         };
@@ -917,7 +921,14 @@ impl Node {
                         let raw = match result {
                             Ok(v) => Zeroizing::new(v),
                             Err(e) => {
-                                read_failure(if s28_read_work { "HANDLER" } else { "INGRESS" }, e);
+                                read_failure(
+                                    if s28_read_work || s28_admission_work {
+                                        "HANDLER"
+                                    } else {
+                                        "INGRESS"
+                                    },
+                                    e,
+                                );
                                 if !authorized {
                                     // No capability authority: one fixed refusal, no
                                     // reflected query/operation or existence diagnostic.
@@ -953,6 +964,7 @@ impl Node {
                         let reply_deadline = if s28_maintenance_work
                             || s28_publication_work
                             || s28_read_work
+                            || s28_admission_work
                         {
                             Instant::now() + Duration::from_secs(2)
                         } else {
@@ -1032,3 +1044,195 @@ pub mod authority_store;
 
 #[cfg(test)]
 mod s24_metadata_tests;
+
+#[cfg(test)]
+mod s28_admission_reply_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct Clock;
+    impl admission::Clock for Clock {
+        fn seconds(&self) -> Result<u64> {
+            Ok(100)
+        }
+    }
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn exchange(socket: &Path, request: &[u8]) -> Result<Vec<u8>> {
+        let mut stream = UnixStream::connect(socket).map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .write_all(request)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let mut size = [0; 4];
+        stream
+            .read_exact(&mut size)
+            .map_err(|_| Error::PersistenceUncertain)?;
+        let n = u32::from_be_bytes(size) as usize;
+        if n > protocol::RESPONSE_FIXED + admission::TICKET_LEN {
+            return Err(Error::Invalid);
+        }
+        let mut response = size.to_vec();
+        response.resize(4 + n, 0);
+        stream
+            .read_exact(&mut response[4..])
+            .map_err(|_| Error::PersistenceUncertain)?;
+        Ok(response)
+    }
+
+    #[test]
+    fn authenticated_s28_s10_put_replies_after_ingress_deadline() -> Result<()> {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).map_err(|_| Error::StorageUnavailable)?;
+        let root =
+            std::env::temp_dir().join(format!("pndr-s10-reply-{}", u64::from_be_bytes(random)));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let _temp = Temp(root.clone());
+        let namespace_root = root.join("namespace");
+        let metrics = Arc::new(Metrics::default());
+        let namespace = [2; 32];
+        let stage = [5; 32];
+        let lane = [10; 32];
+        let policy = admission::Policy::s28_local([3; 32], [4; 32], 100)?;
+        let grants = [(1, stage), (2, [7; 32])]
+            .into_iter()
+            .map(|(right, id)| protocol::Grant {
+                capacity: protocol::Capacity::S28LocalV1,
+                namespace,
+                id,
+                right,
+                max_object: protocol::MAX_OBJECT as u32,
+                max_bytes: 64 * 1024 * 1024,
+                max_objects: 16,
+                generation: 1,
+            })
+            .collect();
+        let permissions = [
+            (1, stage, [0; 32]),
+            (2, [6; 32], [0; 32]),
+            (3, [8; 32], [9; 32]),
+        ]
+        .into_iter()
+        .map(|(right, grant, set_request)| admission::PermissionFields {
+            namespace,
+            grant,
+            account: policy.account,
+            policy: policy.id,
+            stage,
+            set_request,
+            generation: 1,
+            right,
+        })
+        .collect();
+        let (funded, _, _) = store::Store::provision_journal_service(
+            &namespace_root,
+            [1; 32],
+            namespace,
+            store::Limits {
+                objects: pndr_s28_capacity::S28Local::NAMESPACE_OBJECTS,
+                bytes: pndr_s28_capacity::S28Local::NAMESPACE_BYTES,
+            },
+            grants,
+            policy.clone(),
+            permissions,
+            catalog::DiscoverFields::new(namespace, [15; 32], [16; 32], 1, 2)?,
+            catalog::reserved_metadata(&policy)?,
+            journal::LaneFields {
+                lane,
+                config: protocol::Capacity::S28LocalV1.config_binding(
+                    namespace,
+                    policy.account,
+                    policy.id,
+                    lane,
+                ),
+                writer_generation: 1,
+                writer_session: [11; 32],
+                writer_grant: [12; 32],
+                read_grant: [13; 32],
+                recovery_grant: [14; 32],
+            },
+            Some(&[17; 32]),
+            metrics.clone(),
+        )?;
+        let store =
+            store::Store::open_with_clock(&namespace_root, metrics.clone(), Arc::new(Clock))?;
+        let request = [41; 32];
+        let object = [31; 32];
+        let bytes = b"genuine delayed S28 admission";
+        let body = admission::reserve_body(
+            object,
+            bytes.len() as u32,
+            protocol::hash(bytes, &metrics),
+            140,
+        );
+        let ticket = store.handle10(
+            &admission::Header10 {
+                op: 1,
+                permission: funded.permissions[0].clone(),
+                request,
+                length: body.len(),
+            },
+            &body,
+        )?;
+        let pin = store.pin();
+        drop(store);
+        let mut node = Node::open_with_clock(&namespace_root, metrics.clone(), Arc::new(Clock))?;
+        let delay = Arc::new(AtomicBool::new(true));
+        node.set_hook(Arc::new(move |stage| {
+            if stage == Stage::BeforeWork && delay.swap(false, Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(2100));
+            }
+            Ok(())
+        }));
+        let checked_store = node.test_store();
+        let socket = namespace_root.join("m.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_stop = stop.clone();
+        let child = thread::spawn(move || node.serve_current_s28_batches(child_stop));
+        // Always stop/join the disposable server, including the old-code EOF.
+        let result = (|| {
+            let mut body = ticket.clone();
+            body.extend_from_slice(bytes);
+            let raw = exchange(
+                &socket,
+                &admission::request(2, &funded.permissions[0], request, &body)?,
+            )?;
+            let receipt = protocol::Receipt::verify(
+                admission::response_body(&raw, 2, &request)?,
+                &pin,
+                &namespace,
+                &object,
+                &metrics,
+            )?;
+            receipt.verify_bytes(bytes, &metrics)?;
+            assert_eq!(
+                checked_store.test_oracle()?,
+                [1, 1, 1, 1, 1, bytes.len() as u64]
+            );
+            let counts = checked_store.admission_oracle()?;
+            let refused = exchange(
+                &socket,
+                &admission::request(2, &funded.permissions[1], request, &body)?,
+            )?;
+            assert_eq!(
+                refused.as_slice(),
+                protocol::response(0, &[0; 32], Err(Error::Denied)).as_slice()
+            );
+            assert_eq!(checked_store.admission_oracle()?, counts);
+            checked_store.audit()?;
+            Ok(())
+        })();
+        stop.store(true, Ordering::SeqCst);
+        child.join().map_err(|_| Error::Invalid)??;
+        result
+    }
+}
