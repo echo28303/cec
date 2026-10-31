@@ -2640,7 +2640,7 @@ fn poll_recipient_discovery(client: &RuntimeClient) -> Check<Option<u16>> {
 
     // Discovery admits background work; only Observed carries its completed
     // counts. The generic contact API rejects Discover before sending IPC.
-    match client.discover_contact_payments(8) {
+    match client.discover_contact_payments(crate::pndr_api::MAX_ACTIVITY) {
         Ok(reply) => match reply.status {
             ResponseStatus::Observed => match reply.contact_payment {
                 Some(Response::Discovery { new_payments, .. }) => {
@@ -2648,7 +2648,13 @@ fn poll_recipient_discovery(client: &RuntimeClient) -> Check<Option<u16>> {
                 }
                 _ => Err("I5_RECIPIENT_DISCOVERY_REPLY"),
             },
-            ResponseStatus::Refused => Err("I5_RECIPIENT_DISCOVERY_REFUSED"),
+            ResponseStatus::Refused => {
+                eprintln!(
+                    "DPOS_I5_RECIPIENT_DISCOVERY status=REFUSED code={}",
+                    json!(reply.error_code)
+                );
+                Err("I5_RECIPIENT_DISCOVERY_REFUSED")
+            }
             ResponseStatus::Stopped => Err("I5_RECIPIENT_DISCOVERY_STOPPED"),
             ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown => Ok(None),
         },
@@ -2867,7 +2873,9 @@ fn recipient_discovery_uses_async_sdk_and_refuses_bad_replies() {
             assert!(matches!(
                 message.command,
                 TypedRuntimeCommand::ContactPayment {
-                    operation: Command::Discover { limit: 8 }
+                    operation: Command::Discover {
+                        limit: crate::pndr_api::MAX_ACTIVITY
+                    }
                 }
             ));
             assert!(message.reply.try_send(response).is_ok());
