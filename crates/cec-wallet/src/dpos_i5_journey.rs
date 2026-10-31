@@ -2625,12 +2625,8 @@ impl Journey {
                     !actor.is_finished() && Instant::now() < end,
                     "I5_RECIPIENT_IMPORT_DEADLINE",
                 )?;
-                if let Ok(Response::Discovery { new_payments, .. }) =
-                    client.contact_payment(Command::Discover { limit: 8 })
-                {
-                    if new_payments > 0 {
-                        return Ok(json!({"new_payments":new_payments}));
-                    }
+                if let Some(new_payments) = poll_recipient_discovery(client)? {
+                    return Ok(json!({"new_payments":new_payments}));
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -2638,6 +2634,34 @@ impl Journey {
         self.snapshot(input, false)
     }
 }
+
+fn poll_recipient_discovery(client: &RuntimeClient) -> Check<Option<u16>> {
+    use crate::runtime_ipc::ResponseStatus;
+
+    // Discovery admits background work; only Observed carries its completed
+    // counts. The generic contact API rejects Discover before sending IPC.
+    match client.discover_contact_payments(8) {
+        Ok(reply) => match reply.status {
+            ResponseStatus::Observed => match reply.contact_payment {
+                Some(Response::Discovery { new_payments, .. }) => {
+                    Ok((new_payments > 0).then_some(new_payments))
+                }
+                _ => Err("I5_RECIPIENT_DISCOVERY_REPLY"),
+            },
+            ResponseStatus::Refused => Err("I5_RECIPIENT_DISCOVERY_REFUSED"),
+            ResponseStatus::Stopped => Err("I5_RECIPIENT_DISCOVERY_STOPPED"),
+            ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown => Ok(None),
+        },
+        Err(
+            ClientError::UnknownQueryOriginal
+            | ClientError::Deferred
+            | ClientError::Io
+            | ClientError::Busy,
+        ) => Ok(None),
+        Err(_) => Err("I5_RECIPIENT_DISCOVERY_CLIENT"),
+    }
+}
+
 // Scheduling metadata only. No serialized readiness or financial permit is
 // accepted: the actual local release path invokes this one-use owned channel
 // only after ESCAPE and its initial guard, and rechecks every subsequent write.
@@ -2792,6 +2816,78 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         Ok(result)
     })()
     .inspect_err(|code| eprintln!("DPOS_I5_FAILURE stage={code}"))
+}
+
+#[cfg(test)]
+#[test]
+fn recipient_discovery_uses_async_sdk_and_refuses_bad_replies() {
+    use crate::runtime_ipc::{
+        ResponseCode, ResponseStatus, RuntimeResponse, TypedRuntimeCommand, UnixServer,
+        bounded_actor_channels,
+    };
+    use std::os::unix::fs::DirBuilderExt;
+
+    let directory = std::env::temp_dir().join(format!(
+        "cec-i5-recipient-discovery-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let state = directory.join("client");
+    dir(&state).unwrap();
+    let socket = directory.join("owner.sock");
+    let (channels, inbox) = bounded_actor_channels();
+    let server = UnixServer::bind(&socket, channels).unwrap();
+    let client = RuntimeClient::open(&socket, &state).unwrap();
+    let peer = std::thread::spawn(move || {
+        let mut empty = RuntimeResponse::new(ResponseStatus::Observed);
+        empty.contact_payment = Some(Response::Discovery {
+            new_requests: 0,
+            new_payments: 0,
+        });
+        let mut completed = RuntimeResponse::new(ResponseStatus::Observed);
+        completed.contact_payment = Some(Response::Discovery {
+            new_requests: 0,
+            new_payments: 1,
+        });
+        for response in [
+            RuntimeResponse::new(ResponseStatus::Accepted),
+            empty,
+            completed,
+            RuntimeResponse::refused(ResponseCode::RuntimeRefused),
+            RuntimeResponse::new(ResponseStatus::Observed),
+        ] {
+            let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                message.command,
+                TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Discover { limit: 8 }
+                }
+            ));
+            assert!(message.reply.try_send(response).is_ok());
+        }
+    });
+    assert_eq!(poll_recipient_discovery(&client), Ok(None));
+    assert_eq!(poll_recipient_discovery(&client), Ok(None));
+    assert_eq!(poll_recipient_discovery(&client), Ok(Some(1)));
+    assert_eq!(
+        poll_recipient_discovery(&client),
+        Err("I5_RECIPIENT_DISCOVERY_REFUSED")
+    );
+    assert_eq!(
+        poll_recipient_discovery(&client),
+        Err("I5_RECIPIENT_DISCOVERY_REPLY")
+    );
+    peer.join().unwrap();
+    drop(server);
+    drop(client);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(test)]
