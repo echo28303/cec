@@ -4292,11 +4292,25 @@ impl Run {
             "SUPPLY_QUERY_PREPARED",
         )?;
         let label = self.unused_label(&format!("supply-query-{stage}"))?;
-        self.actor(
+        // This is the existing read-only observation allowance, not a new
+        // financial parent. Fresh S08 startup and queries share one deadline.
+        let started = Instant::now();
+        let observation_end = if self.root == Path::new(FRESH_SUPPLY_ROOT) {
+            let seconds = self.input["native_ready_parent_seconds"]
+                .as_u64()
+                .filter(|seconds| *seconds == 7200)
+                .ok_or("FRESH_PROSPECTIVE_OBSERVATION_TIMEOUT_REQUIRED")?;
+            Some(started + Duration::from_secs(seconds))
+        } else {
+            None
+        };
+        self.actor_until(
             Self::supply_sender(stage),
             target,
             true,
             &label,
+            observation_end,
+            None,
             |client, actor| {
                 let retained = ck(
                     client.load(
@@ -4313,26 +4327,89 @@ impl Run {
                             .ok_or("QUERY_REQUEST_HASH")?,
                     "QUERY_EXACT_ORIGINAL_CLIENT_BYTES",
                 )?;
-                let end = Instant::now() + Duration::from_secs(120);
+                // Preserve the original non-S08 startup and query allowances.
+                let end = observation_end
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(120));
+                let mut attempts = 0u64;
+                let mut changes = 0u8;
+                let mut last_class = "not_started".to_owned();
                 loop {
-                    need(
-                        !actor.is_finished() && Instant::now() < end,
-                        "SUPPLY_QUERY_REOPEN_DEADLINE",
-                    )?;
-                    if let Ok(reply) = client.query_original(&retained) {
-                        if let Some(Response::Operation { operation }) = reply.contact_payment {
-                            need(
-                                operation.command_id.as_deref() == original["command"].as_str()
-                                    && operation.transaction_id_hex.as_deref()
-                                        == prepared["transaction"].as_str()
-                                    && operation.supply == self.supply_request(stage)?
-                                    && operation.financial == api::FinancialState::VerifiedFinal
-                                    && operation.initial_protection
-                                        == api::InitialProtection::Established,
-                                "SUPPLY_QUERY_EXACT_SETTLED_OPERATION",
-                            )?;
-                            return Ok(());
+                    if actor.is_finished() || Instant::now() >= end {
+                        // Closed enum classes only; never request/operation DATA.
+                        eprintln!(
+                            "NAM_SUPPLY_QUERY stage=TIMEOUT class={} attempts={} elapsed_ms={} actor_finished={}",
+                            last_class, attempts, started.elapsed().as_millis(), actor.is_finished(),
+                        );
+                        return Err("SUPPLY_QUERY_REOPEN_DEADLINE".into());
+                    }
+                    attempts += 1;
+                    let queried = client.query_original(&retained);
+                    let class = match &queried {
+                        Ok(reply) => json!({"status":reply.status,"error_code":reply.error_code,"client_class":"none"}).to_string(),
+                        Err(error) => json!({"status":"none","error_code":"none","client_class":error.to_string()}).to_string(),
+                    };
+                    if class != last_class {
+                        // Bound repeated transient class oscillation. A timeout
+                        // always records the final class even after this cap.
+                        if changes < 16 {
+                            eprintln!(
+                                "NAM_SUPPLY_QUERY stage=RESPONSE class={} attempts={} elapsed_ms={}",
+                                class, attempts, started.elapsed().as_millis(),
+                            );
+                            changes += 1;
                         }
+                        last_class = class;
+                    }
+                    if Instant::now() >= end {
+                        eprintln!(
+                            "NAM_SUPPLY_QUERY stage=TIMEOUT class={} attempts={} elapsed_ms={} actor_finished={}",
+                            last_class, attempts, started.elapsed().as_millis(), actor.is_finished(),
+                        );
+                        return Err("SUPPLY_QUERY_REOPEN_DEADLINE".into());
+                    }
+                    match queried {
+                        Ok(reply) => match reply.status {
+                            ResponseStatus::Observed => {
+                                need(reply.error_code.is_none(), "SUPPLY_QUERY_OBSERVED_ERROR")?;
+                                let Some(Response::Operation { operation }) = reply.contact_payment else {
+                                    return Err("SUPPLY_QUERY_INVALID_OPERATION_DTO".into());
+                                };
+                                need(
+                                    operation.command_id.as_deref() == original["command"].as_str()
+                                        && operation.transaction_id_hex.as_deref()
+                                            == prepared["transaction"].as_str()
+                                        && operation.supply == self.supply_request(stage)?
+                                        && operation.financial == api::FinancialState::VerifiedFinal
+                                        && operation.initial_protection
+                                            == api::InitialProtection::Established,
+                                    "SUPPLY_QUERY_EXACT_SETTLED_OPERATION",
+                                )?;
+                                return Ok(());
+                            }
+                            ResponseStatus::Unknown | ResponseStatus::Deferred => {
+                                need(reply.contact_payment.is_none(), "SUPPLY_QUERY_TRANSIENT_DTO")?;
+                                need(
+                                    matches!(reply.error_code,
+                                        None | Some(crate::runtime_ipc::ResponseCode::QueryCommand
+                                            | crate::runtime_ipc::ResponseCode::TransportBusy
+                                            | crate::runtime_ipc::ResponseCode::TransportFailure
+                                            | crate::runtime_ipc::ResponseCode::HistoryNotReady)),
+                                    "SUPPLY_QUERY_NONTRANSIENT_RESPONSE",
+                                )?;
+                            }
+                            ResponseStatus::Refused
+                                if matches!(reply.error_code,
+                                    Some(crate::runtime_ipc::ResponseCode::TransportBusy
+                                        | crate::runtime_ipc::ResponseCode::HistoryNotReady)) =>
+                            {
+                                need(reply.contact_payment.is_none(), "SUPPLY_QUERY_TRANSIENT_DTO")?;
+                            }
+                            ResponseStatus::Refused => return Err("SUPPLY_QUERY_REFUSED".into()),
+                            ResponseStatus::Stopped => return Err("SUPPLY_QUERY_STOPPED".into()),
+                            ResponseStatus::Accepted => return Err("SUPPLY_QUERY_INVALID_STATUS".into()),
+                        },
+                        Err(ClientError::UnknownQueryOriginal | ClientError::Deferred | ClientError::Busy) => (),
+                        Err(error) => return Err(format!("SUPPLY_QUERY_CLIENT_{error}")),
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -4357,6 +4434,7 @@ impl Run {
             &json!({"stage":stage,"height":target,"command":original["command"],"transaction":prepared["transaction"],"financial":"verified_final","initial_protection":"established","proof_jobs_started":0,"network_jobs_started":0}),
         )
     }
+
     fn supply_capture(&self, stage: usize, target: u64, suffix: &str) -> Check {
         need(stage < 10, "EXACT_SUPPLY_STAGE")?;
         let record: Value = ck(
