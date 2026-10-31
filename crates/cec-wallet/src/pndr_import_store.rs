@@ -421,47 +421,108 @@ impl WalletStore {
     /// association or financial authority is created for this check.
     #[cfg(test)]
     pub(crate) fn pndr_test_revisit_completed_imports(&mut self) -> Result<usize> {
-        self.ensure_committed()?;
-        let before_progress = encode(&self.pndr_progress()?)?;
-        let progress = self.pndr_progress()?;
-        if progress.reconciled > progress.delivered || progress.delivered > 128 {
-            return Err(WalletError::Artifact);
-        }
-        let before_generation = self.generation();
-        let before_head = self
-            .joint_head()?
-            .selection_hash()
-            .map_err(|_| WalletError::History)?;
-        let mut imports = Vec::new();
-        let mut notes = std::collections::BTreeSet::new();
-        for sequence in 1..=progress.reconciled {
-            let state = self.pndr_delivery_state(sequence)?;
-            if state.disposition != ImportDisposition::Imported {
-                continue;
+        let mut stage = "COMMITTED";
+        let (mut delivered, mut reconciled, mut completed) = (0, 0, 0);
+        let (mut scanned, mut distinct, mut revisited) = (0u64, 0usize, 0usize);
+        let mut loaded = false;
+        let result = (|| {
+            self.ensure_committed()?;
+            stage = "PROGRESS";
+            let before_progress = encode(&self.pndr_progress()?)?;
+            let progress = self.pndr_progress()?;
+            delivered = progress.delivered;
+            reconciled = progress.reconciled;
+            completed = progress.completed;
+            loaded = true;
+            eprintln!(
+                "PNDR_COMPLETED_IMPORT_REVISIT stage=START class=none delivered={delivered} reconciled={reconciled} completed={completed} scanned={scanned} distinct={distinct}"
+            );
+            // 128 bounds a reconciliation page, not retained delivery history.
+            stage = "PROGRESS_BOUND";
+            if progress.reconciled > progress.delivered {
+                return Err(WalletError::Artifact);
             }
-            let nf = state.nullifier.ok_or(WalletError::Artifact)?;
-            let note = self.nam_note(&nf)?.ok_or(WalletError::Artifact)?;
-            let association = self.pndr_association(&nf)?.ok_or(WalletError::Artifact)?;
-            if self.pndr_spent_association(&nf)?.is_some() {
-                continue;
+            stage = "BASELINE_HEAD";
+            let before_generation = self.generation();
+            let before_head = self
+                .joint_head()?
+                .selection_hash()
+                .map_err(|_| WalletError::History)?;
+            let mut imports = Vec::new();
+            let mut notes = std::collections::BTreeSet::new();
+            for sequence in 1..=progress.reconciled {
+                scanned += 1;
+                stage = "DELIVERY_STATE";
+                let state = self.pndr_delivery_state(sequence)?;
+                if state.disposition != ImportDisposition::Imported {
+                    continue;
+                }
+                stage = "NULLIFIER";
+                let nf = state.nullifier.ok_or(WalletError::Artifact)?;
+                stage = "NOTE";
+                let note = self.nam_note(&nf)?.ok_or(WalletError::Artifact)?;
+                stage = "ASSOCIATION";
+                let association = self.pndr_association(&nf)?.ok_or(WalletError::Artifact)?;
+                stage = "SPENT_ASSOCIATION";
+                if self.pndr_spent_association(&nf)?.is_some() {
+                    continue;
+                }
+                notes.insert(nf);
+                distinct = notes.len();
+                imports.push((sequence, state, note, association));
             }
-            notes.insert(nf);
-            imports.push((sequence, state, note, association));
-        }
-        if notes.len() < 2 || imports.len() < 2 {
-            return Err(WalletError::Request);
-        }
-        // Ordered earlier and later entries expose a cursor oscillation that
-        // a single-note rediscovery cannot detect. This is the actual guarded
-        // store commit boundary used after ordinary authenticated preparation.
-        for (sequence, state, note, association) in &imports {
-            self.pndr_publish_import(
-                *sequence,
-                state.clone(),
-                Some(note.clone()),
-                Some(association.clone()),
-                None,
-            )?;
+            stage = "DISTINCT_COMPLETED_IMPORTS";
+            if notes.len() < 2 || imports.len() < 2 {
+                return Err(WalletError::Request);
+            }
+            // Ordered earlier and later entries expose a cursor oscillation that
+            // a single-note rediscovery cannot detect. This is the actual guarded
+            // store commit boundary used after ordinary authenticated preparation.
+            for (sequence, state, note, association) in &imports {
+                stage = "PUBLISH_REVISIT";
+                self.pndr_publish_import(
+                    *sequence,
+                    state.clone(),
+                    Some(note.clone()),
+                    Some(association.clone()),
+                    None,
+                )?;
+                stage = "VERIFY_UNCHANGED";
+                if self.generation() != before_generation
+                    || self
+                        .joint_head()?
+                        .selection_hash()
+                        .map_err(|_| WalletError::History)?
+                        != before_head
+                    || encode(&self.pndr_progress()?)?.as_slice() != before_progress.as_slice()
+                    || self.pndr_delivery_state(*sequence)? != *state
+                    || self.nam_note(&note.nullifier)?.as_ref() != Some(note)
+                    || self.pndr_association(&note.nullifier)?.as_ref() != Some(association)
+                {
+                    return Err(WalletError::Artifact);
+                }
+                revisited += 1;
+            }
+            // Probe the actual retained association boundary with a changed
+            // clone only. The ordinary validator refuses before any commit.
+            let (sequence, state, note, association) =
+                imports.first().ok_or(WalletError::Request)?;
+            let mut wrong = association.clone();
+            wrong.tid[0] ^= 1;
+            stage = "WRONG_ASSOCIATION_REFUSAL";
+            if !matches!(
+                self.pndr_publish_import(
+                    *sequence,
+                    state.clone(),
+                    Some(note.clone()),
+                    Some(wrong),
+                    None
+                ),
+                Err(WalletError::Note)
+            ) {
+                return Err(WalletError::Artifact);
+            }
+            stage = "VERIFY_REFUSAL_UNCHANGED";
             if self.generation() != before_generation
                 || self
                     .joint_head()?
@@ -470,11 +531,24 @@ impl WalletStore {
                     != before_head
                 || encode(&self.pndr_progress()?)?.as_slice() != before_progress.as_slice()
                 || self.pndr_delivery_state(*sequence)? != *state
+                || self.nam_note(&note.nullifier)?.as_ref() != Some(note)
+                || self.pndr_association(&note.nullifier)?.as_ref() != Some(association)
             {
                 return Err(WalletError::Artifact);
             }
+            eprintln!(
+                "PNDR_COMPLETED_IMPORT_REVISIT stage=PASS class=none delivered={delivered} reconciled={reconciled} completed={completed} scanned={scanned} distinct={distinct} revisited={revisited} wrong_association_refused=true"
+            );
+            Ok(imports.len())
+        })();
+        if let Err(error) = &result {
+            // WalletError's display and these stages are closed enum labels.
+            // No note, nullifier, association or retained payload is printed.
+            eprintln!(
+                "PNDR_COMPLETED_IMPORT_REVISIT stage={stage} class={error} progress_loaded={loaded} delivered={delivered} reconciled={reconciled} completed={completed} scanned={scanned} distinct={distinct} revisited={revisited}"
+            );
         }
-        Ok(imports.len())
+        result
     }
 
     /// The entire authenticated sender change set and consumed input retirement
