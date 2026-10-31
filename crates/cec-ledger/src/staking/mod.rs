@@ -1,4 +1,4 @@
-//! Bounded, authenticated single-pool staking for the separately authorized local profile.
+//! Bounded, authenticated multi-pool staking for the separately authorized local profile.
 //! The common ledger owns activation, issuance, fee debit and native note append.
 mod accountant;
 mod codec;
@@ -68,19 +68,7 @@ pub struct State {
     genesis: Genesis,
     config: Config,
     binding: Id,
-    cohort: Id,
-    pool_id: Id,
-    consensus: Id,
-    minimum: u64,
-    initial_assets: Units,
-    pool: Pool,
-    operator: Units,
-    delegation: Units,
-    commission: rewards::Commission,
-    held: Units,
-    // Diagnostics of actual transfers out of this module, never spendable balances.
-    paid_native: u128,
-    funded_rewards: u128,
+    pools: BTreeMap<Id, PoolAccount>,
     commitments: Vec<FieldBytes>,
     spent: BTreeSet<Id>,
     consumed: BTreeSet<Id>,
@@ -90,13 +78,28 @@ pub struct State {
     seconds: u64,
     nanos: u32,
     blocks: BTreeMap<u64, scheduler::BlockRecord>,
-    current: Power,
+    current: Vec<Power>,
     schedules: BTreeMap<u64, scheduler::Scheduled>,
-    history: BTreeMap<u64, Power>,
+    history: BTreeMap<u64, Vec<Power>>,
     evidence: Vec<ObservedEvidence>,
     in_progress: Option<BlockEffects>,
 }
 
+/// Pool-local assets and rights. Sources, claim conflicts and activation are global.
+#[derive(Clone, PartialEq, Eq)]
+struct PoolAccount {
+    cohort: Id,
+    consensus: Id,
+    minimum: u64,
+    initial_assets: Units,
+    pool: Pool,
+    operator: Units,
+    delegation: Units,
+    commission: rewards::Commission,
+    held: Units,
+    paid_native: u128,
+    funded_rewards: u128,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Diagnostics {
     pub backing: Units,
@@ -126,34 +129,18 @@ impl State {
             return Err(Reject::Context);
         }
         let pools = genesis.partition().pools();
-        if pools.len() != 1 || genesis.partition().entitlements().len() > MAX_CLAIMS / 8 {
-            return Err(Reject::Bounds);
-        }
-        let p = &pools[0];
-        let r = &p.registration;
-        if !p.selected
-            || (config.local_profile != commission_core_profile()
-                && (r.commission != 0 || r.initial_commission != 0 || r.maximum_commission != 0))
-            || r.paused
-            || r.retired
-            || r.sequence != 0
+        if pools.is_empty()
+            || pools.len() > MAX_CLAIMS
+            || genesis
+                .partition()
+                .entitlements()
+                .len()
+                .checked_mul(8)
+                .and_then(|n| n.checked_add(pools.len() * 16))
+                .is_none_or(|n| n > MAX_CLAIMS)
+            || (config.local_profile != commission_core_profile() && pools.len() != 1)
         {
-            return Err(Reject::Authorization);
-        }
-        let operator = Units::from_atoms(u64::try_from(p.self_bond).map_err(|_| Reject::Bounds)?)?;
-        let delegation =
-            Units::from_atoms(u64::try_from(p.delegation).map_err(|_| Reject::Bounds)?)?;
-        let total = operator.checked_add(delegation)?;
-        let minimum = config.protocol_minimum.max(r.self_bond_minimum);
-        let power = registry::select(
-            r.pool,
-            r.consensus,
-            Pool::new(total, total)?,
-            operator,
-            minimum,
-        )?;
-        if u128::from(power.power) != p.power {
-            return Err(Reject::Context);
+            return Err(Reject::Bounds);
         }
         let binding = digest(
             b"CEC/DPoS/local-state/v1",
@@ -163,34 +150,71 @@ impl State {
                 &codec::config_bytes(config),
             ],
         );
-        let cohort = digest(
-            b"CEC/DPoS/immutable-genesis-cohort/v1",
-            &[&binding, &r.pool],
-        );
+        codec::capacity_bytes(pools.len(), genesis.partition().entitlements().len())?;
+        let mut accounts = BTreeMap::new();
+        for p in pools {
+            let r = &p.registration;
+            if (config.local_profile != commission_core_profile()
+                && (r.commission != 0 || r.initial_commission != 0 || r.maximum_commission != 0))
+                || r.retired
+                || r.sequence != 0
+            {
+                return Err(Reject::Authorization);
+            }
+            let operator =
+                Units::from_atoms(u64::try_from(p.self_bond).map_err(|_| Reject::Bounds)?)?;
+            let delegation =
+                Units::from_atoms(u64::try_from(p.delegation).map_err(|_| Reject::Bounds)?)?;
+            let total = operator.checked_add(delegation)?;
+            // This bounded development domain retains funded operators for every candidate.
+            if total == Units::ZERO || operator == Units::ZERO {
+                return Err(Reject::Authorization);
+            }
+            accounts.insert(
+                r.pool,
+                PoolAccount {
+                    cohort: digest(
+                        b"CEC/DPoS/immutable-genesis-cohort/v1",
+                        &[&binding, &r.pool],
+                    ),
+                    consensus: r.consensus,
+                    minimum: config.protocol_minimum.max(r.self_bond_minimum),
+                    initial_assets: total,
+                    pool: Pool::new(total, total)?,
+                    operator,
+                    delegation,
+                    commission: rewards::Commission::default(),
+                    held: Units::ZERO,
+                    paid_native: 0,
+                    funded_rewards: 0,
+                },
+            );
+        }
+        let current = registry::select_all(&accounts, &BTreeSet::new(), genesis)?;
+        for p in pools {
+            if p.selected != current.iter().any(|v| v.pool == p.registration.pool)
+                || (p.selected
+                    && current
+                        .iter()
+                        .find(|v| v.pool == p.registration.pool)
+                        .is_none_or(|v| u128::from(v.power) != p.power))
+            {
+                return Err(Reject::Context);
+            }
+        }
         let mut history = BTreeMap::new();
-        history.insert(config.initial_height, power);
+        history.insert(config.initial_height, current.clone());
         let state = Self {
             genesis: genesis.clone(),
             config,
             binding,
-            cohort,
-            pool_id: r.pool,
-            consensus: r.consensus,
-            minimum,
-            initial_assets: total,
-            pool: Pool::new(total, total)?,
-            operator,
-            delegation,
-            commission: rewards::Commission::default(),
-            held: Units::ZERO,
-            paid_native: 0,
-            funded_rewards: 0,
+            pools: accounts,
             commitments: vec![],
             spent: BTreeSet::new(),
             consumed: BTreeSet::new(),
             reserved_slots: (genesis.partition().entitlements().len() * 8) as u32
                 + if config.local_profile == commission_core_profile() {
-                    16
+                    16 * pools.len() as u32
                 } else {
                     0
                 },
@@ -199,7 +223,7 @@ impl State {
             seconds: 0,
             nanos: 0,
             blocks: BTreeMap::new(),
-            current: power,
+            current,
             schedules: BTreeMap::new(),
             history,
             evidence: vec![],
@@ -223,8 +247,17 @@ impl State {
     pub fn seconds(&self) -> u64 {
         self.seconds
     }
-    pub fn pool(&self) -> Pool {
-        self.pool
+    pub fn pool_ids(&self) -> Vec<Id> {
+        self.pools.keys().copied().collect()
+    }
+    pub fn pool_for(&self, id: Id) -> Result<Pool> {
+        Ok(self.account(id)?.pool)
+    }
+    fn account(&self, id: Id) -> Result<&PoolAccount> {
+        self.pools.get(&id).ok_or(Reject::Authorization)
+    }
+    fn account_mut(&mut self, id: Id) -> Result<&mut PoolAccount> {
+        self.pools.get_mut(&id).ok_or(Reject::Authorization)
     }
     pub fn commitments(&self) -> &[FieldBytes] {
         &self.commitments
@@ -278,65 +311,111 @@ impl State {
             maturity_seconds: 0,
             reservation: [0; 32],
             exposures: vec![cec_nam::dpos::Exposure::new(
-                self.cohort,
+                self.account(e.pool)?.cohort,
                 Units::from_atoms(e.amount)?,
             )],
         })
     }
-    pub fn diagnostics(&self) -> Diagnostics {
-        Diagnostics {
-            backing: self.pool.backing,
-            held_reserve: self.held,
-            paid_native: self.paid_native,
-            funded_rewards: self.funded_rewards,
-            operator_units: self.operator,
-            delegator_units: self.delegation,
-            commission_units: self.commission.minted,
-            commission_reserve: self.commission.reserve,
-            commission_materialized_units: self.commission.claimed_units,
-            commission_materialized_reserve: self.commission.claimed_reserve,
-            commission_rate_carry: self.commission.rate_carry,
+    pub fn diagnostics_for(&self, id: Id) -> Result<Diagnostics> {
+        let p = self.account(id)?;
+        Ok(Diagnostics {
+            backing: p.pool.backing,
+            held_reserve: p.held,
+            paid_native: p.paid_native,
+            funded_rewards: p.funded_rewards,
+            operator_units: p.operator,
+            delegator_units: p.delegation,
+            commission_units: p.commission.minted,
+            commission_reserve: p.commission.reserve,
+            commission_materialized_units: p.commission.claimed_units,
+            commission_materialized_reserve: p.commission.claimed_reserve,
+            commission_rate_carry: p.commission.rate_carry,
             claim_count: self.commitments.len(),
             reserved_slots: self.reserved_slots,
             evidence: self.evidence_status(),
+        })
+    }
+    /// Global asset diagnostics. Pool carries have no meaningful aggregate; query each pool.
+    pub fn diagnostics(&self) -> Diagnostics {
+        let mut d = self
+            .diagnostics_for(*self.pools.keys().next().expect("validated pools"))
+            .expect("validated pool");
+        for id in self.pools.keys().skip(1) {
+            let p = self.diagnostics_for(*id).expect("validated pool");
+            d.backing = d.backing.checked_add(p.backing).expect("conserved assets");
+            d.held_reserve = d
+                .held_reserve
+                .checked_add(p.held_reserve)
+                .expect("conserved assets");
+            d.paid_native += p.paid_native;
+            d.funded_rewards += p.funded_rewards;
+            d.operator_units = d
+                .operator_units
+                .checked_add(p.operator_units)
+                .expect("bounded units");
+            d.delegator_units = d
+                .delegator_units
+                .checked_add(p.delegator_units)
+                .expect("bounded units");
+            d.commission_units = d
+                .commission_units
+                .checked_add(p.commission_units)
+                .expect("bounded units");
+            d.commission_reserve = d
+                .commission_reserve
+                .checked_add(p.commission_reserve)
+                .expect("conserved assets");
+            d.commission_materialized_units = d
+                .commission_materialized_units
+                .checked_add(p.commission_materialized_units)
+                .expect("bounded units");
+            d.commission_materialized_reserve = d
+                .commission_materialized_reserve
+                .checked_add(p.commission_materialized_reserve)
+                .expect("conserved assets");
+            d.commission_rate_carry = 0;
         }
+        d
     }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
-        Pool::new(self.pool.backing, self.pool.supply)?;
-        if self.operator.checked_add(self.delegation)? != self.pool.supply
-            || u128::from(self.pool.backing.get())
-                .checked_add(u128::from(self.commission.reserve.get()))
-                .and_then(|v| v.checked_add(u128::from(self.held.get())))
-                .and_then(|v| v.checked_add(self.paid_native))
-                .ok_or(Reject::Bounds)?
-                != u128::from(self.initial_assets.get())
-                    .checked_add(self.funded_rewards)
-                    .ok_or(Reject::Bounds)?
-            || self.commitments.len() + self.reserved_slots as usize > MAX_CLAIMS
+        if self.commitments.len() + self.reserved_slots as usize > MAX_CLAIMS
             || self.requests.len() > MAX_CLAIMS
             || self.blocks.len() > MAX_BLOCKS
             || self.evidence.len() > MAX_CLAIMS
         {
             return Err(Reject::State);
         }
-        self.validate_commission()?;
-        self.root()?;
-        let reserved = self
-            .requests
-            .values()
-            .filter(|r| r.result.is_none())
-            .try_fold(Units::ZERO, |u, r| u.checked_add(r.pending.units))?;
-        if reserved > self.delegation {
-            return Err(Reject::State);
+        let mut total = 0u128;
+        for (id, p) in &self.pools {
+            Pool::new(p.pool.backing, p.pool.supply)?;
+            let assets = u128::from(p.pool.backing.get())
+                .checked_add(u128::from(p.commission.reserve.get()))
+                .and_then(|v| v.checked_add(u128::from(p.held.get())))
+                .and_then(|v| v.checked_add(p.paid_native))
+                .ok_or(Reject::Bounds)?;
+            let funded = u128::from(p.initial_assets.get())
+                .checked_add(p.funded_rewards)
+                .ok_or(Reject::Bounds)?;
+            if p.operator.checked_add(p.delegation)? != p.pool.supply || assets != funded {
+                return Err(Reject::State);
+            }
+            total = total.checked_add(assets).ok_or(Reject::Bounds)?;
+            self.validate_commission(*id)?;
+            let reserved = self
+                .requests
+                .values()
+                .filter(|r| r.result.is_none() && r.pending.pool == *id)
+                .try_fold(Units::ZERO, |u, r| u.checked_add(r.pending.units))?;
+            if reserved > p.delegation {
+                return Err(Reject::State);
+            }
         }
-        registry::select(
-            self.pool_id,
-            self.consensus,
-            self.pool,
-            self.operator,
-            self.minimum,
-        )?;
+        if total > u128::from(cec_nam::dpos::MAX) {
+            return Err(Reject::Bounds);
+        }
+        registry::validate(&self.current)?;
+        self.root()?;
         Ok(())
     }
 }

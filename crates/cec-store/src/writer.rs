@@ -100,7 +100,7 @@ pub struct CheckpointRecord {
     pub tree_size: u64,
     pub engine_block_hash: Id,
     pub native_input: Option<cec_ledger::NativeBlockInput>,
-    pub validator_update: Option<cec_ledger::staking::Power>,
+    pub validator_update: Option<Vec<cec_ledger::staking::Power>>,
     pub entries: Vec<Vec<u8>>,
     pub committed: bool,
 }
@@ -1385,7 +1385,7 @@ impl State {
                         "meta",
                         b"schema",
                         if self.ledger.staking().is_some() {
-                            b"CEC-STORE-DPOS-2".as_slice()
+                            b"CEC-STORE-DPOS-P2-1".as_slice()
                         } else {
                             b"CEC-STORE-NAM-4".as_slice()
                         },
@@ -1683,7 +1683,7 @@ impl State {
                         tree_size: *tree_size,
                         engine_block_hash: *engine_block_hash,
                         native_input: native_input.clone(),
-                        validator_update: *validator_update,
+                        validator_update: validator_update.clone(),
                         entries: entries.clone(),
                         committed: false,
                     }),
@@ -1896,7 +1896,7 @@ fn stage_event(p: &CheckpointRecord) -> Event {
         tree_size: p.tree_size,
         engine_block_hash: p.engine_block_hash,
         native_input: p.native_input.clone(),
-        validator_update: p.validator_update,
+        validator_update: p.validator_update.clone(),
         entries: p.entries.clone(),
     }
 }

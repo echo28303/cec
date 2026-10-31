@@ -510,12 +510,11 @@ impl Node {
         }
         let key = descriptor.members()[0].comet_public_key;
         let staking = original.staking().ok_or(Code::WrongProfile)?;
-        if staking
-            .authority_at(1)
-            .map_err(|_| Code::SafetyHalt)?
-            .consensus
-            != key
-        {
+        let initial = staking.authority_at(1).map_err(|_| Code::SafetyHalt)?;
+        let [initial] = initial.as_slice() else {
+            return Err(Code::WrongProfile);
+        };
+        if initial.consensus != key {
             return Err(Code::WrongProfile);
         }
         let permit = descriptor

@@ -105,7 +105,7 @@ impl NetworkDescriptor {
             return Err(LedgerError::Descriptor);
         }
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
-        let core_commission = v["schema_version"] == "cec-network-dpos-s05-p1-core-v1";
+        let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let dpos = core_commission || v["schema_version"] == "cec-network-dpos-i5-local-v1";
         let mut names = vec![
             "schema_version",
@@ -242,13 +242,23 @@ impl NetworkDescriptor {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if dpos
-            && (members.len() != 1
-                || genesis.partition().pools().len() != 1
-                || members[0].comet_public_key
-                    != genesis.partition().pools()[0].registration.consensus)
-        {
-            return Err(LedgerError::Descriptor);
+        if dpos {
+            let registered = genesis
+                .partition()
+                .pools()
+                .iter()
+                .map(|p| p.registration.consensus)
+                .collect::<BTreeSet<_>>();
+            let configured = members
+                .iter()
+                .map(|m| m.comet_public_key)
+                .collect::<BTreeSet<_>>();
+            if registered != configured
+                || registered.len() != genesis.partition().pools().len()
+                || (!core_commission && members.len() != 1)
+            {
+                return Err(LedgerError::Descriptor);
+            }
         }
         let roster =
             Roster::from_keys(&members.iter().map(|m| m.cec_public_key).collect::<Vec<_>>())?;
@@ -274,6 +284,56 @@ impl NetworkDescriptor {
             || limits.max_checkpoint_transactions > 1024
         {
             return Err(LedgerError::Descriptor);
+        }
+        if core_commission {
+            // Reserve both terminal credit shapes for EVERY configured candidate,
+            // even a currently unselected pool with retained credit. The upper
+            // bound includes the 64KiB proof, bounded owner statement, envelope,
+            // framing and two full certificate sets. No native quota is changed.
+            let count = genesis
+                .partition()
+                .pools()
+                .len()
+                .checked_mul(2)
+                .ok_or(LedgerError::Arithmetic)?;
+            let signatures = members
+                .len()
+                .checked_mul(2)
+                .ok_or(LedgerError::Arithmetic)?;
+            // Candidate encoding already bounds proof+statement+context by MAX_CANDIDATE.
+            // Full framed receipts additionally contain two weighted certificates
+            // (each AuthorityTag is40 bytes) and bounded receipt/list framing.
+            let per_claim = cec_nam::operation::MAX_CANDIDATE
+                .checked_add(
+                    Certificate::max_size(&roster)?
+                        .checked_mul(2)
+                        .ok_or(LedgerError::Arithmetic)?,
+                )
+                .and_then(|n| n.checked_add(2 * cec_core::certificate::AuthorityTag::SIZE + 256))
+                .ok_or(LedgerError::Arithmetic)?;
+            let total = per_claim
+                .checked_mul(count)
+                .and_then(|n| n.checked_add(4))
+                .ok_or(LedgerError::Arithmetic)?;
+            if count == 0
+                || count > limits.max_checkpoint_transactions
+                || per_claim > limits.max_frame_bytes
+                || total > limits.max_checkpoint_bytes
+            {
+                return Err(LedgerError::ResourceLimit);
+            }
+            let n = u64::try_from(count).map_err(|_| LedgerError::Arithmetic)?;
+            policy
+                .check_capacity(ResourceUsage {
+                    public_bytes: total as u64,
+                    decode_items: 1 + n * (signatures as u64 + 8),
+                    monetary_proofs: n,
+                    auth_signatures: n * signatures as u64,
+                    state_queries: 6 + n * 6,
+                    nullifier_writes: 0,
+                    output_appends: 0,
+                })
+                .map_err(LedgerError::Nam)?;
         }
         Ok(Self {
             raw: raw.to_vec(),

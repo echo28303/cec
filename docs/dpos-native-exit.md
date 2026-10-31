@@ -190,3 +190,11 @@ the retained full certificate, and B must have that exact certificate or its
 ordered four-record prefix. Fresh complete equality and unchanged CURRENT are
 required afterward, before strict discovery. This creates no decision, grant,
 publication or ledger effect; pending op32 remains read only.
+
+
+S05-P2 generalizes that same maintained core accountant to authenticated pool maps
+and effective authority vectors. It preserves E-before-reward pricing, original
+exit results/maturity, P01 flooring and R01 immutable emitted powers. Its separate
+P2 core profile is refused by native I5/ABCI/observer/node adapters; multipool native
+handover and activation require a separately authorized successor. See
+[dpos-commission.md](dpos-commission.md) for the approved allocation and current format.

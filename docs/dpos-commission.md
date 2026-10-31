@@ -1,4 +1,4 @@
-# S05-P1 fixed commission in the maintained single pool
+# S05-P2 effective-power allocation and fixed commission
 
 This is a core-only development construction, not native or mainnet admission.
 The independently pinned genesis discloses rate r with denominator D=1,000,000,
@@ -8,12 +8,11 @@ commission requires commission_core_profile(), distinct from the enrolled I5
 identity; I5 retains its zero-commission configuration restriction.
 
 For gross funded reward G in Q4096 asset quanta, compute (C,k')=divmod(G*r+k,D).
-The same carry k follows the combined subsidy and fee stream of this sole pool.
+Each pool has its own carry k, following only its allocated gross stream.
 Block records retain both actual source amounts; fees are never new issuance.
 k is a subquantum rate-division accumulator, not another asset balance: aggregate
 assigned commission differs from ideal by k/D < one asset quantum. At terminal
-history the accumulator remains recorded, nonspendable, never swept. This makes
-no inter-pool rounding decision. Pure claim transformations create no rewards.
+history the accumulator remains recorded, nonspendable, never swept. The inter-pool allocation rule is specified below. Pure claim transformations create no rewards.
 
 Let old pool be (B,S), owned uninvested commission reserve R. First A=B+G-C
 credits existing holders, including old operator shares. Then V=R+C,
@@ -41,7 +40,7 @@ preserve B>=S>0. Thus m<=V and cost>=m. Total assets (pool+unmaterialized reserv
 +held+paid) grow by G exactly, and supply stays <= pool backing <= the global
 Q4096 cap. Products of bounded Units fit u128. No rational growth, new minimum,
 per-block note or mandatory claim append occurs. Optional claims preflight the
-existing finite append budget. Two final materializations are always reserved;
+existing finite append budget. Two final materializations per configured pool are always reserved;
 earlier optional materializations must leave room for successor credits. At the
 last admitted block, AdoptCommission checks and materializes exact funded credits
 after rewards within that SAME atomic block, releasing the two prepaid budgets.
@@ -65,7 +64,7 @@ is the tranche boundary, not a declaration that every unit was bonded then; the
 full economic prefix retains earlier carried-reserve origins. Unsupported claim
 transforms refuse. Offline owners are unnecessary for accrual.
 
-All fields use current CECSTK v2, bound by existing state hash, page records and
+All fields use current CECSTK v3, bound by existing state hash, page records and
 guarded Stage/Activate. No old-state reader, conversion or reset is provided.
 Existing common subsidy, fee holding/debit, proof verification and writer own the
 transition. E exits still precede E rewards; emitted powers remain immutable
@@ -79,7 +78,7 @@ post-reward claims may share that anchor; live consumed IDs still prevent reuse.
 An incorrect economic projection fails the entire prepared transition. Projection
 is DATA, never finality. The core fixture uses explicit synthetic block inputs;
 no native mempool, wallet quoting UX or network activation is qualified here.
-The new descriptor is cec-network-dpos-s05-p1-core-v1. The ordinary I5 schema
+The new descriptor is cec-network-dpos-s05-p2-core-v1. The ordinary I5 schema
 requires its original capacity identity and its permit rejects this core profile.
 
 For repeated operations at actual share prices P_t, each idle reserve interval
@@ -93,3 +92,78 @@ operator self-bond units; supply never falls below that retained amount; actual 
 Small pools at large prices can have material idle residuals. This is explicitly
 bounded development arithmetic and does not select mainnet precision or claim
 perfect ideal allocation. Every recorded residual remains the financial owner's.
+
+
+## Approved inter-pool allocation (S05-R01)
+
+The owner approved S05-R01 for this slice: add the finalized block's actual subsidy
+S and exact unconsumed fee holding F once, then allocate G=S+F in whole native atoms.
+For each positive effective integer power p_i, compute divmod(G*p_i, sum(p_i)).
+Distribute the remaining atoms by decreasing remainder, then ascending full stable
+pool-ID bytes. There are 1–32 effective members. The exact sum is G; every pool's
+error from its rational quota is strictly less than one atom. A zero gross still
+validates the authority and records zero allocations without conversion. There is
+no inter-block allocation dust/carry. Repeated tied IDs may repeatedly win; neither
+long-run equality nor allocation monotonicity is promised.
+
+One maintained State holds a canonical pool map, one global claim tree and conflict
+namespace, one global source history, and one atomic prepared transition. Each
+pool owns its backing, operator/delegator attribution, fixed-rate commission,
+reserve, credit history and held exits. Apply the P1 operation above to a_i*Q
+exactly once. Global S,F are not repeated as local income. Every global block
+record retains actual block/evidence identities, S,F and effective snapshot; its
+pool map retains a_i and complete conversion provenance. The fee source identity
+is that same finalized engine block's holding, debited once by the common evaluator.
+Credit origins bind pool ID, global source/authority and local accrual history.
+The containing block hash is excluded only from its own owner authorization digest,
+while its actual hash remains in committed state, preserving P1's cycle avoidance.
+
+Initialize all candidate IDs, consensus keys, owners and rates from authenticated
+genesis. The descriptor binds every configured candidate's consensus key, including
+unselected candidates; CEC signer indices remain descriptor indices with zero
+power for inactive members. Select at most 32 by exact eligible backing, incumbent
+then stable-ID stake ties. P01 floors aggregate pool backing only once for power.
+H's snapshot forms after reward and projected qualified delegation exits; it is
+immutable through H+1 and becomes effective at E=H+2. E exits precede E reward.
+Reward allocation uses that effective roster, never new backing or the prior commit.
+Offline owners do not delay accrual or effective exit. Inactive candidates receive
+no allocation and retain their own prior credit/reserve/carry. An already ineligible
+or paused candidate's delegator may still request an otherwise valid exit. When
+its pool is absent from current authority and every emitted future roster, settle
+at that finalized request checkpoint before rewards and start the existing countdown
+there. Otherwise preserve emitted backing and use the scheduled effective boundary.
+Existing eligible operator guarantees and a nonempty supported roster remain checked.
+
+## Bounded core admission and persistence
+
+This fixed development domain retains funded operators and a nonempty eligible
+roster; it does not add operator exits, new cohorts, deposits, rate changes or slash
+adjudication. Unknown evidence remains an unresolved hold across all pools.
+
+Initialization preflights the shared 4096-claim append/successor reservation budget:
+8 per unadopted genesis right plus 16 per configured pool for two terminal credit
+shapes. Optional materializations retain successor budgets; final AdoptCommission
+releases the prepaid budgets in the same last admitted block. A conservative
+complete-lifetime encoded-state bound must fit 16MiB. Requests plus materialized
+credits cannot exceed their actual shared appended commitment count. Powers,
+allocation/source history, counters and every pool account are canonically encoded
+and replayed; replay reconstructs scheduled authority from economics instead of
+trusting stored weights.
+
+The core descriptor also reserves two terminal claim operations per configured
+candidate, including inactive candidates with old rights. It checks transaction
+count, full framed receipt bytes (bounded candidate/proof plus both weighted
+certificates), checkpoint bytes and the actual seven-dimensional resource policy,
+including shared checkpoint work. Configurations that cannot fit are refused before
+obligations are accepted. The 3-pool joined fixture uses 16MiB public/checkpoint bytes,
+32 MiB work with all weights 1, 64 transactions and 131072-byte frames. These are core
+settings; signed/native/PNDR service quotas are unchanged. Arithmetic 32-member
+coverage does not claim a reachable 32-pool funded network qualification.
+
+Current formats are CECSTK v3, cec-paged-ledger-dpos-p2-v1,
+CEC-STORE-DPOS-P2-1 and native-input journal Stage tag 15 with a canonical bounded
+update vector. Old formats refuse without conversion/reset. The new core profile
+binds all maintained staking reducer/allocator/codec/accountant sources and claim
+proof profile. Native I5 adapters explicitly reject this core identity; default,
+public and native admission remain disabled. This core result does not establish
+native quorum handover, BFT/PNDR finality or mainnet economic qualification.

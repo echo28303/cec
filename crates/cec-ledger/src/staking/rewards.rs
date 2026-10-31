@@ -7,10 +7,15 @@ pub fn commission_core_profile() -> Id {
     static PROFILE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
     *PROFILE.get_or_init(|| {
         digest(
-            b"CEC/DPoS/S05-P1/core-only/v1",
+            b"CEC/DPoS/S05-P2/core-only/v1",
             &[
                 &cec_nam::dpos::Artifacts::profile(),
                 include_bytes!("rewards.rs"),
+                include_bytes!("mod.rs"),
+                include_bytes!("registry.rs"),
+                include_bytes!("scheduler.rs"),
+                include_bytes!("accountant.rs"),
+                include_bytes!("codec.rs"),
             ],
         )
     })
@@ -109,36 +114,51 @@ pub(super) fn accrue(
     })
 }
 impl State {
-    pub fn commission_rate(&self) -> u32 {
-        self.genesis.partition().pools()[0].registration.commission
-    }
-    pub fn financial_owner(&self) -> FieldBytes {
-        self.genesis.partition().pools()[0]
+    pub fn commission_rate(&self, pool: Id) -> Result<u32> {
+        Ok(self
+            .genesis
+            .partition()
+            .pools()
+            .iter()
+            .find(|p| p.registration.pool == pool)
+            .ok_or(Reject::Authorization)?
             .registration
-            .financial_owner
+            .commission)
     }
-    pub fn commission_credits(&self) -> &BTreeMap<Id, CommissionCredit> {
-        &self.commission.credits
+    pub fn financial_owner(&self, pool: Id) -> Result<FieldBytes> {
+        Ok(self
+            .genesis
+            .partition()
+            .pools()
+            .iter()
+            .find(|p| p.registration.pool == pool)
+            .ok_or(Reject::Authorization)?
+            .registration
+            .financial_owner)
+    }
+    pub fn commission_credits(&self, pool: Id) -> Result<&BTreeMap<Id, CommissionCredit>> {
+        Ok(&self.account(pool)?.commission.credits)
     }
     fn completed_height(&self) -> u64 {
         self.height - u64::from(self.in_progress.is_some())
     }
-    pub fn commission_credit(&self, kind: CommissionKind) -> Result<CommissionCredit> {
+    pub fn commission_credit(&self, pool: Id, kind: CommissionKind) -> Result<CommissionCredit> {
         if self.config.local_profile != commission_core_profile() {
             return Err(Reject::Authorization);
         }
+        let p = self.account(pool)?;
         let units = match kind {
-            CommissionKind::Shares => self
+            CommissionKind::Shares => p
                 .commission
                 .minted
-                .checked_sub(self.commission.claimed_units)?,
-            CommissionKind::Reserve => self.commission.reserve,
+                .checked_sub(p.commission.claimed_units)?,
+            CommissionKind::Reserve => p.commission.reserve,
         };
         if units == Units::ZERO {
             return Err(Reject::Authorization);
         }
         let through = self.completed_height();
-        let from = self
+        let from = p
             .commission
             .credits
             .values()
@@ -147,7 +167,7 @@ impl State {
             .max()
             .unwrap_or(self.config.initial_height - 1)
             + 1;
-        let identity = self.credit_identity(kind, from, through, units)?;
+        let identity = self.credit_identity(pool, kind, from, through, units)?;
         Ok(CommissionCredit {
             identity,
             kind,
@@ -156,7 +176,7 @@ impl State {
             applied_height: self.height + u64::from(self.in_progress.is_none()),
             after_reward: false,
             metadata: Metadata {
-                pool: self.pool_id,
+                pool,
                 role: Role::SelfBond,
                 class: match kind {
                     CommissionKind::Shares => Class::Active,
@@ -172,6 +192,7 @@ impl State {
     }
     fn credit_identity(
         &self,
+        pool: Id,
         kind: CommissionKind,
         from: u64,
         through: u64,
@@ -188,13 +209,30 @@ impl State {
             }
             origin.extend(b.reward_atoms.to_le_bytes());
             origin.extend(b.fee_atoms.to_le_bytes());
-            origin.extend(b.commission.get().to_le_bytes());
-            origin.extend(b.minted.get().to_le_bytes());
+            origin.extend(b.authority);
+            origin.push(u8::from(b.allocations.contains_key(&pool)));
+            if let Some(a) = b.allocations.get(&pool) {
+                origin.extend(a.allocation_atoms.to_le_bytes());
+                for u in [
+                    a.quote_backing,
+                    a.quote_supply,
+                    a.reserve_before,
+                    a.commission,
+                    a.minted,
+                    a.cost,
+                ] {
+                    origin.extend(u.encode());
+                }
+                origin.extend(a.rate_carry.to_le_bytes());
+            } else {
+                origin.extend(0u64.to_le_bytes());
+            }
         }
         Ok(digest(
-            b"CEC/DPoS/commission-credit/v1",
+            b"CEC/DPoS/commission-credit/v2",
             &[
                 &self.binding,
+                &pool,
                 &[match kind {
                     CommissionKind::Shares => 1,
                     CommissionKind::Reserve => 2,
@@ -206,15 +244,15 @@ impl State {
             ],
         ))
     }
-    pub(super) fn pending_credit(&self, id: Id) -> Result<CommissionCredit> {
+    pub(super) fn pending_credit(&self, pool: Id, id: Id) -> Result<CommissionCredit> {
         [CommissionKind::Shares, CommissionKind::Reserve]
             .into_iter()
-            .filter_map(|kind| self.commission_credit(kind).ok())
+            .filter_map(|kind| self.commission_credit(pool, kind).ok())
             .find(|c| c.identity == id)
             .ok_or(Reject::Authorization)
     }
-    pub(super) fn commission_claim_budget(&self, id: Id) -> Result<u32> {
-        self.pending_credit(id)?;
+    pub(super) fn commission_claim_budget(&self, pool: Id, id: Id) -> Result<u32> {
+        self.pending_credit(pool, id)?;
         // Two reserved final adoptions (8 each). Earlier optional adoptions must
         // leave these intact; no reward event consumes append/claim capacity.
         Ok(
@@ -225,45 +263,51 @@ impl State {
             },
         )
     }
-    pub(super) fn materialize_credit(&mut self, id: Id, after_reward: bool) -> Result<()> {
-        let mut credit = self.pending_credit(id)?;
+    pub(super) fn materialize_credit(
+        &mut self,
+        pool: Id,
+        id: Id,
+        after_reward: bool,
+    ) -> Result<()> {
+        let mut credit = self.pending_credit(pool, id)?;
         if after_reward {
             credit.applied_height = self.height;
             credit.after_reward = true;
         }
+        let p = self.account_mut(pool)?;
         match credit.kind {
             CommissionKind::Shares => {
-                self.commission.claimed_units = self
+                p.commission.claimed_units = p
                     .commission
                     .claimed_units
                     .checked_add(credit.metadata.units)?
             }
             CommissionKind::Reserve => {
-                self.commission.reserve =
-                    self.commission.reserve.checked_sub(credit.metadata.units)?;
-                self.commission.claimed_reserve = self
+                p.commission.reserve = p.commission.reserve.checked_sub(credit.metadata.units)?;
+                p.commission.claimed_reserve = p
                     .commission
                     .claimed_reserve
                     .checked_add(credit.metadata.units)?;
-                self.held = self.held.checked_add(credit.metadata.units)?;
+                p.held = p.held.checked_add(credit.metadata.units)?;
             }
         }
-        if self.commission.credits.insert(id, credit).is_some() {
+        if p.commission.credits.insert(id, credit).is_some() {
             return Err(Reject::Conflict);
         }
         Ok(())
     }
-    pub(super) fn validate_commission(&self) -> Result<()> {
-        if self.commission.rate_carry >= COMMISSION_SCALE
-            || self.commission.claimed_units > self.commission.minted
-            || self.commission.credits.len() > MAX_CLAIMS
-            || self.pool.backing < self.pool.supply
+    pub(super) fn validate_commission(&self, pool: Id) -> Result<()> {
+        let p = self.account(pool)?;
+        if p.commission.rate_carry >= COMMISSION_SCALE
+            || p.commission.claimed_units > p.commission.minted
+            || p.commission.credits.len() > MAX_CLAIMS
+            || p.pool.backing < p.pool.supply
         {
             return Err(Reject::State);
         }
         let mut shares = Units::ZERO;
         let mut reserve = Units::ZERO;
-        for (id, c) in &self.commission.credits {
+        for (id, c) in &p.commission.credits {
             if *id != c.identity
                 || !self.consumed.contains(id)
                 || c.metadata.units == Units::ZERO
@@ -272,12 +316,13 @@ impl State {
                 || c.applied_height != c.through_height + u64::from(!c.after_reward)
                 || c.applied_height > self.height
                 || self.credit_identity(
+                    pool,
                     c.kind,
                     c.from_height,
                     c.through_height,
                     c.metadata.units,
                 )? != *id
-                || c.metadata.pool != self.pool_id
+                || c.metadata.pool != pool
                 || c.metadata.role != Role::SelfBond
                 || c.metadata.effective_height != c.from_height
                 || c.metadata.maturity_seconds != 0
@@ -304,7 +349,7 @@ impl State {
         for kind in [CommissionKind::Shares, CommissionKind::Reserve] {
             let mut prior = self.config.initial_height - 1;
             let mut prior_minted = Units::ZERO;
-            let mut ordered = self
+            let mut ordered = p
                 .commission
                 .credits
                 .values()
@@ -316,10 +361,17 @@ impl State {
                     return Err(Reject::State);
                 }
                 if kind == CommissionKind::Shares {
-                    let total = self
-                        .blocks
-                        .range(..=c.through_height)
-                        .try_fold(Units::ZERO, |sum, (_, b)| sum.checked_add(b.minted))?;
+                    let total = self.blocks.range(..=c.through_height).try_fold(
+                        Units::ZERO,
+                        |sum, (_, b)| {
+                            sum.checked_add(
+                                b.allocations
+                                    .get(&pool)
+                                    .map(|a| a.minted)
+                                    .unwrap_or(Units::ZERO),
+                            )
+                        },
+                    )?;
                     if total.checked_sub(prior_minted)? != c.metadata.units {
                         return Err(Reject::State);
                     }
@@ -328,7 +380,7 @@ impl State {
                 prior = c.through_height;
             }
         }
-        if shares != self.commission.claimed_units || reserve != self.commission.claimed_reserve {
+        if shares != p.commission.claimed_units || reserve != p.commission.claimed_reserve {
             return Err(Reject::State);
         }
         Ok(())

@@ -16,7 +16,7 @@ impl State {
         request: Id,
     ) -> Result<Vec<Metadata>> {
         if !input.class.is_shares()
-            || input.pool != self.pool_id
+            || !self.pools.contains_key(&input.pool)
             || input.role != Role::Delegation
             || units == Units::ZERO
             || units > input.units
@@ -38,25 +38,42 @@ impl State {
         let reserved = self
             .requests
             .values()
-            .filter(|r| r.result.is_none())
+            .filter(|r| r.result.is_none() && r.pending.pool == input.pool)
             .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.pending.units))?;
-        if reserved.checked_add(units)? > self.delegation {
+        let p = self.account(input.pool)?;
+        if reserved.checked_add(units)? > p.delegation {
             return Err(Reject::Bounds);
         }
-        let (projected, _) = self.pool.exit(reserved.checked_add(units)?)?;
-        registry::select(
-            self.pool_id,
-            self.consensus,
-            projected,
-            self.operator,
-            self.minimum,
+        let (projected, _) = p.pool.exit(reserved.checked_add(units)?)?;
+        // Preserve an eligible operator's exact self-bond guarantee, while a
+        // preexisting inactive candidate's delegation is still allowed to exit.
+        match registry::select(input.pool, p.consensus, p.pool, p.operator, p.minimum) {
+            Ok(_) => {
+                registry::select(input.pool, p.consensus, projected, p.operator, p.minimum)?;
+            }
+            Err(Reject::Authorization) => {}
+            Err(e) => return Err(e),
+        }
+        let mut accounts = self.pools.clone();
+        for r in self.requests.values().filter(|r| r.result.is_none()) {
+            let p = accounts.get_mut(&r.pending.pool).ok_or(Reject::State)?;
+            p.pool = p.pool.exit(r.pending.units)?.0;
+            p.delegation = p.delegation.checked_sub(r.pending.units)?;
+        }
+        let p = accounts.get_mut(&input.pool).ok_or(Reject::State)?;
+        p.pool = p.pool.exit(units)?.0;
+        p.delegation = p.delegation.checked_sub(units)?;
+        registry::select_all(
+            &accounts,
+            &self.current.iter().map(|p| p.pool).collect(),
+            &self.genesis,
         )?;
         Ok(outputs)
     }
     fn check_cohort(&self, m: &Metadata) -> Result<()> {
-        if m.pool != self.pool_id
+        if !self.pools.contains_key(&m.pool)
             || m.exposures.len() != 1
-            || m.exposures[0].history != self.cohort
+            || m.exposures[0].history != self.account(m.pool)?.cohort
             || m.exposures[0].accounted != Units::ZERO
             || m.exposures[0].paid != Units::ZERO
             || m.exposures[0].debt != Units::ZERO
@@ -84,7 +101,7 @@ impl State {
             .ok_or(Reject::Authorization)
     }
     pub fn redeemed_metadata(&self, input: &Metadata) -> Result<(Metadata, u64)> {
-        if input.pool != self.pool_id
+        if !self.pools.contains_key(&input.pool)
             || input.class != Class::Resolved
             || input.role != Role::Delegation
             || u128::from(self.seconds) < input.maturity_seconds
@@ -112,7 +129,7 @@ impl State {
         ))
     }
     pub fn merged_metadata(&self, a: &Metadata, b: &Metadata) -> Result<(Metadata, u64)> {
-        if a.pool != self.pool_id
+        if !self.pools.contains_key(&a.pool)
             || a.pool != b.pool
             || a.role != b.role
             || a.class != Class::Mature
@@ -159,8 +176,9 @@ impl State {
                 (e.owner, self.initial_metadata(s.entitlement)?)
             } else {
                 (
-                    self.financial_owner(),
-                    self.pending_credit(s.entitlement)?.metadata,
+                    self.financial_owner(outputs[0].pool)?,
+                    self.pending_credit(outputs[0].pool, s.entitlement)?
+                        .metadata,
                 )
             };
             if owner != s.genesis_owner || outputs != vec![metadata] {
@@ -207,14 +225,16 @@ impl State {
                 return Err(Reject::Context);
             }
         }
-        if s.payout_atoms > 0 && Units::from_atoms(s.payout_atoms)? > self.held {
+        if s.payout_atoms > 0
+            && Units::from_atoms(s.payout_atoms)? > self.account(s.inputs[0].pool)?.held
+        {
             return Err(Reject::Bounds);
         }
         let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_ok() {
                 8
             } else {
-                self.commission_claim_budget(s.entitlement)?
+                self.commission_claim_budget(s.outputs[0].1.pool, s.entitlement)?
             }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
@@ -263,7 +283,7 @@ impl State {
             if self.entitlement(s.entitlement).is_ok() {
                 8
             } else {
-                self.commission_claim_budget(s.entitlement)?
+                self.commission_claim_budget(s.outputs[0].1.pool, s.entitlement)?
             }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
@@ -277,7 +297,11 @@ impl State {
         next.commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
         if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_err() {
-                next.materialize_credit(s.entitlement, s.action == Action::AdoptCommission)?;
+                next.materialize_credit(
+                    s.outputs[0].1.pool,
+                    s.entitlement,
+                    s.action == Action::AdoptCommission,
+                )?;
             }
             next.consumed.insert(s.entitlement);
         } else {
@@ -304,11 +328,14 @@ impl State {
                 .realized = true;
         }
         let paid = Units::from_atoms(s.payout_atoms)?;
-        next.held = next.held.checked_sub(paid)?;
-        next.paid_native = next
-            .paid_native
-            .checked_add(u128::from(paid.get()))
-            .ok_or(Reject::Bounds)?;
+        if paid != Units::ZERO {
+            let p = next.account_mut(s.inputs[0].pool)?;
+            p.held = p.held.checked_sub(paid)?;
+            p.paid_native = p
+                .paid_native
+                .checked_add(u128::from(paid.get()))
+                .ok_or(Reject::Bounds)?;
+        }
         next.validate()?;
         let effects = ClaimEffects {
             native_commitment: s.payout_commitment,

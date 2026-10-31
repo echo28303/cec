@@ -242,21 +242,24 @@ pub(crate) fn cec_roster(
     let snapshot = staking
         .authority_snapshot(height)
         .map_err(LedgerError::Staking)?;
-    let mut matched = false;
+    let mut matched = std::collections::BTreeSet::new();
     let keys = descriptor
         .members()
         .iter()
         .map(|member| {
-            let power = if member.comet_public_key == snapshot.power.consensus {
-                matched = true;
-                snapshot.power.power
-            } else {
-                0
-            };
+            let power = snapshot
+                .powers
+                .iter()
+                .find(|p| p.consensus == member.comet_public_key)
+                .map(|p| {
+                    matched.insert(p.pool);
+                    p.power
+                })
+                .unwrap_or(0);
             (member.cec_public_key, power)
         })
         .collect::<Vec<_>>();
-    if !matched {
+    if matched.len() != snapshot.powers.len() {
         return Err(LedgerError::Descriptor);
     }
     Ok(cec_core::certificate::Roster::from_weighted_keys(
@@ -697,7 +700,7 @@ pub struct PreparedCheckpoint {
     delta: Arc<CheckpointDelta>,
     next: State,
     native_authenticated: bool,
-    validator_update: Option<staking::Power>,
+    validator_update: Option<Vec<staking::Power>>,
 }
 impl PreparedCheckpoint {
     pub fn staking(&self) -> Option<&staking::State> {
@@ -718,8 +721,8 @@ impl PreparedCheckpoint {
             .transpose()
     }
 
-    pub fn validator_update(&self) -> Option<staking::Power> {
-        self.validator_update
+    pub fn validator_update(&self) -> Option<Vec<staking::Power>> {
+        self.validator_update.clone()
     }
 
     pub fn block_context(&self) -> BlockContext {

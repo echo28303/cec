@@ -493,9 +493,17 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         if let Some(staking) = ledger.staking() {
-            let power = staking
+            if staking.config().local_profile
+                != cec_core::pndr_s28_capacity::DposI5Local::identity()
+            {
+                return Err(BootstrapError::Contract);
+            }
+            let powers = staking
                 .authority_at(1)
                 .map_err(|_| BootstrapError::Contract)?;
+            let [power] = powers.as_slice() else {
+                return Err(BootstrapError::Contract);
+            };
             if validators.len() != 1
                 || validators.get(&power.consensus).copied() != i64::try_from(power.power).ok()
             {

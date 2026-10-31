@@ -1,7 +1,7 @@
 //! Paged complete PUBLIC ledger state. Selected descriptors are DATA, not
 //! independently authenticated native history. Only the observer's protected
 //! joint head may supply this state to a wallet's verified replay capability.
-use crate::genesis_import_observation::{measure, GenesisImportObservation, Stage};
+use crate::genesis_import_observation::{GenesisImportObservation, Stage, measure};
 use crate::page_store::{self, Budget, Change, Coverage, Cursor, PageStore, Root};
 use crate::state_view::{
     self, Evaluation, Evaluator, MemoryView, SealData, StateSummary, StateView,
@@ -11,9 +11,9 @@ use crate::{
 };
 use cec_core::{cj, recovery_v2::Disposition};
 use cec_crypto::tree_pages::{
-    PagedCommitmentTree, TreePageDescriptor, TreePageWork, MAX_PAGED_APPEND,
+    MAX_PAGED_APPEND, PagedCommitmentTree, TreePageDescriptor, TreePageWork,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -378,7 +378,7 @@ impl PagedStateDescriptor {
         let mut value = json!({"schema":"cec-paged-ledger-nam-v3","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),"nam_genesis":hex::encode(&self.nam_genesis),"genesis_rights":hex::encode(&self.genesis_rights),"genesis_rights_digest":hex::encode(s.genesis_rights_digest),"registry":hex::encode(&self.registry),"registry_digest":hex::encode(s.registry_digest),
         "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"fees":s.fees.to_string(),"fee_digest":hex::encode(s.fee_digest),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
         if let Some(staking) = &self.staking {
-            value["schema"] = json!("cec-paged-ledger-dpos-v2");
+            value["schema"] = json!("cec-paged-ledger-dpos-p2-v1");
             value["staking"] = json!(hex::encode(staking));
             value["native_context"] = json!(hex::encode(self.native_context.unwrap_or([0; 32])));
         }
@@ -433,7 +433,7 @@ impl PagedStateDescriptor {
             "indexes",
             "block_context",
         ];
-        let dpos = v["schema"] == "cec-paged-ledger-dpos-v2";
+        let dpos = v["schema"] == "cec-paged-ledger-dpos-p2-v1";
         if !dpos && v["schema"] != "cec-paged-ledger-nam-v3" {
             return corrupt();
         }
@@ -496,11 +496,7 @@ impl PagedStateDescriptor {
             },
             native_context: if dpos {
                 let id = id(&v["native_context"])?;
-                if id == [0; 32] {
-                    None
-                } else {
-                    Some(id)
-                }
+                if id == [0; 32] { None } else { Some(id) }
             } else {
                 None
             },
@@ -625,7 +621,7 @@ pub struct PreparedPagedCheckpoint {
     next: PagedStateDescriptor,
     staking: Option<crate::staking::State>,
     native_authenticated: bool,
-    validator_update: Option<crate::staking::Power>,
+    validator_update: Option<Vec<crate::staking::Power>>,
     commitments: Arc<Vec<Id>>,
 }
 impl PreparedPagedCheckpoint {
@@ -647,8 +643,8 @@ impl PreparedPagedCheckpoint {
             .transpose()
     }
 
-    pub fn validator_update(&self) -> Option<crate::staking::Power> {
-        self.validator_update
+    pub fn validator_update(&self) -> Option<Vec<crate::staking::Power>> {
+        self.validator_update.clone()
     }
 
     pub fn block_context(&self) -> crate::BlockContext {

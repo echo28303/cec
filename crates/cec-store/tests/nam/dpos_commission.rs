@@ -6,6 +6,11 @@ use cec_ledger::{
 };
 use cec_nam::dpos::{self, Units, Witness};
 
+fn only(st: &State) -> Id {
+    let ids = st.pool_ids();
+    assert_eq!(ids.len(), 1);
+    ids[0]
+}
 fn context(height: u64) -> BlockContext {
     BlockContext {
         time: Some(ConsensusTime {
@@ -17,16 +22,22 @@ fn context(height: u64) -> BlockContext {
 }
 fn native(ledger: &Ledger, height: u64) -> NativeBlockInput {
     let state = ledger.staking().unwrap();
-    let power = |h| {
-        let p = state.authority_at(h).unwrap();
-        NativePower {
-            consensus: p.consensus,
-            power: p.power,
-        }
+    let powers = |h| {
+        let mut ps = state
+            .authority_at(h)
+            .unwrap()
+            .into_iter()
+            .map(|p| NativePower {
+                consensus: p.consensus,
+                power: p.power,
+            })
+            .collect::<Vec<_>>();
+        ps.sort_by_key(|p| p.consensus);
+        ps
     };
     NativeBlockInput {
-        current: vec![power(height)],
-        next: vec![power(height + 1)],
+        current: powers(height),
+        next: powers(height + 1),
         evidence_hash: [97; 32],
         evidence: vec![],
     }
@@ -184,7 +195,14 @@ fn genuine_commission_fee_owner_and_durable_replay() {
     let before = memory.staking().unwrap().diagnostics();
     let issued = memory.issued();
     let initial_hash = memory.state_hash();
-    assert_eq!(memory.staking().unwrap().commission_rate(), 100_000);
+    assert_eq!(
+        memory
+            .staking()
+            .unwrap()
+            .commission_rate(only(memory.staking().unwrap()))
+            .unwrap(),
+        100_000
+    );
     assert_eq!(before.backing, Units::from_atoms(4).unwrap());
     // Real 1000 -> 100+893 with fee7 through the existing NAM verifier/evaluator.
     let bytes = f
@@ -352,7 +370,9 @@ fn genuine_commission_fee_owner_and_durable_replay() {
     // A genuine foreign-owner proof passes cryptography and fails current economic authority.
     let claims = dpos::Artifacts::derive().unwrap();
     let st = memory.staking().unwrap();
-    let shares = st.commission_credit(CommissionKind::Shares).unwrap();
+    let shares = st
+        .commission_credit(only(st), CommissionKind::Shares)
+        .unwrap();
     let adoption = |state: &State,
                     credit: &cec_ledger::staking::CommissionCredit,
                     secret: u64,
@@ -425,7 +445,9 @@ fn genuine_commission_fee_owner_and_durable_replay() {
         journal.push((context(h), vec![e], n));
     }
     let st = memory.staking().unwrap();
-    let reserve = st.commission_credit(CommissionKind::Reserve).unwrap();
+    let reserve = st
+        .commission_credit(only(st), CommissionKind::Reserve)
+        .unwrap();
     let frozen = reserve.metadata.units;
     let valid = claims.prove(&adoption(st, &reserve, 77, &memory)).unwrap();
     claims.verify(&valid).unwrap();
@@ -504,7 +526,11 @@ fn genuine_commission_fee_owner_and_durable_replay() {
         .unwrap();
     let mut entries = Vec::new();
     for kind in [CommissionKind::Shares, CommissionKind::Reserve] {
-        let credit = quote.staking().unwrap().commission_credit(kind).unwrap();
+        let credit = quote
+            .staking()
+            .unwrap()
+            .commission_credit(only(quote.staking().unwrap()), kind)
+            .unwrap();
         let witness = Witness::commission_adoption(
             memory.staking().unwrap().binding(),
             memory.staking().unwrap().checkpoint(),

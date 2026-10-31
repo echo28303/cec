@@ -563,6 +563,9 @@ pub(crate) fn check_staking_authority(
     native: &NativeBlockInput,
 ) -> Result<(), ReplayError> {
     if let Some(staking) = staking {
+        if staking.config().local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
+            return Err(ReplayError::Evidence);
+        }
         for (at, observed) in [
             (height, &native.current),
             (
@@ -573,6 +576,9 @@ pub(crate) fn check_staking_authority(
             let expected = staking
                 .authority_at(at)
                 .map_err(|_| ReplayError::Evidence)?;
+            let [expected] = expected.as_slice() else {
+                return Err(ReplayError::Evidence);
+            };
             if observed.len() != 1
                 || observed[0].consensus != expected.consensus
                 || observed[0].power != expected.power
@@ -608,6 +614,9 @@ pub(crate) fn inspect_finalized_native(
     entries: &[Vec<u8>],
     staking: &cec_ledger::staking::State,
 ) -> Result<NativeBlockInput, ReplayError> {
+    if staking.config().local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
+        return Err(ReplayError::Evidence);
+    }
     let time = context.time.ok_or(ReplayError::Evidence)?;
     let current = staking
         .authority_at(context.height)
@@ -615,6 +624,9 @@ pub(crate) fn inspect_finalized_native(
     let next = staking
         .authority_at(context.height.checked_add(1).ok_or(ReplayError::Evidence)?)
         .map_err(|_| ReplayError::Evidence)?;
+    let ([current], [next]) = (current.as_slice(), next.as_slice()) else {
+        return Err(ReplayError::Evidence);
+    };
     let input = serde_json::to_vec(&serde_json::json!({"current_powers":[current.power],"next_powers":[next.power],"app_hash_hex":hex::encode(previous_app_hash)}))
         .map_err(|_|ReplayError::Evidence)?;
     let sha = hex::encode(genesis.engine_sha256());
@@ -719,6 +731,11 @@ pub(crate) fn replay_batch_controlled(
 ) -> Result<CompletedBatch, ReplayError> {
     let mut work = ReplayWork::default();
     let result = (|| {
+        if genesis.ledger().staking().is_some_and(|staking| {
+            staking.config().local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+        }) {
+            return Err(ReplayError::Evidence);
+        }
         let initial_height = previous.map_or(0, |prefix| prefix.height);
         if end_height > i64::MAX as u64
             || end_height <= initial_height

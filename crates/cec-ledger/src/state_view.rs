@@ -269,7 +269,7 @@ pub struct Evaluation {
     pub(crate) effects: Overlay,
     pub(crate) native_authenticated: bool,
     pub(crate) native_context: Option<Id>,
-    pub(crate) validator_update: Option<crate::staking::Power>,
+    pub(crate) validator_update: Option<Vec<crate::staking::Power>>,
 }
 /// This is the common executable evaluator. Memory and paged backends differ
 /// only in lookup/materialization; neither implements another payment predicate.
@@ -794,11 +794,16 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .staking
                 .as_mut()
                 .ok_or(LedgerError::UnsupportedKind)?;
-            let expected = |power: crate::staking::Power| {
-                vec![crate::NativePower {
-                    consensus: power.consensus,
-                    power: power.power,
-                }]
+            let expected = |powers: Vec<crate::staking::Power>| {
+                let mut result = powers
+                    .into_iter()
+                    .map(|p| crate::NativePower {
+                        consensus: p.consensus,
+                        power: p.power,
+                    })
+                    .collect::<Vec<_>>();
+                result.sort_by_key(|p| p.consensus);
+                result
             };
             if native.current
                 != expected(staking.authority_at(height).map_err(LedgerError::Staking)?)

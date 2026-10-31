@@ -71,7 +71,7 @@ pub(super) struct Request {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Scheduled {
     pub emitted_height: u64,
-    pub power: Power,
+    pub powers: Vec<Power>,
     pub requests: Vec<Id>,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -82,6 +82,12 @@ pub(super) struct BlockRecord {
     pub evidence_hash: Id,
     pub reward_atoms: u64,
     pub fee_atoms: u64,
+    pub authority: Id,
+    pub allocations: BTreeMap<Id, PoolAccrual>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PoolAccrual {
+    pub allocation_atoms: u64,
     pub quote_backing: Units,
     pub quote_supply: Units,
     pub reserve_before: Units,
@@ -93,8 +99,8 @@ pub(super) struct BlockRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEffects {
     /// Native update emitted at H, interpreted by the pinned engine at H+2.
-    pub validator_update: Option<Power>,
-    pub effective: Power,
+    pub validator_update: Option<Vec<Power>>,
+    pub effective: Vec<Power>,
     pub exits: Vec<Id>,
     pub reward_atoms: u64,
     pub fee_atoms: u64,
@@ -111,15 +117,9 @@ impl State {
     }
     pub fn finalized_native_input(&self, height: u64) -> Result<crate::NativeBlockInput> {
         let block = self.blocks.get(&height).ok_or(Reject::Context)?;
-        let power = |p: Power| crate::NativePower {
-            consensus: p.consensus,
-            power: p.power,
-        };
         Ok(crate::NativeBlockInput {
-            current: vec![power(self.authority_at(height)?)],
-            next: vec![power(
-                self.authority_at(height.checked_add(1).ok_or(Reject::Bounds)?)?,
-            )],
+            current: native_powers(self.authority_at(height)?),
+            next: native_powers(self.authority_at(height.checked_add(1).ok_or(Reject::Bounds)?)?),
             evidence_hash: block.evidence_hash,
             evidence: self
                 .evidence
@@ -129,10 +129,10 @@ impl State {
                 .collect(),
         })
     }
-    pub fn current(&self) -> Power {
-        self.current
+    pub fn current(&self) -> Vec<Power> {
+        self.current.clone()
     }
-    pub fn next(&self) -> Power {
+    pub fn next(&self) -> Vec<Power> {
         self.authority_at(self.height + 1)
             .expect("validated bounded height")
     }
@@ -147,40 +147,41 @@ impl State {
             self.schedules
                 .range(..=height)
                 .next_back()
-                .map(|(h, s)| (*h, s.power))
+                .map(|(h, s)| (*h, s.powers.clone()))
                 .or_else(|| {
                     self.history
                         .range(..=height)
                         .next_back()
-                        .map(|(h, p)| (*h, *p))
+                        .map(|(h, p)| (*h, p.clone()))
                 })
         } else {
             self.history
                 .range(..=height)
                 .next_back()
-                .map(|(h, p)| (*h, *p))
+                .map(|(h, p)| (*h, p.clone()))
         };
-        let (effective_height, power) = selected.ok_or(Reject::State)?;
+        let (effective_height, powers) = selected.ok_or(Reject::State)?;
+        registry::validate(&powers)?;
+        let mut bytes = Vec::new();
+        for p in &powers {
+            bytes.extend(p.pool);
+            bytes.extend(p.consensus);
+            bytes.extend(p.power.to_le_bytes());
+        }
         let identity = digest(
-            b"CEC/DPoS/immutable-authority-snapshot/v1",
-            &[
-                &self.binding,
-                &effective_height.to_le_bytes(),
-                &power.pool,
-                &power.consensus,
-                &power.power.to_le_bytes(),
-            ],
+            b"CEC/DPoS/immutable-authority-snapshot/v2",
+            &[&self.binding, &effective_height.to_le_bytes(), &bytes],
         );
         Ok(AuthoritySnapshot {
             effective_height,
             identity,
-            power,
+            powers,
         })
     }
-    pub fn authority_at(&self, height: u64) -> Result<Power> {
-        Ok(self.authority_snapshot(height)?.power)
+    pub fn authority_at(&self, height: u64) -> Result<Vec<Power>> {
+        Ok(self.authority_snapshot(height)?.powers)
     }
-    pub fn historical(&self, height: u64) -> Result<Power> {
+    pub fn historical(&self, height: u64) -> Result<Vec<Power>> {
         if height > self.height {
             return Err(Reject::Context);
         }
@@ -194,7 +195,7 @@ impl State {
         self.requests.get(&request)?.result.as_ref()
     }
     pub fn evidence_status(&self) -> EvidenceStatus {
-        // This profile contains exactly one fixed validator. There is no supported
+        // There is no supported
         // unrelated evidence class or penalty allocator; retain every observation
         // as an unresolved hold instead of guessing that an unknown key is safe.
         if self.evidence.is_empty() {
@@ -270,64 +271,27 @@ impl State {
                 evidence_hash,
                 reward_atoms: 0,
                 fee_atoms: 0,
-                quote_backing: Units::ZERO,
-                quote_supply: Units::ZERO,
-                reserve_before: Units::ZERO,
-                commission: Units::ZERO,
-                minted: Units::ZERO,
-                cost: Units::ZERO,
-                rate_carry: 0,
+                authority: [0; 32],
+                allocations: BTreeMap::new(),
             },
         );
         let mut exits = Vec::new();
         if let Some(scheduled) = next.schedules.remove(&height) {
             for id in scheduled.requests {
-                let r = next.requests.get(&id).ok_or(Reject::State)?.clone();
+                let r = next.requests.get(&id).ok_or(Reject::State)?;
                 if r.result.is_some() || r.effective_height != Some(height) {
                     return Err(Reject::State);
                 }
-                let quote = next.pool;
-                let (pool, assets) = quote.exit(r.pending.units)?;
-                next.pool = pool;
-                next.delegation = next.delegation.checked_sub(r.pending.units)?;
-                next.held = next.held.checked_add(assets)?;
-                let mut metadata = r.pending.clone();
-                metadata.class = Class::Exit;
-                metadata.reservation = [0; 32];
-                metadata.units = assets;
-                metadata.effective_height = height;
-                metadata.maturity_seconds = u128::from(
-                    seconds
-                        .checked_add(next.config.unbonding_seconds)
-                        .and_then(|v| v.checked_add(u64::from(nanos > 0)))
-                        .ok_or(Reject::Bounds)?,
-                );
-                metadata.encode()?;
-                let result = ExitResult {
-                    request: id,
-                    statement: r.statement,
-                    effective_height: height,
-                    effective_seconds: seconds,
-                    effective_nanos: nanos,
-                    block,
-                    quote_backing: quote.backing,
-                    quote_supply: quote.supply,
-                    requested_units: r.pending.units,
-                    metadata,
-                    liability_deadline: seconds
-                        .checked_add(next.config.evidence_seconds)
-                        .ok_or(Reject::Bounds)?,
-                };
-                next.requests.get_mut(&id).ok_or(Reject::State)?.result = Some(result);
+                next.settle_request(id)?;
                 exits.push(id);
             }
-            next.current = scheduled.power;
-            next.history.insert(height, scheduled.power);
+            next.current = scheduled.powers.clone();
+            next.history.insert(height, scheduled.powers);
         }
         next.validate()?;
         let effects = BlockEffects {
             validator_update: None,
-            effective: next.current,
+            effective: next.current.clone(),
             exits,
             reward_atoms: 0,
             fee_atoms: 0,
@@ -336,6 +300,31 @@ impl State {
         *self = next;
         Ok(effects)
     }
+    fn settle_request(&mut self, id: Id) -> Result<()> {
+        let r = self.requests.get(&id).ok_or(Reject::State)?.clone();
+        if r.result.is_some() || r.effective_height.is_some_and(|h| h != self.height) {
+            return Err(Reject::State);
+        }
+        let quote = self.account(r.pending.pool)?.pool;
+        let (pool, assets, result) = exit_result(
+            id,
+            &r,
+            quote,
+            self.height,
+            self.seconds,
+            self.nanos,
+            self.blocks.get(&self.height).ok_or(Reject::State)?.block,
+            self.config,
+        )?;
+        let p = self.account_mut(r.pending.pool)?;
+        p.pool = pool;
+        p.delegation = p.delegation.checked_sub(r.pending.units)?;
+        p.held = p.held.checked_add(assets)?;
+        let r = self.requests.get_mut(&id).ok_or(Reject::State)?;
+        r.effective_height = Some(self.height);
+        r.result = Some(result);
+        Ok(())
+    }
     /// Complete the prepared block using only common-ledger funded amounts.
     pub(crate) fn finish_finalized(
         &mut self,
@@ -343,35 +332,82 @@ impl State {
         fee_atoms: u64,
     ) -> Result<BlockEffects> {
         let mut next = self.clone();
-        let begun = next.in_progress.take().ok_or(Reject::Context)?;
+        let mut begun = next.in_progress.take().ok_or(Reject::Context)?;
         let height = next.height;
-        let reward = Units::from_atoms(reward_atoms)?.checked_add(Units::from_atoms(fee_atoms)?)?;
-        let accrual = rewards::accrue(
-            next.pool,
-            next.commission.reserve,
-            reward,
-            next.commission_rate(),
-            next.commission.rate_carry,
-        )?;
+        // R01/30C.1: an inactive pool with no emitted future backing commitment
+        // starts unbonding at this request's finalized checkpoint, before rewards.
+        let immediate = next
+            .requests
+            .iter()
+            .filter(|(_, r)| {
+                r.result.is_none()
+                    && r.effective_height.is_none()
+                    && !next.current.iter().any(|p| p.pool == r.pending.pool)
+                    && !next
+                        .schedules
+                        .values()
+                        .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))
+            })
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in immediate {
+            next.settle_request(id)?;
+            begun.exits.push(id);
+        }
+        let gross = reward_atoms.checked_add(fee_atoms).ok_or(Reject::Bounds)?;
+        let allocations = registry::allocate(gross, &next.current)?;
+        let authority = next.authority_snapshot(height)?.identity;
+        let mut records = BTreeMap::new();
+        for (id, atoms) in allocations {
+            let rate = next.commission_rate(id)?;
+            let p = next.account_mut(id)?;
+            // A zero allocation is a validated source row, never another conversion event.
+            let accrual = if atoms == 0 {
+                rewards::Accrual {
+                    pool: p.pool,
+                    commission: Units::ZERO,
+                    minted: Units::ZERO,
+                    cost: Units::ZERO,
+                    reserve: p.commission.reserve,
+                    rate_carry: p.commission.rate_carry,
+                }
+            } else {
+                rewards::accrue(
+                    p.pool,
+                    p.commission.reserve,
+                    Units::from_atoms(atoms)?,
+                    rate,
+                    p.commission.rate_carry,
+                )?
+            };
+            records.insert(
+                id,
+                PoolAccrual {
+                    allocation_atoms: atoms,
+                    quote_backing: p.pool.backing,
+                    quote_supply: p.pool.supply,
+                    reserve_before: p.commission.reserve,
+                    commission: accrual.commission,
+                    minted: accrual.minted,
+                    cost: accrual.cost,
+                    rate_carry: accrual.rate_carry,
+                },
+            );
+            p.pool = accrual.pool;
+            p.operator = p.operator.checked_add(accrual.minted)?;
+            p.commission.minted = p.commission.minted.checked_add(accrual.minted)?;
+            p.commission.reserve = accrual.reserve;
+            p.commission.rate_carry = accrual.rate_carry;
+            p.funded_rewards = p
+                .funded_rewards
+                .checked_add(u128::from(Units::from_atoms(atoms)?.get()))
+                .ok_or(Reject::Bounds)?;
+        }
         let record = next.blocks.get_mut(&height).ok_or(Reject::State)?;
         record.reward_atoms = reward_atoms;
         record.fee_atoms = fee_atoms;
-        record.quote_backing = next.pool.backing;
-        record.quote_supply = next.pool.supply;
-        record.reserve_before = next.commission.reserve;
-        record.commission = accrual.commission;
-        record.minted = accrual.minted;
-        record.cost = accrual.cost;
-        record.rate_carry = accrual.rate_carry;
-        next.pool = accrual.pool;
-        next.operator = next.operator.checked_add(accrual.minted)?;
-        next.commission.minted = next.commission.minted.checked_add(accrual.minted)?;
-        next.commission.reserve = accrual.reserve;
-        next.commission.rate_carry = accrual.rate_carry;
-        next.funded_rewards = next
-            .funded_rewards
-            .checked_add(u128::from(reward.get()))
-            .ok_or(Reject::Bounds)?;
+        record.authority = authority;
+        record.allocations = records;
         let mut validator_update = None;
         if next.is_snapshot(height) {
             let effective = height.checked_add(2).ok_or(Reject::Bounds)?;
@@ -381,17 +417,15 @@ impl State {
                 .filter(|(_, r)| r.result.is_none() && r.effective_height.is_none())
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
-            let mut projected = next.pool;
+            let mut projected = next.pools.clone();
             for id in &ids {
-                projected = projected.exit(next.requests[id].pending.units)?.0;
+                let r = &next.requests[id];
+                let p = projected.get_mut(&r.pending.pool).ok_or(Reject::State)?;
+                p.pool = p.pool.exit(r.pending.units)?.0;
+                p.delegation = p.delegation.checked_sub(r.pending.units)?;
             }
-            let power = registry::select(
-                next.pool_id,
-                next.consensus,
-                projected,
-                next.operator,
-                next.minimum,
-            )?;
+            let incumbents = next.current.iter().map(|p| p.pool).collect();
+            let powers = registry::select_all(&projected, &incumbents, &next.genesis)?;
             for id in &ids {
                 next.requests
                     .get_mut(id)
@@ -404,7 +438,7 @@ impl State {
                     effective,
                     Scheduled {
                         emitted_height: height,
-                        power,
+                        powers: powers.clone(),
                         requests: ids,
                     },
                 )
@@ -412,12 +446,12 @@ impl State {
             {
                 return Err(Reject::Conflict);
             }
-            validator_update = Some(power);
+            validator_update = Some(powers);
         }
         next.validate()?;
         let effects = BlockEffects {
             validator_update,
-            effective: next.current,
+            effective: next.current.clone(),
             exits: begun.exits,
             reward_atoms,
             fee_atoms,
@@ -427,7 +461,7 @@ impl State {
     }
     pub fn closure_metadata(&self, input: &Metadata) -> Result<Metadata> {
         if input.class != Class::Exit
-            || input.pool != self.pool_id
+            || !self.pools.contains_key(&input.pool)
             || input.role != Role::Delegation
         {
             return Err(Reject::Authorization);
@@ -457,4 +491,59 @@ impl State {
         output.encode()?;
         Ok(output)
     }
+}
+
+/// Native wire order is consensus-key order, distinct from stable pool allocation order.
+pub(super) fn native_powers(powers: Vec<Power>) -> Vec<crate::NativePower> {
+    let mut result = powers
+        .into_iter()
+        .map(|p| crate::NativePower {
+            consensus: p.consensus,
+            power: p.power,
+        })
+        .collect::<Vec<_>>();
+    result.sort_by_key(|p| p.consensus);
+    result
+}
+
+/// One canonical exit construction shared by effective and inactive finality phases.
+pub(super) fn exit_result(
+    id: Id,
+    r: &Request,
+    quote: Pool,
+    height: u64,
+    seconds: u64,
+    nanos: u32,
+    block: Id,
+    config: Config,
+) -> Result<(Pool, Units, ExitResult)> {
+    let (pool, assets) = quote.exit(r.pending.units)?;
+    let mut metadata = r.pending.clone();
+    metadata.class = Class::Exit;
+    metadata.reservation = [0; 32];
+    metadata.units = assets;
+    metadata.effective_height = height;
+    metadata.maturity_seconds = u128::from(
+        seconds
+            .checked_add(config.unbonding_seconds)
+            .and_then(|v| v.checked_add(u64::from(nanos > 0)))
+            .ok_or(Reject::Bounds)?,
+    );
+    metadata.encode()?;
+    let result = ExitResult {
+        request: id,
+        statement: r.statement,
+        effective_height: height,
+        effective_seconds: seconds,
+        effective_nanos: nanos,
+        block,
+        quote_backing: quote.backing,
+        quote_supply: quote.supply,
+        requested_units: r.pending.units,
+        metadata,
+        liability_deadline: seconds
+            .checked_add(config.evidence_seconds)
+            .ok_or(Reject::Bounds)?,
+    };
+    Ok((pool, assets, result))
 }

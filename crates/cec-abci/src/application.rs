@@ -267,8 +267,14 @@ impl CecApplication {
         genesis: Arc<ApplicationGenesis>,
         native_source: Option<Arc<FinalizedNativeSource>>,
     ) -> Result<Self, cec_store::StoreError> {
-        if genesis.ledger().staking().is_some() && native_source.is_none() {
-            return Err(cec_store::StoreError::Configuration);
+        if let Some(staking) = genesis.ledger().staking() {
+            // This adapter has authority only for the separately authorized I5 profile.
+            if staking.config().local_profile
+                != cec_core::pndr_s28_capacity::DposI5Local::identity()
+                || native_source.is_none()
+            {
+                return Err(cec_store::StoreError::Configuration);
+            }
         }
         // The explicit evaluation genesis factory authorizes offline replay,
         // never a live ABCI application. Refuse before consulting its writer or
@@ -704,7 +710,9 @@ impl Application for CecApplication {
         ) = Some((record.height, record.input_hash));
         let validator_updates = record
             .validator_update
+            .clone()
             .into_iter()
+            .flatten()
             .map(|update| ValidatorUpdate {
                 pub_key: Some(tendermint_proto::v0_38::crypto::PublicKey {
                     sum: Some(tendermint_proto::v0_38::crypto::public_key::Sum::Ed25519(
