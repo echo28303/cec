@@ -46,6 +46,42 @@ def need(value, code):
         raise Refused(code)
 
 
+def check_native_fee_disposition(replay, expected_subsidy_atoms, expected_fee_atoms):
+    """Check accountant output; callers authenticate replay and subsidy context."""
+    maximum = (1 << 128)-1
+    need(type(expected_subsidy_atoms) is int and type(expected_fee_atoms) is int
+         and 0 <= expected_subsidy_atoms <= maximum
+         and 0 <= expected_fee_atoms <= maximum
+         and expected_subsidy_atoms+expected_fee_atoms <= maximum//4096,
+         'NATIVE_FEE_DISPOSITION_NUMERIC_BOUND')
+
+    def amount(value):
+        if type(value) is str:
+            need(0 < len(value) <= 39 and value.isascii() and value.isdecimal()
+                 and (value == '0' or value[0] != '0'),
+                 'NATIVE_FEE_DISPOSITION_NUMERIC_BOUND')
+            value = int(value)
+        need(type(value) is int and 0 <= value <= maximum,
+             'NATIVE_FEE_DISPOSITION_NUMERIC_BOUND')
+        return value
+
+    need(type(replay) is dict and type(replay.get('staking')) is dict,
+         'NATIVE_FEE_DISPOSITION_ACCOUNTANT_REQUIRED')
+    stake = replay['staking']
+    need(stake.get('evidence_complete') is True, 'NATIVE_FEE_DISPOSITION_INCOMPLETE_EVIDENCE')
+    collected = amount(replay.get('collected_fees_atomic'))
+    outstanding = amount(replay.get('outstanding_fee_holdings_atomic'))
+    funded = amount(stake.get('funded_rewards_quanta'))
+    # crates/cec-ledger/src/state_view.rs credits/consumes the exact block holding;
+    # staking/scheduler.rs funds subsidy+fees; staking/codec.rs checks durable totals.
+    need(collected == outstanding == 0
+         and funded == (expected_subsidy_atoms+expected_fee_atoms)*4096,
+         'EXACT_ONCE_FEE_DISPOSITION')
+    return {'subsidy_atoms': str(expected_subsidy_atoms), 'fee_atoms': str(expected_fee_atoms),
+            'funded_rewards_quanta': str(funded), 'collected_fees_atomic': str(collected),
+            'outstanding_fee_holdings_atomic': str(outstanding)}
+
+
 def encoded(value):
     return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode()
 
@@ -912,8 +948,8 @@ class Journey:
              and change[0]['amount'] == payout_atoms-107
              and all(n['eligible'] and not n['spent'] for n in received+change),
              'ACTUAL_RECIPIENT_AND_CHANGE_SPENDABILITY')
-        need(int(replay['collected_fees_atomic']) == 7
-             and int(replay['outstanding_fee_holdings_atomic']) == 0, 'EXACT_ONCE_FEE_DISPOSITION')
+        # The native supply gate below independently verifies this fixture's subsidy total.
+        fee_disposition = check_native_fee_disposition(replay, final_height*4_000_000, 7)
         stake = replay['staking']
         liquid_new = received[0]['amount']+change[0]['amount']
         total_quanta = (151_000_000_000_000+45_000_000_000_000+liquid_new)*4096 + stake['backing_quanta']+stake['reserve_quanta']
@@ -936,6 +972,7 @@ class Journey:
                 'immutable_exit': result, 'adoption': adoption, 'request': request, 'recovered_request': recovered_request,
                 'realization': realization, 'closure': closure, 'redemption': redemption,
                 'onward': onward, 'sender': sender, 'recipient': recipient, 'replay': replay,
+                'fee_disposition': fee_disposition,
                 'empty_native_blocks': empty, 'nonempty_native_blocks': final_height-empty,
                 'conserved_quanta': str(total_quanta)}
 
