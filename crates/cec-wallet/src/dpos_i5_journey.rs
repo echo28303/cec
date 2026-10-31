@@ -608,6 +608,8 @@ struct Input {
     transaction: Option<String>,
     #[serde(default)]
     receive: bool,
+    #[serde(default)]
+    envelope_worker: Option<PinnedFile>,
 }
 struct Journey {
     root: PathBuf,
@@ -617,7 +619,7 @@ struct Journey {
     genesis: Arc<ApplicationGenesis>,
 }
 impl Journey {
-    fn load() -> Check<Self> {
+    fn load(envelope_worker: &PinnedFile) -> Check<Self> {
         let root = PathBuf::from(ROOT);
         ck(setup::private_directory(&root), "I5_ROOT")?;
         let native = root.join("native");
@@ -628,7 +630,11 @@ impl Journey {
                 && runtime["native_directory"].as_str() == native.to_str(),
             "I5_RUNTIME",
         )?;
-        let roles = runtime["roles"].clone();
+        // Preserve the historical runtime manifest; current invocation DATA
+        // selects the independently pinned ND1 opener only in this copy.
+        let mut roles = runtime["roles"].clone();
+        need(roles.is_object(), "I5_RUNTIME_ROLES")?;
+        roles["envelope"] = ck(serde_json::to_value(envelope_worker), "I5_ENVELOPE_WORKER")?;
         let helper: PinnedFile = ck(serde_json::from_value(roles["helper"].clone()), "I5_HELPER")?;
         ck(helper.worker(), "I5_HELPER_PIN")?;
         let profile = ck(
@@ -2793,9 +2799,16 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             input.owner < 3 && input.height > 0 && input.height <= 4096,
             "I5_PHASE_CONTEXT",
         )?;
+        // Old inputs remain parseable historical DATA, never a runtime fallback
+        // to the transport-owner ABI retained in their original role manifest.
+        let envelope_worker = input
+            .envelope_worker
+            .as_ref()
+            .ok_or("I5_ENVELOPE_WORKER_REQUIRED")?;
+        ck(envelope_worker.worker(), "I5_ENVELOPE_WORKER_PIN")?;
         // Set CLOEXEC before loading genesis or starting any worker child.
         let handoff = native_ready_handoff(stage)?;
-        let run = Journey::load()?;
+        let run = Journey::load(envelope_worker)?;
         let result = match stage {
             "create" => run.create(),
             "protect" => run.protect(),

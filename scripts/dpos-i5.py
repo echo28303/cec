@@ -271,7 +271,8 @@ def preflight(runtime_build, worker_build, engine_guard_candidate, *, scale=60):
              for build in (runtime, workers)), 'COHERENT_CLEAN_BUILD_SOURCE')
     check_entrypoints(runtime, RUNTIME_ROLES, {'wallet': 'cec-wallet'})
     check_entrypoints(workers, WORKER_ROLES, {'provider': 's17-coordinator',
-        'archive': 's17-archive-owner', 'verifier': 'pndr-archive-verifier'})
+        'archive': 's17-archive-owner', 'verifier': 'pndr-archive-verifier',
+        'envelope': 'pndr-nd1-worker'})
     for role, source in [('driver', CHECKOUT/'scripts/cec-lab'),
                          ('artifact_helper', CHECKOUT/'scripts/cec_artifacts.py')]:
         need(hashlib.sha256(source.read_bytes()).hexdigest() == runtime['roles'][role]['sha256'],
@@ -576,7 +577,8 @@ class Journey:
         target = output or ROOT/'captures'/f'journey-output-{self.counter:03}.json'
         save(path, {'height': height, 'owner': owner, 'restored': restored,
                     'request': request, 'payout_nullifier': payout, 'transaction': transaction,
-                    'receive': owner == 1 or stage == 'contacts'})
+                    'receive': owner == 1 or stage == 'contacts',
+                    'envelope_worker': self.roles['envelope']})
         self.capture.call('owner-'+stage, [self.roles['wallet']['path'], 'dpos-journey', stage, path, target],
                           7200 if stage == 'restore' else 2400, native_ready=native_ready,
                           native_ready_deadline_ns=native_ready_deadline_ns)

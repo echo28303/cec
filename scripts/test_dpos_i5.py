@@ -128,7 +128,8 @@ class CurrentJourneyTests(unittest.TestCase):
         workers = {'roles': {name: {'sha256': name} for name in driver.WORKER_ROLES},
                    'provenance': {'source_revision': revision, 'source_dirty': False,
                                   'entrypoints': {name: name for name in driver.WORKER_ROLES}}}
-        workers['provenance']['entrypoints'].update(provider='s17-coordinator', archive='s17-archive-owner', verifier='pndr-archive-verifier')
+        workers['provenance']['entrypoints'].update(provider='s17-coordinator', archive='s17-archive-owner',
+            verifier='pndr-archive-verifier', envelope='pndr-nd1-worker')
         store = types.SimpleNamespace(root=Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store'),
             select=mock.Mock(side_effect=[('rt', runtime), ('wk', workers)]), object=lambda sha: Path('/objects')/sha)
         lab = types.SimpleNamespace(reference_guard_candidate=mock.Mock(return_value=(None, {'binary_sha256': 'engine_guard'})))
@@ -152,6 +153,16 @@ class CurrentJourneyTests(unittest.TestCase):
             self.assertEqual(result['proofs_generated'], 0)
             self.assertFalse((root/'absent').exists())
             self.assertFalse((root/'consumed').exists())
+            workers['provenance']['entrypoints']['envelope'] = 's17-transport-owner'
+            store.select.side_effect = [('rt', runtime), ('wk', workers)]
+            driver.subprocess.check_output.side_effect = [b'', revision+'\n']
+            configuration.reset_mock(); probe.reset_mock()
+            with self.assertRaisesRegex(driver.Refused, 'EXACT_BUILD_ENTRYPOINTS'):
+                driver.preflight('runtime', 'workers', Path('/guard'))
+            configuration.assert_not_called(); probe.assert_not_called()
+            self.assertFalse((root/'absent').exists())
+            self.assertFalse((root/'consumed').exists())
+            workers['provenance']['entrypoints']['envelope'] = 'pndr-nd1-worker'
             workers['provenance']['source_revision'] = 'foreign'
             store.select.side_effect = [('rt', runtime), ('wk', workers)]
             driver.subprocess.check_output.side_effect = [b'', revision+'\n']
