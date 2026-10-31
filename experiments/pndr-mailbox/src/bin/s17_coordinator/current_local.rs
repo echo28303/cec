@@ -5,6 +5,138 @@ use super::*;
 const TAG: &[u8] = b"PNDRCURRENTD\x01";
 pub(super) const STREAM_LIMIT: u32 = 851_968;
 pub(super) const PUBLICATION_LIMIT: u64 = 10;
+const EXACT_COMPLETION_TAG: &[u8] = b"PNDRCURRENTLATE\x01";
+
+// This owner-local command opens one already configured provider. The plan
+// carries its original permission and exact DATA paths, never signing material.
+struct ExactCompletionPlan {
+    provider: PathBuf,
+    clock: PathBuf,
+    network: p::Id,
+    public_key: p::Id,
+    permission: Zeroizing<Vec<u8>>,
+    ticket: PathBuf,
+    ciphertext: PathBuf,
+    receipt: PathBuf,
+    certificate: PathBuf,
+    planned_at: u64,
+    not_after: u64,
+}
+impl ExactCompletionPlan {
+    fn parse(raw: &[u8], plan_path: &Path) -> Result<Self> {
+        let mut r = l::Cursor::new(raw);
+        r.tag(EXACT_COMPLETION_TAG)?;
+        let root = r.path()?;
+        let provider = r.path()?;
+        let clock = r.path()?;
+        let network = r.array()?;
+        let public_key = r.array()?;
+        let permission = Zeroizing::new(r.blob(a::PERMISSION_LEN)?.to_vec());
+        let ticket = r.path()?;
+        let ciphertext = r.path()?;
+        let receipt = r.path()?;
+        let certificate = r.path()?;
+        let planned_at = u64::from_be_bytes(r.array()?);
+        let not_after = u64::from_be_bytes(r.array()?);
+        r.end()?;
+        l::need(
+            l::is_current_nam_root(&root)
+                && clock.as_os_str() == root.join("clock").as_os_str()
+                && ["p", "q", "r"].into_iter().any(|owner| {
+                    ["sa", "sb", "ra", "rb"]
+                        .into_iter()
+                        .any(|name| provider.as_os_str() == root.join(owner).join(name).as_os_str())
+                })
+                && permission.len() == a::PERMISSION_LEN
+                && planned_at > 0
+                && not_after
+                    .checked_sub(planned_at)
+                    .is_some_and(|seconds| (1..=a::MAX_COMPLETION_SECONDS).contains(&seconds)),
+        )?;
+        let paths = [
+            plan_path,
+            &clock,
+            &ticket,
+            &ciphertext,
+            &receipt,
+            &certificate,
+        ];
+        for (index, path) in paths.iter().enumerate() {
+            l::need(
+                path.starts_with(&root)
+                    && !path.starts_with(&provider)
+                    && path.to_str().is_some_and(|text| {
+                        !text.as_bytes().contains(&0)
+                            && text
+                                .split('/')
+                                .skip(1)
+                                .all(|part| !matches!(part, "" | "." | ".."))
+                    })
+                    && paths[..index].iter().all(|other| *other != *path),
+            )?;
+        }
+        Ok(Self {
+            provider,
+            clock,
+            network,
+            public_key,
+            permission,
+            ticket,
+            ciphertext,
+            receipt,
+            certificate,
+            planned_at,
+            not_after,
+        })
+    }
+}
+
+pub(super) fn complete_late_reservation(plan_path: &Path) -> Result<()> {
+    let raw = l::read(plan_path, 8192)?;
+    let plan = ExactCompletionPlan::parse(&raw, plan_path)?;
+    let metrics = Arc::new(Metrics::default());
+    let pin = p::Pin::new(plan.network, plan.public_key, &metrics)?;
+    let permission = a::Permission::verify(&plan.permission, &pin, &metrics)?;
+    let ticket = l::read(&plan.ticket, a::TICKET_LEN)?;
+    let bytes = l::read(&plan.ciphertext, p::MAX_OBJECT)?;
+    let now = u64::from_be_bytes(
+        l::read(&plan.clock, 8)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+    );
+    l::need(now >= plan.planned_at && ticket.len() == a::TICKET_LEN && !bytes.is_empty())?;
+    let node = Node::open_with_clock(
+        &plan.provider,
+        metrics.clone(),
+        Arc::new(l::LogicalClock(plan.clock.clone())),
+    )?;
+    let result = (|| {
+        let completed = node.control().complete_late_reservation(
+            &permission,
+            &ticket,
+            &bytes,
+            plan.not_after,
+        )?;
+        completed.receipt.verify_bytes(&bytes, &metrics)?;
+        a::CompletionCertificate::verify(
+            completed.certificate.bytes(),
+            &pin,
+            &ticket,
+            &completed.receipt,
+            &metrics,
+        )?;
+        // Exclusive writes plus exact readback permit recovery after a lost
+        // result without replacing either original terminal record.
+        stable_private_file(&plan.receipt, completed.receipt.bytes())?;
+        stable_private_file(&plan.certificate, completed.certificate.bytes())
+    })();
+    // A stopped serve uses Node's normal pinned-socket cleanup and accepts no
+    // requests. Always run it, including operation or export failures.
+    let cleanup = node.serve(Arc::new(AtomicBool::new(true)));
+    result.and(cleanup)
+}
+
 const CAPACITY: &[u8] = b"PNDRCURRENTCAP\x01";
 const CAPACITY_RESULT: &[u8] = b"PNDRCURRENTCAPR\x01";
 fn base() -> &'static Path {
@@ -1784,6 +1916,76 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_completion_plan_refuses_window_scope_aliases_and_trailing_bytes() -> Result<()> {
+        let root = Path::new(l::PRIVATE_NAM_S08_SECOND);
+        let plan_path = root.join("control/completion-plan");
+        let encode = |provider: &Path, receipt: &Path, planned_at: u64, not_after: u64| {
+            let mut raw = EXACT_COMPLETION_TAG.to_vec();
+            for path in [root, provider, &root.join("clock")] {
+                l::blob(&mut raw, path.as_os_str().as_encoded_bytes()).unwrap();
+            }
+            raw.extend([1; 32]);
+            raw.extend([2; 32]);
+            l::blob(&mut raw, &[0; a::PERMISSION_LEN]).unwrap();
+            for path in [
+                root.join("p/send/native-139/ticket-response-0-00"),
+                root.join("p/send/native-139/capsule"),
+                receipt.to_path_buf(),
+                root.join("control/completion-certificate"),
+            ] {
+                l::blob(&mut raw, path.as_os_str().as_encoded_bytes()).unwrap();
+            }
+            raw.extend(planned_at.to_be_bytes());
+            raw.extend(not_after.to_be_bytes());
+            raw
+        };
+        let provider = root.join("p/sa");
+        let receipt = root.join("control/completion-receipt");
+        let raw = encode(&provider, &receipt, 1000, 1600);
+        let parsed = ExactCompletionPlan::parse(&raw, &plan_path)?;
+        assert_eq!(parsed.provider, provider);
+        assert_eq!(parsed.not_after, 1600);
+        for (start, end) in [
+            (0, 600),
+            (1000, 1000),
+            (1000, 999),
+            (1000, 1601),
+            (u64::MAX, 1),
+        ] {
+            assert!(
+                ExactCompletionPlan::parse(&encode(&provider, &receipt, start, end), &plan_path)
+                    .is_err()
+            );
+        }
+        for foreign in [
+            root.join("p/sa/child"),
+            root.join("s/sa"),
+            root.join("p/../q/sa"),
+            root.join("p//sa"),
+            root.join("p/./sa"),
+        ] {
+            assert!(
+                ExactCompletionPlan::parse(&encode(&foreign, &receipt, 1000, 1600), &plan_path)
+                    .is_err()
+            );
+        }
+        for alias in [
+            &plan_path,
+            &root.join("clock"),
+            &root.join("p/sa/config"),
+            &root.join("p/send/native-139/capsule"),
+        ] {
+            assert!(
+                ExactCompletionPlan::parse(&encode(&provider, alias, 1000, 1600), &plan_path)
+                    .is_err()
+            );
+        }
+        let mut trailing = raw;
+        trailing.push(0);
+        assert!(ExactCompletionPlan::parse(&trailing, &plan_path).is_err());
+        Ok(())
+    }
     #[test]
     fn retained_workflow_headers_refuse_cross_stage_profile_or_framing() {
         let capacity = w::Capacity::S28LocalV1;

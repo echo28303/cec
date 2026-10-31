@@ -131,7 +131,7 @@ fn row_kind(key: &[u8]) -> Result<&'static str> {
         b'm' => "migration",
         b'g' => "writer_registry",
         b'r' => "journal_retries",
-        b'I' | b'R' | b'Q' | b'U' | b'L' | b'T' | b'A' | b'D' | b'Z' => "control",
+        b'I' | b'R' | b'Q' | b'U' | b'L' | b'T' | b'A' | b'D' | b'Z' | b'K' => "control",
         b'N' => "configuration",
         _ => return Err(Error::IntegrityFailure),
     })

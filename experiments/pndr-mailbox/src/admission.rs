@@ -22,6 +22,9 @@ pub const HEADER: usize = 384;
 pub const MEMBER: usize = 140;
 pub const TICKET_BODY: usize = 326;
 pub const TICKET_LEN: usize = 390;
+pub const COMPLETION_BODY: usize = 226;
+pub const COMPLETION_LEN: usize = COMPLETION_BODY + 64;
+pub const MAX_COMPLETION_SECONDS: u64 = 600;
 pub const PROTECTED_BASE: usize = 381;
 pub const MAX_PROTECTED: usize = PROTECTED_BASE + 8 * MEMBER + 64;
 pub const MAX_BODY: usize = TICKET_LEN + MAX_OBJECT;
@@ -355,6 +358,118 @@ impl Ticket {
         }
         Ok(x)
     }
+}
+/// Terminal evidence of one owner-local completion, never a transferable permit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionFields {
+    pub stage: Id,
+    pub request: Id,
+    pub old_ticket_hash: Id,
+    pub authorized_at: u64,
+    pub not_after: u64,
+    pub materialized_at: u64,
+    pub receipt_hash: Id,
+}
+impl CompletionFields {
+    pub(crate) fn encode(&self, pin: &Pin) -> Result<Vec<u8>> {
+        if self.authorized_at == 0
+            || self.not_after <= self.authorized_at
+            || self.not_after - self.authorized_at > MAX_COMPLETION_SECONDS
+            || self.materialized_at < self.authorized_at
+            || self.materialized_at >= self.not_after
+        {
+            return Err(Error::Invalid);
+        }
+        let mut raw = b"PNDRS10K\x01\x01".to_vec();
+        for id in [
+            pin.network(),
+            pin.service(),
+            &self.stage,
+            &self.request,
+            &self.old_ticket_hash,
+            &self.receipt_hash,
+        ] {
+            raw.extend_from_slice(id);
+        }
+        for time in [self.authorized_at, self.not_after, self.materialized_at] {
+            raw.extend_from_slice(&time.to_be_bytes());
+        }
+        Ok(raw)
+    }
+}
+#[derive(Clone)]
+pub struct CompletionCertificate {
+    raw: Vec<u8>,
+    fields: CompletionFields,
+}
+impl CompletionCertificate {
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn fields(&self) -> &CompletionFields {
+        &self.fields
+    }
+    pub(crate) fn parse(raw: &[u8], pin: &Pin, m: &Metrics) -> Result<Self> {
+        if raw.len() != COMPLETION_LEN || &raw[..10] != b"PNDRS10K\x01\x01" {
+            return Err(Error::Invalid);
+        }
+        let mut c = Cursor::new(&raw[10..COMPLETION_BODY]);
+        if c.id()? != *pin.network() || c.id()? != *pin.service() {
+            return Err(Error::Denied);
+        }
+        let stage = c.id()?;
+        let request = c.id()?;
+        let old_ticket_hash = c.id()?;
+        let receipt_hash = c.id()?;
+        let fields = CompletionFields {
+            stage,
+            request,
+            old_ticket_hash,
+            receipt_hash,
+            authorized_at: c.u64()?,
+            not_after: c.u64()?,
+            materialized_at: c.u64()?,
+        };
+        c.end()?;
+        if fields.encode(pin)? != raw[..COMPLETION_BODY] {
+            return Err(Error::Invalid);
+        }
+        pin.verify_s10(4, &raw[..COMPLETION_BODY], &raw[COMPLETION_BODY..], m)?;
+        Ok(Self {
+            raw: raw.to_vec(),
+            fields,
+        })
+    }
+    /// Authenticate the exact original ticket and ordinary receipt as well as
+    /// their completion binding. Current authorization still belongs to Store.
+    pub fn verify(
+        raw: &[u8],
+        pin: &Pin,
+        raw_ticket: &[u8],
+        receipt: &Receipt,
+        m: &Metrics,
+    ) -> Result<Self> {
+        let ticket = Ticket::parse(raw_ticket, pin, m)?;
+        let t = ticket.fields();
+        let receipt = Receipt::verify(receipt.bytes(), pin, &t.namespace, &t.object, m)?;
+        let cert = Self::parse(raw, pin, m)?;
+        let f = cert.fields();
+        if f.stage != t.stage
+            || f.request != t.request
+            || f.old_ticket_hash != hash(ticket.bytes(), m)
+            || f.receipt_hash != hash(receipt.bytes(), m)
+            || f.authorized_at < t.expires
+            || Association::from_receipt(&receipt) != t.association()
+        {
+            return Err(Error::Denied);
+        }
+        Ok(cert)
+    }
+}
+#[derive(Clone)]
+pub struct CompletedReservation {
+    pub receipt: Receipt,
+    pub certificate: CompletionCertificate,
 }
 /// Caller-supplied expectation is not verified state. The resulting Protected is immutable.
 #[derive(Clone, PartialEq, Eq)]
@@ -1085,6 +1200,7 @@ impl Reservation {
 #[derive(Clone, Default)]
 struct Ledger {
     stages: BTreeMap<Vec<u8>, Reservation>,
+    completions: BTreeMap<Vec<u8>, CompletionCertificate>,
     sets: BTreeMap<Vec<u8>, Protected>,
     renewals: BTreeMap<Vec<u8>, Protected>,
     disabled: BTreeMap<Id, u64>,
@@ -1246,8 +1362,14 @@ impl Ledger {
         for t in self.disabled.values() {
             n[13] = n[13].max(*t);
         }
-        n[15] =
-            1 + n[0] + n[5] + n[9] + self.refs().len() as u64 + self.disabled.len() as u64 + n[14];
+        n[15] = 1
+            + n[0]
+            + n[5]
+            + n[9]
+            + self.refs().len() as u64
+            + self.disabled.len() as u64
+            + n[14]
+            + self.completions.len() as u64;
         Ok(n)
     }
 }
@@ -1362,6 +1484,7 @@ impl Store {
             || n[8] > p.prepaid
             || n[9]
                 .checked_add(l.publication.transactions)
+                .and_then(|n| n.checked_add(l.completions.len() as u64))
                 .is_none_or(|n| n > p.completion_records)
             || l.publication.members > retained.0
             || l.publication.bytes > retained.1
@@ -1377,6 +1500,31 @@ impl Store {
                 .is_none_or(|n| n > self.config.limits.bytes)
         {
             return Err(Error::Busy);
+        }
+        if !l.completions.is_empty() {
+            // Share the unchanged authenticated catalog metadata allowance.
+            // Predict the post-batch event bytes from the ledger, including
+            // this completion's ordinary event; no new reserve is provisioned.
+            let catalog = self.config.catalog.as_ref().ok_or(Error::Denied)?;
+            let mut metadata = 42u64 + 2 * super::catalog::MAX_CONFIG as u64;
+            metadata = metadata
+                .checked_add(
+                    (l.completions.len() as u64)
+                        .checked_mul((66 + COMPLETION_LEN) as u64)
+                        .ok_or(Error::Busy)?,
+                )
+                .ok_or(Error::Busy)?;
+            metadata = metadata
+                .checked_add(n[10].checked_mul((64 + 318) as u64).ok_or(Error::Busy)?)
+                .ok_or(Error::Busy)?;
+            for record in l.sets.values().chain(l.renewals.values()) {
+                metadata = metadata
+                    .checked_add((64 + record.bytes().len()) as u64)
+                    .ok_or(Error::Busy)?;
+            }
+            if metadata > catalog.reserved {
+                return Err(Error::Busy);
+            }
         }
         for g in self.config.grants.iter().filter(|g| g.grant().right == 1) {
             let mut objects = 0;
@@ -1405,6 +1553,7 @@ impl Store {
             Some(b'A') => k == ACCOUNTING && v.len() == 128,
             Some(b'Z') => k == DRAIN && v.len() == 8,
             Some(b'V') => k.len() == 66 && v.len() == TICKET_LEN + 16,
+            Some(b'K') => k.len() == 66 && v.len() == COMPLETION_LEN,
             Some(b'P' | b'E') => k.len() == 66 && v.len() <= MAX_PROTECTED,
             Some(b'M') => k.len() == 98 && v == [1],
             Some(b'D') => k.len() == 34 && v.len() == 8,
@@ -1455,8 +1604,7 @@ impl Store {
                             .permissions
                             .iter()
                             .any(|p| p.fields.right == 1 && p.fields.grant == t.stage)
-                        || (r.materialized != 0
-                            && (r.materialized < t.admitted_at || r.materialized >= t.expires))
+                        || (r.materialized != 0 && r.materialized < t.admitted_at)
                         || (r.expired != 0 && r.expired < t.expires)
                     {
                         return Err(Error::IntegrityFailure);
@@ -1479,6 +1627,14 @@ impl Store {
                         return Err(Error::IntegrityFailure);
                     }
                     l.stages.insert(k.to_vec(), r);
+                }
+                b'K' => {
+                    let cert = CompletionCertificate::parse(v, &self.audit_pin, &self.metrics)?;
+                    let cf = cert.fields();
+                    if k != key(b'K', &[&cf.stage, &cf.request]) {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    l.completions.insert(k.to_vec(), cert);
                 }
                 b'P' | b'E' => {
                     let r = Protected::parse(v, &self.audit_pin, &self.metrics)?;
@@ -1547,6 +1703,45 @@ impl Store {
             it.next();
         }
         it.status().map_err(|_| Error::IntegrityFailure)?;
+        // A late V transition requires exactly one matching terminal certificate;
+        // an orphan, an early-materialization certificate or released hold fails.
+        for (k, r) in &l.stages {
+            let t = r.ticket.fields();
+            let ck = key(b'K', &[&t.stage, &t.request]);
+            if r.materialized >= t.expires && r.materialized != 0 {
+                let cert = l.completions.get(&ck).ok_or(Error::IntegrityFailure)?;
+                let object_receipt = receipt(&t.object)?;
+                CompletionCertificate::verify(
+                    cert.bytes(),
+                    &self.audit_pin,
+                    r.ticket.bytes(),
+                    &object_receipt,
+                    &self.metrics,
+                )
+                .map_err(|_| Error::IntegrityFailure)?;
+                let cf = cert.fields();
+                if cf.materialized_at != r.materialized
+                    || cf.not_after > f.policy.max_funded_until
+                    || (r.expired != 0 && r.expired < r.materialized)
+                    || l.disabled
+                        .get(&t.stage)
+                        .is_some_and(|at| r.materialized > *at)
+                {
+                    return Err(Error::IntegrityFailure);
+                }
+            } else if l.completions.contains_key(&ck) {
+                return Err(Error::IntegrityFailure);
+            }
+            if k != &key(b'V', &[&t.stage, &t.request]) {
+                return Err(Error::IntegrityFailure);
+            }
+        }
+        if l.completions.values().any(|cert| {
+            let f = cert.fields();
+            !l.stages.contains_key(&key(b'V', &[&f.stage, &f.request]))
+        }) {
+            return Err(Error::IntegrityFailure);
+        }
         // Every protected membership must retain exact original O/I/R and its staging origin.
         for r in l.sets.values() {
             for a in &r.fields.members {
@@ -1556,14 +1751,13 @@ impl Store {
                     .ok_or(Error::IntegrityFailure)?;
                 if origin.materialized == 0
                     || origin.materialized < origin.ticket.fields.admitted_at
-                    || origin.materialized >= origin.ticket.fields.expires
                     || origin.materialized > r.fields.admitted_at
                     || origin.ticket.fields.association() != *a
                 {
                     return Err(Error::IntegrityFailure);
                 }
-                // Expiry bounds the original materialization, not the time of
-                // a freshly funded protection of those already retained bytes.
+                // The origin audit establishes timely materialization or its exact
+                // signed owner completion before fresh protection sponsorship.
                 // The protected signature keeps its actual admission time.
                 let receipt = receipt(&a.object)?;
                 if Association::from_receipt(&receipt) != *a {
@@ -2073,7 +2267,7 @@ impl Store {
                     if r.ticket.fields.association() != *a {
                         return Err(Error::ImmutableConflict);
                     }
-                    // The pre-write audit proves timely materialization. Its
+                    // The pre-write audit authenticates the materialization. Its
                     // ticket stays unchanged; new sponsorship still passes
                     // today's grant, admission, term, funding and occupancy
                     // checks. No assurance is backdated to ticket expiry.
@@ -2199,6 +2393,133 @@ impl Store {
             }
             _ => Err(Error::Invalid),
         }
+    }
+    /// Invoked only through owner-local Control. Authorization and the exact
+    /// original PUT complete in one batch; no pending permit can be transferred.
+    pub(crate) fn complete_late_reservation(
+        &self,
+        permission: &Permission,
+        raw_ticket: &[u8],
+        bytes: &[u8],
+        not_after: u64,
+    ) -> Result<CompletedReservation> {
+        self.authorize10(permission)?;
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        self.guarded((|| {
+            let mut l = self
+                .audit_inner_with(|_, _, audit| Ok(audit.ok_or(Error::Denied)?.ledger.clone()))?;
+            let ticket = Ticket::parse(raw_ticket, &self.signer.pin, &self.metrics)?;
+            let t = ticket.fields();
+            let cf = permission.fields();
+            if cf.right != 1
+                || t.namespace != cf.namespace
+                || t.account != cf.account
+                || t.policy != cf.policy
+                || t.generation != cf.generation
+                || t.stage != cf.grant
+                || cf.stage != cf.grant
+            {
+                return Err(Error::Denied);
+            }
+            let vk = key(b'V', &[&t.stage, &t.request]);
+            let ck = key(b'K', &[&t.stage, &t.request]);
+            let original = l.stages.get(&vk).ok_or(Error::Denied)?.clone();
+            if original.ticket.bytes() != raw_ticket
+                || bytes.len() != t.length as usize
+                || hash(bytes, &self.metrics) != t.digest
+            {
+                return Err(Error::ImmutableConflict);
+            }
+            if original.materialized != 0 {
+                let certificate = l.completions.get(&ck).ok_or(Error::Denied)?.clone();
+                let (receipt, stored) = self.association(&t.object)?;
+                if stored != bytes {
+                    return Err(Error::IntegrityFailure);
+                }
+                self.saved(certificate.bytes(), &ck, COMPLETION_LEN)?;
+                let (again, _) = self.association(&t.object)?;
+                if again.bytes() != receipt.bytes() {
+                    return Err(Error::PersistenceUncertain);
+                }
+                return Ok(CompletedReservation {
+                    receipt,
+                    certificate,
+                });
+            }
+            // Explicit EXPIRE released the occupancy. Its history cannot revive.
+            if original.expired != 0 {
+                return Err(Error::Denied);
+            }
+            self.enabled(&l, permission)?;
+            if !self.migration_allow_admitted_completion(t.stage, t.request)? {
+                self.migration_check_original_write()?;
+            }
+            let authorized_at = self.now(&l)?;
+            let policy = &self.fc()?.policy;
+            if authorized_at < t.expires
+                || not_after <= authorized_at
+                || not_after
+                    > authorized_at
+                        .checked_add(MAX_COMPLETION_SECONDS)
+                        .ok_or(Error::Invalid)?
+                || not_after > policy.max_funded_until
+            {
+                return Err(Error::Denied);
+            }
+            self.check_host_admission_disk()?;
+            let grant = self
+                .config
+                .grants
+                .iter()
+                .find(|g| {
+                    g.grant().id == cf.stage
+                        && g.grant().right == 1
+                        && g.grant().namespace == t.namespace
+                        && g.grant().generation == t.generation
+                })
+                .ok_or(Error::Denied)?;
+            if bytes.len() > grant.grant().max_object as usize {
+                return Err(Error::Invalid);
+            }
+            let mut batch = WriteBatch::default();
+            let (receipt, _) = self.prepare_put(&mut batch, grant, t.request, t.object, bytes)?;
+            let materialized_at = self.now(&l)?;
+            if materialized_at < authorized_at || materialized_at >= not_after {
+                return Err(Error::Denied);
+            }
+            let certificate = self.signer.completion(CompletionFields {
+                stage: t.stage,
+                request: t.request,
+                old_ticket_hash: hash(raw_ticket, &self.metrics),
+                authorized_at,
+                not_after,
+                materialized_at,
+                receipt_hash: hash(receipt.bytes(), &self.metrics),
+            })?;
+            let mut completed = original;
+            completed.materialized = materialized_at;
+            l.stages.insert(vk.clone(), completed.clone());
+            l.completions.insert(ck.clone(), certificate.clone());
+            batch.put(&vk, completed.encode());
+            batch.put(&ck, certificate.bytes());
+            self.catalog_append(&mut batch, 1, receipt.bytes())?;
+            self.persist(batch, &l, 2)?;
+            if self.required(&ck, COMPLETION_LEN)? != certificate.bytes() {
+                return Err(Error::PersistenceUncertain);
+            }
+            let (read, stored) = self.association(&t.object)?;
+            if read.bytes() != receipt.bytes() || stored != bytes {
+                return Err(Error::PersistenceUncertain);
+            }
+            self.metrics.add(metric::MATERIALIZED, 1);
+            Ok(CompletedReservation {
+                receipt: read,
+                certificate,
+            })
+        })())
     }
     /// Local administration only, with no refund/erase/re-enable operation.
     pub fn service_status(&self) -> Result<ServiceStatus> {
@@ -3209,5 +3530,355 @@ mod s28_local_policy_tests {
             1000
         );
         assert!(Policy::s28_local([1; 32], [2; 32], u64::MAX).is_err());
+    }
+}
+
+#[cfg(test)]
+mod late_completion_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::AtomicU64;
+
+    struct TestClock {
+        now: AtomicU64,
+        advance: AtomicU64,
+    }
+    impl Clock for TestClock {
+        fn seconds(&self) -> Result<u64> {
+            Ok(self
+                .now
+                .fetch_add(self.advance.load(Ordering::SeqCst), Ordering::SeqCst))
+        }
+    }
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    struct Fixture {
+        root: std::path::PathBuf,
+        store: Store,
+        clock: Arc<TestClock>,
+        permission: Permission,
+        protect: Permission,
+        bytes: Vec<u8>,
+        _temp: Temp,
+    }
+    impl Fixture {
+        fn new(completion_limit: u64) -> Result<Self> {
+            let mut random = [0; 8];
+            getrandom::fill(&mut random).map_err(|_| Error::StorageUnavailable)?;
+            let parent = std::env::temp_dir().join(format!(
+                "pndr-late-{}-{}",
+                std::process::id(),
+                u64::from_be_bytes(random)
+            ));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&parent)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let temp = Temp(parent.clone());
+            let root = parent.join("store");
+            let metrics = Arc::new(Metrics::default());
+            let namespace = [11; 32];
+            let grants = [1, 2]
+                .into_iter()
+                .map(|right| Grant {
+                    capacity: Capacity::Legacy,
+                    namespace,
+                    id: [20 + right; 32],
+                    right,
+                    max_object: 65536,
+                    max_bytes: 1048576,
+                    max_objects: 64,
+                    generation: 1,
+                })
+                .collect();
+            let mut policy = Policy::laboratory([12; 32], [13; 32]);
+            policy.completion_records = completion_limit;
+            policy.protected_sets = completion_limit / 2;
+            policy.protected_members = policy.protected_members.min(policy.protected_sets * 8);
+            let permissions = [1, 2, 3]
+                .into_iter()
+                .map(|right| PermissionFields {
+                    namespace,
+                    grant: if right == 1 {
+                        [21; 32]
+                    } else {
+                        [30 + right; 32]
+                    },
+                    account: policy.account,
+                    policy: policy.id,
+                    stage: [21; 32],
+                    set_request: if right == 3 { [41; 32] } else { [0; 32] },
+                    generation: 1,
+                    right,
+                })
+                .collect();
+            let reserved = super::super::catalog::reserved_metadata(&policy)?;
+            let (provisioned, _) = Store::provision_catalog(
+                &root,
+                [10; 32],
+                namespace,
+                Limits {
+                    objects: 32,
+                    bytes: 32768,
+                },
+                grants,
+                policy,
+                permissions,
+                super::super::catalog::DiscoverFields::new(namespace, [14; 32], [15; 32], 1, 8)?,
+                reserved,
+                metrics.clone(),
+            )?;
+            let clock = Arc::new(TestClock {
+                now: AtomicU64::new(100),
+                advance: AtomicU64::new(0),
+            });
+            let store = Store::open_with_clock(&root, metrics, clock.clone())?;
+            Ok(Self {
+                _temp: temp,
+                root,
+                store,
+                clock,
+                permission: provisioned.permissions[0].clone(),
+                protect: provisioned.permissions[1].clone(),
+                bytes: vec![99; 128],
+            })
+        }
+        fn reserve(&self, id: u8) -> Result<Ticket> {
+            let body = reserve_body(
+                [id; 32],
+                self.bytes.len() as u32,
+                hash(&self.bytes, &self.store.metrics),
+                140,
+            );
+            let raw = self.store.handle10(
+                &Header10 {
+                    op: 1,
+                    permission: self.permission.clone(),
+                    request: [id + 1; 32],
+                    length: body.len(),
+                },
+                &body,
+            )?;
+            Ticket::parse(&raw, &self.store.pin(), &self.store.metrics)
+        }
+        fn ordinary_put(&self, t: &Ticket) -> Result<Vec<u8>> {
+            let mut body = t.bytes().to_vec();
+            body.extend_from_slice(&self.bytes);
+            self.store.handle10(
+                &Header10 {
+                    op: 2,
+                    permission: self.permission.clone(),
+                    request: t.fields().request,
+                    length: body.len(),
+                },
+                &body,
+            )
+        }
+        fn complete(&self, t: &Ticket, until: u64) -> Result<CompletedReservation> {
+            self.store
+                .complete_late_reservation(&self.permission, t.bytes(), &self.bytes, until)
+        }
+        fn late(&self) {
+            self.clock.now.store(150, Ordering::SeqCst);
+        }
+    }
+    #[test]
+    fn late_completion_signed_accounting_replay_and_protection() -> Result<()> {
+        let f = Fixture::new(8)?;
+        let t = f.reserve(50)?;
+        let before = f.store.admission_oracle()?;
+        f.late();
+        assert!(matches!(f.ordinary_put(&t), Err(Error::Busy)));
+        let completed = f.complete(&t, 750)?;
+        let cf = completed.certificate.fields();
+        assert_eq!(
+            (cf.authorized_at, cf.materialized_at, cf.not_after),
+            (150, 150, 750)
+        );
+        CompletionCertificate::verify(
+            completed.certificate.bytes(),
+            &f.store.pin(),
+            t.bytes(),
+            &completed.receipt,
+            &f.store.metrics,
+        )?;
+        let after = f.store.admission_oracle()?;
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], 0);
+        assert_eq!(after[10], 1);
+        assert_eq!(after[11], f.bytes.len() as u64);
+        assert_eq!(after[8], before[8]);
+        assert_eq!(after[15], before[15] + 1);
+        assert_eq!(f.store.test_oracle()?[0], 1);
+        assert_eq!(
+            f.store.required(super::super::catalog::HEAD_KEY, 40)?[..8],
+            1u64.to_be_bytes()
+        );
+        f.clock.now.store(800, Ordering::SeqCst);
+        let replay = f.complete(&t, 801)?;
+        assert_eq!(replay.receipt.bytes(), completed.receipt.bytes());
+        assert_eq!(replay.certificate.bytes(), completed.certificate.bytes());
+        assert_eq!(f.store.admission_oracle()?, after);
+        assert_eq!(f.ordinary_put(&t)?, completed.receipt.bytes());
+        f.clock.now.store(151, Ordering::SeqCst);
+        let body = protect_body(200, &[Association::from_receipt(&completed.receipt)])?;
+        f.store.handle10(
+            &Header10 {
+                op: 3,
+                permission: f.protect.clone(),
+                request: [41; 32],
+                length: body.len(),
+            },
+            &body,
+        )?;
+        f.store.audit()?;
+        Ok(())
+    }
+    #[test]
+    fn late_completion_refuses_identity_authority_bounds_and_released_hold() -> Result<()> {
+        let f = Fixture::new(8)?;
+        let t = f.reserve(50)?;
+        f.late();
+        assert!(matches!(f.complete(&t, 150), Err(Error::Denied)));
+        assert!(matches!(f.complete(&t, 751), Err(Error::Denied)));
+        assert!(matches!(f.complete(&t, 1001), Err(Error::Denied)));
+        f.clock.now.store(995, Ordering::SeqCst);
+        assert!(matches!(f.complete(&t, 1001), Err(Error::Denied)));
+        f.late();
+        assert!(
+            f.store
+                .complete_late_reservation(&f.protect, t.bytes(), &f.bytes, 200)
+                .is_err()
+        );
+        let mut other = t.fields().clone();
+        other.request = [80; 32];
+        let wrong = f.store.signer.ticket(other)?;
+        assert!(f.complete(&wrong, 200).is_err());
+        let mut bad_bytes = f.bytes.clone();
+        bad_bytes[0] ^= 1;
+        assert!(
+            f.store
+                .complete_late_reservation(&f.permission, t.bytes(), &bad_bytes, 200)
+                .is_err()
+        );
+        f.store.handle10(
+            &Header10 {
+                op: 6,
+                permission: f.permission.clone(),
+                request: t.fields().request,
+                length: TICKET_LEN,
+            },
+            t.bytes(),
+        )?;
+        assert!(matches!(f.complete(&t, 200), Err(Error::Denied)));
+        assert_eq!(f.store.admission_oracle()?[10], 0);
+        let f = Fixture::new(8)?;
+        let t = f.reserve(50)?;
+        f.late();
+        f.store.disable_grant(f.permission.fields().grant)?;
+        assert!(matches!(f.complete(&t, 200), Err(Error::Denied)));
+        Ok(())
+    }
+    #[test]
+    fn late_completion_refuses_elapsed_clock_and_exhausted_shared_allowance() -> Result<()> {
+        let f = Fixture::new(8)?;
+        let t = f.reserve(50)?;
+        f.late();
+        f.clock.advance.store(50, Ordering::SeqCst);
+        assert!(matches!(f.complete(&t, 200), Err(Error::Denied)));
+        f.clock.advance.store(0, Ordering::SeqCst);
+        assert_eq!(f.store.admission_oracle()?[10], 0);
+        let f = Fixture::new(2)?;
+        let tickets = [f.reserve(50)?, f.reserve(60)?, f.reserve(70)?];
+        f.late();
+        f.complete(&tickets[0], 200)?;
+        f.complete(&tickets[1], 200)?;
+        let before = f.store.admission_oracle()?;
+        assert!(matches!(f.complete(&tickets[2], 200), Err(Error::Busy)));
+        assert_eq!(f.store.admission_oracle()?, before);
+        Ok(())
+    }
+    #[test]
+    fn late_completion_lost_ack_reopens_one_atomic_terminal_transition() -> Result<()> {
+        let mut f = Fixture::new(8)?;
+        let t = f.reserve(50)?;
+        f.late();
+        f.store.hook = Some(Arc::new(|stage| {
+            if stage == super::super::super::Stage::AfterReserveSync {
+                Err(Error::PersistenceUncertain)
+            } else {
+                Ok(())
+            }
+        }));
+        assert!(matches!(
+            f.complete(&t, 200),
+            Err(Error::PersistenceUncertain)
+        ));
+        let Fixture {
+            _temp,
+            root,
+            store,
+            clock,
+            permission,
+            bytes,
+            ..
+        } = f;
+        drop(store);
+        let store = Store::open_with_clock(&root, Arc::new(Metrics::default()), clock)?;
+        let completed = store.complete_late_reservation(&permission, t.bytes(), &bytes, 200)?;
+        assert_eq!(completed.certificate.fields().materialized_at, 150);
+        assert_eq!(store.test_oracle()?[0], 1);
+        assert_eq!(store.admission_oracle()?[10], 1);
+        assert_eq!(
+            store.required(super::super::catalog::HEAD_KEY, 40)?[..8],
+            1u64.to_be_bytes()
+        );
+        store.audit()?;
+        Ok(())
+    }
+    #[test]
+    fn late_completion_audit_refuses_missing_corrupt_and_wrong_binding_certificate() -> Result<()> {
+        for mode in 0..6 {
+            let f = Fixture::new(8)?;
+            let t = f.reserve(50)?;
+            f.late();
+            let complete = f.complete(&t, 200)?;
+            let k = key(b'K', &[&t.fields().stage, &t.fields().request]);
+            let mut batch = WriteBatch::default();
+            if mode == 0 {
+                batch.delete(&k);
+            } else {
+                let mut raw = complete.certificate.bytes().to_vec();
+                if mode == 1 {
+                    *raw.last_mut().unwrap() ^= 1;
+                } else if mode == 4 {
+                    raw = ServiceSigner::from_seed(&[77; 32], [10; 32], f.store.metrics.clone())?
+                        .completion(complete.certificate.fields().clone())?
+                        .bytes()
+                        .to_vec();
+                } else if mode == 5 {
+                    raw[8] = 2;
+                } else {
+                    let mut fields = complete.certificate.fields().clone();
+                    if mode == 2 {
+                        fields.old_ticket_hash = [0; 32];
+                    } else {
+                        fields.receipt_hash = [0; 32];
+                    }
+                    raw = f.store.signer.completion(fields)?.bytes().to_vec();
+                }
+                batch.put(&k, raw);
+            }
+            f.store
+                .db
+                .write_opt(batch, &durability())
+                .map_err(|_| Error::PersistenceUncertain)?;
+            assert!(matches!(f.store.audit(), Err(Error::IntegrityFailure)));
+        }
+        Ok(())
     }
 }

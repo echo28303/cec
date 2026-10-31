@@ -386,6 +386,18 @@ pub struct Control {
     store: Arc<store::Store>,
 }
 impl Control {
+    /// Complete one exact expired, unreleased reservation using this provider's
+    /// local authority. This is deliberately absent from the network protocol.
+    pub fn complete_late_reservation(
+        &self,
+        permission: &admission::Permission,
+        raw_ticket: &[u8],
+        bytes: &[u8],
+        not_after: u64,
+    ) -> Result<admission::CompletedReservation> {
+        self.store
+            .complete_late_reservation(permission, raw_ticket, bytes, not_after)
+    }
     pub fn close_admission(&self) -> Result<()> {
         self.store.close_admission()
     }

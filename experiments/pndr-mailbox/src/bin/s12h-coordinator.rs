@@ -357,6 +357,25 @@ fn stable_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     // those exact bytes, including archives above an older profile's limit.
     l::need(l::read(path, bytes.len())?.as_slice() == bytes)
 }
+fn verify_catalog_deposit(
+    ticket: &a::Ticket,
+    receipt: &p::Receipt,
+    bytes: &[u8],
+    metrics: &Metrics,
+) -> Result<()> {
+    let t = ticket.fields();
+    let r = receipt.fields();
+    l::need(
+        r.namespace == t.namespace
+            && r.put_grant == t.stage
+            && r.put_request == t.request
+            && r.object == t.object
+            && r.length == t.length
+            && r.digest == t.digest
+            && r.generation == t.generation,
+    )?;
+    receipt.verify_bytes(bytes, metrics)
+}
 impl Coordinator {
     fn parse_statement(&self, raw: &[u8]) -> w::Result<w::Statement> {
         w::Statement::parse_for_capacity(raw, self.pair.capacity)
@@ -2254,7 +2273,59 @@ impl Coordinator {
         // authenticated lifetime catalog recovers that exact request, without
         // another reservation or a replacement ciphertext identity.
         let ticket_path = dir.join(format!("ticket-{i}-{ordinal:02}"));
-        if !receipt_path.exists() && ticket_path.exists() {
+        let ticket_response_path = dir.join(format!("ticket-response-{i}-{ordinal:02}"));
+        if !receipt_path.exists() && (ticket_path.exists() || ticket_response_path.exists()) {
+            let original_admitted_at = u64::from_be_bytes(
+                traced!(
+                    "catalog_admission_time_read",
+                    l::read(&dir.join(format!("admission-{i}-{ordinal:02}")), 8)
+                )?
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+            );
+            let admitted_at = s17::current_local::retained_admission_time(
+                &self.work,
+                dir,
+                i,
+                ordinal,
+                original_admitted_at,
+            )?;
+            let fields = a::TicketFields {
+                namespace: service.enrollment.namespace,
+                account: service.enrollment.account,
+                policy: service.enrollment.policy,
+                stage: stage.fields().grant,
+                request: q,
+                object: q,
+                digest: p::hash(bytes, &self.m),
+                generation: 1,
+                length: u32::try_from(bytes.len()).map_err(|_| Error::Invalid)?,
+                admitted_at,
+                expires: admitted_at.checked_add(40).ok_or(Error::Invalid)?,
+            };
+            let ticket_raw = traced!(
+                "catalog_retained_ticket_read",
+                l::read(
+                    if ticket_path.exists() {
+                        &ticket_path
+                    } else {
+                        &ticket_response_path
+                    },
+                    a::TICKET_LEN,
+                )
+            )?;
+            let observed_now = self.now()?;
+            let ticket = traced!(
+                "catalog_retained_ticket_verify",
+                a::Ticket::verify_retained_request_timing(
+                    &ticket_raw,
+                    &service.enrollment.pin,
+                    &fields,
+                    observed_now,
+                    &self.m,
+                )
+            )?;
             let prefix = traced!("retained_catalog", self.catalog(i))?;
             if let Some(receipt) = prefix
                 .objects()
@@ -2263,19 +2334,27 @@ impl Coordinator {
             {
                 traced!(
                     "catalog_receipt_bytes",
-                    receipt.verify_bytes(bytes, &self.m)
+                    verify_catalog_deposit(&ticket, receipt, bytes, &self.m)
                 )?;
                 traced!(
-                    "catalog_receipt_fields",
-                    l::need(
-                        receipt.fields().object == q
-                            && receipt.fields().generation == 1
-                            && receipt.fields().put_grant == service.puts[slot].grant().id,
-                    )
+                    "catalog_ticket_retention",
+                    self.stable(&ticket_path, &ticket_raw)
                 )?;
                 traced!(
                     "catalog_receipt_retention",
                     self.stable(&receipt_path, receipt.bytes())
+                )?;
+            } else {
+                // Historical authentication is only enough to recover an
+                // existing receipt. It cannot authorize an expired PUT or a
+                // replacement reservation/readmission when no receipt exists.
+                traced!(
+                    "catalog_unmaterialized_timing",
+                    l::need(observed_now < fields.expires)
+                )?;
+                traced!(
+                    "catalog_ticket_retention",
+                    self.stable(&ticket_path, &ticket_raw)
                 )?;
             }
         }
@@ -4216,6 +4295,117 @@ fn main() {
             eprintln!("S12H_COORDINATOR FAIL {}", e as u8);
             std::process::exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod catalog_deposit_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn signed(key: &SigningKey, domain: &[u8], kind: u8, mut raw: Vec<u8>) -> Vec<u8> {
+        let mut message = domain.to_vec();
+        message.push(kind);
+        message.extend((raw.len() as u32).to_be_bytes());
+        message.extend(&raw);
+        raw.extend(key.sign(&message).to_bytes());
+        raw
+    }
+
+    #[test]
+    fn late_completion_catalog_recovery_authenticates_old_ticket_and_every_receipt_binding()
+    -> Result<()> {
+        // Genuine provider signatures and public synthetic ciphertext only.
+        // No Store, wallet, provider process or retained fixture is opened.
+        let metrics = Metrics::default();
+        let key = SigningKey::from_bytes(&[41; 32]);
+        let pin = p::Pin::new([42; 32], key.verifying_key().to_bytes(), &metrics)?;
+        let bytes = b"exact-original-sealed-ciphertext";
+        let planned = a::TicketFields {
+            namespace: [43; 32],
+            account: [44; 32],
+            policy: [45; 32],
+            stage: [46; 32],
+            request: [47; 32],
+            object: [47; 32],
+            digest: p::hash(bytes, &metrics),
+            generation: 1,
+            length: bytes.len() as u32,
+            admitted_at: 100,
+            expires: 140,
+        };
+        let mut ticket_raw = b"PNDRS10T\x01\x01".to_vec();
+        for id in [
+            pin.network(),
+            pin.service(),
+            &planned.namespace,
+            &planned.account,
+            &planned.policy,
+            &planned.stage,
+            &planned.request,
+            &planned.object,
+            &planned.digest,
+        ] {
+            ticket_raw.extend(id);
+        }
+        ticket_raw.extend(planned.generation.to_be_bytes());
+        ticket_raw.extend(planned.length.to_be_bytes());
+        ticket_raw.extend(101u64.to_be_bytes());
+        ticket_raw.extend(planned.expires.to_be_bytes());
+        let ticket_raw = signed(&key, b"CEC-PNDR-S10-AUTH\x01", 2, ticket_raw);
+        let ticket =
+            a::Ticket::verify_retained_request_timing(&ticket_raw, &pin, &planned, 1000, &metrics)?;
+        assert!(
+            a::Ticket::verify_request_timing(&ticket_raw, &pin, &planned, 1000, &metrics).is_err()
+        );
+        let receipt = |changed: Option<usize>| -> Result<p::Receipt> {
+            let mut raw = b"PNDRS09A\x01\x01".to_vec();
+            raw.extend(pin.network());
+            raw.extend(pin.service());
+            raw.extend(planned.namespace);
+            raw.extend(planned.stage);
+            raw.extend(planned.request);
+            raw.extend(planned.object);
+            raw.extend(planned.length.to_be_bytes());
+            raw.extend(planned.digest);
+            raw.extend(1u64.to_be_bytes());
+            raw.extend(planned.generation.to_be_bytes());
+            if let Some(offset) = changed {
+                raw[offset] = raw[offset].wrapping_add(1);
+            }
+            let raw = signed(&key, b"CEC-PNDR-S09-AUTH\x01", 2, raw);
+            let namespace = raw[74..106].try_into().map_err(|_| Error::Invalid)?;
+            let object = raw[170..202].try_into().map_err(|_| Error::Invalid)?;
+            p::Receipt::verify(&raw, &pin, &namespace, &object, &metrics)
+        };
+        let exact = receipt(None)?;
+        verify_catalog_deposit(&ticket, &exact, bytes, &metrics)?;
+        assert!(verify_catalog_deposit(&ticket, &exact, b"changed-ciphertext", &metrics).is_err());
+        // Namespace, grant, request, object, length, digest and generation.
+        for offset in [74, 106, 138, 170, 205, 206, 253] {
+            assert!(
+                verify_catalog_deposit(&ticket, &receipt(Some(offset))?, bytes, &metrics).is_err()
+            );
+        }
+        let mut corrupt = ticket_raw;
+        *corrupt.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(
+            a::Ticket::verify_retained_request_timing(&corrupt, &pin, &planned, 1000, &metrics)
+                .is_err()
+        );
+        let mut changed = planned;
+        changed.admitted_at = 102;
+        assert!(
+            a::Ticket::verify_retained_request_timing(
+                ticket.bytes(),
+                &pin,
+                &changed,
+                1000,
+                &metrics
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }
 

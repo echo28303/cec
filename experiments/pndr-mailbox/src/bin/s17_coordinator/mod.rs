@@ -3567,6 +3567,9 @@ fn run() -> Result<()> {
     if args.len() == 3 && args[1] == "--local-current" {
         return current_local::run(&l::read(Path::new(&args[2]), 16384)?);
     }
+    if args.len() == 3 && args[1] == "--local-exact-completion" {
+        return current_local::complete_late_reservation(Path::new(&args[2]));
+    }
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
     if raw.starts_with(b"PNDRS30PLAN\x01") {

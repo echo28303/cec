@@ -1832,7 +1832,9 @@ impl Store {
                     b'm' => wire::MIGRATION,
                     // Audited counters, immutable payload associations and spent
                     // funding totals contain no capability signature or key seed.
-                    b'I' | b'R' | b'Q' | b'U' | b'L' | b'T' | b'A' | b'D' | b'Z' => wire::CONTROL,
+                    b'I' | b'R' | b'Q' | b'U' | b'L' | b'T' | b'A' | b'D' | b'Z' | b'K' => {
+                        wire::CONTROL
+                    }
                     _ => return Err(Error::IntegrityFailure),
                 };
                 let mut payload = Vec::new();
@@ -4445,7 +4447,9 @@ impl RetirementCopy {
             Some(b'e' | b'j') => wire::MANIFEST,
             Some(b'x' | b'y' | b't' | b'i' | b'v' | b'w' | b'h') => wire::PUBLICATION,
             Some(b'm') => wire::MIGRATION,
-            Some(b'I' | b'R' | b'Q' | b'U' | b'L' | b'T' | b'A' | b'D' | b'Z') => wire::CONTROL,
+            Some(b'I' | b'R' | b'Q' | b'U' | b'L' | b'T' | b'A' | b'D' | b'Z' | b'K') => {
+                wire::CONTROL
+            }
             _ => return Err(Error::Denied),
         };
         if kind != item.kind || wire::digest(key) != item.key {

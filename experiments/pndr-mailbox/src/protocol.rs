@@ -560,7 +560,7 @@ impl Pin {
     pub(crate) fn verify_s10(&self, kind: u8, body: &[u8], sig: &[u8], m: &Metrics) -> Result<()> {
         let sig: [u8; 64] = sig.try_into().map_err(|_| Error::Invalid)?;
         let message = s10_message(kind, body);
-        if matches!(kind, 2 | 3) {
+        if matches!(kind, 2 | 3 | 4) {
             self.verify_historical_signature(&message, &sig, m)
         } else {
             self.verify_signature(&message, &sig, m)
@@ -587,6 +587,16 @@ impl ServiceSigner {
         self.metrics.add(metric::RECEIPT_SIGN, 1);
         body.extend_from_slice(&sig.to_bytes());
         super::admission::Ticket::parse(&body, &self.pin, &self.metrics)
+    }
+    pub(crate) fn completion(
+        &self,
+        fields: super::admission::CompletionFields,
+    ) -> Result<super::admission::CompletionCertificate> {
+        let mut body = fields.encode(&self.pin)?;
+        let sig = self.key.sign(&s10_message(4, &body));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::admission::CompletionCertificate::parse(&body, &self.pin, &self.metrics)
     }
     pub(crate) fn protected(
         &self,
