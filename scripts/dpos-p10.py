@@ -128,8 +128,9 @@ class Journey(shared.Journey):
         args = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                 '--unshare-user', '--unshare-pid', '--die-with-parent', '--tmpfs', '/tmp',
                 '--perms', '0700', '--tmpfs', str(ROOT),
-                '--dir', str(ROOT / 'native'), '--dir', str(ROOT / 'native/bin'),
-                '--dir', str(ROOT / 'saved-recovery')]
+                '--perms', '0700', '--dir', str(ROOT / 'native'),
+                '--perms', '0700', '--dir', str(ROOT / 'native/bin'),
+                '--perms', '0700', '--dir', str(ROOT / 'saved-recovery')]
         for name in ('manifest.json', 'engine-genesis.json', 'pndr-local-authorization.json', 'profile'):
             path = ROOT / 'native' / name
             args += ['--ro-bind', str(path), str(path)]
