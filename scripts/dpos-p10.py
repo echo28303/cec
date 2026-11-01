@@ -15,7 +15,7 @@ import tempfile
 import time
 
 CHECKOUT = Path(__file__).resolve().parents[1]
-ROOT = CHECKOUT / '.local/CEC-DPoS/S05-P10/run-01'
+ROOT = CHECKOUT / '.local/CEC-DPoS/S05-P10/run-02'
 
 
 def module(name, path):

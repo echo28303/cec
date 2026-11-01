@@ -6,8 +6,8 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 pub const RUN_ROOT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-01";
-pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-01/restored/operator";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-02";
+pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-02/restored/operator";
 
 pub fn verify(value: &Value) -> Result<Binding> {
     let mut original = value.clone();

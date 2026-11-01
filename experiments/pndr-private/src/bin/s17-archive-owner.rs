@@ -26,7 +26,9 @@ const DPOS_P7_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
 const DPOS_P9_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
-const ROOTS: [&str; 25] = [
+const DPOS_P10_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-02";
+const ROOTS: [&str; 26] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -41,6 +43,7 @@ const ROOTS: [&str; 25] = [
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
     DPOS_P9_ROOT,
+    DPOS_P10_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -98,6 +101,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         DPOS_P6_ROOT,
         DPOS_P7_ROOT,
         DPOS_P9_ROOT,
+        DPOS_P10_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -346,7 +350,8 @@ fn run(raw: &[u8]) -> Result<u8> {
             i5 == (original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
-                || original_path.starts_with(DPOS_P9_ROOT)),
+                || original_path.starts_with(DPOS_P9_ROOT)
+                || original_path.starts_with(DPOS_P10_ROOT)),
             Error::Context,
         )?;
     }
@@ -765,6 +770,126 @@ mod tests {
     }
 
     #[test]
+    fn p10_archive_scope_is_exact_and_preserves_local_codec_roles() {
+        let root = Path::new(DPOS_P10_ROOT);
+        let original = root.join("w/operator/original");
+        let imported = root.join("restored/operator/original-inputs/original");
+        let provider = root.join("p/enrollment");
+        for source in [&original, &imported] {
+            assert!(inside(source).is_ok());
+            assert!(s28_scope(&[source, &provider]).is_ok());
+        }
+        for other in [
+            root.parent().unwrap().join("run-01/w/operator/original"),
+            root.parent().unwrap().join("run-03/w/operator/original"),
+            root.join("w/operator/../original"),
+            PathBuf::from(format!("{DPOS_P10_ROOT}-other/w/operator/original")),
+        ] {
+            assert!(inside(&other).is_err());
+            assert!(s28_scope(&[&other]).is_err());
+        }
+        assert!(s28_scope(&[&original, &Path::new(DPOS_P9_ROOT).join("p/enrollment")]).is_err());
+        for tag in [S28_LOCAL_TAG, DPOS_I5_TAG] {
+            let mut request = tag.to_vec();
+            request.push(1);
+            assert!(matches!(run(&request), Err(Error::Permission)));
+        }
+    }
+
+    /// Run against the exact frozen worker before provider enrollment. The
+    /// controller creates the selected mode700 run root first; this test owns
+    /// only a disposable child and never opens the financial wallet or providers.
+    #[test]
+    #[ignore = "requires CEC_P10_ARCHIVE_WORKER and existing selected run root"]
+    fn p10_frozen_binary_enrolls_and_refuses_wrong_source_role_and_roots() {
+        use std::{os::unix::fs::DirBuilderExt, process::Command};
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_P10_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        assert!(worker.is_absolute());
+        let root = Path::new(DPOS_P10_ROOT);
+        let metadata = fs::symlink_metadata(root).expect("SELECTED_ROOT_EXISTS");
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        let owned = root.join(format!("worker-preflight-{}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&owned)
+            .expect("ABSENT_PRIVATE_CHILD");
+        let original = owned.join("original");
+        let backend = owned.join("backend");
+        let context = [1u8; 160];
+        write(&original, &context).expect("DISPOSABLE_ORIGINAL");
+        let encode = |tag: &[u8], role: u8, paths: &[&Path]| {
+            let mut raw = tag.to_vec();
+            raw.push(role);
+            for path in paths {
+                let bytes = path.to_str().unwrap().as_bytes();
+                raw.extend((bytes.len() as u32).to_be_bytes());
+                raw.extend(bytes);
+            }
+            raw
+        };
+        let invoke = |name: &str, raw: &[u8]| {
+            let request = owned.join(name);
+            write(&request, raw).expect("NEW_PRIVATE_REQUEST");
+            Command::new(&worker)
+                .arg(request)
+                .output()
+                .expect("WORKER_PROCESS")
+        };
+        let enrolled = invoke("enroll.request", &encode(TAG, 1, &[&original, &backend]));
+        assert!(enrolled.status.success(), "ACTUAL_ROLE1_ENROLL_REFUSED");
+        assert_eq!(enrolled.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=1\n");
+        let expected = enrollment(&context).unwrap();
+        SoftwareBackend::read_owner_private(&backend, &expected, Route::Recovery)
+            .expect("GENUINE_RECOVERY_BACKEND");
+        let before = read(&backend, 234).unwrap();
+        let repeat = invoke("repeat.request", &encode(TAG, 1, &[&original, &backend]));
+        assert_eq!(repeat.status.code(), Some(10));
+        assert_eq!(repeat.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+        let wrong_original = owned.join("wrong-original");
+        let mut wrong = context;
+        wrong[0] ^= 1;
+        write(&wrong_original, &wrong).unwrap();
+        let wrong_owner = invoke(
+            "wrong-owner.request",
+            &encode(TAG, 4, &[&wrong_original, &backend]),
+        );
+        assert_eq!(wrong_owner.status.code(), Some(10));
+        assert_eq!(wrong_owner.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
+        for (name, path) in [
+            (
+                "old-root.request",
+                root.parent().unwrap().join("run-01/w/operator/original"),
+            ),
+            (
+                "foreign-root.request",
+                root.parent().unwrap().join("run-03/w/operator/original"),
+            ),
+        ] {
+            let refused = invoke(name, &encode(TAG, 1, &[&path, &backend]));
+            assert_eq!(refused.status.code(), Some(10));
+            assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+        }
+        let role = invoke(
+            "wrong-role.request",
+            &encode(DPOS_I5_TAG, 1, &[&original, &backend]),
+        );
+        assert_eq!(role.status.code(), Some(10));
+        assert_eq!(role.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=7\n");
+        let codec = invoke(
+            "wrong-codec.request",
+            &encode(S28_LOCAL_TAG, 4, &[&original, &backend]),
+        );
+        assert_eq!(codec.status.code(), Some(10));
+        assert_eq!(codec.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
+        assert!(
+            read(&backend, 234).unwrap().as_slice() == before.as_slice(),
+            "BACKEND_BYTES_CHANGED"
+        );
+    }
+
+    #[test]
     fn s18_selected_intent_rejects_legacy_unknown_and_truncated_profiles() {
         let mut plain = b"PNDRPUBI\x02".to_vec();
         plain.extend(S18_CAPACITY_ID);
@@ -793,6 +918,7 @@ mod tests {
             DPOS_P6_ROOT,
             DPOS_P7_ROOT,
             DPOS_P9_ROOT,
+            DPOS_P10_ROOT,
             S28_THIRD_ROOT,
             S28_FOURTH_ROOT,
             S28_OFFLINE_ROOT,

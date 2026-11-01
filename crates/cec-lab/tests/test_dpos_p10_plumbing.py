@@ -24,8 +24,8 @@ class P10Plumbing(unittest.TestCase):
             self.assertFalse(lab._current_local_topology({'validator_count':count, 'dpos_p10':{}}))
         for previous in ('dpos_i5','dpos_p3','dpos_p5','dpos_p6','dpos_p7','dpos_p9'):
             self.assertFalse(lab._current_local_topology({'validator_count':4, 'dpos_p10':{}, previous:{}}))
-        self.assertTrue(lab.p10_run_path(ROOT/'.local/CEC-DPoS/S05-P10/run-01/native'))
-        for scope in ('S04-I5/run-r3-01','S05-P9/run-01','S05-P10/run-02'):
+        self.assertTrue(lab.p10_run_path(ROOT/'.local/CEC-DPoS/S05-P10/run-02/native'))
+        for scope in ('S04-I5/run-r3-01','S05-P9/run-01','S05-P10/run-01','S05-P10/run-03'):
             self.assertFalse(lab.p10_run_path(ROOT/'.local/CEC-DPoS'/scope/'native'))
 
     def test_original_native_power_requires_complete_key_and_pool_mapping(self):
