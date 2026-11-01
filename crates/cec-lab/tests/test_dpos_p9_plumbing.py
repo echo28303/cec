@@ -1,5 +1,6 @@
 """P9 startup trust boundaries; no native identities or enrollment."""
 import copy
+import base64
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -17,6 +18,43 @@ loader.exec_module(lab)
 
 
 class P9Plumbing(unittest.TestCase):
+    @staticmethod
+    def power_fixture(amounts=(4_000_000, 3_000_000, 2_000_000, 1_000_000)):
+        keys = [bytes([i])*32 for i in range(1,5)]
+        genesis = {'validators':[{'pub_key':{'value':base64.b64encode(key).decode()}, 'power':'10'} for key in keys]}
+        generated = {'native_genesis_powers':[{'consensus_hex':key.hex(), 'power':str(amount)} for key,amount in zip(keys,amounts)],
+                     'native_genesis_pools':[{'consensus_hex':key.hex(), 'initial_power':amount} for key,amount in zip(keys,amounts)]}
+        return genesis, generated
+
+    def test_p9_native_power_uses_funded_fixture_and_complete_key_mapping(self):
+        genesis, generated = self.power_fixture()
+        generated['native_genesis_powers'].reverse()
+        lab.bind_dpos_native_initial_powers(genesis, generated, {'dpos_p9':{}})
+        self.assertEqual([row['power'] for row in genesis['validators']], ['4000000','3000000','2000000','1000000'])
+        for mutate in (
+                lambda g:g['native_genesis_powers'].__setitem__(3, copy.deepcopy(g['native_genesis_powers'][2])),
+                lambda g:g['native_genesis_powers'][3].__setitem__('power','0'),
+                lambda g:g['native_genesis_pools'][1].__setitem__('initial_power',2_000_000),
+                lambda g:g['native_genesis_powers'][0].__setitem__('consensus_hex','ff'*32)):
+            genesis, generated = self.power_fixture()
+            before = copy.deepcopy(genesis)
+            mutate(generated)
+            with self.assertRaises(lab.LabError):
+                lab.bind_dpos_native_initial_powers(genesis, generated, {'dpos_p9':{}})
+            self.assertEqual(genesis,before)
+        genesis, generated = self.power_fixture((1_600_000_000_000,1_200_000_000_000,800_000_000_000,400_000_000_000))
+        with self.assertRaises(lab.LabError):
+            lab.bind_dpos_native_initial_powers(genesis, generated, {'dpos_p9':{}})
+        lab.bind_dpos_native_initial_powers(genesis, generated, {'dpos_p7':{}})
+        genesis, generated = self.power_fixture((2_800_000_000_000,400_000_000_000,400_000_000_000,400_000_000_000))
+        lab.bind_dpos_native_initial_powers(genesis, generated, {'dpos_p5':{}})
+
+    def test_partial_completion_refuses_other_root_before_reading_any_state(self):
+        with patch.object(lab,'read_json') as read:
+            with self.assertRaisesRegex(lab.LabError,'P9_PARTIAL_SELECTION_SCOPE'):
+                lab.complete_p9_partial_initialization(Path('/does-not-exist'),'11'*32)
+            read.assert_not_called()
+
     def test_exact_fixed_four_profile_and_fresh_root(self):
         self.assertTrue(lab._current_local_topology({'validator_count':4, 'dpos_p9':{}}))
         for count in (True, 1, 3, 9):

@@ -49,7 +49,19 @@ def plan(profile,identities,workers):
 
 def preflight(args,lab,artifacts):
     need(CHECKOUT==Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source'),'EXACT_P9_CHECKOUT')
-    need(not ROOT.exists(),'FRESH_FIXTURE_REQUIRED_NO_AUTOMATIC_RETRY')
+    continuing=args.command in ('continue-initialized','preflight-initialized')
+    prepared_run=None;original=None
+    if continuing:
+        need(ROOT.is_dir() and (ROOT/'native/manifest.json').is_file()
+            and (ROOT/'native/initialization-correction.json').is_file(),'EXACT_REVIEWED_PARTIAL_INITIALIZATION_REQUIRED')
+        need(not any((ROOT/name).exists() for name in ('runtime.json','first-start.json','clock','provider-plan')),
+            'PARTIAL_INITIALIZATION_ONLY_NO_RETAINED_RUN_RESTART')
+        original=read(ROOT/'preflight.json')
+        need(args.artifact_build==original['artifact_build'] and args.worker_build==original['worker_build'],
+            'PRESERVE_ORIGINAL_ROLE_SELECTIONS')
+        prepared_run=lab.Run(ROOT/'native')
+    else:
+        need(not ROOT.exists(),'FRESH_FIXTURE_REQUIRED_NO_AUTOMATIC_RETRY')
     store=artifacts.Store(create=False)
     build_id,build=store.select(args.artifact_build);worker_id,worker_build=store.select(args.worker_build)
     need(set(build['roles'])==shared.RUNTIME_ROLES and set(worker_build['roles'])==set(shared.ABIS),'EXACT_PINNED_ROLE_SETS')
@@ -57,14 +69,28 @@ def preflight(args,lab,artifacts):
     shared.check_entrypoints(build,dict(node='cec-node',wallet='cec-wallet',generator='cec-lab'))
     revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=CHECKOUT,text=True).strip()
     for selected in (build,worker_build):
-        need(selected['provenance']['source_revision']==revision and selected['provenance']['source_dirty'] is False,'SOURCE_BOUND_CLEAN_ROLES')
+        need(selected['provenance']['source_revision']==(original['source_revision'] if continuing else revision)
+            and selected['provenance']['source_dirty'] is False,'SOURCE_BOUND_CLEAN_ROLES')
+    if continuing:
+        subprocess.run(['git','merge-base','--is-ancestor',original['source_revision'],revision],cwd=CHECKOUT,check=True)
+        delta=set(subprocess.check_output(['git','diff','--name-only',original['source_revision'],revision],cwd=CHECKOUT,text=True).splitlines())
+        need(delta<={'scripts/cec-lab','scripts/dpos-p9.py','crates/cec-lab/tests/test_dpos_p9_plumbing.py'},
+            'NO_MONETARY_OR_WORKER_CONTEXT_CHANGE')
+        correction=read(ROOT/'native/initialization-correction.json')
+        need(correction['corrected_build']['provenance']['source_revision']==revision,
+            'EXACT_CORRECTED_INITIALIZER_SOURCE')
     need(not subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=CHECKOUT),'COMMITTED_SOURCE_REQUIRED')
     for role,path in [('driver',CHECKOUT/'scripts/cec-lab'),('artifact_helper',CHECKOUT/'scripts/cec_artifacts.py')]:
-        need(lab.digest(path)==build['roles'][role]['sha256'],'FROZEN_DRIVER_BINDING')
+        need(lab.digest(path)==(prepared_run.binary_sha256(role) if continuing else build['roles'][role]['sha256']),
+            'FROZEN_DRIVER_BINDING')
     _,guard=lab.reference_guard_candidate(args.engine_guard_candidate,dpos_p9=True)
     need(guard['binary_sha256']==build['roles']['engine_guard']['sha256'],'P9_GUARD_BUILD_BINDING')
-    generator=store.object(build['roles']['generator']['sha256'])
-    profile,_,_=lab.reference_profile_identity(generator,build['roles']['generator']['sha256'])
+    generator=Path(prepared_run.binary('generator')) if continuing else store.object(build['roles']['generator']['sha256'])
+    generator_sha=prepared_run.binary_sha256('generator') if continuing else build['roles']['generator']['sha256']
+    profile,_,_=lab.reference_profile_identity(generator,generator_sha)
+    if continuing:
+        need({k:v for k,v in profile.items() if k!='driver_sha256'}=={k:v for k,v in original['profile'].items() if k!='driver_sha256'},
+            'PRESERVE_COMPLETE_ORIGINAL_COMPILED_MONETARY_CONTEXT')
     workers={role:dict(path=str(store.object(row['sha256'])),sha256_hex=row['sha256']) for role,row in worker_build['roles'].items()}
     probe=subprocess.run([workers['provider']['path']],stdin=subprocess.DEVNULL,capture_output=True,timeout=30,check=False,
         env={**os.environ,'RAYON_NUM_THREADS':'2','GOMAXPROCS':'2'})
@@ -73,13 +99,14 @@ def preflight(args,lab,artifacts):
         admission_key_hex='d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a')
     with tempfile.TemporaryDirectory(prefix='cec-p9-plan-') as temporary:
         path=Path(temporary)/'plan.json';raw=base.encoded(plan(profile,identities,workers));put(path,raw)
-        normalized,_=lab.validated_local_plan(generator,build['roles']['generator']['sha256'],path,raw)
+        normalized,_=lab.validated_local_plan(generator,generator_sha,path,raw)
     return dict(schema='cec-dpos-s05-p9-preflight-v1',status='PREFLIGHT_ONLY',source_revision=revision,
         artifact_build=build_id,worker_build=worker_id,controller_sha256=lab.digest(Path(__file__)),
         shared_journey_sha256=lab.digest(CHECKOUT/'scripts/dpos-p7.py'),
         normalized_template_sha256=hashlib.sha256(base.encoded(normalized)).hexdigest(),profile=profile,
         budgets=BUDGETS,capacity=lab.capacity_report(normalized),max_capture_commands=MAX_CAPTURES,
-        native_started=False),store,build,workers
+        native_started=False,continued_partial_initialization=continuing,
+        initialization_correction_sha256=lab.digest(ROOT/'native/initialization-correction.json') if continuing else None),store,build,workers,prepared_run
 
 
 class Journey(shared.Journey):
@@ -190,24 +217,37 @@ def reconcile_capture(before,after,capture):
         actual_reward=allocation,block=frozen['block'],seconds=frozen['applied_seconds'],nanos=frozen['applied_nanos'])
 
 
-def execute(args,lab,before,store,build,workers):
+def execute(args,lab,before,store,build,workers,prepared_run=None):
     review=read(args.review)
     need(all(review.get(key)==before[key] for key in ('source_revision','artifact_build','worker_build','controller_sha256',
         'shared_journey_sha256','normalized_template_sha256')) and review.get('focused_checks')==review.get('independent_review')
         ==review.get('reserve_arithmetic')=='PASS','EXACT_REVIEWED_PREFLIGHT')
-    ROOT.parent.mkdir(parents=True,exist_ok=True,mode=0o700);ROOT.mkdir(mode=0o700);(ROOT/'captures').mkdir(mode=0o700)
-    save(ROOT/'preflight.json',before)
-    started=time.monotonic();wall_started=time.time();deadline=started+BUDGETS['controller_seconds'];run=journey=None
-    save(ROOT/'controller-origin.json',dict(monotonic_started=started,monotonic_deadline=deadline,
-        unix_started=wall_started,unix_deadline=wall_started+BUDGETS['controller_seconds'],
-        boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
+    continuing=before['continued_partial_initialization']
+    if continuing:
+        origin=read(ROOT/'controller-origin.json')
+        need(origin['boot_id']==Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            and time.time()<origin['unix_deadline'] and time.monotonic()<origin['monotonic_deadline'],
+            'ORIGINAL_CONTROLLER_DEADLINE_NO_RENEWAL')
+        need(review.get('initialization_correction_sha256')==before['initialization_correction_sha256'],
+            'EXACT_REVIEWED_INITIALIZATION_CONTINUATION')
+        deadline=origin['monotonic_deadline']
+        save(ROOT/'continuation-preflight.json',before)
+    else:
+        ROOT.parent.mkdir(parents=True,exist_ok=True,mode=0o700);ROOT.mkdir(mode=0o700);(ROOT/'captures').mkdir(mode=0o700)
+        save(ROOT/'preflight.json',before)
+        started=time.monotonic();wall_started=time.time();deadline=started+BUDGETS['controller_seconds']
+        save(ROOT/'controller-origin.json',dict(monotonic_started=started,monotonic_deadline=deadline,
+            unix_started=wall_started,unix_deadline=wall_started+BUDGETS['controller_seconds'],
+            boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
+    run=journey=None
     try:
-        save(ROOT/'identity-input.json',dict(schema='cec-dpos-s05-p9-identity-v1',root=str(ROOT)))
-        base.call('identities',[store.object(build['roles']['wallet']['sha256']),'dpos-genesis','identity',ROOT/'identity-input.json',ROOT/'identities.json'],300,ROOT/'captures')
-        save(ROOT/'plan.json',plan(before['profile'],read(ROOT/'identities.json'),workers))
-        base.call('initialize',[sys.executable,'-B',CHECKOUT/'scripts/cec-lab','init','--artifact-build',before['artifact_build'],
-            '--engine-guard-candidate',args.engine_guard_candidate,'--input',ROOT/'plan.json','--run',ROOT/'native'],1800,ROOT/'captures')
-        run=lab.Run(ROOT/'native');roles={**workers,**{role:dict(path=run.binary(role),sha256_hex=run.binary_sha256(role)) for role in ('wallet','helper')}}
+        if not continuing:
+            save(ROOT/'identity-input.json',dict(schema='cec-dpos-s05-p9-identity-v1',root=str(ROOT)))
+            base.call('identities',[store.object(build['roles']['wallet']['sha256']),'dpos-genesis','identity',ROOT/'identity-input.json',ROOT/'identities.json'],300,ROOT/'captures')
+            save(ROOT/'plan.json',plan(before['profile'],read(ROOT/'identities.json'),workers))
+            base.call('initialize',[sys.executable,'-B',CHECKOUT/'scripts/cec-lab','init','--artifact-build',before['artifact_build'],
+                '--engine-guard-candidate',args.engine_guard_candidate,'--input',ROOT/'plan.json','--run',ROOT/'native'],1800,ROOT/'captures')
+        run=prepared_run or lab.Run(ROOT/'native');roles={**workers,**{role:dict(path=run.binary(role),sha256_hex=run.binary_sha256(role)) for role in ('wallet','helper')}}
         save(ROOT/'runtime.json',dict(schema='cec-dpos-s05-p9-runtime-v1',native_directory=str(run.path),roles=roles))
         journey=Journey(lab,run,roles,deadline);journey.clock()
         save(ROOT/'first-start.json',run.start());journey.native_live=True
@@ -306,17 +346,17 @@ def execute(args,lab,before,store,build,workers):
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=('preflight','run'))
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=('preflight','run','preflight-initialized','continue-initialized'))
     parser.add_argument('--artifact-build',required=True);parser.add_argument('--worker-build',required=True)
     parser.add_argument('--engine-guard-candidate',type=Path,required=True);parser.add_argument('--review',type=Path)
     args=parser.parse_args();os.umask(0o077);os.environ['CEC_LAB_REPOSITORY']=str(CHECKOUT)
     def interrupted(signum,frame):raise InterruptedError('OWNED_P9_CONTROLLER_INTERRUPTED')
     signal.signal(signal.SIGTERM,interrupted)
     lab=module('p9_lab',CHECKOUT/'scripts/cec-lab');artifacts=module('p9_artifacts',CHECKOUT/'scripts/cec_artifacts.py')
-    before,store,build,workers=preflight(args,lab,artifacts)
-    if args.command=='preflight':result=before
+    before,store,build,workers,prepared_run=preflight(args,lab,artifacts)
+    if args.command in ('preflight','preflight-initialized'):result=before
     else:
-        need(args.review is not None,'P9_REVIEW_RECORD_REQUIRED');result=execute(args,lab,before,store,build,workers)
+        need(args.review is not None,'P9_REVIEW_RECORD_REQUIRED');result=execute(args,lab,before,store,build,workers,prepared_run)
     print(json.dumps(result,sort_keys=True))
 
 if __name__=='__main__':main()

@@ -2581,9 +2581,45 @@ def bind_p3_pool_authorization(nodes, pools):
         node.update({key: pool[key] for key in ("pool_id_hex", "operator_public_key_hex", "initial_power")})
 
 
+def bind_dpos_native_initial_powers(genesis, generated, plan):
+    """Keep the complete authenticated key/pool vector and selected fixture scale."""
+    powers, pools = generated.get("native_genesis_powers"), generated.get("native_genesis_pools")
+    require(type(powers) is list and type(pools) is list and len(powers) == len(pools) == 4,
+            "DPOS_P3_NATIVE_INITIAL_POWERS")
+    by_key, pool_powers = {}, {}
+    for row in powers:
+        require(type(row) is dict and set(row) == {"consensus_hex", "power"}
+                and type(row["consensus_hex"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["consensus_hex"])
+                and type(row["power"]) is str and re.fullmatch(r"[1-9][0-9]{0,18}", row["power"])
+                and row["consensus_hex"] not in by_key, "DPOS_P3_NATIVE_INITIAL_POWERS")
+        by_key[row["consensus_hex"]] = row["power"]
+    for row in pools:
+        require(type(row) is dict and type(row.get("consensus_hex")) is str
+                and row["consensus_hex"] not in pool_powers and type(row.get("initial_power")) is int
+                and 0 < row["initial_power"] <= (2**63-1)//8, "DPOS_P3_NATIVE_INITIAL_POWERS")
+        pool_powers[row["consensus_hex"]] = str(row["initial_power"])
+    expected = ([1_000_000, 2_000_000, 3_000_000, 4_000_000] if type(plan.get("dpos_p9")) is dict else
+                [400_000_000_000, 400_000_000_000, 400_000_000_000, 2_800_000_000_000]
+                if type(plan.get("dpos_p5")) is dict else
+                [400_000_000_000, 800_000_000_000, 1_200_000_000_000, 1_600_000_000_000])
+    require(by_key == pool_powers and sorted(map(int, by_key.values())) == expected,
+            "DPOS_P3_NATIVE_INITIAL_POWERS")
+    validators = genesis.get("validators")
+    require(type(validators) is list and len(validators) == 4, "DPOS_P3_NATIVE_KEY_MAPPING")
+    checked = []
+    for validator in validators:
+        key = base64.b64decode(validator["pub_key"]["value"], validate=True).hex()
+        require(key in by_key, "DPOS_P3_NATIVE_KEY_MAPPING")
+        checked.append((validator, by_key.pop(key)))
+    require(not by_key, "DPOS_P3_NATIVE_KEY_MAPPING")
+    for validator, power in checked:
+        validator["power"] = power
+
+
 def _finish_initialization_tail(run, plan, generated, native_roster, nodes, binaries, commands,
                                 input_bytes, genesis_hash, reference, profile_command, *,
-                                native_proxies=None, private_api_root=None):
+                                native_proxies=None, private_api_root=None,
+                                initialization_correction=None, completion_deadline=None):
     """One permit/manifest tail for the shared fresh initializer."""
     run_id = read_json(run / "RUN-SENTINEL.json")["run_id"]
     pndr_local = plan.get("pndr_local_authorization") is True
@@ -2660,6 +2696,9 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     immutable += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes
                   for name in ["priv_validator_key.json", "node_key.json"]]
     immutable += [str(p.relative_to(run)) for p in sorted((run / "wallet-configs").iterdir())]
+    if initialization_correction is not None:
+        immutable.append("initialization-correction.json")
+        immutable.extend(row["file"] for row in initialization_correction["retained_native_templates"].values())
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
     dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
     manifest = {"schema": "cec-lab-manifest-v0", "run_id": run_id, "canonical_path": str(run),
@@ -2670,6 +2709,12 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
         "code_commit": git.stdout.strip(), "dirty_tree": dirty.stdout.splitlines(), "commands": commands,
         "wallet_protection": "NAM owner enrollment is retained separately; generator receives public owner commitments only",
         "plan_source_sha256": hashlib.sha256(input_bytes).hexdigest(), "driver_sha256": reference["driver_sha256"]}
+    if initialization_correction is not None:
+        manifest["initialization_correction"] = {"file":"initialization-correction.json",
+            "sha256":digest(run / "initialization-correction.json"),
+            "original_build_id":initialization_correction["original_build_id"],
+            "corrected_build_id":initialization_correction["corrected_build_id"],
+            "corrected_roles":["driver", "generator"]}
     manifest["network_id_hex"] = generated_network_identity(run, manifest)
     if pndr_local:
         manifest["pndr_local_authorization"] = "pndr-local-authorization.json"
@@ -2701,7 +2746,9 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     verified_run.require_active_profile()
     for operator in nodes:
         verified_run.save_native_guard(operator, verified_run.native_state(operator), False, "fresh_native_identity")
-    command([generator, "__validate", str(run)], run / "logs/final-genesis-validation.log", 120, plan["local"]["proof_workers"])
+    remaining = 120 if completion_deadline is None else min(120, completion_deadline - time.monotonic())
+    require(remaining > 0, "P9_ORIGINAL_CONTROLLER_EXPIRED")
+    command([generator, "__validate", str(run)], run / "logs/final-genesis-validation.log", remaining, plan["local"]["proof_workers"])
     for name in immutable + ["manifest.json", "manifest.sha256"]:
         (run / name).chmod(immutable_file_mode(name, nodes))
     result = {"status": "INITIALIZED", "run_directory": str(run), "run_id": run_id,
@@ -2853,20 +2900,36 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
     commands.append(generation_command(generator, run / "generation-request.json",
                                        run / "logs/generator.log", plan))
     generated = require_generated_profile(run, reference)
+    return _complete_native_initialization(
+        run, run_id, plan, binaries, commands, input_bytes, reference, profile_command,
+        generated, original_genesis, validators, native_roster, node_ids, choices, provisioned,
+        native_proxies=native_proxies, native_proxies_sha256=locals().get("native_proxies_sha256"),
+        private_api_root=private_api_root)
+
+
+def _complete_native_initialization(run, run_id, plan, binaries, commands, input_bytes,
+                                    reference, profile_command, generated, original_genesis,
+                                    validators, native_roster, node_ids, choices, provisioned, *,
+                                    native_proxies=None, native_proxies_sha256=None,
+                                    private_api_root=None, initialization_correction=None,
+                                    completion_deadline=None):
+    """Finish already-generated context; never provisions keys or generates proofs."""
+    pndr_local = plan.get("pndr_local_authorization") is True
+    dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9 = (
+        type(plan.get(name)) is dict for name in
+        ("dpos_i5", "dpos_p3", "dpos_p5", "dpos_p6", "dpos_p7", "dpos_p9"))
+    generator = str(run / binaries["generator"]["file"])
+    def run_command(argv, log, timeout, workers=2):
+        if completion_deadline is not None:
+            remaining = completion_deadline - time.monotonic()
+            require(remaining > 0, "P9_ORIGINAL_CONTROLLER_EXPIRED")
+            timeout = min(timeout, remaining)
+        return command(argv, log, timeout, workers)
     genesis = original_genesis[0]
     genesis.update(chain_id=generated["chain_id"], initial_height="1", app_state=read_json(run / "app-state.json", 64 * 1024 * 1024),
                    validators=[original["validators"][0] for original in original_genesis])
     if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9:
-        powers = generated.get("native_genesis_powers")
-        require(type(powers) is list and len(powers) == 4, "DPOS_P3_NATIVE_INITIAL_POWERS")
-        by_key = {power["consensus_hex"]: power["power"] for power in powers}
-        require(len(by_key) == 4 and sorted(map(int, by_key.values())) ==
-                ([400_000_000_000,400_000_000_000,400_000_000_000,2_800_000_000_000] if dpos_p5 else [400_000_000_000, 800_000_000_000, 1_200_000_000_000, 1_600_000_000_000]), "DPOS_P3_NATIVE_INITIAL_POWERS")
-        for validator in genesis["validators"]:
-            key = base64.b64decode(validator["pub_key"]["value"], validate=True).hex()
-            require(key in by_key, "DPOS_P3_NATIVE_KEY_MAPPING")
-            validator["power"] = by_key.pop(key)
-        require(not by_key, "DPOS_P3_NATIVE_KEY_MAPPING")
+        bind_dpos_native_initial_powers(genesis, generated, plan)
     if dpos_i5:
         powers = generated.get("native_genesis_powers")
         require(type(powers) is list and len(powers) == 1
@@ -2886,7 +2949,7 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
     write_new(run / "engine-genesis.json", encoded(genesis))
     genesis_hash = digest(run / "engine-genesis.json")
     contract_log = run / "logs/native-capacity-inspection.log"
-    commands.append(command([str(run / binaries["helper"]["file"]), "--inspect-genesis",
+    commands.append(run_command([str(run / binaries["helper"]["file"]), "--inspect-genesis",
         "--genesis", str(run / "engine-genesis.json"), "--genesis-sha256", genesis_hash],
         contract_log, 120, 1))
     contract = read_json(contract_log, 2 * MAX_APPLICATION_FRAME + 65536)
@@ -2929,7 +2992,7 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
         if native_proxies is not None:
             frozen_native_proxy_map(run, run_id, native_proxies, native_proxies_sha256)
         bind_log = run / "logs" / (name + "-guard-bind.log")
-        commands.append(command([str(run / binaries["engine_guard"]["file"])] + guard_arguments("bind", home, guard,
+        commands.append(run_command([str(run / binaries["engine_guard"]["file"])] + guard_arguments("bind", home, guard,
             run_id, generated["config_hash_hex"], genesis_hash), bind_log, 30, 1))
         require(read_json(bind_log, 4096) == {"schema": "cec-native-guard-bind-v0", "status": "BOUND", "run_id": run_id},
                 "NATIVE_GUARD_BIND_RESULT")
@@ -2953,8 +3016,218 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
     result, verified_run = _finish_initialization_tail(
         run, plan, generated, native_roster, nodes, binaries, commands,
         input_bytes, genesis_hash, reference, profile_command,
-        native_proxies=native_proxies, private_api_root=private_api_root)
+        native_proxies=native_proxies, private_api_root=private_api_root,
+        initialization_correction=initialization_correction, completion_deadline=completion_deadline)
     return result, verified_run
+
+
+def complete_p9_partial_initialization(selection_path: Path, expected_selection_sha256: str):
+    """Finish the retained P9 power-assertion failure before any native startup.
+
+    This exact pre-bind boundary is not a general initializer retry. The original
+    generator, keys, four PoPs, proofs and failed-attempt files remain retained.
+    Only reviewed generator/driver aliases change; the common completion body
+    first assigns the previously unpublished native RPC/P2P endpoints.
+    """
+    scope = ROOT / ".local/CEC-DPoS/S05-P9/run-01"
+    run = scope / "native"
+    selection_path = Path(selection_path)
+    require(Path(__file__).resolve() == ROOT / "scripts/cec-lab"
+            and ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source")
+            and selection_path == scope / "partial-initialization-selection.json"
+            and type(expected_selection_sha256) is str
+            and re.fullmatch(r"[0-9a-f]{64}", expected_selection_sha256), "P9_PARTIAL_SELECTION_SCOPE")
+    private(scope, True)
+    private(run, True)
+    private(selection_path)
+    require(digest(selection_path) == expected_selection_sha256, "P9_PARTIAL_SELECTION_CHANGED")
+    selected = read_json(selection_path, 4 * 1024 * 1024)
+    require(type(selected) is dict and set(selected) == {
+        "schema", "run_directory", "original_build_id", "original_controller_sha256",
+        "retained_files_sha256", "artifact_store", "corrected_build_id", "source_revision",
+        "review", "review_sha256"}
+        and selected["schema"] == "cec-dpos-s05-p9-partial-initialization-v1"
+        and selected["run_directory"] == str(run)
+        and selected["original_build_id"] == "079bc36c71994f8b627c27dda802042027be4454686787387089891b2553a0bc",
+        "P9_PARTIAL_SELECTION_SCHEMA")
+    origin = read_json(scope / "controller-origin.json")
+    require(digest(scope / "controller-origin.json") == selected["original_controller_sha256"]
+            and origin["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            and time.monotonic() < origin["monotonic_deadline"]
+            and time.time() < origin["unix_deadline"], "P9_ORIGINAL_CONTROLLER_EXPIRED")
+    for name in ("manifest.json", "engine-genesis.json", "capacity-report.json", "processes.json",
+                 "pndr-local-authorization.json", "initialization-correction.json", "initialization-before"):
+        require(not (run / name).exists(), "P9_PARTIAL_EXACT_PRE_BIND_BOUNDARY")
+    for name in ("runtime.json", "service-origin.json", "provider-plan", "funding-origin", "p"):
+        require(not (scope / name).exists(), "P9_PARTIAL_NO_OWNER_OR_SERVICE_ENROLLMENT")
+    identity_root = scope / "w"
+    private(identity_root, True)
+    require({p.name for p in identity_root.iterdir()} == {"operator", "p", "q", "r", "reserve", "s"},
+            "P9_PARTIAL_ORIGINAL_IDENTITIES")
+    identity_images = {}
+    for directory in identity_root.iterdir():
+        private(directory, True)
+        require({p.name for p in directory.iterdir()} == {"setup-secrets", "setup.lock"},
+                "P9_PARTIAL_NO_OWNER_OR_SERVICE_ENROLLMENT")
+        for path in directory.iterdir():
+            private(path)
+            meta = path.stat()
+            require(path.name != "setup.lock" or meta.st_size == 0, "P9_PARTIAL_ORIGINAL_IDENTITIES")
+            identity_images[str(path.relative_to(scope))] = (meta.st_dev, meta.st_ino, meta.st_size, digest(path))
+    require(read_json(run / "INIT-FAILED.json") == {"status":"FAIL", "error_type":"LabError",
+                "history_retained":True, "never_reinitialize_this_run":True}, "P9_PARTIAL_FAILURE_BOUNDARY")
+    inventory = {}
+    retained_paths = [*run.rglob("*"), *identity_root.rglob("*")]
+    retained_paths += [scope / name for name in ("identity-input.json", "identities.json", "preflight.json",
+                                                 "plan.json", "controller-origin.json")]
+    for path in retained_paths:
+        require(not path.is_symlink(), "P9_PARTIAL_RETAINED_SYMLINK")
+        if path.is_file():
+            inventory[str(path.relative_to(scope))] = digest(path)
+    require(type(selected["retained_files_sha256"]) is dict
+            and inventory == selected["retained_files_sha256"], "P9_PARTIAL_RETAINED_INPUT_CHANGED")
+    review_path = Path(selected["review"])
+    require(review_path == scope / "partial-initialization-review.json"
+            and not review_path.is_symlink() and digest(review_path) == selected["review_sha256"],
+            "P9_PARTIAL_REVIEW_PIN")
+    review = read_json(review_path)
+    require(all(review.get(key) == selected[key] for key in
+                ("original_build_id", "original_controller_sha256", "corrected_build_id", "source_revision"))
+            and review.get("retained_inventory_sha256") == hashlib.sha256(encoded(inventory)).hexdigest()
+            and review.get("focused_checks") == review.get("independent_review") == "PASS",
+            "P9_PARTIAL_REVIEW_BINDING")
+    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+                              capture_output=True, text=True, timeout=10).stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT,
+                           check=True, capture_output=True, text=True, timeout=10).stdout
+    require(revision == selected["source_revision"] and not dirty, "P9_PARTIAL_COMMITTED_SOURCE_REQUIRED")
+    original_revision = "c258d2e980416a6c8b0783c5f93c4cb6ed116cb3"
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", original_revision, revision], cwd=ROOT,
+                              check=False, capture_output=True, timeout=10)
+    changed = subprocess.run(["git", "diff", "--name-only", original_revision, revision], cwd=ROOT,
+                             check=True, capture_output=True, text=True, timeout=10).stdout.splitlines()
+    require(ancestry.returncode == 0 and set(changed) <= {"scripts/cec-lab", "scripts/dpos-p9.py",
+            "crates/cec-lab/tests/test_dpos_p9_plumbing.py"}, "P9_PARTIAL_CORRECTION_SOURCE_SCOPE")
+    store = s28_node_artifact_store(Path(selected["artifact_store"]))
+    original = read_json(run / "artifact-build.json")
+    require(original["build_id"] == selected["original_build_id"]
+            and original["store"] == str(store.root), "P9_PARTIAL_ORIGINAL_BUILD")
+    _, original_build = store.select(original["build_id"])
+    corrected_id, corrected = store.select(selected["corrected_build_id"])
+    require(original["roles"] == original_build["roles"]
+            and original_build["provenance"]["source_revision"] == "c258d2e980416a6c8b0783c5f93c4cb6ed116cb3"
+            and set(corrected["roles"]) == {"generator", "driver"}
+            and corrected["provenance"].get("source_revision") == revision
+            and corrected["provenance"].get("source_dirty") is False
+            and corrected["provenance"].get("entrypoints") == {"generator":"cec-lab", "driver":"scripts/cec-lab"},
+            "P9_PARTIAL_CORRECTED_BUILD")
+    require(corrected["roles"]["driver"]["sha256"] == digest(Path(__file__)), "P9_PARTIAL_DRIVER_BINDING")
+    filenames = dict(engine="cometbft", helper="cec-engine-observer", engine_guard="cec-engine-guard",
+                     node="cec-node", wallet="cec-wallet", generator="cec-lab",
+                     driver="cec-lab-driver.py", artifact_helper="cec_artifacts.py")
+    binaries = {}
+    for role, row in original["roles"].items():
+        relative = "bin/" + filenames[role]
+        require(digest(immutable_file(run, relative)) == row["sha256"], "P9_PARTIAL_ORIGINAL_ROLE_CHANGED")
+        binaries[role] = {"file":relative, "sha256":row["sha256"], "source":str(store.object(row["sha256"]))}
+    generator = store.object(corrected["roles"]["generator"]["sha256"])
+    reference, profile_command, _ = reference_profile_identity(generator, corrected["roles"]["generator"]["sha256"])
+    prior_reference = read_json(run / "logs/profile-identity.log")
+    require({k:v for k,v in reference.items() if k != "driver_sha256"}
+            == {k:v for k,v in prior_reference.items() if k != "driver_sha256"}
+            and prior_reference["driver_sha256"] == original["roles"]["driver"]["sha256"],
+            "P9_PARTIAL_CRYPTO_CONTEXT_CHANGED")
+    plan = read_json(run / "normalized-plan.json")
+    request = read_json(run / "generation-request.json")
+    require(type(plan.get("dpos_p9")) is dict and request["plan"] == plan
+            and request["run_directory"] == str(run), "P9_PARTIAL_ORIGINAL_PLAN")
+    generated = require_generated_profile(run, reference)
+    validators = request["validators"]
+    require(len(validators) == len(generated["validators"]) == 4
+            and all(all(got.get(key) == want[key] for key in ("operator_id", "comet_public_key_hex",
+                "abci_listen_address", "api_listen_address", "listen_multiaddress"))
+                for got,want in zip(generated["validators"], validators)), "P9_PARTIAL_ORIGINAL_ROSTER")
+    original_genesis, node_ids, provisioned = [], [], {}
+    for validator in validators:
+        name = validator["operator_id"]
+        directory = run / "validators" / name
+        require(name in ("v000", "v001", "v002", "v003") and not (directory / "node.json").exists()
+                and not (directory / "native-provisioning.json").exists()
+                and not (run / "logs" / (name + "-guard-bind.log")).exists(), "P9_PARTIAL_EXACT_PRE_BIND_BOUNDARY")
+        home, guard = directory / "comet-home", directory / "native-guard"
+        require({p.name for p in guard.iterdir()} == {"journal.bin", "owner.lock"}
+                and {p.name for p in (home / "data").iterdir()} == {"priv_validator_state.json"},
+                "P9_PARTIAL_NO_NATIVE_HISTORY")
+        public = read_json(run / "logs" / (name + "-guard-provision.log"))
+        require(public["public_key_hex"] == validator["comet_public_key_hex"]
+                and public["node_id"] == validator["engine_node_id"], "P9_PARTIAL_PROVISION_IDENTITY")
+        template = read_json(home / "config/genesis.json")
+        require(len(template["validators"]) == 1 and template["validators"][0]["power"] == "10"
+                and base64.b64decode(template["validators"][0]["pub_key"]["value"], validate=True).hex()
+                    == public["public_key_hex"], "P9_PARTIAL_ORIGINAL_NATIVE_TEMPLATE")
+        original_genesis.append(template)
+        node_ids.append(public["node_id"])
+        provisioned[name] = {"public_identity":public, "files_before_initializer":provisioned_native_files(home, guard),
+            "retained_boundary":"after original genesis PoP, before first guard bind"}
+    # The original initializer had not written, bound or published these ports.
+    # Retain all ports already present in the authenticated generation request.
+    fixed_ports = {int(validator[key].rsplit(":" if key != "listen_multiaddress" else "/",1)[1])
+        for validator in validators for key in ("abci_listen_address", "api_listen_address", "listen_multiaddress")}
+    fresh_ports = [port for port in choose_ports(8 + len(fixed_ports)) if port not in fixed_ports][:8]
+    require(len(fresh_ports) == 8, "P9_PARTIAL_NATIVE_ENDPOINT_CAPACITY")
+    choices = []
+    native_roster = []
+    for i, validator in enumerate(validators):
+        rpc, peer = fresh_ports[2*i:2*i+2]
+        choices.extend([int(validator["abci_listen_address"].rsplit(":",1)[1]),
+            int(validator["api_listen_address"].rsplit(":",1)[1]), rpc, peer,
+            int(validator["listen_multiaddress"].rsplit("/",1)[1])])
+        native_roster.append({"operator_id":validator["operator_id"], "engine_node_id":validator["engine_node_id"],
+                              "engine_rpc":f"127.0.0.1:{rpc}", "engine_p2p":f"127.0.0.1:{peer}"})
+    native_source_roster(native_roster)
+    templates = {}
+    for validator in validators:
+        for filename in ("genesis.json", "config.toml"):
+            relative = f"validators/{validator['operator_id']}/comet-home/config/{filename}"
+            templates[relative] = {"file":"initialization-before/" + relative,
+                                   "sha256":inventory["native/" + relative]}
+    receipt = {"schema":"cec-dpos-s05-p9-initialization-correction-v1", "diagnosis":"DPOS_P3_NATIVE_INITIAL_POWERS fixture scale",
+        "selection_sha256":expected_selection_sha256, "selection":selected,
+        "original_build_id":original["build_id"], "corrected_build_id":corrected_id,
+        "corrected_build":corrected, "retained_boundary":"original generated context, pre-bind H0",
+        "native_endpoint_first_assignment":native_roster, "original_controller":origin,
+        "original_identity_images":identity_images, "retained_native_templates":templates,
+        "monetary_context_unchanged":True, "original_artifact_build_retained":True}
+    require(time.monotonic() < origin["monotonic_deadline"], "P9_ORIGINAL_CONTROLLER_EXPIRED")
+    require(all(digest(immutable_file(scope, relative)) == expected for relative,expected in inventory.items()),
+            "P9_PARTIAL_RETAINED_INPUT_CHANGED")
+    write_new(run / "initialization-correction.json", encoded(receipt))
+    for original_relative, row in templates.items():
+        target = run / row["file"]
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_new(target, immutable_file(run, original_relative).read_bytes())
+        require(digest(target) == row["sha256"], "P9_PARTIAL_NATIVE_TEMPLATE_CHANGED")
+    for role, row in corrected["roles"].items():
+        relative = "bin/" + ("cec-lab-driver-" if role == "driver" else "cec-lab-generator-") + row["sha256"]
+        store.materialize(row["sha256"], run / relative, row["bytes"])
+        binaries[role] = {"file":relative, "sha256":row["sha256"], "source":str(store.object(row["sha256"]))}
+    commands = [{"operation":"retained original initialization", "status":"FAIL", "original_build_id":original["build_id"],
+                 "source_revision":original_build["provenance"]["source_revision"], "logs_retained":True}, profile_command]
+    try:
+        result, verified_run = _complete_native_initialization(run, read_json(run / "RUN-SENTINEL.json")["run_id"],
+            plan, binaries, commands, (run / "input-plan.json").read_bytes(), reference, profile_command,
+            generated, original_genesis, validators, native_roster, node_ids, choices, provisioned,
+            initialization_correction=receipt, completion_deadline=origin["monotonic_deadline"])
+        for relative, image in identity_images.items():
+            path = immutable_file(scope, relative)
+            meta = path.stat()
+            require((meta.st_dev, meta.st_ino, meta.st_size, digest(path)) == image,
+                    "P9_PARTIAL_ORIGINAL_IDENTITY_CHANGED")
+        return result, verified_run
+    except BaseException as error:
+        write_new(run / "initialization-correction-failed.json", encoded({"status":"FAIL",
+            "error_type":type(error).__name__, "selection_sha256":expected_selection_sha256, "history_retained":True}))
+        raise
 
 
 def initialize(args) -> dict:
