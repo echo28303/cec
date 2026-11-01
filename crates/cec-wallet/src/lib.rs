@@ -13,6 +13,8 @@ pub mod dpos_i5_native;
 pub mod dpos_owner;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod dpos_owner_tests;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod dpos_p6_journey;
 mod indexed_store;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_checks;
