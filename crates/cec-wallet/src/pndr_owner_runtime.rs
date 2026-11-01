@@ -118,6 +118,7 @@ fn local_api_endpoint(
             Some(
                 "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
+                    | "cec-dpos-s05-p9-local-network-authorization-v1"
             )
         ) {
             nodes.len() != 4
@@ -179,7 +180,11 @@ impl CheckedLocalSelection {
             }
             let raw: serde_json::Value =
                 serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
-            if raw["schema_version"] == "cec-network-dpos-s05-p6-local-v1" {
+            if raw["schema_version"] == "cec-network-dpos-s05-p9-local-v1" {
+                cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-dpos-s05-p9-local-network-authorization-v1"
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p6-local-v1" {
                 cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
                 "cec-dpos-s05-p6-local-network-authorization-v1"
@@ -480,7 +485,7 @@ pub struct OwnerRuntimeConfig {
     pub history_target: Option<u64>,
 }
 
-/// P6 and P7 select the distinct ND1 grammars and contact role from their exact
+/// P6, P7 and P9 select the distinct ND1 grammars and contact role from their exact
 /// checked native permit. An I5 archive-codec label alone grants no authority.
 #[cfg(feature = "pndr-local-network-candidate")]
 pub(crate) fn check_selected_runtime_workers(
@@ -491,13 +496,16 @@ pub(crate) fn check_selected_runtime_workers(
     let value: serde_json::Value =
         serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
-    if !p7 && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
+    let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
+    if !p7 && !p9 && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
         return Ok(());
     }
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = if p7 {
+    let binding = if p9 {
+        cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if p7 {
         cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
     } else {
         cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
@@ -834,6 +842,10 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 let load = if manifest["schema_version"]
+                    == "cec-dpos-s05-p9-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_dpos_p9_local_with_cancel
+                } else if manifest["schema_version"]
                     == "cec-dpos-s05-p6-local-network-authorization-v1"
                 {
                     ApplicationGenesis::load_dpos_p6_local_with_cancel
@@ -1596,6 +1608,22 @@ mod dpos_i5_local_selection_tests {
         assert!(local_api_endpoint(&manifest, "127.0.0.1:42004").is_err());
         manifest["nodes"].as_array_mut().unwrap().pop();
         assert!(local_api_endpoint(&manifest, "127.0.0.1:42000").is_err());
+    }
+    #[test]
+    fn p9_route_requires_exact_four_selected_loopback_endpoints() {
+        let mut manifest = serde_json::json!({"schema_version":"cec-dpos-s05-p9-local-network-authorization-v1", "nodes":[
+            {"api_address":"127.0.0.1:43000"}, {"api_address":"127.0.0.1:43001"},
+            {"api_address":"127.0.0.1:43002"}, {"api_address":"127.0.0.1:43003"}
+        ]});
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:43000").is_ok());
+        for selected in ["127.0.0.1:43004", "192.0.2.1:43000", "127.0.0.1:0"] {
+            assert!(local_api_endpoint(&manifest, selected).is_err());
+        }
+        manifest["nodes"][1]["api_address"] = serde_json::json!("127.0.0.1:43000");
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:43000").is_err());
+        manifest["nodes"][1]["api_address"] = serde_json::json!("127.0.0.1:43001");
+        manifest["nodes"].as_array_mut().unwrap().pop();
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:43000").is_err());
     }
     #[test]
     fn single_endpoint_requires_explicit_i5_manifest_shape_and_loopback() {

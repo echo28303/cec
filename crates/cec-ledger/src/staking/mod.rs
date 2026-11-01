@@ -53,15 +53,19 @@ impl Config {
             || self.native_financial()
     }
     pub fn reserve_capture(self) -> bool {
-        self.local_profile == reserve_core_profile()
+        self.local_profile == reserve_core_profile() || self.native_reserve_capture()
     }
     pub fn native_financial(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
             || self.native_commission_shares()
+            || self.native_reserve_capture()
     }
     pub fn native_commission_shares(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP7Local::identity()
+    }
+    pub fn native_reserve_capture(self) -> bool {
+        self.local_profile == cec_core::pndr_s28_capacity::DposP9Local::identity()
     }
     fn commission_enabled(self) -> bool {
         self.local_profile == commission_core_profile() || self.financial_handover()

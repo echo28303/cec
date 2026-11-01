@@ -302,12 +302,13 @@ func TestDposP6FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 	}
 }
 
-func TestDposP7FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
+	t.Helper()
 	options, request := genesisPopFixture(t)
-	request.Schema = "cec-dpos-s05-p7-genesis-pop-v1"
-	request.Registration.Metadata = "CEC DPoS S05 P7 isolated development"
-	request.Registration.InitialCommission = 500000
-	request.Registration.Commission = 500000
+	request.Schema = "cec-dpos-s05-" + slice + "-genesis-pop-v1"
+	request.Registration.Metadata = "CEC DPoS S05 " + strings.ToUpper(slice) + " isolated development"
+	request.Registration.InitialCommission = 333333
+	request.Registration.Commission = 333333
 	request.Registration.MaximumCommission = 1000000
 	result, err := signGenesisPop(options.Home, options.GuardDirectory, request)
 	if err != nil {
@@ -326,8 +327,8 @@ func TestDposP7FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 		roster = append(roster, map[string]string{"cec_public_key_hex": fmt.Sprintf("%064x", i+1), "comet_public_key_hex": hex.EncodeToString(key.Bytes()), "transport_peer_id": fmt.Sprintf("component-%d", i)})
 	}
 	config := strings.Repeat("02", 32)
-	descriptor := map[string]interface{}{"schema_version": "cec-network-dpos-s05-p7-local-v1", "genesis_artifact": strings.Repeat("03", 32), "profile_id": strings.Repeat("04", 32), "consensus_limits": map[string]interface{}{}, "resource_policy": map[string]interface{}{}, "roster": roster,
-		"staking": map[string]interface{}{"initial_height": 1, "protocol_minimum": 1000000, "trust_seconds": 300, "evidence_seconds": 360, "unbonding_seconds": 420, "local_profile_hex": dposP7Profile}}
+	descriptor := map[string]interface{}{"schema_version": "cec-network-dpos-s05-" + slice + "-local-v1", "genesis_artifact": strings.Repeat("03", 32), "profile_id": strings.Repeat("04", 32), "consensus_limits": map[string]interface{}{}, "resource_policy": map[string]interface{}{}, "roster": roster,
+		"staking": map[string]interface{}{"initial_height": 1, "protocol_minimum": 1000000, "trust_seconds": 300, "evidence_seconds": 360, "unbonding_seconds": 420, "local_profile_hex": profile}}
 	genesis := types.GenesisDoc{ChainID: "cec0-" + config[:40], InitialHeight: 1, Validators: validators}
 	setApp := func() {
 		raw, _ := json.Marshal(descriptor)
@@ -340,6 +341,12 @@ func TestDposP7FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 	if err != nil || len(keys) != 4 {
 		t.Fatal("complete P7 context refused", err)
 	}
+	request.Schema = "cec-dpos-s05-p7-genesis-pop-v1"
+	if slice == "p9" {
+		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+			t.Fatal("P7 possession opened P9")
+		}
+	}
 	request.Schema = "cec-dpos-s05-p5-genesis-pop-v1"
 	if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 		t.Fatal("P5 possession opened P7")
@@ -348,13 +355,13 @@ func TestDposP7FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 	if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 		t.Fatal("P3 possession cannot open P7")
 	}
-	request.Schema = "cec-dpos-s05-p7-genesis-pop-v1"
+	request.Schema = "cec-dpos-s05-" + slice + "-genesis-pop-v1"
 	descriptor["staking"].(map[string]interface{})["local_profile_hex"] = dposP3Profile
 	setApp()
 	if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 		t.Fatal("P3 rules cannot open P7")
 	}
-	descriptor["staking"].(map[string]interface{})["local_profile_hex"] = dposP7Profile
+	descriptor["staking"].(map[string]interface{})["local_profile_hex"] = profile
 	setApp()
 	if _, err = dposP3SyncKeys(&genesis, bound, id, nil, nil); err == nil {
 		t.Fatal("missing private possession accepted")
@@ -371,4 +378,12 @@ func TestDposP7FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 	if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 		t.Fatal("non-first zero initial power accepted")
 	}
+}
+
+func TestDposP7FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	testDposLaterFrozenDescriptor(t, "p7", dposP7Profile)
+}
+
+func TestDposP9FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	testDposLaterFrozenDescriptor(t, "p9", dposP9Profile)
 }

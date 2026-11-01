@@ -169,3 +169,53 @@ the eighth handover without opening another transition or admitting new optional
 work. The core completion API requires caller-authenticated completion; the
 guarded writer derives that classification from the checked owner operation and
 the current accountant. A public caller flag does not authorize capture or money.
+
+
+## P9 original-owner native join
+
+The separate `cec-network-dpos-s05-p9-local-v1` descriptor and exact P9 local
+permit connect the P8 accountant to one original financial owner and four
+loopback native validators. The permit binds the fresh root, complete monetary
+context, validator mappings and immutable owner/provider workers. It admits only
+zero-fee, zero-payout CaptureReserve and RealizeReserve. P3/P6/P7 retain their own
+action restrictions; P8 remains a core profile. Default/public admission and
+weighted recovery stay disabled.
+
+The owner supplies only `capture_reserve(pool)`, derives the authenticated current
+predecessor, and retains its genuine proof, exact candidate and financial source
+lock in the sole encrypted wallet. The displayed reserve is nonbinding. Capture
+has zero claim outputs and creates no placeholder opening. Its complete private
+request state and original native history use the existing current publication
+and two-copy archive checks before release. Additional ordinary reward blocks do
+not invalidate that source merely because its live reserve changes.
+
+Confirmation independently authenticates the exact candidate inclusion and the
+accountant's immutable result, including source, owner statement, pool,
+predecessor, real containing block/time, economic origin and amount. EMPTY consumes
+the source with no claim. A positive result is retained and protected in the
+original wallet, then survives normal published reopening and later rewards.
+`realize_reserve(result)` derives one new genuine owner proof and private opening
+from that frozen result. Its full state is protected before release. Confirmation
+adds exactly one BondedReserve claim inside the existing held balance; repeated
+confirmation is idempotent. The original result and raw history remain retained.
+
+The P9 local owner path bounds its explicitly authorized fixture to three capture
+commands and one realization; a learned positive result forbids another capture.
+UNKNOWN retains the exact candidate and locks. This is bounded local test scope,
+not a general automatic retry policy. Before optional capture release the real
+original services check signed current grant usage, funding/horizon and room for
+32 further publications. The existing encrypted archive additionally preserves
+64 generations, 32,768 objects and 32MiB of remaining history within unchanged
+quotas. Required realization has reserved plan space. Native admission retains
+P8's 16KiB candidate and all-pool completion envelopes.
+
+The thin P9 driver shares P7's original setup, owner commands, process ownership,
+H01 transport and history collection. It prospectively accounts for all three
+possible capture commands plus realization, result protection, confirmations and
+normal reopen work. Native funding uses the maintained allocator and commission
+arithmetic. Final four signed F/F+1 replays, original-owner state and signed
+pre/post-capture boundaries establish exact q and all-pool conservation. Actual
+stopped tip and signing highwater are reported separately. This path establishes
+original-state protection/reopening; device loss, clean-device recovery,
+operator cash-out, full-lifetime native closure and public activation remain
+separate gates.

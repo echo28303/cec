@@ -1967,7 +1967,7 @@ impl CurrentHistorySourceV2 {
         if self.schema != CURRENT_HISTORY_SOURCE_SCHEMA
             || !matches!(
                 self.profile.as_str(),
-                "dpos-i5-local-v1" | "dpos-p6-local-v1" | "dpos-p7-local-v1"
+                "dpos-i5-local-v1" | "dpos-p6-local-v1" | "dpos-p7-local-v1" | "dpos-p9-local-v1"
             )
             || self.source.schema != HISTORY_SOURCE_SCHEMA
             || !self.source.address.ip().is_loopback()
@@ -1985,7 +1985,10 @@ impl CurrentHistorySourceV2 {
             .map_err(|_| WalletError::Artifact)?;
         let p6 = self.profile == "dpos-p6-local-v1";
         let p7 = self.profile == "dpos-p7-local-v1";
-        let expected_schema = if p7 {
+        let p9 = self.profile == "dpos-p9-local-v1";
+        let expected_schema = if p9 {
+            "cec-dpos-s05-p9-local-network-authorization-v1"
+        } else if p7 {
             "cec-dpos-s05-p7-local-network-authorization-v1"
         } else if p6 {
             "cec-dpos-s05-p6-local-network-authorization-v1"
@@ -1995,11 +1998,14 @@ impl CurrentHistorySourceV2 {
         if permit["schema_version"] != expected_schema
             || permit["nodes"]
                 .as_array()
-                .is_none_or(|nodes| nodes.len() != if p6 || p7 { 4 } else { 1 })
+                .is_none_or(|nodes| nodes.len() != if p6 || p7 || p9 { 4 } else { 1 })
         {
             return Err(WalletError::Network);
         }
-        if p7 {
+        if p9 {
+            cec_core::pndr_p9_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+        } else if p7 {
             cec_core::pndr_p7_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
         } else if p6 {
@@ -2093,5 +2099,77 @@ mod original_i5_history_tests {
         );
         let old = serde_json::to_vec(&bad.source).unwrap();
         assert!(CurrentHistorySourceV2::decode(&old, &original).is_err());
+    }
+
+    #[test]
+    fn p9_history_source_requires_its_complete_original_owner_binding() {
+        let (mut value, original) = fixture();
+        let mut permit: serde_json::Value =
+            serde_json::from_slice(&value.authorization().unwrap()).unwrap();
+        let root = cec_core::pndr_p9_binding::RUN_ROOT;
+        let workers = cec_core::pndr_p9_binding::ROLES
+            .into_iter()
+            .enumerate()
+            .map(|(i, role)| {
+                (
+                    role.to_owned(),
+                    serde_json::json!({
+                        "path":format!("/immutable/{role}"),
+                        "sha256_hex":hex::encode([i as u8 + 10;32]),
+                        "abi":cec_core::pndr_p9_binding::abi(role)
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        permit["schema_version"] = "cec-dpos-s05-p9-local-network-authorization-v1".into();
+        permit["nodes"] = serde_json::json!([{}, {}, {}, {}]);
+        permit["pndr_binding"] = serde_json::json!({
+            "capacity_id_hex":hex::encode(cec_core::pndr_s28_capacity::DposI5Local::identity()),
+            "owners":[{"owner":"o", "owner_key_hex":hex::encode([11;32]),
+                "owner_root":format!("{root}/w/operator"), "endpoint_root":format!("{root}/p")}],
+            "workers":workers
+        });
+        value.profile = "dpos-p9-local-v1".into();
+        value.local_authorization_b64 = cec_api::encode(&cec_core::cj::encode(&permit).unwrap());
+        assert!(
+            CurrentHistorySourceV2::decode(&serde_json::to_vec(&value).unwrap(), &original).is_ok()
+        );
+        for (pointer, replacement) in [
+            (
+                "/schema_version",
+                serde_json::json!("cec-dpos-s05-p7-local-network-authorization-v1"),
+            ),
+            (
+                "/pndr_binding/owners/0/owner_root",
+                serde_json::json!(format!(
+                    "{}/w/operator",
+                    cec_core::pndr_p7_binding::RUN_ROOT
+                )),
+            ),
+            (
+                "/pndr_binding/workers/seal/abi",
+                serde_json::json!(cec_core::pndr_p9_binding::abi("envelope")),
+            ),
+            (
+                "/pndr_binding/workers/verifier/sha256_hex",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+        ] {
+            let mut changed = permit.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            value.local_authorization_b64 =
+                cec_api::encode(&cec_core::cj::encode(&changed).unwrap());
+            assert!(
+                CurrentHistorySourceV2::decode(&serde_json::to_vec(&value).unwrap(), &original)
+                    .is_err(),
+                "{pointer}"
+            );
+        }
+        permit["nodes"].as_array_mut().unwrap().pop();
+        value.local_authorization_b64 = cec_api::encode(&cec_core::cj::encode(&permit).unwrap());
+        assert!(
+            CurrentHistorySourceV2::decode(&serde_json::to_vec(&value).unwrap(), &original)
+                .is_err()
+        );
     }
 }

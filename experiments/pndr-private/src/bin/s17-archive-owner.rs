@@ -24,7 +24,9 @@ const DPOS_P6_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01";
 const DPOS_P7_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
-const ROOTS: [&str; 24] = [
+const DPOS_P9_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
+const ROOTS: [&str; 25] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -38,6 +40,7 @@ const ROOTS: [&str; 24] = [
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
+    DPOS_P9_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -94,6 +97,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         DPOS_I5_ROOT,
         DPOS_P6_ROOT,
         DPOS_P7_ROOT,
+        DPOS_P9_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -341,7 +345,8 @@ fn run(raw: &[u8]) -> Result<u8> {
         need(
             i5 == (original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
-                || original_path.starts_with(DPOS_P7_ROOT)),
+                || original_path.starts_with(DPOS_P7_ROOT)
+                || original_path.starts_with(DPOS_P9_ROOT)),
             Error::Context,
         )?;
     }
@@ -787,6 +792,7 @@ mod tests {
             DPOS_I5_ROOT,
             DPOS_P6_ROOT,
             DPOS_P7_ROOT,
+            DPOS_P9_ROOT,
             S28_THIRD_ROOT,
             S28_FOURTH_ROOT,
             S28_OFFLINE_ROOT,

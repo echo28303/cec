@@ -3140,6 +3140,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
         cec_core::pndr_p6_binding::RUN_ROOT,
         cec_core::pndr_p7_binding::RUN_ROOT,
+        cec_core::pndr_p9_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -3164,6 +3165,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
     Ok(
         if run == Path::new(cec_core::pndr_p6_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
+            || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -3183,7 +3185,9 @@ fn replacement_archive_projection(run: &Path) -> bool {
 
 #[cfg(feature = "pndr-send-candidate")]
 fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
-    if run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT) {
+    if run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
+        || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
+    {
         &["p"]
     } else if recovering {
         &["q", "r"]
@@ -3443,26 +3447,32 @@ mod dpos_i5_archive_scope_tests {
     }
 
     #[test]
-    fn p7_archive_scope_keeps_original_single_endpoint_and_exact_capacity() {
-        let root = Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
-        for child in [
-            "p/archive-work/input",
-            "w/operator/publication-bootstrap/native.archive",
+    fn original_operator_archive_scope_keeps_original_single_endpoint_and_exact_capacity() {
+        for selected_root in [
+            cec_core::pndr_p7_binding::RUN_ROOT,
+            cec_core::pndr_p9_binding::RUN_ROOT,
         ] {
-            assert_eq!(s28_archive_run(&root.join(child)).unwrap(), root);
-            assert_eq!(
-                local_archive_capacity(&root.join(child)).unwrap(),
-                Capacity::DposI5LocalV1
-            );
-        }
-        assert_eq!(s28_archive_roles(root, false), &["p"]);
-        assert!(!replacement_archive_projection(root));
-        for invalid in [
-            root.parent().unwrap().join("run-02/p/archive"),
-            std::path::PathBuf::from(format!("{}-other/p/archive", root.display())),
-            root.join("../run-02/p/archive"),
-        ] {
-            assert!(local_archive_capacity(&invalid).is_err());
+            let root = Path::new(selected_root);
+            for child in [
+                "p/archive-work/input",
+                "w/operator/publication-bootstrap/native.archive",
+            ] {
+                assert_eq!(s28_archive_run(&root.join(child)).unwrap(), root);
+                assert_eq!(
+                    local_archive_capacity(&root.join(child)).unwrap(),
+                    Capacity::DposI5LocalV1
+                );
+            }
+            assert_eq!(s28_archive_roles(root, false), &["p"]);
+            assert!(!replacement_archive_projection(root));
+            assert_eq!(s28_archive_roles(root, true), &["p"]);
+            for invalid in [
+                root.parent().unwrap().join("run-02/p/archive"),
+                std::path::PathBuf::from(format!("{}-other/p/archive", root.display())),
+                root.join("../run-02/p/archive"),
+            ] {
+                assert!(local_archive_capacity(&invalid).is_err());
+            }
         }
         assert_eq!(
             s28_archive_roles(Path::new(cec_core::pndr_p6_binding::RUN_ROOT), false),

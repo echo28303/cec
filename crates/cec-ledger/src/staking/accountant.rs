@@ -152,8 +152,11 @@ impl State {
         if self.config.reward_only()
             || (self.config.native_commission_shares()
                 && (s.action != Action::Adopt || s.commission_selection.is_none()))
+            || (self.config.native_reserve_capture()
+                && !matches!(s.action, Action::CaptureReserve | Action::RealizeReserve))
             || (self.config.native_financial()
                 && !self.config.native_commission_shares()
+                && !self.config.native_reserve_capture()
                 && !matches!(s.action, Action::Adopt | Action::RequestExit))
         {
             return Err(Reject::Authorization);

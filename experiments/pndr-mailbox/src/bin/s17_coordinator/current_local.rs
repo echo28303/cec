@@ -155,7 +155,7 @@ pub(super) fn capacity(work: &Path) -> w::Capacity {
 }
 pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
     !l::current_local_root(work)
-        .is_some_and(|root| l::is_dpos_p6_root(&root) || l::is_dpos_p7_root(&root))
+        .is_some_and(|root| l::is_dpos_p6_root(&root) || l::is_dpos_original_operator_root(&root))
         || !matches!(operation, 33 | 36 | 40..=43)
 }
 pub(super) fn stream_limit(work: &Path) -> u32 {
@@ -553,7 +553,11 @@ impl Plan {
         let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
         let worker_hash = r.array()?;
         let mut owners = Vec::new();
-        let owner_count = if l::is_dpos_p7_root(&root) { 1 } else { 3 };
+        let owner_count = if l::is_dpos_original_operator_root(&root) {
+            1
+        } else {
+            3
+        };
         for _ in 0..owner_count {
             owners.push(Owner {
                 original: r.path()?,
@@ -574,7 +578,7 @@ impl Plan {
                 )?;
             }
         }
-        if l::is_dpos_p7_root(&root) {
+        if l::is_dpos_original_operator_root(&root) {
             let owner = &owners[0];
             let base = root.join("w/operator");
             l::need(
@@ -883,7 +887,7 @@ fn provider(raw: &[u8]) -> Result<()> {
             && clock == root.join("clock")
             && domain < 2,
     )?;
-    let names: Vec<&str> = if l::is_dpos_p7_root(&root) {
+    let names: Vec<&str> = if l::is_dpos_original_operator_root(&root) {
         if domain == 0 {
             vec!["p/sa", "p/ra"]
         } else {
@@ -1848,11 +1852,11 @@ fn run_offline_sender(plan: &Plan) -> Result<()> {
     })();
     result.and(listener.close()).and(providers.finish())
 }
-/// P7 has one original owner and one self-owned claim archive. Reuse the
+/// P7 and P9 have one original owner and one self-owned claim archive. Reuse the
 /// existing sender/receive domains and immutable kit; no recipient route or
 /// replacement-device authority is introduced by this setup.
-fn run_p7_original(raw: &[u8], plan: &Plan) -> Result<()> {
-    l::need(l::is_dpos_p7_root(&plan.root) && plan.owners.len() == 1)?;
+fn run_original_operator(raw: &[u8], plan: &Plan) -> Result<()> {
+    l::need(l::is_dpos_original_operator_root(&plan.root) && plan.owners.len() == 1)?;
     startup("ARCHIVE_PIN", || {
         l::need(immutable_executable_hash(&plan.worker)? == plan.worker_hash)
     })?;
@@ -2028,8 +2032,8 @@ fn run_at(raw: &[u8]) -> Result<()> {
         return startup("PROVIDER_CHILD", || provider(raw));
     }
     let plan = startup("PLAN", || Plan::parse(raw))?;
-    if l::is_dpos_p7_root(&plan.root) {
-        return run_p7_original(raw, &plan);
+    if l::is_dpos_original_operator_root(&plan.root) {
+        return run_original_operator(raw, &plan);
     }
     startup("ARCHIVE_PIN", || {
         l::need(immutable_executable_hash(&plan.worker)? == plan.worker_hash)
@@ -2786,16 +2790,18 @@ mod tests {
                 assert!(!original_operation_allowed(&work, op));
             }
         }
-        let p7 = Path::new(l::PRIVATE_DPOS_P7);
-        assert_eq!(capacity(p7), w::Capacity::DposI5LocalV1);
-        let work = p7.join("p/send");
-        assert!(j5(&work) && !j6(&work));
-        assert!(upload_only(&work, &p7.join("p/recv")));
-        for op in [1, 2, 3, 4, 32, 34, 35, 37, 44, 45, 46] {
-            assert!(original_operation_allowed(&work, op));
-        }
-        for op in [33, 36, 40, 41, 42, 43] {
-            assert!(!original_operation_allowed(&work, op));
+        for selected_root in [l::PRIVATE_DPOS_P7, l::PRIVATE_DPOS_P9] {
+            let p7 = Path::new(selected_root);
+            assert_eq!(capacity(p7), w::Capacity::DposI5LocalV1);
+            let work = p7.join("p/send");
+            assert!(j5(&work) && !j6(&work));
+            assert!(upload_only(&work, &p7.join("p/recv")));
+            for op in [1, 2, 3, 4, 32, 34, 35, 37, 44, 45, 46] {
+                assert!(original_operation_allowed(&work, op));
+            }
+            for op in [33, 36, 40, 41, 42, 43] {
+                assert!(!original_operation_allowed(&work, op));
+            }
         }
         assert!(!l::is_s28_path(&i5.parent().unwrap().join("run-02/p/send")));
         assert!(j5(&base().join("p/send")) && j5(&base().join("q/send")));

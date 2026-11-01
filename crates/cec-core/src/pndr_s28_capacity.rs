@@ -219,6 +219,21 @@ impl DposP7Local {
     }
 }
 
+/// Fixed-four native commission Reserve capture and delayed realization only.
+/// Shares P8's finite completion envelope without changing any earlier identity.
+pub struct DposP9Local;
+impl DposP9Local {
+    pub const MEMBERS: usize = DposP5Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP5Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P9-LOCAL-CAPTURE-REALIZE-RESERVE-v1\0");
+        hash.update(DposP5Local::identity());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;

@@ -110,12 +110,16 @@ def preflight(args,lab,artifacts):
 
 
 class Journey:
+    root=ROOT
+    budgets=BUDGETS
+    profile='p7'
+    max_operations=2
     def __init__(self,lab,run,roles,deadline):
         self.lab,self.run,self.roles,self.deadline=lab,run,roles,deadline
         self.serial=0;self.handovers=0;self.processes=[];self.provider=None
         self.native_live=False;self.clock_origin=None;self.last_control=0;self.status_cache={};self.forecast=None
-        self.history=ROOT/'history';self.history.mkdir(mode=0o700)
-        self.working=ROOT/'handover-history';self.working.mkdir(mode=0o700)
+        self.history=self.root/'history';self.history.mkdir(mode=0o700)
+        self.working=self.root/'handover-history';self.working.mkdir(mode=0o700)
         generated=read(run.path/'generated-public.json')
         public={n['operator_id']:n for n in generated['validators']}
         self.nodes=[{**n,**public[n['operator_id']]} for n in run.manifest['validators']]
@@ -127,26 +131,26 @@ class Journey:
         return min(seconds,left)
 
     def record(self,label,value):
-        self.serial+=1;save(ROOT/f'{self.serial:04}-{label}.json',value)
+        self.serial+=1;save(self.root/f'{self.serial:04}-{label}.json',value)
         return value
 
     def clock(self):
         now=int(time.time())
         if self.clock_origin is None:
             self.clock_origin=now
-            save(ROOT/'service-origin.json',dict(unix_seconds=now,source='actual system UTC seconds'))
-            put(ROOT/'clock',now.to_bytes(8,'big'))
+            save(self.root/'service-origin.json',dict(unix_seconds=now,source='actual system UTC seconds'))
+            put(self.root/'clock',now.to_bytes(8,'big'))
         else:
-            prior=int.from_bytes((ROOT/'clock').read_bytes(),'big')
-            need(self.clock_origin<=prior<=now<self.clock_origin+BUDGETS['funded_seconds']-1,'REAL_ORIGINAL_FUNDED_CLOCK')
-            temporary=ROOT/'clock-next';put(temporary,now.to_bytes(8,'big'));os.replace(temporary,ROOT/'clock')
-            directory=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY)
+            prior=int.from_bytes((self.root/'clock').read_bytes(),'big')
+            need(self.clock_origin<=prior<=now<self.clock_origin+self.budgets['funded_seconds']-1,'REAL_ORIGINAL_FUNDED_CLOCK')
+            temporary=self.root/'clock-next';put(temporary,now.to_bytes(8,'big'));os.replace(temporary,self.root/'clock')
+            directory=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY)
             try:os.fsync(directory)
             finally:os.close(directory)
         if self.provider is not None:need(self.provider.poll() is None,'OWNED_PROVIDER_TERMINATED')
 
     def spawn(self,label,argv):
-        self.serial+=1;folder=ROOT/'captures'/f'{self.serial:04}-{label}';folder.mkdir(mode=0o700)
+        self.serial+=1;folder=self.root/'captures'/f'{self.serial:04}-{label}';folder.mkdir(mode=0o700)
         out=(folder/'stdout').open('xb');err=(folder/'stderr').open('xb')
         env={**os.environ,'CEC_LAB_REPOSITORY':str(CHECKOUT),'RAYON_NUM_THREADS':'2','GOMAXPROCS':'2'}
         process=subprocess.Popen(list(map(str,argv)),cwd=CHECKOUT,env=env,stdout=out,stderr=err,start_new_session=True)
@@ -179,7 +183,7 @@ class Journey:
 
     def control(self,node,kind,**fields):
         request=urllib.request.Request('http://'+node['api_address']+'/v0',data=base.encoded(
-            dict(operation='dpos_p7_control',action=dict(kind=kind,**fields))),
+            dict(operation=f'dpos_{self.profile}_control',action=dict(kind=kind,**fields))),
             headers={'Content-Type':'application/json','Authorization':'Bearer '+self.tokens[node['operator_id']]},method='POST')
         try:
             with self.lab.OPENER.open(request,timeout=self.left(120)) as response:raw=response.read(self.lab.MAX_RESPONSE+1)
@@ -196,7 +200,7 @@ class Journey:
 
     def prefix(self,all_nodes=False):
         _,heights=self.health();through=min(heights)
-        need(2<=through<=BUDGETS['prospective_height'],'P7_SIGNED_PREFIX_BOUND')
+        need(2<=through<=self.budgets['prospective_height'],'P7_SIGNED_PREFIX_BOUND')
         for node in self.nodes if all_nodes else self.nodes[:1]:
             destination=self.working/node['operator_id'];destination.mkdir(mode=0o700,exist_ok=True)
             for height in range(1,through+1):
@@ -230,7 +234,7 @@ class Journey:
 
     def assemble(self,request):
         height,blocks=self.prefix();self.serial+=1
-        source=ROOT/f'assemble-{self.serial}-input.json';target=ROOT/f'assemble-{self.serial}-output.json';save(source,request)
+        source=self.root/f'assemble-{self.serial}-input.json';target=self.root/f'assemble-{self.serial}-output.json';save(source,request)
         self.call('assemble',[self.run.binary('generator'),'__p5_assemble',self.run.path,blocks,height,source,target],1800,pump=False)
         return read(target)
 
@@ -238,7 +242,7 @@ class Journey:
         self.last_control=time.monotonic()
         states=[self.control(node,'status') for node in self.nodes]
         if all(s['financial_ready'] for s in states):return
-        self.handovers+=1;need(self.handovers<=BUDGETS['max_handovers'],'EXISTING_EIGHT_HANDOVER_LIMIT')
+        self.handovers+=1;need(self.handovers<=self.budgets['max_handovers'],'EXISTING_EIGHT_HANDOVER_LIMIT')
         reports=[self.control(node,'seal')['report_b64'] for node in self.nodes]
         manifest=self.assemble(dict(operation='manifest',reports_hex=[unb64(row).hex() for row in reports]))
         acks=[]
@@ -264,9 +268,9 @@ class Journey:
 
     def phase(self,stage='command',command=None,height=None):
         if height is None:height,_=self.prefix()
-        self.serial+=1;source=ROOT/f'owner-{self.serial}-{stage}-input.json';target=ROOT/f'owner-{self.serial}-{stage}-output.json'
+        self.serial+=1;source=self.root/f'owner-{self.serial}-{stage}-input.json';target=self.root/f'owner-{self.serial}-{stage}-output.json'
         save(source,dict(height=height,command=command))
-        self.call('owner-'+stage,[self.roles['wallet']['path'],'dpos-p7-journey',stage,source,target])
+        self.call('owner-'+stage,[self.roles['wallet']['path'],f'dpos-{self.profile}-journey',stage,source,target])
         return read(target)
 
     def check_captured_capacity(self):
@@ -278,8 +282,8 @@ class Journey:
             need(sum(path.stat().st_size for path in files)<=self.forecast['full_history_source_upper'],
                  'P7_ACTUAL_SOURCE_EXCEEDS_FORECAST')
             vectors=[path for path in files if path.name.startswith('validators-')]
-            need(len(vectors)<=BUDGETS['max_handovers']
-                 and sum(path.stat().st_size for path in vectors)<=BUDGETS['max_handovers']*1024*1024,
+            need(len(vectors)<=self.budgets['max_handovers']
+                 and sum(path.stat().st_size for path in vectors)<=self.budgets['max_handovers']*1024*1024,
                  'P7_ACTUAL_VECTOR_CAPACITY')
             payload_bytes=0;payload_blocks=0
             for path in files:
@@ -289,34 +293,34 @@ class Journey:
                 if block.get('data',{}).get('txs'):
                     payload_bytes+=paired;payload_blocks+=1
                 else:need(paired<=self.forecast['signed_pair_forecast'],'P7_EMPTY_PAIR_FORECAST_CHANGED')
-            need(payload_blocks<=2 and payload_bytes<=2*1024*1024,'P7_ACTUAL_TWO_PAYMENT_ENVELOPES')
+            need(payload_blocks<=self.max_operations and payload_bytes<=self.max_operations*1024*1024,'P7_ACTUAL_TWO_PAYMENT_ENVELOPES')
 
     def capacity_preflight(self):
         # Workload forecasts are operational bounds, never provider quota changes.
         # Each native record contains all four signatures. Wallets independently
         # archive their authenticated selections; no controller dump is authority.
-        maximum=BUDGETS['prospective_height']
-        cadence=BUDGETS['checkpoint_interval_ms']/1000
-        need(BUDGETS['controller_seconds']/cadence+2<=maximum<BUDGETS['history_turn'],
+        maximum=self.budgets['prospective_height']
+        cadence=self.budgets['checkpoint_interval_ms']/1000
+        need(self.budgets['controller_seconds']/cadence+2<=maximum<self.budgets['history_turn'],
              'P7_PROSPECTIVE_NATIVE_AND_TURN_BUDGET')
         samples=[]
         for height in (1,2):
             files=[self.history/f'{kind}-{height}.json' for kind in ('block','commit')]
             samples.append(sum(path.stat().st_size for path in files))
         # Allow at least twice the measured initial complete signed pair, with
-        # 8KiB floor; two full checkpoint envelopes cover both monetary records.
+        # 8KiB floor; one full checkpoint envelope per prospective monetary operation.
         empty_pair=max(8192,2*max(samples))
-        vectors=BUDGETS['max_handovers']*1024*1024
-        source=maximum*empty_pair+2*1024*1024+vectors
-        need(source<BUDGETS['history_source_bytes'],'P7_FULL_FOUR_HISTORY_CAPACITY')
-        need(2*(maximum+1)+BUDGETS['max_handovers']<=3*4096,'P7_SOURCE_OBJECT_CAPACITY')
+        vectors=self.budgets['max_handovers']*1024*1024
+        source=maximum*empty_pair+self.max_operations*1024*1024+vectors
+        need(source<self.budgets['history_source_bytes'],'P7_FULL_FOUR_HISTORY_CAPACITY')
+        need(2*(maximum+1)+self.budgets['max_handovers']<=3*4096,'P7_SOURCE_OBJECT_CAPACITY')
         owners={}
         for name,private,_,_ in OWNERS:
-            directory=ROOT/'w'/private
+            directory=self.root/'w'/private
             initial=sum(path.stat().st_size for path in directory.rglob('*') if path.is_file())
             # Existing contract budgets:96 setup/import generations plus32/send,
-            # 64 base publications plus32/send. Reserve remains unchanged.
-            generations=96+2*32;publications=64+2*32
+            # 64 base publications plus32/operation. Quotas remain unchanged.
+            generations=96+self.max_operations*32;publications=64+self.max_operations*32
             raw=initial+generations*256*1024+source+4*1024*1024
             metadata=publications*2*1024*1024
             need(generations<385 and publications<352 and raw<207*1024*1024//2
@@ -326,11 +330,11 @@ class Journey:
         self.forecast=dict(status='PASS',scope='workload_forecast_before_provider_obligations',
             native_height_upper=maximum,measured_initial_signed_pair_bytes=samples,
             signed_pair_forecast=empty_pair,full_history_source_upper=source,source_limit=64*1024*1024,
-            source_object_upper=2*(maximum+1)+BUDGETS['max_handovers'],
+            source_object_upper=2*(maximum+1)+self.budgets['max_handovers'],
             raw_archive_limit=207*1024*1024//2,sealed_archive_limit=112*1024*1024,
             object_limit=8*1024*1024,protected_limit=42*1024*1024*1024,
             completion_bytes=256*1024*1024,completion_objects=512,owners=owners,
-            funded_seconds=BUDGETS['funded_seconds'],monetary_margin_seconds=BUDGETS['monetary_margin_seconds'])
+            funded_seconds=self.budgets['funded_seconds'],monetary_margin_seconds=self.budgets['monetary_margin_seconds'])
         self.check_captured_capacity()
         return self.record('prospective-pndr-capacity',self.forecast)
 
@@ -338,14 +342,14 @@ class Journey:
         def blob(path):
             raw=os.fsencode(path);return len(raw).to_bytes(4,'big')+raw
         raw=b'PNDRCURRENTD\x01\x01'
-        for path in (ROOT,ROOT/'clock',Path(self.roles['archive']['path'])):raw+=blob(path)
+        for path in (self.root,self.root/'clock',Path(self.roles['archive']['path'])):raw+=blob(path)
         raw+=bytes.fromhex(self.roles['archive']['sha256_hex'])
         for _,private,_,_ in OWNERS:
-            for name in ('original','recovery-backend','receive-key.cipher','change-key.cipher'):raw+=blob(ROOT/'w'/private/name)
-        put(ROOT/'provider-plan',raw)
-        self.provider,_=self.spawn('providers',[self.roles['provider']['path'],'--local-current',ROOT/'provider-plan'])
-        self.wait(lambda:all((ROOT/endpoint/'c.sock').is_socket() for _,_,endpoint,_ in OWNERS),'PROVIDER_STARTUP',900)
-        funding=int.from_bytes((ROOT/'funding-origin').read_bytes(),'big')
+            for name in ('original','recovery-backend','receive-key.cipher','change-key.cipher'):raw+=blob(self.root/'w'/private/name)
+        put(self.root/'provider-plan',raw)
+        self.provider,_=self.spawn('providers',[self.roles['provider']['path'],'--local-current',self.root/'provider-plan'])
+        self.wait(lambda:all((self.root/endpoint/'c.sock').is_socket() for _,_,endpoint,_ in OWNERS),'PROVIDER_STARTUP',900)
+        funding=int.from_bytes((self.root/'funding-origin').read_bytes(),'big')
         need(self.clock_origin<=funding<=int(time.time()),'ORIGINAL_SYNTHETIC_SERVICE_FUNDING')
 
     def stop_children(self):

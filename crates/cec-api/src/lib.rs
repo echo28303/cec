@@ -8,6 +8,7 @@ pub mod checkpoints;
 pub mod dpos_p5;
 pub mod dpos_p6;
 pub mod dpos_p7;
+pub mod dpos_p9;
 pub mod http;
 pub mod private_transport;
 
@@ -166,6 +167,9 @@ pub enum Request {
     DposP7Control {
         action: dpos_p7::Action,
     },
+    DposP9Control {
+        action: dpos_p9::Action,
+    },
     GetNetwork,
     SubmitPayment {
         payment_b64: String,
@@ -220,6 +224,7 @@ impl Request {
             Self::DposP5Control { .. } => "dpos_p5_control",
             Self::DposP6Control { .. } => "dpos_p6_control",
             Self::DposP7Control { .. } => "dpos_p7_control",
+            Self::DposP9Control { .. } => "dpos_p9_control",
             Self::GetNetwork => "get_network",
             Self::SubmitPayment { .. } => "submit_payment",
             Self::SubmitRecovery { .. } => "submit_recovery",
@@ -275,6 +280,9 @@ enum StrictRequest {
     },
     DposP7Control {
         action: dpos_p7::Action,
+    },
+    DposP9Control {
+        action: dpos_p9::Action,
     },
     GetNetwork {},
     SubmitPayment {
@@ -337,6 +345,7 @@ impl<'de> Deserialize<'de> for Request {
             StrictRequest::DposP5Control { action } => Self::DposP5Control { action },
             StrictRequest::DposP6Control { action } => Self::DposP6Control { action },
             StrictRequest::DposP7Control { action } => Self::DposP7Control { action },
+            StrictRequest::DposP9Control { action } => Self::DposP9Control { action },
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
             StrictRequest::SubmitRecovery { payment_b64 } => Self::SubmitRecovery { payment_b64 },

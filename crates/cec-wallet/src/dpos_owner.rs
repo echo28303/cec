@@ -2,7 +2,11 @@
 //! from its authenticated selected native replay, never caller-supplied results.
 use crate::{
     CurrentWallet, Id, Result, WalletError,
-    wallet_store::{NamNoteData, dpos_owner_store::PlanData, pndr_import::ImportAssociation},
+    wallet_store::{
+        NamNoteData,
+        dpos_owner_store::{PlanData, ResultData},
+        pndr_import::ImportAssociation,
+    },
 };
 use cec_nam::{
     dpos::{self, Action, Units, Witness},
@@ -25,6 +29,14 @@ pub enum Command {
     Commission {
         pool: String,
         through_height: u64,
+    },
+    /// ALL_CURRENT_AT_EXECUTION; the pool alone selects the live source lane.
+    CaptureReserve {
+        pool: String,
+    },
+    /// Select one authenticated, already protected finalized capture result.
+    RealizeReserve {
+        result: String,
     },
     Split {
         claim: String,
@@ -72,6 +84,21 @@ pub struct PlanSummary {
     pub outputs: Vec<String>,
     pub payout_atoms: u64,
     pub commission_selection: Option<CommissionSummary>,
+    pub reserve_selection: Option<ReserveSummary>,
+    pub reserve_result: Option<String>,
+    pub reserve_display: Option<ReserveDisplay>,
+}
+#[derive(Serialize)]
+pub struct ReserveDisplay {
+    pub height: u64,
+    pub units: u64,
+    pub nonbinding: bool,
+}
+#[derive(Serialize)]
+pub struct ReserveSummary {
+    pub pool: String,
+    pub predecessor: u64,
+    pub source: String,
 }
 #[derive(Serialize)]
 pub struct CommissionSummary {
@@ -86,6 +113,18 @@ fn id(value: &str) -> Result<Id> {
 }
 fn checked<T>(result: std::result::Result<T, dpos::Reject>) -> Result<T> {
     result.map_err(|_| WalletError::History)
+}
+fn result_summary(row: &ResultData, realized_height: Option<u64>) -> Value {
+    json!({"plan":hex::encode(row.plan),"transaction":hex::encode(row.transaction),
+        "index":row.index,"binding":hex::encode(row.binding),"profile":hex::encode(row.profile),
+        "nam_context":hex::encode(row.nam_context),"identity":hex::encode(row.identity),
+        "source":hex::encode(row.source),"statement":hex::encode(row.statement),
+        "pool":hex::encode(row.pool),"predecessor":row.predecessor,
+        "applied_height":row.applied_height,"applied_seconds":row.applied_seconds,
+        "applied_nanos":row.applied_nanos,"block":hex::encode(row.block),
+        "origin":hex::encode(row.origin),"origin_height":row.origin_height,
+        "amount":row.amount,"units":row.amount,"outcome":if row.amount==0 {"EMPTY"}else{"POSITIVE"},
+        "realized_height":realized_height})
 }
 fn summary(plan: &PlanData) -> Result<PlanSummary> {
     let s = plan.public()?;
@@ -110,6 +149,13 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
             units: s.outputs[0].1.units.get(),
             quote: hex::encode(s.entitlement),
         }),
+        reserve_selection: s.reserve_selection.map(|selection| ReserveSummary {
+            pool: hex::encode(selection.pool),
+            predecessor: selection.predecessor,
+            source: hex::encode(selection.source(s.binding)),
+        }),
+        reserve_result: (s.action == Action::RealizeReserve).then(|| hex::encode(s.entitlement)),
+        reserve_display: None,
     })
 }
 fn check_admitted_history(
@@ -125,7 +171,11 @@ fn check_admitted_history(
     let raw: Value = serde_json::from_slice(admitted.bytes()).map_err(|_| WalletError::Artifact)?;
     if !matches!(
         raw.get("schema_version").and_then(Value::as_str),
-        Some("cec-network-dpos-i5-local-v1" | "cec-network-dpos-s05-p7-local-v1")
+        Some(
+            "cec-network-dpos-i5-local-v1"
+                | "cec-network-dpos-s05-p7-local-v1"
+                | "cec-network-dpos-s05-p9-local-v1"
+        )
     ) || !admitted.dpos_enabled()
         || !admitted.network_admission_allowed()
         || replayed.bytes() != admitted.bytes()
@@ -141,12 +191,19 @@ impl CurrentWallet {
         let descriptor = self.genesis.ledger().descriptor();
         let raw: Value =
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Artifact)?;
-        let root = if raw["schema_version"] == "cec-network-dpos-s05-p7-local-v1" {
+        let root = if matches!(
+            raw["schema_version"].as_str(),
+            Some("cec-network-dpos-s05-p7-local-v1" | "cec-network-dpos-s05-p9-local-v1")
+        ) {
             let permit = descriptor
                 .local_pndr_authorization()
                 .ok_or(WalletError::Network)?;
-            let binding = cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
-                .map_err(|_| WalletError::Network)?;
+            let binding = if raw["schema_version"] == "cec-network-dpos-s05-p9-local-v1" {
+                cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
+            } else {
+                cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
+            }
+            .map_err(|_| WalletError::Network)?;
             let owner = binding.owners.first().ok_or(WalletError::Network)?;
             if owner.owner_key != self.wallet.nam_owner()?.bytes() {
                 return Err(WalletError::Network);
@@ -187,7 +244,36 @@ impl CurrentWallet {
         self.wallet.store.audit_dpos_owner()
     }
     pub fn dpos_command(&mut self, command: Command) -> Result<Value> {
+        self.dpos_command_inner(command, None)
+    }
+    pub(crate) fn dpos_command_with_services(
+        &mut self,
+        command: Command,
+        services: &crate::pndr_owner_services::PndrOwnerServices,
+    ) -> Result<Value> {
+        self.dpos_command_inner(command, Some(services))
+    }
+    fn dpos_command_inner(
+        &mut self,
+        command: Command,
+        services: Option<&crate::pndr_owner_services::PndrOwnerServices>,
+    ) -> Result<Value> {
         self.dpos_gate()?;
+        if self.genesis.ledger().descriptor().dpos_reserve_capture()
+            && !matches!(
+                &command,
+                Command::CaptureReserve { .. }
+                    | Command::RealizeReserve { .. }
+                    | Command::Status
+                    | Command::Sync { .. }
+                    | Command::Prove { .. }
+                    | Command::Check { .. }
+                    | Command::Submit { .. }
+                    | Command::Confirm { .. }
+            )
+        {
+            return Err(WalletError::Network);
+        }
         if self.genesis.ledger().descriptor().dpos_commission_share()
             && !matches!(
                 &command,
@@ -260,7 +346,21 @@ impl CurrentWallet {
                     "statement_sha256":hex::encode(Sha256::digest(statement)),
                     "height":self.view.height(),"eligible":true}))
             }
-            Command::Submit { plan } => self.dpos_submit(id(&plan)?),
+            Command::Submit { plan } => {
+                let id = id(&plan)?;
+                if self.genesis.ledger().descriptor().dpos_reserve_capture()
+                    && self.wallet.store.dpos_plan(&id)?.public()?.action == Action::CaptureReserve
+                {
+                    // This existing service object verifies actual original
+                    // enrollment, remaining provider grant and protected private
+                    // capacity; a controller Boolean cannot reserve completion.
+                    let services = services.ok_or(WalletError::RecoveryGuarded)?;
+                    self.dpos_checked_candidate(id)?;
+                    services.p9_reserve_completion_preflight(&mut self.wallet, id)?;
+                    self.wallet.refresh_view(&mut self.view)?;
+                }
+                self.dpos_submit(id)
+            }
             Command::Confirm { plan } => self.dpos_confirm(id(&plan)?),
             action => Ok(serde_json::to_value(self.dpos_prepare(action)?)
                 .map_err(|_| WalletError::Artifact)?),
@@ -284,15 +384,33 @@ impl CurrentWallet {
             {
                 return Err(WalletError::History);
             }
-            claims.push(json!({"claim":hex::encode(cm.bytes()),"class":c.metadata.class as u8,"units":c.metadata.units.get(),"locked":self.wallet.store.dpos_claim_locked(&nf.bytes())?}));
+            claims.push(json!({"claim":hex::encode(cm.bytes()),"class":c.metadata.class as u8,"units":c.metadata.units.get(),"pool":hex::encode(c.metadata.pool),"effective_height":c.metadata.effective_height,"exposures":c.metadata.exposures.iter().map(|e|json!({"history":hex::encode(e.history),"basis":e.basis.get(),"accounted":e.accounted.get(),"paid":e.paid.get(),"debt":e.debt.get()})).collect::<Vec<_>>(),"locked":self.wallet.store.dpos_claim_locked(&nf.bytes())?}));
         }
         let mut plans = Vec::new();
         for plan in self.wallet.store.dpos_plans()? {
             let status = self.wallet.store.dpos_status(&plan.id)?;
-            plans.push(json!({"plan":hex::encode(plan.id),"tx":status.tx.map(hex::encode),"confirmed":status.confirmed}));
+            let statement = plan.public()?;
+            plans.push(json!({"plan":hex::encode(plan.id),"tx":status.tx.map(hex::encode),"confirmed":status.confirmed,"action":statement.action as u8,"source":hex::encode(statement.entitlement),"outputs":statement.outputs.len()}));
+        }
+        let mut results = Vec::new();
+        for row in self.wallet.store.dpos_results()? {
+            let result = checked(state.reserve_result_by_identity(row.identity))?;
+            if !row.matches(result)
+                || row.binding != state.binding()
+                || row.profile != dpos::Artifacts::profile()
+                || row.nam_context != self.view.network_descriptor().nam_context().identity()
+                || self
+                    .view
+                    .applied(&row.transaction)
+                    .map_err(|_| WalletError::History)?
+                    != Some((row.applied_height, row.index))
+            {
+                return Err(WalletError::History);
+            }
+            results.push(result_summary(&row, result.realized_height));
         }
         Ok(
-            json!({"schema":"cec-dpos-owner-status-v1","height":self.view.height(),"claims":claims,"plans":plans}),
+            json!({"schema":"cec-dpos-owner-status-v1","height":self.view.height(),"claims":claims,"plans":plans,"reserve_results":results}),
         )
     }
     fn dpos_prepare(&mut self, command: Command) -> Result<PlanSummary> {
@@ -304,6 +422,62 @@ impl CurrentWallet {
         let secret = self.wallet.nam_secret()?;
         let context = self.view.network_descriptor().nam_context().identity();
         let witness = match command {
+            Command::CaptureReserve { pool } => {
+                if !self.genesis.ledger().descriptor().dpos_reserve_capture() {
+                    return Err(WalletError::Network);
+                }
+                let pool = id(&pool)?;
+                if checked(state.financial_owner(pool))? != self.wallet.nam_owner()? {
+                    return Err(WalletError::Network);
+                }
+                if self
+                    .wallet
+                    .store
+                    .dpos_results()?
+                    .iter()
+                    .any(|r| r.amount != 0)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                checked(Witness::reserve_capture(
+                    state.binding(),
+                    state.checkpoint(),
+                    checked(state.reserve_selection(pool))?,
+                    secret.field(),
+                    context,
+                    FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
+                ))?
+            }
+            Command::RealizeReserve { result } => {
+                if !self.genesis.ledger().descriptor().dpos_reserve_capture() {
+                    return Err(WalletError::Network);
+                }
+                let identity = id(&result)?;
+                let protected = self.wallet.store.dpos_result(&identity)?;
+                let result = checked(state.reserve_result_by_identity(identity))?;
+                if !protected.matches(result)
+                    || protected.binding != state.binding()
+                    || protected.profile != dpos::Artifacts::profile()
+                    || protected.nam_context != context
+                    || checked(state.financial_owner(result.pool))? != self.wallet.nam_owner()?
+                    || self
+                        .view
+                        .applied(&protected.transaction)
+                        .map_err(|_| WalletError::History)?
+                        != Some((protected.applied_height, protected.index))
+                {
+                    return Err(WalletError::History);
+                }
+                checked(Witness::reserve_realization(
+                    state.binding(),
+                    state.checkpoint(),
+                    identity,
+                    secret.field(),
+                    checked(state.reserve_realization_metadata(identity))?,
+                    context,
+                    FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
+                ))?
+            }
             Command::Commission {
                 pool,
                 through_height,
@@ -445,10 +619,32 @@ impl CurrentWallet {
                 ))?
             }
         };
+        if matches!(
+            witness.statement.action,
+            Action::CaptureReserve | Action::RealizeReserve
+        ) {
+            checked(state.check(&witness.statement))?;
+        }
+        let display = witness
+            .statement
+            .reserve_selection
+            .filter(|_| witness.statement.action == Action::CaptureReserve)
+            .map(|selection| -> Result<ReserveDisplay> {
+                Ok(ReserveDisplay {
+                    height: self.view.height(),
+                    units: checked(state.diagnostics_for(selection.pool))?
+                        .commission_reserve
+                        .get(),
+                    nonbinding: true,
+                })
+            })
+            .transpose()?;
         let plan = PlanData::from_witness(&witness, self.view.root())?;
         self.wallet.store.dpos_reserve(&plan)?;
         self.wallet.refresh_view(&mut self.view)?;
-        summary(&plan)
+        let mut summary = summary(&plan)?;
+        summary.reserve_display = display;
+        Ok(summary)
     }
     fn dpos_prove(&mut self, id: Id) -> Result<Id> {
         let plan = self.wallet.store.dpos_plan(&id)?;
@@ -588,6 +784,38 @@ impl CurrentWallet {
                 return Err(WalletError::History);
             }
         }
+        let mut captured_realized_height = None;
+        let reserve_result = if statement.action == Action::CaptureReserve {
+            let selection = statement.reserve_selection.ok_or(WalletError::History)?;
+            let result = checked(state.reserve_result(selection.pool, statement.entitlement))?;
+            captured_realized_height = result.realized_height;
+            Some(ResultData::authenticated(
+                &plan,
+                retained.id,
+                inclusion,
+                result,
+            )?)
+        } else {
+            None
+        };
+        let realized = if statement.action == Action::RealizeReserve {
+            let row = self.wallet.store.dpos_result(&statement.entitlement)?;
+            let result = checked(state.reserve_result_by_identity(statement.entitlement))?;
+            if !row.matches(result)
+                || result.realized_height != Some(inclusion.0)
+                || statement
+                    .outputs
+                    .iter()
+                    .map(|(_, m)| m.clone())
+                    .collect::<Vec<_>>()
+                    != vec![checked(result.metadata())?]
+            {
+                return Err(WalletError::History);
+            }
+            Some(result_summary(&row, result.realized_height))
+        } else {
+            None
+        };
         let note = if let Some(opening) = witness.payout_opening() {
             let mut found = None;
             for index in 0..self.view.payment_count() {
@@ -647,10 +875,11 @@ impl CurrentWallet {
             retained.id,
             inclusion,
             note.as_ref().map(|(n, a)| (n, a)),
+            reserve_result.as_ref(),
         )?;
         self.wallet.refresh_view(&mut self.view)?;
         Ok(
-            json!({"plan":hex::encode(id),"transaction":hex::encode(retained.id),"height":inclusion.0,"payout_atoms":statement.payout_atoms,"payout_nullifier":note.as_ref().map(|(n,_)|hex::encode(n.nullifier))}),
+            json!({"plan":hex::encode(id),"transaction":hex::encode(retained.id),"height":inclusion.0,"action":statement.action as u8,"outputs":statement.outputs.len(),"payout_atoms":statement.payout_atoms,"payout_nullifier":note.as_ref().map(|(n,_)|hex::encode(n.nullifier)),"reserve_result":reserve_result.as_ref().map(|r|result_summary(r,captured_realized_height)).or(realized)}),
         )
     }
 }

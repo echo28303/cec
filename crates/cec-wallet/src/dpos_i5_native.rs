@@ -35,7 +35,10 @@ pub(crate) fn open_with_services(
         serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
     let p6 = config.owner_root == Path::new(cec_core::pndr_p6_binding::RUN_ROOT);
     let p7 = config.owner_root == Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
-    let root = Path::new(if p7 {
+    let p9 = config.owner_root == Path::new(cec_core::pndr_p9_binding::RUN_ROOT);
+    let root = Path::new(if p9 {
+        cec_core::pndr_p9_binding::RUN_ROOT
+    } else if p7 {
         cec_core::pndr_p7_binding::RUN_ROOT
     } else if p6 {
         cec_core::pndr_p6_binding::RUN_ROOT
@@ -97,7 +100,9 @@ pub(crate) fn open_with_services(
     let profile = guarded(cec_abci::cli::NamProfileFiles::load(
         &config.profile_directory,
     ))?;
-    let load = if p7 {
+    let load = if p9 {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_p9_local_with_cancel
+    } else if p7 {
         cec_abci::genesis::ApplicationGenesis::load_dpos_p7_local_with_cancel
     } else if p6 {
         cec_abci::genesis::ApplicationGenesis::load_dpos_p6_local_with_cancel
@@ -270,6 +275,8 @@ pub fn run(configuration: &Path, command: &Path) -> std::result::Result<Outcome,
     }
     let raw = secret_store::read_private(command, 64 * 1024)?;
     let command: Command = serde_json::from_slice(&raw).map_err(|_| CliError::Command)?;
-    let mut wallet = open(configuration)?;
-    Ok(cli::success(wallet.dpos_command(command)?))
+    let (mut wallet, services) = open_with_services(configuration)?;
+    Ok(cli::success(
+        wallet.dpos_command_with_services(command, &services)?,
+    ))
 }

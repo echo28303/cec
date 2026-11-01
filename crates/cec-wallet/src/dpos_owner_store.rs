@@ -4,10 +4,12 @@ use cec_nam::dpos::{Claim, Statement, Witness};
 const PLAN: &[u8] = b"p/dpos-plan/";
 const CLAIM: &[u8] = b"p/dpos-claim/";
 const CANDIDATE: &[u8] = b"p/dpos-candidate/";
+const RESULT: &[u8] = b"p/dpos-reserve-result/";
 const STATUS: &[u8] = b"dpos-status/";
 const LOCK: &[u8] = b"dpos-lock/";
 const ADOPT: &[u8] = b"dpos-adopt/";
 pub(crate) const MAX_PLANS: usize = 32;
+pub(crate) const MAX_RESERVE_CAPTURES: usize = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +48,88 @@ pub(crate) struct CandidateData {
 pub(crate) struct StatusData {
     pub tx: Option<Id>,
     pub confirmed: Option<(u64, u32)>,
+}
+/// Immutable authenticated capture data. This is a protected reference to the
+/// existing accountant result, never a second balance or a claim opening.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResultData {
+    pub plan: Id,
+    pub transaction: Id,
+    pub index: u32,
+    pub binding: Id,
+    pub profile: Id,
+    pub nam_context: Id,
+    pub identity: Id,
+    pub source: Id,
+    pub statement: Id,
+    pub pool: Id,
+    pub predecessor: u64,
+    pub applied_height: u64,
+    pub applied_seconds: u64,
+    pub applied_nanos: u32,
+    pub block: Id,
+    pub origin: Id,
+    pub origin_height: u64,
+    pub amount: u64,
+}
+impl ResultData {
+    pub(crate) fn authenticated(
+        plan: &PlanData,
+        transaction: Id,
+        inclusion: (u64, u32),
+        result: &cec_ledger::staking::ReserveResult,
+    ) -> Result<Self> {
+        let s = plan.public()?;
+        let selection = s.reserve_selection.ok_or(WalletError::History)?;
+        if s.action != cec_nam::dpos::Action::CaptureReserve
+            || result.source != s.entitlement
+            || result.pool != selection.pool
+            || result.predecessor != selection.predecessor
+            || result.statement
+                != cec_nam::digest(
+                    b"CEC/DPoS/reserve-owner-request/v1",
+                    &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                )
+            || result.applied_height != inclusion.0
+        {
+            return Err(WalletError::History);
+        }
+        Ok(Self {
+            plan: plan.id,
+            transaction,
+            index: inclusion.1,
+            binding: s.binding,
+            profile: s.profile,
+            nam_context: s.nam_context,
+            identity: result.identity,
+            source: result.source,
+            statement: result.statement,
+            pool: result.pool,
+            predecessor: result.predecessor,
+            applied_height: result.applied_height,
+            applied_seconds: result.applied_seconds,
+            applied_nanos: result.applied_nanos,
+            block: result.block,
+            origin: result.origin,
+            origin_height: result.origin_height,
+            amount: result.amount.get(),
+        })
+    }
+    pub(crate) fn matches(&self, result: &cec_ledger::staking::ReserveResult) -> bool {
+        self.identity == result.identity
+            && self.source == result.source
+            && self.statement == result.statement
+            && self.pool == result.pool
+            && self.predecessor == result.predecessor
+            && self.applied_height == result.applied_height
+            && self.applied_seconds == result.applied_seconds
+            && self.applied_nanos == result.applied_nanos
+            && self.block == result.block
+            && self.origin == result.origin
+            && self.origin_height == result.origin_height
+            && self.amount == result.amount.get()
+    }
 }
 fn decode_bytes(value: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     cec_api::decode(value, max)
@@ -177,10 +261,20 @@ impl ClaimData {
 }
 /// Private reservation follows the SAME financial source as authority signing.
 /// A retained uncertain prefix cannot be replaced by another cutoff/randomness.
-fn adoption_source(s: &Statement) -> Id {
-    s.commission_selection.map_or(s.entitlement, |selection| {
-        selection.source(s.binding, s.outputs[0].1.pool)
-    })
+pub(crate) fn financial_source(s: &Statement) -> Result<Option<Id>> {
+    if !s.action.owner_association() {
+        return Ok(None);
+    }
+    Ok(Some(if let Some(selection) = s.reserve_selection {
+        selection.source(s.binding)
+    } else if let Some(selection) = s.commission_selection {
+        selection.source(
+            s.binding,
+            s.outputs.first().ok_or(WalletError::Artifact)?.1.pool,
+        )
+    } else {
+        s.entitlement
+    }))
 }
 impl WalletStore {
     pub(crate) fn dpos_plan(&mut self, id: &Id) -> Result<PlanData> {
@@ -197,10 +291,34 @@ impl WalletStore {
     pub(crate) fn dpos_claim(&mut self, cm: &Id) -> Result<ClaimData> {
         self.optional(&key(CLAIM, cm))?.ok_or(WalletError::Note)
     }
+    pub(crate) fn dpos_result(&mut self, identity: &Id) -> Result<ResultData> {
+        let result: ResultData = self
+            .optional(&key(RESULT, identity))?
+            .ok_or(WalletError::History)?;
+        if result.identity != *identity {
+            return Err(WalletError::Artifact);
+        }
+        Ok(result)
+    }
+    pub(crate) fn dpos_results(&mut self) -> Result<Vec<ResultData>> {
+        let page =
+            self.engine
+                .prefix(RESULT, None, MAX_PLANS + 1, indexed_store::MAX_PAGE_BYTES)?;
+        if page.next.is_some() || page.rows.len() > MAX_PLANS {
+            return Err(WalletError::Limit);
+        }
+        page.rows.into_iter().map(|(_, raw)| decode(&raw)).collect()
+    }
     pub(crate) fn dpos_claim_locked(&mut self, nf: &Id) -> Result<bool> {
         Ok(self
             .engine
             .read(current_key(LOCK, nf)?.as_bytes())?
+            .is_some())
+    }
+    pub(crate) fn dpos_source_locked(&mut self, source: &Id) -> Result<bool> {
+        Ok(self
+            .engine
+            .read(current_key(ADOPT, source)?.as_bytes())?
             .is_some())
     }
     pub(crate) fn dpos_plans(&mut self) -> Result<Vec<PlanData>> {
@@ -230,7 +348,28 @@ impl WalletStore {
         if self.optional::<PlanData>(&key(PLAN, &plan.id))?.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
-        if self.dpos_plans()?.len() >= MAX_PLANS {
+        let plans = self.dpos_plans()?;
+        let statement = plan.public()?;
+        // Optional capture cannot spend its own later realization's plan slot.
+        // The exact local P9 permit has three prospective EMPTY attempts and
+        // one eventual realization, rather than an unbounded owner lifecycle.
+        if plans.len() >= MAX_PLANS
+            || (statement.action == cec_nam::dpos::Action::CaptureReserve
+                && (plans.len() + 2 > MAX_PLANS
+                    || plans
+                        .iter()
+                        .filter(|p| {
+                            p.public()
+                                .is_ok_and(|s| s.action == cec_nam::dpos::Action::CaptureReserve)
+                        })
+                        .count()
+                        >= MAX_RESERVE_CAPTURES))
+            || (statement.action == cec_nam::dpos::Action::RealizeReserve
+                && plans.iter().any(|p| {
+                    p.public()
+                        .is_ok_and(|s| s.action == cec_nam::dpos::Action::RealizeReserve)
+                }))
+        {
             return Err(WalletError::Limit);
         }
         let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
@@ -241,10 +380,11 @@ impl WalletStore {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
-        if statement.action == cec_nam::dpos::Action::Adopt
+        let source = financial_source(statement)?;
+        if let Some(source) = source
             && self
                 .engine
-                .read(current_key(ADOPT, &adoption_source(statement))?.as_bytes())?
+                .read(current_key(ADOPT, &source)?.as_bytes())?
                 .is_some()
         {
             return Err(WalletError::RecoveryGuarded);
@@ -261,8 +401,8 @@ impl WalletStore {
         for nf in &statement.nullifiers {
             batch.current(current_key(LOCK, &nf.bytes())?, &plan.id)?;
         }
-        if statement.action == cec_nam::dpos::Action::Adopt {
-            batch.current(current_key(ADOPT, &adoption_source(statement))?, &plan.id)?;
+        if let Some(source) = source {
+            batch.current(current_key(ADOPT, &source)?, &plan.id)?;
         }
         self.commit(batch)
     }
@@ -315,20 +455,33 @@ impl WalletStore {
         tx: Id,
         inclusion: (u64, u32),
         note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
+        result: Option<&ResultData>,
     ) -> Result<()> {
         let status = self.dpos_status(&plan.id)?;
         if status.tx != Some(tx) {
             return Err(WalletError::RecoveryGuarded);
         }
         if let Some(old) = status.confirmed {
-            return if old == inclusion {
+            return if old == inclusion
+                && result.is_none_or(|r| self.dpos_result(&r.identity).ok().as_ref() == Some(r))
+            {
                 Ok(())
             } else {
                 Err(WalletError::History)
             };
         }
         let statement = plan.public()?;
+        if (statement.action == cec_nam::dpos::Action::CaptureReserve) != result.is_some()
+            || result.is_some_and(|r| {
+                r.plan != plan.id || r.transaction != tx || (r.applied_height, r.index) != inclusion
+            })
+        {
+            return Err(WalletError::History);
+        }
         let mut batch = self.batch();
+        if let Some(result) = result {
+            batch.retained(key(RESULT, &result.identity), result)?;
+        }
         for ((cm, _), claim) in statement.outputs.iter().zip(&plan.outputs) {
             batch.retained(
                 key(CLAIM, &cm.bytes()),
@@ -366,9 +519,9 @@ impl WalletStore {
                     return Err(WalletError::Artifact);
                 }
             }
-            if s.action == cec_nam::dpos::Action::Adopt {
+            if let Some(source) = financial_source(s)? {
                 let owner: Id = self
-                    .optional(current_key(ADOPT, &adoption_source(s))?.as_bytes())?
+                    .optional(current_key(ADOPT, &source)?.as_bytes())?
                     .ok_or(WalletError::Artifact)?;
                 if owner != plan.id {
                     return Err(WalletError::Artifact);
@@ -390,6 +543,12 @@ impl WalletStore {
                 return Err(WalletError::Artifact);
             }
             if status.confirmed.is_some() {
+                if s.action == cec_nam::dpos::Action::CaptureReserve {
+                    let rows = self.dpos_results()?;
+                    if rows.iter().filter(|r| r.plan == plan.id).count() != 1 {
+                        return Err(WalletError::Artifact);
+                    }
+                }
                 if let Some(opening) = witness.payout_opening() {
                     let nf = opening
                         .nullifier(secret.field())
@@ -427,6 +586,35 @@ impl WalletStore {
                         return Err(WalletError::Artifact);
                     }
                 }
+            }
+        }
+        for row in self.dpos_results()? {
+            let plan = self.dpos_plan(&row.plan)?;
+            let s = plan.public()?;
+            let status = self.dpos_status(&row.plan)?;
+            let selection = s.reserve_selection.ok_or(WalletError::Artifact)?;
+            if s.action != cec_nam::dpos::Action::CaptureReserve
+                || status.tx != Some(row.transaction)
+                || status.confirmed != Some((row.applied_height, row.index))
+                || row.binding != s.binding
+                || row.profile != s.profile
+                || row.nam_context != s.nam_context
+                || row.source != s.entitlement
+                || row.pool != selection.pool
+                || row.predecessor != selection.predecessor
+                || row.statement
+                    != cec_nam::digest(
+                        b"CEC/DPoS/reserve-owner-request/v1",
+                        &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                    )
+                || row.identity == [0; 32]
+                || row.origin == [0; 32]
+                || row.block == [0; 32]
+                || row.origin_height > row.applied_height
+                || row.applied_nanos >= 1_000_000_000
+                || self.dpos_result(&row.identity)? != row
+            {
+                return Err(WalletError::Artifact);
             }
         }
         for row in self.dpos_claims()? {

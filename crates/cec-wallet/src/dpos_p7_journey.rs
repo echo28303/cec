@@ -1,4 +1,4 @@
-//! Fresh P7 composition over the original protected owner and claim commands.
+//! Shared original-owner composition for separately admitted P7 and P9 journeys.
 //! The normal wallet, signed history and guarded native path own every effect.
 use crate::{
     pndr_owner_runtime::{self as runtime, PinnedFile, ServiceSettings},
@@ -75,16 +75,26 @@ struct Journey {
     manifest: Value,
     roles: Value,
     genesis: Arc<ApplicationGenesis>,
+    p9: bool,
 }
 impl Journey {
-    fn load() -> Check<Self> {
-        let root = PathBuf::from(ROOT);
+    fn load(p9: bool) -> Check<Self> {
+        let root = PathBuf::from(if p9 {
+            cec_core::pndr_p9_binding::RUN_ROOT
+        } else {
+            ROOT
+        });
         ck(setup::private_directory(&root), "P7_ROOT")?;
         let native = root.join("native");
         let manifest: Value = read(&native.join("manifest.json"))?;
         let runtime: Value = read(&root.join("runtime.json"))?;
         need(
-            runtime["schema"] == "cec-dpos-s05-p7-runtime-v1"
+            runtime["schema"]
+                == if p9 {
+                    "cec-dpos-s05-p9-runtime-v1"
+                } else {
+                    "cec-dpos-s05-p7-runtime-v1"
+                }
                 && runtime["native_directory"].as_str() == native.to_str(),
             "P7_RUNTIME",
         )?;
@@ -95,8 +105,13 @@ impl Journey {
             cec_abci::cli::NamProfileFiles::load(&native.join("profile")),
             "P7_PROFILE",
         )?;
+        let loader = if p9 {
+            ApplicationGenesis::load_dpos_p9_local_with_cancel
+        } else {
+            ApplicationGenesis::load_dpos_p7_local_with_cancel
+        };
         let genesis = ck(
-            ApplicationGenesis::load_dpos_p7_local_with_cancel(
+            loader(
                 &helper.path,
                 &native.join("engine-genesis.json"),
                 id(manifest["engine_genesis_sha256"]
@@ -125,6 +140,7 @@ impl Journey {
             manifest,
             roles,
             genesis: Arc::new(genesis),
+            p9,
         })
     }
     fn role(&self, name: &str) -> Check<PinnedFile> {
@@ -235,7 +251,12 @@ impl Journey {
             let trust = self.genesis.initialization_trust();
             let source = crate::pndr_owner_restore::CurrentHistorySourceV2 {
                 schema: crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA.into(),
-                profile: "dpos-p7-local-v1".into(),
+                profile: if self.p9 {
+                    "dpos-p9-local-v1"
+                } else {
+                    "dpos-p7-local-v1"
+                }
+                .into(),
                 source: crate::pndr_owner_restore::OriginalHistorySource {
                     schema: crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA.into(),
                     engine_genesis_sha256_hex: hex::encode(self.genesis.engine_sha256()),
@@ -325,8 +346,11 @@ impl Journey {
                 candidates.push(json!({"plan":hex::encode(plan.id),"transaction":hex::encode(retained.id),
                     "candidate_sha256":hex::encode(Sha256::digest(&raw)),"proof_sha256":hex::encode(Sha256::digest(&candidate.proof)),
                     "statement_sha256":hex::encode(Sha256::digest(ck(statement.encode(),"P7_STATEMENT")?)),
-                    "selection":selection,"units":statement.outputs[0].1.units.get(),"pool":hex::encode(statement.outputs[0].1.pool),
-                    "output_commitment":hex::encode(statement.outputs[0].0.bytes())}));
+                    "action":statement.action as u8,"source":hex::encode(statement.entitlement),
+                    "selection":selection,"reserve_selection":statement.reserve_selection.map(|s|json!({"pool":hex::encode(s.pool),"predecessor":s.predecessor})),
+                    "units":statement.outputs.first().map(|(_,m)|m.units.get()),
+                    "pool":statement.reserve_selection.map(|s|hex::encode(s.pool)).or_else(||statement.outputs.first().map(|(_,m)|hex::encode(m.pool))),
+                    "outputs":statement.outputs.len(),"output_commitment":statement.outputs.first().map(|(c,_)|hex::encode(c.bytes()))}));
             }
         }
         let mut credits = Vec::new();
@@ -351,7 +375,7 @@ impl Journey {
         Ok(
             json!({"height":owner.view.height(),"state_hash":hex::encode(owner.view.state_hash()),"tree_root":hex::encode(owner.view.root()),
             "tree_size":owner.view.tree_size(),"private_generation":owner.wallet.store.generation(),"claims":status["claims"],"plans":status["plans"],
-            "candidates":candidates,"credits":credits,"published_original_reopened":true,"current_protection_verified":true,
+            "candidates":candidates,"credits":credits,"reserve_results":status["reserve_results"],"published_original_reopened":true,"current_protection_verified":true,
             "protected_selection":hex::encode(selected)}),
         )
     }
@@ -399,7 +423,9 @@ impl Journey {
                 )?;
                 let generation = owner.wallet.store.generation();
                 need(
-                    owner.dpos_command(command).is_err(),
+                    owner
+                        .dpos_command_with_services(command, &services)
+                        .is_err(),
                     "P7_CONSUMED_CANDIDATE_REFUSES",
                 )?;
                 need(
@@ -409,7 +435,7 @@ impl Journey {
                 json!({"transaction":hex::encode(tx),"consumed_submit_refused":true,"private_generation_unchanged":true})
             } else {
                 owner
-                    .dpos_command(command)
+                    .dpos_command_with_services(command, &services)
                     .map_err(|_| "P7_OWNER_COMMAND_FAILED")?
             }
         } else {
@@ -422,11 +448,22 @@ impl Journey {
 }
 
 pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
+    run_selected(stage, input, output, false)
+}
+pub fn run_p9(stage: &str, input: &Path, output: &Path) -> Check<Value> {
+    run_selected(stage, input, output, true)
+}
+fn run_selected(stage: &str, input: &Path, output: &Path, p9: bool) -> Check<Value> {
+    let root = if p9 {
+        cec_core::pndr_p9_binding::RUN_ROOT
+    } else {
+        ROOT
+    };
     need(
         input.is_absolute()
             && output.is_absolute()
-            && input.starts_with(ROOT)
-            && output.starts_with(ROOT),
+            && input.starts_with(root)
+            && output.starts_with(root),
         "P7_ABSOLUTE_PATHS",
     )?;
     let input: Input = read(input)?;
@@ -435,7 +472,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             && input.height <= cec_core::pndr_s28_capacity::DposI5Local::MAX_NATIVE_HEIGHT,
         "P7_INPUT",
     )?;
-    let journey = Journey::load()?;
+    let journey = Journey::load(p9)?;
     let value = match stage {
         "create" => journey.create()?,
         "protect" => journey.protect()?,
@@ -455,7 +492,7 @@ mod tests {
     #[test]
     #[ignore = "read-only inspection of the original P7 setup; no services or state changes"]
     fn p7_original_setup_selects_its_actual_signed_receive_dependency() {
-        let journey = Journey::load().unwrap();
+        let journey = Journey::load(false).unwrap();
         let settings: ServiceSettings =
             serde_json::from_value(journey.settings(0, false, true).unwrap()).unwrap();
         let base = setup::read(&settings.enrollment.path, 16384).unwrap();

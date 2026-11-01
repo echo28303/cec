@@ -296,6 +296,18 @@ impl CecApplication {
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
     }
+    /// P9 only captures and realizes commission Reserve under its exact permit.
+    pub fn new_dpos_p9(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_reserve_capture() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
     fn new_dpos_native(
         writer: Arc<DurableWriter>,
         genesis: Arc<ApplicationGenesis>,
@@ -341,7 +353,8 @@ impl CecApplication {
                 && profile != cec_core::pndr_s28_capacity::DposP3Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP5Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP6Local::identity()
-                && profile != cec_core::pndr_s28_capacity::DposP7Local::identity())
+                && profile != cec_core::pndr_s28_capacity::DposP7Local::identity()
+                && profile != cec_core::pndr_s28_capacity::DposP9Local::identity())
                 || native_source.is_none()
             {
                 return Err(cec_store::StoreError::Configuration);

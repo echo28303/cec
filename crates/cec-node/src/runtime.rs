@@ -329,6 +329,9 @@ fn load_admitted_genesis(
                 .get("schema_version")
                 .and_then(|value| value.as_str())
             {
+                Some("cec-dpos-s05-p9-local-network-authorization-v1") => {
+                    ApplicationGenesis::load_dpos_p9_local
+                }
                 Some("cec-dpos-s05-p7-local-network-authorization-v1") => {
                     ApplicationGenesis::load_dpos_p7_local
                 }
@@ -392,7 +395,14 @@ fn assemble_application(
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
 ) -> Result<CecApplication> {
-    if genesis.ledger().descriptor().dpos_commission_share() {
+    if genesis.ledger().descriptor().dpos_reserve_capture() {
+        CecApplication::new_dpos_p9(
+            writer,
+            genesis,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+        )
+    } else if genesis.ledger().descriptor().dpos_commission_share() {
         CecApplication::new_dpos_p7(
             writer,
             genesis,

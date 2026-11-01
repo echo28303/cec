@@ -113,8 +113,10 @@ impl NetworkDescriptor {
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
         let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
         let commission_share = v["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
+        let reserve_capture = v["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let native_financial = owner_transfer
             || commission_share
+            || reserve_capture
             || v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
         let dpos = core_commission
             || core_handover
@@ -178,6 +180,8 @@ impl NetworkDescriptor {
                         crate::staking::financial_handover_core_profile()
                     } else if core_commission {
                         crate::staking::commission_core_profile()
+                    } else if reserve_capture {
+                        cec_core::pndr_s28_capacity::DposP9Local::identity()
                     } else if commission_share {
                         cec_core::pndr_s28_capacity::DposP7Local::identity()
                     } else if owner_transfer {
@@ -332,7 +336,7 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
-        if core_commission || core_handover || core_reserve {
+        if core_commission || core_handover || core_reserve || reserve_capture {
             // Reserve both terminal credits for EVERY configured candidate,
             // plus one frozen-result realization per pool in P8. The upper
             // bound includes the 64KiB proof, bounded owner statement, envelope,
@@ -341,7 +345,11 @@ impl NetworkDescriptor {
                 .partition()
                 .pools()
                 .len()
-                .checked_mul(if core_reserve { 3 } else { 2 })
+                .checked_mul(if core_reserve || reserve_capture {
+                    3
+                } else {
+                    2
+                })
                 .ok_or(LedgerError::Arithmetic)?;
             let signatures = members
                 .len()
@@ -419,6 +427,9 @@ impl NetworkDescriptor {
             c.local_profile == cec_core::pndr_s28_capacity::DposP7Local::identity()
         })
     }
+    pub fn dpos_reserve_capture(&self) -> bool {
+        self.staking.is_some_and(|c| c.native_reserve_capture())
+    }
     /// Enforced at every raw/cached verifier and evaluator entry point.
     pub(crate) fn check_payment_kind(
         &self,
@@ -451,14 +462,23 @@ impl NetworkDescriptor {
         if self.dpos_native_financial() {
             let allowed = match &candidate.body.kind {
                 cec_nam::operation::Kind::Transfer => {
-                    !self.dpos_commission_share() && !candidate.body.nullifiers.is_empty()
+                    !self.dpos_commission_share()
+                        && !self.dpos_reserve_capture()
+                        && !candidate.body.nullifiers.is_empty()
                 }
                 cec_nam::operation::Kind::DposClaim { statement }
                     if !self.dpos_owner_transfer() =>
                 {
                     let claim = cec_nam::dpos::Statement::decode(statement)
                         .map_err(LedgerError::Staking)?;
-                    if self.dpos_commission_share() {
+                    if self.dpos_reserve_capture() {
+                        matches!(
+                            claim.action,
+                            cec_nam::dpos::Action::CaptureReserve
+                                | cec_nam::dpos::Action::RealizeReserve
+                        ) && candidate.body.fee == 0
+                            && claim.payout_atoms == 0
+                    } else if self.dpos_commission_share() {
                         claim.action == cec_nam::dpos::Action::Adopt
                             && claim.commission_selection.is_some()
                             && candidate.body.fee == 0

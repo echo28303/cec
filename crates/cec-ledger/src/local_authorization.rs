@@ -100,6 +100,23 @@ impl Ledger {
         Ok(())
     }
 
+    /// Exact P9 capture/realization owner-network authority; earlier permits cannot open it.
+    pub fn authorize_dpos_p9_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
+        if !self.descriptor().dpos_reserve_capture() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Separate owner-bound I5 local authority. An ordinary NAM permit cannot enter here.
     pub fn authorize_dpos_i5_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
         if self.descriptor().staking_config().map(|c| c.local_profile)
@@ -168,7 +185,10 @@ impl LocalPndrAuthorization {
         if descriptor.dpos_native_financial() {
             fields.push("native_artifacts");
         }
-        if descriptor.dpos_owner_transfer() || descriptor.dpos_commission_share() {
+        if descriptor.dpos_owner_transfer()
+            || descriptor.dpos_commission_share()
+            || descriptor.dpos_reserve_capture()
+        {
             fields.push("pndr_binding");
         }
         let m = cj::exact_fields(&manifest, &fields)?;
@@ -198,8 +218,16 @@ impl LocalPndrAuthorization {
             cec_core::pndr_p7_binding::verify(&m["pndr_binding"])
                 .map_err(|_| LedgerError::Descriptor)?;
         }
+        if descriptor.dpos_reserve_capture() {
+            cec_core::pndr_p9_binding::verify(&m["pndr_binding"])
+                .map_err(|_| LedgerError::Descriptor)?;
+        }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.dpos_commission_share() {
+        let correct_schema = if descriptor.dpos_reserve_capture() {
+            m["schema_version"] == "cec-dpos-s05-p9-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::DposP9Local::identity()
+        } else if descriptor.dpos_commission_share() {
             m["schema_version"] == "cec-dpos-s05-p7-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::DposP7Local::identity()

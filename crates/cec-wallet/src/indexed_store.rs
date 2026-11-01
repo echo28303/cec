@@ -6781,6 +6781,82 @@ pub(crate) struct RuntimeExportCensus {
 }
 #[cfg(test)]
 impl FrozenExport {
+    /// Exercise the unchanged publication audit on a real frozen selection,
+    /// then read every archive dependency and the complete expected private
+    /// records. The malformed copies below are disposable encrypted DATA;
+    /// neither their head label nor this helper grants publication authority.
+    #[cfg(all(feature = "pndr-recovery-candidate", feature = "pndr-send-candidate"))]
+    pub(crate) fn dpos_fixture_publication_audit(
+        self,
+        context: &JointContext,
+        wallet: Hash,
+        expected: &[(Vec<u8>, serde_json::Value)],
+        missing_candidate: &[u8],
+    ) -> Result<()> {
+        let mut reader = crate::wallet_store::WalletStore::audit_publication_candidate(
+            self.reader,
+            context,
+            wallet,
+        )?;
+        let closure = reader.count_export(ArchiveExportLimits {
+            max_archive_bytes: 64 * 1024 * 1024,
+            max_seen_files: 8192,
+        })?;
+        if closure.archive_bytes == 0 || closure.seen_files == 0 {
+            return Err(WalletError::Artifact);
+        }
+        for (key, value) in expected {
+            let raw = reader.read(key)?.ok_or(WalletError::Artifact)?;
+            let actual: serde_json::Value =
+                serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+            if actual != serde_json::json!({"schema":crate::wallet_store::DOMAIN,"data":value}) {
+                return Err(WalletError::Artifact);
+            }
+        }
+        if !reader
+            .prefix(b"p/dpos-claim/", None, 1, MAX_PAGE_BYTES)?
+            .rows
+            .is_empty()
+        {
+            return Err(WalletError::Artifact);
+        }
+        let page = reader.page(None, FANOUT)?;
+        if page.next.is_some() || !page.rows.iter().any(|(key, _)| key == missing_candidate) {
+            return Err(WalletError::Limit);
+        }
+        let rows = page
+            .rows
+            .iter()
+            .map(|(key, value)| (key.clone(), value.to_vec()))
+            .collect::<Vec<_>>();
+        let metadata = reader.metadata()?.to_vec();
+        // First establish that copying these exact current rows preserves the
+        // complete owning audit; only then remove the real candidate dependency.
+        let (intact_dir, intact) = tests::workflow_audit_snapshot(
+            metadata.clone(),
+            wallet,
+            context_digest(context)?,
+            rows.clone(),
+        );
+        let intact =
+            crate::wallet_store::WalletStore::audit_publication_candidate(intact, context, wallet)?;
+        drop(intact);
+        fs::remove_dir_all(intact_dir).map_err(|_| WalletError::Io)?;
+        let sparse = rows
+            .into_iter()
+            .filter(|(key, _)| key != missing_candidate)
+            .collect();
+        let (sparse_dir, sparse) =
+            tests::workflow_audit_snapshot(metadata, wallet, context_digest(context)?, sparse);
+        let refused =
+            crate::wallet_store::WalletStore::audit_publication_candidate(sparse, context, wallet)
+                .is_err();
+        fs::remove_dir_all(sparse_dir).map_err(|_| WalletError::Io)?;
+        if !refused {
+            return Err(WalletError::Artifact);
+        }
+        Ok(())
+    }
     pub(crate) fn runtime_fixture_stream_hook(&mut self, hook: RuntimeExportHook) {
         self.reader.fixture_export_hook = Some(hook);
     }

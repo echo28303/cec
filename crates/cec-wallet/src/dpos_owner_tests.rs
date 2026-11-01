@@ -118,3 +118,310 @@ fn retained_commission_selection_and_opening_roundtrip_together() {
     changed.statement = cec_api::encode(&statement.encode().unwrap());
     assert!(changed.witness(secret).is_err());
 }
+
+#[test]
+fn reserve_commands_take_only_pool_or_finalized_result() {
+    use crate::dpos_owner::Command;
+    for command in [
+        serde_json::json!({"op":"capture_reserve","pool":"00"}),
+        serde_json::json!({"op":"realize_reserve","result":"00"}),
+    ] {
+        assert!(serde_json::from_value::<Command>(command.clone()).is_ok());
+        for field in [
+            "amount",
+            "units",
+            "owner",
+            "opening",
+            "predecessor",
+            "height",
+            "candidate",
+            "protected",
+            "ready",
+        ] {
+            let mut extra = command.clone();
+            extra[field] = serde_json::json!(1);
+            assert!(serde_json::from_value::<Command>(extra).is_err(), "{field}");
+        }
+    }
+}
+
+/// Fresh disposable encrypted owner, real proofs and ordinary guarded private
+/// commits. Result economics are synthetic component DATA; this is deliberately
+/// neither a native capture nor provider/two-copy qualification. Public genesis
+/// and executable bytes are the only reused inputs; no retained private store,
+/// signer, kit, wallet or provider is opened.
+#[test]
+#[ignore = "P9 genuine wallet plans, pending-result durable interruption/reentry; primary supplies public genesis/helper"]
+fn genuine_reserve_wallet_pending_result_reentry_and_exact_realization() {
+    use crate::{
+        indexed_store::Failpoint,
+        pndr_import_history::{HistoryPaths, create_fresh, reopen},
+        wallet_store::dpos_owner_store::{ResultData, financial_source},
+    };
+    use cec_nam::{
+        dpos::{Action, ReserveSelection},
+        operation::{Body, Candidate, Kind},
+    };
+    use rand_core::RngCore;
+    use std::{fs, path::PathBuf};
+    let native =
+        PathBuf::from(std::env::var_os("CEC_DPOS_P9_COMPONENT_NATIVE").expect("PUBLIC_NATIVE"));
+    let helper =
+        PathBuf::from(std::env::var_os("CEC_DPOS_P9_COMPONENT_HELPER").expect("PUBLIC_HELPER"));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(native.join("manifest.json")).unwrap()).unwrap();
+    let profile = cec_abci::cli::NamProfileFiles::load(&native.join("profile")).unwrap();
+    let genesis = cec_abci::genesis::ApplicationGenesis::load_nam(
+        &helper,
+        &native.join("engine-genesis.json"),
+        cec_api::id(manifest["engine_genesis_sha256"].as_str().unwrap()).unwrap(),
+        cec_api::id(manifest["config_hash_hex"].as_str().unwrap()).unwrap(),
+        profile.artifacts(),
+        profile.trust(),
+    )
+    .unwrap();
+    let root = crate::tests::scratch();
+    let wallet_dir = root.join("wallet");
+    let keyring = root.join("keyring");
+    let blocks = root.join("empty-history");
+    let pages = root.join("public-pages");
+    crate::secret_store::create_private_dir(&blocks).unwrap();
+    crate::secret_store::create_private_dir(&pages).unwrap();
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::OsRng.fill_bytes(seed.as_mut());
+    let secret = crate::nam_spending_secret(&seed).unwrap();
+    let engine = native.join("engine-genesis.json");
+    let paths = HistoryPaths {
+        helper: &helper,
+        engine_genesis: &engine,
+        blocks: &blocks,
+        pages: &pages,
+    };
+    let (mut wallet, view) =
+        create_fresh(&wallet_dir, &keyring, seed, &genesis, &paths, 0).unwrap();
+    let pool = [41; 32];
+    let capture = Witness::reserve_capture(
+        [42; 32],
+        [43; 32],
+        ReserveSelection {
+            pool,
+            predecessor: 0,
+        },
+        secret.field(),
+        genesis.ledger().descriptor().nam_context().identity(),
+        FieldBytes::new(view.root()).unwrap(),
+    )
+    .unwrap();
+    let plan = PlanData::from_witness(&capture, view.root()).unwrap();
+    assert!(plan.outputs.is_empty() && plan.inputs.is_empty() && plan.payout.is_none());
+    assert!(plan.witness(field(1)).is_err());
+    let restored: PlanData = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    assert!(restored.witness(secret).unwrap().statement == capture.statement);
+    let source = financial_source(&capture.statement).unwrap().unwrap();
+    assert_eq!(source, capture.statement.entitlement);
+    wallet.store.dpos_reserve(&plan).unwrap();
+    assert!(wallet.store.dpos_source_locked(&source).unwrap());
+    let mut replacement = capture.statement.clone();
+    replacement.checkpoint = [44; 32];
+    let replacement =
+        Witness::retained(replacement, secret.field(), vec![], vec![], vec![], None).unwrap();
+    let replacement = PlanData::from_witness(&replacement, view.root()).unwrap();
+    assert!(wallet.store.dpos_reserve(&replacement).is_err());
+    let artifacts = Artifacts::shared().unwrap();
+    let evidence = artifacts.prove(&restored.witness(secret).unwrap()).unwrap();
+    assert_eq!(
+        artifacts.verify(&evidence).unwrap().statement().action,
+        Action::CaptureReserve
+    );
+    let native_root = view.root();
+    let make_candidate = |evidence: &cec_nam::dpos::Evidence| Candidate {
+        body: Body {
+            context: genesis.ledger().descriptor().nam_context().clone(),
+            root: FieldBytes::new(native_root).unwrap(),
+            nullifiers: evidence.statement.nullifiers.clone(),
+            outputs: vec![],
+            fee: 0,
+            kind: Kind::DposClaim {
+                statement: evidence.statement.encode().unwrap(),
+            },
+        },
+        proof: evidence.proof.clone(),
+        signature: None,
+    };
+    let candidate = make_candidate(&evidence);
+    let tx = candidate.identity().unwrap();
+    wallet
+        .store
+        .dpos_retain_candidate(&plan, &candidate)
+        .unwrap();
+    let retained_candidate = wallet.store.dpos_candidate(&plan.id).unwrap().unwrap();
+    let head = wallet.store.joint_head().unwrap();
+    let publication_context = head.expected_context().clone();
+    let publication_wallet = head.wallet_identity().unwrap();
+    let retained_key = |prefix: &[u8], id: &[u8; 32]| [prefix, id.as_slice()].concat();
+    let candidate_key = retained_key(b"p/dpos-candidate/", &plan.id);
+    let source_key =
+        crate::indexed_store::CurrentIndexKey::new(&retained_key(b"dpos-adopt/", &source)).unwrap();
+    wallet
+        .store
+        .prepare_export()
+        .unwrap()
+        .dpos_fixture_publication_audit(
+            &publication_context,
+            publication_wallet,
+            &[
+                (
+                    retained_key(b"p/dpos-plan/", &plan.id),
+                    serde_json::to_value(&plan).unwrap(),
+                ),
+                (
+                    candidate_key.clone(),
+                    serde_json::to_value(&retained_candidate).unwrap(),
+                ),
+                (
+                    source_key.as_bytes().to_vec(),
+                    serde_json::to_value(plan.id).unwrap(),
+                ),
+            ],
+            &candidate_key,
+        )
+        .unwrap();
+    let result = cec_ledger::staking::ReserveResult {
+        identity: [45; 32],
+        source,
+        statement: cec_nam::digest(
+            b"CEC/DPoS/reserve-owner-request/v1",
+            &[&capture.statement.encode().unwrap()],
+        ),
+        pool,
+        predecessor: 0,
+        applied_height: 1,
+        applied_seconds: 100,
+        applied_nanos: 0,
+        block: [46; 32],
+        origin: [47; 32],
+        origin_height: 1,
+        amount: Units::new(17).unwrap(),
+        realized_height: None,
+    };
+    let pending = ResultData::authenticated(&plan, tx, (1, 0), &result).unwrap();
+    wallet.store.fail_once(Failpoint::HeadDurable);
+    assert!(
+        wallet
+            .store
+            .dpos_confirm_rows(&plan, tx, (1, 0), None, Some(&pending))
+            .is_err()
+    );
+    drop(view);
+    drop(wallet);
+    let (mut wallet, view) = reopen(&wallet_dir, &keyring, &genesis, &pages).unwrap();
+    let generation = wallet.store.generation();
+    assert_eq!(
+        wallet.store.dpos_result(&result.identity).unwrap().amount,
+        17
+    );
+    assert!(wallet.store.dpos_source_locked(&source).unwrap());
+    assert!(wallet.store.dpos_candidate(&plan.id).unwrap().unwrap() == retained_candidate);
+    assert!(wallet.store.dpos_claims().unwrap().is_empty());
+    wallet.store.audit_dpos_owner().unwrap();
+    wallet
+        .store
+        .dpos_confirm_rows(&plan, tx, (1, 0), None, Some(&pending))
+        .unwrap();
+    assert_eq!(wallet.store.generation(), generation);
+    for field in ["amount", "pool", "nam_context", "identity", "origin"] {
+        let mut tampered = serde_json::to_value(&pending).unwrap();
+        if field == "amount" {
+            tampered[field] = serde_json::json!(18);
+        } else {
+            tampered[field] = serde_json::json!([48u8; 32].to_vec());
+        }
+        let tampered: ResultData = serde_json::from_value(tampered).unwrap();
+        assert!(!tampered.matches(&result) || tampered.nam_context != pending.nam_context);
+        assert!(
+            wallet
+                .store
+                .dpos_confirm_rows(&plan, tx, (1, 0), None, Some(&tampered))
+                .is_err()
+        );
+    }
+    let realization = Witness::reserve_realization(
+        capture.statement.binding,
+        [49; 32],
+        result.identity,
+        secret.field(),
+        result.metadata().unwrap(),
+        capture.statement.nam_context,
+        FieldBytes::new(view.root()).unwrap(),
+    )
+    .unwrap();
+    let realization_plan = PlanData::from_witness(&realization, view.root()).unwrap();
+    wallet.store.dpos_reserve(&realization_plan).unwrap();
+    let restored: PlanData =
+        serde_json::from_slice(&serde_json::to_vec(&realization_plan).unwrap()).unwrap();
+    let realization_evidence = artifacts.prove(&restored.witness(secret).unwrap()).unwrap();
+    assert_eq!(
+        artifacts
+            .verify(&realization_evidence)
+            .unwrap()
+            .statement()
+            .action,
+        Action::RealizeReserve
+    );
+    let mut substituted = realization_evidence.clone();
+    substituted.statement.outputs[0].1.units = Units::new(18).unwrap();
+    assert!(artifacts.verify(&substituted).is_err());
+    let alternative = Witness::reserve_realization(
+        capture.statement.binding,
+        [49; 32],
+        result.identity,
+        secret.field(),
+        result.metadata().unwrap(),
+        capture.statement.nam_context,
+        FieldBytes::new(view.root()).unwrap(),
+    )
+    .unwrap();
+    let alternative = PlanData::from_witness(&alternative, view.root()).unwrap();
+    assert!(wallet.store.dpos_reserve(&alternative).is_err());
+    let candidate = make_candidate(&realization_evidence);
+    let tx = candidate.identity().unwrap();
+    wallet
+        .store
+        .dpos_retain_candidate(&realization_plan, &candidate)
+        .unwrap();
+    wallet
+        .store
+        .dpos_confirm_rows(&realization_plan, tx, (2, 0), None, None)
+        .unwrap();
+    wallet.store.audit_dpos_owner().unwrap();
+    let generation = wallet.store.generation();
+    wallet
+        .store
+        .dpos_confirm_rows(&realization_plan, tx, (2, 0), None, None)
+        .unwrap();
+    assert_eq!(wallet.store.generation(), generation);
+    let claims = wallet.store.dpos_claims().unwrap();
+    assert_eq!(claims.len(), 1);
+    let claim = claims[0].opening().unwrap();
+    assert_eq!(claim.metadata.class, Class::BondedReserve);
+    assert_eq!(claim.metadata.units, result.amount);
+    assert_eq!(claim.origin(), result.identity);
+    drop(view);
+    drop(wallet);
+    let (mut wallet, _) = reopen(&wallet_dir, &keyring, &genesis, &pages).unwrap();
+    wallet.store.audit_dpos_owner().unwrap();
+    assert_eq!(wallet.store.generation(), generation);
+    assert_eq!(wallet.store.dpos_claims().unwrap().len(), 1);
+    assert!(
+        wallet
+            .store
+            .dpos_result(&result.identity)
+            .unwrap()
+            .matches(&result)
+    );
+    drop(wallet);
+    fs::remove_dir_all(root).unwrap();
+    eprintln!(
+        "P9 wallet component PASS: 2 genuine proofs; synthetic result17; actual no-output snapshot publication audit/full archive dependency walk; missing candidate refuses; pending HeadDurable reentry; exact source/candidate/protection generation; one nonspendable claim; disposable tamper refusals; native/provider qualification NOT_RUN"
+    );
+}
