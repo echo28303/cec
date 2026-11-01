@@ -541,6 +541,79 @@ fn worker(pin: &ArchiveWorkerPin) -> WorkerPin {
     }
 }
 
+/// Retrieve only fresh public suffix DATA for an already restored P10 owner.
+/// The caller supplies its actual reopened replay height, never a controller
+/// cache or current root. Original kit trust selects the endpoint and verifier;
+/// the ordinary maintained replay/protection path still authenticates every
+/// downloaded block before it can change wallet state or authorize a command.
+pub(crate) fn p10_refresh_restored_history(
+    destination: &Path,
+    after_height: u64,
+    deadline: Instant,
+) -> Result<u64> {
+    if destination != Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT)
+        || Instant::now() >= deadline
+    {
+        return Err(WalletError::Network);
+    }
+    crate::pndr_owner_setup::private_directory(destination)?;
+    let keyring = destination.join("restored/keyring");
+    match fs::symlink_metadata(keyring.join(crate::pndr_owner_runtime::RESTORE_INCOMPLETE_MARKER)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err(WalletError::RecoveryGuarded),
+    }
+    if read(&destination.join("restore-complete"), 64)?.as_slice() != b"CEC-S26-RESTORED-REOPENED\n"
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let inputs = destination.join("original-inputs");
+    let original: [u8; 160] = read(&inputs.join("original"), 160)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
+    let trust = P10HistorySourceV1::decode(
+        &read(&inputs.join("history-trust"), MAX_HISTORY_SOURCE_BYTES)?,
+        &original,
+    )?;
+    let authorization = trust.history.authorization()?;
+    let permit = cec_core::cj::parse(&authorization, MAX_HISTORY_SOURCE_BYTES)
+        .map_err(|_| WalletError::Artifact)?;
+    if cec_core::pndr_p10_binding::restored_owner_root(&permit["pndr_binding"])
+        .map_err(|_| WalletError::Network)?
+        != destination
+    {
+        return Err(WalletError::Network);
+    }
+    let engine = read(&destination.join("engine-genesis.json"), 32 * 1024 * 1024)?;
+    if <[u8; 32]>::from(Sha256::digest(engine.as_slice()))
+        != original_pin(&trust.history.source.engine_genesis_sha256_hex)?
+    {
+        return Err(WalletError::Network);
+    }
+    let _helper = PinnedArchiveWorker::pin(
+        &trust.history_helper_path,
+        original_pin(&trust.history_helper_sha256_hex)?,
+    )?;
+    let cache = destination.join("history-cache");
+    crate::pndr_owner_setup::private_directory(&cache)?;
+    // download_snapshot retains every existing source file byte-for-byte; a
+    // changed or incomplete cached pair is checked by its maintained refusal
+    // rules. It never replaces the archive's original prefix with RPC bytes.
+    let config = HistoryConfig {
+        address: trust.history.source.address,
+        private_network: None,
+        cache,
+        request_timeout: Duration::from_secs(30),
+    };
+    runtime_history::download_snapshot(
+        &config,
+        after_height,
+        Arc::new(AtomicBool::new(false)),
+        deadline,
+    )
+    .map_err(|_| WalletError::NotSynchronized)
+}
+
 fn retain_recovered_history(pages: &Path, cache: &Path) -> Result<()> {
     let name = pages
         .file_name()

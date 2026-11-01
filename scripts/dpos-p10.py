@@ -351,6 +351,7 @@ def execute(args, lab, before, store, build, workers):
         reopened = journey.phase('reopen')
         need(len(reopened['claims']) == 1 and reopened['claims'] == confirmed['claims'], 'RESTORED_SUCCESSOR_REOPEN')
         f, _ = journey.prefix(all_nodes=True)
+        owner = journey.phase('status', height=f)
         journey.ready()
         final_financial = {n['operator_id']: journey.control(n, 'status') for n in journey.nodes}
         need(all(s['financial_ready'] and s['effective_authority_hex'] == s['financial_authority_hex']
@@ -359,7 +360,6 @@ def execute(args, lab, before, store, build, workers):
         journey.native_live = False
         terminal = {n['operator_id']: run.native_preflight(n) for n in run.manifest['validators']}
         save(ROOT / 'terminal-stopped-signers.json', terminal)
-        owner = journey.phase('status', height=f)
         replays = [journey.call('final-replay-' + n['operator_id'],
                    [run.binary('generator'), '__replay', run.path, journey.working / n['operator_id'], f],
                    BUDGETS['replay_seconds']) for n in journey.nodes]

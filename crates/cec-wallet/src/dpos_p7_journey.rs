@@ -680,6 +680,7 @@ impl Journey {
         terminal_retry: bool,
         restored: bool,
     ) -> Check<Value> {
+        let deadline = Instant::now() + Duration::from_secs(1800);
         let config = if restored {
             self.restored_config(input)?
         } else {
@@ -703,14 +704,33 @@ impl Journey {
             crate::dpos_i5_native::open_with_services(&path),
             "P7_OPEN_PUBLISHED",
         )?;
+        let opened_height = owner.view.height();
         let target = input.height.max(owner.view.height());
+        if restored {
+            let maximum_height = cec_core::pndr_s28_capacity::DposI5Local::MAX_NATIVE_HEIGHT;
+            need(
+                opened_height > 0 && opened_height <= maximum_height,
+                "P10_OPENED_HISTORY_BOUND",
+            )?;
+            // The restored prefix is its own authenticated original transcript.
+            // Fetch newer DATA independently from the endpoint in the imported
+            // original kit, using the actual reopened selection as the cursor.
+            // The controller's cache and requested height appoint no authority.
+            let observed_tip = ck(
+                crate::pndr_owner_restore::p10_refresh_restored_history(
+                    &config_root,
+                    opened_height,
+                    deadline,
+                ),
+                "P10_ORIGINAL_SERVICE_HISTORY_SUFFIX",
+            )?;
+            need(
+                observed_tip >= target && observed_tip <= maximum_height,
+                "P10_DISCOVERED_HISTORY_BOUND",
+            )?;
+        }
         ck(
-            services.advance_history(
-                &mut owner.wallet,
-                &mut owner.view,
-                target,
-                Instant::now() + Duration::from_secs(1800),
-            ),
+            services.advance_history(&mut owner.wallet, &mut owner.view, target, deadline),
             "P7_AUTHENTICATED_HISTORY",
         )?;
         let result = if let Some(value) = &input.command {
