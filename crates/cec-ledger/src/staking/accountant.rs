@@ -150,7 +150,10 @@ impl State {
     }
     fn check_at(&self, s: &Statement, checkpoint: Id) -> Result<()> {
         if self.config.reward_only()
+            || (self.config.native_commission_shares()
+                && (s.action != Action::Adopt || s.commission_selection.is_none()))
             || (self.config.native_financial()
+                && !self.config.native_commission_shares()
                 && !matches!(s.action, Action::Adopt | Action::RequestExit))
         {
             return Err(Reject::Authorization);
@@ -158,7 +161,10 @@ impl State {
         s.encode()?;
         // P5 adopts only authenticated original genesis entitlements. The normal
         // commission-credit fallback is outside its prospective action permit.
-        if self.config.native_financial() && s.action == Action::Adopt {
+        if self.config.native_financial()
+            && !self.config.native_commission_shares()
+            && s.action == Action::Adopt
+        {
             self.entitlement(s.entitlement)?;
         }
         if s.nam_context != self.genesis.context().identity()
@@ -184,12 +190,14 @@ impl State {
             let (owner, metadata) = if s.action == Action::Adopt
                 && let Ok(e) = self.entitlement(s.entitlement)
             {
+                if s.commission_selection.is_some() {
+                    return Err(Reject::Authorization);
+                }
                 (e.owner, self.initial_metadata(s.entitlement)?)
             } else {
                 (
                     self.financial_owner(outputs[0].pool)?,
-                    self.pending_credit(outputs[0].pool, s.entitlement)?
-                        .metadata,
+                    self.statement_credit(s)?.metadata,
                 )
             };
             if owner != s.genesis_owner || outputs != vec![metadata] {
@@ -245,7 +253,7 @@ impl State {
             if self.entitlement(s.entitlement).is_ok() {
                 8
             } else {
-                self.commission_claim_budget(s.outputs[0].1.pool, s.entitlement)?
+                self.commission_claim_budget(&self.statement_credit(s)?)
             }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
@@ -294,7 +302,7 @@ impl State {
             if self.entitlement(s.entitlement).is_ok() {
                 8
             } else {
-                self.commission_claim_budget(s.outputs[0].1.pool, s.entitlement)?
+                self.commission_claim_budget(&self.statement_credit(s)?)
             }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
@@ -308,11 +316,7 @@ impl State {
         next.commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
         if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_err() {
-                next.materialize_credit(
-                    s.outputs[0].1.pool,
-                    s.entitlement,
-                    s.action == Action::AdoptCommission,
-                )?;
+                next.materialize_credit(self.statement_credit(s)?)?;
             }
             next.consumed.insert(s.entitlement);
         } else {

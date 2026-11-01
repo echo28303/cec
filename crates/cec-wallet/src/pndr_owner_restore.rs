@@ -1967,7 +1967,7 @@ impl CurrentHistorySourceV2 {
         if self.schema != CURRENT_HISTORY_SOURCE_SCHEMA
             || !matches!(
                 self.profile.as_str(),
-                "dpos-i5-local-v1" | "dpos-p6-local-v1"
+                "dpos-i5-local-v1" | "dpos-p6-local-v1" | "dpos-p7-local-v1"
             )
             || self.source.schema != HISTORY_SOURCE_SCHEMA
             || !self.source.address.ip().is_loopback()
@@ -1984,7 +1984,10 @@ impl CurrentHistorySourceV2 {
         let permit = cec_core::cj::parse(&authorization, MAX_HISTORY_SOURCE_BYTES)
             .map_err(|_| WalletError::Artifact)?;
         let p6 = self.profile == "dpos-p6-local-v1";
-        let expected_schema = if p6 {
+        let p7 = self.profile == "dpos-p7-local-v1";
+        let expected_schema = if p7 {
+            "cec-dpos-s05-p7-local-network-authorization-v1"
+        } else if p6 {
             "cec-dpos-s05-p6-local-network-authorization-v1"
         } else {
             "cec-dpos-i5-local-network-authorization-v1"
@@ -1992,11 +1995,14 @@ impl CurrentHistorySourceV2 {
         if permit["schema_version"] != expected_schema
             || permit["nodes"]
                 .as_array()
-                .is_none_or(|nodes| nodes.len() != if p6 { 4 } else { 1 })
+                .is_none_or(|nodes| nodes.len() != if p6 || p7 { 4 } else { 1 })
         {
             return Err(WalletError::Network);
         }
-        if p6 {
+        if p7 {
+            cec_core::pndr_p7_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+        } else if p6 {
             cec_core::pndr_p6_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
         }

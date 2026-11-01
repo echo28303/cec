@@ -17,18 +17,51 @@ pub const RUN_ROOT: &str =
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    Adopt { entitlement: String },
-    Split { claim: String, units: u64 },
-    Request { claim: String, units: u64 },
-    Realize { claim: String },
-    Close { claim: String },
-    Redeem { claim: String },
-    Merge { left: String, right: String },
-    Prove { plan: String },
-    Check { plan: String },
-    Submit { plan: String },
-    Confirm { plan: String },
-    Sync { height: u64 },
+    Adopt {
+        entitlement: String,
+    },
+    /// Only the requested cutoff is supplied. The verified owner history owns
+    /// its financial key, pool, cursor, exact earned units and origin binding.
+    Commission {
+        pool: String,
+        through_height: u64,
+    },
+    Split {
+        claim: String,
+        units: u64,
+    },
+    Request {
+        claim: String,
+        units: u64,
+    },
+    Realize {
+        claim: String,
+    },
+    Close {
+        claim: String,
+    },
+    Redeem {
+        claim: String,
+    },
+    Merge {
+        left: String,
+        right: String,
+    },
+    Prove {
+        plan: String,
+    },
+    Check {
+        plan: String,
+    },
+    Submit {
+        plan: String,
+    },
+    Confirm {
+        plan: String,
+    },
+    Sync {
+        height: u64,
+    },
     Status,
 }
 #[derive(Serialize)]
@@ -38,6 +71,15 @@ pub struct PlanSummary {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     pub payout_atoms: u64,
+    pub commission_selection: Option<CommissionSummary>,
+}
+#[derive(Serialize)]
+pub struct CommissionSummary {
+    pub pool: String,
+    pub predecessor: u64,
+    pub through_height: u64,
+    pub units: u64,
+    pub quote: String,
 }
 fn id(value: &str) -> Result<Id> {
     cec_api::id(value).map_err(|_| WalletError::Artifact)
@@ -61,6 +103,13 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
             .map(|(c, _)| hex::encode(c.bytes()))
             .collect(),
         payout_atoms: s.payout_atoms,
+        commission_selection: s.commission_selection.map(|selection| CommissionSummary {
+            pool: hex::encode(s.outputs[0].1.pool),
+            predecessor: selection.predecessor,
+            through_height: selection.through_height,
+            units: s.outputs[0].1.units.get(),
+            quote: hex::encode(s.entitlement),
+        }),
     })
 }
 fn check_admitted_history(
@@ -74,8 +123,10 @@ fn check_admitted_history(
     // genesis can authorize this owner; the replay must bind that same context.
     let admitted = genesis.ledger().descriptor();
     let raw: Value = serde_json::from_slice(admitted.bytes()).map_err(|_| WalletError::Artifact)?;
-    if raw.get("schema_version").and_then(Value::as_str) != Some("cec-network-dpos-i5-local-v1")
-        || !admitted.dpos_enabled()
+    if !matches!(
+        raw.get("schema_version").and_then(Value::as_str),
+        Some("cec-network-dpos-i5-local-v1" | "cec-network-dpos-s05-p7-local-v1")
+    ) || !admitted.dpos_enabled()
         || !admitted.network_admission_allowed()
         || replayed.bytes() != admitted.bytes()
         || context != genesis.ledger().context()
@@ -87,9 +138,28 @@ fn check_admitted_history(
 }
 impl CurrentWallet {
     fn dpos_gate(&mut self) -> Result<()> {
-        let root = std::path::Path::new(RUN_ROOT)
-            .canonicalize()
-            .map_err(|_| WalletError::Network)?;
+        let descriptor = self.genesis.ledger().descriptor();
+        let raw: Value =
+            serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Artifact)?;
+        let root = if raw["schema_version"] == "cec-network-dpos-s05-p7-local-v1" {
+            let permit = descriptor
+                .local_pndr_authorization()
+                .ok_or(WalletError::Network)?;
+            let binding = cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+            let owner = binding.owners.first().ok_or(WalletError::Network)?;
+            if owner.owner_key != self.wallet.nam_owner()?.bytes() {
+                return Err(WalletError::Network);
+            }
+            owner
+                .owner_root
+                .canonicalize()
+                .map_err(|_| WalletError::Network)?
+        } else {
+            std::path::Path::new(RUN_ROOT)
+                .canonicalize()
+                .map_err(|_| WalletError::Network)?
+        };
         let wallet = self
             .config
             .wallet_dir
@@ -118,6 +188,20 @@ impl CurrentWallet {
     }
     pub fn dpos_command(&mut self, command: Command) -> Result<Value> {
         self.dpos_gate()?;
+        if self.genesis.ledger().descriptor().dpos_commission_share()
+            && !matches!(
+                &command,
+                Command::Commission { .. }
+                    | Command::Status
+                    | Command::Sync { .. }
+                    | Command::Prove { .. }
+                    | Command::Check { .. }
+                    | Command::Submit { .. }
+                    | Command::Confirm { .. }
+            )
+        {
+            return Err(WalletError::Network);
+        }
         match command {
             Command::Status => self.dpos_status(),
             Command::Sync { height } => {
@@ -166,8 +250,14 @@ impl CurrentWallet {
             }
             Command::Check { plan } => {
                 let (tx, bytes) = self.dpos_checked_candidate(id(&plan)?)?;
+                let candidate = Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
+                let Kind::DposClaim { statement } = &candidate.body.kind else {
+                    return Err(WalletError::Artifact);
+                };
                 Ok(json!({"plan":plan,"transaction":hex::encode(tx),
                     "candidate_sha256":hex::encode(Sha256::digest(&bytes)),
+                    "proof_sha256":hex::encode(Sha256::digest(&candidate.proof)),
+                    "statement_sha256":hex::encode(Sha256::digest(statement)),
                     "height":self.view.height(),"eligible":true}))
             }
             Command::Submit { plan } => self.dpos_submit(id(&plan)?),
@@ -178,11 +268,22 @@ impl CurrentWallet {
     }
     fn dpos_status(&mut self) -> Result<Value> {
         let secret = self.wallet.nam_secret()?;
+        let state = self
+            .view
+            .staking()
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::Network)?;
         let mut claims = Vec::new();
         for row in self.wallet.store.dpos_claims()? {
             let c = row.opening()?;
             let cm = checked(c.commitment(row.binding, row.profile))?;
             let nf = checked(c.nullifier(row.binding, row.profile, secret.field()))?;
+            if row.binding != state.binding()
+                || row.profile != dpos::Artifacts::profile()
+                || !state.commitments().contains(&cm)
+            {
+                return Err(WalletError::History);
+            }
             claims.push(json!({"claim":hex::encode(cm.bytes()),"class":c.metadata.class as u8,"units":c.metadata.units.get(),"locked":self.wallet.store.dpos_claim_locked(&nf.bytes())?}));
         }
         let mut plans = Vec::new();
@@ -203,6 +304,32 @@ impl CurrentWallet {
         let secret = self.wallet.nam_secret()?;
         let context = self.view.network_descriptor().nam_context().identity();
         let witness = match command {
+            Command::Commission {
+                pool,
+                through_height,
+            } => {
+                if !self.genesis.ledger().descriptor().dpos_commission_share() {
+                    return Err(WalletError::Network);
+                }
+                let pool = id(&pool)?;
+                if checked(state.financial_owner(pool))? != self.wallet.nam_owner()? {
+                    return Err(WalletError::Network);
+                }
+                let credit = checked(state.commission_credit_through(pool, through_height))?;
+                let selection = credit.selection();
+                checked(
+                    checked(Witness::adoption(
+                        state.binding(),
+                        state.checkpoint(),
+                        credit.identity,
+                        secret.field(),
+                        credit.metadata,
+                        context,
+                        FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
+                    ))?
+                    .with_commission_selection(selection),
+                )?
+            }
             Command::Adopt { entitlement } => {
                 let entitlement = id(&entitlement)?;
                 checked(Witness::adoption(
@@ -418,10 +545,8 @@ impl CurrentWallet {
         .map_err(|_| WalletError::History)?
         .into_result()
         .map_err(|_| WalletError::History)?;
-        Ok(
-            json!({"plan":hex::encode(id),"transaction":hex::encode(tx),
-                "candidate_sha256":hex::encode(Sha256::digest(&bytes)),"submission":response}),
-        )
+        Ok(json!({"plan":hex::encode(id),"transaction":hex::encode(tx),
+                "candidate_sha256":hex::encode(Sha256::digest(&bytes)),"submission":response}))
     }
     fn dpos_confirm(&mut self, id: Id) -> Result<Value> {
         let plan = self.wallet.store.dpos_plan(&id)?;

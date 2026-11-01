@@ -5,6 +5,10 @@ use crate::pndr_s28_capacity::{DposI5Local, S28Local as L};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+// This source is included by standalone provider crates without core bindings.
+const P7_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
+
 type Id = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -698,7 +702,10 @@ pub fn verify_local_endpoint_files(endpoint: &std::path::Path, expected_capacity
     let p6 = root
         .parent()
         .is_some_and(|parent| parent.as_os_str() == p6_root.as_os_str());
-    need((i5 || p6) == (expected_capacity == DposI5Local::identity()))?;
+    let p7 = root.parent().is_some_and(|parent| {
+        parent.as_os_str() == std::path::Path::new(P7_ROOT).as_os_str()
+    });
+    need((i5 || p6 || p7) == (expected_capacity == DposI5Local::identity()))?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
     let mut current = R::new(&enrollment);
     current.tag(b"PNDRS17EN\x01")?;
@@ -709,6 +716,12 @@ pub fn verify_local_endpoint_files(endpoint: &std::path::Path, expected_capacity
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    // P7 enrolls one original owner and one endpoint. Its exact permit does not
+    // extend the older three-endpoint layouts to this private run.
+    let p7 = std::path::Path::new(P7_ROOT).join("p");
+    if endpoint.as_os_str() == p7.join("c.sock").as_os_str() {
+        return Ok(p7);
+    }
     for run in ["run-01", "check-b-absent-02", "check-r2-01"] {
         for role in ["q", "r"] {
             let root =
@@ -816,6 +829,30 @@ fn read_endpoint_authority(_: &std::path::Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn p7_endpoint_scope_is_exact_original_p_only() {
+        let run = std::path::Path::new(P7_ROOT);
+        assert_eq!(
+            s28_endpoint_root(&run.join("p/c.sock")).unwrap(),
+            run.join("p")
+        );
+        for tail in [
+            "q/c.sock",
+            "r/c.sock",
+            "p/./c.sock",
+            "p/../p/c.sock",
+            "recovery/p/c.sock",
+            "p/c.sock/extra",
+        ] {
+            assert!(s28_endpoint_root(&run.join(tail)).is_err(), "{tail}");
+        }
+        for run in [
+            run.parent().unwrap().join("run-02"),
+            std::path::PathBuf::from(format!("{}-other", run.display())),
+        ] {
+            assert!(s28_endpoint_root(&run.join("p/c.sock")).is_err());
+        }
+    }
     #[test]
     fn local_pair_profile_requires_the_exact_tag_and_identity() {
         for (identity, version) in [(L::identity(), 3u8), (DposI5Local::identity(), 4)] {

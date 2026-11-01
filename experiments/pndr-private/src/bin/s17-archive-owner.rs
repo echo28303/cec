@@ -22,7 +22,9 @@ const DPOS_I5_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 const DPOS_P6_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01";
-const ROOTS: [&str; 23] = [
+const DPOS_P7_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
+const ROOTS: [&str; 24] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -35,6 +37,7 @@ const ROOTS: [&str; 23] = [
     NAM_S08_SECOND_ROOT,
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
+    DPOS_P7_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -90,6 +93,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         NAM_S08_SECOND_ROOT,
         DPOS_I5_ROOT,
         DPOS_P6_ROOT,
+        DPOS_P7_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -114,7 +118,10 @@ fn selected_s28_intent_profile(plain: &[u8]) -> Result<()> {
 }
 fn selected_local_intent_profile(plain: &[u8], expected: [u8; 32]) -> Result<()> {
     let i5 = expected == pndr_private::s28_capacity::DposI5Local::identity();
-    need(i5 || expected == pndr_private::s28_capacity::S28Local::identity(), Error::Context)?;
+    need(
+        i5 || expected == pndr_private::s28_capacity::S28Local::identity(),
+        Error::Context,
+    )?;
     let tag: &[u8] = if i5 { b"PNDRPUBI\x04" } else { b"PNDRPUBI\x03" };
     need(
         plain.starts_with(tag) && plain.get(9..41) == Some(expected.as_slice()),
@@ -333,7 +340,8 @@ fn run(raw: &[u8]) -> Result<u8> {
     if local {
         need(
             i5 == (original_path.starts_with(DPOS_I5_ROOT)
-                || original_path.starts_with(DPOS_P6_ROOT)),
+                || original_path.starts_with(DPOS_P6_ROOT)
+                || original_path.starts_with(DPOS_P7_ROOT)),
             Error::Context,
         )?;
     }
@@ -777,6 +785,8 @@ mod tests {
             NAM_S08_ROOT,
             NAM_S08_SECOND_ROOT,
             DPOS_I5_ROOT,
+            DPOS_P6_ROOT,
+            DPOS_P7_ROOT,
             S28_THIRD_ROOT,
             S28_FOURTH_ROOT,
             S28_OFFLINE_ROOT,
@@ -788,6 +798,13 @@ mod tests {
         ] {
             assert!(s28_scope(&[&PathBuf::from(root).join("private/input")]).is_ok());
         }
+        assert!(
+            s28_scope(&[
+                &PathBuf::from(DPOS_P7_ROOT).join("private/input"),
+                &PathBuf::from(DPOS_P6_ROOT).join("private/output"),
+            ])
+            .is_err()
+        );
         for root in [
             S28_ROOT,
             S28_SECOND_ROOT,

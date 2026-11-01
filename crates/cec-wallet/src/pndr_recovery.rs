@@ -3139,6 +3139,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     [
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
         cec_core::pndr_p6_binding::RUN_ROOT,
+        cec_core::pndr_p7_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -3162,6 +3163,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
     let run = s28_archive_run(path)?;
     Ok(
         if run == Path::new(cec_core::pndr_p6_binding::RUN_ROOT)
+            || run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -3177,6 +3179,17 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
 #[cfg(feature = "pndr-send-candidate")]
 fn replacement_archive_projection(run: &Path) -> bool {
     run.parent().is_some_and(|parent| parent.ends_with("S30"))
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
+    if run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT) {
+        &["p"]
+    } else if recovering {
+        &["q", "r"]
+    } else {
+        &["p", "q", "r"]
+    }
 }
 
 #[cfg(feature = "pndr-send-candidate")]
@@ -3197,11 +3210,7 @@ fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path:
             Err(_) => return Err(WalletError::Permissions),
         };
     let base = if recovering { &recovery } else { &run };
-    let roles: &[&str] = if recovering {
-        &["q", "r"]
-    } else {
-        &["p", "q", "r"]
-    };
+    let roles = s28_archive_roles(&run, recovering);
     let mut selected = None;
     for role in roles {
         let endpoint = base.join(role);
@@ -3431,6 +3440,35 @@ mod dpos_i5_archive_scope_tests {
             archive_chunk_bytes(Capacity::DposI5LocalV1),
             cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
         );
+    }
+
+    #[test]
+    fn p7_archive_scope_keeps_original_single_endpoint_and_exact_capacity() {
+        let root = Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
+        for child in [
+            "p/archive-work/input",
+            "w/operator/publication-bootstrap/native.archive",
+        ] {
+            assert_eq!(s28_archive_run(&root.join(child)).unwrap(), root);
+            assert_eq!(
+                local_archive_capacity(&root.join(child)).unwrap(),
+                Capacity::DposI5LocalV1
+            );
+        }
+        assert_eq!(s28_archive_roles(root, false), &["p"]);
+        assert!(!replacement_archive_projection(root));
+        for invalid in [
+            root.parent().unwrap().join("run-02/p/archive"),
+            std::path::PathBuf::from(format!("{}-other/p/archive", root.display())),
+            root.join("../run-02/p/archive"),
+        ] {
+            assert!(local_archive_capacity(&invalid).is_err());
+        }
+        assert_eq!(
+            s28_archive_roles(Path::new(cec_core::pndr_p6_binding::RUN_ROOT), false),
+            &["p", "q", "r"]
+        );
+        assert!(archive_reader_tag(Capacity::DposI5LocalV1, ArchiveCodec::S28LocalV1).is_err());
     }
 
     /// One offline diagnostic of capture028's already authenticated archive.

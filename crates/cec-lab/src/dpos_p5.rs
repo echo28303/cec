@@ -34,7 +34,9 @@ pub fn assemble(
         == Path::new(
             "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01",
         );
+    let p7 = root == Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
     if (!p6
+        && !p7
         && root
             != Path::new(
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01",
@@ -56,14 +58,16 @@ pub fn assemble(
     let operation = request["operation"]
         .as_str()
         .ok_or("P5_ASSEMBLY_OPERATION")?;
-    // P6 relays handover data only. Its payments use normal owner submission.
-    if p6 {
-        if !matches!(operation, "manifest" | "completion")
-            || !load_genesis(run)?
-                .ledger()
-                .descriptor()
-                .dpos_owner_transfer()
-        {
+    // P6 and P7 relay handover data only. Its payments use normal owner submission.
+    if p6 || p7 {
+        if !matches!(operation, "manifest" | "completion") || {
+            let genesis = load_genesis(run)?;
+            !(if p7 {
+                genesis.ledger().descriptor().dpos_commission_share()
+            } else {
+                genesis.ledger().descriptor().dpos_owner_transfer()
+            })
+        } {
             return Err("P6_HANDOVER_ASSEMBLY_ONLY".into());
         }
     }
@@ -150,6 +154,6 @@ pub fn assemble(
     };
     write_new(output, &serde_json::to_vec(&result)?)?;
     Ok(
-        json!({"status":if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
+        json!({"status":if p7 { "P7_HANDOVER_DATA_ASSEMBLED" } else if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
     )
 }

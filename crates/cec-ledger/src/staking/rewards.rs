@@ -1,6 +1,9 @@
 //! One pool's finite commission. Sources and activation stay with the common evaluator.
 use super::*;
-use cec_nam::{dpos::Exposure, genesis_partition::COMMISSION_SCALE};
+use cec_nam::{
+    dpos::{CommissionSelection, Exposure},
+    genesis_partition::COMMISSION_SCALE,
+};
 
 /// Separate core-only rules identity. Native I5 enrollment still requires its own identity.
 pub fn commission_core_profile() -> Id {
@@ -52,6 +55,14 @@ pub struct CommissionCredit {
     pub applied_height: u64,
     pub after_reward: bool,
     pub metadata: Metadata,
+}
+impl CommissionCredit {
+    pub fn selection(&self) -> CommissionSelection {
+        CommissionSelection {
+            predecessor: self.from_height - 1,
+            through_height: self.through_height,
+        }
+    }
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Commission {
@@ -160,38 +171,103 @@ impl State {
         self.height - u64::from(self.in_progress.is_some())
     }
     pub fn commission_credit(&self, pool: Id, kind: CommissionKind) -> Result<CommissionCredit> {
-        if !self.config.commission_enabled() {
+        self.credit_at(pool, kind, self.completed_height(), false)
+    }
+    /// Select only minted shares from an independently authenticated completed
+    /// prefix. Later rewards cannot alter this source or selected amount.
+    pub fn commission_credit_through(&self, pool: Id, through: u64) -> Result<CommissionCredit> {
+        self.credit_at(pool, CommissionKind::Shares, through, false)
+    }
+    /// Core terminal construction. The containing block cannot hash a proof
+    /// which already commits that same block hash. This quote is valid only for
+    /// the separate post-reward action in that exact completed block.
+    pub fn commission_credit_after_reward(
+        &self,
+        pool: Id,
+        kind: CommissionKind,
+    ) -> Result<CommissionCredit> {
+        if self.in_progress.is_some() {
+            return Err(Reject::Context);
+        }
+        self.credit_at(pool, kind, self.completed_height(), true)
+    }
+    pub(super) fn minted_through(&self, pool: Id, through: u64) -> Result<Units> {
+        if through < self.config.initial_height - 1 || through > self.completed_height() {
+            return Err(Reject::Context);
+        }
+        if through == self.config.initial_height - 1 {
+            return Ok(Units::ZERO);
+        }
+        let mut records = self.blocks.range(self.config.initial_height..=through);
+        if records.clone().count() as u64 != through + 1 - self.config.initial_height {
+            return Err(Reject::Context);
+        }
+        records.try_fold(Units::ZERO, |sum, (_, b)| {
+            sum.checked_add(
+                b.allocations
+                    .get(&pool)
+                    .map(|a| a.minted)
+                    .unwrap_or(Units::ZERO),
+            )
+        })
+    }
+    fn credit_at(
+        &self,
+        pool: Id,
+        kind: CommissionKind,
+        through: u64,
+        after_reward: bool,
+    ) -> Result<CommissionCredit> {
+        if !self.config.commission_enabled()
+            || through > self.completed_height()
+            || through < self.config.initial_height
+            || (after_reward && (through != self.height || self.in_progress.is_some()))
+        {
             return Err(Reject::Authorization);
         }
         let p = self.account(pool)?;
-        let units = match kind {
-            CommissionKind::Shares => p
-                .commission
-                .minted
-                .checked_sub(p.commission.claimed_units)?,
-            CommissionKind::Reserve => p.commission.reserve,
-        };
-        if units == Units::ZERO {
-            return Err(Reject::Authorization);
-        }
-        let through = self.completed_height();
-        let from = p
+        let predecessor = p
             .commission
             .credits
             .values()
             .filter(|c| c.kind == kind)
             .map(|c| c.through_height)
             .max()
-            .unwrap_or(self.config.initial_height - 1)
-            + 1;
-        let identity = self.credit_identity(pool, kind, from, through, units)?;
+            .unwrap_or(self.config.initial_height - 1);
+        if through <= predecessor {
+            return Err(Reject::Conflict);
+        }
+        let units = match kind {
+            CommissionKind::Shares => {
+                if self.minted_through(pool, predecessor)? != p.commission.claimed_units {
+                    return Err(Reject::State);
+                }
+                self.minted_through(pool, through)?
+                    .checked_sub(p.commission.claimed_units)?
+            }
+            CommissionKind::Reserve => {
+                if through != self.completed_height() {
+                    return Err(Reject::Authorization);
+                }
+                p.commission.reserve
+            }
+        };
+        if units == Units::ZERO {
+            return Err(Reject::Authorization);
+        }
+        let from = predecessor + 1;
+        let identity = self.credit_identity(pool, kind, from, through, units, after_reward)?;
         Ok(CommissionCredit {
             identity,
             kind,
             from_height: from,
             through_height: through,
-            applied_height: self.height + u64::from(self.in_progress.is_none()),
-            after_reward: false,
+            applied_height: if after_reward {
+                self.height
+            } else {
+                self.height + u64::from(self.in_progress.is_none())
+            },
+            after_reward,
             metadata: Metadata {
                 pool,
                 role: Role::SelfBond,
@@ -214,6 +290,7 @@ impl State {
         from: u64,
         through: u64,
         units: Units,
+        after_reward: bool,
     ) -> Result<Id> {
         if from > through {
             return Err(Reject::Context);
@@ -221,7 +298,7 @@ impl State {
         let mut origin = Vec::new();
         for (h, b) in self.blocks.range(self.config.initial_height..=through) {
             origin.extend(h.to_le_bytes());
-            if *h < through {
+            if *h < through || !after_reward {
                 origin.extend(b.block);
             }
             origin.extend(b.reward_atoms.to_le_bytes());
@@ -246,7 +323,7 @@ impl State {
             }
         }
         Ok(digest(
-            b"CEC/DPoS/commission-credit/v2",
+            b"CEC/DPoS/commission-credit/v3",
             &[
                 &self.binding,
                 &pool,
@@ -257,41 +334,51 @@ impl State {
                 &from.to_le_bytes(),
                 &through.to_le_bytes(),
                 &units.encode(),
+                &[u8::from(after_reward)],
                 &origin,
             ],
         ))
     }
-    pub(super) fn pending_credit(&self, pool: Id, id: Id) -> Result<CommissionCredit> {
-        [CommissionKind::Shares, CommissionKind::Reserve]
-            .into_iter()
-            .filter_map(|kind| self.commission_credit(pool, kind).ok())
-            .find(|c| c.identity == id)
-            .ok_or(Reject::Authorization)
-    }
-    pub(super) fn commission_claim_budget(&self, pool: Id, id: Id) -> Result<u32> {
-        self.pending_credit(pool, id)?;
-        // Two reserved final adoptions (8 each). Earlier optional adoptions must
-        // leave these intact; no reward event consumes append/claim capacity.
-        Ok(
-            if self.completed_height() == self.config.initial_height + MAX_BLOCKS as u64 - 1 {
-                8
-            } else {
-                0
-            },
-        )
-    }
-    pub(super) fn materialize_credit(
-        &mut self,
-        pool: Id,
-        id: Id,
-        after_reward: bool,
-    ) -> Result<()> {
-        let mut credit = self.pending_credit(pool, id)?;
-        if after_reward {
-            credit.applied_height = self.height;
-            credit.after_reward = true;
+    pub(super) fn statement_credit(
+        &self,
+        s: &cec_nam::dpos::Statement,
+    ) -> Result<CommissionCredit> {
+        let pool = s.outputs.first().ok_or(Reject::Encoding)?.1.pool;
+        let after_reward = s.action == cec_nam::dpos::Action::AdoptCommission;
+        let credit = if let Some(selection) = s.commission_selection {
+            let credit = self.credit_at(
+                pool,
+                CommissionKind::Shares,
+                selection.through_height,
+                after_reward,
+            )?;
+            if credit.selection() != selection {
+                return Err(Reject::Conflict);
+            }
+            credit
+        } else {
+            self.credit_at(
+                pool,
+                CommissionKind::Reserve,
+                self.completed_height(),
+                after_reward,
+            )?
+        };
+        if credit.identity != s.entitlement {
+            return Err(Reject::Authorization);
         }
-        let p = self.account_mut(pool)?;
+        Ok(credit)
+    }
+    pub(super) fn commission_claim_budget(&self, credit: &CommissionCredit) -> u32 {
+        // Optional earlier prefixes leave both prepaid final adoptions intact.
+        if credit.through_height == self.config.initial_height + MAX_BLOCKS as u64 - 1 {
+            8
+        } else {
+            0
+        }
+    }
+    pub(super) fn materialize_credit(&mut self, credit: CommissionCredit) -> Result<()> {
+        let p = self.account_mut(credit.metadata.pool)?;
         match credit.kind {
             CommissionKind::Shares => {
                 p.commission.claimed_units = p
@@ -308,7 +395,11 @@ impl State {
                 p.held = p.held.checked_add(credit.metadata.units)?;
             }
         }
-        if p.commission.credits.insert(id, credit).is_some() {
+        if p.commission
+            .credits
+            .insert(credit.identity, credit)
+            .is_some()
+        {
             return Err(Reject::Conflict);
         }
         Ok(())
@@ -330,7 +421,8 @@ impl State {
                 || c.metadata.units == Units::ZERO
                 || c.from_height < self.config.initial_height
                 || c.through_height > self.height
-                || c.applied_height != c.through_height + u64::from(!c.after_reward)
+                || (c.after_reward && c.applied_height != c.through_height)
+                || (!c.after_reward && c.applied_height <= c.through_height)
                 || c.applied_height > self.height
                 || self.credit_identity(
                     pool,
@@ -338,6 +430,7 @@ impl State {
                     c.from_height,
                     c.through_height,
                     c.metadata.units,
+                    c.after_reward,
                 )? != *id
                 || c.metadata.pool != pool
                 || c.metadata.role != Role::SelfBond

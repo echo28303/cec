@@ -147,7 +147,7 @@ fn self_native_note_and_private_owner_constraints() {
     let payout = witness.payout_opening().unwrap();
     let mut substituted = payout.clone();
     substituted.owner = FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
-    let last = wrong_owner.public.len() - 4;
+    let last = wrong_owner.public.len() - 6;
     wrong_owner.public[last] = substituted.commitment().unwrap().field();
     assert!(
         MockProver::run(14, &wrong_owner, vec![wrong_owner.public.clone()])

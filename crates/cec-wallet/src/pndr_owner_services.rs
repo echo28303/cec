@@ -1403,11 +1403,12 @@ impl PndrOwnerServices {
     /// Recheck original service authority independently from the native permit.
     /// The permit pins prospective owner keys and roles; these signed original
     /// enrollments supply the actual namespace/grant and context bindings.
-    fn check_p6_original_services(&self) -> Result<bool> {
+    fn check_selected_original_services(&self) -> Result<bool> {
         let descriptor = self.genesis.ledger().descriptor();
         let value: serde_json::Value =
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Network)?;
-        if value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
+        let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
+        if !p7 && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
             return Ok(false);
         }
         if !cfg!(feature = "pndr-local-network-candidate")
@@ -1421,8 +1422,17 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
-            .map_err(|_| WalletError::Network)?;
+        let binding = if p7 {
+            cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
+        } else {
+            cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
+        }
+        .map_err(|_| WalletError::Network)?;
+        let run_root = if p7 {
+            cec_core::pndr_p7_binding::RUN_ROOT
+        } else {
+            cec_core::pndr_p6_binding::RUN_ROOT
+        };
         let selected = binding
             .owners
             .iter()
@@ -1453,15 +1463,16 @@ impl PndrOwnerServices {
                     && self.config.discovery_key_cipher == selected.owner_root.join(key)
             })
             || ![
-                cec_core::pndr_p6_binding::RUN_ROOT,
+                run_root,
                 selected.owner_root.to_str().ok_or(WalletError::Network)?,
             ]
             .iter()
             .any(|path| self.config.owner_root.as_os_str() == Path::new(path).as_os_str())
-            || self.config.current_local_plan.as_ref().is_none_or(|plan| {
-                plan.path
-                    != Path::new(cec_core::pndr_p6_binding::RUN_ROOT).join("provider-setup-plan")
-            })
+            || self
+                .config
+                .current_local_plan
+                .as_ref()
+                .is_none_or(|plan| plan.path != Path::new(run_root).join("provider-setup-plan"))
         {
             return Err(WalletError::Network);
         }
@@ -1738,7 +1749,7 @@ impl PndrOwnerServices {
     }
 
     fn current_nam_own_receive(&self) -> Result<bool> {
-        if self.check_p6_original_services()? {
+        if self.check_selected_original_services()? {
             return Ok(self.config.discovery_original
                 == self.config.endpoint_root.join("own-receive-original")
                 && self.config.receive_enrollment
@@ -1798,7 +1809,7 @@ impl PndrOwnerServices {
     }
 
     fn current_local_capacity(&self) -> Result<bool> {
-        if self.check_p6_original_services()? {
+        if self.check_selected_original_services()? {
             let plan = self
                 .config
                 .current_local_plan

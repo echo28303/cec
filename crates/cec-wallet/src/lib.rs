@@ -15,6 +15,8 @@ pub mod dpos_owner;
 mod dpos_owner_tests;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_p6_journey;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod dpos_p7_journey;
 mod indexed_store;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_checks;

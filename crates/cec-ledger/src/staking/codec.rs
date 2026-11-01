@@ -1,6 +1,6 @@
 use super::*;
 use scheduler::{BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, Scheduled};
-const MAGIC: &[u8; 8] = b"CECSTK\x03\x00";
+const MAGIC: &[u8; 8] = b"CECSTK\x04\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for this fixed, one-cohort domain.
 /// Requests and credits each append a claim, so their combined count is bounded
@@ -630,7 +630,7 @@ impl State {
                     .values()
                     .filter(|c| c.applied_height == *h && !c.after_reward)
                 {
-                    replay_credit(p, c)?;
+                    replay_credit(p, c, self.minted_through(*id, c.through_height)?)?;
                 }
             }
             let immediate = self
@@ -762,7 +762,7 @@ impl State {
                     .values()
                     .filter(|c| c.applied_height == *h && c.after_reward)
                 {
-                    replay_credit(p, c)?;
+                    replay_credit(p, c, self.minted_through(*id, c.through_height)?)?;
                 }
             }
             funded = funded
@@ -828,13 +828,11 @@ impl State {
         Ok(())
     }
 }
-fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit) -> Result<()> {
+fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit, selected_minted: Units) -> Result<()> {
     match c.kind {
         CommissionKind::Shares => {
-            if c.metadata.units
-                != p.commission
-                    .minted
-                    .checked_sub(p.commission.claimed_units)?
+            if selected_minted > p.commission.minted
+                || c.metadata.units != selected_minted.checked_sub(p.commission.claimed_units)?
             {
                 return Err(Reject::State);
             }

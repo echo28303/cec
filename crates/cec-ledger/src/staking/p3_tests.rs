@@ -740,3 +740,116 @@ fn p6_permit_binds_native_context_members_owners_and_worker_abi() {
             .is_err()
     );
 }
+
+#[test]
+fn p7_is_distinct_share_only_and_preserves_closed_profiles() {
+    use cec_core::pndr_s28_capacity::DposP7Local;
+    use cec_nam::operation::{Body, Candidate, Kind};
+    let f = fixture_p3();
+    let mut value = descriptor_value(f);
+    value["schema_version"] = json!("cec-network-dpos-s05-p7-local-v1");
+    value["staking"]["local_profile_hex"] = json!(hex::encode(DposP7Local::identity()));
+    let bytes = cec_core::cj::encode(&value).unwrap();
+    let ledger = crate::Ledger::initialize_nam(
+        &crate::NativeCrypto::new(),
+        nam_artifacts(),
+        &bytes,
+        f.state.genesis.bytes(),
+        &crate::InitializationTrust {
+            genesis: f.trust,
+            descriptor: crate::descriptor_digest(&bytes),
+        },
+    )
+    .unwrap();
+    let d = ledger.descriptor();
+    assert!(
+        d.dpos_commission_share() && d.dpos_native_financial() && d.financial_handover_enabled()
+    );
+    assert!(!d.network_admission_allowed() && !d.recovery_enabled() && !d.recovery_v2_enabled());
+    for identity in [
+        DposI5Local::identity(),
+        DposP3Local::identity(),
+        DposP5Local::identity(),
+        DposP6Local::identity(),
+    ] {
+        assert_ne!(identity, DposP7Local::identity());
+    }
+    // This test exercises the structural local-class gate, before proof or
+    // economic verification. Construct canonical selected-share data directly;
+    // genuine funded-prefix eligibility is covered by the joined core/store case.
+    let state = ledger.staking().unwrap();
+    let pool = state.pool_ids()[0];
+    let quote = [29; 32];
+    let units = Units::new(1).unwrap();
+    let metadata = Metadata {
+        pool,
+        role: Role::SelfBond,
+        class: Class::Active,
+        units,
+        effective_height: 1,
+        maturity_seconds: 0,
+        reservation: [0; 32],
+        exposures: vec![cec_nam::dpos::Exposure::new(quote, units)],
+    };
+    let witness = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        quote,
+        scalar(77).field(),
+        metadata,
+        state.genesis.context().identity(),
+        state.genesis.root(),
+    )
+    .unwrap()
+    .with_commission_selection(cec_nam::dpos::CommissionSelection {
+        predecessor: 0,
+        through_height: 1,
+    })
+    .unwrap();
+    let mut candidate = Candidate {
+        body: Body {
+            context: d.nam_context().clone(),
+            root: state.genesis.root(),
+            nullifiers: vec![],
+            outputs: vec![],
+            fee: 0,
+            kind: Kind::DposClaim {
+                statement: witness.statement.encode().unwrap(),
+            },
+        },
+        proof: vec![1],
+        signature: None,
+    };
+    assert!(d.check_payment_kind(&candidate).is_ok());
+    for variant in 0..5 {
+        let mut bad = candidate.clone();
+        let mut statement = witness.statement.clone();
+        match variant {
+            0 => bad.body.fee = 1,
+            1 => statement.action = Action::AdoptCommission,
+            2 => statement.commission_selection = None,
+            3 => {
+                statement.commission_selection = None;
+                statement.outputs[0].1.class = Class::BondedReserve;
+            }
+            4 => statement.outputs[0].1.role = Role::Delegation,
+            _ => unreachable!(),
+        }
+        if let Ok(bytes) = statement.encode() {
+            bad.body.kind = Kind::DposClaim { statement: bytes };
+            assert!(d.check_payment_kind(&bad).is_err(), "variant {variant}");
+        }
+    }
+    candidate.body.kind = Kind::Transfer;
+    candidate.body.nullifiers = vec![scalar(2)];
+    candidate.body.outputs = vec![scalar(3)];
+    assert!(d.check_payment_kind(&candidate).is_err());
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        let mut mutable = ledger;
+        assert!(mutable.authorize_dpos_p5_local(&[], [1; 32]).is_err());
+        assert!(mutable.authorize_dpos_p6_local(&[], [1; 32]).is_err());
+        assert!(mutable.authorize_dpos_p3_local(&[], [1; 32]).is_err());
+        assert!(mutable.authorize_dpos_i5_local(&[], [1; 32]).is_err());
+    }
+}

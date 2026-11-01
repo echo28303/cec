@@ -2433,3 +2433,6 @@ mod dpos_multipool;
 
 #[path = "nam/financial_handover.rs"]
 mod financial_handover;
+
+#[path = "nam/dpos_prefix.rs"]
+mod dpos_prefix;

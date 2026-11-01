@@ -158,9 +158,9 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
     fn synthesize(&self, c: Config, mut l: impl Layouter<Fp>) -> std::result::Result<(), Error> {
         shape_k(INPUTS, OUTPUTS).map_err(|_| Error::Synthesis)?;
         let expected = if INPUTS == 0 {
-            18
+            20
         } else {
-            13 + 3 * INPUTS + 3 * OUTPUTS
+            15 + 3 * INPUTS + 3 * OUTPUTS
         };
         if self.public.len() != expected
             || self.witness.inputs.len() != INPUTS
@@ -172,18 +172,18 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
         let mut public = Vec::with_capacity(expected);
         for (i, v) in self.public.iter().enumerate() {
             let cell = self.load(&c, &mut l, *v)?;
-            let limb = i >= expected - 2
+            let limb = (i >= expected - 4 && i < expected - 2)
                 || i < 6
                 || if INPUTS == 0 {
                     matches!(i, 8 | 9 | 12 | 13)
                 } else {
-                    i >= 9 && i < expected - 3 && (i - 9) % 3 != 0
+                    i >= 9 && i < expected - 6 && (i - 9) % 3 != 0
                 };
             if limb {
                 c.range(&mut l, &cell, 128)?;
             } else if i == 6 {
                 c.range(&mut l, &cell, 4)?;
-            } else if i == 7 {
+            } else if i == 7 || i >= expected - 2 {
                 c.range(&mut l, &cell, 64)?;
             }
             l.constrain_instance(cell.cell(), c.instance, i)?;
@@ -264,7 +264,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
         // native commitment are active together. Inactive carry has amount/cm 0.
         // Economic legality remains the ledger's responsibility.
         let amount = &public[7];
-        let payout_cm = &public[expected - 4];
+        let payout_cm = &public[expected - 6];
         let active = self.load(
             &c,
             &mut l,
@@ -549,6 +549,7 @@ fn keygen_witness<const INPUTS: usize, const OUTPUTS: usize>(
             checkpoint: [5; 32],
             action,
             entitlement: if INPUTS == 0 { [2; 32] } else { [0; 32] },
+            commission_selection: None,
             genesis_owner: if INPUTS == 0 { owner } else { zero },
             root,
             nullifiers,

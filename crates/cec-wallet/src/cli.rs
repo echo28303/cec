@@ -440,16 +440,29 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
             .map_err(|_| CliError::Evidence);
     }
     #[cfg(feature = "pndr-local-network-candidate")]
-    if args.first().is_some_and(|a| a == "dpos-p6-journey") {
+    if args
+        .first()
+        .is_some_and(|a| a == "dpos-p6-journey" || a == "dpos-p7-journey")
+    {
         if args.len() != 4
             || !Path::new(&args[2]).is_absolute()
             || !Path::new(&args[3]).is_absolute()
         {
             return Err(CliError::Command);
         }
-        return crate::dpos_p6_journey::run(&args[1], Path::new(&args[2]), Path::new(&args[3]))
+        let run = if args[0] == "dpos-p7-journey" {
+            crate::dpos_p7_journey::run
+        } else {
+            crate::dpos_p6_journey::run
+        };
+        return run(&args[1], Path::new(&args[2]), Path::new(&args[3]))
             .map(success)
-            .map_err(|_| CliError::Evidence);
+            .map_err(|code| {
+                if args[0] == "dpos-p7-journey" {
+                    eprintln!("DPOS_{code}");
+                }
+                CliError::Evidence
+            });
     }
     #[cfg(feature = "pndr-local-network-candidate")]
     if args.first().is_some_and(|a| a == "dpos-owner") {

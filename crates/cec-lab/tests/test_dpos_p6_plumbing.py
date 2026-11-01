@@ -40,7 +40,7 @@ class P6Plumbing(unittest.TestCase):
         value = {'schema': 'cec-lab-profile-identity-v1', 'profile_name': lab.ACTIVE_PROFILE_NAME,
                  'profile_id_hex': '11'*32, 'dpos_i5_local_profile_hex': '22'*32,
                  'dpos_p3_local_profile_hex': '33'*32, 'dpos_p5_local_profile_hex': '44'*32,
-                 'dpos_p6_local_profile_hex': '55'*32, 'artifact_sha256': hashes,
+                 'dpos_p6_local_profile_hex': '55'*32, 'dpos_p7_local_profile_hex': '66'*32, 'artifact_sha256': hashes,
                  'driver_sha256': lab.digest(Path(lab.__file__))}
         lab.validate_profile_identity(value, hashes)
         for invalid in (None, True, 'ab'*31, 'GG'*32):
@@ -62,14 +62,14 @@ class P6Plumbing(unittest.TestCase):
                 path.write_bytes(role.encode())
                 workers[role] = {'path': str(path), 'sha256_hex': lab.digest(path), 'abi': role}
             binding = {'workers': workers}
-            lab.validate_p6_worker_files(binding)
+            lab.validate_owner_worker_files(binding)
             bad = copy.deepcopy(binding)
             del bad['workers']['contact']
             with self.assertRaisesRegex(lab.LabError, 'WORKER_ROLES'):
-                lab.validate_p6_worker_files(bad)
+                lab.validate_owner_worker_files(bad)
             (directory/'seal').write_bytes(b'changed')
             with self.assertRaisesRegex(lab.LabError, 'IMMUTABLE_BINDING'):
-                lab.validate_p6_worker_files(binding)
+                lab.validate_owner_worker_files(binding)
 
 
 if __name__ == '__main__':

@@ -39,7 +39,10 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
                 )
             })
             .map(|s| AuthorityClaim::Entitlement {
-                identity: s.entitlement,
+                identity: s
+                    .commission_selection
+                    .map(|selection| selection.source(s.binding, s.outputs[0].1.pool))
+                    .unwrap_or(s.entitlement),
             }),
         Kind::Register { asset, .. } => Some(AuthorityClaim::Admission { asset }),
         Kind::Mint { asset, nonce, .. }

@@ -175,6 +175,13 @@ impl ClaimData {
         Claim::decode(&decode_bytes(&self.claim, 335)?).map_err(|_| WalletError::Artifact)
     }
 }
+/// Private reservation follows the SAME financial source as authority signing.
+/// A retained uncertain prefix cannot be replaced by another cutoff/randomness.
+fn adoption_source(s: &Statement) -> Id {
+    s.commission_selection.map_or(s.entitlement, |selection| {
+        selection.source(s.binding, s.outputs[0].1.pool)
+    })
+}
 impl WalletStore {
     pub(crate) fn dpos_plan(&mut self, id: &Id) -> Result<PlanData> {
         self.optional(&key(PLAN, id))?
@@ -237,7 +244,7 @@ impl WalletStore {
         if statement.action == cec_nam::dpos::Action::Adopt
             && self
                 .engine
-                .read(current_key(ADOPT, &statement.entitlement)?.as_bytes())?
+                .read(current_key(ADOPT, &adoption_source(statement))?.as_bytes())?
                 .is_some()
         {
             return Err(WalletError::RecoveryGuarded);
@@ -255,7 +262,7 @@ impl WalletStore {
             batch.current(current_key(LOCK, &nf.bytes())?, &plan.id)?;
         }
         if statement.action == cec_nam::dpos::Action::Adopt {
-            batch.current(current_key(ADOPT, &statement.entitlement)?, &plan.id)?;
+            batch.current(current_key(ADOPT, &adoption_source(statement))?, &plan.id)?;
         }
         self.commit(batch)
     }
@@ -361,7 +368,7 @@ impl WalletStore {
             }
             if s.action == cec_nam::dpos::Action::Adopt {
                 let owner: Id = self
-                    .optional(current_key(ADOPT, &s.entitlement)?.as_bytes())?
+                    .optional(current_key(ADOPT, &adoption_source(s))?.as_bytes())?
                     .ok_or(WalletError::Artifact)?;
                 if owner != plan.id {
                     return Err(WalletError::Artifact);

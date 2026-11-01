@@ -1033,6 +1033,7 @@ mod dpos_wire_tests {
             checkpoint: [7; 32],
             action: Action::RequestExit,
             entitlement: [0; 32],
+            commission_selection: None,
             genesis_owner: field(0),
             root: field(8),
             nullifiers: vec![field(9)],

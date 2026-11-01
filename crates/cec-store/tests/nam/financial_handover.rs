@@ -7,6 +7,13 @@ use cec_ledger::{ConsensusTime, NativeBlockInput, NativePower};
 use cec_store::VoteOutcome;
 
 fn fixture(public: &[Id; 4]) -> Fixture {
+    fixture_with_commission(public, false)
+}
+/// Same authenticated fixed-four core fixture, with rates selected prospectively.
+pub(super) fn commissioned_fixture(public: &[Id; 4]) -> Fixture {
+    fixture_with_commission(public, true)
+}
+fn fixture_with_commission(public: &[Id; 4], commissioned: bool) -> Fixture {
     let base = Fixture::new(public[0]);
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
@@ -118,9 +125,21 @@ fn fixture(public: &[Id; 4]) -> Fixture {
             operator: operator.verifying_key().to_bytes(),
             consensus: consensus.verifying_key().to_bytes(),
             financial_owner: owner(88),
-            initial_commission: 0,
-            commission: 0,
-            maximum_commission: 0,
+            initial_commission: if commissioned {
+                [0, 250_000, 500_000, 1_000_000][i as usize]
+            } else {
+                0
+            },
+            commission: if commissioned {
+                [0, 250_000, 500_000, 1_000_000][i as usize]
+            } else {
+                0
+            },
+            maximum_commission: if commissioned {
+                [0, 250_000, 500_000, 1_000_000][i as usize]
+            } else {
+                0
+            },
             self_bond_minimum: 1,
             metadata: "S05-P4 synthetic pool".to_owned(),
             sequence: 0,

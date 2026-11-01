@@ -1066,14 +1066,14 @@ fn s05_p1_terminal_post_reward_owner_claims_without_extra_block() {
     // owners can quote economics without predicting a hash containing their proof.
     quote.blocks.get_mut(&h).unwrap().block = [123; 32];
     let shares = quote
-        .commission_credit(only(&quote), CommissionKind::Shares)
+        .commission_credit_after_reward(only(&quote), CommissionKind::Shares)
         .unwrap();
     let reserve = quote
-        .commission_credit(only(&quote), CommissionKind::Reserve)
+        .commission_credit_after_reward(only(&quote), CommissionKind::Reserve)
         .unwrap();
     let artifacts = Artifacts::derive().unwrap();
     let witness = |credit: &CommissionCredit| {
-        Witness::commission_adoption(
+        let witness = Witness::commission_adoption(
             state.binding(),
             anchor,
             credit.identity,
@@ -1082,7 +1082,14 @@ fn s05_p1_terminal_post_reward_owner_claims_without_extra_block() {
             state.genesis.context().identity(),
             state.genesis.root(),
         )
-        .unwrap()
+        .unwrap();
+        if credit.kind == CommissionKind::Shares {
+            witness
+                .with_commission_selection(credit.selection())
+                .unwrap()
+        } else {
+            witness
+        }
     };
     let share_proof = artifacts.prove(&witness(&shares)).unwrap();
     let reserve_proof = artifacts.prove(&witness(&reserve)).unwrap();
@@ -1091,7 +1098,7 @@ fn s05_p1_terminal_post_reward_owner_claims_without_extra_block() {
     block(&mut state, h, 7);
     assert_eq!(
         state
-            .commission_credit(only(&state), CommissionKind::Shares)
+            .commission_credit_after_reward(only(&state), CommissionKind::Shares)
             .unwrap()
             .identity,
         shares.identity
@@ -1340,6 +1347,8 @@ fn s05_p2_same_owner_pool_bound_credits_and_nonfirst_tamper() {
         s.genesis.context().identity(),
         s.genesis.root(),
     )
+    .unwrap()
+    .with_commission_selection(a.selection())
     .unwrap();
     let proof = artifacts.prove(&witness).unwrap();
     let checked = artifacts.verify(&proof).unwrap();
@@ -1354,16 +1363,41 @@ fn s05_p2_same_owner_pool_bound_credits_and_nonfirst_tamper() {
         s.genesis.context().identity(),
         s.genesis.root(),
     )
+    .unwrap()
+    .with_commission_selection(a.selection())
     .unwrap();
     let foreign = artifacts.prove(&foreign_witness).unwrap();
     // This owner's proof is genuine for both pools. The current pool/credit
     // association, rather than a broken old proof, refuses the crossed right.
     artifacts.verify(&foreign).unwrap();
     assert!(s.check(&foreign.statement).is_err());
-    assert!(s.pending_credit(paying[1], a.identity).is_err());
-    s.begin_finalized(2, 2, 0, [3; 32], [99; 32], &[]).unwrap();
+    block(&mut s, 2, 4_000_000);
+    block(&mut s, 3, 4_000_000);
+    assert!(s.check(&checked.statement()).is_ok());
+    let before = s.diagnostics_for(paying[0]).unwrap();
+    s.begin_finalized(4, 4, 0, [3; 32], [99; 32], &[]).unwrap();
     s.apply_checked(&checked).unwrap();
+    assert!(s.apply_checked(&checked).is_err());
+    let materialized = s
+        .commission_credits(paying[0])
+        .unwrap()
+        .get(&a.identity)
+        .unwrap();
+    assert_eq!(materialized.applied_height, 4);
+    assert_eq!(materialized.through_height, 1);
+    let after = s.diagnostics_for(paying[0]).unwrap();
+    assert_eq!(after.backing, before.backing);
+    assert_eq!(after.operator_units, before.operator_units);
+    assert_eq!(after.commission_units, before.commission_units);
+    assert_eq!(after.commission_materialized_units, a.metadata.units);
     s.finish_finalized(0, 0).unwrap();
+    let suffix = s.commission_credit_through(paying[0], 3).unwrap();
+    assert_eq!(suffix.from_height, 2);
+    assert_eq!(
+        suffix.metadata.units.checked_add(a.metadata.units).unwrap(),
+        after.commission_units
+    );
+    assert!(s.commission_credit_through(paying[0], 1).is_err());
     let bytes = s.encode().unwrap();
     assert_eq!(
         State::decode(&s.genesis, &f.trust, s.config, &bytes)
@@ -1392,7 +1426,7 @@ fn s05_p2_same_owner_pool_bound_credits_and_nonfirst_tamper() {
     wrong.binding = [7; 32];
     assert!(s.check(&wrong).is_err());
     assert!(s.authority_snapshot(0).is_err());
-    assert!(s.authority_snapshot(5).is_err());
+    assert!(s.authority_snapshot(7).is_err());
 }
 
 #[test]
@@ -1585,3 +1619,116 @@ fn s05_p2_membership_change_retains_local_carry_and_emitted_backing() {
 
 #[path = "p3_tests.rs"]
 mod p3_tests;
+
+#[test]
+fn s05_p7_prefix_selection_is_bounded_and_live_cursor_checked() {
+    let f = build_fixture(250_000);
+    let mut state = f.state.clone();
+    let pool = only(&state);
+    block(&mut state, 1, 4_000_000);
+    let first = state.commission_credit_through(pool, 1).unwrap();
+    let witness = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        first.identity,
+        scalar(77).field(),
+        first.metadata.clone(),
+        state.genesis.context().identity(),
+        state.genesis.root(),
+    )
+    .unwrap()
+    .with_commission_selection(first.selection())
+    .unwrap();
+    let encoded = witness.statement.encode().unwrap();
+    assert!(cec_nam::dpos::Statement::decode(&encoded).unwrap() == witness.statement);
+    assert!(encoded.len() <= cec_nam::dpos::MAX_STATEMENT_BYTES);
+    // Historical cutoff binds the actual containing block, unlike the separately
+    // constrained terminal projection which must avoid a containing-proof cycle.
+    let mut different = state.clone();
+    different.blocks.get_mut(&1).unwrap().block[0] ^= 1;
+    assert_ne!(
+        different
+            .commission_credit_through(pool, 1)
+            .unwrap()
+            .identity,
+        first.identity
+    );
+    block(&mut state, 2, 4_000_000);
+    let later = state.commission_credit_through(pool, 2).unwrap();
+    assert!(later.metadata.units > first.metadata.units);
+    assert_ne!(later.identity, first.identity);
+    assert_eq!(
+        first.selection().source(state.binding(), pool),
+        later.selection().source(state.binding(), pool)
+    );
+    assert_eq!(
+        state.commission_credit_through(pool, 1).unwrap().identity,
+        first.identity
+    );
+    assert!(state.check(&witness.statement).is_ok());
+    assert!(state.commission_credit_through(pool, 0).is_err());
+    assert!(state.commission_credit_through(pool, 3).is_err());
+    assert!(state.commission_credit_through([9; 32], 1).is_err());
+    for mutate in 0..9 {
+        let mut bad = witness.statement.clone();
+        match mutate {
+            0 => bad.genesis_owner = scalar(9),
+            1 => bad.binding = [9; 32],
+            2 => bad.profile = [9; 32],
+            3 => bad.commission_selection.as_mut().unwrap().predecessor = 1,
+            4 => bad.commission_selection.as_mut().unwrap().through_height = 3,
+            5 => bad.outputs[0].1.units = Units::ZERO,
+            6 => {
+                bad.outputs[0].1.units = bad.outputs[0]
+                    .1
+                    .units
+                    .checked_add(Units::new(1).unwrap())
+                    .unwrap()
+            }
+            7 => bad.outputs[0].1.class = Class::BondedReserve,
+            8 => bad.commission_selection = None,
+            _ => unreachable!(),
+        }
+        assert!(state.check(&bad).is_err(), "variant {mutate}");
+    }
+    let mut missing = state.clone();
+    missing.blocks.remove(&1);
+    assert!(missing.commission_credit_through(pool, 2).is_err());
+    let mut cursor = state.clone();
+    cursor
+        .pools
+        .get_mut(&pool)
+        .unwrap()
+        .commission
+        .claimed_units = Units::new(1).unwrap();
+    assert!(cursor.commission_credit_through(pool, 1).is_err());
+    // Structural capacity seam: these canonical unique public commitments do
+    // not assert valid private openings. Genuine all-pool terminal installation
+    // is covered separately by the joined guarded-store test.
+    let mut full = state.clone();
+    let optional_slots = 1 + witness.statement.outputs[0].1.reserved_slots() as usize;
+    let exact_count = MAX_CLAIMS - full.reserved_slots as usize - optional_slots;
+    let leaf = |n: u64| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&n.to_le_bytes());
+        FieldBytes::new(bytes).unwrap()
+    };
+    full.commitments = (0..exact_count).map(|i| leaf(10_000 + i as u64)).collect();
+    let mut at_limit = witness.statement.clone();
+    at_limit.checkpoint = full.checkpoint();
+    assert!(full.check(&at_limit).is_ok());
+    full.commitments.push(leaf(10_000 + exact_count as u64));
+    at_limit.checkpoint = full.checkpoint();
+    assert_eq!(full.check(&at_limit), Err(Reject::Bounds));
+    let terminal_slots = full.reserved_slots;
+    let claim_count = full.commitments.len();
+    let minted = full.diagnostics_for(pool).unwrap().commission_units;
+    block(&mut full, 3, 4_000_000);
+    assert!(full.diagnostics_for(pool).unwrap().commission_units > minted);
+    assert_eq!(full.commitments.len(), claim_count);
+    assert_eq!(full.reserved_slots, terminal_slots);
+    assert!(full.commitments.len() + full.reserved_slots as usize <= MAX_CLAIMS);
+    println!(
+        "S05-P7 economic prefix checks PASS: exact completed history, stable old quote, common overlap source, current cursor, bounded selection and nine economic refusals; two genuine genesis-owner setup proofs, no claim proof construction"
+    );
+}

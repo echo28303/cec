@@ -154,7 +154,8 @@ pub(super) fn capacity(work: &Path) -> w::Capacity {
     }
 }
 pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
-    !l::current_local_root(work).is_some_and(|root| l::is_dpos_p6_root(&root))
+    !l::current_local_root(work)
+        .is_some_and(|root| l::is_dpos_p6_root(&root) || l::is_dpos_p7_root(&root))
         || !matches!(operation, 33 | 36 | 40..=43)
 }
 pub(super) fn stream_limit(work: &Path) -> u32 {
@@ -540,7 +541,7 @@ struct Plan {
     clock: PathBuf,
     worker: PathBuf,
     worker_hash: p::Id,
-    owners: [Owner; 3],
+    owners: Vec<Owner>,
 }
 impl Plan {
     fn parse(raw: &[u8]) -> Result<Self> {
@@ -552,7 +553,8 @@ impl Plan {
         let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
         let worker_hash = r.array()?;
         let mut owners = Vec::new();
-        for _ in 0..3 {
+        let owner_count = if l::is_dpos_p7_root(&root) { 1 } else { 3 };
+        for _ in 0..owner_count {
             owners.push(Owner {
                 original: r.path()?,
                 backend: r.path()?,
@@ -572,6 +574,16 @@ impl Plan {
                 )?;
             }
         }
+        if l::is_dpos_p7_root(&root) {
+            let owner = &owners[0];
+            let base = root.join("w/operator");
+            l::need(
+                owner.original == base.join("original")
+                    && owner.backend == base.join("recovery-backend")
+                    && owner.receive == base.join("receive-key.cipher")
+                    && owner.change == base.join("change-key.cipher"),
+            )?;
+        }
         l::need(
             l::current_local_root(&root).as_ref() == Some(&root)
                 && clock == root.join("clock")
@@ -588,7 +600,9 @@ impl Plan {
                 l::need(l::is_s28_path(path) && path.starts_with(&root))?;
             }
         }
-        if let Some(imported) = i5_imported_owner(&root, &owners[2])? {
+        if owners.len() == 3
+            && let Some(imported) = i5_imported_owner(&root, &owners[2])?
+        {
             owners[2] = imported;
             l::need(raw == l::read(&root.join("provider-setup-plan"), 16384)?.as_slice())?;
             // Retain the ORIGINAL raw plan in the digest. Only identical
@@ -604,16 +618,16 @@ impl Plan {
             originals
                 .iter()
                 .all(|o| o.len() == 160 && o[..128] == originals[0][..128])
-                && originals[0] != originals[1]
-                && originals[0] != originals[2]
-                && originals[1] != originals[2],
+                && originals.iter().enumerate().all(|(index, original)| {
+                    originals[..index].iter().all(|prior| prior != original)
+                }),
         )?;
         Ok(Self {
             root,
             clock,
             worker,
             worker_hash,
-            owners: owners.try_into().map_err(|_| Error::Invalid)?,
+            owners,
         })
     }
 }
@@ -869,7 +883,13 @@ fn provider(raw: &[u8]) -> Result<()> {
             && clock == root.join("clock")
             && domain < 2,
     )?;
-    let names: Vec<&str> = if l::is_current_local_owner_root(&root) {
+    let names: Vec<&str> = if l::is_dpos_p7_root(&root) {
+        if domain == 0 {
+            vec!["p/sa", "p/ra"]
+        } else {
+            vec!["p/sb", "p/rb"]
+        }
+    } else if l::is_current_local_owner_root(&root) {
         if domain == 0 {
             vec!["p/sa", "p/ra", "q/sa", "q/ra", "r/sa", "r/ra"]
         } else {
@@ -1828,11 +1848,189 @@ fn run_offline_sender(plan: &Plan) -> Result<()> {
     })();
     result.and(listener.close()).and(providers.finish())
 }
+/// P7 has one original owner and one self-owned claim archive. Reuse the
+/// existing sender/receive domains and immutable kit; no recipient route or
+/// replacement-device authority is introduced by this setup.
+fn run_p7_original(raw: &[u8], plan: &Plan) -> Result<()> {
+    l::need(l::is_dpos_p7_root(&plan.root) && plan.owners.len() == 1)?;
+    startup("ARCHIVE_PIN", || {
+        l::need(immutable_executable_hash(&plan.worker)? == plan.worker_hash)
+    })?;
+    pndr_mailbox::private_root(&plan.root)?;
+    s26::stable(&plan.root.join("provider-setup-plan"), raw)?;
+    let owner = &plan.owners[0];
+    let original = l::read(&owner.original, 160)?.to_vec();
+    let network = original[..32].try_into().map_err(|_| Error::Invalid)?;
+    let inputs = setup_inputs(raw, &plan.owners)?;
+    s26::stable(
+        &plan.root.join("provider-setup-inputs"),
+        &p::hash(&inputs, &Metrics::default()),
+    )?;
+    let mut seeds = Zeroizing::new([
+        *s26::retained_random(&plan.root.join("service-a"))?,
+        *s26::retained_random(&plan.root.join("service-b"))?,
+    ]);
+    if ed25519_dalek::SigningKey::from_bytes(&seeds[0])
+        .verifying_key()
+        .to_bytes()
+        > ed25519_dalek::SigningKey::from_bytes(&seeds[1])
+            .verifying_key()
+            .to_bytes()
+    {
+        seeds.swap(0, 1);
+    }
+    let domains = [
+        *s26::retained_random(&plan.root.join("domain-a"))?,
+        *s26::retained_random(&plan.root.join("domain-b"))?,
+    ];
+    l::need(domains[0] != domains[1])?;
+    let endpoint = plan.root.join("p");
+    s26::directory(&endpoint)?;
+    let mut pin = Vec::new();
+    path_blob(&mut pin, &plan.worker)?;
+    pin.extend(plan.worker_hash);
+    s26::stable(&endpoint.join("archive-worker-pin"), &pin)?;
+    let roots = ["sa", "sb", "ra", "rb"].map(|name| endpoint.join(name));
+    let session = *s26::retained_random(&plan.root.join("session-a"))?;
+    let domain = |index: usize, delivery: bool| {
+        s26::domain(
+            &roots[index],
+            network,
+            session,
+            &plan.clock,
+            &seeds[index % 2],
+            delivery,
+        )
+    };
+    let mut driver = startup("ASSEMBLE_P", || {
+        assemble_driver(
+            &endpoint,
+            owner.original.clone(),
+            plan.clock.clone(),
+            owner.backend.clone(),
+            plan.worker.clone(),
+            plan.worker_hash,
+            [original.clone(), original.clone()],
+            domain(0, false)?,
+            domain(2, true)?,
+            domain(1, false)?,
+            domain(3, true)?,
+            domains,
+        )
+    })?;
+    let own = own_recipient(&driver)?;
+    let mut enrolled = b"PNDRS17EN\x01".to_vec();
+    l::blob(&mut enrolled, &checked(driver.sender.pair.encode())?)?;
+    l::blob(&mut enrolled, &checked(own.pair.encode())?)?;
+    for domain in 0..2 {
+        enrollment(
+            &mut enrolled,
+            &own.services[domain].catalog,
+            driver.domains[domain],
+        )?;
+        enrollment(
+            &mut enrolled,
+            &driver.sender.services[domain].catalog,
+            driver.domains[domain],
+        )?;
+    }
+    s26::stable(&endpoint.join("own-receive-enrollment"), &enrolled)?;
+    delivery::save_original(
+        &endpoint.join("own-receive-original"),
+        [
+            (own.services[0].endpoint.as_path(), &own.services[0].catalog),
+            (own.services[1].endpoint.as_path(), &own.services[1].catalog),
+        ],
+    )?;
+    l::need(
+        own.pair.original.as_slice() == original.as_slice()
+            && driver.sender.pair.capacity == capacity(&plan.root)
+            && driver.recipient.pair.capacity == capacity(&plan.root),
+    )?;
+    driver.own_receive = Some(own);
+    let kit = startup("KIT_ENCODE_P", || s19::encode_original(&driver))?;
+    s26::stable(&endpoint.join("original-recovery-kit"), &kit)?;
+    s26::stable(
+        &endpoint.join("original-kit-binding"),
+        &p::hash(&kit, &driver.sender.m),
+    )?;
+    let checked = startup("KIT_VERIFY_P", || {
+        s19::load_original_bytes(
+            &kit,
+            &endpoint,
+            driver.owner_backend.clone(),
+            plan.clock.clone(),
+            &plan.worker,
+            plan.worker_hash,
+            true,
+        )
+    })?;
+    l::need(
+        checked.sender.pair == driver.sender.pair
+            && checked.recipient.pair == driver.recipient.pair,
+    )?;
+    let scopes = driver
+        .sender
+        .services
+        .iter()
+        .map(|service| (service.endpoint.clone(), service.catalog.clone()))
+        .chain(
+            driver
+                .recipient
+                .services
+                .iter()
+                .map(|service| (service.endpoint.clone(), service.catalog.clone())),
+        )
+        .collect::<Vec<_>>();
+    let mut providers = startup("PROVIDER_START", || {
+        Providers::start(&plan.root, &plan.clock, &roots, &scopes)
+    })?;
+    startup("ADMISSION_P", || {
+        s30::install_original_admission(&mut driver)
+    })?;
+    startup("INVENTORY_P", || {
+        s26::restore_current_startup_inventory(&mut driver)
+    })?;
+    startup("KEY_P", || {
+        s26::protect_keys(
+            &mut driver,
+            Some(&l::read(&owner.receive, 65536)?),
+            Some(&l::read(&owner.change, 65536)?),
+        )
+    })?;
+    let listener = startup("LISTENER_P", || s26::listener(&endpoint))?;
+    s26::stable(
+        &endpoint.join("bootstrap-ready"),
+        b"CURRENT_LOCAL_REAL_KEY_PROTECTION_READY_NOT_NATIVE_AUTHORITY\n",
+    )?;
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+    }
+    let outcome = (|| {
+        while !STOP.load(Ordering::SeqCst) {
+            providers.check()?;
+            s18::serve_request(
+                listener.listener.as_ref().ok_or(Error::IntegrityFailure)?,
+                &mut driver,
+                true,
+                false,
+            )?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })();
+    outcome.and(listener.close()).and(providers.finish())
+}
+
 fn run_at(raw: &[u8]) -> Result<()> {
     if raw.get(TAG.len()) == Some(&2) {
         return startup("PROVIDER_CHILD", || provider(raw));
     }
     let plan = startup("PLAN", || Plan::parse(raw))?;
+    if l::is_dpos_p7_root(&plan.root) {
+        return run_p7_original(raw, &plan);
+    }
     startup("ARCHIVE_PIN", || {
         l::need(immutable_executable_hash(&plan.worker)? == plan.worker_hash)
     })?;
@@ -2587,6 +2785,17 @@ mod tests {
             for op in [33, 36, 40, 41, 42, 43] {
                 assert!(!original_operation_allowed(&work, op));
             }
+        }
+        let p7 = Path::new(l::PRIVATE_DPOS_P7);
+        assert_eq!(capacity(p7), w::Capacity::DposI5LocalV1);
+        let work = p7.join("p/send");
+        assert!(j5(&work) && !j6(&work));
+        assert!(upload_only(&work, &p7.join("p/recv")));
+        for op in [1, 2, 3, 4, 32, 34, 35, 37, 44, 45, 46] {
+            assert!(original_operation_allowed(&work, op));
+        }
+        for op in [33, 36, 40, 41, 42, 43] {
+            assert!(!original_operation_allowed(&work, op));
         }
         assert!(!l::is_s28_path(&i5.parent().unwrap().join("run-02/p/send")));
         assert!(j5(&base().join("p/send")) && j5(&base().join("q/send")));

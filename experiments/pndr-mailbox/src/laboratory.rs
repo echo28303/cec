@@ -31,6 +31,8 @@ pub const PRIVATE_DPOS_I5: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 pub const PRIVATE_DPOS_P6: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01";
+pub const PRIVATE_DPOS_P7: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
 pub const PRIVATE_S30: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
@@ -46,9 +48,12 @@ pub fn is_current_nam_root(path: &Path) -> bool {
 pub fn is_dpos_p6_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(PRIVATE_DPOS_P6).as_os_str()
 }
+pub fn is_dpos_p7_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(PRIVATE_DPOS_P7).as_os_str()
+}
 /// Existing finite 4096 DATA envelope. Original authority is checked separately.
 pub fn uses_dpos_local_capacity(path: &Path) -> bool {
-    is_dpos_i5_root(path) || is_dpos_p6_root(path)
+    is_dpos_i5_root(path) || is_dpos_p6_root(path) || is_dpos_p7_root(path)
 }
 pub fn is_dpos_i5_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(PRIVATE_DPOS_I5).as_os_str()
@@ -66,11 +71,28 @@ fn is_dpos_p6_path(path: &Path) -> bool {
                 .all(|part| !matches!(part, "" | "." | ".."))
     })
 }
+fn is_dpos_p7_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        (text == PRIVATE_DPOS_P7
+            || text
+                .strip_prefix(PRIVATE_DPOS_P7)
+                .is_some_and(|tail| tail.starts_with('/')))
+            && text
+                .split('/')
+                .skip(1)
+                .all(|part| !matches!(part, "" | "." | ".."))
+    })
+}
 fn is_dpos_i5_path(path: &Path) -> bool {
     path.to_str().is_some_and(|text| {
         (text == PRIVATE_DPOS_I5
-            || text.strip_prefix(PRIVATE_DPOS_I5).is_some_and(|tail| tail.starts_with('/')))
-            && text.split('/').skip(1).all(|part| !matches!(part, "" | "." | ".."))
+            || text
+                .strip_prefix(PRIVATE_DPOS_I5)
+                .is_some_and(|tail| tail.starts_with('/')))
+            && text
+                .split('/')
+                .skip(1)
+                .all(|part| !matches!(part, "" | "." | ".."))
     })
 }
 
@@ -118,6 +140,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(PRIVATE_NAM_S08_SECOND),
         PathBuf::from(PRIVATE_DPOS_I5),
         PathBuf::from(PRIVATE_DPOS_P6),
+        PathBuf::from(PRIVATE_DPOS_P7),
         PathBuf::from(PRIVATE_S29),
         PathBuf::from(PRIVATE_S29_SECOND),
         PathBuf::from(PRIVATE_S30),
@@ -128,6 +151,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         path.starts_with(root)
             && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
             && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
+            && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
     })
 }
 pub fn is_s28_capacity_path(path: &Path) -> bool {
@@ -139,6 +163,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(PRIVATE_NAM_S08_SECOND),
             PathBuf::from(PRIVATE_DPOS_I5),
             PathBuf::from(PRIVATE_DPOS_P6),
+            PathBuf::from(PRIVATE_DPOS_P7),
             parent.join("run-03"),
             parent.join("run-04"),
             parent.join("capacity-recovery-01/offline"),
@@ -155,6 +180,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             path.starts_with(root)
                 && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
                 && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
+                && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
         })
         && path.components().all(|part| {
             matches!(
@@ -2673,6 +2699,34 @@ mod current_local_policy_tests {
             PathBuf::from(format!("{PRIVATE_DPOS_P6}/p/./sa")),
             PathBuf::from(format!("{PRIVATE_DPOS_P6}/p/../q/sa")),
             PathBuf::from(format!("{PRIVATE_DPOS_P6}//p/sa")),
+        ] {
+            assert!(current_local_root(&path).is_none());
+            assert!(!is_s28_capacity_path(&path));
+            assert!(inside(&path).is_err());
+        }
+    }
+    #[test]
+    fn p7_storage_scope_selects_existing_capacity_without_old_authority_roots() {
+        let root = Path::new(PRIVATE_DPOS_P7);
+        assert!(is_dpos_p7_root(root));
+        assert!(!is_dpos_i5_root(root));
+        assert!(!is_current_nam_root(root));
+        for path in [
+            root.to_path_buf(),
+            root.join("p/sa"),
+            root.join("q/ra"),
+            root.join("clock"),
+        ] {
+            assert_eq!(current_local_root(&path).as_deref(), Some(root));
+            assert!(is_s28_capacity_path(&path));
+            assert!(inside(&path).is_ok());
+        }
+        for path in [
+            root.parent().unwrap().join("run-02/p/sa"),
+            PathBuf::from(format!("{PRIVATE_DPOS_P7}-extra/p/sa")),
+            PathBuf::from(format!("{PRIVATE_DPOS_P7}/p/./sa")),
+            PathBuf::from(format!("{PRIVATE_DPOS_P7}/p/../q/sa")),
+            PathBuf::from(format!("{PRIVATE_DPOS_P7}//p/sa")),
         ] {
             assert!(current_local_root(&path).is_none());
             assert!(!is_s28_capacity_path(&path));

@@ -245,6 +245,22 @@ pub enum Action {
     /// Owner association checked after this block's funded rewards by the common reducer.
     AdoptCommission = 10,
 }
+/// A bounded selector into authenticated cumulative SHARE accrual. The reducer
+/// checks the live predecessor and reconstructs all selected economics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommissionSelection {
+    pub predecessor: u64,
+    pub through_height: u64,
+}
+impl CommissionSelection {
+    /// Overlapping cutoffs from one predecessor are one signing obligation.
+    pub fn source(self, binding: Id, pool: Id) -> Id {
+        digest(
+            b"CEC/DPoS/commission-share-source/v1",
+            &[&binding, &pool, &[1], &self.predecessor.to_le_bytes()],
+        )
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct Statement {
     /// Full authenticated ordinary NAM context identity, bound in this same proof.
@@ -258,6 +274,7 @@ pub struct Statement {
     pub checkpoint: Id,
     pub action: Action,
     pub entitlement: Id,
+    pub commission_selection: Option<CommissionSelection>,
     pub genesis_owner: FieldBytes,
     pub root: FieldBytes,
     pub nullifiers: Vec<FieldBytes>,
@@ -281,6 +298,15 @@ impl Statement {
         }
         if self.native_root.is_zero() {
             return Err(Reject::Context);
+        }
+        if self.commission_selection.is_some_and(|s| {
+            !matches!(self.action, Action::Adopt | Action::AdoptCommission)
+                || s.predecessor >= s.through_height
+                || self.outputs.len() != 1
+                || self.outputs[0].1.role != Role::SelfBond
+                || self.outputs[0].1.class != Class::Active
+        }) {
+            return Err(Reject::Encoding);
         }
         let shape = (self.inputs.len(), self.outputs.len());
         let valid = match self.action {
@@ -353,11 +379,17 @@ impl Statement {
         );
         fields.push(self.native_root.field());
         fields.extend(note::asset_limbs(self.nam_context));
+        let selection = self.commission_selection.unwrap_or(CommissionSelection {
+            predecessor: 0,
+            through_height: 0,
+        });
+        fields.push(Fp::from(selection.predecessor));
+        fields.push(Fp::from(selection.through_height));
         Ok(fields)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPCS\x01\x00".to_vec();
+        let mut b = b"DPCS\x02\x00".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -389,10 +421,20 @@ impl Statement {
         );
         b.extend(self.native_root.bytes());
         b.extend(self.nam_context);
+        if matches!(self.action, Action::Adopt | Action::AdoptCommission) {
+            b.push(u8::from(self.commission_selection.is_some()));
+            if let Some(selection) = self.commission_selection {
+                b.extend(selection.predecessor.to_le_bytes());
+                b.extend(selection.through_height.to_le_bytes());
+            }
+        }
+        if b.len() > MAX_STATEMENT_BYTES {
+            return Err(Reject::Bounds);
+        }
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x01\x00" {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x02\x00" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {
@@ -467,6 +509,35 @@ impl Statement {
             .try_into()
             .unwrap();
         offset += 32;
+        let commission_selection = if matches!(action, Action::Adopt | Action::AdoptCommission) {
+            let tag = *b.get(offset).ok_or(Reject::Encoding)?;
+            offset += 1;
+            match tag {
+                0 => None,
+                1 => {
+                    let predecessor = u64::from_le_bytes(
+                        b.get(offset..offset + 8)
+                            .ok_or(Reject::Encoding)?
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let through_height = u64::from_le_bytes(
+                        b.get(offset + 8..offset + 16)
+                            .ok_or(Reject::Encoding)?
+                            .try_into()
+                            .unwrap(),
+                    );
+                    offset += 16;
+                    Some(CommissionSelection {
+                        predecessor,
+                        through_height,
+                    })
+                }
+                _ => return Err(Reject::Encoding),
+            }
+        } else {
+            None
+        };
         if offset != b.len() {
             return Err(Reject::Encoding);
         }
@@ -480,6 +551,7 @@ impl Statement {
             payout_atoms: u64::from_le_bytes(b[103..111].try_into().unwrap()),
             payout_commitment: (!payout.is_zero()).then_some(payout),
             entitlement: b[111..143].try_into().unwrap(),
+            commission_selection,
             genesis_owner: field(143)?,
             root: field(175)?,
             nullifiers,
@@ -631,6 +703,7 @@ impl Witness {
             checkpoint,
             action: Action::Adopt,
             entitlement,
+            commission_selection: None,
             genesis_owner: claim.owner,
             root: FieldBytes::from_field(Fp::ZERO),
             nullifiers: vec![],
@@ -672,6 +745,12 @@ impl Witness {
         witness.statement.action = Action::AdoptCommission;
         witness.statement.fields()?;
         Ok(witness)
+    }
+    /// Bind a finalized-prefix selector in the same owner association proof.
+    pub fn with_commission_selection(mut self, selection: CommissionSelection) -> Result<Self> {
+        self.statement.commission_selection = Some(selection);
+        self.statement.fields()?;
+        Ok(self)
     }
     /// Supply actual retained claims and paths. Economic outputs and the claim-state
     /// anchor remain subject to independent live ledger checks after proof verification.
@@ -729,6 +808,7 @@ impl Witness {
             checkpoint,
             action,
             entitlement: [0; 32],
+            commission_selection: None,
             genesis_owner: FieldBytes::from_field(Fp::ZERO),
             root,
             nullifiers,

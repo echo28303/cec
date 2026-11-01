@@ -113,7 +113,13 @@ fn local_api_endpoint(
         || address.to_string() != selected
         || if manifest["schema_version"] == "cec-dpos-i5-local-network-authorization-v1" {
             nodes.len() != 1
-        } else if manifest["schema_version"] == "cec-dpos-s05-p6-local-network-authorization-v1" {
+        } else if matches!(
+            manifest["schema_version"].as_str(),
+            Some(
+                "cec-dpos-s05-p6-local-network-authorization-v1"
+                    | "cec-dpos-s05-p7-local-network-authorization-v1"
+            )
+        ) {
             nodes.len() != 4
         } else {
             !matches!(nodes.len(), 4 | 9)
@@ -177,6 +183,10 @@ impl CheckedLocalSelection {
                 cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
                 "cec-dpos-s05-p6-local-network-authorization-v1"
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p7-local-v1" {
+                cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-dpos-s05-p7-local-network-authorization-v1"
             } else {
                 "cec-dpos-i5-local-network-authorization-v1"
             }
@@ -470,24 +480,29 @@ pub struct OwnerRuntimeConfig {
     pub history_target: Option<u64>,
 }
 
-/// P6 selects the two distinct ND1 grammars and contact role from the checked
-/// native permit. Merely copying an I5 archive-codec label is insufficient.
+/// P6 and P7 select the distinct ND1 grammars and contact role from their exact
+/// checked native permit. An I5 archive-codec label alone grants no authority.
 #[cfg(feature = "pndr-local-network-candidate")]
-pub(crate) fn check_p6_runtime_workers(
+pub(crate) fn check_selected_runtime_workers(
     genesis: &ApplicationGenesis,
     config: &OwnerRuntimeConfig,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
     let value: serde_json::Value =
         serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
-    if value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
+    let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
+    if !p7 && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
         return Ok(());
     }
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
-        .map_err(|_| Error::Configuration)?;
+    let binding = if p7 {
+        cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
+    } else {
+        cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
+    }
+    .map_err(|_| Error::Configuration)?;
     if !matches!(
         config.services.archive_codec,
         ArchiveCodecSettings::DposI5LocalV1
@@ -822,6 +837,10 @@ impl OwnerRuntimeHandle {
                     == "cec-dpos-s05-p6-local-network-authorization-v1"
                 {
                     ApplicationGenesis::load_dpos_p6_local_with_cancel
+                } else if manifest["schema_version"]
+                    == "cec-dpos-s05-p7-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_dpos_p7_local_with_cancel
                 } else if matches!(
                     config.services.archive_codec,
                     ArchiveCodecSettings::DposI5LocalV1
@@ -877,7 +896,7 @@ impl OwnerRuntimeHandle {
         }
         let contact_pin = config.contact_history_worker.worker()?;
         #[cfg(feature = "pndr-local-network-candidate")]
-        check_p6_runtime_workers(&genesis, &config)?;
+        check_selected_runtime_workers(&genesis, &config)?;
         let seal_pin = config.seal_worker.worker()?;
         let own_root = id(&config.own_contact_root_hex)?;
         let change_root = id(&config.own_change_root_hex)?;
@@ -1566,6 +1585,17 @@ mod dpos_i5_local_selection_tests {
         assert!(local_api_endpoint(&manifest, "127.0.0.1:41000").is_err());
         manifest["nodes"] = serde_json::json!([{"api_address":"127.0.0.1:41000"}]);
         assert!(local_api_endpoint(&manifest, "127.0.0.1:41000").is_err());
+    }
+    #[test]
+    fn p7_route_requires_exact_four_selected_loopback_endpoints() {
+        let mut manifest = serde_json::json!({"schema_version":"cec-dpos-s05-p7-local-network-authorization-v1", "nodes":[
+            {"api_address":"127.0.0.1:42000"}, {"api_address":"127.0.0.1:42001"},
+            {"api_address":"127.0.0.1:42002"}, {"api_address":"127.0.0.1:42003"}
+        ]});
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:42000").is_ok());
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:42004").is_err());
+        manifest["nodes"].as_array_mut().unwrap().pop();
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:42000").is_err());
     }
     #[test]
     fn single_endpoint_requires_explicit_i5_manifest_shape_and_loopback() {

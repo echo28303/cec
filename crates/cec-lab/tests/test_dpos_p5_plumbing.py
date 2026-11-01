@@ -23,7 +23,7 @@ class P5Plumbing(unittest.TestCase):
         hashes={name:hashlib.sha256(name.encode()).hexdigest() for name in lab.PROFILE_FILES}
         value={'schema':'cec-lab-profile-identity-v1','profile_name':lab.ACTIVE_PROFILE_NAME,
             'profile_id_hex':'11'*32,'dpos_i5_local_profile_hex':'22'*32,'dpos_p3_local_profile_hex':'33'*32,
-            'dpos_p5_local_profile_hex':'44'*32,'dpos_p6_local_profile_hex':'55'*32,'artifact_sha256':hashes,'driver_sha256':lab.digest(Path(lab.__file__))}
+            'dpos_p5_local_profile_hex':'44'*32,'dpos_p6_local_profile_hex':'55'*32,'dpos_p7_local_profile_hex':'66'*32,'artifact_sha256':hashes,'driver_sha256':lab.digest(Path(lab.__file__))}
         lab.validate_profile_identity(value,hashes)
         for bad_value in (None,1,'44'*31,'GG'*32):
             bad=copy.deepcopy(value);bad['dpos_p5_local_profile_hex']=bad_value

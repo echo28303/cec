@@ -203,6 +203,22 @@ impl DposP6Local {
     }
 }
 
+/// Fixed-four native finalized-prefix commission SHARE materialization only.
+/// All handover, storage and native-height bounds remain the existing P5 domain.
+/// This data identity grants neither startup nor owner signing authority.
+pub struct DposP7Local;
+impl DposP7Local {
+    pub const MEMBERS: usize = DposP5Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP5Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P7-LOCAL-PREFIX-COMMISSION-SHARES-v1\0");
+        hash.update(DposP5Local::identity());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;
