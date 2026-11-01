@@ -406,6 +406,16 @@ impl Journey {
     fn check_saved_kit(&self) -> Check<Value> {
         let kit = self.root.join("saved-recovery/operator-original-kit");
         let card = self.root.join("saved-recovery/operator-trust.json");
+        let kit_sha256 = pin(&kit)?.sha256_hex;
+        let card_sha256 = pin(&card)?.sha256_hex;
+        let checks = self.root.join("kit-checks");
+        ck(setup::new_directory(&checks), "P10_FRESH_KIT_CHECKS")?;
+        let destination = Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
+        let destination_absent = || {
+            matches!(std::fs::symlink_metadata(destination),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        };
+        need(destination_absent(), "P10_KIT_CHECK_BEFORE_DESTINATION")?;
         let worker = self.role("archive")?;
         let request = crate::pndr_recovery_kit::KitCheckRequest {
             trust: self.recovery_trust()?,
@@ -415,17 +425,73 @@ impl Journey {
                 path: worker.path,
                 sha256: id(&worker.sha256_hex)?,
             },
-            workspace: self.root.join("saved-recovery/original-independent-check"),
+            workspace: checks.join("original-independent-check"),
         };
         let checked = ck(
             crate::pndr_recovery_kit::SoftwareRecoveryKitV1::self_check(&request),
             "P10_CHECK_ORIGINAL_KIT",
         )?;
         need(checked.read_back_authenticated, "P10_KIT_AUTHENTICATION")?;
+        let refuse =
+            |name: &str, trust, factor, expected: fn(&crate::WalletError) -> bool| -> Check<()> {
+                let workspace = checks.join(name);
+                need(
+                    matches!(std::fs::symlink_metadata(&workspace),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "P10_FRESH_KIT_REFUSAL_WORKSPACE",
+                )?;
+                let negative = crate::pndr_recovery_kit::KitCheckRequest {
+                    trust,
+                    factor,
+                    kit: kit.clone(),
+                    worker: ArchiveWorkerPin {
+                        path: request.worker.path.clone(),
+                        sha256: request.worker.sha256,
+                    },
+                    workspace: workspace.clone(),
+                };
+                let result = crate::pndr_recovery_kit::SoftwareRecoveryKitV1::self_check(&negative);
+                need(
+                    result.as_ref().is_err_and(|error| expected(error)),
+                    "P10_ORIGINAL_KIT_EXPECTED_REFUSAL",
+                )?;
+                need(
+                    destination_absent() && !workspace.exists(),
+                    "P10_REFUSAL_BEFORE_WRITER",
+                )
+            };
+        refuse(
+            "login-only",
+            request.trust.clone(),
+            crate::pndr_recovery_kit::RecoveryFactor::LoginOnly,
+            |error| matches!(error, crate::WalletError::RecoveryGuarded),
+        )?;
+        let mut wrong_original = request.trust.clone();
+        wrong_original.original[0] ^= 1;
+        refuse(
+            "wrong-original-card",
+            wrong_original,
+            crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
+            |error| matches!(error, crate::WalletError::Network),
+        )?;
+        let mut wrong_receive = request.trust.clone();
+        wrong_receive.receive_root[0] ^= 1;
+        refuse(
+            "wrong-receive-root",
+            wrong_receive,
+            crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
+            |error| matches!(error, crate::WalletError::Network),
+        )?;
+        need(
+            pin(&kit)?.sha256_hex == kit_sha256 && pin(&card)?.sha256_hex == card_sha256,
+            "P10_ORIGINAL_KIT_CARD_UNCHANGED",
+        )?;
         Ok(
             json!({"status":"ORIGINAL_KIT_AND_CARD_CHECKED","kit":kit,"card":card,
-            "kit_sha256":pin(&kit)?.sha256_hex,"card_sha256":pin(&card)?.sha256_hex,
-            "original_files":checked.original_files,"refreshed":false}),
+            "kit_sha256":kit_sha256,"card_sha256":card_sha256,
+            "original_files":checked.original_files,"refreshed":false,
+            "login_only_refused":true,"wrong_original_card_refused":true,"wrong_receive_root_refused":true,
+            "refusals_before_writable_destination":true,"kit_card_unchanged":true}),
         )
     }
     fn restore(&self, resume: bool, stop_after_fence: bool) -> Check<Value> {
