@@ -63,6 +63,79 @@ pub fn artifact_kind(kind: u8) -> Result<ArtifactKind> {
         _ => return Err(Code::Malformed),
     })
 }
+/// Cached signature bytes need the same final authority check as a newly
+/// signed response. Other artifacts remain available during financial pause.
+pub(crate) fn validate_artifact_emission(
+    kind: ArtifactKind,
+    bytes: &[u8],
+    validate: impl FnOnce(&cec_core::certificate::Vote) -> Result<()>,
+) -> Result<()> {
+    let phase = match kind {
+        ArtifactKind::ReserveVote => Phase::Reserve,
+        ArtifactKind::PublishVote => Phase::Publish,
+        ArtifactKind::RecoverVote => Phase::Recover,
+        _ => return Ok(()),
+    };
+    let vote = cec_core::certificate::Vote::decode(bytes).map_err(error::core)?;
+    if vote.phase != phase {
+        return Err(Code::InvalidCertificate);
+    }
+    validate(&vote)
+}
+
+/// Run after the blocking handler returns, immediately before transport
+/// dispatch. Fetch replies select their artifact through the original request;
+/// a response-kind-only check would miss cached votes carried by kind 7.
+pub(crate) fn validate_response_emission(
+    context: &cec_core::wire::Context,
+    max: usize,
+    request: &[u8],
+    kind: u8,
+    body: &[u8],
+    validate: impl FnOnce(&cec_core::certificate::Vote) -> Result<()>,
+) -> Result<()> {
+    let direct = match kind {
+        2 => Some(ArtifactKind::ReserveVote),
+        4 => Some(ArtifactKind::PublishVote),
+        12 => Some(ArtifactKind::RecoverVote),
+        _ => None,
+    };
+    if let Some(selected) = direct {
+        return validate_artifact_emission(selected, body, validate);
+    }
+    if kind != 7 {
+        return Ok(());
+    }
+    let frame = Frame::decode(request, context, max).map_err(error::core)?;
+    if frame.message_type != 6 {
+        return Err(Code::Malformed);
+    }
+    let mut r = Reader::new(frame.body, max).map_err(error::core)?;
+    let tx: Id = r.fixed().map_err(error::core)?;
+    let selected = match r.u8().map_err(error::core)? {
+        3 => Some(ArtifactKind::PublishVote),
+        5 => Some(ArtifactKind::RecoverVote),
+        _ => None,
+    };
+    r.finish().map_err(error::core)?;
+    let Some(selected) = selected else {
+        return Ok(());
+    };
+    let mut r = Reader::new(body, max).map_err(error::core)?;
+    let status = r.u16().map_err(error::core)?;
+    let artifact = r.bytes(max).map_err(error::core)?;
+    r.finish().map_err(error::core)?;
+    match status {
+        0 if artifact.is_empty() => Ok(()),
+        1 => validate_artifact_emission(selected, artifact, |vote| {
+            if vote.tx != tx {
+                return Err(Code::InvalidCertificate);
+            }
+            validate(vote)
+        }),
+        _ => Err(Code::Malformed),
+    }
+}
 pub fn cheap_payment(node: &Node, raw: &[u8]) -> Result<()> {
     cheap_payment_for(node, raw, 1)
 }
@@ -354,6 +427,119 @@ mod recovery_tests {
                 .try_into()
                 .unwrap(),
         }
+    }
+    #[test]
+    fn cached_vote_returns_recheck_authority_after_handoff() {
+        let context = context();
+        let tx = [5; 32];
+        let key = identity::Keypair::generate_ed25519();
+        for (selected, phase, selector, response_kind) in [
+            (ArtifactKind::PublishVote, Phase::Publish, 3, 4),
+            (ArtifactKind::RecoverVote, Phase::Recover, 5, 12),
+        ] {
+            let signed = vote(&key, &context, tx, 0, phase);
+            let raw = signed.encode();
+            // This is the HTTP cached-artifact dispatch after its read await.
+            assert_eq!(
+                validate_artifact_emission(selected, &raw, |returned| {
+                    assert_eq!(returned, &signed);
+                    Err(Code::SafetyHalt)
+                }),
+                Err(Code::SafetyHalt)
+            );
+            let mut request_body = tx.to_vec();
+            request_body.push(selector);
+            let request = fixed::encode(&context, 6, [4; 16], &request_body, 65536).unwrap();
+            let body = response_body(1, &raw).unwrap();
+            // Fetch response 7 must check the exact cached vote too.
+            assert_eq!(
+                validate_response_emission(&context, 65536, &request, 7, &body, |returned| {
+                    assert_eq!(returned, &signed);
+                    Err(Code::SafetyHalt)
+                }),
+                Err(Code::SafetyHalt)
+            );
+            assert_eq!(
+                validate_response_emission(&context, 65536, &request, response_kind, &raw, |_| {
+                    Err(Code::SafetyHalt)
+                }),
+                Err(Code::SafetyHalt)
+            );
+            assert!(
+                validate_response_emission(
+                    &context,
+                    65536,
+                    &request,
+                    7,
+                    &body[..body.len() - 1],
+                    |_| Ok(())
+                )
+                .is_err()
+            );
+            let wrong_tx = vote(&key, &context, [9; 32], 0, phase).encode();
+            assert_eq!(
+                validate_response_emission(
+                    &context,
+                    65536,
+                    &request,
+                    7,
+                    &response_body(1, &wrong_tx).unwrap(),
+                    |_| panic!("wrong transaction reached emission")
+                ),
+                Err(Code::InvalidCertificate)
+            );
+            let wrong_phase = vote(&key, &context, tx, 0, Phase::Reserve).encode();
+            assert_eq!(
+                validate_artifact_emission(selected, &wrong_phase, |_| panic!(
+                    "wrong phase reached emission"
+                )),
+                Err(Code::InvalidCertificate)
+            );
+            assert_eq!(
+                validate_response_emission(
+                    &context,
+                    65536,
+                    &request,
+                    7,
+                    &response_body(0, &[]).unwrap(),
+                    |_| panic!("missing vote reached emission")
+                ),
+                Ok(())
+            );
+        }
+        // A financial pause does not close historical data and receipt reads.
+        for (selected, selector) in [
+            (ArtifactKind::Payment, 1),
+            (ArtifactKind::ReservationCertificate, 2),
+            (ArtifactKind::Receipt, 4),
+        ] {
+            assert_eq!(
+                validate_artifact_emission(selected, b"historical data", |_| panic!(
+                    "history reached signing gate"
+                )),
+                Ok(())
+            );
+            let mut request_body = tx.to_vec();
+            request_body.push(selector);
+            let request = fixed::encode(&context, 6, [4; 16], &request_body, 65536).unwrap();
+            assert_eq!(
+                validate_response_emission(
+                    &context,
+                    65536,
+                    &request,
+                    7,
+                    &response_body(1, b"historical data").unwrap(),
+                    |_| panic!("history reached signing gate")
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            validate_response_emission(&context, 65536, &[], 9, b"receipt status", |_| panic!(
+                "status reached signing gate"
+            )),
+            Ok(())
+        );
     }
     #[test]
     fn recovery_votes_reject_substitutions_and_require_unique_quorum() {

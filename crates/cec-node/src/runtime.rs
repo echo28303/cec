@@ -853,11 +853,9 @@ where
                     let (mut kind,mut body,mut pending)=match result {Ok(response)=>response,Err(code)=>(10,(code as u16).to_le_bytes().to_vec(),None)};
                     // A seal/authority change may have happened after the
                     // blocking worker returned its durable cached response.
-                    if matches!(kind,2|4|12) {
-                        let emission=cec_core::certificate::Vote::decode(&body).map_err(error::core)
-                            .and_then(|vote|node.writer.validate_signed_vote_emission(&vote).map_err(error::store));
-                        if let Err(code)=emission {kind=10;body=(code as u16).to_le_bytes().to_vec();pending=None;}
-                    }
+                    let emission=peer::validate_response_emission(&node.context,node.descriptor.limits().max_frame_bytes,
+                        &incoming.bytes,kind,&body,|vote|node.writer.validate_signed_vote_emission(vote).map_err(error::store));
+                    if let Err(code)=emission {kind=10;body=(code as u16).to_le_bytes().to_vec();pending=None;}
                     if incoming.respond_confirmed(kind,&body).await.is_ok()&& let Some(id)=pending{let writer=node.writer.clone();let _=node.blocking(move||writer.mark_delivered(id).map_err(error::store)).await;}
                 });
             }

@@ -651,6 +651,9 @@ impl Node {
                     cec_api::ArtifactKind::Receipt => ArtifactKind::Receipt,
                 };
                 let artifact = self.read(move |node| node.writer.artifacts(selected, tx, 1).map_err(error::store)?.pop().ok_or(Code::NotFound)).await?;
+                // Recheck after the async read handoff: a seal may have
+                // invalidated these cached signature bytes in the meantime.
+                peer::validate_artifact_emission(selected, &artifact, |vote| self.writer.validate_signed_vote_emission(vote).map_err(error::store))?;
                 Ok(
                     json!({"tx_id_hex":tx_id_hex,"kind":kind,"artifact_b64":cec_api::encode(&artifact)}),
                 )
