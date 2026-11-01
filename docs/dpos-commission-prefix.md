@@ -38,6 +38,13 @@ proof-bound private claim. Inclusion records `k`; the selected cutoff remains
 `h`. Outstanding minted units after `h` stay with the same owner. A second claim
 uses the advanced predecessor and covers only a later disjoint prefix.
 
+Proposal checking folds selected shares at the prospective inclusion height in
+an incomplete, transient clone. It checks sequential source consumption and
+capacity without inventing a native block, reward, timestamp or authority event.
+Authority lookup still uses retained native records and already emitted updates.
+This clone cannot be encoded, staged or activated; finalized application starts
+independently from the committed state and authenticates the real native input.
+
 Reward-only progress and authority changes do not change the claim checkpoint.
 Existing claim-state/root checks remain in place; this does not promise survival
 through arbitrary concurrent claim-tree mutation. Consumption and uncertainty
@@ -84,3 +91,7 @@ retained unchanged through real rewards and all-four H01, and submitted afterwar
 C2 follows normal reopening of the same owner. Four independent signed F/F+1
 replays and the owner's view establish lineage and all-pool conservation. The
 support report records actual execution, attempts, heights and remaining gates.
+An exact P7 node-correction selection can appoint reviewed immutable node and
+launcher artifacts for the stopped original fixture. It preserves the original
+manifest, generator, native roles, owner command and signing history. A durable
+receipt resumes through the existing backlog relay without another owner Submit.

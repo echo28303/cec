@@ -1058,7 +1058,8 @@ class Run:
     def __init__(self, path: Path, *, context: RunContext | None = None,
                  runtime_selection: Path | None = None, runtime_selection_sha256: str | None = None,
                  s28_node_selection: Path | None = None, s28_node_selection_sha256: str | None = None,
-                 controller_build_id: str | None = None, controller_build: dict | None = None):
+                 controller_build_id: str | None = None, controller_build: dict | None = None,
+                 p7_node_selection: Path | None = None, p7_node_selection_sha256: str | None = None):
         require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
         self._context = context
         self._runtime_binaries = {}
@@ -1066,6 +1067,7 @@ class Run:
         self._compiled_profile_identity = None
         self.runtime_selection = None
         self._s28_node_selection = None
+        self._p7_node_selection = None
         self._nam_supply_controller = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
@@ -1140,6 +1142,13 @@ class Run:
                     "NAM_SUPPLY_CONTROLLER_EXCLUSIVE")
             self._nam_supply_controller = (controller_build_id, json.loads(encoded(controller_build)))
             self._check_nam_supply_controller()
+        if p7_node_selection is not None or p7_node_selection_sha256 is not None:
+            require(context is None and runtime_selection is None and runtime_selection_sha256 is None
+                    and s28_node_selection is None and s28_node_selection_sha256 is None
+                    and controller_build_id is None and controller_build is None,
+                    "P7_NODE_SELECTION_EXCLUSIVE")
+            self._select_p7_node(p7_node_selection, p7_node_selection_sha256)
+            self.require_active_profile()
         if context is not None:
             context.bind(self)
 
@@ -1189,6 +1198,103 @@ class Run:
                 and digest(immutable_file(self.path, driver["file"])) == driver["sha256"],
                 "NAM_SUPPLY_ORIGINAL_DRIVER_PIN")
         return build_id, row["sha256"]
+
+    def _select_p7_node(self, path, expected_sha256):
+        """Reviewed P7 preview correction; all original financial state stays in place."""
+        scope = ROOT / ".local/CEC-DPoS/S05-P7/run-01"
+        require(ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source")
+                and self.path == scope / "native" and self._dpos_p7 is True
+                and self._context is None and self.runtime_selection is None
+                and self._s28_node_selection is None and self._nam_supply_controller is None
+                and path is not None and type(expected_sha256) is str
+                and re.fullmatch(r"[0-9a-f]{64}", expected_sha256), "P7_NODE_SELECTION_SCOPE")
+        path = Path(path)
+        require(path == scope / "correction-node-selection.json", "P7_NODE_SELECTION_PATH")
+        value = s28_node_selection_json(path, expected_sha256)
+        require(type(value) is dict and set(value) == {"schema", "run", "original_manifest_sha256",
+                "artifact_store", "build_id", "roles", "source_expected", "review"}
+                and value["schema"] == "cec-dpos-s05-p7-node-correction-v1"
+                and value["run"] == str(self.path) and value["original_manifest_sha256"] == self.manifest_hash
+                and type(value["build_id"]) is str and re.fullmatch(r"[0-9a-f]{64}", value["build_id"])
+                and type(value["roles"]) is dict and set(value["roles"]) == {"node", "launcher"},
+                "P7_NODE_SELECTION_SCHEMA")
+        sources = value["source_expected"]
+        mandatory = {"C/scripts/cec-lab", "C/scripts/cec_artifacts.py", "C/Cargo.lock",
+                     "C/crates/cec-node/src/runtime.rs", "C/crates/cec-abci/src/application.rs",
+                     "C/crates/cec-ledger/src/state_view.rs", "C/crates/cec-ledger/src/staking/accountant.rs",
+                     "C/crates/cec-ledger/src/staking/rewards.rs", "C/crates/cec-ledger/src/staking/scheduler.rs",
+                     "C/crates/cec-ledger/src/staking/mod.rs", "C/crates/cec-ledger/src/staking/codec.rs"}
+        require(type(sources) is dict and mandatory <= sources.keys() and len(sources) <= 256,
+                "P7_NODE_SOURCE_SCHEMA")
+        for name, expected in sources.items():
+            require(type(name) is str and name.startswith("C/") and type(expected) is str
+                    and re.fullmatch(r"[0-9a-f]{64}", expected), "P7_NODE_SOURCE_SCHEMA")
+            relative = Path(name[2:])
+            require(not relative.is_absolute() and relative.parts and relative.as_posix() == name[2:]
+                    and all(part not in ("..", ".local", ".git") for part in relative.parts)
+                    and (name in mandatory or name == "C/Cargo.toml"
+                         or name.startswith(("C/crates/", "C/scripts/")) and relative.suffix in (".rs", ".toml", ".py")),
+                    "P7_NODE_SOURCE_PATH")
+            source = ROOT / relative
+            require(source.resolve(strict=True) == source and source.is_file() and digest(source) == expected,
+                    "P7_NODE_SOURCE_CHANGED")
+        review = value["review"]
+        require(type(review) is dict and set(review) == {"path", "sha256"}
+                and review["path"] == str(scope / "correction-node-review.json")
+                and type(review["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", review["sha256"]),
+                "P7_NODE_REVIEW_PATH")
+        reviewed = s28_node_selection_json(Path(review["path"]), review["sha256"])
+        require(type(reviewed) is dict and reviewed.get("status") == "ACCEPT"
+                and reviewed.get("run") == value["run"] and reviewed.get("original_manifest_sha256") == self.manifest_hash
+                and reviewed.get("build_id") == value["build_id"] and reviewed.get("source_expected") == sources
+                and reviewed.get("selected_roles") == {role: row.get("sha256") for role, row in value["roles"].items() if type(row) is dict}
+                and reviewed.get("unchanged_financial_context") is True,
+                "P7_NODE_REVIEW_BINDING")
+        require(type(value["artifact_store"]) is str, "P7_NODE_STORE_PATH")
+        store = s28_node_artifact_store(value["artifact_store"])
+        require(str(store.root) == value["artifact_store"], "P7_NODE_STORE_PATH")
+        _, build = store.select(value["build_id"])
+        provenance = build.get("provenance", {})
+        require(set(build["roles"]) == {"node", "launcher"} and provenance.get("source_expected") == sources
+                and provenance.get("source_dirty") is False
+                and type(provenance.get("source_revision")) is str and re.fullmatch(r"[0-9a-f]{40}", provenance["source_revision"])
+                and "pndr-local-network-candidate" in provenance.get("features", []), "P7_NODE_BUILD_PROVENANCE")
+        for role, row in value["roles"].items():
+            require(type(row) is dict and set(row) == {"path", "sha256", "bytes"}
+                    and type(row["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
+                    and type(row["bytes"]) is int and 0 < row["bytes"] <= 1024**3
+                    and build["roles"].get(role) == {"sha256": row["sha256"], "bytes": row["bytes"]}, "P7_NODE_ROLE_PIN")
+            executable = store.verify(row["sha256"], row["bytes"])
+            require(str(executable) == row["path"] and executable.resolve(strict=True) == executable
+                    and executable.stat().st_mode & 0o222 == 0, "P7_NODE_OBJECT_PATH")
+        launcher = value["roles"]["launcher"]
+        executing = Path(__file__).resolve(strict=True)
+        require(executing in (ROOT / "scripts/cec-lab", Path(launcher["path"]))
+                and executing.stat().st_size == launcher["bytes"] and digest(executing) == launcher["sha256"]
+                and sources["C/scripts/cec-lab"] == launcher["sha256"], "P7_NODE_EXECUTING_LAUNCHER")
+        # Native/permit/profile originals are still checked through the manifest;
+        # this selection appoints only corrected node execution and this launcher.
+        s28_node_selection_json(path, expected_sha256)
+        s28_node_selection_json(Path(review["path"]), review["sha256"])
+        self._p7_node_selection = {"path": str(path), "sha256": expected_sha256, "value": value,
+            "node_path": str(self.path / "bin" / ("cec-node-p7-" + value["roles"]["node"]["sha256"]))}
+
+    def _prepare_p7_node(self, processes):
+        selected = getattr(self, "_p7_node_selection", None)
+        if selected is None:
+            return
+        require(not any(self.check_process(row) for row in processes), "P7_NODE_SELECTION_REQUIRES_STOPPED_RUN")
+        self._select_p7_node(selected["path"], selected["sha256"])
+        selected = self._p7_node_selection
+        row = selected["value"]["roles"]["node"]
+        target = Path(selected["node_path"])
+        require(target == self.path / "bin" / ("cec-node-p7-" + row["sha256"]), "P7_NODE_OWNED_PATH")
+        private(target.parent, True)
+        if not os.path.lexists(target):
+            store = s28_node_artifact_store(selected["value"]["artifact_store"])
+            store.materialize(row["sha256"], target, row["bytes"])
+        # Also validates an existing unique object without replacing it.
+        self.binary("node")
 
     def _select_s28_node(self, path, expected_sha256):
         """Reviewed node-only continuation; original run inputs remain immutable."""
@@ -1533,6 +1639,16 @@ class Run:
         return request(address, body, token=token, timeout=timeout)
 
     def binary(self, name: str) -> str:
+        correction = getattr(self, "_p7_node_selection", None)
+        if name == "node" and correction is not None:
+            row = correction["value"]["roles"]["node"]
+            path = Path(correction["node_path"])
+            require(path == self.path / "bin" / ("cec-node-p7-" + row["sha256"])
+                    and path.resolve(strict=True) == path and path.is_file()
+                    and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o222 == 0
+                    and path.stat().st_size == row["bytes"]
+                    and digest(path) == row["sha256"], "P7_NODE_OBJECT_CHANGED")
+            return str(path)
         selected = getattr(self, "_s28_node_selection", None)
         if name == "node" and selected is not None:
             row = selected["value"]["roles"]["node"]
@@ -1547,6 +1663,8 @@ class Run:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
     def binary_sha256(self, name: str) -> str:
+        if name == "node" and getattr(self, "_p7_node_selection", None) is not None:
+            return self._p7_node_selection["value"]["roles"]["node"]["sha256"]
         if name == "node" and getattr(self, "_s28_node_selection", None) is not None:
             return self._s28_node_selection["value"]["roles"]["node"]["sha256"]
         return getattr(self, "_runtime_binaries", {}).get(name, self.manifest["binaries"][name])["sha256"]
@@ -1584,6 +1702,14 @@ class Run:
         if getattr(self, "_nam_supply_controller", None) is not None:
             controller_binding = self._check_nam_supply_controller()
             expected_driver = self.manifest["binaries"]["driver"]["sha256"]
+        elif getattr(self, "_p7_node_selection", None) is not None:
+            selected = self._p7_node_selection
+            self._select_p7_node(selected["path"], selected["sha256"])
+            expected_driver = self.manifest["binaries"]["driver"]["sha256"]
+            require(self.manifest.get("driver_sha256") == expected_driver
+                    and digest(immutable_file(self.path, self.manifest["binaries"]["driver"]["file"])) == expected_driver,
+                    "P7_NODE_ORIGINAL_DRIVER_PIN")
+            controller_binding = selected["sha256"]
         elif getattr(self, "_s28_node_selection", None) is not None:
             # Only this separately reviewed launcher may query the retained
             # generator against its original, still-pinned driver identity.
@@ -2007,6 +2133,11 @@ class Run:
                       "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                       "executable": executable, "argv": argv, "log": "logs/" + name_log,
                       "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
+            if kind == "node" and getattr(self, "_p7_node_selection", None) is not None:
+                selected = self._p7_node_selection
+                record["p7_node_selection_sha256"] = selected["sha256"]
+                record["node_binary_sha256"] = selected["value"]["roles"]["node"]["sha256"]
+                record["native_launcher_sha256"] = selected["value"]["roles"]["launcher"]["sha256"]
             if kind == "node" and getattr(self, "_s28_node_selection", None) is not None:
                 selected = self._s28_node_selection
                 record["node_selection_sha256"] = selected["sha256"]
@@ -2158,6 +2289,7 @@ class Run:
             self.enforce_workload_envelope()
             processes, created = self.processes(), []
             self._prepare_s28_node(processes)
+            self._prepare_p7_node(processes)
             initial_ids = {r["pid"] for r in processes if self.check_process(r)}
             allowed = set(read_json(self.path / "cpu-envelope.json")["selected_cpus"])
             for record in processes:

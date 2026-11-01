@@ -916,6 +916,15 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         }
                         deferred_commission.push(claim.clone());
                     } else {
+                        if !native_authenticated && claim.statement().commission_selection.is_some()
+                        {
+                            // Descriptor admission and the staking profile both
+                            // retain their class gates. This ordered proposal
+                            // fold cannot create durable/native financial state.
+                            staking
+                                .begin_commission_proposal(height)
+                                .map_err(LedgerError::Staking)?;
+                        }
                         staking.apply_checked(claim).map_err(LedgerError::Staking)?;
                     }
                 }

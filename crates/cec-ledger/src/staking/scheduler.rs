@@ -158,12 +158,19 @@ impl State {
     }
     /// Actual retained native authority, plus already emitted immutable updates.
     pub fn authority_snapshot(&self, height: u64) -> Result<AuthoritySnapshot> {
+        // A proposal can fold ownership at a prospective height without a
+        // native record. Only actual retained records extend authority history.
+        let retained_height = self
+            .blocks
+            .last_key_value()
+            .map(|(h, _)| *h)
+            .unwrap_or(self.config.initial_height - 1);
         if height < self.config.initial_height
-            || height > self.height.checked_add(2).ok_or(Reject::Bounds)?
+            || height > retained_height.checked_add(2).ok_or(Reject::Bounds)?
         {
             return Err(Reject::Context);
         }
-        let selected = if height > self.height {
+        let selected = if height > retained_height {
             self.schedules
                 .range(..=height)
                 .next_back()
@@ -202,7 +209,7 @@ impl State {
         Ok(self.authority_snapshot(height)?.powers)
     }
     pub fn historical(&self, height: u64) -> Result<Vec<Power>> {
-        if height > self.height {
+        if !self.blocks.contains_key(&height) {
             return Err(Reject::Context);
         }
         self.authority_at(height)
@@ -237,6 +244,45 @@ impl State {
     }
     pub fn observed_evidence(&self) -> &[ObservedEvidence] {
         &self.evidence
+    }
+    /// Fold selected SHARE ownership for proposal checking only. There is no
+    /// native block, timestamp, evidence, authority activation or reward here.
+    /// The existing incomplete-phase marker makes durable encoding refuse this
+    /// clone; the evaluator also keeps native_authenticated=false, so ledger
+    /// activation and native-candidate reuse remain closed.
+    pub(crate) fn begin_commission_proposal(&mut self, height: u64) -> Result<()> {
+        if !(self.config.native_commission_shares()
+            || self.config.local_profile == commission_core_profile()
+            || self.config.local_profile == financial_handover_core_profile())
+            || self.blocks.contains_key(&height)
+            || self.blocks.len() >= MAX_BLOCKS
+        {
+            return Err(Reject::Authorization);
+        }
+        if self.in_progress.is_some() {
+            // Continue the same ordered hypothetical fold, retaining its live
+            // cursor, consumption, claim anchor and terminal-capacity checks.
+            return if self.height == height {
+                Ok(())
+            } else {
+                Err(Reject::Context)
+            };
+        }
+        if height != self.height.checked_add(1).ok_or(Reject::Bounds)? {
+            return Err(Reject::Context);
+        }
+        let mut next = self.clone();
+        next.height = height;
+        next.in_progress = Some(BlockEffects {
+            validator_update: None,
+            effective: next.current.clone(),
+            exits: vec![],
+            reward_atoms: 0,
+            fee_atoms: 0,
+        });
+        next.validate()?;
+        *self = next;
+        Ok(())
     }
     /// ONLY the common ledger's authenticated finalized/replay path calls this.
     /// Ingest the complete native evidence set before E and any owner closure.

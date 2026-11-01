@@ -424,6 +424,55 @@ fn genuine_finalized_prefix_exclusion_and_durable_replay() {
     assert_eq!(one, bytes_before);
     let target = memory.cec_roster_at(242).unwrap();
     assert_ne!(old.authority_tag(), target.authority_tag());
+    // At E itself the prospective owner fold must retain the immutable update
+    // emitted at H240, while refusing to invent an actual E242 history record.
+    // Real fixture signatures make this an adversarial core receipt only; no
+    // guarded financial operation occurs before sealing the original H01 cut.
+    let boundary_keys = (0..4)
+        .map(|i| {
+            SigningKey::from_bytes(
+                &std::fs::read(config(&directory.0, i).identity.join("cec-signing-key.bin"))
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let boundary_entry = terminal_entry_at(&memory, &one, &boundary_keys, 241);
+    let emitted = memory.staking().unwrap().authority_snapshot(242).unwrap();
+    assert_eq!(emitted.effective_height, 242);
+    let before_boundary = memory.state_hash();
+    let prepared_boundary = memory
+        .proposal_candidates_with_context(
+            &crypto,
+            BlockContext {
+                engine_hash: None,
+                ..context(242)
+            },
+            vec![boundary_entry.clone()],
+        )
+        .prepare_selected(&[0])
+        .unwrap();
+    let processed_boundary = memory
+        .prepare_with_context(&crypto, context(242), &[boundary_entry])
+        .unwrap();
+    for preview in [&prepared_boundary, &processed_boundary] {
+        assert!(!preview.native_authenticated());
+        assert!(preview.native_block_input().unwrap().is_none());
+        let state = preview.staking().unwrap();
+        let projected = state.authority_snapshot(242).unwrap();
+        assert_eq!(projected.effective_height, emitted.effective_height);
+        assert_eq!(projected.identity, emitted.identity);
+        assert_eq!(projected.powers, emitted.powers);
+        assert!(state.historical(242).is_err());
+        assert_eq!(state.funded_subsidy_atoms(), 241 * 4_000_000);
+        assert!(state.encode().is_err());
+        let mut would_activate = memory.clone();
+        assert!(would_activate.activate(preview).is_err());
+        assert_eq!(would_activate.state_hash(), before_boundary);
+    }
+    assert_eq!(memory.height(), 241);
+    assert_eq!(memory.state_hash(), before_boundary);
     let transition = writers[0].handover_transition().unwrap();
     let reports = writers
         .iter()
@@ -458,6 +507,87 @@ fn genuine_finalized_prefix_exclusion_and_durable_replay() {
     );
     assert_eq!(memory.height(), 242);
     let entry1 = certified_entry(&writers, &one, Some(&old_rc));
+    // Exercise both ABCI proposal interfaces before genuine native FinalizeBlock.
+    // Preparing a valid old prefix may project its cursor/claim, but it cannot
+    // manufacture native funding history or become a persistable ledger state.
+    let proposal_context = BlockContext {
+        engine_hash: None,
+        ..context(243)
+    };
+    let process_context = context(243);
+    let proposal =
+        memory.proposal_candidates_with_context(&crypto, proposal_context, vec![entry1.clone()]);
+    assert!(proposal.iter().all(|(_, _, checked)| checked.is_ok()));
+    let prepared = proposal.prepare_selected(&[0]).unwrap();
+    let processed = memory
+        .prepare_with_context(&crypto, process_context, std::slice::from_ref(&entry1))
+        .unwrap();
+    for preview in [&prepared, &processed] {
+        assert!(!preview.native_authenticated());
+        assert!(preview.native_block_input().unwrap().is_none());
+        let projected = preview.staking().unwrap();
+        assert!(projected.encode().is_err());
+        assert_eq!(
+            projected.commission_credits(pool).unwrap()[&c1.identity].applied_height,
+            243
+        );
+        assert_eq!(projected.funded_subsidy_atoms(), 242 * 4_000_000);
+        let mut would_activate = memory.clone();
+        assert!(would_activate.activate(preview).is_err());
+        assert_eq!(would_activate.state_hash(), memory.state_hash());
+    }
+    assert!(matches!(
+        writers[0].stage_checkpoint(processed, process_context.engine_hash.unwrap()),
+        Err(StoreError::Configuration)
+    ));
+    assert!(writers[0].checkpoint_record(243).unwrap().is_none());
+    assert!(!writers[0].status().unwrap().signing_halted);
+    // This deliberately adversarial envelope uses real fixture signatures, not
+    // guarded authorization: the earlier guarded votes already proved that a
+    // conflicting sufficient alternate certificate cannot actually be emitted.
+    // It tests the reducer's same-source overlap check without another ZK proof.
+    let adversarial_keys = (0..4)
+        .map(|i| {
+            SigningKey::from_bytes(
+                &std::fs::read(config(&directory.0, i).identity.join("cec-signing-key.bin"))
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let alternate_entry = terminal_entry(&memory, &alternate, &adversarial_keys);
+    let mut overlap_entries = vec![entry1.clone(), alternate_entry];
+    overlap_entries.sort_by_key(|entry| memory.entry_id(entry).unwrap());
+    let offered =
+        memory.proposal_candidates_with_context(&crypto, proposal_context, overlap_entries.clone());
+    assert!(offered.iter().all(|(_, _, checked)| checked.is_ok()));
+    assert!(offered.prepare_selected(&[0, 1]).is_err());
+    assert!(
+        memory
+            .prepare_with_context(&crypto, process_context, &overlap_entries)
+            .is_err()
+    );
+    let duplicate_entries = vec![entry1.clone(), entry1.clone()];
+    assert!(
+        memory
+            .proposal_candidates_with_context(&crypto, proposal_context, duplicate_entries.clone())
+            .prepare_selected(&[0, 1])
+            .is_err()
+    );
+    assert!(
+        memory
+            .prepare_with_context(&crypto, process_context, &duplicate_entries)
+            .is_err()
+    );
+    assert!(
+        memory
+            .staking()
+            .unwrap()
+            .commission_credits(pool)
+            .unwrap()
+            .is_empty()
+    );
     let before = memory.state_hash();
     let empty = memory
         .prepare_with_native_context(&crypto, context(243), &[], &native(&memory, 243))
@@ -900,8 +1030,16 @@ fn genuine_finalized_prefix_exclusion_and_durable_replay() {
 // construction. No signing-history/authority-transfer claim is made for the
 // memory-only blocks after the four-store sequence above.
 fn terminal_entry(ledger: &Ledger, bytes: &[u8], keys: &[SigningKey]) -> Vec<u8> {
+    terminal_entry_at(ledger, bytes, keys, ledger.height() + 1)
+}
+fn terminal_entry_at(
+    ledger: &Ledger,
+    bytes: &[u8],
+    keys: &[SigningKey],
+    authority_height: u64,
+) -> Vec<u8> {
     let tx = Candidate::decode(bytes).unwrap().identity().unwrap();
-    let roster = ledger.cec_roster_at(ledger.height() + 1).unwrap();
+    let roster = ledger.cec_roster_at(authority_height).unwrap();
     let cert = |phase| {
         let votes = roster
             .keys()
