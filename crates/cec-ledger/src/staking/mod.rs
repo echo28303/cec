@@ -18,7 +18,9 @@ use cec_nam::{
 };
 pub use codec::MAX_STATE_BYTES;
 pub use registry::{AuthoritySnapshot, Power};
-pub use rewards::{CommissionCredit, CommissionKind, commission_core_profile};
+pub use rewards::{
+    CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
+};
 pub use scheduler::{
     BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitResult, ObservedEvidence,
     PoolAccrual as PoolFunding,
@@ -43,6 +45,12 @@ pub struct Config {
     pub local_profile: Id,
 }
 impl Config {
+    pub fn financial_handover(self) -> bool {
+        self.local_profile == financial_handover_core_profile()
+    }
+    fn commission_enabled(self) -> bool {
+        self.local_profile == commission_core_profile() || self.financial_handover()
+    }
     pub fn reward_only(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
     }
@@ -55,6 +63,7 @@ impl Config {
             || self.protocol_minimum == 0
             || (self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && self.local_profile != commission_core_profile()
+                && !self.financial_handover()
                 && self.local_profile != cec_core::pndr_s28_capacity::DposP3Local::identity())
             || self.trust_seconds == 0
             || u128::from(self.trust_seconds) * 6 != u128::from(self.evidence_seconds) * 5
@@ -143,11 +152,9 @@ impl State {
                 .checked_mul(8)
                 .and_then(|n| n.checked_add(pools.len() * 16))
                 .is_none_or(|n| n > MAX_CLAIMS)
-            || (config.reward_only()
+            || ((config.reward_only() || config.financial_handover())
                 && pools.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS)
-            || (!config.reward_only()
-                && config.local_profile != commission_core_profile()
-                && pools.len() != 1)
+            || (!config.reward_only() && !config.commission_enabled() && pools.len() != 1)
         {
             return Err(Reject::Bounds);
         }
@@ -164,7 +171,7 @@ impl State {
         for p in pools {
             let r = &p.registration;
             if (!config.reward_only()
-                && config.local_profile != commission_core_profile()
+                && !config.commission_enabled()
                 && (r.commission != 0 || r.initial_commission != 0 || r.maximum_commission != 0))
                 || r.retired
                 || r.sequence != 0
@@ -223,7 +230,7 @@ impl State {
             spent: BTreeSet::new(),
             consumed: BTreeSet::new(),
             reserved_slots: (genesis.partition().entitlements().len() * 8) as u32
-                + if config.local_profile == commission_core_profile() {
+                + if config.commission_enabled() {
                     16 * pools.len() as u32
                 } else {
                     0

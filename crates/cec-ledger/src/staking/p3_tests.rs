@@ -63,7 +63,11 @@ fn p3_profile_is_distinct_and_requires_all_four_members() {
         )
     };
     assert!(parse(&original).unwrap().dpos_reward_only());
-    for identity in [DposI5Local::identity(), commission_core_profile()] {
+    for identity in [
+        DposI5Local::identity(),
+        commission_core_profile(),
+        financial_handover_core_profile(),
+    ] {
         let mut wrong = original.clone();
         wrong["staking"]["local_profile_hex"] = json!(hex::encode(identity));
         assert!(parse(&wrong).is_err());
@@ -77,6 +81,49 @@ fn p3_profile_is_distinct_and_requires_all_four_members() {
     let mut wrong = original;
     wrong["roster"][3]["comet_public_key_hex"] = json!(hex::encode([99; 32]));
     assert!(parse(&wrong).is_err());
+}
+
+#[test]
+fn p4_core_profile_is_bound_and_cannot_authorize_a_live_network() {
+    let f = fixture_p3();
+    let mut value = descriptor_value(f);
+    value["schema_version"] = json!("cec-network-dpos-s05-p4-core-v1");
+    value["staking"]["local_profile_hex"] = json!(hex::encode(financial_handover_core_profile()));
+    let bytes = cec_core::cj::encode(&value).unwrap();
+    let mut ledger = crate::Ledger::initialize_nam(
+        &crate::NativeCrypto::new(),
+        nam_artifacts(),
+        &bytes,
+        f.state.genesis.bytes(),
+        &crate::InitializationTrust {
+            genesis: f.trust,
+            descriptor: crate::descriptor_digest(&bytes),
+        },
+    )
+    .unwrap();
+    assert!(ledger.descriptor().financial_handover_enabled());
+    assert!(!ledger.descriptor().dpos_reward_only());
+    assert!(!ledger.descriptor().network_admission_allowed());
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        // Refuse the profile before parsing any user-supplied permit.
+        assert!(ledger.authorize_dpos_p3_local(&[], [1; 32]).is_err());
+        assert!(ledger.authorize_dpos_i5_local(&[], [1; 32]).is_err());
+        assert!(ledger.authorize_pndr_local(&[], [1; 32]).is_err());
+    }
+    let roster = ledger.cec_roster_at(1).unwrap();
+    assert!(crate::recovery_v2::ordinary_limit(0, &roster).is_err());
+    value["staking"]["local_profile_hex"] = json!(hex::encode(commission_core_profile()));
+    let wrong = cec_core::cj::encode(&value).unwrap();
+    assert!(
+        crate::NetworkDescriptor::parse_nam(
+            &wrong,
+            &f.state.genesis,
+            nam_artifacts(),
+            crate::descriptor_digest(&wrong),
+        )
+        .is_err()
+    );
 }
 #[test]
 fn p3_empty_native_reward_and_raw_financial_refusal() {

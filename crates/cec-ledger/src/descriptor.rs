@@ -106,9 +106,12 @@ impl NetworkDescriptor {
         }
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
+        let core_handover = v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
-        let dpos =
-            core_commission || reward_only || v["schema_version"] == "cec-network-dpos-i5-local-v1";
+        let dpos = core_commission
+            || core_handover
+            || reward_only
+            || v["schema_version"] == "cec-network-dpos-i5-local-v1";
         let mut names = vec![
             "schema_version",
             "genesis_artifact",
@@ -152,7 +155,9 @@ impl NetworkDescriptor {
             if !genesis.partition().is_dpos()
                 || config.initial_height != 1
                 || config.local_profile
-                    != if core_commission {
+                    != if core_handover {
+                        crate::staking::financial_handover_core_profile()
+                    } else if core_commission {
                         crate::staking::commission_core_profile()
                     } else if reward_only {
                         cec_core::pndr_s28_capacity::DposP3Local::identity()
@@ -259,7 +264,7 @@ impl NetworkDescriptor {
                 .collect::<BTreeSet<_>>();
             if registered != configured
                 || registered.len() != genesis.partition().pools().len()
-                || (reward_only
+                || ((reward_only || core_handover)
                     && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                         || genesis.partition().pools().iter().any(|p| {
                             !p.selected
@@ -267,7 +272,7 @@ impl NetworkDescriptor {
                                 || p.registration.paused
                                 || p.registration.retired
                         })))
-                || (!core_commission && !reward_only && members.len() != 1)
+                || (!core_commission && !core_handover && !reward_only && members.len() != 1)
             {
                 return Err(LedgerError::Descriptor);
             }
@@ -297,7 +302,7 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
-        if core_commission {
+        if core_commission || core_handover {
             // Reserve both terminal credit shapes for EVERY configured candidate,
             // even a currently unselected pool with retained credit. The upper
             // bound includes the 64KiB proof, bounded owner statement, envelope,
@@ -366,6 +371,11 @@ impl NetworkDescriptor {
     pub fn dpos_enabled(&self) -> bool {
         self.staking.is_some()
     }
+    /// Fixed-four maintained development contract. This is never a live permit.
+    pub fn financial_handover_enabled(&self) -> bool {
+        self.staking
+            .is_some_and(|c| c.local_profile == crate::staking::financial_handover_core_profile())
+    }
     /// P3 admits native empty reward blocks only. Startup authority is separate
     /// from client financial admission, including raw evaluator entry points.
     pub fn dpos_reward_only(&self) -> bool {
@@ -410,6 +420,9 @@ impl NetworkDescriptor {
         false
     }
     pub fn network_admission_allowed(&self) -> bool {
+        if self.financial_handover_enabled() {
+            return false;
+        }
         // Installed genesis rights do not provide the missing staking, rewards,
         // dynamic certificate or signing-obligation transitions. A NAM fixture
         // permit cannot turn this incomplete DPoS bootstrap into a live network.

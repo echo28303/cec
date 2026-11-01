@@ -31,6 +31,9 @@ pub fn max_seal_entry_bytes(max_payment_bytes: usize) -> Result<usize> {
 
 /// Conservative bound: q maximum reports, 3q candidates and three selected IDs.
 pub fn max_resolve_entry_bytes(roster: &Roster, max_payment_bytes: usize) -> Result<usize> {
+    if roster.authority_tag().is_some() {
+        return Err(Error::InvalidRoster);
+    }
     let candidate = max_payment_bytes
         .checked_add(Certificate::max_size(roster)?)
         .and_then(|n| n.checked_add(40))

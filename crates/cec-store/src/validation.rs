@@ -3,7 +3,7 @@
 use crate::writer::WriterResourceLimits;
 use crate::{StoreError, events::Event};
 use cec_core::{
-    certificate::{Certificate, Receipt, VerifiedCertificate},
+    certificate::{Certificate, VerifiedCertificate},
     wire::{Context, Phase},
 };
 use cec_crypto::{CheckedPayment, NativeCrypto, PaymentKind};
@@ -39,11 +39,31 @@ impl Validated {
         if matches!(event, Event::Recover(_))
             || (admission
                 && !ledger.descriptor().network_admission_allowed()
+                && !ledger.descriptor().financial_handover_enabled()
                 && matches!(event, Event::Reserve(_) | Event::Publish { .. }))
         {
             return Err(StoreError::FastPathDisabled);
         }
 
+        if let Event::Continue {
+            phase, payment, rc, ..
+        } = event
+        {
+            if !ledger.descriptor().financial_handover_enabled() {
+                return Err(StoreError::FastPathDisabled);
+            }
+            let original = match phase {
+                Phase::Reserve if rc.is_empty() => Event::Reserve(payment.clone()),
+                Phase::Publish => Event::Publish {
+                    payment: payment.clone(),
+                    rc: rc.clone(),
+                },
+                _ => return Err(StoreError::Configuration),
+            };
+            let mut validated = Self::validate(ledger, crypto, &original, false)?;
+            validated.event = event.clone();
+            return Ok(validated);
+        }
         let mut v = Self {
             event: event.clone(),
             context: ledger.context(),
@@ -56,16 +76,18 @@ impl Validated {
             if raw.len() > ledger.descriptor().limits().max_transaction_bytes {
                 return Err(StoreError::Limit);
             }
-            Ok(if admission {
-                ledger
-                    .verify_payment_admission(crypto, raw)
-                    .map_err(|error| match error {
-                        cec_ledger::LedgerError::Crypto(error) => StoreError::from(error),
-                        error => StoreError::from(error),
-                    })?
-            } else {
-                ledger.verify_payment(crypto, raw)?
-            })
+            Ok(
+                if admission && !ledger.descriptor().financial_handover_enabled() {
+                    ledger
+                        .verify_payment_admission(crypto, raw)
+                        .map_err(|error| match error {
+                            cec_ledger::LedgerError::Crypto(error) => StoreError::from(error),
+                            error => StoreError::from(error),
+                        })?
+                } else {
+                    ledger.verify_payment(crypto, raw)?
+                },
+            )
         };
         match event {
             Event::Reserve(raw) | Event::Recover(raw) => {

@@ -4,7 +4,12 @@ use crate::{
     StoreError,
     codec::{self, MAX_RECORD_BYTES},
 };
-use cec_core::{Id, block_context::ConsensusTime, wire::Reader};
+use cec_core::{
+    Id,
+    block_context::ConsensusTime,
+    certificate::AuthorityTag,
+    wire::{Phase, Reader},
+};
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     Initialize(Vec<u8>),
@@ -20,6 +25,21 @@ pub(crate) enum Event {
     ReportIntent(Vec<u8>),
     ReportSigned(Vec<u8>),
     ResourceRefusal(Id),
+    FinancialSeal(Vec<u8>),
+    FinancialReport(Vec<u8>),
+    FinancialInstall(Vec<u8>),
+    FinancialAck(Vec<u8>),
+    FinancialRelease(Vec<u8>),
+    Continue {
+        authority: AuthorityTag,
+        phase: Phase,
+        payment: Vec<u8>,
+        rc: Vec<u8>,
+    },
+    ContinuationSigned {
+        authority: AuthorityTag,
+        vote: Vec<u8>,
+    },
     Stage {
         height: u64,
         time: Option<ConsensusTime>,
@@ -79,6 +99,38 @@ impl Event {
                     11
                 });
                 codec::bytes(&mut b, raw)?;
+            }
+            Self::FinancialSeal(raw)
+            | Self::FinancialReport(raw)
+            | Self::FinancialInstall(raw)
+            | Self::FinancialAck(raw)
+            | Self::FinancialRelease(raw) => {
+                b.push(match self {
+                    Self::FinancialSeal(_) => 16,
+                    Self::FinancialReport(_) => 17,
+                    Self::FinancialInstall(_) => 18,
+                    Self::FinancialAck(_) => 19,
+                    Self::FinancialRelease(_) => 20,
+                    _ => unreachable!(),
+                });
+                codec::bytes(&mut b, raw)?;
+            }
+            Self::Continue {
+                authority,
+                phase,
+                payment,
+                rc,
+            } => {
+                b.push(21);
+                b.extend(authority.encode());
+                b.push(*phase as u8);
+                codec::bytes(&mut b, payment)?;
+                codec::bytes(&mut b, rc)?;
+            }
+            Self::ContinuationSigned { authority, vote } => {
+                b.push(22);
+                b.extend(authority.encode());
+                codec::bytes(&mut b, vote)?;
             }
             Self::ResourceRefusal(id) => {
                 b.push(12);
@@ -267,6 +319,21 @@ impl Event {
             10 => Self::ReportIntent(r.bytes(cec_core::recovery_v2::MAX_REPORT_BYTES)?.to_vec()),
             11 => Self::ReportSigned(r.bytes(cec_core::recovery_v2::MAX_REPORT_BYTES)?.to_vec()),
             12 => Self::ResourceRefusal(r.fixed()?),
+            16 => Self::FinancialSeal(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            17 => Self::FinancialReport(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            18 => Self::FinancialInstall(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            19 => Self::FinancialAck(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            20 => Self::FinancialRelease(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            21 => Self::Continue {
+                authority: AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?,
+                phase: Phase::try_from(r.u8()?)?,
+                payment: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+                rc: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+            },
+            22 => Self::ContinuationSigned {
+                authority: AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?,
+                vote: r.bytes(cec_core::certificate::Vote::SIZE)?.to_vec(),
+            },
             _ => return Err(StoreError::Integrity),
         };
         r.finish()?;

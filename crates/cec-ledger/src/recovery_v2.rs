@@ -137,6 +137,11 @@ pub(crate) fn ordinary_limit(
     genesis_leaves: u64,
     roster: &cec_core::certificate::Roster,
 ) -> Result<u64> {
+    // This formula assumes count quorums and equal-power intersection. A weighted
+    // financial roster needs a separately qualified recovery resource contract.
+    if roster.authority_tag().is_some() {
+        return Err(LedgerError::UnsupportedKind);
+    }
     let b = reserve_budget(genesis_leaves, roster.len())?;
     let n = u64::try_from(roster.len()).map_err(|_| LedgerError::Arithmetic)?;
     let f = u64::try_from(roster.faults()).map_err(|_| LedgerError::Arithmetic)?;

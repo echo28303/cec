@@ -162,10 +162,14 @@ obligations are accepted. The 3-pool joined fixture uses 16MiB public/checkpoint
 settings; signed/native/PNDR service quotas are unchanged. Arithmetic 32-member
 coverage does not claim a reachable 32-pool funded network qualification.
 
-Current formats are CECSTK v3, cec-paged-ledger-dpos-p2-v1,
+P2 formats are CECSTK v3, cec-paged-ledger-dpos-p2-v1,
 CEC-STORE-DPOS-P2-1 and native-input journal Stage tag 15 with a canonical bounded
 update vector. Old formats refuse without conversion/reset. The new core profile
 binds all maintained staking reducer/allocator/codec/accountant sources and claim
 proof profile. Native I5 adapters explicitly reject this core identity; default,
 public and native admission remain disabled. This core result does not establish
 native quorum handover, BFT/PNDR finality or mainnet economic qualification.
+
+The later [P4 core handover contract](dpos-financial-handover.md) reuses these
+economics with its own profile and guarded-store format. It adds no commission
+owner change, fee change or network startup permission.

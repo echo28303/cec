@@ -85,6 +85,15 @@ fn result(b: &mut Vec<u8>, r: &ExitResult) -> Result<()> {
     Ok(())
 }
 impl State {
+    /// Canonical complete-lifetime encoded bound for the authenticated domain.
+    /// A durable writer can reserve native progress independently of local
+    /// financial handover availability without duplicating this codec's sizes.
+    pub fn maximum_encoded_bytes(&self) -> Result<usize> {
+        capacity_bytes(
+            self.pools.len(),
+            self.genesis.partition().entitlements().len(),
+        )
+    }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.validate_durable()?;

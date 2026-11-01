@@ -2430,3 +2430,6 @@ mod dpos_commission;
 
 #[path = "nam/dpos_multipool.rs"]
 mod dpos_multipool;
+
+#[path = "nam/financial_handover.rs"]
+mod financial_handover;

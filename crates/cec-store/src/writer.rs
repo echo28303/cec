@@ -1,7 +1,11 @@
 //! Serialized signing authority and exact replay. All native validation precedes
 //! intents; intents and computed votes have separate synchronous durable batches.
+#[path = "financial_handover.rs"]
+mod financial_handover;
 #[path = "publication_index.rs"]
 mod publication_index;
+pub use financial_handover::FinancialHandoverStatus;
+use financial_handover::FinancialState;
 use publication_index::PublicationIndex;
 
 use crate::{
@@ -336,6 +340,7 @@ struct State {
     report_intents: OrdMap<Id, Report>,
     reports: OrdMap<Id, Report>,
     recovery_credits: OrdMap<Id, u64>,
+    financial: FinancialState,
 }
 struct Inner {
     store: Store,
@@ -1112,11 +1117,15 @@ impl State {
         let initialization = initialization(&genesis, signer, nonce)?;
         let initial_roster = genesis.cec_roster_at(1)?;
         let mut local = LocalState::new(genesis.context(), genesis.tree_size(), &initial_roster)?;
+        if genesis.descriptor().financial_handover_enabled() {
+            local.enable_handover()?;
+        }
         if genesis.descriptor().recovery_enabled() {
             local.enable_recovery(MAX_RECOVERY_INTENTS)?;
         } else if genesis.descriptor().recovery_v2_enabled() {
             local.enable_recovery_v2()?;
         }
+        let financial = FinancialState::new(&genesis)?;
         Ok(Self {
             ledger: Arc::new(genesis),
             local,
@@ -1137,6 +1146,7 @@ impl State {
             report_intents: OrdMap::new(),
             reports: OrdMap::new(),
             recovery_credits: OrdMap::new(),
+            financial,
         })
     }
     fn recovery_enabled(&self) -> bool {
@@ -1325,7 +1335,8 @@ impl State {
         assert_eq!(self.pending_intent_count, expected_count);
     }
     fn require_fast_path(&self) -> Result<(), StoreError> {
-        if !self.ledger.descriptor().network_admission_allowed()
+        if (!self.ledger.descriptor().network_admission_allowed()
+            && !self.ledger.descriptor().financial_handover_enabled())
             || self.ledger.descriptor().mode() != Mode::Cec
         {
             return Err(StoreError::FastPathDisabled);
@@ -1353,6 +1364,7 @@ impl State {
                 | Event::Publish { .. }
                 | Event::Receipt(_)
                 | Event::Stage { .. }
+                | Event::Continue { .. }
         ) {
             replay_validation = Validated::new(&self.ledger, crypto, event)?;
             Some(&replay_validation)
@@ -1363,6 +1375,7 @@ impl State {
             v.check_current(&self.ledger, event)?;
         }
 
+        self.retain_financial_dependencies(event, checked)?;
         let mut records = Vec::new();
         let mut outcome = None;
         let mut swap_activation_credit = None;
@@ -1384,7 +1397,9 @@ impl State {
                     Record::new(
                         "meta",
                         b"schema",
-                        if self.ledger.staking().is_some() {
+                        if self.ledger.descriptor().financial_handover_enabled() {
+                            b"CEC-STORE-DPOS-P4-1".as_slice()
+                        } else if self.ledger.staking().is_some() {
                             b"CEC-STORE-DPOS-P2-1".as_slice()
                         } else {
                             b"CEC-STORE-NAM-4".as_slice()
@@ -1503,7 +1518,9 @@ impl State {
                 // Learning availability/certification is not a request to emit a
                 // local publication signature. A later publish call writes its intent.
                 if !self.local.halted() && !self.integrity_halt {
-                    let result = if self.recovery_enabled() {
+                    let result = if self.recovery_enabled()
+                        || self.ledger.descriptor().financial_handover_enabled()
+                    {
                         let final_cert = checked
                             .and_then(|v| v.final_certificate.as_ref())
                             .ok_or(StoreError::Integrity)?;
@@ -1628,7 +1645,13 @@ impl State {
                     self.pending_outbox.remove(id);
                 }
                 v.delivered = true;
-                self.votes.insert((v.vote.phase, v.vote.tx), v.clone());
+                if let Some(tag) = self.financial.outbox.get(id) {
+                    self.financial
+                        .votes
+                        .insert((v.vote.phase, v.vote.tx, *tag), v.clone());
+                } else {
+                    self.votes.insert((v.vote.phase, v.vote.tx), v.clone());
+                }
                 records.push(Record::new("outbox", id.to_be_bytes(), outbox_value(v)));
             }
             Event::Stage {
@@ -1823,6 +1846,15 @@ impl State {
                 // Keep exact prepared bytes in the immutable durable records;
                 // release the superseded in-memory full-state token.
             }
+            Event::FinancialSeal(_)
+            | Event::FinancialReport(_)
+            | Event::FinancialInstall(_)
+            | Event::FinancialAck(_)
+            | Event::FinancialRelease(_)
+            | Event::Continue { .. }
+            | Event::ContinuationSigned { .. } => {
+                outcome = self.apply_financial(crypto, event, seq, checked, &mut records)?;
+            }
             Event::Halt { .. } => {
                 self.integrity_halt = true;
                 records.extend(counter_records(self));
@@ -1838,6 +1870,7 @@ impl State {
         records.push(Record::new("meta", codec::event_key(seq), event.encode()?));
         // Bound the complete atomic batch before touching the guard or database.
         let records = codec::CheckedRecords::new(records)?;
+        self.account_financial_credit(event, &records)?;
         if self.ledger.descriptor().recovery_v2_enabled() {
             let finishing = match event {
                 Event::ReportIntent(raw) | Event::ReportSigned(raw) => {
@@ -2155,6 +2188,7 @@ impl Inner {
             next.assert_derived_indexes();
             reference.assert_derived_indexes();
         }
+        self.check_financial_capacity(&next, &records, &event)?;
         // Native workers may complete in any order. Resource admission is
         // rechecked under the same writer lock as all input conflicts.
         if next.intents.len() > self.state.intents.len() {
@@ -2302,7 +2336,10 @@ impl Inner {
         phase: Phase,
         tx: Id,
     ) -> Result<VoteOutcome, StoreError> {
-        if !self.state.ledger.descriptor().network_admission_allowed() || phase == Phase::Recover {
+        if (!self.state.ledger.descriptor().network_admission_allowed()
+            && !self.state.ledger.descriptor().financial_handover_enabled())
+            || phase == Phase::Recover
+        {
             return Err(StoreError::FastPathDisabled);
         }
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
@@ -2579,6 +2616,14 @@ impl DurableWriter {
                 return Err(StoreError::Busy);
             }
         }
+        if initialized.ledger.descriptor().financial_handover_enabled()
+            && guard
+                .projected_len(&records)?
+                .checked_add(initialized.financial.credit)
+                .is_none_or(|n| n > resources.max_journal_bytes)
+        {
+            return Err(StoreError::Busy);
+        }
         // Bind the key before creating a database. Recovery may finish only this
         // exact interrupted initialization; it cannot reset an already-used key.
         let batch = guard.prepare(&records)?;
@@ -2699,6 +2744,14 @@ impl DurableWriter {
             {
                 return Err(StoreError::Busy);
             }
+        }
+        if state.ledger.descriptor().financial_handover_enabled()
+            && guard
+                .len()?
+                .checked_add(state.financial.credit)
+                .is_none_or(|n| n > resources.max_journal_bytes)
+        {
+            return Err(StoreError::Busy);
         }
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -2853,12 +2906,9 @@ impl DurableWriter {
     }
     /// Offline evaluation does not authorize reservation, signing or relaying.
     fn require_network_admission(&self) -> Result<(), StoreError> {
-        if !self
-            .lock()?
-            .state
-            .ledger
-            .descriptor()
-            .network_admission_allowed()
+        let g = self.lock()?;
+        if !g.state.ledger.descriptor().network_admission_allowed()
+            && !g.state.ledger.descriptor().financial_handover_enabled()
         {
             return Err(StoreError::FastPathDisabled);
         }
@@ -3024,17 +3074,20 @@ impl DurableWriter {
         if g.failed || g.state.integrity_halt || g.state.local.halted() {
             return Err(StoreError::SigningHalted);
         }
-        g.state
+        let mut votes = g
+            .state
             .pending_outbox
             .iter()
-            .filter(|id| {
+            .filter_map(|id| {
                 g.state
                     .outbox
                     .get(id)
-                    .is_some_and(|v| g.state.current_intent(v.vote.phase, v.vote.tx))
+                    .filter(|v| g.state.current_intent(v.vote.phase, v.vote.tx))
+                    .cloned()
             })
-            .map(|id| g.state.outbox.get(id).cloned().ok_or(StoreError::Integrity))
-            .collect()
+            .collect::<Vec<_>>();
+        votes.extend(g.state.financial_pending_votes());
+        Ok(votes)
     }
     /// Recover durable unsigned intents after a crash. Each returned vote has
     /// itself passed the complete WAL+sync+external-commit path.
@@ -3046,25 +3099,41 @@ impl DurableWriter {
         }
         let todo = g.state.unsigned_intents.iter().copied().collect::<Vec<_>>();
         for (phase, tx) in todo {
-            if !g.state.current_intent(phase, tx) {
-                continue;
+            if g.state.current_intent(phase, tx) {
+                g.sign(&self.crypto, phase, tx)?;
             }
-            g.sign(&self.crypto, phase, tx)?;
+        }
+        let continuation = g
+            .state
+            .financial
+            .continuations
+            .iter()
+            .filter(|key| {
+                !g.state.financial.votes.contains_key(key)
+                    && g.state.local.continuation_permitted(key.0, key.1, key.2)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        for (phase, tx, tag) in continuation {
+            g.sign_continuation(&self.crypto, phase, tx, tag)?;
         }
         if g.failed || g.state.integrity_halt || g.state.local.halted() {
             return Err(StoreError::SigningHalted);
         }
-        g.state
+        let mut votes = g
+            .state
             .pending_outbox
             .iter()
-            .filter(|id| {
+            .filter_map(|id| {
                 g.state
                     .outbox
                     .get(id)
-                    .is_some_and(|v| g.state.current_intent(v.vote.phase, v.vote.tx))
+                    .filter(|v| g.state.current_intent(v.vote.phase, v.vote.tx))
+                    .cloned()
             })
-            .map(|id| g.state.outbox.get(id).cloned().ok_or(StoreError::Integrity))
-            .collect()
+            .collect::<Vec<_>>();
+        votes.extend(g.state.financial_pending_votes());
+        Ok(votes)
     }
     pub fn mark_delivered(&self, id: u64) -> Result<(), StoreError> {
         let mut g = self.lock()?;

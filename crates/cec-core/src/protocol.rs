@@ -8,6 +8,9 @@ use crate::{
 };
 use im::{OrdMap, OrdSet};
 use std::collections::BTreeSet;
+#[path = "protocol_handover.rs"]
+mod handover_state;
+use handover_state::SealedHandover;
 
 pub const NATIVE_TREE_CAPACITY: u64 = 1 << 32;
 /// Current monetary proof shape, shared by exclusion and signing obligations.
@@ -54,7 +57,7 @@ pub struct PaymentFacts {
     pub output_count: u8,
 }
 impl PaymentFacts {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if (self.nullifiers.is_empty() && self.authority.is_none())
             || self.nullifiers.len() > MAX_INPUT_NULLIFIERS
             || self.output_count > MAX_OUTPUT_LEAVES
@@ -99,6 +102,14 @@ pub struct LocalState {
     roster_keys: Vec<Id>,
     authority: Option<AuthorityTag>,
     authority_history: OrdSet<AuthorityTag>,
+    authority_snapshots: OrdMap<AuthorityTag, crate::handover::Snapshot>,
+    financial_authority: Option<AuthorityTag>,
+    handover_enabled: bool,
+    handover_originated: OrdSet<Id>,
+    handover: Option<SealedHandover>,
+    handover_count: u8,
+    learned: crate::handover::SafetyProjection,
+    continuations: OrdSet<(Phase, Id, AuthorityTag)>,
     signing_authorities: OrdMap<(Phase, Id), Option<AuthorityTag>>,
     budget: u64,
     reserve_count: u64,
@@ -145,6 +156,20 @@ impl LocalState {
             roster_keys: roster.keys().collect(),
             authority: roster.authority_tag(),
             authority_history: roster.authority_tag().into_iter().collect(),
+            authority_snapshots: if let Some(tag) = roster.authority_tag() {
+                [(tag, crate::handover::Snapshot::new(roster)?)]
+                    .into_iter()
+                    .collect()
+            } else {
+                OrdMap::new()
+            },
+            financial_authority: roster.authority_tag(),
+            handover_enabled: false,
+            handover_originated: OrdSet::new(),
+            handover: None,
+            handover_count: 0,
+            learned: crate::handover::SafetyProjection::default(),
+            continuations: OrdSet::new(),
             signing_authorities: OrdMap::new(),
             budget: reserve_budget(genesis_leaves, roster.len())?,
             reserve_count: 0,
@@ -199,6 +224,8 @@ impl LocalState {
         if next.effective_height <= previous.effective_height {
             return Err(Error::InvalidRoster);
         }
+        self.authority_snapshots
+            .insert(next, crate::handover::Snapshot::new(roster)?);
         self.authority_history.insert(next);
         self.authority = Some(next);
         Ok(())
@@ -405,6 +432,20 @@ impl LocalState {
     /// Historical signatures remain evidence. Settled authority intents and
     /// fenced or terminal recovery-network intents cannot be signed or delivered again.
     pub fn signing_permitted(&self, phase: Phase, tx: Id) -> bool {
+        if !self.financial_ready()
+            || (self.handover_enabled
+                && self
+                    .signing_authorities
+                    .get(&(phase, tx))
+                    .copied()
+                    .flatten()
+                    != self.authority)
+        {
+            return false;
+        }
+        self.phase_signing_safe(phase, tx)
+    }
+    fn phase_signing_safe(&self, phase: Phase, tx: Id) -> bool {
         if self.halted {
             return false;
         }
@@ -457,7 +498,9 @@ impl LocalState {
         })
     }
     pub fn reserve(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
+        self.financial_request(payment)?;
         self.common(payment)?;
+        self.check_learned(payment, false)?;
         if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
             return Err(Error::CertifiedConflict);
         }
@@ -536,15 +579,24 @@ impl LocalState {
         self.reserved.insert(payment.tx);
         self.signing_authorities
             .insert((Phase::Reserve, payment.tx), self.authority);
+        self.record_handover_origin(payment);
         self.reserve_count = next;
         self.obligated_leaves = next_leaves;
         Ok(Outcome::NewIntent)
     }
 
     pub fn publish(&mut self, payment: &PaymentFacts, rc: &VerifiedCertificate) -> Result<Outcome> {
+        self.financial_request(payment)?;
         self.common(payment)?;
         if !self.certificate_matches(payment, rc, Phase::Reserve) {
             return Err(Error::InvalidCertificate);
+        }
+        match self.check_learned(payment, true) {
+            Err(Error::CertifiedConflict) => {
+                self.halted = true;
+                return Ok(Outcome::SafetyHalt);
+            }
+            result => result?,
         }
         if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
             return Err(Error::CertifiedConflict);
@@ -601,6 +653,7 @@ impl LocalState {
             self.published.insert(payment.tx);
             self.signing_authorities
                 .insert((Phase::Publish, payment.tx), self.authority);
+            self.record_handover_origin(payment);
             Ok(Outcome::NewIntent)
         } else {
             Ok(Outcome::ExistingIntent)
@@ -611,6 +664,10 @@ impl LocalState {
     /// precede either input fence; the durable adapter persists this plan before
     /// exposing a Recover signature. Reserve certificates alone do not forbid it.
     pub fn recover(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
+        self.financial_request(payment)?;
+        if self.handover_enabled {
+            return Err(Error::RecoveryGuarded);
+        }
         self.common(payment)?;
         if payment.output_count == 0 || payment.authority.is_some() {
             return Err(Error::InvalidState);
@@ -724,8 +781,12 @@ impl LocalState {
         if !self.certificate_matches(payment, pc, Phase::Publish) {
             return Err(Error::InvalidCertificate);
         }
-        let mut contradiction =
-            self.invalidated(payment) || self.authority_certified_conflict(payment);
+        let mut contradiction = self.invalidated(payment)
+            || self.authority_certified_conflict(payment)
+            || matches!(
+                self.check_learned(payment, true),
+                Err(Error::CertifiedConflict)
+            );
         for nf in payment.nullifiers.iter().copied() {
             contradiction |= self.active_conflict(&self.certified_owner, &nf, payment.tx)
                 || self
@@ -796,6 +857,10 @@ impl LocalState {
         let mut halt = self.halted;
         for payment in payments {
             payment.check()?;
+            halt |= matches!(
+                self.check_learned(payment, true),
+                Err(Error::CertifiedConflict)
+            );
             if !ids.insert(payment.tx) || self.checkpoint_tx.contains(&payment.tx) {
                 return Err(Error::AlreadyCheckpointed);
             }

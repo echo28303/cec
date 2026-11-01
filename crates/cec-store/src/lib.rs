@@ -18,9 +18,9 @@ pub use storage_metrics::{
     StorageCounters, StorageMetric, StorageMetricUnavailable, StorageMetricsSnapshot,
 };
 pub use writer::{
-    ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, PAYMENT_BACKLOG_LIMIT,
-    PAYMENT_BACKLOG_SCHEMA, PAYMENT_BACKLOG_SCOPE, PaymentBacklogSnapshot, PaymentBacklogState,
-    PaymentBacklogUnavailable, PendingCheckpointPage, PendingPublicationPage,
+    ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, FinancialHandoverStatus,
+    PAYMENT_BACKLOG_LIMIT, PAYMENT_BACKLOG_SCHEMA, PAYMENT_BACKLOG_SCOPE, PaymentBacklogSnapshot,
+    PaymentBacklogState, PaymentBacklogUnavailable, PendingCheckpointPage, PendingPublicationPage,
     PendingRecoveryWorkPage, PendingSwapWorkPage, PendingVote, PublicationArtifact,
     RecoveryReportArtifact, RecoveryWorkArtifact, SwapWorkArtifact, VoteOutcome, WriterConfig,
     WriterHealthSnapshot, WriterResourceLimits, WriterStatus,

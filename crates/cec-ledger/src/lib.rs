@@ -1,6 +1,8 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
 //! No network, database, clock, local reservations, worker cache or peer fetch.
 pub mod descriptor;
+/// Canonical registry bound for callers reserving durable checkpoint capacity.
+pub const MAX_REGISTRY_STATE_BYTES: usize = cec_nam::registry::MAX_STATE_BYTES;
 pub mod genesis_import_observation;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;

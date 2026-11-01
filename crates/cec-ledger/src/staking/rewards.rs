@@ -20,6 +20,23 @@ pub fn commission_core_profile() -> Id {
         )
     })
 }
+/// The handover contract changes financial signing and durable transfer bytes.
+/// Its context is disjoint from reward-only native P3 and the earlier P2 core.
+pub fn financial_handover_core_profile() -> Id {
+    static PROFILE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| {
+        digest(
+            b"CEC/DPoS/S05-P4/core-only/v1",
+            &[
+                &commission_core_profile(),
+                include_bytes!("../../../cec-core/src/handover.rs"),
+                include_bytes!("../../../cec-core/src/protocol.rs"),
+                include_bytes!("../../../cec-core/src/protocol_handover.rs"),
+                include_bytes!("../../../cec-core/src/certificate.rs"),
+            ],
+        )
+    })
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommissionKind {
     Shares,
@@ -143,7 +160,7 @@ impl State {
         self.height - u64::from(self.in_progress.is_some())
     }
     pub fn commission_credit(&self, pool: Id, kind: CommissionKind) -> Result<CommissionCredit> {
-        if self.config.local_profile != commission_core_profile() {
+        if !self.config.commission_enabled() {
             return Err(Reject::Authorization);
         }
         let p = self.account(pool)?;

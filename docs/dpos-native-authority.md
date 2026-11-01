@@ -109,7 +109,7 @@ python3 -B scripts/dpos-p3.py run --artifact-build BUILD \
   --review /absolute/private/review.json
 ```
 
-## P4 dependency
+## Financial handover boundary
 
 Weighted certificates retain their original authority and purpose. At
 70/10/10/10, one signer can be an old quorum; after a same-key shift to
@@ -118,11 +118,11 @@ old certificate alone cannot transfer outstanding reservations or publication
 obligations. P3's genuine weighted/cache tests and real Store/Guard journal tests
 show their stated component properties, not arbitrary live financial handover.
 
-Before financial signing can open, P4 must select and qualify a completion rule
-that propagates and durably installs old accepted obligations in every newly
-sufficient weighted signer group. An all-signer barrier, joint certificate,
-drain or other mechanism requires an explicit design decision. Count-based
-recovery report/headroom interfaces also require a weighted contract. Preserve
-original authority tags, conflicts and private signing history throughout;
-timeouts and public replay cannot unlock inputs or reconstruct missing decisions.
-P3 does not start that slice.
+The owner subsequently approved S05-H01's all-four seal/install barrier for the
+separate [P4 maintained core contract](dpos-financial-handover.md). It preserves
+original authority tags, conflicts and private signing history while permitting
+explicit epoch-scoped continuation of an unchanged carried payment. Its
+core-only descriptor is distinct from P3's native reward-only permit and cannot
+enable live financial admission. Count-based weighted recovery remains refused.
+Timeouts and public replay cannot unlock inputs or reconstruct missing decisions.
+P3's native result remains separate from P4's core evidence.
