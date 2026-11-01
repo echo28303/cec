@@ -72,6 +72,8 @@ financial key. `prove`, `check`, `submit` and `confirm` reuse the retained plan 
 candidate. Ordinary joint publication protects the complete private opening,
 plan, candidate and public/private recovery dependencies through the existing
 two-copy path before release. Submit rechecks current protection and authority.
+Original setup declares O's own receive-key route so the existing key-protection
+checks cover that dependency; this creates no recipient payment protocol.
 Confirmation uses signed inclusion. Status and original-store reopening verify
 the exact on-chain commitment and private owner; repeated confirmation adds no
 credit. Original reopening does not qualify device-loss restoration.

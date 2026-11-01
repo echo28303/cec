@@ -186,7 +186,14 @@ impl Journey {
     fn settings(&self, n: usize, change: bool, setup_mode: bool) -> Check<Value> {
         let owner = self.owner(n);
         let endpoint = self.root.join(ENDPOINTS[n]);
-        let recipients = serde_json::Map::<String, Value>::new();
+        // The original setup API protects the base outgoing receive key even
+        // for a self-owned claim. P7's base recipient is this same owner.
+        let key = owner.join("receive-key.cipher");
+        let locator = hex::encode(Sha256::digest(
+            ck(setup::read(&key, 65536), "P7_OWN_RECEIVE_KEY")?.as_slice(),
+        ));
+        let mut recipients = serde_json::Map::<String, Value>::new();
+        recipients.insert(locator, json!({"enrollment":pin(&endpoint.join("own-receive-enrollment"))?,"key_cipher":pin(&key)?}));
         let funding: Value = read(&self.root.join("service-origin.json"))?;
         let required = funding["unix_seconds"]
             .as_u64()
@@ -439,4 +446,31 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
     };
     save(output, &value)?;
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "read-only inspection of the original P7 setup; no services or state changes"]
+    fn p7_original_setup_selects_its_actual_signed_receive_dependency() {
+        let journey = Journey::load().unwrap();
+        let settings: ServiceSettings =
+            serde_json::from_value(journey.settings(0, false, true).unwrap()).unwrap();
+        let base = setup::read(&settings.enrollment.path, 16384).unwrap();
+        let (pair, outgoing, sender) =
+            crate::pndr_send_protection::enrollment_context(&base).unwrap();
+        assert_eq!(settings.recipients.len(), 1);
+        let (locator, selected) = settings.recipients.iter().next().unwrap();
+        let key = selected.key_cipher.private_bytes(65536).unwrap();
+        assert_eq!(*locator, hex::encode(Sha256::digest(key.as_slice())));
+        let raw = selected.enrollment.private_bytes(16384).unwrap();
+        let (selected_pair, selected_outgoing, selected_sender) =
+            crate::pndr_send_protection::enrollment_context(&raw).unwrap();
+        assert!(selected_pair == pair);
+        assert!(selected_outgoing == outgoing && selected_sender == sender);
+        assert!(selected.enrollment.path == journey.root.join("p/own-receive-enrollment"));
+        assert!(selected.key_cipher.path == journey.owner(0).join("receive-key.cipher"));
+    }
 }
