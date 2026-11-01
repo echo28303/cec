@@ -1,6 +1,6 @@
 //! Fixed-member admission tests reuse the genuine authenticated partition fixture.
 use super::*;
-use cec_core::pndr_s28_capacity::{DposI5Local, DposP3Local, DposP5Local};
+use cec_core::pndr_s28_capacity::{DposI5Local, DposP3Local, DposP5Local, DposP6Local};
 use serde_json::{Value, json};
 
 fn fixture_p3() -> &'static Fixture {
@@ -506,4 +506,237 @@ fn p5_raw_verifier_allowlist_refuses_asset_controls_and_contributions() {
         ledger.descriptor().payment_id(&control),
         Err(crate::LedgerError::UnsupportedKind)
     ));
+}
+
+fn ledger_p6() -> crate::Ledger {
+    let f = fixture_p3();
+    let mut value = descriptor_value(f);
+    value["schema_version"] = json!("cec-network-dpos-s05-p6-local-v1");
+    value["staking"]["local_profile_hex"] = json!(hex::encode(DposP6Local::identity()));
+    let bytes = cec_core::cj::encode(&value).unwrap();
+    crate::Ledger::initialize_nam(
+        &crate::NativeCrypto::new(),
+        nam_artifacts(),
+        &bytes,
+        f.state.genesis.bytes(),
+        &crate::InitializationTrust {
+            genesis: f.trust,
+            descriptor: crate::descriptor_digest(&bytes),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn p6_has_distinct_native_profile_and_transfer_only_evaluator() {
+    use cec_nam::operation::{Body, Candidate, Kind};
+    for other in [
+        DposI5Local::identity(),
+        DposP3Local::identity(),
+        DposP5Local::identity(),
+        commission_core_profile(),
+        financial_handover_core_profile(),
+    ] {
+        assert_ne!(DposP6Local::identity(), other);
+    }
+    assert_eq!(
+        hex::encode(DposP6Local::identity()),
+        "842cdcaa196b43e8866dd0b2db1cb65c3021d8105d04d1bb2b452f27c1c1976e"
+    );
+    let ledger = ledger_p6();
+    let d = ledger.descriptor();
+    assert!(d.dpos_owner_transfer() && d.dpos_native_financial() && d.financial_handover_enabled());
+    assert!(!d.network_admission_allowed());
+    assert!(!d.recovery_enabled() && !d.recovery_v2_enabled() && !d.swaps_enabled());
+    let mut candidate = Candidate {
+        body: Body {
+            context: d.nam_context().clone(),
+            root: scalar(1),
+            nullifiers: vec![scalar(2)],
+            outputs: vec![scalar(3)],
+            fee: 7,
+            kind: Kind::Transfer,
+        },
+        proof: vec![1],
+        signature: None,
+    };
+    assert!(d.check_payment_kind(&candidate).is_ok());
+    candidate.body.nullifiers.clear();
+    assert!(matches!(
+        d.check_payment_kind(&candidate),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    candidate.body.nullifiers.push(scalar(2));
+    // Rejected before decoding a staking statement or attempting any proof.
+    candidate.body.kind = Kind::DposClaim { statement: vec![1] };
+    assert!(matches!(
+        d.check_payment_kind(&candidate),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    candidate.body.kind = Kind::FeeContribution {
+        target: [4; 32],
+        exclusion: [5; 32],
+    };
+    candidate.body.outputs.clear();
+    let raw = candidate.encode().unwrap();
+    for result in [
+        ledger.verify_payment(&crate::NativeCrypto::new(), &raw),
+        ledger.verify_payment_admission(&crate::NativeCrypto::new(), &raw),
+    ] {
+        assert!(matches!(result, Err(crate::LedgerError::UnsupportedKind)));
+    }
+    assert!(matches!(
+        ledger.validate_retained_payment(&crate::NativeCrypto::new(), &raw),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+fn p6_refuses_p5_permit_and_missing_original_service_binding() {
+    let ledger = ledger_p6();
+    let mut permit = manifest(&ledger);
+    permit["schema_version"] = json!("cec-dpos-s05-p5-local-network-authorization-v1");
+    permit["local_profile_hex"] = json!(hex::encode(DposP5Local::identity()));
+    permit["native_artifacts"] = json!({"engine_sha256_hex":hex::encode([6;32]), "guard_sha256_hex":hex::encode([7;32]), "observer_sha256_hex":hex::encode([8;32])});
+    let raw = cec_core::cj::encode(&permit).unwrap();
+    assert!(
+        ledger
+            .clone()
+            .authorize_dpos_p5_local(&raw, [3; 32])
+            .is_err()
+    );
+    assert!(
+        ledger
+            .clone()
+            .authorize_dpos_p6_local(&raw, [3; 32])
+            .is_err()
+    );
+    permit["schema_version"] = json!("cec-dpos-s05-p6-local-network-authorization-v1");
+    permit["local_profile_hex"] = json!(hex::encode(DposP6Local::identity()));
+    assert!(
+        ledger
+            .clone()
+            .authorize_dpos_p6_local(&cec_core::cj::encode(&permit).unwrap(), [3; 32])
+            .is_err()
+    );
+    permit["pndr_binding"] = json!({});
+    assert!(
+        ledger
+            .clone()
+            .authorize_dpos_p6_local(&cec_core::cj::encode(&permit).unwrap(), [3; 32])
+            .is_err()
+    );
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+fn p6_permit_binds_native_context_members_owners_and_worker_abi() {
+    use cec_core::pndr_p6_binding::{ROLES, RUN_ROOT, abi};
+    let mut ledger = ledger_p6();
+    let root = std::path::Path::new(RUN_ROOT);
+    let owners = [
+        ("s", "sender", "p"),
+        ("r", "recipient", "q"),
+        ("q", "onward", "r"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (owner, private, endpoint))| {
+        json!({
+            "owner":owner,"owner_key_hex":hex::encode([i as u8+1;32]),
+            "owner_root":root.join("w").join(private),"endpoint_root":root.join(endpoint),
+        })
+    })
+    .collect::<Vec<_>>();
+    let workers = ROLES.into_iter().enumerate().map(|(i, role)| (role.to_owned(), json!({
+        "path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role),
+    }))).collect::<serde_json::Map<_,_>>();
+    let mut permit = manifest(&ledger);
+    permit["schema_version"] = json!("cec-dpos-s05-p6-local-network-authorization-v1");
+    permit["local_profile_hex"] = json!(hex::encode(DposP6Local::identity()));
+    permit["native_artifacts"] = json!({"engine_sha256_hex":hex::encode([6;32]), "guard_sha256_hex":hex::encode([7;32]), "observer_sha256_hex":hex::encode([8;32])});
+    permit["pndr_binding"] = json!({"capacity_id_hex":hex::encode(DposI5Local::identity()),"owners":owners,"workers":workers});
+    // Keep the setup fixture aligned with the independently maintained owner contract.
+    assert!(cec_core::pndr_p6_binding::verify(&permit["pndr_binding"]).is_ok());
+    for field in [
+        "network_id_hex",
+        "config_hash_hex",
+        "genesis_hash_hex",
+        "engine_genesis_sha256_hex",
+        "proof_profile_id_hex",
+        "genesis_artifact_hex",
+        "resource_policy_id_hex",
+        "descriptor_id_hex",
+    ] {
+        let mut wrong = permit.clone();
+        wrong[field] = json!(hex::encode([0; 32]));
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_p6_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
+                .is_err(),
+            "{field}"
+        );
+    }
+    for (pointer, value) in [
+        (
+            "/schema_version",
+            json!("cec-dpos-s05-p5-local-network-authorization-v1"),
+        ),
+        (
+            "/local_profile_hex",
+            json!(hex::encode(DposP5Local::identity())),
+        ),
+        (
+            "/nodes/3/cec_public_key_hex",
+            permit["nodes"][0]["cec_public_key_hex"].clone(),
+        ),
+        (
+            "/nodes/3/comet_public_key_hex",
+            permit["nodes"][0]["comet_public_key_hex"].clone(),
+        ),
+        (
+            "/nodes/3/pool_id_hex",
+            permit["nodes"][0]["pool_id_hex"].clone(),
+        ),
+        (
+            "/nodes/3/operator_public_key_hex",
+            permit["nodes"][0]["operator_public_key_hex"].clone(),
+        ),
+        ("/nodes/3/initial_power", json!(0)),
+        ("/nodes/3/api_address", json!("192.0.2.1:41234")),
+        (
+            "/native_artifacts/guard_sha256_hex",
+            json!(hex::encode([0; 32])),
+        ),
+        (
+            "/pndr_binding/capacity_id_hex",
+            json!(hex::encode(DposP6Local::identity())),
+        ),
+        (
+            "/pndr_binding/owners/1/owner_key_hex",
+            permit["pndr_binding"]["owners"][0]["owner_key_hex"].clone(),
+        ),
+        ("/pndr_binding/workers/seal/abi", json!(abi("envelope"))),
+    ] {
+        let mut wrong = permit.clone();
+        *wrong.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_p6_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
+                .is_err(),
+            "{pointer}"
+        );
+    }
+    ledger
+        .authorize_dpos_p6_local(&cec_core::cj::encode(&permit).unwrap(), [3; 32])
+        .unwrap();
+    assert!(ledger.descriptor().network_admission_allowed());
+    assert!(
+        ledger
+            .authorize_dpos_p5_local(&cec_core::cj::encode(&permit).unwrap(), [3; 32])
+            .is_err()
+    );
 }

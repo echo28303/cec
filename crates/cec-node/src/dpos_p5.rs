@@ -105,8 +105,25 @@ pub(crate) async fn control(
     action: Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
+    control_for_profile(node, action, authorization, false).await
+}
+
+pub(crate) async fn control_p6(
+    node: Arc<Node>,
+    action: cec_api::dpos_p6::Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    control_for_profile(node, action.into(), authorization, true).await
+}
+
+async fn control_for_profile(
+    node: Arc<Node>,
+    action: Action,
+    authorization: Option<&str>,
+    p6: bool,
+) -> Result<Value> {
     node.require_network_admission()?;
-    if !node.descriptor.dpos_native_financial() {
+    if !node.descriptor.dpos_native_financial() || node.descriptor.dpos_owner_transfer() != p6 {
         return Err(Code::WrongProfile);
     }
     if authorization != Some(node.metrics_authorization.as_str()) {

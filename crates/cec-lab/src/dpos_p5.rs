@@ -30,10 +30,15 @@ pub fn assemble(
     output: &Path,
 ) -> Result<Value> {
     let root = run.parent().ok_or("P5_ROOT")?;
-    if root
-        != Path::new(
-            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01",
-        )
+    let p6 = root
+        == Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01",
+        );
+    if (!p6
+        && root
+            != Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01",
+            ))
         || !input.starts_with(root)
         || !output.starts_with(root)
         || !blocks.starts_with(root)
@@ -51,6 +56,17 @@ pub fn assemble(
     let operation = request["operation"]
         .as_str()
         .ok_or("P5_ASSEMBLY_OPERATION")?;
+    // P6 relays handover data only. Its payments use normal owner submission.
+    if p6 {
+        if !matches!(operation, "manifest" | "completion")
+            || !load_genesis(run)?
+                .ledger()
+                .descriptor()
+                .dpos_owner_transfer()
+        {
+            return Err("P6_HANDOVER_ASSEMBLY_ONLY".into());
+        }
+    }
     let result = match operation {
         "manifest" => {
             let mut reports = rows(&request["reports_hex"])?
@@ -134,6 +150,6 @@ pub fn assemble(
     };
     write_new(output, &serde_json::to_vec(&result)?)?;
     Ok(
-        json!({"status":"P5_DATA_ASSEMBLED","operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
+        json!({"status":if p6 { "P6_HANDOVER_DATA_ASSEMBLED" } else { "P5_DATA_ASSEMBLED" },"operation":operation,"output_bytes":std::fs::metadata(output)?.len()}),
     )
 }

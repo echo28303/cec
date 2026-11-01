@@ -108,7 +108,9 @@ impl NetworkDescriptor {
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let core_handover = v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
-        let native_financial = v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
+        let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
+        let native_financial =
+            owner_transfer || v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
         let dpos = core_commission
             || core_handover
             || reward_only
@@ -168,6 +170,8 @@ impl NetworkDescriptor {
                         crate::staking::financial_handover_core_profile()
                     } else if core_commission {
                         crate::staking::commission_core_profile()
+                    } else if owner_transfer {
+                        cec_core::pndr_s28_capacity::DposP6Local::identity()
                     } else if native_financial {
                         cec_core::pndr_s28_capacity::DposP5Local::identity()
                     } else if reward_only {
@@ -394,6 +398,11 @@ impl NetworkDescriptor {
     pub fn dpos_native_financial(&self) -> bool {
         self.staking.is_some_and(|c| c.native_financial())
     }
+    pub fn dpos_owner_transfer(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
+        })
+    }
     /// Enforced at every raw/cached verifier and evaluator entry point.
     pub(crate) fn check_payment_kind(
         &self,
@@ -405,7 +414,9 @@ impl NetworkDescriptor {
         if self.dpos_native_financial() {
             let allowed = match &candidate.body.kind {
                 cec_nam::operation::Kind::Transfer => !candidate.body.nullifiers.is_empty(),
-                cec_nam::operation::Kind::DposClaim { statement } => {
+                cec_nam::operation::Kind::DposClaim { statement }
+                    if !self.dpos_owner_transfer() =>
+                {
                     let claim = cec_nam::dpos::Statement::decode(statement)
                         .map_err(LedgerError::Staking)?;
                     matches!(

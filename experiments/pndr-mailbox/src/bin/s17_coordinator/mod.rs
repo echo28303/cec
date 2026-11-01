@@ -3314,6 +3314,11 @@ impl Driver {
                 _ => return Err(Error::Busy),
             }
         }
+        // P6 is ordinary original-owner operation, never a takeover, FENCE,
+        // renewal/replacement, or restored-device continuation.
+        if !current_local::original_operation_allowed(&self.sender.work, op) {
+            return Err(Error::Denied);
+        }
         if matches!(op, 33 | 36) && self.sender.pair.capacity == w::Capacity::DposI5LocalV1 {
             if op == 36 {
                 return s26::rebind(self, body);

@@ -49,7 +49,26 @@ impl Ledger {
     /// Independently pinned permission for a fresh fixed-four-member native
     /// financial network. Ordinary NAM, P3 and I5 permits cannot open it.
     pub fn authorize_dpos_p5_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
-        if !self.descriptor().dpos_native_financial() {
+        if self.descriptor().staking_config().map(|c| c.local_profile)
+            != Some(cec_core::pndr_s28_capacity::DposP5Local::identity())
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
+    /// Distinct original P6 owner-network permission; P5 permits cannot open it.
+    pub fn authorize_dpos_p6_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
+        if !self.descriptor().dpos_owner_transfer() {
             return Err(LedgerError::Descriptor);
         }
         let authorization = LocalPndrAuthorization::verify(
@@ -132,6 +151,9 @@ impl LocalPndrAuthorization {
         if descriptor.dpos_native_financial() {
             fields.push("native_artifacts");
         }
+        if descriptor.dpos_owner_transfer() {
+            fields.push("pndr_binding");
+        }
         let m = cj::exact_fields(&manifest, &fields)?;
         if descriptor.dpos_native_financial() {
             let artifacts = cj::exact_fields(
@@ -148,8 +170,19 @@ impl LocalPndrAuthorization {
                 }
             }
         }
+        if descriptor.dpos_owner_transfer() {
+            // Native and PNDR identities are different contracts. The outer
+            // permit binds this genesis; original signed enrollment is checked
+            // against these selected owners/roles by the normal owner opener.
+            cec_core::pndr_p6_binding::verify(&m["pndr_binding"])
+                .map_err(|_| LedgerError::Descriptor)?;
+        }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.dpos_native_financial() {
+        let correct_schema = if descriptor.dpos_owner_transfer() {
+            m["schema_version"] == "cec-dpos-s05-p6-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::DposP6Local::identity()
+        } else if descriptor.dpos_native_financial() {
             m["schema_version"] == "cec-dpos-s05-p5-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::DposP5Local::identity()

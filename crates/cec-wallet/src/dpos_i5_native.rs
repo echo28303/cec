@@ -33,9 +33,14 @@ pub(crate) fn open_with_services(
     let raw = secret_store::read_private(configuration, 128 * 1024)?;
     let config: OwnerRuntimeConfig =
         serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
-    let root = Path::new(RUN_ROOT)
-        .canonicalize()
-        .map_err(|_| WalletError::Network)?;
+    let p6 = config.owner_root == Path::new(cec_core::pndr_p6_binding::RUN_ROOT);
+    let root = Path::new(if p6 {
+        cec_core::pndr_p6_binding::RUN_ROOT
+    } else {
+        RUN_ROOT
+    })
+    .canonicalize()
+    .map_err(|_| WalletError::Network)?;
     if config.schema != runtime::SCHEMA
         || !matches!(config.open_mode, OpenMode::Published)
         || !config.owner_root.starts_with(&root)
@@ -89,19 +94,22 @@ pub(crate) fn open_with_services(
     let profile = guarded(cec_abci::cli::NamProfileFiles::load(
         &config.profile_directory,
     ))?;
-    let genesis = Arc::new(guarded(
-        cec_abci::genesis::ApplicationGenesis::load_dpos_i5_local_with_cancel(
-            &helper.path,
-            &config.engine_genesis.path,
-            id(&config.engine_genesis.sha256_hex)?,
-            id(&config.expected.config_hex)?,
-            profile.artifacts(),
-            profile.trust(),
-            &permit,
-            Arc::new(AtomicBool::new(false)),
-            Instant::now() + Duration::from_secs(config.startup_timeout_seconds),
-        ),
-    )?);
+    let load = if p6 {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_p6_local_with_cancel
+    } else {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_i5_local_with_cancel
+    };
+    let genesis = Arc::new(guarded(load(
+        &helper.path,
+        &config.engine_genesis.path,
+        id(&config.engine_genesis.sha256_hex)?,
+        id(&config.expected.config_hex)?,
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+        Arc::new(AtomicBool::new(false)),
+        Instant::now() + Duration::from_secs(config.startup_timeout_seconds),
+    ))?);
     let context = genesis.ledger().context();
     if context.network != id(&config.expected.network_hex)?
         || context.config != id(&config.expected.config_hex)?
@@ -111,6 +119,7 @@ pub(crate) fn open_with_services(
     {
         return Err(WalletError::Network);
     }
+    guarded(runtime::check_p6_runtime_workers(&genesis, &config))?;
     let selection = guarded(runtime::CheckedLocalSelection::check(
         &genesis,
         id(&authorization.sha256_hex)?,

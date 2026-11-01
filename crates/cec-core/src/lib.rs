@@ -10,6 +10,7 @@ pub mod local_socket;
 pub mod pndr_arrangement;
 pub mod pndr_authority_renewal;
 pub mod pndr_directory;
+pub mod pndr_p6_binding;
 pub mod pndr_private_intent;
 pub mod pndr_private_routes;
 #[cfg(feature = "pndr-ledger-candidate")]

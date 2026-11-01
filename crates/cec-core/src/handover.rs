@@ -10,14 +10,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SIGNERS: usize = 4;
-pub const MAX_LOCAL_PAYMENTS: usize = 64;
-pub const MAX_PAYMENTS: usize = SIGNERS * MAX_LOCAL_PAYMENTS;
-pub const MAX_TRANSITIONS: u8 = 8;
-pub const MAX_DEPENDENCY_BYTES: usize = 1024 * 1024;
-pub const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_MANIFEST_BYTES: usize = SIGNERS * MAX_REPORT_BYTES + 4096;
-pub const MAX_COMPLETION_BYTES: usize = MAX_MANIFEST_BYTES + 4096;
+pub use crate::pndr_s28_capacity::handover_limits::{
+    MAX_COMPLETION_BYTES, MAX_DEPENDENCY_BYTES, MAX_LOCAL_PAYMENTS, MAX_MANIFEST_BYTES,
+    MAX_PAYMENTS, MAX_REPORT_BYTES, MAX_TRANSITIONS, SIGNERS,
+};
 const MAX_RESTRICTIONS: usize = MAX_PAYMENTS * 64;
 const MAX_INTENTS: usize = MAX_PAYMENTS * 3 * (MAX_TRANSITIONS as usize + 1);
 

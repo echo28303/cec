@@ -145,13 +145,17 @@ fn base() -> &'static Path {
 pub(super) fn capacity(work: &Path) -> w::Capacity {
     // Desired configuration DATA only. Startup must compare this with the
     // independently authenticated original enrollment and native permit.
-    if l::current_local_root(work).is_some_and(|root| l::is_dpos_i5_root(&root)) {
+    if l::current_local_root(work).is_some_and(|root| l::uses_dpos_local_capacity(&root)) {
         w::Capacity::DposI5LocalV1
     } else if l::is_s28_capacity_path(work) {
         w::Capacity::S28LocalV1
     } else {
         w::Capacity::S18LabV1
     }
+}
+pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
+    !l::current_local_root(work).is_some_and(|root| l::is_dpos_p6_root(&root))
+        || !matches!(operation, 33 | 36 | 40..=43)
 }
 pub(super) fn stream_limit(work: &Path) -> u32 {
     if l::is_s28_capacity_path(work) {
@@ -557,6 +561,17 @@ impl Plan {
             });
         }
         r.end()?;
+        if l::is_dpos_p6_root(&root) {
+            for (owner, name) in owners.iter().zip(["sender", "recipient", "onward"]) {
+                let base = root.join("w").join(name);
+                l::need(
+                    owner.original == base.join("original")
+                        && owner.backend == base.join("recovery-backend")
+                        && owner.receive == base.join("receive-key.cipher")
+                        && owner.change == base.join("change-key.cipher"),
+                )?;
+            }
+        }
         l::need(
             l::current_local_root(&root).as_ref() == Some(&root)
                 && clock == root.join("clock")
@@ -2559,6 +2574,20 @@ mod tests {
             ));
         }
         assert!(!l::is_current_nam_root(i5));
+        let p6 = Path::new(l::PRIVATE_DPOS_P6);
+        assert_eq!(capacity(p6), w::Capacity::DposI5LocalV1);
+        for owner in ["p", "q", "r"] {
+            let work = p6.join(owner).join("send");
+            assert!(j5(&work));
+            assert!(!j6(&work));
+            assert!(upload_only(&work, &p6.join(owner).join("recv")));
+            for op in [1, 2, 3, 4, 32, 34, 35, 37, 44, 45, 46] {
+                assert!(original_operation_allowed(&work, op));
+            }
+            for op in [33, 36, 40, 41, 42, 43] {
+                assert!(!original_operation_allowed(&work, op));
+            }
+        }
         assert!(!l::is_s28_path(&i5.parent().unwrap().join("run-02/p/send")));
         assert!(j5(&base().join("p/send")) && j5(&base().join("q/send")));
         assert!(j6(&base().join("r/send")));

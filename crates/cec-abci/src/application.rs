@@ -261,7 +261,25 @@ impl CecApplication {
         engine_genesis: &Path,
         engine_rpc: &str,
     ) -> Result<Self, cec_store::StoreError> {
-        if !genesis.ledger().descriptor().dpos_native_financial() {
+        if genesis
+            .ledger()
+            .descriptor()
+            .staking_config()
+            .map(|c| c.local_profile)
+            != Some(cec_core::pndr_s28_capacity::DposP5Local::identity())
+        {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
+    /// P6 ordinary owner payments retain the same authenticated native writer.
+    pub fn new_dpos_p6(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_owner_transfer() {
             return Err(cec_store::StoreError::Configuration);
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
@@ -309,7 +327,8 @@ impl CecApplication {
             let profile = staking.config().local_profile;
             if (profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP3Local::identity()
-                && profile != cec_core::pndr_s28_capacity::DposP5Local::identity())
+                && profile != cec_core::pndr_s28_capacity::DposP5Local::identity()
+                && profile != cec_core::pndr_s28_capacity::DposP6Local::identity())
                 || native_source.is_none()
             {
                 return Err(cec_store::StoreError::Configuration);

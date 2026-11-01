@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub mod checkpoints;
 pub mod dpos_p5;
+pub mod dpos_p6;
 pub mod http;
 pub mod private_transport;
 
@@ -158,6 +159,9 @@ pub enum Request {
     DposP5Control {
         action: dpos_p5::Action,
     },
+    DposP6Control {
+        action: dpos_p6::Action,
+    },
     GetNetwork,
     SubmitPayment {
         payment_b64: String,
@@ -210,6 +214,7 @@ impl Request {
             Self::GetSwap { .. } => "get_swap",
             Self::GetSwapReport { .. } => "get_swap_report",
             Self::DposP5Control { .. } => "dpos_p5_control",
+            Self::DposP6Control { .. } => "dpos_p6_control",
             Self::GetNetwork => "get_network",
             Self::SubmitPayment { .. } => "submit_payment",
             Self::SubmitRecovery { .. } => "submit_recovery",
@@ -259,6 +264,9 @@ enum StrictRequest {
     },
     DposP5Control {
         action: dpos_p5::Action,
+    },
+    DposP6Control {
+        action: dpos_p6::Action,
     },
     GetNetwork {},
     SubmitPayment {
@@ -319,6 +327,7 @@ impl<'de> Deserialize<'de> for Request {
             StrictRequest::GetSwap { lock_id_hex } => Self::GetSwap { lock_id_hex },
             StrictRequest::GetSwapReport { seal_id_hex } => Self::GetSwapReport { seal_id_hex },
             StrictRequest::DposP5Control { action } => Self::DposP5Control { action },
+            StrictRequest::DposP6Control { action } => Self::DposP6Control { action },
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
             StrictRequest::SubmitRecovery { payment_b64 } => Self::SubmitRecovery { payment_b64 },

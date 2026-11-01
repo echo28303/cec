@@ -50,6 +50,7 @@ impl Config {
     }
     pub fn native_financial(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
     }
     fn commission_enabled(self) -> bool {
         self.local_profile == commission_core_profile() || self.financial_handover()

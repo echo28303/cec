@@ -1400,6 +1400,130 @@ impl WorkerPin {
 }
 
 impl PndrOwnerServices {
+    /// Recheck original service authority independently from the native permit.
+    /// The permit pins prospective owner keys and roles; these signed original
+    /// enrollments supply the actual namespace/grant and context bindings.
+    fn check_p6_original_services(&self) -> Result<bool> {
+        let descriptor = self.genesis.ledger().descriptor();
+        let value: serde_json::Value =
+            serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Network)?;
+        if value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
+            return Ok(false);
+        }
+        if !cfg!(feature = "pndr-local-network-candidate")
+            || !descriptor.network_admission_allowed()
+            || self.config.archive_codec != ArchiveCodec::DposI5LocalV1
+            || self.config.replacement_bootstrap.is_some()
+            || self.config.directory_floor.is_some()
+        {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        let selected = binding
+            .owners
+            .iter()
+            .find(|owner| owner.endpoint_root == self.config.endpoint_root)
+            .ok_or(WalletError::Network)?;
+        let original = self.original()?;
+        let c = self.genesis.ledger().context();
+        let expected_context = [
+            c.network,
+            c.config,
+            c.profile,
+            self.genesis.ledger().genesis_hash(),
+        ]
+        .concat();
+        if self.config.original != selected.owner_root.join("original")
+            || self.config.recovery_backend != selected.owner_root.join("recovery-backend")
+            || self.config.sender_key_cipher != selected.owner_root.join("change-key.cipher")
+            || self.config.receive_enrollment
+                != selected.endpoint_root.join("own-receive-enrollment")
+            || self.config.writer_context != selected.endpoint_root.join("writer-context")
+            || ![
+                ("own-receive-original", "receive-key.cipher"),
+                ("sender-original", "change-key.cipher"),
+            ]
+            .into_iter()
+            .any(|(discovery, key)| {
+                self.config.discovery_original == selected.endpoint_root.join(discovery)
+                    && self.config.discovery_key_cipher == selected.owner_root.join(key)
+            })
+            || ![
+                cec_core::pndr_p6_binding::RUN_ROOT,
+                selected.owner_root.to_str().ok_or(WalletError::Network)?,
+            ]
+            .iter()
+            .any(|path| self.config.owner_root.as_os_str() == Path::new(path).as_os_str())
+            || self.config.current_local_plan.as_ref().is_none_or(|plan| {
+                plan.path
+                    != Path::new(cec_core::pndr_p6_binding::RUN_ROOT).join("provider-setup-plan")
+            })
+        {
+            return Err(WalletError::Network);
+        }
+        let secrets = read(&selected.owner_root.join("setup-secrets"), 224)?;
+        if secrets.len() != 224 {
+            return Err(WalletError::Artifact);
+        }
+        let secret = crate::nam_spending_secret(
+            secrets[..32]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        )?;
+        let owner = cec_nam::note::FieldBytes::from_field(
+            cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Crypto)?,
+        )
+        .bytes();
+        let expected_context: [u8; 128] = expected_context
+            .try_into()
+            .map_err(|_| WalletError::Network)?;
+        binding
+            .original_owner(
+                &self.config.endpoint_root,
+                owner,
+                &original.0,
+                &expected_context,
+            )
+            .map_err(|_| WalletError::Network)?;
+        for (role, selected) in [
+            ("archive", &self.config.archive_worker),
+            ("verifier", &self.config.archive_verifier),
+            ("envelope", &self.config.envelope_worker),
+            ("provider", &self.config.provider_worker),
+        ] {
+            let expected = &binding.workers[role];
+            if selected.path != expected.path || selected.sha256 != expected.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
+        if let Some(selected) = &self.config.current_discovery_worker {
+            let expected = &binding.workers["current_discovery"];
+            if selected.path != expected.path || selected.sha256 != expected.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
+        let enrollment = self.original_enrollment()?;
+        let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+        if pair.capacity.identity() != binding.capacity || pair.original != original.0 {
+            return Err(WalletError::Network);
+        }
+        let kit = read(&selected.endpoint_root.join("original-recovery-kit"), 16384)?;
+        let a = read(&selected.endpoint_root.join("sa/config"), 16384)?;
+        let b = read(&selected.endpoint_root.join("sb/config"), 16384)?;
+        cec_core::pndr_s28_grant::verify_local_archive_authority(
+            &original.0,
+            &enrollment,
+            &kit,
+            [&a, &b],
+            binding.capacity,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        Ok(true)
+    }
     /// Add a required current audit while retaining and actually executing the
     /// original verifier bound into enrollment. No configuration fallback.
     pub(crate) fn with_supplemental_archive_verifier(
@@ -1614,6 +1738,12 @@ impl PndrOwnerServices {
     }
 
     fn current_nam_own_receive(&self) -> Result<bool> {
+        if self.check_p6_original_services()? {
+            return Ok(self.config.discovery_original
+                == self.config.endpoint_root.join("own-receive-original")
+                && self.config.receive_enrollment
+                    == self.config.endpoint_root.join("own-receive-enrollment"));
+        }
         if self.config.archive_codec == ArchiveCodec::DposI5LocalV1
             && self.config.current_local_plan.is_none()
             && self.config.replacement_bootstrap.is_none()
@@ -1668,6 +1798,23 @@ impl PndrOwnerServices {
     }
 
     fn current_local_capacity(&self) -> Result<bool> {
+        if self.check_p6_original_services()? {
+            let plan = self
+                .config
+                .current_local_plan
+                .as_ref()
+                .ok_or(WalletError::Network)?;
+            let raw = plan
+                .private_bytes(16384)
+                .map_err(|_| WalletError::Artifact)?;
+            if !raw.starts_with(b"PNDRCURRENTD\x01\x01") {
+                return Err(WalletError::Artifact);
+            }
+            pndr_recovery::verify_s28_endpoint_authority(
+                &self.config.endpoint_root.join("c.sock"),
+            )?;
+            return Ok(true);
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         if self.config.archive_codec == ArchiveCodec::DposI5LocalV1
             && self.config.current_local_plan.is_none()

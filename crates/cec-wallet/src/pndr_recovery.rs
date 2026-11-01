@@ -3138,6 +3138,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     }
     [
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
+        cec_core::pndr_p6_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -3160,10 +3161,11 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
 fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Capacity> {
     let run = s28_archive_run(path)?;
     Ok(
-        if run
-            == Path::new(
-                "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
-            )
+        if run == Path::new(cec_core::pndr_p6_binding::RUN_ROOT)
+            || run
+                == Path::new(
+                    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
+                )
         {
             cec_core::pndr_publication::Capacity::DposI5LocalV1
         } else {

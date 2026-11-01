@@ -1,6 +1,6 @@
 package main
 
-// P3 and P5 permit changing positive powers only for this complete, frozen member set.
+// P3, P5 and P6 permit changing positive powers only for this complete, frozen member set.
 // The application authenticates the economic history; the guard independently
 // binds every native key to the hash-pinned descriptor and retained PoP journal.
 import (
@@ -12,6 +12,8 @@ import (
 
 	"github.com/cometbft/cometbft/types"
 )
+
+const dposP6Profile = "842cdcaa196b43e8866dd0b2db1cb65c3021d8105d04d1bb2b452f27c1c1976e"
 
 const dposP5Profile = "8dd8e7bab4efbf02638f72ee1399fc659e89da2c8cb8c602c6bb49b81d0f3eae"
 
@@ -59,11 +61,13 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	var selector struct {
 		Schema string `json:"schema_version"`
 	}
-	if json.Unmarshal(raw, &selector) != nil || (selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1") {
+	if json.Unmarshal(raw, &selector) != nil || (selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1") {
 		return nil, nil
 	}
 	profile := dposP3Profile
-	if selector.Schema == "cec-network-dpos-s05-p5-local-v1" {
+	if selector.Schema == "cec-network-dpos-s05-p6-local-v1" {
+		profile = dposP6Profile
+	} else if selector.Schema == "cec-network-dpos-s05-p5-local-v1" {
 		profile = dposP5Profile
 	}
 	refused := errors.New("fixed-four frozen descriptor refused")
@@ -111,7 +115,9 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 		return nil, err
 	}
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
-	if descriptor.Schema == "cec-network-dpos-s05-p5-local-v1" {
+	if descriptor.Schema == "cec-network-dpos-s05-p6-local-v1" {
+		schema = "cec-dpos-s05-p6-genesis-pop-v1"
+	} else if descriptor.Schema == "cec-network-dpos-s05-p5-local-v1" {
 		schema = "cec-dpos-s05-p5-genesis-pop-v1"
 	}
 	refused := errors.New("fixed-four retained possession refused")

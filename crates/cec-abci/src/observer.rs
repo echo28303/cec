@@ -562,6 +562,7 @@ fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
     profile == cec_core::pndr_s28_capacity::DposI5Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
+        || profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
 }
 fn staking_native_powers(
     staking: &cec_ledger::staking::State,

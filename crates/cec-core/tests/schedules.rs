@@ -29,7 +29,7 @@ proptest! {
         let context=Context{network:[1;32],config:[2;32],profile:[3;32]};
         let keys=(1..=4).map(|n|SigningKey::from_bytes(&[n;32])).collect::<Vec<_>>();
         let roster=Roster::from_keys(&keys.iter().map(|k|k.verifying_key().to_bytes()).collect::<Vec<_>>()).unwrap();
-        let payments=[(0,1),(1,2),(3,4),(4,5)].into_iter().enumerate().map(|(i,(a,b))|PaymentFacts{tx:[i as u8+10;32],nullifiers:vec![[a;32],[b;32]], output_count: 2,
+        let payments=[(0,1),(1,2),(3,4),(4,5)].into_iter().enumerate().map(|(i,(a,b))|PaymentFacts{tx:[i as u8+10;32],nullifiers:vec![[a;32],[b;32]], output_count: 2, authority: None,
 }).collect::<Vec<_>>();
         let mut states=(0..4).map(|_|LocalState::new(context,0,&roster).unwrap()).collect::<Vec<_>>();
         let mut reserve:Vec<BTreeMap<usize,Vote>>=vec![BTreeMap::new();4];

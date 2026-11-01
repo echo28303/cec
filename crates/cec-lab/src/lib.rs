@@ -52,6 +52,7 @@ pub fn profile_identity() -> Result<Value> {
         "dpos_i5_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposI5Local::identity()),
         "dpos_p3_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP3Local::identity()),
         "dpos_p5_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP5Local::identity()),
+        "dpos_p6_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP6Local::identity()),
         "artifact_sha256": {
             "nam-parameters.bin": hex::encode(Sha256::digest(artifacts.parameter_bytes())),
             "nam-verifier.bin": hex::encode(Sha256::digest(artifacts.verifier_bytes())),
@@ -124,6 +125,12 @@ pub struct Plan {
     /// Fixed four-member native financial handover profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpos_p5: Option<DposI5Plan>,
+    /// Independent fixed-four owner/delivery profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpos_p6: Option<DposI5Plan>,
+    /// Public precreated owner and immutable worker bindings; never a retained permit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpos_p6_binding: Option<Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -193,6 +200,36 @@ impl Plan {
     pub fn validate(&self) -> Result<()> {
         let limits = &self.consensus_limits;
         let local = &self.local;
+        if self.dpos_p6.is_some() != self.dpos_p6_binding.is_some() {
+            return Err("LAB_DPOS_P6_BINDING_SELECTION".into());
+        }
+        if let Some(binding) = &self.dpos_p6_binding {
+            let binding = cec_core::pndr_p6_binding::verify(binding)?;
+            for (owner, label) in binding.owners.iter().zip(["sender", "recipient", "onward"]) {
+                if self
+                    .nam_owners
+                    .get(label)
+                    .is_none_or(|key| id(key).ok() != Some(owner.owner_key))
+                {
+                    return Err("LAB_DPOS_P6_OWNER_BINDING".into());
+                }
+            }
+        }
+        if let Some(config) = &self.dpos_p6 {
+            config.validate_profile(cec_core::pndr_s28_capacity::DposP6Local::identity())?;
+            if self.dpos_i5.is_some()
+                || self.dpos_p3.is_some()
+                || self.dpos_p5.is_some()
+                || self.pndr_local_authorization != Some(true)
+                || self.validator_count != 4
+                || self.nam_admission_key_hex.is_none()
+                || !["carol", "dave"]
+                    .iter()
+                    .all(|name| self.nam_owners.contains_key(*name))
+            {
+                return Err("LAB_DPOS_P6_SELECTION".into());
+            }
+        }
         if let Some(config) = &self.dpos_p5 {
             config.validate_profile(cec_core::pndr_s28_capacity::DposP5Local::identity())?;
             if self.dpos_i5.is_some()
@@ -254,7 +291,12 @@ impl Plan {
                     .all(|name| self.nam_owners.contains_key(name))
                 || self.nam_owners.keys().any(|name| {
                     !["alice", "bob", "carol", "reserve"].contains(&name.as_str())
-                        && !((self.dpos_p3.is_some() || self.dpos_p5.is_some()) && name == "dave")
+                        && !((self.dpos_p3.is_some()
+                            || self.dpos_p5.is_some()
+                            || self.dpos_p6.is_some())
+                            && name == "dave")
+                        && !(self.dpos_p6.is_some()
+                            && ["sender", "recipient", "onward"].contains(&name.as_str()))
                 })
                 || self.nam_owners.values().any(|value| {
                     id(value)
@@ -443,11 +485,16 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     let initializer_threads = cec_wallet::current_proof_pool_threads();
     require_initializer_pool_threads(plan.local.initializer_proof_threads, initializer_threads)?;
     let artifacts = Arc::new(Artifacts::derive()?);
-    let dpos_bundle = if plan.dpos_i5.is_some() || plan.dpos_p3.is_some() || plan.dpos_p5.is_some()
+    let dpos_bundle = if plan.dpos_i5.is_some()
+        || plan.dpos_p3.is_some()
+        || plan.dpos_p5.is_some()
+        || plan.dpos_p6.is_some()
     {
         let bundle: DposGenesisBundle = read_json(&run.join("dpos-genesis-output.json"))?;
         if bundle.schema
-            != if plan.dpos_p5.is_some() {
+            != if plan.dpos_p6.is_some() {
+                "cec-dpos-s05-p6-genesis-bundle-v1"
+            } else if plan.dpos_p5.is_some() {
                 "cec-dpos-s05-p5-genesis-bundle-v1"
             } else if plan.dpos_p3.is_some() {
                 "cec-dpos-s05-p3-genesis-bundle-v1"
@@ -667,6 +714,10 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         descriptor_value["schema_version"] = json!("cec-network-dpos-s05-p5-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
+    if let Some(config) = &plan.dpos_p6 {
+        descriptor_value["schema_version"] = json!("cec-network-dpos-s05-p6-local-v1");
+        descriptor_value["staking"] = serde_json::to_value(config)?;
+    }
     let descriptor = cj::encode(&descriptor_value)?;
     let trust = InitializationTrust {
         genesis: genesis_trust,
@@ -706,7 +757,12 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             return Err("LAB_DPOS_I5_GENESIS_PARTITION".into());
         }
     }
-    if let Some(selected) = plan.dpos_p3.as_ref().or(plan.dpos_p5.as_ref()) {
+    if let Some(selected) = plan
+        .dpos_p3
+        .as_ref()
+        .or(plan.dpos_p5.as_ref())
+        .or(plan.dpos_p6.as_ref())
+    {
         let partition = ledger.descriptor().nam_genesis().partition();
         let pools = partition.pools();
         let mut amounts = pools
@@ -812,7 +868,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             identity,
             ledger.clone(),
             cec_store::WriterResourceLimits {
-                max_journal_bytes: if plan.dpos_p5.is_some() {
+                max_journal_bytes: if plan.dpos_p5.is_some() || plan.dpos_p6.is_some() {
                     64 * 1024 * 1024 * 1024
                 } else {
                     cec_store::WriterResourceLimits::default().max_journal_bytes
@@ -848,7 +904,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         "genesis_root_hex":hex::encode(ledger.root()),"issued_atomic":ledger.issued().to_string(),
         "validators":resolved_validators,"wallet_names":plan.wallets,
         "chain_id":ledger.chain_id(),"tree_size":ledger.tree_size(),"pndr_local_authorization":true,
-        "dpos_i5":plan.dpos_i5.is_some(),"dpos_p3":plan.dpos_p3.is_some(),"dpos_p5":plan.dpos_p5.is_some(),
+        "dpos_i5":plan.dpos_i5.is_some(),"dpos_p3":plan.dpos_p3.is_some(),"dpos_p5":plan.dpos_p5.is_some(),"dpos_p6":plan.dpos_p6.is_some(),
         "native_genesis_pools":ledger.descriptor().nam_genesis().partition().pools().iter().map(|p|json!({"pool_id_hex":hex::encode(p.registration.pool),"operator_public_key_hex":hex::encode(p.registration.operator),"consensus_hex":hex::encode(p.registration.consensus),"initial_power":p.power,"commission":p.registration.commission,"financial_owner_hex":hex::encode(p.registration.financial_owner.bytes())})).collect::<Vec<_>>(),
         "native_genesis_powers":ledger.descriptor().nam_genesis().partition().pools().iter().filter(|p|p.selected).map(|p|json!({"consensus_hex":hex::encode(p.registration.consensus),"power":p.power.to_string()})).collect::<Vec<_>>(),
         "genesis_entitlements":ledger.descriptor().nam_genesis().partition().entitlements().iter().map(|e|json!({"identity_hex":hex::encode(e.identity),"owner_hex":hex::encode(e.owner.bytes()),"role":if e.role==cec_nam::genesis_partition::Role::SelfBond {"self_bond"} else {"delegation"},"amount":e.amount})).collect::<Vec<_>>(),
@@ -885,6 +941,22 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
                 != Some(sha256(&authorization_path)?.as_str())
         {
             return Err("LAB_PNDR_LOCAL_AUTHORIZATION_PIN".into());
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if generated.get("dpos_p6") == Some(&json!(true)) {
+            return Ok(ApplicationGenesis::load_dpos_p6_local(
+                &run.join("bin/cec-engine-observer"),
+                &run.join("engine-genesis.json"),
+                id(manifest["engine_genesis_sha256"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                id(generated["config_hash_hex"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                profile.artifacts(),
+                profile.trust(),
+                &fs::read(&authorization_path)?,
+            )?);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
         if generated.get("dpos_p5") == Some(&json!(true)) {
@@ -1481,6 +1553,59 @@ mod tests {
         let mut bad = plan.clone();
         bad.dpos_p3.as_mut().unwrap().local_profile_hex =
             hex::encode(cec_core::pndr_s28_capacity::DposI5Local::identity());
+        assert!(bad.validate().is_err());
+        let mut bad = plan;
+        bad.nam_owners.remove("dave");
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn dpos_p6_selects_only_its_independent_fixed_four_profile() {
+        let mut value: Value =
+            serde_json::from_str(include_str!("../examples/local-plan.json")).unwrap();
+        value["pndr_local_authorization"] = json!(true);
+        value["wallets"] = json!(["alice", "bob", "carol", "dave"]);
+        value["nam_owners"] = json!({"alice":hex::encode([1;32]),"bob":hex::encode([2;32]),
+            "carol":hex::encode([3;32]),"dave":hex::encode([4;32]),"reserve":hex::encode([5;32])});
+        value["nam_admission_key_hex"] =
+            json!("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        value["consensus_limits"]["max_transaction_bytes"] =
+            json!(cec_nam::operation::MAX_CANDIDATE);
+        value["consensus_limits"]["max_frame_bytes"] = json!(131072);
+        value["dpos_p6"] = json!({"initial_height":1,"protocol_minimum":1000000,"trust_seconds":3000,
+            "evidence_seconds":3600,"unbonding_seconds":4200,
+            "local_profile_hex":hex::encode(cec_core::pndr_s28_capacity::DposP6Local::identity())});
+        value["nam_owners"]["sender"] = json!(hex::encode([8; 32]));
+        value["nam_owners"]["recipient"] = json!(hex::encode([6; 32]));
+        value["nam_owners"]["onward"] = json!(hex::encode([7; 32]));
+        let root = Path::new(cec_core::pndr_p6_binding::RUN_ROOT);
+        value["dpos_p6_binding"] = json!({
+            "capacity_id_hex":hex::encode(cec_core::pndr_s28_capacity::DposI5Local::identity()),
+            "owners":([("s","sender","p",8u8),("r","recipient","q",6),("q","onward","r",7)]
+                .into_iter().map(|(owner,private,endpoint,key)|json!({"owner":owner,"owner_key_hex":hex::encode([key;32]),
+                    "owner_root":root.join("w").join(private),"endpoint_root":root.join(endpoint)})).collect::<Vec<_>>()),
+            "workers":cec_core::pndr_p6_binding::ROLES.into_iter().enumerate().map(|(i,role)|
+                (role.to_owned(),json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([10+i as u8;32]),
+                    "abi":cec_core::pndr_p6_binding::abi(role)}))).collect::<serde_json::Map<_,_>>()
+        });
+        let plan: Plan = serde_json::from_value(value).unwrap();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        assert!(plan.validate().is_ok());
+        for foreign in [
+            cec_core::pndr_s28_capacity::DposP3Local::identity(),
+            cec_core::pndr_s28_capacity::DposP5Local::identity(),
+        ] {
+            let mut bad = plan.clone();
+            bad.dpos_p6.as_mut().unwrap().local_profile_hex = hex::encode(foreign);
+            assert!(bad.validate().is_err());
+        }
+        for count in [1, 3, 9] {
+            let mut bad = plan.clone();
+            bad.validator_count = count;
+            assert!(bad.validate().is_err());
+        }
+        let mut bad = plan.clone();
+        bad.dpos_p5 = bad.dpos_p6.clone();
         assert!(bad.validate().is_err());
         let mut bad = plan;
         bad.nam_owners.remove("dave");

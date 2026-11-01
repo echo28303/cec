@@ -3,6 +3,11 @@
 //! This DATA is shared by owner, archive worker and provider source graphs.
 //! Selection still requires their independently authenticated enrollment/grants.
 //! It changes neither ordinary payment bytes nor any earlier profile identity.
+// This module is also included by dependency-light PNDR workers. Keep the
+// shared H01 constants independent of crate-root financial protocol modules.
+#[path = "handover_limits.rs"]
+pub(crate) mod handover_limits;
+
 use sha2::{Digest, Sha256};
 
 pub struct S28Local;
@@ -169,16 +174,31 @@ impl DposP5Local {
         hash.update(b"CEC-DPOS-S05-P5-LOCAL-NATIVE-FINANCIAL-v1\0");
         hash.update(DposP3Local::identity());
         for bound in [
-            crate::handover::MAX_LOCAL_PAYMENTS as u64,
-            crate::handover::MAX_PAYMENTS as u64,
-            crate::handover::MAX_TRANSITIONS as u64,
-            crate::handover::MAX_DEPENDENCY_BYTES as u64,
-            crate::handover::MAX_REPORT_BYTES as u64,
-            crate::handover::MAX_MANIFEST_BYTES as u64,
-            crate::handover::MAX_COMPLETION_BYTES as u64,
+            handover_limits::MAX_LOCAL_PAYMENTS as u64,
+            handover_limits::MAX_PAYMENTS as u64,
+            handover_limits::MAX_TRANSITIONS as u64,
+            handover_limits::MAX_DEPENDENCY_BYTES as u64,
+            handover_limits::MAX_REPORT_BYTES as u64,
+            handover_limits::MAX_MANIFEST_BYTES as u64,
+            handover_limits::MAX_COMPLETION_BYTES as u64,
         ] {
             hash.update(bound.to_be_bytes());
         }
+        hash.finalize().into()
+    }
+}
+
+/// Native fixed-four owner-payment profile. This identity is deliberately
+/// separate from both P5 native and P6 PNDR capacity; data grants no authority.
+pub struct DposP6Local;
+impl DposP6Local {
+    pub const MEMBERS: usize = DposP5Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP5Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P6-LOCAL-OWNER-NATIVE-TRANSFER-v1\0");
+        hash.update(DposP5Local::identity());
         hash.finalize().into()
     }
 }
@@ -188,3 +208,27 @@ pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;
 pub const CONTROL_PLAINTEXT: usize = S28Local::CONTROL_PLAINTEXT_BYTES;
 pub const CONTROL_SEALED: usize = S28Local::CONTROL_SEALED_BYTES;
+
+#[cfg(test)]
+mod native_identity_tests {
+    use super::*;
+    #[test]
+    fn p5_p6_native_identity_bytes_remain_stable() {
+        assert_eq!(
+            DposP5Local::identity(),
+            [
+                0x8d, 0xd8, 0xe7, 0xba, 0xb4, 0xef, 0xbf, 0x02, 0x63, 0x8f, 0x72, 0xee, 0x13, 0x99,
+                0xfc, 0x65, 0x9e, 0x89, 0xda, 0x2c, 0x8c, 0xb8, 0xc6, 0x02, 0xc6, 0xbb, 0x49, 0xb8,
+                0x1d, 0x0f, 0x3e, 0xae
+            ]
+        );
+        assert_eq!(
+            DposP6Local::identity(),
+            [
+                0x84, 0x2c, 0xdc, 0xaa, 0x19, 0x6b, 0x43, 0xe8, 0x86, 0x6d, 0xd0, 0xb2, 0xdb, 0x1c,
+                0xb6, 0x5c, 0x30, 0x21, 0xd8, 0x10, 0x5d, 0x04, 0xd1, 0xbb, 0x2b, 0x45, 0x2f, 0x27,
+                0xc1, 0xc1, 0x97, 0x6e
+            ]
+        );
+    }
+}

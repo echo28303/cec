@@ -318,6 +318,81 @@ impl ApplicationGenesis {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            false,
+        )
+    }
+    /// A separate, descriptor-bound local permit selects P6 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p6_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p6_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p6_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            true,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn load_dpos_financial_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        p6: bool,
+    ) -> Result<Self, BootstrapError> {
         let mut genesis = Self::load_nam_with_cancel(
             helper,
             engine_genesis,
@@ -332,11 +407,17 @@ impl ApplicationGenesis {
         if genesis.ledger.staking().is_none() {
             return Err(BootstrapError::Contract);
         }
-        genesis
-            .ledger
-            .authorize_dpos_p5_local(authorization, expected_engine_sha256)?;
+        if p6 {
+            genesis
+                .ledger
+                .authorize_dpos_p6_local(authorization, expected_engine_sha256)?;
+        } else {
+            genesis
+                .ledger
+                .authorize_dpos_p5_local(authorization, expected_engine_sha256)?;
+        }
         // NativeExecutable has already pinned the actual open observer against
-        // this immutable build lock; bind that same identity to the P5 permit.
+        // this immutable build lock; bind that same identity to the selected exact permit.
         let observer_lock: serde_json::Value =
             serde_json::from_slice(include_bytes!("../../../artifacts/abci-observer-lock.json"))
                 .map_err(|_| BootstrapError::Contract)?;
@@ -621,7 +702,8 @@ impl ApplicationGenesis {
         if let Some(staking) = ledger.staking() {
             let profile = staking.config().local_profile;
             let fixed_four = profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
-                || profile == cec_core::pndr_s28_capacity::DposP5Local::identity();
+                || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
+                || profile == cec_core::pndr_s28_capacity::DposP6Local::identity();
             if !fixed_four && profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
                 return Err(BootstrapError::Contract);
             }

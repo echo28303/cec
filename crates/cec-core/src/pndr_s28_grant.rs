@@ -686,9 +686,19 @@ pub fn verify_s28_endpoint_files(endpoint: &std::path::Path) -> Result<Authority
 pub fn verify_local_endpoint_files(endpoint: &std::path::Path, expected_capacity: Id) -> Result<AuthoritySummary> {
     need(expected_capacity == L::identity() || expected_capacity == DposI5Local::identity())?;
     let root = s28_endpoint_root(endpoint)?;
-    let i5_root = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01");
-    let i5 = root.parent().is_some_and(|parent| parent.as_os_str() == i5_root.as_os_str());
-    need(i5 == (expected_capacity == DposI5Local::identity()))?;
+    let i5_root = std::path::Path::new(
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
+    );
+    let i5 = root
+        .parent()
+        .is_some_and(|parent| parent.as_os_str() == i5_root.as_os_str());
+    let p6_root = std::path::Path::new(
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01",
+    );
+    let p6 = root
+        .parent()
+        .is_some_and(|parent| parent.as_os_str() == p6_root.as_os_str());
+    need((i5 || p6) == (expected_capacity == DposI5Local::identity()))?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
     let mut current = R::new(&enrollment);
     current.tag(b"PNDRS17EN\x01")?;
@@ -713,6 +723,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     }
     for run in [
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",

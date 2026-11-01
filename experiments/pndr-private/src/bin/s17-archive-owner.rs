@@ -18,8 +18,11 @@ use zeroize::Zeroizing;
 const NAM_S07_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 const NAM_S08_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 const NAM_S08_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
-const DPOS_I5_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
-const ROOTS: [&str; 22] = [
+const DPOS_I5_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
+const DPOS_P6_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01";
+const ROOTS: [&str; 23] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -31,6 +34,7 @@ const ROOTS: [&str; 22] = [
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
     DPOS_I5_ROOT,
+    DPOS_P6_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -85,6 +89,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         NAM_S08_ROOT,
         NAM_S08_SECOND_ROOT,
         DPOS_I5_ROOT,
+        DPOS_P6_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -326,7 +331,11 @@ fn run(raw: &[u8]) -> Result<u8> {
     let original_path = r.path()?;
     let backend_path = r.path()?;
     if local {
-        need(i5 == original_path.starts_with(DPOS_I5_ROOT), Error::Context)?;
+        need(
+            i5 == (original_path.starts_with(DPOS_I5_ROOT)
+                || original_path.starts_with(DPOS_P6_ROOT)),
+            Error::Context,
+        )?;
     }
     if j4 || j5 || j6 {
         j4_scope(&[&original_path, &backend_path])?;
