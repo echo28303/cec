@@ -113,13 +113,14 @@ class Journey:
         save(ROOT/f'{self.serial:04}-{label}.json',value)
         return value
 
-    def control(self,node,kind,*,refusal=None,**fields):
+    def control(self,node,kind,*,refusal=None,_receipt_not_ready=False,_timeout=None,**fields):
+        need(not _receipt_not_ready or kind=='learn_receipt','RECEIPT_ONLY_NOT_READY_RETRY')
         body = {'operation':'dpos_p5_control','action':{'kind':kind,**fields}}
         token = self.tokens[node['operator_id']]
         request = urllib.request.Request('http://'+node['api_address']+'/v0',data=base.encoded(body),
             headers={'Content-Type':'application/json','Authorization':'Bearer '+token},method='POST')
         try:
-            with self.lab.OPENER.open(request,timeout=self.remaining(BUDGETS['control_seconds'])) as response:
+            with self.lab.OPENER.open(request,timeout=self.remaining(BUDGETS['control_seconds']) if _timeout is None else _timeout) as response:
                 raw = response.read(self.lab.MAX_RESPONSE+1)
         except urllib.error.HTTPError as error:
             raw = error.read(self.lab.MAX_RESPONSE+1)
@@ -127,6 +128,8 @@ class Journey:
         result = json.loads(raw,object_pairs_hook=base.pairs)
         # No bearer or private fixture witness is included in this evidence.
         self.record('control-'+node['operator_id']+'-'+kind,result)
+        if _receipt_not_ready and result.get('ok') is False and result.get('code')=='NOT_READY':
+            return result
         if refusal is not None:
             need(result.get('ok') is False and result.get('code') in refusal,'EXACT_CONTROL_REFUSAL')
             return result
@@ -257,12 +260,43 @@ class Journey:
             'phase':phase,'tx_id_hex':row['transaction_hex'],'votes_hex':[unb64(v).hex() for v in votes]})
         return b64(bytes.fromhex(assembled['certificate_hex']))
 
+    def deliver_receipt(self,row,receipt_b64):
+        # NOT_READY is an explicit refusal at the consensus boundary. Retain
+        # exactly these receipt bytes, reconcile actual effects, and retry only
+        # this data delivery within one shared original control allowance.
+        deadline=time.monotonic()+self.remaining(BUDGETS['control_seconds'])
+        payload_sha256=hashlib.sha256(unb64(receipt_b64)).hexdigest()
+        while time.monotonic()<deadline:
+            status,_=self.health()
+            target=next(n for n in status['nodes'] if n['operator_id']==self.labels['B']['operator_id'])
+            if not target['health']['consensus_ready']:
+                time.sleep(1);continue
+            seconds=min(self.remaining(BUDGETS['control_seconds']),deadline-time.monotonic())
+            need(seconds>0,'FINITE_EXACT_RECEIPT_DELIVERY_EXPIRED')
+            response=self.control(self.labels['B'],'learn_receipt',receipt_b64=receipt_b64,
+                _receipt_not_ready=True,_timeout=seconds)
+            if response.get('code')!='NOT_READY':
+                need(response.get('tx_id_hex')==row['transaction_hex'],'EXACT_RECEIPT_TRANSACTION')
+                return response
+            effects={}
+            for node in self.nodes.values():
+                seconds=min(self.remaining(30),deadline-time.monotonic())
+                need(seconds>0,'FINITE_EXACT_RECEIPT_DELIVERY_EXPIRED')
+                effects[node['operator_id']]=self.run.public_request(node['api_address'],
+                    {'operation':'get_payment_status','tx_id_hex':row['transaction_hex']},timeout=seconds)
+            self.record('receipt-not-ready-reconciliation',{'transaction':row['transaction_hex'],
+                'receipt_sha256':payload_sha256,'per_node_status':effects})
+            if all(effect.get('status')=='CHECKPOINTED' for effect in effects.values()):
+                return {'tx_id_hex':row['transaction_hex'],'status':'CHECKPOINTED'}
+            time.sleep(1)
+        raise ValueError('FINITE_EXACT_RECEIPT_DELIVERY_EXPIRED')
+
     def submit(self,row,reserve=None,continuation=False):
         if reserve is None:reserve=self.certificate(row,'reserve')
         publish=self.certificate(row,'publish',reserve,continuation,only='B' if continuation else None)
         result=self.assemble('receipt',{'operation':'receipt','candidate_hex':unb64(row['candidate_b64']).hex(),
             'reserve_hex':unb64(reserve).hex(),'publish_hex':unb64(publish).hex()})
-        self.control(self.labels['B'],'learn_receipt',receipt_b64=b64(bytes.fromhex(result['receipt_hex'])))
+        self.deliver_receipt(row,b64(bytes.fromhex(result['receipt_hex'])))
         self.wait(lambda status,heights:self.run.public_request(self.labels['B']['api_address'],
             {'operation':'get_payment_status','tx_id_hex':row['transaction_hex']},timeout=30).get('status')=='CHECKPOINTED','NATIVE_PAYMENT_INCLUSION')
         checkpoint = self.run.public_request(self.labels['B']['api_address'],
@@ -366,7 +400,7 @@ def execute(args,lab,before,store,build):
         receipt=journey.submit(t,reserve=old_reserve,continuation=True)
         need(hashlib.sha256(unb64(t['candidate_b64'])).hexdigest()==read(ROOT/'original-reserve.json')['candidate_sha256'],'EXACT_ORIGINAL_T_CANDIDATE')
         # Current-state exact receipt retry retains T; it cannot create new effects.
-        journey.control(journey.labels['B'],'learn_receipt',receipt_b64=b64(bytes.fromhex(receipt['receipt_hex'])))
+        journey.deliver_receipt(t,b64(bytes.fromhex(receipt['receipt_hex'])))
         status,_=journey.health();settled_height=run.public_request(journey.labels['B']['api_address'],
             {'operation':'get_payment_status','tx_id_hex':t['transaction_hex']},timeout=30)['checkpoint_height']
         journey.wait(lambda status,heights:min(heights)>=settled_height+2,'GENUINE_SIGNED_FOLLOW_ON')

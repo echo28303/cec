@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[3]
 os.environ['CEC_LAB_REPOSITORY']=str(ROOT)
@@ -62,7 +63,7 @@ class P5Plumbing(unittest.TestCase):
         journey.run=Runtime()
         journey.certificate=lambda *args,**kwargs:'AA=='
         journey.assemble=lambda *args,**kwargs:{'receipt_hex':'00'}
-        journey.control=lambda *args,**kwargs:{}
+        journey.deliver_receipt=lambda *args,**kwargs:{}
         checked=[]
         def wait(predicate,label):
             if label=='SIGNED_DEPENDENCY_COVERAGE':
@@ -75,6 +76,38 @@ class P5Plumbing(unittest.TestCase):
         journey.wait=wait
         journey.submit({'candidate_b64':'AA==','transaction_hex':'11'*32})
         self.assertEqual(checked,['SIGNED_DEPENDENCY_COVERAGE'])
+
+    def test_receipt_not_ready_retry_preserves_bytes_and_queries_actual_effects(self):
+        journey=object.__new__(driver.Journey)
+        journey.labels={'B':{'operator_id':'v001','api_address':'127.0.0.1:1'}}
+        journey.nodes={f'v{i:03}':{'operator_id':f'v{i:03}','api_address':f'127.0.0.1:{i+1}'} for i in range(4)}
+        queried=[]
+        class Runtime:
+            def public_request(self,address,request,timeout):
+                queried.append(request['tx_id_hex']);return {'status':'UNKNOWN'}
+        journey.run=Runtime()
+        budgets=[]
+        def remaining(seconds):
+            budgets.append(seconds);return seconds
+        journey.remaining=remaining
+        journey.health=lambda:({'nodes':[{'operator_id':'v001','health':{'consensus_ready':True}}]},[532]*4)
+        records=[];journey.record=lambda label,value:records.append((label,value))
+        sent=[]
+        def control(node,kind,**fields):
+            sent.append((kind,fields['receipt_b64']))
+            return {'code':'NOT_READY','ok':False} if len(sent)==1 else {'tx_id_hex':'11'*32,'status':'SUBMITTED_UNKNOWN'}
+        journey.control=control
+        with patch.object(driver.time,'sleep'):
+            result=journey.deliver_receipt({'transaction_hex':'11'*32},'AA==')
+        self.assertEqual(result['status'],'SUBMITTED_UNKNOWN')
+        self.assertEqual(budgets[0],driver.BUDGETS['control_seconds'])
+        self.assertNotIn(driver.BUDGETS['progress_seconds'],budgets)
+        self.assertEqual(sent,[('learn_receipt','AA=='),('learn_receipt','AA==')])
+        self.assertEqual(queried,['11'*32]*4)
+        self.assertEqual(records[0][1]['receipt_sha256'],hashlib.sha256(b'\x00').hexdigest())
+        journey.control=lambda *args,**kwargs:(_ for _ in ()).throw(ValueError('CONTROL_FAILED'))
+        with self.assertRaisesRegex(ValueError,'CONTROL_FAILED'):
+            journey.deliver_receipt({'transaction_hex':'11'*32},'AA==')
 
     def test_private_assembly_accepts_large_complete_envelope_without_global_widening(self):
         with tempfile.TemporaryDirectory() as temp:

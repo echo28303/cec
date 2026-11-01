@@ -24,6 +24,16 @@ pub(super) struct FinancialState {
     pub(super) outbox: BTreeMap<u64, AuthorityTag>,
 }
 impl FinancialState {
+    fn installed_root(&self) -> Result<Option<Id>, StoreError> {
+        let mut latest = None;
+        for manifest in self.installs.values() {
+            let height = manifest.transition()?.target.tag.effective_height;
+            if latest.is_none_or(|(prior, _)| height > prior) {
+                latest = Some((height, manifest.root()?));
+            }
+        }
+        Ok(latest.map(|(_, root)| root))
+    }
     pub(super) fn new(ledger: &Ledger) -> Result<Self, StoreError> {
         Ok(Self {
             credit: if ledger.descriptor().financial_handover_enabled() {
@@ -871,14 +881,7 @@ impl DurableWriter {
     pub fn financial_handover_status(&self) -> Result<FinancialHandoverStatus, StoreError> {
         let g = self.lock()?;
         g.state.require_handover()?;
-        let installed = g
-            .state
-            .financial
-            .installs
-            .iter()
-            .next_back()
-            .map(|(_, m)| m.root())
-            .transpose()?;
+        let installed = g.state.financial.installed_root()?;
         Ok(FinancialHandoverStatus {
             effective: g.state.local.authority_tag(),
             financial: g.state.local.financial_authority_tag(),
@@ -1051,5 +1054,64 @@ impl DurableWriter {
             }
         }
         g.sign_continuation(&self.crypto, phase, tx, authority)
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    fn manifest(old_height: u64, target_height: u64) -> Manifest {
+        let keys = (1..=4)
+            .map(|n| SigningKey::from_bytes(&[n; 32]))
+            .collect::<Vec<_>>();
+        let members = keys
+            .iter()
+            .map(|key| (key.verifying_key().to_bytes(), 1))
+            .collect::<Vec<_>>();
+        let old = Roster::from_weighted_keys(&members, old_height, [old_height as u8; 32]).unwrap();
+        let target =
+            Roster::from_weighted_keys(&members, target_height, [target_height as u8; 32]).unwrap();
+        let transition = Transition::new(
+            cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            &old,
+            &target,
+            [4; 32],
+        )
+        .unwrap();
+        let reports = keys
+            .iter()
+            .enumerate()
+            .map(|(signer, key)| {
+                let mut report = FinancialReport {
+                    transition: transition.clone(),
+                    signer: signer as u32,
+                    cut: 1,
+                    projection: Default::default(),
+                    dependencies: vec![],
+                    signature: [0; 64],
+                };
+                report.signature = key.sign(&report.statement().unwrap()).to_bytes();
+                report
+            })
+            .collect();
+        Manifest::new(reports, &old, &target).unwrap()
+    }
+
+    #[test]
+    fn p5_installed_status_follows_target_height_not_hash_order() {
+        let early = manifest(1, 242);
+        let late = manifest(242, 482);
+        let expected = late.root().unwrap();
+        let mut state = FinancialState::default();
+        assert_eq!(state.installed_root().unwrap(), None);
+        // Transition IDs are hashes, with no chronological ordering guarantee.
+        state.installs.insert([255; 32], early);
+        state.installs.insert([0; 32], late);
+        assert_eq!(state.installed_root().unwrap(), Some(expected));
     }
 }
