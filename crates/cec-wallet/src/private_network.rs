@@ -370,7 +370,8 @@ pub(crate) fn operation(request: &Request) -> cec_api::Result<(RouteRole, u16)> 
         Request::DposP5Control { .. }
         | Request::DposP6Control { .. }
         | Request::DposP7Control { .. }
-        | Request::DposP9Control { .. } => {
+        | Request::DposP9Control { .. }
+        | Request::DposP10Control { .. } => {
             return Err(Code::LocalAuthRequired);
         }
         Request::GetSwapCapabilities => (H, 1),

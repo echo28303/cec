@@ -1498,6 +1498,18 @@ impl GuardedRecoveryReplay {
     pub fn height(&self) -> u64 {
         self.completed.height()
     }
+    /// Recovered staking DATA is read only under the same exact-history lease.
+    /// It grants neither a writer nor monetary application authority.
+    pub fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let state = self.completed.ledger.staking().cloned();
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(state)
+    }
     pub fn state_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
         self.lease
             .check_current()

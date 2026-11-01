@@ -154,6 +154,11 @@ pub(super) fn capacity(work: &Path) -> w::Capacity {
     }
 }
 pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
+    if l::current_local_root(work).is_some_and(|root| l::is_dpos_p10_root(&root)) {
+        // P10 permits only the maintained original-pair factor rebind and
+        // takeover. Provider replacement/renewal controls remain closed.
+        return !matches!(operation, 40..=43);
+    }
     !l::current_local_root(work)
         .is_some_and(|root| l::is_dpos_p6_root(&root) || l::is_dpos_original_operator_root(&root))
         || !matches!(operation, 33 | 36 | 40..=43)
@@ -521,6 +526,67 @@ fn i5_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
     }))
 }
 
+fn p10_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
+    if !l::is_dpos_p10_root(root) {
+        return Ok(None);
+    }
+    let inputs = root.join("restored/operator/original-inputs");
+    let offline = root.join("original-owner-offline.json");
+    let present = |path: &Path| -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => {
+                l::need(!m.file_type().is_symlink())?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Error::StorageUnavailable),
+        }
+    };
+    if !present(&offline)? {
+        l::need(!present(&inputs)?)?;
+        return Ok(None);
+    }
+    l::need(
+        owner.original == root.join("w/operator/original")
+            && owner.backend == root.join("w/operator/recovery-backend")
+            && owner.receive == root.join("w/operator/receive-key.cipher")
+            && owner.change == root.join("w/operator/change-key.cipher"),
+    )?;
+    // The marker only removes old-device routing. Actual authority is the
+    // original provider enrollment, original kit digest and exact setup bytes.
+    let kit = l::read(&inputs.join("service-recovery"), 16384)?;
+    l::need(
+        kit.as_slice() == l::read(&root.join("p/original-recovery-kit"), 16384)?.as_slice()
+            && l::read(&root.join("p/original-kit-binding"), 32)?.as_slice()
+                == p::hash(&kit, &Metrics::default())
+            && l::read(&inputs.join("enrollment"), 16384)?.as_slice()
+                == l::read(&root.join("p/own-receive-enrollment"), 16384)?.as_slice(),
+    )?;
+    let original: [u8; 160] = l::read(&inputs.join("original"), 160)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    let outgoing = l::read(&root.join("p/enrollment"), 16384)?;
+    let configs = [
+        l::read(&root.join("p/sa/config"), 16384)?,
+        l::read(&root.join("p/sb/config"), 16384)?,
+    ];
+    pndr_mailbox::pndr_s28_grant::verify_local_archive_authority(
+        &original,
+        &outgoing,
+        &kit,
+        [&configs[0], &configs[1]],
+        w::Capacity::DposI5LocalV1.identity(),
+    )
+    .map_err(|_| Error::Denied)?;
+    Ok(Some(Owner {
+        original: inputs.join("original"),
+        backend: inputs.join("software-backend"),
+        receive: inputs.join("receive-key-cipher"),
+        change: inputs.join("change-key-cipher"),
+    }))
+}
+
 fn setup_inputs(raw: &[u8], owners: &[Owner]) -> Result<Zeroizing<Vec<u8>>> {
     let mut inputs = Zeroizing::new(raw.to_vec());
     for owner in owners {
@@ -614,6 +680,14 @@ impl Plan {
             let actual = p::hash(&setup_inputs(raw, &owners)?, &Metrics::default());
             l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
         }
+        if owners.len() == 1
+            && let Some(imported) = p10_imported_owner(&root, &owners[0])?
+        {
+            owners[0] = imported;
+            l::need(raw == l::read(&root.join("provider-setup-plan"), 16384)?.as_slice())?;
+            let actual = p::hash(&setup_inputs(raw, &owners)?, &Metrics::default());
+            l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
+        }
         let originals: Vec<_> = owners
             .iter()
             .map(|o| l::read(&o.original, 160))
@@ -640,17 +714,28 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
     }
-    let root = Path::new(l::PRIVATE_DPOS_I5);
+    let p10 =
+        l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_dpos_p10_root(&root));
+    let root = Path::new(if p10 {
+        l::PRIVATE_DPOS_P10
+    } else {
+        l::PRIVATE_DPOS_I5
+    });
+    let label = if p10 { "p" } else { "r" };
     l::need(
         driver.replacement.is_none()
-            && driver.sender.work == root.join("r/send")
-            && driver.recipient.work == root.join("r/recv")
+            && driver.sender.work == root.join(label).join("send")
+            && driver.recipient.work == root.join(label).join("recv")
             && driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1,
     )?;
     let raw = l::read(&root.join("provider-setup-plan"), 16384)?;
     let plan = Plan::parse(&raw)?;
-    let owner = &plan.owners[2];
-    let inputs = root.join("recovery/r/original-inputs");
+    let owner = &plan.owners[if p10 { 0 } else { 2 }];
+    let inputs = root.join(if p10 {
+        "restored/operator/original-inputs"
+    } else {
+        "recovery/r/original-inputs"
+    });
     l::need(
         owner.original == inputs.join("original")
             && owner.backend == inputs.join("software-backend")
@@ -682,7 +767,7 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     l::need(
         encode(own)?.as_slice() == l::read(&inputs.join("enrollment"), 16384)?.as_slice()
             && encode(&driver.recipient)?.as_slice()
-                == l::read(&root.join("r/enrollment"), 16384)?.as_slice(),
+                == l::read(&root.join(label).join("enrollment"), 16384)?.as_slice(),
     )?;
     Ok(Some([
         owner.original.clone(),
@@ -1870,6 +1955,7 @@ fn run_original_operator(raw: &[u8], plan: &Plan) -> Result<()> {
         &plan.root.join("provider-setup-inputs"),
         &p::hash(&inputs, &Metrics::default()),
     )?;
+    drop(inputs);
     let mut seeds = Zeroizing::new([
         *s26::retained_random(&plan.root.join("service-a"))?,
         *s26::retained_random(&plan.root.join("service-b"))?,
@@ -2802,6 +2888,15 @@ mod tests {
             for op in [33, 36, 40, 41, 42, 43] {
                 assert!(!original_operation_allowed(&work, op));
             }
+        }
+        let p10 = Path::new(l::PRIVATE_DPOS_P10);
+        let work = p10.join("p/send");
+        assert_eq!(capacity(&work), w::Capacity::DposI5LocalV1);
+        for op in [1, 2, 3, 4, 32, 33, 34, 35, 36, 37, 44, 45, 46] {
+            assert!(original_operation_allowed(&work, op));
+        }
+        for op in [40, 41, 42, 43] {
+            assert!(!original_operation_allowed(&work, op));
         }
         assert!(!l::is_s28_path(&i5.parent().unwrap().join("run-02/p/send")));
         assert!(j5(&base().join("p/send")) && j5(&base().join("q/send")));

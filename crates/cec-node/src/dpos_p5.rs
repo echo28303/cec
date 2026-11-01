@@ -142,6 +142,20 @@ pub(crate) async fn control_p7(
     .await
 }
 
+pub(crate) async fn control_p10(
+    node: Arc<Node>,
+    action: cec_api::dpos_p10::Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    control_for_profile(
+        node,
+        action.into(),
+        authorization,
+        cec_core::pndr_s28_capacity::DposP10Local::identity(),
+    )
+    .await
+}
+
 pub(crate) async fn control_p9(
     node: Arc<Node>,
     action: cec_api::dpos_p9::Action,

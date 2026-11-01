@@ -429,6 +429,55 @@ impl ApplicationGenesis {
             7,
         )
     }
+    /// A separate, descriptor-bound local permit selects P10 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p10_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p10_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p10_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            10,
+        )
+    }
     /// A separate, descriptor-bound local permit selects P9 native financial admission. An
     /// ordinary NAM authorization can never open this unfinished public profile.
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -506,6 +555,9 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         match profile {
+            10 => genesis
+                .ledger
+                .authorize_dpos_p10_local(authorization, expected_engine_sha256)?,
             9 => genesis
                 .ledger
                 .authorize_dpos_p9_local(authorization, expected_engine_sha256)?,
@@ -809,7 +861,8 @@ impl ApplicationGenesis {
                 || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP7Local::identity()
-                || profile == cec_core::pndr_s28_capacity::DposP9Local::identity();
+                || profile == cec_core::pndr_s28_capacity::DposP9Local::identity()
+                || profile == cec_core::pndr_s28_capacity::DposP10Local::identity();
             if !fixed_four && profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
                 return Err(BootstrapError::Contract);
             }

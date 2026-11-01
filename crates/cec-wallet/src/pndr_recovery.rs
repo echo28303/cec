@@ -817,6 +817,96 @@ fn audit_joint_financial_history(
             }
         }
     }
+    audit_joint_dpos_history(store, replay, genesis)
+}
+
+/// The protected owner can have a positive pending Reserve and no liquid note
+/// or claim output. Authenticate that ownership against the exact native replay
+/// before recovery can acquire a writable successor.
+fn audit_joint_dpos_history(
+    store: &mut WalletStore,
+    replay: &mut cec_abci::incremental::GuardedRecoveryReplay,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    let plans = store.dpos_plans()?;
+    if plans.is_empty() {
+        return Ok(());
+    }
+    store.audit_dpos_owner()?;
+    let state = replay
+        .staking()
+        .map_err(|_| WalletError::History)?
+        .ok_or(WalletError::Network)?;
+    let descriptor = genesis.ledger().descriptor();
+    let verifier =
+        cec_nam::proof::Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
+            .map_err(|_| WalletError::Artifact)?;
+    for plan in plans {
+        let statement = plan.public()?;
+        if statement.binding != state.binding()
+            || statement.profile != cec_nam::dpos::Artifacts::profile()
+            || statement.nam_context != descriptor.nam_context().identity()
+            || !replay
+                .accepted_root(&plan.native_root)
+                .map_err(|_| WalletError::History)?
+        {
+            return Err(WalletError::History);
+        }
+        let status = store.dpos_status(&plan.id)?;
+        if let Some(candidate) = store.dpos_candidate(&plan.id)? {
+            let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE)
+                .map_err(|_| WalletError::Artifact)?;
+            let checked = verifier.verify(&bytes).map_err(|_| WalletError::Crypto)?;
+            if checked.identity() != candidate.id
+                || checked
+                    .dpos_claim()
+                    .is_none_or(|claim| claim.statement() != &statement)
+                || status
+                    .confirmed
+                    .is_some_and(|at| replay.applied(&candidate.id).ok().flatten() != Some(at))
+            {
+                return Err(WalletError::History);
+            }
+        }
+        if status.confirmed.is_some() {
+            for (commitment, _) in &statement.outputs {
+                if !state.commitments().contains(commitment) {
+                    return Err(WalletError::History);
+                }
+            }
+            if statement.action == cec_nam::dpos::Action::RealizeReserve {
+                let result = state
+                    .reserve_result_by_identity(statement.entitlement)
+                    .map_err(|_| WalletError::History)?;
+                if result.realized_height != status.confirmed.map(|at| at.0)
+                    || statement
+                        .outputs
+                        .iter()
+                        .map(|(_, metadata)| metadata.clone())
+                        .collect::<Vec<_>>()
+                        != vec![result.metadata().map_err(|_| WalletError::History)?]
+                {
+                    return Err(WalletError::History);
+                }
+            }
+        }
+    }
+    for row in store.dpos_results()? {
+        let result = state
+            .reserve_result_by_identity(row.identity)
+            .map_err(|_| WalletError::History)?;
+        if !row.matches(result)
+            || row.binding != state.binding()
+            || row.profile != cec_nam::dpos::Artifacts::profile()
+            || row.nam_context != descriptor.nam_context().identity()
+            || replay
+                .applied(&row.transaction)
+                .map_err(|_| WalletError::History)?
+                != Some((row.applied_height, row.index))
+        {
+            return Err(WalletError::History);
+        }
+    }
     Ok(())
 }
 /// Actual recovered store remains private to the recovery coordinator. DATA
@@ -3141,6 +3231,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_p6_binding::RUN_ROOT,
         cec_core::pndr_p7_binding::RUN_ROOT,
         cec_core::pndr_p9_binding::RUN_ROOT,
+        cec_core::pndr_p10_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -3166,6 +3257,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
         if run == Path::new(cec_core::pndr_p6_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
+            || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -3187,6 +3279,7 @@ fn replacement_archive_projection(run: &Path) -> bool {
 fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
     if run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
+        || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
     {
         &["p"]
     } else if recovering {
@@ -3451,6 +3544,7 @@ mod dpos_i5_archive_scope_tests {
         for selected_root in [
             cec_core::pndr_p7_binding::RUN_ROOT,
             cec_core::pndr_p9_binding::RUN_ROOT,
+            cec_core::pndr_p10_binding::RUN_ROOT,
         ] {
             let root = Path::new(selected_root);
             for child in [

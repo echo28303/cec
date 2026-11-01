@@ -6842,6 +6842,34 @@ impl FrozenExport {
             crate::wallet_store::WalletStore::audit_publication_candidate(intact, context, wallet)?;
         drop(intact);
         fs::remove_dir_all(intact_dir).map_err(|_| WalletError::Io)?;
+        // A valid metadata record carrying a different financial seed must not
+        // authenticate the retained genuine owner's plan/proof. This is a
+        // cryptographic ownership refusal, not a malformed-JSON fixture.
+        let mut wrong_owner: serde_json::Value =
+            serde_json::from_slice(&metadata).map_err(|_| WalletError::Artifact)?;
+        let seed = wrong_owner
+            .pointer_mut("/data/seed")
+            .ok_or(WalletError::Artifact)?;
+        let original_seed = seed.as_array().ok_or(WalletError::Artifact)?;
+        if original_seed.len() != 32 {
+            return Err(WalletError::Artifact);
+        }
+        let mut changed = original_seed.clone();
+        changed[0] = serde_json::json!(changed[0].as_u64().ok_or(WalletError::Artifact)? ^ 1);
+        *seed = serde_json::Value::Array(changed);
+        let (wrong_dir, wrong) = tests::workflow_audit_snapshot(
+            serde_json::to_vec(&wrong_owner).map_err(|_| WalletError::Artifact)?,
+            wallet,
+            context_digest(context)?,
+            rows.clone(),
+        );
+        let owner_refused =
+            crate::wallet_store::WalletStore::audit_publication_candidate(wrong, context, wallet)
+                .is_err();
+        fs::remove_dir_all(wrong_dir).map_err(|_| WalletError::Io)?;
+        if !owner_refused {
+            return Err(WalletError::Artifact);
+        }
         let sparse = rows
             .into_iter()
             .filter(|(key, _)| key != missing_candidate)

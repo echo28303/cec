@@ -536,6 +536,8 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         || output.starts_with(p3::P7_ROOT)
         || input.starts_with(p3::P9_ROOT)
         || output.starts_with(p3::P9_ROOT)
+        || input.starts_with(p3::P10_ROOT)
+        || output.starts_with(p3::P10_ROOT)
     {
         return p3::run(stage, input, output);
     }
@@ -562,11 +564,15 @@ mod p3 {
     pub(super) const P7_ROOT: &str =
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
     pub(super) const P9_ROOT: &str = cec_core::pndr_p9_binding::RUN_ROOT;
+    pub(super) const P10_ROOT: &str = cec_core::pndr_p10_binding::RUN_ROOT;
+    fn p10(root: &Path) -> bool {
+        root == Path::new(P10_ROOT)
+    }
     fn p9(root: &Path) -> bool {
         root == Path::new(P9_ROOT)
     }
     fn commission_owner(root: &Path) -> bool {
-        p7(root) || p9(root)
+        p7(root) || p9(root) || p10(root)
     }
     fn p7(root: &Path) -> bool {
         root == Path::new(P7_ROOT)
@@ -580,7 +586,9 @@ mod p3 {
     fn schema(root: &Path, suffix: &str) -> String {
         format!(
             "cec-dpos-s05-{}-{suffix}-v1",
-            if p9(root) {
+            if p10(root) {
+                "p10"
+            } else if p9(root) {
                 "p9"
             } else if p7(root) {
                 "p7"
@@ -606,10 +614,18 @@ mod p3 {
     const P9_BONDS: [u64; 4] = [4_000_000, 3_000_000, 2_000_000, 1_000_000];
     const P9_RATES: [u32; 4] = [0, 333_333, 500_000, 1_000_000];
     fn bonds(root: &Path) -> [u64; 4] {
-        if p9(root) { P9_BONDS } else { BONDS }
+        if p9(root) || p10(root) {
+            P9_BONDS
+        } else {
+            BONDS
+        }
     }
     fn rates(root: &Path) -> [u32; 4] {
-        if p9(root) { P9_RATES } else { RATES }
+        if p9(root) || p10(root) {
+            P9_RATES
+        } else {
+            RATES
+        }
     }
     const ORDINALS: [u32; 4] = [0, 2, 3, 4];
 
@@ -646,7 +662,9 @@ mod p3 {
         )?;
         need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
         let mut h = Sha256::new();
-        h.update(if p9(root) {
+        h.update(if p10(root) {
+            b"CEC-DPOS-S05-P10-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if p9(root) {
             b"CEC-DPOS-S05-P9-FRESH-GENESIS-KEY-v1\0"
         } else if p7(root) {
             b"CEC-DPOS-S05-P7-FRESH-GENESIS-KEY-v1\0"
@@ -735,14 +753,16 @@ mod p3 {
         let is_p6 = prepared.schema == "cec-dpos-s05-p6-genesis-prepared-v1";
         let is_p7 = prepared.schema == "cec-dpos-s05-p7-genesis-prepared-v1";
         let is_p9 = prepared.schema == "cec-dpos-s05-p9-genesis-prepared-v1";
-        let expected_bonds = if is_p9 { P9_BONDS } else { BONDS };
-        let expected_rates = if is_p9 { P9_RATES } else { RATES };
+        let is_p10 = prepared.schema == "cec-dpos-s05-p10-genesis-prepared-v1";
+        let expected_bonds = if is_p9 || is_p10 { P9_BONDS } else { BONDS };
+        let expected_rates = if is_p9 || is_p10 { P9_RATES } else { RATES };
         need(
             (prepared.schema == "cec-dpos-s05-p3-genesis-prepared-v1"
                 || is_p5
                 || is_p6
                 || is_p7
-                || is_p9)
+                || is_p9
+                || is_p10)
                 && prepared.registrations.len() == DposP3Local::MEMBERS
                 && prepared.protocol_minimum > 0
                 && prepared.protocol_minimum
@@ -770,7 +790,9 @@ mod p3 {
                         && registration.maximum_commission == expected_rates[i]
                         && registration.self_bond_minimum == prepared.protocol_minimum
                         && registration.metadata
-                            == if is_p9 {
+                            == if is_p10 {
+                                "CEC DPoS S05 P10 isolated development"
+                            } else if is_p9 {
                                 "CEC DPoS S05 P9 isolated development"
                             } else if is_p7 {
                                 "CEC DPoS S05 P7 isolated development"
@@ -801,7 +823,9 @@ mod p3 {
             config: gp::Config {
                 network,
                 campaign: cec_nam::digest(
-                    if is_p9 {
+                    if is_p10 {
+                        b"CEC/DPoS/S05-P10/campaign".as_slice()
+                    } else if is_p9 {
                         b"CEC/DPoS/S05-P9/campaign"
                     } else if is_p7 {
                         b"CEC/DPoS/S05-P7/campaign"
@@ -815,7 +839,9 @@ mod p3 {
                     &[&network],
                 ),
                 rules: cec_nam::digest(
-                    if is_p9 {
+                    if is_p10 {
+                        b"CEC/DPoS/S05-P10/rules".as_slice()
+                    } else if is_p9 {
                         b"CEC/DPoS/S05-P9/rules"
                     } else if is_p7 {
                         b"CEC/DPoS/S05-P7/rules"
@@ -829,7 +855,9 @@ mod p3 {
                     &[&network],
                 ),
                 cutoff_policy: cec_nam::digest(
-                    if is_p9 {
+                    if is_p10 {
+                        b"CEC/DPoS/S05-P10/cutoff".as_slice()
+                    } else if is_p9 {
                         b"CEC/DPoS/S05-P9/cutoff"
                     } else if is_p7 {
                         b"CEC/DPoS/S05-P7/cutoff"
@@ -856,7 +884,7 @@ mod p3 {
                         gp::AllocationClass::PublicRecipient,
                         gp::AllocationClass::PublicRecipient,
                     ];
-                    if is_p6 || is_p7 || is_p9 {
+                    if is_p6 || is_p7 || is_p9 || is_p10 {
                         classes.push(gp::AllocationClass::PublicRecipient);
                     } else if is_p5 {
                         classes.extend([gp::AllocationClass::PublicRecipient; 4]);
@@ -958,7 +986,9 @@ mod p3 {
             "DPOS_P3_REQUEST_SCOPE",
         )?;
         let plan = &request["plan"];
-        let selected = &plan[if p9(root) {
+        let selected = &plan[if p10(root) {
+            "dpos_p10"
+        } else if p9(root) {
             "dpos_p9"
         } else if p7(root) {
             "dpos_p7"
@@ -977,7 +1007,9 @@ mod p3 {
                 && plan["dpos_i5"].is_null()
                 && selected["local_profile_hex"].as_str()
                     == Some(
-                        hex::encode(if p9(root) {
+                        hex::encode(if p10(root) {
+                            cec_core::pndr_s28_capacity::DposP10Local::identity()
+                        } else if p9(root) {
                             cec_core::pndr_s28_capacity::DposP9Local::identity()
                         } else if p7(root) {
                             cec_core::pndr_s28_capacity::DposP7Local::identity()
@@ -1138,7 +1170,9 @@ mod p3 {
                 commission: rates(root)[i],
                 maximum_commission: rates(root)[i],
                 self_bond_minimum: minimum,
-                metadata: if p9(root) {
+                metadata: if p10(root) {
+                    "CEC DPoS S05 P10 isolated development"
+                } else if p9(root) {
                     "CEC DPoS S05 P9 isolated development"
                 } else if p7(root) {
                     "CEC DPoS S05 P7 isolated development"
@@ -1387,7 +1421,9 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(P9_ROOT) || output.starts_with(P9_ROOT) {
+            if input.starts_with(P10_ROOT) || output.starts_with(P10_ROOT) {
+                P10_ROOT
+            } else if input.starts_with(P9_ROOT) || output.starts_with(P9_ROOT) {
                 P9_ROOT
             } else if input.starts_with(P7_ROOT) || output.starts_with(P7_ROOT) {
                 P7_ROOT
@@ -1519,6 +1555,65 @@ mod p3 {
             assert_ne!(prior.config.cutoff_policy, next.config.cutoff_policy);
             assert_eq!(next.config.classes.len(), 6);
             assert_eq!(next.registrations.len(), 4);
+        }
+
+        #[test]
+        fn p10_original_owner_partition_matches_p9_economics_with_distinct_authority() {
+            let owner = |n: u8| {
+                let mut bytes = [0; 32];
+                bytes[0] = n;
+                FieldBytes::new(bytes).unwrap()
+            };
+            let pools = [owner(1), owner(2), owner(3), owner(4)];
+            let p9_allocations =
+                allocation_plan(Path::new(P9_ROOT), &pools, owner(5), Some(owner(6))).unwrap();
+            let p10_allocations =
+                allocation_plan(Path::new(P10_ROOT), &pools, owner(5), Some(owner(6))).unwrap();
+            assert_eq!(bonds(Path::new(P10_ROOT)), P9_BONDS);
+            assert_eq!(rates(Path::new(P10_ROOT)), P9_RATES);
+            assert_eq!(
+                p10_allocations.iter().map(|a| a.amount).collect::<Vec<_>>(),
+                p9_allocations.iter().map(|a| a.amount).collect::<Vec<_>>()
+            );
+            let instructions = owner_instructions(Path::new(P10_ROOT));
+            assert_eq!(
+                instructions.iter().map(|a| u128::from(a.3)).sum::<u128>(),
+                10_000_000
+            );
+            let original = instructions.iter().find(|row| row.1 == "operator").unwrap();
+            assert_eq!((original.0, original.2, original.3), (5, 1, 3_000_000));
+            assert!(original.4 == gp::Role::SelfBond);
+            assert_eq!(
+                p10_allocations
+                    .iter()
+                    .filter(|a| a.owner == owner(6))
+                    .map(|a| a.amount)
+                    .sum::<u64>(),
+                original.3
+            );
+            let mut value = prepared();
+            value.schema = "cec-dpos-s05-p9-genesis-prepared-v1".into();
+            for (i, r) in value.registrations.iter_mut().enumerate() {
+                r.initial_commission = P9_RATES[i];
+                r.commission = P9_RATES[i];
+                r.maximum_commission = P9_RATES[i];
+                r.metadata = "CEC DPoS S05 P9 isolated development".into();
+            }
+            let p9 = genesis_plan(&value, [1; 32]).unwrap();
+            value.schema = "cec-dpos-s05-p10-genesis-prepared-v1".into();
+            assert!(genesis_plan(&value, [1; 32]).is_err());
+            for r in &mut value.registrations {
+                r.metadata = "CEC DPoS S05 P10 isolated development".into();
+            }
+            let p10 = genesis_plan(&value, [1; 32]).unwrap();
+            assert_ne!(p9.config.campaign, p10.config.campaign);
+            assert_ne!(p9.config.rules, p10.config.rules);
+            assert_ne!(p9.config.cutoff_policy, p10.config.cutoff_policy);
+            assert!(p10.config.classes == p9.config.classes);
+            assert_eq!(
+                schema(Path::new(P10_ROOT), "identity"),
+                "cec-dpos-s05-p10-identity-v1"
+            );
         }
 
         #[test]

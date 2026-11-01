@@ -119,6 +119,7 @@ fn local_api_endpoint(
                 "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
+                    | "cec-dpos-s05-p10-local-network-authorization-v1"
             )
         ) {
             nodes.len() != 4
@@ -180,7 +181,11 @@ impl CheckedLocalSelection {
             }
             let raw: serde_json::Value =
                 serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
-            if raw["schema_version"] == "cec-network-dpos-s05-p9-local-v1" {
+            if raw["schema_version"] == "cec-network-dpos-s05-p10-local-v1" {
+                cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-dpos-s05-p10-local-network-authorization-v1"
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p9-local-v1" {
                 cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
                 "cec-dpos-s05-p9-local-network-authorization-v1"
@@ -497,13 +502,16 @@ pub(crate) fn check_selected_runtime_workers(
         serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
     let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
-    if !p7 && !p9 && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
+    let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
+    if !p7 && !p9 && !p10 && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
         return Ok(());
     }
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = if p9 {
+    let binding = if p10 {
+        cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if p9 {
         cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
     } else if p7 {
         cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
@@ -515,9 +523,44 @@ pub(crate) fn check_selected_runtime_workers(
         config.services.archive_codec,
         ArchiveCodecSettings::DposI5LocalV1
     ) || config.services.replacement_bootstrap.is_some()
-        || config.restored_indexed_directory.is_some()
+        || (!p10 && config.restored_indexed_directory.is_some())
     {
         return Err(Error::Configuration);
+    }
+    if p10 && config.restored_indexed_directory.is_some() {
+        let restored = crate::pndr_owner_services::p10_same_pair_restore_layout(
+            &config.services.original.path,
+            &config.services.endpoint_root,
+            &config.services.writer_context.path,
+            &config.owner_root,
+        )
+        .ok_or(Error::Configuration)?;
+        if config.restored_indexed_directory.as_ref() != Some(&restored.join("restored/data"))
+            || config.keyring_directory != restored.join("restored/keyring")
+            || config.public_pages != restored.join("public-pages")
+            || config.history_blocks != restored.join("history-cache")
+        {
+            return Err(Error::Configuration);
+        }
+        let original: [u8; 160] = config
+            .services
+            .original
+            .private_bytes(160)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Configuration)?;
+        let raw = crate::pndr_owner_restore::read(
+            &restored.join("original-inputs/history-trust"),
+            crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+        )
+        .map_err(|_| Error::Configuration)?;
+        let history = crate::pndr_owner_restore::P10HistorySourceV1::decode(&raw, &original)
+            .map_err(|_| Error::Configuration)?;
+        if config.history_helper.path != history.history_helper_path
+            || config.history_helper.sha256_hex != history.history_helper_sha256_hex
+        {
+            return Err(Error::ArtifactPin);
+        }
     }
     for (role, selected) in [
         ("seal", &config.seal_worker),
@@ -842,6 +885,10 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 let load = if manifest["schema_version"]
+                    == "cec-dpos-s05-p10-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_dpos_p10_local_with_cancel
+                } else if manifest["schema_version"]
                     == "cec-dpos-s05-p9-local-network-authorization-v1"
                 {
                     ApplicationGenesis::load_dpos_p9_local_with_cancel
@@ -930,12 +977,20 @@ impl OwnerRuntimeHandle {
         let restored_receive = matches!(service.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
             && service.current_local_plan.is_none()
             && service.replacement_bootstrap.is_none()
-            && crate::pndr_owner_services::i5_same_pair_restore_layout(
+            && (crate::pndr_owner_services::i5_same_pair_restore_layout(
                 &service.original.path,
                 &service.endpoint_root,
                 &service.writer_context.path,
                 &config.owner_root,
             )
+            .or_else(|| {
+                crate::pndr_owner_services::p10_same_pair_restore_layout(
+                    &service.original.path,
+                    &service.endpoint_root,
+                    &service.writer_context.path,
+                    &config.owner_root,
+                )
+            }))
             .is_some_and(|restored| {
                 service.receive_enrollment.path == restored.join("original-inputs/enrollment")
             });

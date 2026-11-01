@@ -324,6 +324,44 @@ fn genuine_reserve_wallet_pending_result_reentry_and_exact_realization() {
     assert!(wallet.store.dpos_candidate(&plan.id).unwrap().unwrap() == retained_candidate);
     assert!(wallet.store.dpos_claims().unwrap().is_empty());
     wallet.store.audit_dpos_owner().unwrap();
+    // The actual positive pending result, its zero-output request/proof and
+    // source lock must all survive the same ordinary archive dependency audit.
+    // Run each negative against detached encrypted DATA, never the selected
+    // wallet or either protected provider copy.
+    let expected_pending = [
+        (
+            retained_key(b"p/dpos-plan/", &plan.id),
+            serde_json::to_value(&plan).unwrap(),
+        ),
+        (
+            candidate_key.clone(),
+            serde_json::to_value(&retained_candidate).unwrap(),
+        ),
+        (
+            source_key.as_bytes().to_vec(),
+            serde_json::to_value(plan.id).unwrap(),
+        ),
+        (
+            retained_key(b"p/dpos-reserve-result/", &pending.identity),
+            serde_json::to_value(&pending).unwrap(),
+        ),
+    ];
+    for missing in [
+        candidate_key.clone(),
+        retained_key(b"p/dpos-reserve-result/", &pending.identity),
+    ] {
+        wallet
+            .store
+            .prepare_export()
+            .unwrap()
+            .dpos_fixture_publication_audit(
+                &publication_context,
+                publication_wallet,
+                &expected_pending,
+                &missing,
+            )
+            .unwrap();
+    }
     wallet
         .store
         .dpos_confirm_rows(&plan, tx, (1, 0), None, Some(&pending))

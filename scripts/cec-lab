@@ -86,6 +86,9 @@ DPOS_I5_GUARD_BINARY_SHA256 = "9b33a1e61a2c7231083f088e6adee829f5463c9b2689b22d4
 # Set only after review of the fresh P3 candidate. Missing pins fail before keys.
 # Filled after reviewed P6 guard publication; absent pins refuse before keys.
 # Set only after independent review of the newly built P7 guard.
+# Set only after review of the fresh P10 guard; missing pins refuse before keys.
+DPOS_P10_GUARD_CANDIDATE_SHA256 = "63290951a75259fa8bfa0831673aec8c8ebc778770bc8e1b62a8e6a74d0beb15"
+DPOS_P10_GUARD_BINARY_SHA256 = "e36c4c036dac878cb846fd86c55f76f2691decc5c60cb4616ecb55832fa913ab"
 # Independently reviewed fresh P9 guard; missing pins refuse before keys.
 DPOS_P9_GUARD_CANDIDATE_SHA256 = "e7d6145435fcdf555a3e910225916cc51d8f3f77f8d8b8cebe6e6e257a9f8501"
 DPOS_P9_GUARD_BINARY_SHA256 = "89f63ab6cf758a830aa707f552eceadafcce134c7b6188038a3aad90b7fdeff4"
@@ -292,7 +295,7 @@ def validate_profile_identity(value: dict, expected: dict, *, expected_driver_sh
     require(type(driver_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", driver_sha256),
             "REFERENCE_PROFILE_IDENTITY_MISMATCH")
     require(type(value) is dict and set(value) == {
-        "schema", "profile_name", "profile_id_hex", "artifact_sha256", "driver_sha256", "dpos_i5_local_profile_hex", "dpos_p3_local_profile_hex", "dpos_p5_local_profile_hex", "dpos_p6_local_profile_hex", "dpos_p7_local_profile_hex", "dpos_p9_local_profile_hex"}
+        "schema", "profile_name", "profile_id_hex", "artifact_sha256", "driver_sha256", "dpos_i5_local_profile_hex", "dpos_p3_local_profile_hex", "dpos_p5_local_profile_hex", "dpos_p6_local_profile_hex", "dpos_p7_local_profile_hex", "dpos_p9_local_profile_hex", "dpos_p10_local_profile_hex"}
         and value.get("schema") == "cec-lab-profile-identity-v1"
         and value.get("profile_name") == ACTIVE_PROFILE_NAME
         and type(value.get("profile_id_hex")) is str
@@ -309,6 +312,8 @@ def validate_profile_identity(value: dict, expected: dict, *, expected_driver_sh
         and re.fullmatch(r"[0-9a-f]{64}", value["dpos_p7_local_profile_hex"]) is not None
         and type(value.get("dpos_p9_local_profile_hex")) is str
         and re.fullmatch(r"[0-9a-f]{64}", value["dpos_p9_local_profile_hex"]) is not None
+        and type(value.get("dpos_p10_local_profile_hex")) is str
+        and re.fullmatch(r"[0-9a-f]{64}", value["dpos_p10_local_profile_hex"]) is not None
         and type(value.get("artifact_sha256")) is dict
         and set(value["artifact_sha256"]) == set(PROFILE_FILES)
         and all(re.fullmatch(r"[0-9a-f]{64}", item) for item in value["artifact_sha256"].values())
@@ -422,11 +427,12 @@ def require_generated_profile(run: Path, identity: dict) -> dict:
     p6 = type(plan.get("dpos_p6")) is dict
     p7 = type(plan.get("dpos_p7")) is dict
     p9 = type(plan.get("dpos_p9")) is dict
+    p10 = type(plan.get("dpos_p10")) is dict
     require(type(generated) is dict and type(descriptor) is dict and type(app_state) is dict
             and app_state.get("schema_version") == "cec-engine-app-state-nam-v1"
             and app_state.get("network_descriptor_hex") == profile_file(run / "network-descriptor.json").hex()
             and app_state.get("nam_genesis_hex") == profile_file(run / "nam-genesis.bin").hex()
-            and descriptor.get("schema_version") == ("cec-network-dpos-s05-p9-local-v1" if p9 else "cec-network-dpos-s05-p7-local-v1" if p7 else "cec-network-dpos-s05-p6-local-v1" if p6 else "cec-network-dpos-s05-p5-local-v1" if p5 else "cec-network-dpos-s05-p3-local-v1" if p3 else "cec-network-dpos-i5-local-v1" if dpos else "cec-network-nam-v1")
+            and descriptor.get("schema_version") == ("cec-network-dpos-s05-p10-local-v1" if p10 else "cec-network-dpos-s05-p9-local-v1" if p9 else "cec-network-dpos-s05-p7-local-v1" if p7 else "cec-network-dpos-s05-p6-local-v1" if p6 else "cec-network-dpos-s05-p5-local-v1" if p5 else "cec-network-dpos-s05-p3-local-v1" if p3 else "cec-network-dpos-i5-local-v1" if dpos else "cec-network-nam-v1")
             and (not dpos or descriptor.get("staking") == plan["dpos_i5"]
                  and plan["dpos_i5"].get("local_profile_hex") == identity["dpos_i5_local_profile_hex"]
                  and generated.get("dpos_i5") is True)
@@ -445,7 +451,10 @@ def require_generated_profile(run: Path, identity: dict) -> dict:
             and (not p9 or descriptor.get("staking") == plan["dpos_p9"]
                  and plan["dpos_p9"].get("local_profile_hex") == identity["dpos_p9_local_profile_hex"]
                  and generated.get("dpos_p9") is True)
-            and sum((dpos, p3, p5, p6, p7, p9)) <= 1
+            and (not p10 or descriptor.get("staking") == plan["dpos_p10"]
+                 and plan["dpos_p10"].get("local_profile_hex") == identity["dpos_p10_local_profile_hex"]
+                 and generated.get("dpos_p10") is True)
+            and sum((dpos, p3, p5, p6, p7, p9, p10)) <= 1
             and generated.get("profile_id_hex") == identity["profile_id_hex"] == descriptor.get("profile_id") == trust.get("proof")
             and generated.get("genesis_artifact_hex") == descriptor.get("genesis_artifact") == trust.get("genesis_artifact")
             and generated.get("resource_policy_id_hex") == trust.get("policy")
@@ -529,11 +538,11 @@ def sync_file_and_parent(path: Path) -> None:
         os.close(descriptor)
 
 
-def guarded_engine_provenance(dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False) -> dict:
+def guarded_engine_provenance(dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False, dpos_p10: bool = False) -> dict:
     return {"schema": "cec-lab-guarded-engine-v0",
             "candidate_lock_file": "engine-guard-candidate.json",
-            "candidate_lock_sha256": DPOS_P9_GUARD_CANDIDATE_SHA256 if dpos_p9 else DPOS_P7_GUARD_CANDIDATE_SHA256 if dpos_p7 else DPOS_P6_GUARD_CANDIDATE_SHA256 if dpos_p6 else DPOS_P5_GUARD_CANDIDATE_SHA256 if dpos_p5 else DPOS_P3_GUARD_CANDIDATE_SHA256 if dpos_p3 else DPOS_I5_GUARD_CANDIDATE_SHA256 if dpos_i5 else GUARD_CANDIDATE_SHA256,
-            "launcher_binary_sha256": DPOS_P9_GUARD_BINARY_SHA256 if dpos_p9 else DPOS_P7_GUARD_BINARY_SHA256 if dpos_p7 else DPOS_P6_GUARD_BINARY_SHA256 if dpos_p6 else DPOS_P5_GUARD_BINARY_SHA256 if dpos_p5 else DPOS_P3_GUARD_BINARY_SHA256 if dpos_p3 else DPOS_I5_GUARD_BINARY_SHA256 if dpos_i5 else GUARD_BINARY_SHA256,
+            "candidate_lock_sha256": DPOS_P10_GUARD_CANDIDATE_SHA256 if dpos_p10 else DPOS_P9_GUARD_CANDIDATE_SHA256 if dpos_p9 else DPOS_P7_GUARD_CANDIDATE_SHA256 if dpos_p7 else DPOS_P6_GUARD_CANDIDATE_SHA256 if dpos_p6 else DPOS_P5_GUARD_CANDIDATE_SHA256 if dpos_p5 else DPOS_P3_GUARD_CANDIDATE_SHA256 if dpos_p3 else DPOS_I5_GUARD_CANDIDATE_SHA256 if dpos_i5 else GUARD_CANDIDATE_SHA256,
+            "launcher_binary_sha256": DPOS_P10_GUARD_BINARY_SHA256 if dpos_p10 else DPOS_P9_GUARD_BINARY_SHA256 if dpos_p9 else DPOS_P7_GUARD_BINARY_SHA256 if dpos_p7 else DPOS_P6_GUARD_BINARY_SHA256 if dpos_p6 else DPOS_P5_GUARD_BINARY_SHA256 if dpos_p5 else DPOS_P3_GUARD_BINARY_SHA256 if dpos_p3 else DPOS_I5_GUARD_BINARY_SHA256 if dpos_i5 else GUARD_BINARY_SHA256,
             "original_engine_lock_file": "original-engine-lock.json",
             "original_engine_lock_sha256": GUARD_ORIGINAL_LOCK_SHA256,
             "original_engine_binary_sha256": GUARD_ORIGINAL_BINARY_SHA256,
@@ -543,23 +552,24 @@ def guarded_engine_provenance(dpos_i5: bool = False, dpos_p3: bool = False, dpos
             "scope": "reviewed native signing durability wrapper, fixed local sync control and typed read-only native storage observation; initialization is not network acceptance"}
 
 
-def matches_guarded_engine_provenance(value, dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False) -> bool:
+def matches_guarded_engine_provenance(value, dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False, dpos_p10: bool = False) -> bool:
     # JSON integers must not stand in for the required read-only boolean.
-    return (type(value) is dict and value == guarded_engine_provenance(dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9)
+    return (type(value) is dict and value == guarded_engine_provenance(dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9, dpos_p10)
             and (not dpos_i5 or type(DPOS_I5_GUARD_BINARY_SHA256) is str)
             and (not dpos_p3 or type(DPOS_P3_GUARD_BINARY_SHA256) is str)
             and (not dpos_p5 or type(DPOS_P5_GUARD_BINARY_SHA256) is str)
             and (not dpos_p6 or type(DPOS_P6_GUARD_BINARY_SHA256) is str)
             and (not dpos_p7 or type(DPOS_P7_GUARD_BINARY_SHA256) is str)
             and (not dpos_p9 or type(DPOS_P9_GUARD_BINARY_SHA256) is str)
-            and sum((dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9)) <= 1
+            and (not dpos_p10 or type(DPOS_P10_GUARD_BINARY_SHA256) is str)
+            and sum((dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9, dpos_p10)) <= 1
             and value["native_storage_observation"]["read_only"] is True)
 
 
 def reviewed_guard_candidate(path: Path, binary: Path | None = None,
-                             original_lock: Path | None = None, *, dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False) -> dict:
-    candidate_sha = DPOS_P9_GUARD_CANDIDATE_SHA256 if dpos_p9 else DPOS_P7_GUARD_CANDIDATE_SHA256 if dpos_p7 else DPOS_P6_GUARD_CANDIDATE_SHA256 if dpos_p6 else DPOS_P5_GUARD_CANDIDATE_SHA256 if dpos_p5 else DPOS_P3_GUARD_CANDIDATE_SHA256 if dpos_p3 else DPOS_I5_GUARD_CANDIDATE_SHA256 if dpos_i5 else GUARD_CANDIDATE_SHA256
-    binary_sha = DPOS_P9_GUARD_BINARY_SHA256 if dpos_p9 else DPOS_P7_GUARD_BINARY_SHA256 if dpos_p7 else DPOS_P6_GUARD_BINARY_SHA256 if dpos_p6 else DPOS_P5_GUARD_BINARY_SHA256 if dpos_p5 else DPOS_P3_GUARD_BINARY_SHA256 if dpos_p3 else DPOS_I5_GUARD_BINARY_SHA256 if dpos_i5 else GUARD_BINARY_SHA256
+                             original_lock: Path | None = None, *, dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False, dpos_p10: bool = False) -> dict:
+    candidate_sha = DPOS_P10_GUARD_CANDIDATE_SHA256 if dpos_p10 else DPOS_P9_GUARD_CANDIDATE_SHA256 if dpos_p9 else DPOS_P7_GUARD_CANDIDATE_SHA256 if dpos_p7 else DPOS_P6_GUARD_CANDIDATE_SHA256 if dpos_p6 else DPOS_P5_GUARD_CANDIDATE_SHA256 if dpos_p5 else DPOS_P3_GUARD_CANDIDATE_SHA256 if dpos_p3 else DPOS_I5_GUARD_CANDIDATE_SHA256 if dpos_i5 else GUARD_CANDIDATE_SHA256
+    binary_sha = DPOS_P10_GUARD_BINARY_SHA256 if dpos_p10 else DPOS_P9_GUARD_BINARY_SHA256 if dpos_p9 else DPOS_P7_GUARD_BINARY_SHA256 if dpos_p7 else DPOS_P6_GUARD_BINARY_SHA256 if dpos_p6 else DPOS_P5_GUARD_BINARY_SHA256 if dpos_p5 else DPOS_P3_GUARD_BINARY_SHA256 if dpos_p3 else DPOS_I5_GUARD_BINARY_SHA256 if dpos_i5 else GUARD_BINARY_SHA256
     require(type(candidate_sha) is str and type(binary_sha) is str, "DPOS_I5_REVIEWED_GUARD_PIN_REQUIRED")
     require(not path.is_symlink() and path.is_file() and digest(path) == candidate_sha,
             "UNREVIEWED_ENGINE_GUARD_CANDIDATE")
@@ -587,11 +597,11 @@ def reviewed_guard_candidate(path: Path, binary: Path | None = None,
     return candidate
 
 
-def reference_guard_candidate(path: Path | None = None, *, dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False) -> tuple[Path, dict]:
+def reference_guard_candidate(path: Path | None = None, *, dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False, dpos_p10: bool = False) -> tuple[Path, dict]:
     """Resolve the reviewed default, never an original-engine signing fallback."""
     selected = DEFAULT_GUARD_CANDIDATE if path is None else Path(path)
-    require(not (dpos_i5 or dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9) or path is not None, "DPOS_REVIEWED_GUARD_CANDIDATE_REQUIRED")
-    return selected, reviewed_guard_candidate(selected, original_lock=ROOT / "artifacts/abci-engine-lock.json", dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9)
+    require(not (dpos_i5 or dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10) or path is not None, "DPOS_REVIEWED_GUARD_CANDIDATE_REQUIRED")
+    return selected, reviewed_guard_candidate(selected, original_lock=ROOT / "artifacts/abci-engine-lock.json", dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9, dpos_p10=dpos_p10)
 
 
 def provisioned_native_files(home: Path, guard: Path) -> dict:
@@ -1102,7 +1112,9 @@ class Run:
         self._dpos_p6 = type(selected_plan.get("dpos_p6")) is dict
         self._dpos_p7 = type(selected_plan.get("dpos_p7")) is dict
         self._dpos_p9 = type(selected_plan.get("dpos_p9")) is dict
+        self._dpos_p10 = type(selected_plan.get("dpos_p10")) is dict
         require(not self._dpos_p9 or p9_run_path(self.path), "DPOS_P9_EXACT_FRESH_ROOT_REQUIRED")
+        require(not self._dpos_p10 or p10_run_path(self.path), "DPOS_P10_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._dpos_p7 or p7_run_path(self.path), "DPOS_P7_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._dpos_p6 or p6_run_path(self.path), "DPOS_P6_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._dpos_p5 or p5_run_path(self.path), "DPOS_P5_EXACT_FRESH_ROOT_REQUIRED")
@@ -1116,22 +1128,22 @@ class Run:
         self.require_profile_artifacts()
         for entry in self.manifest["binaries"].values():
             require(digest(immutable_file(self.path, entry["file"])) == entry["sha256"], "RUN_BINARY_CHANGED")
-        if self._dpos_p5 or self._dpos_p6 or self._dpos_p7 or self._dpos_p9:
+        if self._dpos_p5 or self._dpos_p6 or self._dpos_p7 or self._dpos_p9 or self._dpos_p10:
             permit = read_json(immutable_file(self.path, "pndr-local-authorization.json"))
             require(permit.get("native_artifacts") == {name+"_sha256_hex": self.manifest["binaries"][role]["sha256"]
                     for name, role in (("engine","engine"),("guard","engine_guard"),("observer","helper"))},
                     "P5_NATIVE_ARTIFACT_BINDING")
-        if self._dpos_p6 or self._dpos_p7 or self._dpos_p9:
-            require(permit.get("pndr_binding") == selected_plan.get("dpos_p9_binding" if self._dpos_p9 else "dpos_p7_binding" if self._dpos_p7 else "dpos_p6_binding"),
+        if self._dpos_p6 or self._dpos_p7 or self._dpos_p9 or self._dpos_p10:
+            require(permit.get("pndr_binding") == selected_plan.get("dpos_p10_binding" if self._dpos_p10 else "dpos_p9_binding" if self._dpos_p9 else "dpos_p7_binding" if self._dpos_p7 else "dpos_p6_binding"),
                     "DPOS_OWNER_BINDING_CHANGED")
             validate_owner_worker_files(permit["pndr_binding"])
         guard = self.manifest.get("guarded_engine")
-        require(matches_guarded_engine_provenance(guard, self._dpos_i5, self._dpos_p3, self._dpos_p5, self._dpos_p6, self._dpos_p7, self._dpos_p9), "RUN_ENGINE_GUARD_PROVENANCE")
-        require(matches_guarded_engine_provenance(read_json(immutable_file(self.path, "guarded-engine-provenance.json")), self._dpos_i5, self._dpos_p3, self._dpos_p5, self._dpos_p6, self._dpos_p7, self._dpos_p9),
+        require(matches_guarded_engine_provenance(guard, self._dpos_i5, self._dpos_p3, self._dpos_p5, self._dpos_p6, self._dpos_p7, self._dpos_p9, self._dpos_p10), "RUN_ENGINE_GUARD_PROVENANCE")
+        require(matches_guarded_engine_provenance(read_json(immutable_file(self.path, "guarded-engine-provenance.json")), self._dpos_i5, self._dpos_p3, self._dpos_p5, self._dpos_p6, self._dpos_p7, self._dpos_p9, self._dpos_p10),
                 "RUN_ENGINE_GUARD_PROVENANCE")
         reviewed_guard_candidate(immutable_file(self.path, guard["candidate_lock_file"]),
                                  Path(self.binary("engine_guard")),
-                                 immutable_file(self.path, guard["original_engine_lock_file"]), dpos_i5=self._dpos_i5, dpos_p3=self._dpos_p3, dpos_p5=self._dpos_p5, dpos_p6=self._dpos_p6, dpos_p7=self._dpos_p7, dpos_p9=self._dpos_p9)
+                                 immutable_file(self.path, guard["original_engine_lock_file"]), dpos_i5=self._dpos_i5, dpos_p3=self._dpos_p3, dpos_p5=self._dpos_p5, dpos_p6=self._dpos_p6, dpos_p7=self._dpos_p7, dpos_p9=self._dpos_p9, dpos_p10=self._dpos_p10)
         require(self.manifest["binaries"]["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256,
                 "RUN_ENGINE_GUARD_ORIGINAL_BINARY")
         for operator in self.manifest["validators"]:
@@ -1686,7 +1698,7 @@ class Run:
         # Legacy runs remain readable and stoppable. This check deliberately
         # precedes every current-driver signing launch and cannot migrate keys.
         require(not (self.path / "LOCAL-APP-TEST.json").exists(), "APPLICATION_ONLY_TEST_HISTORY_HAS_NO_NATIVE_CHAIN")
-        require(matches_guarded_engine_provenance(self.manifest.get("guarded_engine"), self._dpos_i5, self._dpos_p3, self._dpos_p5, self._dpos_p6, self._dpos_p7, self._dpos_p9),
+        require(matches_guarded_engine_provenance(self.manifest.get("guarded_engine"), self._dpos_i5, self._dpos_p3, self._dpos_p5, self._dpos_p6, self._dpos_p7, self._dpos_p9, self._dpos_p10),
                 "REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD")
         self.require_network_identity()
         self.validate_anchor_sync()
@@ -2319,7 +2331,7 @@ class Run:
                         created.append(record)
                 # DPoS durable reopening has a measured operational cold-start
                 # allowance; financial and native validation bounds stay in force.
-                deadline = time.monotonic() + (300 if self._dpos_i5 or self._dpos_p3 or self._dpos_p5 or self._dpos_p6 or self._dpos_p7 or self._dpos_p9 else 75)
+                deadline = time.monotonic() + (300 if self._dpos_i5 or self._dpos_p3 or self._dpos_p5 or self._dpos_p6 or self._dpos_p7 or self._dpos_p9 or self._dpos_p10 else 75)
                 pending = list(self.manifest["validators"])
                 while pending and time.monotonic() < deadline:
                     for operator in pending[:]:
@@ -2547,11 +2559,15 @@ def p9_run_path(path):
     return Path(path) == ROOT / ".local/CEC-DPoS/S05-P9/run-01/native"
 
 
+def p10_run_path(path):
+    return Path(path) == ROOT / ".local/CEC-DPoS/S05-P10/run-01/native"
+
+
 def _current_local_topology(plan):
     """Selected profile topology, shared before keys and at permit emission."""
     count = plan.get("validator_count")
-    i5, p3, p5, p6, p7, p9 = (type(plan.get(name)) is dict for name in ("dpos_i5", "dpos_p3", "dpos_p5", "dpos_p6", "dpos_p7", "dpos_p9"))
-    return sum((i5,p3,p5,p6,p7,p9)) <= 1 and type(count) is int and count in ((1,) if i5 else (4,) if p3 or p5 or p6 or p7 or p9 else (4, 9))
+    i5, p3, p5, p6, p7, p9, p10 = (type(plan.get(name)) is dict for name in ("dpos_i5", "dpos_p3", "dpos_p5", "dpos_p6", "dpos_p7", "dpos_p9", "dpos_p10"))
+    return sum((i5,p3,p5,p6,p7,p9,p10)) <= 1 and type(count) is int and count in ((1,) if i5 else (4,) if p3 or p5 or p6 or p7 or p9 or p10 else (4, 9))
 
 
 def validate_owner_worker_files(binding):
@@ -2598,7 +2614,7 @@ def bind_dpos_native_initial_powers(genesis, generated, plan):
                 and row["consensus_hex"] not in pool_powers and type(row.get("initial_power")) is int
                 and 0 < row["initial_power"] <= (2**63-1)//8, "DPOS_P3_NATIVE_INITIAL_POWERS")
         pool_powers[row["consensus_hex"]] = str(row["initial_power"])
-    expected = ([1_000_000, 2_000_000, 3_000_000, 4_000_000] if type(plan.get("dpos_p9")) is dict else
+    expected = ([1_000_000, 2_000_000, 3_000_000, 4_000_000] if type(plan.get("dpos_p9")) is dict or type(plan.get("dpos_p10")) is dict else
                 [400_000_000_000, 400_000_000_000, 400_000_000_000, 2_800_000_000_000]
                 if type(plan.get("dpos_p5")) is dict else
                 [400_000_000_000, 800_000_000_000, 1_200_000_000_000, 1_600_000_000_000])
@@ -2629,6 +2645,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     dpos_p6 = type(plan.get("dpos_p6")) is dict
     dpos_p7 = type(plan.get("dpos_p7")) is dict
     dpos_p9 = type(plan.get("dpos_p9")) is dict
+    dpos_p10 = type(plan.get("dpos_p10")) is dict
     generator = str(run / binaries["generator"]["file"])
     if pndr_local:
         require(_current_local_topology(plan)
@@ -2649,7 +2666,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
                 "engine_config_sha256_hex": digest(configuration),
             })
         authorization = {
-            "schema_version": "cec-dpos-s05-p9-local-network-authorization-v1" if dpos_p9 else "cec-dpos-s05-p7-local-network-authorization-v1" if dpos_p7 else "cec-dpos-s05-p6-local-network-authorization-v1" if dpos_p6 else "cec-dpos-s05-p5-local-network-authorization-v1" if dpos_p5 else "cec-dpos-s05-p3-local-network-authorization-v1" if dpos_p3 else "cec-dpos-i5-local-network-authorization-v1" if dpos_i5 else "cec-nam-local-network-authorization-v1", "run_id": run_id,
+            "schema_version": "cec-dpos-s05-p10-local-network-authorization-v1" if dpos_p10 else "cec-dpos-s05-p9-local-network-authorization-v1" if dpos_p9 else "cec-dpos-s05-p7-local-network-authorization-v1" if dpos_p7 else "cec-dpos-s05-p6-local-network-authorization-v1" if dpos_p6 else "cec-dpos-s05-p5-local-network-authorization-v1" if dpos_p5 else "cec-dpos-s05-p3-local-network-authorization-v1" if dpos_p3 else "cec-dpos-i5-local-network-authorization-v1" if dpos_i5 else "cec-nam-local-network-authorization-v1", "run_id": run_id,
             "network_id_hex": generated["network_id_hex"], "config_hash_hex": generated["config_hash_hex"],
             "genesis_hash_hex": generated["genesis_hash_hex"], "engine_genesis_sha256_hex": genesis_hash,
             "proof_profile_id_hex": generated["profile_id_hex"],
@@ -2657,14 +2674,14 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
             "resource_policy_id_hex": generated["resource_policy_id_hex"],
             "descriptor_id_hex": generated["descriptor_id_hex"], "nodes": authorization_nodes,
         }
-        if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9:
+        if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10:
             bind_p3_pool_authorization(authorization_nodes, generated.get("native_genesis_pools"))
-            authorization["local_profile_hex"] = plan["dpos_p9" if dpos_p9 else "dpos_p7" if dpos_p7 else "dpos_p6" if dpos_p6 else "dpos_p5" if dpos_p5 else "dpos_p3"]["local_profile_hex"]
-        if dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9:
+            authorization["local_profile_hex"] = plan["dpos_p10" if dpos_p10 else "dpos_p9" if dpos_p9 else "dpos_p7" if dpos_p7 else "dpos_p6" if dpos_p6 else "dpos_p5" if dpos_p5 else "dpos_p3"]["local_profile_hex"]
+        if dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10:
             authorization["native_artifacts"] = {name+"_sha256_hex": binaries[role]["sha256"]
                 for name, role in (("engine","engine"),("guard","engine_guard"),("observer","helper"))}
-        if dpos_p6 or dpos_p7 or dpos_p9:
-            binding = plan.get("dpos_p9_binding" if dpos_p9 else "dpos_p7_binding" if dpos_p7 else "dpos_p6_binding")
+        if dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10:
+            binding = plan.get("dpos_p10_binding" if dpos_p10 else "dpos_p9_binding" if dpos_p9 else "dpos_p7_binding" if dpos_p7 else "dpos_p6_binding")
             require(type(binding) is dict, "DPOS_OWNER_WORKER_BINDING_REQUIRED")
             authorization["pndr_binding"] = binding
             # Worker bytes were checked before provisioning. Live grants and
@@ -2682,7 +2699,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
     if pndr_local:
         public_files.append("pndr-local-authorization.json")
-    if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9:
+    if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10:
         public_files += ["dpos-genesis-prepared.json", "dpos-genesis-output.json"]
         public_files += [f"dpos-genesis-pop-{kind}-{node['operator_id']}.json" for node in nodes for kind in ("request", "result")]
     if dpos_i5:
@@ -2721,7 +2738,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     if private_api_root is not None:
         manifest["private_api_unix_root"] = str(private_api_root)
     manifest["native_signing_guard_version"] = 1
-    manifest["guarded_engine"] = guarded_engine_provenance(dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9)
+    manifest["guarded_engine"] = guarded_engine_provenance(dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9, dpos_p10)
     if native_proxies is not None:
         manifest["native_peer_proxies"] = native_proxies
     write_new(run / "manifest.json", encoded(manifest))
@@ -2754,7 +2771,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     result = {"status": "INITIALIZED", "run_directory": str(run), "run_id": run_id,
             "config_hash_hex": generated["config_hash_hex"], "mode": plan["mode"], "validators": len(nodes),
             "wallet_names": generated["wallet_names"]}
-    result["guarded_engine"] = guarded_engine_provenance(dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9)
+    result["guarded_engine"] = guarded_engine_provenance(dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9, dpos_p10)
     return result, verified_run
 
 
@@ -2772,7 +2789,9 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
     dpos_p6 = type(plan.get("dpos_p6")) is dict
     dpos_p7 = type(plan.get("dpos_p7")) is dict
     dpos_p9 = type(plan.get("dpos_p9")) is dict
+    dpos_p10 = type(plan.get("dpos_p10")) is dict
     require(not dpos_p9 or p9_run_path(run), "DPOS_P9_EXACT_FRESH_ROOT_REQUIRED")
+    require(not dpos_p10 or p10_run_path(run), "DPOS_P10_EXACT_FRESH_ROOT_REQUIRED")
     require(not dpos_p7 or p7_run_path(run), "DPOS_P7_EXACT_FRESH_ROOT_REQUIRED")
     require(not dpos_p6 or p6_run_path(run), "DPOS_P6_EXACT_FRESH_ROOT_REQUIRED")
     require(not dpos_p5 or p5_run_path(run), "DPOS_P5_EXACT_FRESH_ROOT_REQUIRED")
@@ -2847,7 +2866,7 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
         native["engine_p2p"] = f"127.0.0.1:{choices[index * 5 + 3]}"
     write_new(run / "generation-request.json", encoded({"schema": "cec-lab-generation-request-v0", "run_directory": str(run),
                                                         "plan": plan, "validators": validators}))
-    if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9:
+    if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10:
         wallet = str(run / binaries["wallet"]["file"])
         commands.append(command([wallet, "dpos-genesis", "prepare", str(run / "generation-request.json"),
                                  str(run / "dpos-genesis-prepared.json")], run / "logs/dpos-genesis-prepare.log", 300,
@@ -2861,7 +2880,7 @@ def _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,
             commands.append(command([str(run / binaries["engine_guard"]["file"]), "genesis-pop", "--home", str(home),
                 "--guard-dir", str(guard), "--input", str(run / f"dpos-genesis-pop-request-{name}.json")], log, 30, 1))
             result = read_json(log, 16384)
-            require(result.get("schema") == ("cec-dpos-s05-p9-genesis-pop-result-v1" if dpos_p9 else "cec-dpos-s05-p7-genesis-pop-result-v1" if dpos_p7 else "cec-dpos-s05-p6-genesis-pop-result-v1" if dpos_p6 else "cec-dpos-s05-p5-genesis-pop-result-v1" if dpos_p5 else "cec-dpos-s05-p3-genesis-pop-result-v1")
+            require(result.get("schema") == ("cec-dpos-s05-p10-genesis-pop-result-v1" if dpos_p10 else "cec-dpos-s05-p9-genesis-pop-result-v1" if dpos_p9 else "cec-dpos-s05-p7-genesis-pop-result-v1" if dpos_p7 else "cec-dpos-s05-p6-genesis-pop-result-v1" if dpos_p6 else "cec-dpos-s05-p5-genesis-pop-result-v1" if dpos_p5 else "cec-dpos-s05-p3-genesis-pop-result-v1")
                     and result.get("public_key_hex") == validator["comet_public_key_hex"], "DPOS_P3_NATIVE_GENESIS_POSSESSION")
             write_new(run / f"dpos-genesis-pop-result-{name}.json", encoded(result))
             after = provisioned_native_files(home, guard)
@@ -2915,9 +2934,9 @@ def _complete_native_initialization(run, run_id, plan, binaries, commands, input
                                     completion_deadline=None):
     """Finish already-generated context; never provisions keys or generates proofs."""
     pndr_local = plan.get("pndr_local_authorization") is True
-    dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9 = (
+    dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9, dpos_p10 = (
         type(plan.get(name)) is dict for name in
-        ("dpos_i5", "dpos_p3", "dpos_p5", "dpos_p6", "dpos_p7", "dpos_p9"))
+        ("dpos_i5", "dpos_p3", "dpos_p5", "dpos_p6", "dpos_p7", "dpos_p9", "dpos_p10"))
     generator = str(run / binaries["generator"]["file"])
     def run_command(argv, log, timeout, workers=2):
         if completion_deadline is not None:
@@ -2928,7 +2947,7 @@ def _complete_native_initialization(run, run_id, plan, binaries, commands, input
     genesis = original_genesis[0]
     genesis.update(chain_id=generated["chain_id"], initial_height="1", app_state=read_json(run / "app-state.json", 64 * 1024 * 1024),
                    validators=[original["validators"][0] for original in original_genesis])
-    if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9:
+    if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10:
         bind_dpos_native_initial_powers(genesis, generated, plan)
     if dpos_i5:
         powers = generated.get("native_genesis_powers")
@@ -2941,8 +2960,8 @@ def _complete_native_initialization(run, run_id, plan, binaries, commands, input
     require(type(max_bytes) is int and 262144 <= max_bytes <= MAX_NATIVE_BLOCK, "NATIVE_BLOCK_LIMIT")
     consensus["block"].update(max_bytes=str(max_bytes), max_gas="-1")
     consensus["evidence"]["max_bytes"] = "8192"
-    if dpos_i5 or dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9:
-        consensus["evidence"]["max_age_duration"] = str(plan["dpos_p9" if dpos_p9 else "dpos_p7" if dpos_p7 else "dpos_p6" if dpos_p6 else "dpos_p5" if dpos_p5 else "dpos_p3" if dpos_p3 else "dpos_i5"]["evidence_seconds"] * 1_000_000_000)
+    if dpos_i5 or dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10:
+        consensus["evidence"]["max_age_duration"] = str(plan["dpos_p10" if dpos_p10 else "dpos_p9" if dpos_p9 else "dpos_p7" if dpos_p7 else "dpos_p6" if dpos_p6 else "dpos_p5" if dpos_p5 else "dpos_p3" if dpos_p3 else "dpos_i5"]["evidence_seconds"] * 1_000_000_000)
         consensus["evidence"]["max_age_num_blocks"] = "4096"
     consensus.setdefault("version", {})["app"] = "0"
     consensus.setdefault("abci", {})["vote_extensions_enable_height"] = "0"
@@ -3270,7 +3289,9 @@ def initialize(args) -> dict:
     dpos_p6 = type(plan.get("dpos_p6")) is dict
     dpos_p7 = type(plan.get("dpos_p7")) is dict
     dpos_p9 = type(plan.get("dpos_p9")) is dict
+    dpos_p10 = type(plan.get("dpos_p10")) is dict
     require(not dpos_p9 or p9_run_path(Path(args.run_dir).absolute()), "DPOS_P9_EXACT_FRESH_ROOT_REQUIRED")
+    require(not dpos_p10 or p10_run_path(Path(args.run_dir).absolute()), "DPOS_P10_EXACT_FRESH_ROOT_REQUIRED")
     require(not dpos_p7 or p7_run_path(Path(args.run_dir).absolute()), "DPOS_P7_EXACT_FRESH_ROOT_REQUIRED")
     require(not dpos_p6 or p6_run_path(Path(args.run_dir).absolute()), "DPOS_P6_EXACT_FRESH_ROOT_REQUIRED")
     require(not dpos_p5 or p5_run_path(Path(args.run_dir).absolute()), "DPOS_P5_EXACT_FRESH_ROOT_REQUIRED")
@@ -3278,9 +3299,9 @@ def initialize(args) -> dict:
     require(not dpos_i5 or Path(args.run_dir).absolute() == ROOT / ".local/CEC-DPoS/S04-I5/run-r3-01/native",
             "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
     require(not plan.get("pndr_local_authorization") or _current_local_topology(plan), "PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED")
-    candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None), dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9)
-    if dpos_p6 or dpos_p7 or dpos_p9:
-        validate_owner_worker_files(plan.get("dpos_p9_binding" if dpos_p9 else "dpos_p7_binding" if dpos_p7 else "dpos_p6_binding"))
+    candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None), dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9, dpos_p10=dpos_p10)
+    if dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10:
+        validate_owner_worker_files(plan.get("dpos_p10_binding" if dpos_p10 else "dpos_p9_binding" if dpos_p9 else "dpos_p7_binding" if dpos_p7 else "dpos_p6_binding"))
     resource_policy = load_policy(getattr(args, "resource_config", None))
     expected_policy = vars(args).get("expected_resource_policy")
     if expected_policy is not None:
@@ -3344,7 +3365,7 @@ def initialize(args) -> dict:
                        for role, (_, filename) in sources.items()}
         write_new(run / "engine-guard-candidate.json", candidate_path.read_bytes())
         write_new(run / "original-engine-lock.json", (ROOT / "artifacts/abci-engine-lock.json").read_bytes())
-        write_new(run / "guarded-engine-provenance.json", encoded(guarded_engine_provenance(dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9)))
+        write_new(run / "guarded-engine-provenance.json", encoded(guarded_engine_provenance(dpos_i5, dpos_p3, dpos_p5, dpos_p6, dpos_p7, dpos_p9, dpos_p10)))
         if selected_id is None:
             git = lambda command: subprocess.run(["git", *command], cwd=ROOT, check=True,
                 capture_output=True, timeout=15).stdout
@@ -3369,7 +3390,7 @@ def initialize(args) -> dict:
         freeze_checkpoint_helper(run)
         require(binaries["generator"]["sha256"] == profile_command["binary_sha256"], "PROFILE_IDENTITY_BINARY_CHANGED")
         reviewed_guard_candidate(run / "engine-guard-candidate.json", run / binaries["engine_guard"]["file"],
-                                 run / "original-engine-lock.json", dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9)
+                                 run / "original-engine-lock.json", dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9, dpos_p10=dpos_p10)
         require(binaries["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256, "ENGINE_GUARD_ORIGINAL_BINARY")
         generator, engine = str(run / binaries["generator"]["file"]), str(run / binaries["engine"]["file"])
         result, _ = _initialize_remaining(run, run_id, plan, binaries, commands, input_bytes,

@@ -219,3 +219,43 @@ stopped tip and signing highwater are reported separately. This path establishes
 original-state protection/reopening; device loss, clean-device recovery,
 operator cash-out, full-lifetime native closure and public activation remain
 separate gates.
+
+### S05-P10: earlier-kit pending Reserve recovery
+
+The distinct `cec-network-dpos-s05-p10-local-v1` development permit binds the
+original financial owner, four complete native mappings, immutable worker roles,
+original provider pair and a separate prospective clean restore destination.
+Earlier permits cannot authorize this path. Monetary admission still allows only
+zero-fee/no-payout CaptureReserve and RealizeReserve; public admission, provider
+replacement, validator-key recovery and weighted financial recovery remain closed.
+
+The original software kit and public recovery card are saved and independently
+checked before capture preparation. A positive signed result and its complete
+pending source/plan/candidate/private state are protected by both original archive
+copies before loss. The original wallet, keyring, backend and private history are
+inaccessible to clean restoration. No realization opening or proof exists yet.
+
+Restoration selects its native context and exact helper/worker identities from
+the original kit, discovers the current provider archive independently and imports
+its complete exact original raw-history prefix. It verifies that prefix before
+fetching a newer authenticated public suffix; equivalent later RPC presentations
+cannot replace archived bytes. A zero ordinary-note balance is valid: completion
+also audits retained DPoS ownership, source consumption and pending results against
+the authenticated native ledger.
+
+The original pair accepts factor rebinding only from authenticated kit-imported
+material and establishes successor writer authority through its maintained FENCE.
+A P10-only interruption boundary can stop after the durable FENCE/context while
+the incomplete guard remains. Resume uses that same destination, generation,
+session and FENCE; it cannot repeat takeover or reset partial state. FENCE changes
+PNDR publication authority and does not revoke a chain spending or validator key.
+
+Only the recovered owner may then derive the first genuine realization proof and
+private BondedReserve opening for that same frozen positive result. Complete
+successor protection precedes release. Once-only native inclusion and normal
+successor reopen preserve q inside held accounting, with no new issuance,
+self-bond, payout, fee, burn or spendable note. Four signed F/F+1 replays and owner
+state establish the final accounting; actual H01 transitions and stopped tips are
+reported separately. This bounded unavailable-device case does not establish
+cash-out, provider loss/replacement, arbitrary offline recovery, full S05 or
+mainnet qualification.

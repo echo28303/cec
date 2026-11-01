@@ -65,6 +65,7 @@ fn pin(path: &Path) -> Check<PinnedFile> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    #[serde(default)]
     height: u64,
     #[serde(default)]
     command: Option<Value>,
@@ -76,10 +77,16 @@ struct Journey {
     roles: Value,
     genesis: Arc<ApplicationGenesis>,
     p9: bool,
+    p10: bool,
 }
 impl Journey {
     fn load(p9: bool) -> Check<Self> {
-        let root = PathBuf::from(if p9 {
+        Self::load_profile(p9, false)
+    }
+    fn load_profile(p9: bool, p10: bool) -> Check<Self> {
+        let root = PathBuf::from(if p10 {
+            cec_core::pndr_p10_binding::RUN_ROOT
+        } else if p9 {
             cec_core::pndr_p9_binding::RUN_ROOT
         } else {
             ROOT
@@ -90,7 +97,9 @@ impl Journey {
         let runtime: Value = read(&root.join("runtime.json"))?;
         need(
             runtime["schema"]
-                == if p9 {
+                == if p10 {
+                    "cec-dpos-s05-p10-runtime-v1"
+                } else if p9 {
                     "cec-dpos-s05-p9-runtime-v1"
                 } else {
                     "cec-dpos-s05-p7-runtime-v1"
@@ -105,7 +114,9 @@ impl Journey {
             cec_abci::cli::NamProfileFiles::load(&native.join("profile")),
             "P7_PROFILE",
         )?;
-        let loader = if p9 {
+        let loader = if p10 {
+            ApplicationGenesis::load_dpos_p10_local_with_cancel
+        } else if p9 {
             ApplicationGenesis::load_dpos_p9_local_with_cancel
         } else {
             ApplicationGenesis::load_dpos_p7_local_with_cancel
@@ -141,6 +152,7 @@ impl Journey {
             roles,
             genesis: Arc::new(genesis),
             p9,
+            p10,
         })
     }
     fn role(&self, name: &str) -> Check<PinnedFile> {
@@ -184,11 +196,19 @@ impl Journey {
     fn card(&self, n: usize, change: bool) -> Check<(String, Vec<u8>)> {
         let raw = ck(
             setup::read(
-                &self.owner(n).join(if change {
-                    "change-bundle"
+                &if self.p10 {
+                    self.root.join("public-cards").join(if change {
+                        "operator-change"
+                    } else {
+                        "operator-receive"
+                    })
                 } else {
-                    "receive-bundle"
-                }),
+                    self.owner(n).join(if change {
+                        "change-bundle"
+                    } else {
+                        "receive-bundle"
+                    })
+                },
                 16384,
             ),
             "P7_CARD",
@@ -251,7 +271,9 @@ impl Journey {
             let trust = self.genesis.initialization_trust();
             let source = crate::pndr_owner_restore::CurrentHistorySourceV2 {
                 schema: crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA.into(),
-                profile: if self.p9 {
+                profile: if self.p10 {
+                    "dpos-p10-local-v1"
+                } else if self.p9 {
                     "dpos-p9-local-v1"
                 } else {
                     "dpos-p7-local-v1"
@@ -278,7 +300,18 @@ impl Journey {
                 )?),
             };
             let history_trust = self.owner(n).join("history-trust");
-            retain(&history_trust, &source)?;
+            if self.p10 {
+                let helper = self.role("helper")?;
+                let source = crate::pndr_owner_restore::P10HistorySourceV1 {
+                    schema: crate::pndr_owner_restore::P10_HISTORY_SOURCE_SCHEMA.into(),
+                    history: source,
+                    history_helper_path: helper.path,
+                    history_helper_sha256_hex: helper.sha256_hex,
+                };
+                retain(&history_trust, &source)?;
+            } else {
+                retain(&history_trust, &source)?;
+            }
             let settings: ServiceSettings = ck(
                 serde_json::from_value(self.settings(n, false, true)?),
                 "P7_SETUP_SERVICES",
@@ -287,7 +320,15 @@ impl Journey {
                 setup::protect_wallet(&self.request(n), &env, settings, history_trust),
                 "P7_PROTECT",
             )?;
-            let kit = self.owner(n).join("original-kit");
+            let kit = if self.p10 {
+                let saved = self.root.join("saved-recovery");
+                if !saved.exists() {
+                    ck(setup::new_directory(&saved), "P10_SAVED_RECOVERY")?;
+                }
+                saved.join("operator-original-kit")
+            } else {
+                self.owner(n).join("original-kit")
+            };
             match protected.status().state {
                 SetupState::SaveRecoveryKit => {
                     ck(
@@ -299,6 +340,32 @@ impl Journey {
                 _ => return Err("P7_PROTECTION_STATE"),
             }
             ck(protected.check_saved_kit(kit), "P7_CHECK_ORIGINAL_KIT")?;
+            if self.p10 {
+                let card = protected.recovery_card();
+                retain(
+                    &self.root.join("saved-recovery/operator-trust.json"),
+                    &json!({
+                    "original":hex::encode(card.original),"receive_root":hex::encode(card.receive_root),
+                    "change_root":hex::encode(card.change_root),"required_until":card.required_until}),
+                )?;
+                let cards = self.root.join("public-cards");
+                if !cards.exists() {
+                    ck(setup::new_directory(&cards), "P10_PUBLIC_CARDS")?;
+                }
+                for (name, source) in [
+                    ("operator-receive", "receive-bundle"),
+                    ("operator-change", "change-bundle"),
+                ] {
+                    let raw = ck(
+                        setup::read(&self.owner(n).join(source), 16384),
+                        "P10_PUBLIC_CARD",
+                    )?;
+                    ck(
+                        crate::pndr_owner_restore::retain_exact(&cards.join(name), &raw),
+                        "P10_RETAIN_CARD",
+                    )?;
+                }
+            }
             need(
                 protected.status().state == SetupState::ReadyToReceive
                     && protected.status().service_protection_verified,
@@ -319,6 +386,161 @@ impl Journey {
             "engine_genesis":pin(&self.native.join("engine-genesis.json"))?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,
             "history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings(n,false,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][0]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
+            "requests":null,"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":input.height}),
+        )
+    }
+    fn recovery_trust(&self) -> Check<crate::pndr_recovery_kit::KitTrust> {
+        let card: Value = read(&self.root.join("saved-recovery/operator-trust.json"))?;
+        let original = ck(
+            hex::decode(card["original"].as_str().ok_or("P10_ORIGINAL")?),
+            "P10_ORIGINAL",
+        )?;
+        Ok(crate::pndr_recovery_kit::KitTrust {
+            original: ck(original.try_into(), "P10_ORIGINAL")?,
+            receive_root: id(card["receive_root"].as_str().ok_or("P10_RECEIVE_ROOT")?)?,
+            change_root: id(card["change_root"].as_str().ok_or("P10_CHANGE_ROOT")?)?,
+            required_until: card["required_until"].as_u64().ok_or("P10_HORIZON")?,
+            transport: TransportMode::Off,
+        })
+    }
+    fn check_saved_kit(&self) -> Check<Value> {
+        let kit = self.root.join("saved-recovery/operator-original-kit");
+        let card = self.root.join("saved-recovery/operator-trust.json");
+        let worker = self.role("archive")?;
+        let request = crate::pndr_recovery_kit::KitCheckRequest {
+            trust: self.recovery_trust()?,
+            factor: crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
+            kit: kit.clone(),
+            worker: ArchiveWorkerPin {
+                path: worker.path,
+                sha256: id(&worker.sha256_hex)?,
+            },
+            workspace: self.root.join("saved-recovery/original-independent-check"),
+        };
+        let checked = ck(
+            crate::pndr_recovery_kit::SoftwareRecoveryKitV1::self_check(&request),
+            "P10_CHECK_ORIGINAL_KIT",
+        )?;
+        need(checked.read_back_authenticated, "P10_KIT_AUTHENTICATION")?;
+        Ok(
+            json!({"status":"ORIGINAL_KIT_AND_CARD_CHECKED","kit":kit,"card":card,
+            "kit_sha256":pin(&kit)?.sha256_hex,"card_sha256":pin(&card)?.sha256_hex,
+            "original_files":checked.original_files,"refreshed":false}),
+        )
+    }
+    fn restore(&self, resume: bool, stop_after_fence: bool) -> Check<Value> {
+        let parent = self.root.join("restored");
+        if !parent.exists() {
+            ck(setup::new_directory(&parent), "P10_RESTORE_PARENT")?;
+        }
+        let role = |name: &str| -> Check<ArchiveWorkerPin> {
+            let pin = self.role(name)?;
+            Ok(ArchiveWorkerPin {
+                path: pin.path,
+                sha256: id(&pin.sha256_hex)?,
+            })
+        };
+        let request = crate::pndr_owner_restore::OwnerRestoreRequest {
+            kit: crate::pndr_recovery_kit::KitCheckRequest {
+                trust: self.recovery_trust()?,
+                factor: crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
+                kit: self.root.join("saved-recovery/operator-original-kit"),
+                worker: role("archive")?,
+                workspace: parent.join(if resume {
+                    "kit-check-resume"
+                } else {
+                    "kit-check"
+                }),
+            },
+            destination: cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT.into(),
+            coordinator: self.root.join("p/c.sock"),
+            archive_verifier: role("verifier")?,
+            envelope_worker: role("envelope")?,
+            provider_worker: role("provider")?,
+            history_helper: role("helper")?,
+            engine_genesis: self.native.join("engine-genesis.json"),
+            clock: self.root.join("clock"),
+            archive_codec: runtime::ArchiveCodecSettings::DposI5LocalV1,
+            timeout_seconds: 7200,
+        };
+        let report = ck(
+            if stop_after_fence {
+                crate::pndr_owner_restore::restore_to_fence(request)
+            } else if resume {
+                crate::pndr_owner_restore::resume(request)
+            } else {
+                crate::pndr_owner_restore::restore(request)
+            },
+            "P10_ORIGINAL_KIT_RESTORE",
+        )?;
+        if stop_after_fence {
+            need(!report.disk_reopened, "P10_FENCE_REMAINS_GUARDED")?;
+            return Ok(
+                json!({"status":"FENCE_DURABLE_GUARDED","verified_height":report.verified_height,
+                "writer_generation":report.writer_generation,"writer_context":report.writer_context,
+                "disk_reopened":false,"writable_owner":false}),
+            );
+        }
+        need(report.disk_reopened, "P10_RESTORE_REOPEN")?;
+        let output = json!({"status":"ORIGINAL_KIT_RESTORED","verified_height":report.verified_height,
+            "writer_generation":report.writer_generation,"indexed_wallet":report.indexed_wallet,
+            "keyring":report.keyring,"public_pages":report.public_pages,"history_cache":report.history_cache,
+            "original_inputs":report.original_inputs,"writer_context":report.writer_context,
+            "available_received":report.available_received,"disk_reopened":report.disk_reopened,
+            "history_policy":report.history_policy});
+        retain(
+            &Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT).join("owner-paths.json"),
+            &output,
+        )?;
+        Ok(output)
+    }
+    fn restored_config(&self, input: &Input) -> Check<Value> {
+        need(self.p10, "P10_RESTORED_PROFILE")?;
+        let root = PathBuf::from(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
+        need(
+            ck(
+                setup::read(&root.join("restore-complete"), 64),
+                "P10_RESTORE_COMPLETE",
+            )?
+            .as_slice()
+                == b"CEC-S26-RESTORED-REOPENED\n",
+            "P10_RESTORE_COMPLETE",
+        )?;
+        let material = root.join("original-inputs");
+        let paths: Value = read(&root.join("owner-paths.json"))?;
+        for name in ["indexed_wallet", "keyring", "public_pages", "history_cache"] {
+            let path = Path::new(paths[name].as_str().ok_or("P10_RESTORED_PATH")?);
+            need(path.starts_with(&root) && path != root, "P10_RESTORED_PATH")?;
+        }
+        let endpoint = self.root.join("p");
+        let key = material.join("receive-key-cipher");
+        let locator = pin(&key)?.sha256_hex;
+        let mut recipients = serde_json::Map::new();
+        recipients.insert(locator, json!({"enrollment":pin(&endpoint.join("own-receive-enrollment"))?,"key_cipher":pin(&key)?}));
+        let trust = self.recovery_trust()?;
+        let services = json!({"archive_codec":"dpos_i5_local_v1","current_local_plan":null,
+            "endpoint_root":endpoint,"enrollment":pin(&endpoint.join("enrollment"))?,
+            "receive_enrollment":pin(&material.join("enrollment"))?,"writer_context":pin(&root.join("writer-context"))?,
+            "original":pin(&material.join("original"))?,"recovery_backend":pin(&material.join("software-backend"))?,
+            "clock":self.root.join("clock"),"recipients":recipients,
+            "sender_key_cipher":pin(&material.join("change-key-cipher"))?,
+            "discovery_original":pin(&material.join("receive-discovery"))?,"discovery_key_cipher":pin(&key)?,
+            "archive_worker":self.role("archive")?,"archive_verifier":self.role("verifier")?,
+            "envelope_worker":self.role("envelope")?,"provider_worker":self.role("provider")?,
+            "required_until":trust.required_until,"current_discovery_worker":self.role("current_discovery")?});
+        let c = self.genesis.ledger().context();
+        Ok(
+            json!({"schema":runtime::SCHEMA,"owner_root":root,"wallet_directory":paths["indexed_wallet"],
+            "restored_indexed_directory":paths["indexed_wallet"],"keyring_directory":paths["keyring"],
+            "socket":root.join("owner.sock"),"open_mode":"published",
+            "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),
+                "genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
+            "own_contact_root_hex":hex::encode(trust.receive_root),"own_change_root_hex":hex::encode(trust.change_root),
+            "engine_genesis":pin(&self.native.join("engine-genesis.json"))?,"profile_directory":self.native.join("profile"),
+            "history_helper":self.role("helper")?,"history_blocks":paths["history_cache"],"public_pages":paths["public_pages"],
+            "contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,"services":services,
+            "release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,
+                "api_address":self.manifest["validators"][0]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
             "requests":null,"startup_timeout_seconds":1800,"proof_timeout_seconds":1800,"seal_timeout_ms":30000,"history_target":input.height}),
         )
     }
@@ -380,8 +602,25 @@ impl Journey {
         )
     }
     fn command(&self, input: &Input, terminal_retry: bool) -> Check<Value> {
-        let config = self.config(input)?;
-        let path = self.root.join(format!(
+        self.command_selected(input, terminal_retry, false)
+    }
+    fn command_selected(
+        &self,
+        input: &Input,
+        terminal_retry: bool,
+        restored: bool,
+    ) -> Check<Value> {
+        let config = if restored {
+            self.restored_config(input)?
+        } else {
+            self.config(input)?
+        };
+        let config_root = if restored {
+            PathBuf::from(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT)
+        } else {
+            self.root.clone()
+        };
+        let path = config_root.join(format!(
             "owner-open-{}-{}.json",
             input.height,
             hex::encode(Sha256::digest(ck(
@@ -448,13 +687,18 @@ impl Journey {
 }
 
 pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
-    run_selected(stage, input, output, false)
+    run_selected(stage, input, output, false, false)
 }
 pub fn run_p9(stage: &str, input: &Path, output: &Path) -> Check<Value> {
-    run_selected(stage, input, output, true)
+    run_selected(stage, input, output, true, false)
 }
-fn run_selected(stage: &str, input: &Path, output: &Path, p9: bool) -> Check<Value> {
-    let root = if p9 {
+pub fn run_p10(stage: &str, input: &Path, output: &Path) -> Check<Value> {
+    run_selected(stage, input, output, false, true)
+}
+fn run_selected(stage: &str, input: &Path, output: &Path, p9: bool, p10: bool) -> Check<Value> {
+    let root = if p10 {
+        cec_core::pndr_p10_binding::RUN_ROOT
+    } else if p9 {
         cec_core::pndr_p9_binding::RUN_ROOT
     } else {
         ROOT
@@ -466,17 +710,53 @@ fn run_selected(stage: &str, input: &Path, output: &Path, p9: bool) -> Check<Val
             && output.starts_with(root),
         "P7_ABSOLUTE_PATHS",
     )?;
-    let input: Input = read(input)?;
+    let restore = p10 && matches!(stage, "restore" | "restore-fence" | "restore-resume");
+    let stale_writer = p10 && matches!(stage, "save-stale-writer" | "check-stale-writer");
+    let raw: Value = read(input)?;
+    if restore || stale_writer {
+        need(
+            raw.as_object().is_some_and(|fields| fields.is_empty()),
+            "P10_RESTORE_NO_SELECTORS",
+        )?;
+    }
+    let input: Input = ck(serde_json::from_value(raw), "P7_INPUT_JSON")?;
     need(
-        input.height > 0
-            && input.height <= cec_core::pndr_s28_capacity::DposI5Local::MAX_NATIVE_HEIGHT,
+        ((restore || stale_writer) && input.height == 0 && input.command.is_none())
+            || (!(restore || stale_writer)
+                && input.height > 0
+                && input.height <= cec_core::pndr_s28_capacity::DposI5Local::MAX_NATIVE_HEIGHT),
         "P7_INPUT",
     )?;
-    let journey = Journey::load(p9)?;
+    if stale_writer {
+        let artifact = Path::new(root).join("saved-stale-writer-request");
+        let digest = ck(
+            if stage == "save-stale-writer" {
+                crate::pndr_owner_restore::p10_save_stale_writer_request(&artifact)
+            } else {
+                crate::pndr_owner_restore::p10_check_stale_writer_request(&artifact)
+            },
+            "P10_STALE_WRITER_CHECK",
+        )?;
+        let value = json!({"status":if stage == "save-stale-writer" {"OLD_WRITER_REQUEST_SAVED"}
+            else {"STALE_OLD_WRITER_PUBLICATION_REFUSED"},"request_sha256":hex::encode(digest),
+            "old_wallet_opened":false,"new_financial_intent":false});
+        save(output, &value)?;
+        return Ok(value);
+    }
+    let journey = Journey::load_profile(p9, p10)?;
     let value = match stage {
         "create" => journey.create()?,
         "protect" => journey.protect()?,
+        "save-kit" if p10 => journey.check_saved_kit()?,
+        "restore" | "restore-fence" | "restore-resume" if p10 => {
+            journey.restore(stage == "restore-resume", stage == "restore-fence")?
+        }
         "config" => journey.config(&input)?,
+        "restored-config" if p10 => journey.restored_config(&input)?,
+        "restored-command" | "restored-status" | "restored-reopen" if p10 => {
+            journey.command_selected(&input, false, true)?
+        }
+        "restored-terminal" if p10 => journey.command_selected(&input, true, true)?,
         "command" | "status" | "reopen" => journey.command(&input, false)?,
         "terminal" => journey.command(&input, true)?,
         _ => return Err("P7_STAGE"),

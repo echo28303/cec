@@ -100,9 +100,30 @@ impl Ledger {
         Ok(())
     }
 
+    /// Exact P10 original-kit recovery owner-network authority; earlier permits cannot open it.
+    pub fn authorize_dpos_p10_local(
+        &mut self,
+        raw: &[u8],
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_reserve_recovery() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Exact P9 capture/realization owner-network authority; earlier permits cannot open it.
     pub fn authorize_dpos_p9_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
-        if !self.descriptor().dpos_reserve_capture() {
+        if !self.descriptor().dpos_reserve_capture() || self.descriptor().dpos_reserve_recovery() {
             return Err(LedgerError::Descriptor);
         }
         let authorization = LocalPndrAuthorization::verify(
@@ -218,12 +239,19 @@ impl LocalPndrAuthorization {
             cec_core::pndr_p7_binding::verify(&m["pndr_binding"])
                 .map_err(|_| LedgerError::Descriptor)?;
         }
-        if descriptor.dpos_reserve_capture() {
+        if descriptor.dpos_reserve_recovery() {
+            cec_core::pndr_p10_binding::verify(&m["pndr_binding"])
+                .map_err(|_| LedgerError::Descriptor)?;
+        } else if descriptor.dpos_reserve_capture() {
             cec_core::pndr_p9_binding::verify(&m["pndr_binding"])
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.dpos_reserve_capture() {
+        let correct_schema = if descriptor.dpos_reserve_recovery() {
+            m["schema_version"] == "cec-dpos-s05-p10-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::DposP10Local::identity()
+        } else if descriptor.dpos_reserve_capture() {
             m["schema_version"] == "cec-dpos-s05-p9-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::DposP9Local::identity()

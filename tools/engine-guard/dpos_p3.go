@@ -1,6 +1,6 @@
 package main
 
-// P3, P5, P6, P7 and P9 permit changing positive powers only for this complete, frozen member set.
+// P3, P5, P6, P7, P9 and P10 permit changing positive powers only for this complete, frozen member set.
 // The application authenticates the economic history; the guard independently
 // binds every native key to the hash-pinned descriptor and retained PoP journal.
 import (
@@ -12,6 +12,8 @@ import (
 
 	"github.com/cometbft/cometbft/types"
 )
+
+const dposP10Profile = "d4d3da7cce79ecb403ded151b3eed975af6dd311880f88d2fd8b1ec346e2dc4c"
 
 const dposP9Profile = "32b762e4946430f0e762166811ea1dd623e0e7fe8f57ff838b5bfb519558e0d2"
 
@@ -65,11 +67,13 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	var selector struct {
 		Schema string `json:"schema_version"`
 	}
-	if json.Unmarshal(raw, &selector) != nil || (selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1") {
+	if json.Unmarshal(raw, &selector) != nil || (selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1" && selector.Schema != "cec-network-dpos-s05-p10-local-v1") {
 		return nil, nil
 	}
 	profile := dposP3Profile
-	if selector.Schema == "cec-network-dpos-s05-p9-local-v1" {
+	if selector.Schema == "cec-network-dpos-s05-p10-local-v1" {
+		profile = dposP10Profile
+	} else if selector.Schema == "cec-network-dpos-s05-p9-local-v1" {
 		profile = dposP9Profile
 	} else if selector.Schema == "cec-network-dpos-s05-p7-local-v1" {
 		profile = dposP7Profile
@@ -123,7 +127,9 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 		return nil, err
 	}
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
-	if descriptor.Schema == "cec-network-dpos-s05-p9-local-v1" {
+	if descriptor.Schema == "cec-network-dpos-s05-p10-local-v1" {
+		schema = "cec-dpos-s05-p10-genesis-pop-v1"
+	} else if descriptor.Schema == "cec-network-dpos-s05-p9-local-v1" {
 		schema = "cec-dpos-s05-p9-genesis-pop-v1"
 	} else if descriptor.Schema == "cec-network-dpos-s05-p7-local-v1" {
 		schema = "cec-dpos-s05-p7-genesis-pop-v1"

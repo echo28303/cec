@@ -440,17 +440,21 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
             .map_err(|_| CliError::Evidence);
     }
     #[cfg(feature = "pndr-local-network-candidate")]
-    if args
-        .first()
-        .is_some_and(|a| a == "dpos-p6-journey" || a == "dpos-p7-journey" || a == "dpos-p9-journey")
-    {
+    if args.first().is_some_and(|a| {
+        a == "dpos-p6-journey"
+            || a == "dpos-p7-journey"
+            || a == "dpos-p9-journey"
+            || a == "dpos-p10-journey"
+    }) {
         if args.len() != 4
             || !Path::new(&args[2]).is_absolute()
             || !Path::new(&args[3]).is_absolute()
         {
             return Err(CliError::Command);
         }
-        let run = if args[0] == "dpos-p9-journey" {
+        let run = if args[0] == "dpos-p10-journey" {
+            crate::dpos_p7_journey::run_p10
+        } else if args[0] == "dpos-p9-journey" {
             crate::dpos_p7_journey::run_p9
         } else if args[0] == "dpos-p7-journey" {
             crate::dpos_p7_journey::run
@@ -460,7 +464,10 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
         return run(&args[1], Path::new(&args[2]), Path::new(&args[3]))
             .map(success)
             .map_err(|code| {
-                if args[0] == "dpos-p7-journey" || args[0] == "dpos-p9-journey" {
+                if args[0] == "dpos-p7-journey"
+                    || args[0] == "dpos-p9-journey"
+                    || args[0] == "dpos-p10-journey"
+                {
                     eprintln!("DPOS_{code}");
                 }
                 CliError::Evidence

@@ -91,7 +91,7 @@ class P9Plumbing(unittest.TestCase):
             'profile_id_hex':'11'*32, 'dpos_i5_local_profile_hex':'22'*32,
             'dpos_p3_local_profile_hex':'33'*32, 'dpos_p5_local_profile_hex':'44'*32,
             'dpos_p6_local_profile_hex':'55'*32, 'dpos_p7_local_profile_hex':'66'*32,
-            'dpos_p9_local_profile_hex':'77'*32, 'artifact_sha256':hashes,
+            'dpos_p9_local_profile_hex':'77'*32,'dpos_p10_local_profile_hex':'88'*32, 'artifact_sha256':hashes,
             'driver_sha256':lab.digest(Path(lab.__file__))}
         lab.validate_profile_identity(value, hashes)
         for invalid in (None, True, 'ab'*31, 'GG'*32):

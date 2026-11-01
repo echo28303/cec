@@ -36,7 +36,11 @@ pub(crate) fn open_with_services(
     let p6 = config.owner_root == Path::new(cec_core::pndr_p6_binding::RUN_ROOT);
     let p7 = config.owner_root == Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
     let p9 = config.owner_root == Path::new(cec_core::pndr_p9_binding::RUN_ROOT);
-    let root = Path::new(if p9 {
+    let p10 = config.owner_root == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
+        || config.owner_root == Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
+    let root = Path::new(if p10 {
+        cec_core::pndr_p10_binding::RUN_ROOT
+    } else if p9 {
         cec_core::pndr_p9_binding::RUN_ROOT
     } else if p7 {
         cec_core::pndr_p7_binding::RUN_ROOT
@@ -100,7 +104,9 @@ pub(crate) fn open_with_services(
     let profile = guarded(cec_abci::cli::NamProfileFiles::load(
         &config.profile_directory,
     ))?;
-    let load = if p9 {
+    let load = if p10 {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_p10_local_with_cancel
+    } else if p9 {
         cec_abci::genesis::ApplicationGenesis::load_dpos_p9_local_with_cancel
     } else if p7 {
         cec_abci::genesis::ApplicationGenesis::load_dpos_p7_local_with_cancel
@@ -147,12 +153,21 @@ pub(crate) fn open_with_services(
         runtime::ArchiveCodecSettings::DposI5LocalV1
     ) && service.current_local_plan.is_none()
         && service.replacement_bootstrap.is_none()
-        && crate::pndr_owner_services::i5_same_pair_restore_layout(
-            &service.original.path,
-            &service.endpoint_root,
-            &service.writer_context.path,
-            &config.owner_root,
-        )
+        && (if p10 {
+            crate::pndr_owner_services::p10_same_pair_restore_layout(
+                &service.original.path,
+                &service.endpoint_root,
+                &service.writer_context.path,
+                &config.owner_root,
+            )
+        } else {
+            crate::pndr_owner_services::i5_same_pair_restore_layout(
+                &service.original.path,
+                &service.endpoint_root,
+                &service.writer_context.path,
+                &config.owner_root,
+            )
+        })
         .is_some_and(|restored| {
             service.receive_enrollment.path == restored.join("original-inputs/enrollment")
         });

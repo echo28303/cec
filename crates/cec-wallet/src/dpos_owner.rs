@@ -175,6 +175,7 @@ fn check_admitted_history(
             "cec-network-dpos-i5-local-v1"
                 | "cec-network-dpos-s05-p7-local-v1"
                 | "cec-network-dpos-s05-p9-local-v1"
+                | "cec-network-dpos-s05-p10-local-v1"
         )
     ) || !admitted.dpos_enabled()
         || !admitted.network_admission_allowed()
@@ -193,12 +194,19 @@ impl CurrentWallet {
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Artifact)?;
         let root = if matches!(
             raw["schema_version"].as_str(),
-            Some("cec-network-dpos-s05-p7-local-v1" | "cec-network-dpos-s05-p9-local-v1")
+            Some(
+                "cec-network-dpos-s05-p7-local-v1"
+                    | "cec-network-dpos-s05-p9-local-v1"
+                    | "cec-network-dpos-s05-p10-local-v1"
+            )
         ) {
             let permit = descriptor
                 .local_pndr_authorization()
                 .ok_or(WalletError::Network)?;
-            let binding = if raw["schema_version"] == "cec-network-dpos-s05-p9-local-v1" {
+            let p10 = raw["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
+            let binding = if p10 {
+                cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p9-local-v1" {
                 cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
             } else {
                 cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
@@ -208,8 +216,29 @@ impl CurrentWallet {
             if owner.owner_key != self.wallet.nam_owner()?.bytes() {
                 return Err(WalletError::Network);
             }
-            owner
-                .owner_root
+            let wallet_root = if p10
+                && self
+                    .config
+                    .wallet_dir
+                    .starts_with(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT)
+            {
+                let head = self.wallet.store.joint_head()?;
+                let authority = head
+                    .publication_authority()
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                // The exact restored namespace alone never appoints a writer.
+                // Its ordinary opener must have verified the same-pair FENCE.
+                // Same-provider takeover retains the original pair. A
+                // successor_anchor is specific to provider replacement and
+                // would incorrectly require a different recovery operation.
+                if authority.generation() == 0 {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                std::path::PathBuf::from(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT)
+            } else {
+                owner.owner_root.clone()
+            };
+            wallet_root
                 .canonicalize()
                 .map_err(|_| WalletError::Network)?
         } else {

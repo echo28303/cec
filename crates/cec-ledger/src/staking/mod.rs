@@ -66,6 +66,7 @@ impl Config {
     }
     pub fn native_reserve_capture(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP9Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::DposP10Local::identity()
     }
     fn commission_enabled(self) -> bool {
         self.local_profile == commission_core_profile() || self.financial_handover()

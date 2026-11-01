@@ -234,6 +234,22 @@ impl DposP9Local {
     }
 }
 
+/// Fixed-four original-kit Reserve recovery using the same original provider pair.
+/// Monetary operations and finite bounds are unchanged; this distinct identity
+/// does not grant validator recovery, provider replacement or weighted recovery.
+pub struct DposP10Local;
+impl DposP10Local {
+    pub const MEMBERS: usize = DposP9Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP9Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P10-LOCAL-ORIGINAL-KIT-RESERVE-RECOVERY-v1\0");
+        hash.update(DposP9Local::identity());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;
