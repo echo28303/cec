@@ -1,0 +1,155 @@
+package main
+
+// P3 and P5 permit changing positive powers only for this complete, frozen member set.
+// The application authenticates the economic history; the guard independently
+// binds every native key to the hash-pinned descriptor and retained PoP journal.
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+
+	"github.com/cometbft/cometbft/types"
+)
+
+const dposP5Profile = "8dd8e7bab4efbf02638f72ee1399fc659e89da2c8cb8c602c6bb49b81d0f3eae"
+
+const dposP3Profile = "0ddd97fbfb11ce121cddf39900987fe31024545a4d3ae506cff39c41afee0654"
+
+type dposP3DescriptorData struct {
+	Schema    string          `json:"schema_version"`
+	Genesis   string          `json:"genesis_artifact"`
+	Profile   string          `json:"profile_id"`
+	Limits    json.RawMessage `json:"consensus_limits"`
+	Resources json.RawMessage `json:"resource_policy"`
+	Roster    []struct {
+		CEC       string `json:"cec_public_key_hex"`
+		Consensus string `json:"comet_public_key_hex"`
+		Peer      string `json:"transport_peer_id"`
+	} `json:"roster"`
+	Staking struct {
+		Initial   uint64 `json:"initial_height"`
+		Minimum   uint64 `json:"protocol_minimum"`
+		Trust     uint64 `json:"trust_seconds"`
+		Evidence  uint64 `json:"evidence_seconds"`
+		Unbonding uint64 `json:"unbonding_seconds"`
+		Profile   string `json:"local_profile_hex"`
+	} `json:"staking"`
+}
+
+func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3DescriptorData, error) {
+	if genesis == nil {
+		return nil, errors.New("P3 missing genesis")
+	}
+	var wrapper struct {
+		Schema     string `json:"schema_version"`
+		Descriptor string `json:"network_descriptor_hex"`
+		Genesis    string `json:"nam_genesis_hex"`
+		Config     string `json:"config_hash_hex"`
+	}
+	// Ordinary descriptors retain their existing static/I5 validation path.
+	if json.Unmarshal(genesis.AppState, &wrapper) != nil {
+		return nil, nil
+	}
+	raw, err := hex.DecodeString(wrapper.Descriptor)
+	if err != nil {
+		return nil, nil
+	}
+	var selector struct {
+		Schema string `json:"schema_version"`
+	}
+	if json.Unmarshal(raw, &selector) != nil || (selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1") {
+		return nil, nil
+	}
+	profile := dposP3Profile
+	if selector.Schema == "cec-network-dpos-s05-p5-local-v1" {
+		profile = dposP5Profile
+	}
+	refused := errors.New("fixed-four frozen descriptor refused")
+	if strictJSON(genesis.AppState, &wrapper) != nil || wrapper.Schema != "cec-engine-app-state-nam-v1" ||
+		wrapper.Config != config || !lowerHex(config, 32) || genesis.ChainID != "cec0-"+config[:40] ||
+		len(raw) > 1024*1024 || !lowerHex(wrapper.Descriptor, len(raw)) || len(wrapper.Genesis) == 0 || !lowerHex(wrapper.Genesis, len(wrapper.Genesis)/2) {
+		return nil, refused
+	}
+	var descriptor dposP3DescriptorData
+	if strictJSON(raw, &descriptor) != nil || descriptor.Staking.Profile != profile || descriptor.Staking.Initial != 1 ||
+		!lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) || len(descriptor.Roster) != 4 || len(genesis.Validators) != 4 {
+		return nil, refused
+	}
+	keys, financial, peers := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, member := range descriptor.Roster {
+		if !lowerHex(member.Consensus, 32) || !lowerHex(member.CEC, 32) || member.Peer == "" || keys[member.Consensus] || financial[member.CEC] || peers[member.Peer] {
+			return nil, refused
+		}
+		keys[member.Consensus], financial[member.CEC], peers[member.Peer] = true, true, true
+	}
+	seen := map[string]bool{}
+	total := int64(0)
+	for _, validator := range genesis.Validators {
+		if validator.PubKey == nil || validator.PubKey.Type() != "ed25519" || len(validator.PubKey.Bytes()) != 32 {
+			return nil, refused
+		}
+		key := hex.EncodeToString(validator.PubKey.Bytes())
+		if !keys[key] || seen[key] || validator.Power <= 0 || validator.Power > types.MaxTotalVotingPower || total > types.MaxTotalVotingPower-validator.Power ||
+			(len(validator.Address) != 0 && !bytes.Equal(validator.Address, validator.PubKey.Address())) {
+			return nil, refused
+		}
+		seen[key], total = true, total+validator.Power
+	}
+	return &descriptor, nil
+}
+
+func dposP3Descriptor(genesis *types.GenesisDoc, config string) (bool, error) {
+	descriptor, err := readDposP3Descriptor(genesis, config)
+	return descriptor != nil, err
+}
+
+func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, possession *genesisPopRequest, result *genesisPopResult) (map[string]bool, error) {
+	descriptor, err := readDposP3Descriptor(genesis, bound.CECConfigHash)
+	if err != nil || descriptor == nil {
+		return nil, err
+	}
+	schema := "cec-dpos-s05-p3-genesis-pop-v1"
+	if descriptor.Schema == "cec-network-dpos-s05-p5-local-v1" {
+		schema = "cec-dpos-s05-p5-genesis-pop-v1"
+	}
+	refused := errors.New("fixed-four retained possession refused")
+	if bound.ChainID != genesis.ChainID || possession == nil || result == nil || possession.Schema != schema ||
+		result.Schema != genesisPopResultSchema(possession.Schema) || result.PublicKey != id.PublicKey || result.Context != possession.Context {
+		return nil, refused
+	}
+	message, err := genesisPopMessage(*possession, id.PublicKey)
+	request, _ := json.Marshal(possession)
+	signature, decodeErr := hex.DecodeString(result.Signature)
+	public, keyErr := hex.DecodeString(id.PublicKey)
+	keys := map[string]bool{}
+	for _, member := range descriptor.Roster {
+		key, _ := hex.DecodeString(member.Consensus)
+		keys[string(key)] = true
+	}
+	if err != nil || decodeErr != nil || keyErr != nil || len(public) != ed25519.PublicKeySize || !keys[string(public)] || result.RequestSHA256 != sha(request) ||
+		!ed25519.Verify(public, message, signature) {
+		return nil, refused
+	}
+	return keys, nil
+}
+
+func (c *nativeSyncControl) validP3Set(set *types.ValidatorSet) bool {
+	if len(c.p3Keys) != 4 || set == nil || len(set.Validators) != len(c.p3Keys) || set.ValidateBasic() != nil {
+		return false
+	}
+	seen := map[string]bool{}
+	total := int64(0)
+	for _, validator := range set.Validators {
+		if validator.PubKey == nil || validator.PubKey.Type() != "ed25519" || !bytes.Equal(validator.Address, validator.PubKey.Address()) {
+			return false
+		}
+		key := string(validator.PubKey.Bytes())
+		if !c.p3Keys[key] || seen[key] || validator.VotingPower <= 0 || validator.VotingPower > types.MaxTotalVotingPower || total > types.MaxTotalVotingPower-validator.VotingPower {
+			return false
+		}
+		seen[key], total = true, total+validator.VotingPower
+	}
+	return true
+}

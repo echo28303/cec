@@ -29,6 +29,8 @@ def main():
     parser.add_argument('--record-reviewed-build', action='store_true')
     parser.add_argument('--isolated', action='store_true',
                         help='create fresh checkout-local evidence and executable, without support writes')
+    parser.add_argument('--test-filter', default='.',
+                        help='Go test selection for the changed observer contract; recorded in command evidence')
     parser.add_argument('--shared-build-root', type=Path,
                         help="reuse this reviewed checkout root's pinned Go toolchain and compatible caches")
     args = parser.parse_args()
@@ -93,7 +95,7 @@ def main():
     output = evidence / 'cec-engine-observer' if args.isolated else ROOT / '.local/bin/cec-engine-observer'
     output.parent.mkdir(parents=True, exist_ok=True)
     run('module-verify', [str(go), 'mod', 'verify'])
-    run('native-tests', [str(go), 'test', '-v', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s',
+    run('native-tests', [str(go), 'test', '-v', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s', '-run', args.test_filter,
                          *map(str, source_files)])
     run('native-build', [str(go), 'build', '-p', '2', '-trimpath', '-mod=readonly', '-o', str(output), str(source_files[0])])
     lock = {'schema': 'cec-native-observer-build-v1', 'replay_protocol': 'cec-native-observer-frames-v2',

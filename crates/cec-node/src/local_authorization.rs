@@ -134,8 +134,11 @@ fn validate_topology_routes(
     nodes: &[Value],
     own: usize,
     authenticated_dpos: bool,
+    reward_only: bool,
 ) -> Result<()> {
-    let supported_count = if authenticated_dpos {
+    let supported_count = if reward_only {
+        nodes.len() == 4
+    } else if authenticated_dpos {
         nodes.len() == 1
     } else {
         matches!(nodes.len(), 4 | 9)
@@ -213,6 +216,7 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         nodes,
         own,
         descriptor.dpos_enabled(),
+        descriptor.dpos_reward_only() || descriptor.dpos_native_financial(),
     )?;
     let key = identity::Keypair::from_protobuf_encoding(&super::runtime::private(
         &config.transport_key,
@@ -295,9 +299,17 @@ mod tests {
                 let check =
                     |routes: &[crate::runtime::Route],
                      sources: &[crate::anchor_sync::peer_hint::Source]| {
-                        validate_topology_routes(routes, sources, &nodes, own, false)
+                        validate_topology_routes(routes, sources, &nodes, own, false, false)
                     };
                 assert_eq!(check(&routes, &sources), Ok(()));
+                assert_eq!(
+                    validate_topology_routes(&routes, &sources, &nodes, own, true, true),
+                    if count == 4 {
+                        Ok(())
+                    } else {
+                        Err(Code::WrongNetwork)
+                    }
+                );
                 assert_eq!(
                     check(&routes[..count - 1], &sources),
                     Err(Code::WrongNetwork)
@@ -342,7 +354,10 @@ mod tests {
             peer_id: text(&nodes[0]["transport_peer_id"]).unwrap().into(),
             address: text(&nodes[0]["transport_address"]).unwrap().into(),
         }];
-        assert_eq!(validate_topology_routes(&routes, &[], &nodes, 0, true), Ok(()));
+        assert_eq!(
+            validate_topology_routes(&routes, &[], &nodes, 0, true, false),
+            Ok(())
+        );
         for (routes, nodes, own, dpos) in [
             (&routes[..], &nodes[..], 0, false),
             (&routes[..], &nodes[..], 1, true),
@@ -350,20 +365,20 @@ mod tests {
             (&routes[..0], &nodes[..0], 0, true),
         ] {
             assert_eq!(
-                validate_topology_routes(routes, &[], nodes, own, dpos),
+                validate_topology_routes(routes, &[], nodes, own, dpos, false),
                 Err(Code::WrongNetwork)
             );
         }
         let mut wrong = routes.clone();
         wrong[0].address = "/ip4/192.0.2.1/tcp/42000".into();
         assert_eq!(
-            validate_topology_routes(&wrong, &[], &nodes, 0, true),
+            validate_topology_routes(&wrong, &[], &nodes, 0, true, false),
             Err(Code::WrongNetwork)
         );
         for count in [2, 4, 9] {
             let wrong_count = vec![nodes[0].clone(); count];
             assert_eq!(
-                validate_topology_routes(&routes, &[], &wrong_count, 0, true),
+                validate_topology_routes(&routes, &[], &wrong_count, 0, true, false),
                 Err(Code::WrongNetwork)
             );
         }
@@ -372,7 +387,7 @@ mod tests {
             rpc: text(&nodes[0]["engine_rpc"]).unwrap().parse().unwrap(),
         }];
         assert_eq!(
-            validate_topology_routes(&routes, &sources, &nodes, 0, true),
+            validate_topology_routes(&routes, &sources, &nodes, 0, true, false),
             Err(Code::WrongNetwork)
         );
     }

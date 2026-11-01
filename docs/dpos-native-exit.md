@@ -7,7 +7,7 @@ DPoS: `cec-network-dpos-i5-local-v1` requires the separate
 network, complete genesis, proof profile, resource policy, configuration,
 roster, guarded native genesis and loopback endpoints.
 
-The supported cohort has one retained operator/pool, zero commission and one
+The qualified I5 cohort has one retained operator/pool, zero commission and one
 finite set of genesis entitlements. One-validator execution demonstrates native
 engine integration; it supplies no Byzantine-resilience or disjoint-roster
 handover evidence. Arbitrary deposits, redelegation, general commission and
@@ -150,6 +150,11 @@ Historical run-01, run-r1-01 and run-r2-01 retain their original artifacts, hist
 outcomes. The DPoS node readiness watchdog is 300 seconds; financial, service,
 proof and consensus limits retain their existing contracts.
 
+S05-P1 adds a separately pinned core-only fixed commission construction in
+[the commission contract](dpos-commission.md). It does not broaden the retained
+I5 permit or qualify a nonzero-commission native network. Current codecs require
+fresh current-format test state; retained I5 stores and artifacts remain evidence.
+
 The maintained claim relation and Q4096 arithmetic live in `cec-nam::dpos` and
 the funded state machine in `cec-ledger::staking`. The historical experiment
 reuses the promoted arithmetic; its retained I2/I3/I4 fixture models are not
@@ -185,3 +190,11 @@ the retained full certificate, and B must have that exact certificate or its
 ordered four-record prefix. Fresh complete equality and unchanged CURRENT are
 required afterward, before strict discovery. This creates no decision, grant,
 publication or ledger effect; pending op32 remains read only.
+
+
+S05-P2 generalizes that same maintained core accountant to authenticated pool maps
+and effective authority vectors. It preserves E-before-reward pricing, original
+exit results/maturity, P01 flooring and R01 immutable emitted powers. Its separate
+P2 core profile is refused by native I5/ABCI/observer/node adapters; multipool native
+handover and activation require a separately authorized successor. See
+[dpos-commission.md](dpos-commission.md) for the approved allocation and current format.

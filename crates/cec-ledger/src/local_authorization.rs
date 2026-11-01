@@ -1,8 +1,8 @@
 //! Explicit isolated local-network authority. Never part of descriptor bytes,
 //! consensus hashes or public replay state; reconstructed against verified
 //! genesis at each startup. Compilation and caller assertions grant no permit.
-use crate::{descriptor, Ledger, LedgerError, Result};
-use cec_core::{cj, Id};
+use crate::{Ledger, LedgerError, Result, descriptor};
+use cec_core::{Id, cj};
 use serde_json::Value;
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, sync::Arc};
 
@@ -28,9 +28,47 @@ fn endpoint(value: &Value) -> Result<SocketAddr> {
 }
 
 impl Ledger {
+    /// Independently pinned permission for a fresh fixed-four-member native
+    /// reward-only network. It never permits client operations or CEC signing.
+    pub fn authorize_dpos_p3_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
+        if !self.descriptor().dpos_reward_only() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
+    /// Independently pinned permission for a fresh fixed-four-member native
+    /// financial network. Ordinary NAM, P3 and I5 permits cannot open it.
+    pub fn authorize_dpos_p5_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
+        if !self.descriptor().dpos_native_financial() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Separate owner-bound I5 local authority. An ordinary NAM permit cannot enter here.
     pub fn authorize_dpos_i5_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
-        if !self.descriptor().dpos_enabled() {
+        if self.descriptor().staking_config().map(|c| c.local_profile)
+            != Some(cec_core::pndr_s28_capacity::DposI5Local::identity())
+        {
             return Err(LedgerError::Descriptor);
         }
         let authorization = LocalPndrAuthorization::verify(
@@ -75,24 +113,51 @@ impl LocalPndrAuthorization {
         height: u64,
     ) -> Result<Self> {
         let manifest = cj::parse(raw, descriptor::MAX_DESCRIPTOR_BYTES)?;
-        let m = cj::exact_fields(
-            &manifest,
-            &[
-                "schema_version",
-                "run_id",
-                "network_id_hex",
-                "config_hash_hex",
-                "genesis_hash_hex",
-                "engine_genesis_sha256_hex",
-                "proof_profile_id_hex",
-                "genesis_artifact_hex",
-                "resource_policy_id_hex",
-                "descriptor_id_hex",
-                "nodes",
-            ],
-        )?;
+        let mut fields = vec![
+            "schema_version",
+            "run_id",
+            "network_id_hex",
+            "config_hash_hex",
+            "genesis_hash_hex",
+            "engine_genesis_sha256_hex",
+            "proof_profile_id_hex",
+            "genesis_artifact_hex",
+            "resource_policy_id_hex",
+            "descriptor_id_hex",
+            "nodes",
+        ];
+        if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
+            fields.push("local_profile_hex");
+        }
+        if descriptor.dpos_native_financial() {
+            fields.push("native_artifacts");
+        }
+        let m = cj::exact_fields(&manifest, &fields)?;
+        if descriptor.dpos_native_financial() {
+            let artifacts = cj::exact_fields(
+                &m["native_artifacts"],
+                &[
+                    "engine_sha256_hex",
+                    "guard_sha256_hex",
+                    "observer_sha256_hex",
+                ],
+            )?;
+            for value in artifacts.values() {
+                if descriptor::hex_id(value)? == [0; 32] {
+                    return Err(LedgerError::Descriptor);
+                }
+            }
+        }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.dpos_enabled() {
+        let correct_schema = if descriptor.dpos_native_financial() {
+            m["schema_version"] == "cec-dpos-s05-p5-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::DposP5Local::identity()
+        } else if descriptor.dpos_reward_only() {
+            m["schema_version"] == "cec-dpos-s05-p3-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::DposP3Local::identity()
+        } else if descriptor.dpos_enabled() {
             m["schema_version"] == "cec-dpos-i5-local-network-authorization-v1"
         } else {
             m["schema_version"] == "cec-nam-local-network-authorization-v1"
@@ -103,7 +168,10 @@ impl LocalPndrAuthorization {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || height != 0
-            || if descriptor.dpos_enabled() {
+            || if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
+                descriptor.members().len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+                    || !descriptor.nam_genesis().partition().is_dpos()
+            } else if descriptor.dpos_enabled() {
                 descriptor.members().len() != 1 || !descriptor.nam_genesis().partition().is_dpos()
             } else {
                 !matches!(descriptor.members().len(), 4 | 9)
@@ -132,22 +200,44 @@ impl LocalPndrAuthorization {
         let mut engine_ids = BTreeSet::new();
         let mut config_paths = BTreeSet::new();
         for (node, member) in nodes.iter().zip(descriptor.members()) {
-            let n = cj::exact_fields(
-                node,
-                &[
-                    "cec_public_key_hex",
-                    "comet_public_key_hex",
-                    "transport_peer_id",
-                    "engine_node_id",
-                    "api_address",
-                    "abci_address",
-                    "engine_rpc",
-                    "engine_p2p_address",
-                    "transport_address",
-                    "engine_config_path",
-                    "engine_config_sha256_hex",
-                ],
-            )?;
+            let mut fields = vec![
+                "cec_public_key_hex",
+                "comet_public_key_hex",
+                "transport_peer_id",
+                "engine_node_id",
+                "api_address",
+                "abci_address",
+                "engine_rpc",
+                "engine_p2p_address",
+                "transport_address",
+                "engine_config_path",
+                "engine_config_sha256_hex",
+            ];
+            if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
+                fields.extend(["pool_id_hex", "operator_public_key_hex", "initial_power"]);
+            }
+            let n = cj::exact_fields(node, &fields)?;
+            if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
+                let pool = descriptor
+                    .nam_genesis()
+                    .partition()
+                    .pools()
+                    .iter()
+                    .find(|p| p.registration.consensus == member.comet_public_key)
+                    .ok_or(LedgerError::Descriptor)?;
+                if descriptor::hex_id(&n["pool_id_hex"])? != pool.registration.pool
+                    || descriptor::hex_id(&n["operator_public_key_hex"])?
+                        != pool.registration.operator
+                    || n["initial_power"]
+                        .as_u64()
+                        .filter(|p| *p > 0)
+                        .map(u128::from)
+                        != Some(pool.power)
+                    || !pool.selected
+                {
+                    return Err(LedgerError::Descriptor);
+                }
+            }
             let engine_id = descriptor::text(&n["engine_node_id"])?;
             let path = descriptor::text(&n["engine_config_path"])?;
             if descriptor::hex_id(&n["cec_public_key_hex"])? != member.cec_public_key
@@ -415,14 +505,16 @@ mod binding_tests {
             assert!(descriptor.network_admission_allowed());
             // Neither the bytes nor an unrelated parser acquire the in-memory permit.
             assert_eq!(descriptor.bytes(), bytes);
-            assert!(!crate::NetworkDescriptor::parse_nam(
-                &bytes,
-                descriptor.nam_genesis(),
-                descriptor.nam_artifacts(),
-                crate::descriptor_digest(&bytes)
-            )
-            .unwrap()
-            .network_admission_allowed());
+            assert!(
+                !crate::NetworkDescriptor::parse_nam(
+                    &bytes,
+                    descriptor.nam_genesis(),
+                    descriptor.nam_artifacts(),
+                    crate::descriptor_digest(&bytes)
+                )
+                .unwrap()
+                .network_admission_allowed()
+            );
             assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
         }
     }

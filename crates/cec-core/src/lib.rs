@@ -4,6 +4,7 @@ pub mod block_context;
 pub mod certificate;
 mod certificate_cache;
 pub mod cj;
+pub mod handover;
 #[cfg(target_os = "linux")]
 pub mod local_socket;
 pub mod pndr_arrangement;

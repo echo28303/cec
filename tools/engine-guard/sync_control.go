@@ -43,6 +43,7 @@ type nativeSyncControl struct {
 	chainID       string
 	validatorHash []byte
 	i5Key         []byte
+	p3Keys        map[string]bool
 	parameters    types.ConsensusParams
 	hasPeers      bool
 	snapshot      func() syncNativeSnapshot
@@ -86,7 +87,14 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 	if err != nil || retained != expected {
 		return nil, errors.New("native sync frozen context refused")
 	}
-	i5Key, err := dposI5SyncKey(genesis, expected, id, possession, result)
+	p3Keys, err := dposP3SyncKeys(genesis, expected, id, possession, result)
+	if err != nil {
+		return nil, err
+	}
+	var i5Key []byte
+	if p3Keys == nil {
+		i5Key, err = dposI5SyncKey(genesis, expected, id, possession, result)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +117,7 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 	control := &nativeSyncControl{
 		context:  syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: id.NodeID},
 		ownerUID: uint32(os.Geteuid()), nonce: hex.EncodeToString(nonce[:]), chainID: genesis.ChainID,
-		validatorHash: types.NewValidatorSet(validators).Hash(), i5Key: i5Key, parameters: *genesis.ConsensusParams,
+		validatorHash: types.NewValidatorSet(validators).Hash(), i5Key: i5Key, p3Keys: p3Keys, parameters: *genesis.ConsensusParams,
 		hasPeers: strings.TrimSpace(configuration.P2P.PersistentPeers) != "", now: time.Now, tickets: make(chan *syncRestartTicket, 1),
 	}
 	control.snapshot = func() syncNativeSnapshot {
@@ -212,7 +220,9 @@ func (c *nativeSyncControl) validI5Set(set *types.ValidatorSet) bool {
 
 func (c *nativeSyncControl) validState(state sm.State) bool {
 	validAuthority := false
-	if len(c.i5Key) != 0 {
+	if c.p3Keys != nil {
+		validAuthority = c.validP3Set(state.Validators) && c.validP3Set(state.NextValidators) && (state.LastBlockHeight == 0 || c.validP3Set(state.LastValidators))
+	} else if len(c.i5Key) != 0 {
 		validAuthority = c.validI5Set(state.Validators) && c.validI5Set(state.NextValidators)
 	} else if state.Validators != nil && state.NextValidators != nil {
 		validAuthority = bytes.Equal(state.Validators.Hash(), c.validatorHash) && bytes.Equal(state.NextValidators.Hash(), c.validatorHash)
@@ -278,7 +288,7 @@ func (c *nativeSyncControl) verifyHint(state sm.State, raw []byte, deadline time
 	}
 	if hint.Version != state.Version.Consensus || !hint.LastBlockID.Equals(state.LastBlockID) ||
 		!bytes.Equal(hint.AppHash, state.AppHash) || !bytes.Equal(hint.LastResultsHash, state.LastResultsHash) ||
-		!bytes.Equal(hint.ValidatorsHash, c.validatorHash) || !bytes.Equal(hint.NextValidatorsHash, c.validatorHash) ||
+		!bytes.Equal(hint.ValidatorsHash, state.Validators.Hash()) || !bytes.Equal(hint.NextValidatorsHash, state.NextValidators.Hash()) ||
 		!bytes.Equal(hint.ConsensusHash, state.ConsensusParams.Hash()) {
 		return false
 	}

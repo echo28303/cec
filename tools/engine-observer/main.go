@@ -671,6 +671,7 @@ func inspectFinalizedBlock(genesisFile, sha, rpc, expectedHash string, height, s
 	var authority struct {
 		Current []uint64 `json:"current_powers"`
 		Next    []uint64 `json:"next_powers"`
+		Last    []uint64 `json:"last_commit_powers"`
 		AppHash string   `json:"app_hash_hex"`
 	}
 	bounded := io.LimitReader(input, maxPrefixBytes+1)
@@ -691,23 +692,46 @@ func inspectFinalizedBlock(genesisFile, sha, rpc, expectedHash string, height, s
 	if err != nil {
 		return err
 	}
+	var last *types.ValidatorSet
+	if height == 1 {
+		if len(authority.Last) != 0 {
+			return errors.New("initial block has no last-commit authority")
+		}
+	} else {
+		last, err = setForPowers(genesis, authority.Last)
+		if err != nil {
+			return err
+		}
+	}
+	appHash, err := hex.DecodeString(authority.AppHash)
+	if err != nil || len(appHash) != 32 {
+		return errors.New("invalid previous application hash")
+	}
 	endpoint.Path = "/block"
 	endpoint.RawQuery = "height=" + strconv.FormatInt(height, 10)
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return errors.New("RPC redirect refused") }}
-	response, err := client.Get(endpoint.String())
+	fetch := func(at int64) (*rpctypes.ResultBlock, error) {
+		endpoint.RawQuery = "height=" + strconv.FormatInt(at, 10)
+		response, err := client.Get(endpoint.String())
+		if err != nil {
+			return nil, err
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK || response.ContentLength > maxFileBytes {
+			return nil, errors.New("invalid bounded native block response")
+		}
+		body, err := io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
+		if err != nil || int64(len(body)) > maxFileBytes {
+			return nil, errors.New("native block response exceeds bound")
+		}
+		var result rpctypes.ResultBlock
+		if err = decodeResult(body, &result); err != nil {
+			return nil, err
+		}
+		return &result, nil
+	}
+	result, err := fetch(height)
 	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.ContentLength > maxFileBytes {
-		return errors.New("invalid bounded native block response")
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
-	if err != nil || int64(len(body)) > maxFileBytes {
-		return errors.New("native block response exceeds bound")
-	}
-	var result rpctypes.ResultBlock
-	if err = decodeResult(body, &result); err != nil {
 		return err
 	}
 	block := result.Block
@@ -722,8 +746,38 @@ func inspectFinalizedBlock(genesisFile, sha, rpc, expectedHash string, height, s
 		return err
 	}
 	id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
-	if block.Height != height || hex.EncodeToString(block.AppHash) != authority.AppHash || block.ChainID != genesis.ChainID || block.Time.Unix() != seconds || block.Time.Nanosecond() != nanos || hex.EncodeToString(block.Hash()) != expectedHash || !id.Equals(result.BlockID) || !bytes.Equal(block.ValidatorsHash, current.Hash()) || !bytes.Equal(block.NextValidatorsHash, next.Hash()) || !bytes.Equal(block.ConsensusHash, genesis.ConsensusParams.Hash()) || block.Version.Block != version.BlockProtocol || block.Version.App != genesis.ConsensusParams.Version.App || int64(block.Size()) > genesis.ConsensusParams.Block.MaxBytes || block.Evidence.ByteSize() > genesis.ConsensusParams.Evidence.MaxBytes {
+	if block.Height != height || !bytes.Equal(block.AppHash, appHash) || !current.HasAddress(block.ProposerAddress) || block.ChainID != genesis.ChainID || block.Time.Unix() != seconds || block.Time.Nanosecond() != nanos || hex.EncodeToString(block.Hash()) != expectedHash || !id.Equals(result.BlockID) || !bytes.Equal(block.ValidatorsHash, current.Hash()) || !bytes.Equal(block.NextValidatorsHash, next.Hash()) || !bytes.Equal(block.ConsensusHash, genesis.ConsensusParams.Hash()) || block.Version.Block != version.BlockProtocol || block.Version.App != genesis.ConsensusParams.Version.App || int64(block.Size()) > genesis.ConsensusParams.Block.MaxBytes || block.Evidence.ByteSize() > genesis.ConsensusParams.Evidence.MaxBytes {
 		return errors.New("finalized native block context mismatch")
+	}
+	// The engine's current set and previous commit set diverge at activation.
+	// Verify the actual prior signatures using their historical powers, never
+	// the current or next vector merely because it has the same keys.
+	if height == 1 {
+		if len(block.LastCommit.Signatures) != 0 || !block.LastBlockID.IsZero() || !block.Time.Equal(genesis.GenesisTime) {
+			return errors.New("invalid initial native commit/time")
+		}
+	} else {
+		previous, err := fetch(height - 1)
+		if err != nil || previous.Block == nil {
+			return errors.New("missing previous native block")
+		}
+		prior := previous.Block
+		if prior.ValidateBasic() != nil || prior.Height != height-1 || prior.ChainID != genesis.ChainID ||
+			!bytes.Equal(prior.Hash(), block.LastBlockID.Hash) || !previous.BlockID.Equals(block.LastBlockID) ||
+			!bytes.Equal(prior.ValidatorsHash, last.Hash()) {
+			return errors.New("previous native authority mismatch")
+		}
+		priorParts, err := prior.MakePartSet(types.BlockPartSizeBytes)
+		if err != nil || !priorParts.Header().Equals(block.LastBlockID.PartSetHeader) {
+			return errors.New("previous native part-set mismatch")
+		}
+		if err := last.VerifyCommit(genesis.ChainID, block.LastBlockID, height-1, block.LastCommit); err != nil {
+			return fmt.Errorf("finalized previous commit: %w", err)
+		}
+		median, err := state.MedianTime(block.LastCommit, last)
+		if err != nil || !block.Time.Equal(median) {
+			return errors.New("invalid finalized median timestamp")
+		}
 	}
 	evidence, err := evidenceFor(block)
 	if err != nil {

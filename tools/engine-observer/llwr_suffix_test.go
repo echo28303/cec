@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -58,7 +59,7 @@ func TestLLWRSuffixPreservesFullNativePrefix(t *testing.T) {
 	if err := runFrom(genesis, sha, directory, 2, &first, &suffix); err != nil {
 		t.Fatal(err)
 	}
-	if got := llwrSuffixPrefix(t, suffix.Bytes(), 2); got != wanted {
+	if got := llwrSuffixPrefix(t, suffix.Bytes(), 2); !reflect.DeepEqual(got, wanted) {
 		t.Fatal("full/suffix native continuation differs")
 	}
 }

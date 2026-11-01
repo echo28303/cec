@@ -363,9 +363,11 @@ pub(crate) fn accept_authority(
 
 /// Stable, nonzero native operation IDs. Values follow the original Request
 /// variant order and must not be renumbered when new operations are added.
-pub(crate) fn operation(request: &Request) -> (RouteRole, u16) {
+pub(crate) fn operation(request: &Request) -> cec_api::Result<(RouteRole, u16)> {
     use RouteRole::{PublicHistory as H, Submission as S};
-    match request {
+    Ok(match request {
+        // Owner-private native control is never a wallet network operation.
+        Request::DposP5Control { .. } => return Err(Code::LocalAuthRequired),
         Request::GetSwapCapabilities => (H, 1),
         Request::SubmitSwapSeal { .. } => (S, 2),
         Request::FundSwap { .. } => (S, 3),
@@ -387,7 +389,7 @@ pub(crate) fn operation(request: &Request) -> (RouteRole, u16) {
         Request::GetHealth => (H, 19),
         Request::GetMetrics => (H, 20),
         Request::GetNativeValidators { .. } => (H, 21),
-    }
+    })
 }
 
 impl CheckedSelection {
@@ -403,7 +405,7 @@ impl CheckedSelection {
         if matches!(request, Request::GetNativeValidators { .. }) {
             return Err(Code::LocalAuthRequired);
         }
-        let (role, id) = operation(request);
+        let (role, id) = operation(request)?;
         let (key, alias) = match role {
             RouteRole::Submission => (&self.submission_key, self.submission_alias.as_str()),
             RouteRole::PublicHistory => (&self.history_key, self.history_alias.as_str()),
@@ -755,33 +757,43 @@ mod tests {
     #[test]
     fn native_operation_ids_and_roles_are_exact() {
         assert_eq!(
+            operation(&Request::DposP5Control {
+                action: cec_api::dpos_p5::Action::Status {},
+            }),
+            Err(Code::LocalAuthRequired)
+        );
+        assert_eq!(
             operation(&Request::SubmitPayment {
                 payment_b64: "AA==".into()
-            }),
+            })
+            .unwrap(),
             (RouteRole::Submission, 9)
         );
         assert_eq!(
             operation(&Request::GetPaymentStatus {
                 tx_id_hex: "00".repeat(32)
-            }),
+            })
+            .unwrap(),
             (RouteRole::Submission, 15)
         );
         assert_eq!(
             operation(&Request::GetArtifact {
                 tx_id_hex: "00".repeat(32),
                 kind: cec_api::ArtifactKind::Receipt
-            }),
+            })
+            .unwrap(),
             (RouteRole::Submission, 16)
         );
         assert_eq!(
-            operation(&Request::GetCheckpoint { height: 1 }),
+            operation(&Request::GetCheckpoint { height: 1 }).unwrap(),
             (RouteRole::PublicHistory, 17)
         );
         assert_eq!(
             operation(&Request::StreamCheckpoints {
                 from_height: 1,
                 limit: 1
-            }),
+            })
+            .unwrap(),
             (RouteRole::PublicHistory, 18)
         );
     }

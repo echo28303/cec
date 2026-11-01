@@ -226,6 +226,132 @@ impl ApplicationGenesis {
         check_control(&cancel, deadline)?;
         Ok(genesis)
     }
+    /// A separate, descriptor-bound local permit selects P3 reward-only admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p3_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p3_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p3_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+        )?;
+        check_control(&cancel, deadline)?;
+        if genesis.ledger.staking().is_none() {
+            return Err(BootstrapError::Contract);
+        }
+        genesis
+            .ledger
+            .authorize_dpos_p3_local(authorization, expected_engine_sha256)?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+    /// A separate, descriptor-bound local permit selects P5 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p5_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p5_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p5_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+        )?;
+        check_control(&cancel, deadline)?;
+        if genesis.ledger.staking().is_none() {
+            return Err(BootstrapError::Contract);
+        }
+        genesis
+            .ledger
+            .authorize_dpos_p5_local(authorization, expected_engine_sha256)?;
+        // NativeExecutable has already pinned the actual open observer against
+        // this immutable build lock; bind that same identity to the P5 permit.
+        let observer_lock: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../artifacts/abci-observer-lock.json"))
+                .map_err(|_| BootstrapError::Contract)?;
+        let permit = genesis
+            .ledger
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or(BootstrapError::Contract)?
+            .manifest();
+        if permit["native_artifacts"]["observer_sha256_hex"] != observer_lock["binary_sha256"] {
+            return Err(BootstrapError::Contract);
+        }
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
     /// Retained caller boundary until the S06-S09 runtime port. Predecessor
     /// initialization is unsupported; local authorization cannot enable it.
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -493,11 +619,28 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         if let Some(staking) = ledger.staking() {
-            let power = staking
+            let profile = staking.config().local_profile;
+            let fixed_four = profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
+                || profile == cec_core::pndr_s28_capacity::DposP5Local::identity();
+            if !fixed_four && profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
+                return Err(BootstrapError::Contract);
+            }
+            let powers = staking
                 .authority_at(1)
                 .map_err(|_| BootstrapError::Contract)?;
-            if validators.len() != 1
-                || validators.get(&power.consensus).copied() != i64::try_from(power.power).ok()
+            // Economic vectors use pool order; native vectors use consensus
+            // keys. Authenticate every association before comparing powers.
+            if (!fixed_four && powers.len() != 1)
+                || powers.len() != validators.len()
+                || powers
+                    .iter()
+                    .map(|p| p.consensus)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != powers.len()
+                || powers.iter().any(|power| {
+                    validators.get(&power.consensus).copied() != i64::try_from(power.power).ok()
+                })
             {
                 return Err(BootstrapError::Contract);
             }
@@ -689,6 +832,40 @@ impl EngineAppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_validator_parser_checks_every_key_power_and_exact_total_limit() {
+        use tendermint_proto::v0_38::{abci::ValidatorUpdate, crypto::PublicKey};
+        let mut request = RequestInitChain {
+            validators: (1..=4)
+                .map(|key| ValidatorUpdate {
+                    pub_key: Some(PublicKey {
+                        sum: Some(Sum::Ed25519(vec![key; 32])),
+                    }),
+                    power: i64::from(5 - key) * 10,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let expected = native_validators(&request).unwrap();
+        assert_eq!(expected.len(), 4);
+        request.validators.reverse();
+        assert_eq!(native_validators(&request).unwrap(), expected);
+        let original = request.clone();
+        request.validators[2].power = 0;
+        assert!(native_validators(&request).is_err());
+        request = original.clone();
+        request.validators[2].pub_key = request.validators[1].pub_key.clone();
+        assert!(native_validators(&request).is_err());
+        request = original;
+        for validator in &mut request.validators {
+            validator.power = 1;
+        }
+        request.validators[2].power = i64::MAX / 8 - 3;
+        assert!(native_validators(&request).is_ok());
+        request.validators[2].power += 1;
+        assert!(native_validators(&request).is_err());
+    }
 
     fn missing_profile() -> ProfileArtifacts<'static> {
         ProfileArtifacts {

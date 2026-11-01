@@ -1,0 +1,405 @@
+//! One pool's finite commission. Sources and activation stay with the common evaluator.
+use super::*;
+use cec_nam::{dpos::Exposure, genesis_partition::COMMISSION_SCALE};
+
+/// Separate core-only rules identity. Native I5 enrollment still requires its own identity.
+pub fn commission_core_profile() -> Id {
+    static PROFILE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| {
+        digest(
+            b"CEC/DPoS/S05-P2/core-only/v1",
+            &[
+                &cec_nam::dpos::Artifacts::profile(),
+                include_bytes!("rewards.rs"),
+                include_bytes!("mod.rs"),
+                include_bytes!("registry.rs"),
+                include_bytes!("scheduler.rs"),
+                include_bytes!("accountant.rs"),
+                include_bytes!("codec.rs"),
+            ],
+        )
+    })
+}
+/// The handover contract changes financial signing and durable transfer bytes.
+/// Its context is disjoint from reward-only native P3 and the earlier P2 core.
+pub fn financial_handover_core_profile() -> Id {
+    static PROFILE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| {
+        digest(
+            b"CEC/DPoS/S05-P4/core-only/v1",
+            &[
+                &commission_core_profile(),
+                include_bytes!("../../../cec-core/src/handover.rs"),
+                include_bytes!("../../../cec-core/src/protocol.rs"),
+                include_bytes!("../../../cec-core/src/protocol_handover.rs"),
+                include_bytes!("../../../cec-core/src/certificate.rs"),
+            ],
+        )
+    })
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommissionKind {
+    Shares,
+    Reserve,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommissionCredit {
+    pub identity: Id,
+    pub kind: CommissionKind,
+    pub from_height: u64,
+    pub through_height: u64,
+    /// Actual reducer block boundary; phase is given by `after_reward`.
+    pub applied_height: u64,
+    pub after_reward: bool,
+    pub metadata: Metadata,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Commission {
+    pub minted: Units,
+    pub reserve: Units,
+    pub claimed_units: Units,
+    pub claimed_reserve: Units,
+    pub rate_carry: u32,
+    pub credits: BTreeMap<Id, CommissionCredit>,
+}
+impl Default for Commission {
+    fn default() -> Self {
+        Self {
+            minted: Units::ZERO,
+            reserve: Units::ZERO,
+            claimed_units: Units::ZERO,
+            claimed_reserve: Units::ZERO,
+            rate_carry: 0,
+            credits: BTreeMap::new(),
+        }
+    }
+}
+/// Pure bounded arithmetic used by execution and canonical validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Accrual {
+    pub pool: Pool,
+    pub commission: Units,
+    pub minted: Units,
+    pub cost: Units,
+    pub reserve: Units,
+    pub rate_carry: u32,
+}
+pub(super) fn accrue(
+    pool: Pool,
+    reserve: Units,
+    gross: Units,
+    rate: u32,
+    carry: u32,
+) -> Result<Accrual> {
+    if pool.supply == Units::ZERO
+        || pool.backing < pool.supply
+        || rate > COMMISSION_SCALE
+        || carry >= COMMISSION_SCALE
+    {
+        return Err(Reject::State);
+    }
+    // Admission/supply owns the funding; check its total envelope before arithmetic.
+    pool.backing.checked_add(reserve)?.checked_add(gross)?;
+    let numerator = u128::from(gross.get()) * u128::from(rate) + u128::from(carry);
+    let commission = Units::new((numerator / u128::from(COMMISSION_SCALE)) as u64)?;
+    let rate_carry = (numerator % u128::from(COMMISSION_SCALE)) as u32;
+    let net = gross.checked_sub(commission)?;
+    let post_net = Pool::new(pool.backing.checked_add(net)?, pool.supply)?;
+    let available = reserve.checked_add(commission)?;
+    let minted = Units::new(
+        (u128::from(available.get()) * u128::from(pool.supply.get())
+            / u128::from(post_net.backing.get())) as u64,
+    )?;
+    if minted == Units::ZERO {
+        return Ok(Accrual {
+            pool: post_net,
+            commission,
+            minted,
+            cost: Units::ZERO,
+            reserve: available,
+            rate_carry,
+        });
+    }
+    let (pool, entry) = post_net.deposit_units(minted, available)?;
+    Ok(Accrual {
+        pool,
+        commission,
+        minted,
+        cost: entry.cost,
+        reserve: entry.carry,
+        rate_carry,
+    })
+}
+impl State {
+    pub fn commission_rate(&self, pool: Id) -> Result<u32> {
+        Ok(self
+            .genesis
+            .partition()
+            .pools()
+            .iter()
+            .find(|p| p.registration.pool == pool)
+            .ok_or(Reject::Authorization)?
+            .registration
+            .commission)
+    }
+    pub fn financial_owner(&self, pool: Id) -> Result<FieldBytes> {
+        Ok(self
+            .genesis
+            .partition()
+            .pools()
+            .iter()
+            .find(|p| p.registration.pool == pool)
+            .ok_or(Reject::Authorization)?
+            .registration
+            .financial_owner)
+    }
+    pub fn commission_credits(&self, pool: Id) -> Result<&BTreeMap<Id, CommissionCredit>> {
+        Ok(&self.account(pool)?.commission.credits)
+    }
+    fn completed_height(&self) -> u64 {
+        self.height - u64::from(self.in_progress.is_some())
+    }
+    pub fn commission_credit(&self, pool: Id, kind: CommissionKind) -> Result<CommissionCredit> {
+        if !self.config.commission_enabled() {
+            return Err(Reject::Authorization);
+        }
+        let p = self.account(pool)?;
+        let units = match kind {
+            CommissionKind::Shares => p
+                .commission
+                .minted
+                .checked_sub(p.commission.claimed_units)?,
+            CommissionKind::Reserve => p.commission.reserve,
+        };
+        if units == Units::ZERO {
+            return Err(Reject::Authorization);
+        }
+        let through = self.completed_height();
+        let from = p
+            .commission
+            .credits
+            .values()
+            .filter(|c| c.kind == kind)
+            .map(|c| c.through_height)
+            .max()
+            .unwrap_or(self.config.initial_height - 1)
+            + 1;
+        let identity = self.credit_identity(pool, kind, from, through, units)?;
+        Ok(CommissionCredit {
+            identity,
+            kind,
+            from_height: from,
+            through_height: through,
+            applied_height: self.height + u64::from(self.in_progress.is_none()),
+            after_reward: false,
+            metadata: Metadata {
+                pool,
+                role: Role::SelfBond,
+                class: match kind {
+                    CommissionKind::Shares => Class::Active,
+                    CommissionKind::Reserve => Class::BondedReserve,
+                },
+                units,
+                effective_height: from,
+                maturity_seconds: 0,
+                reservation: [0; 32],
+                exposures: vec![Exposure::new(identity, units)],
+            },
+        })
+    }
+    fn credit_identity(
+        &self,
+        pool: Id,
+        kind: CommissionKind,
+        from: u64,
+        through: u64,
+        units: Units,
+    ) -> Result<Id> {
+        if from > through {
+            return Err(Reject::Context);
+        }
+        let mut origin = Vec::new();
+        for (h, b) in self.blocks.range(self.config.initial_height..=through) {
+            origin.extend(h.to_le_bytes());
+            if *h < through {
+                origin.extend(b.block);
+            }
+            origin.extend(b.reward_atoms.to_le_bytes());
+            origin.extend(b.fee_atoms.to_le_bytes());
+            origin.extend(b.authority);
+            origin.push(u8::from(b.allocations.contains_key(&pool)));
+            if let Some(a) = b.allocations.get(&pool) {
+                origin.extend(a.allocation_atoms.to_le_bytes());
+                for u in [
+                    a.quote_backing,
+                    a.quote_supply,
+                    a.reserve_before,
+                    a.commission,
+                    a.minted,
+                    a.cost,
+                ] {
+                    origin.extend(u.encode());
+                }
+                origin.extend(a.rate_carry.to_le_bytes());
+            } else {
+                origin.extend(0u64.to_le_bytes());
+            }
+        }
+        Ok(digest(
+            b"CEC/DPoS/commission-credit/v2",
+            &[
+                &self.binding,
+                &pool,
+                &[match kind {
+                    CommissionKind::Shares => 1,
+                    CommissionKind::Reserve => 2,
+                }],
+                &from.to_le_bytes(),
+                &through.to_le_bytes(),
+                &units.encode(),
+                &origin,
+            ],
+        ))
+    }
+    pub(super) fn pending_credit(&self, pool: Id, id: Id) -> Result<CommissionCredit> {
+        [CommissionKind::Shares, CommissionKind::Reserve]
+            .into_iter()
+            .filter_map(|kind| self.commission_credit(pool, kind).ok())
+            .find(|c| c.identity == id)
+            .ok_or(Reject::Authorization)
+    }
+    pub(super) fn commission_claim_budget(&self, pool: Id, id: Id) -> Result<u32> {
+        self.pending_credit(pool, id)?;
+        // Two reserved final adoptions (8 each). Earlier optional adoptions must
+        // leave these intact; no reward event consumes append/claim capacity.
+        Ok(
+            if self.completed_height() == self.config.initial_height + MAX_BLOCKS as u64 - 1 {
+                8
+            } else {
+                0
+            },
+        )
+    }
+    pub(super) fn materialize_credit(
+        &mut self,
+        pool: Id,
+        id: Id,
+        after_reward: bool,
+    ) -> Result<()> {
+        let mut credit = self.pending_credit(pool, id)?;
+        if after_reward {
+            credit.applied_height = self.height;
+            credit.after_reward = true;
+        }
+        let p = self.account_mut(pool)?;
+        match credit.kind {
+            CommissionKind::Shares => {
+                p.commission.claimed_units = p
+                    .commission
+                    .claimed_units
+                    .checked_add(credit.metadata.units)?
+            }
+            CommissionKind::Reserve => {
+                p.commission.reserve = p.commission.reserve.checked_sub(credit.metadata.units)?;
+                p.commission.claimed_reserve = p
+                    .commission
+                    .claimed_reserve
+                    .checked_add(credit.metadata.units)?;
+                p.held = p.held.checked_add(credit.metadata.units)?;
+            }
+        }
+        if p.commission.credits.insert(id, credit).is_some() {
+            return Err(Reject::Conflict);
+        }
+        Ok(())
+    }
+    pub(super) fn validate_commission(&self, pool: Id) -> Result<()> {
+        let p = self.account(pool)?;
+        if p.commission.rate_carry >= COMMISSION_SCALE
+            || p.commission.claimed_units > p.commission.minted
+            || p.commission.credits.len() > MAX_CLAIMS
+            || p.pool.backing < p.pool.supply
+        {
+            return Err(Reject::State);
+        }
+        let mut shares = Units::ZERO;
+        let mut reserve = Units::ZERO;
+        for (id, c) in &p.commission.credits {
+            if *id != c.identity
+                || !self.consumed.contains(id)
+                || c.metadata.units == Units::ZERO
+                || c.from_height < self.config.initial_height
+                || c.through_height > self.height
+                || c.applied_height != c.through_height + u64::from(!c.after_reward)
+                || c.applied_height > self.height
+                || self.credit_identity(
+                    pool,
+                    c.kind,
+                    c.from_height,
+                    c.through_height,
+                    c.metadata.units,
+                )? != *id
+                || c.metadata.pool != pool
+                || c.metadata.role != Role::SelfBond
+                || c.metadata.effective_height != c.from_height
+                || c.metadata.maturity_seconds != 0
+                || c.metadata.reservation != [0; 32]
+                || c.metadata.exposures != vec![Exposure::new(*id, c.metadata.units)]
+            {
+                return Err(Reject::State);
+            }
+            match c.kind {
+                CommissionKind::Shares => {
+                    if c.metadata.class != Class::Active {
+                        return Err(Reject::State);
+                    }
+                    shares = shares.checked_add(c.metadata.units)?;
+                }
+                CommissionKind::Reserve => {
+                    if c.metadata.class != Class::BondedReserve {
+                        return Err(Reject::State);
+                    }
+                    reserve = reserve.checked_add(c.metadata.units)?;
+                }
+            }
+        }
+        for kind in [CommissionKind::Shares, CommissionKind::Reserve] {
+            let mut prior = self.config.initial_height - 1;
+            let mut prior_minted = Units::ZERO;
+            let mut ordered = p
+                .commission
+                .credits
+                .values()
+                .filter(|c| c.kind == kind)
+                .collect::<Vec<_>>();
+            ordered.sort_by_key(|c| c.through_height);
+            for c in ordered {
+                if c.from_height != prior + 1 || c.through_height < c.from_height {
+                    return Err(Reject::State);
+                }
+                if kind == CommissionKind::Shares {
+                    let total = self.blocks.range(..=c.through_height).try_fold(
+                        Units::ZERO,
+                        |sum, (_, b)| {
+                            sum.checked_add(
+                                b.allocations
+                                    .get(&pool)
+                                    .map(|a| a.minted)
+                                    .unwrap_or(Units::ZERO),
+                            )
+                        },
+                    )?;
+                    if total.checked_sub(prior_minted)? != c.metadata.units {
+                        return Err(Reject::State);
+                    }
+                    prior_minted = total;
+                }
+                prior = c.through_height;
+            }
+        }
+        if shares != p.commission.claimed_units || reserve != p.commission.claimed_reserve {
+            return Err(Reject::State);
+        }
+        Ok(())
+    }
+}

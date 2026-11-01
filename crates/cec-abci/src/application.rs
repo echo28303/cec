@@ -235,6 +235,43 @@ impl CecApplication {
         engine_genesis: &Path,
         engine_rpc: &str,
     ) -> Result<Self, cec_store::StoreError> {
+        if genesis.ledger().staking().is_none_or(|staking| {
+            staking.config().local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+        }) {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
+    /// Fixed-member local P3 consensus with all client financial admission closed.
+    pub fn new_dpos_p3(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_reward_only() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
+    /// Fixed-four local native money with separately bound financial authority.
+    pub fn new_dpos_p5(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_native_financial() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
+    fn new_dpos_native(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
         let rpc = engine_rpc
             .strip_prefix("http://")
             .ok_or(cec_store::StoreError::Configuration)?;
@@ -267,8 +304,16 @@ impl CecApplication {
         genesis: Arc<ApplicationGenesis>,
         native_source: Option<Arc<FinalizedNativeSource>>,
     ) -> Result<Self, cec_store::StoreError> {
-        if genesis.ledger().staking().is_some() && native_source.is_none() {
-            return Err(cec_store::StoreError::Configuration);
+        if let Some(staking) = genesis.ledger().staking() {
+            // Each supported local profile retains its own authorization.
+            let profile = staking.config().local_profile;
+            if (profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+                && profile != cec_core::pndr_s28_capacity::DposP3Local::identity()
+                && profile != cec_core::pndr_s28_capacity::DposP5Local::identity())
+                || native_source.is_none()
+            {
+                return Err(cec_store::StoreError::Configuration);
+            }
         }
         // The explicit evaluation genesis factory authorizes offline replay,
         // never a live ABCI application. Refuse before consulting its writer or
@@ -370,6 +415,12 @@ impl Application for CecApplication {
                 0
             });
         let snapshot = self.snapshot();
+        if snapshot.descriptor().dpos_reward_only() {
+            return ResponseCheckTx {
+                code: 1,
+                ..Default::default()
+            };
+        }
         crate::callback_metrics::state_recheck();
         // Mempool admission uses the last authenticated committed timestamp.
         // Proposal/finalize independently re-evaluate at their own exact time.
@@ -408,7 +459,11 @@ impl Application for CecApplication {
         crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();
         let crypto = self.crypto.clone();
-        let mut offered = request.txs;
+        let mut offered = if snapshot.descriptor().dpos_reward_only() {
+            Vec::new()
+        } else {
+            request.txs
+        };
         if snapshot.descriptor().swaps_enabled() {
             // Reserve the finite verification window for completion-shaped
             // entries first; the common evaluator still authenticates each.
@@ -564,6 +619,11 @@ impl Application for CecApplication {
     fn process_proposal(&self, request: RequestProcessProposal) -> ResponseProcessProposal {
         let _span = crate::callback_metrics::Span::new(3);
         let snapshot = self.snapshot();
+        if snapshot.descriptor().dpos_reward_only() && !request.txs.is_empty() {
+            return ResponseProcessProposal {
+                status: response_process_proposal::ProposalStatus::Reject as i32,
+            };
+        }
         let valid = match u64::try_from(request.height) {
             Ok(height) => {
                 let Ok(engine_hash) = Id::try_from(request.hash.as_ref()) else {
@@ -626,6 +686,9 @@ impl Application for CecApplication {
         let _span = crate::callback_metrics::Span::new(4);
         let height = require(u64::try_from(request.height));
         let snapshot = self.snapshot();
+        if snapshot.descriptor().dpos_reward_only() && !request.txs.is_empty() {
+            require::<()>(Err("DPOS_P3_CLIENT_ADMISSION_CLOSED"));
+        }
         let block_hash: Id = require(
             request
                 .hash
@@ -704,7 +767,9 @@ impl Application for CecApplication {
         ) = Some((record.height, record.input_hash));
         let validator_updates = record
             .validator_update
+            .clone()
             .into_iter()
+            .flatten()
             .map(|update| ValidatorUpdate {
                 pub_key: Some(tendermint_proto::v0_38::crypto::PublicKey {
                     sum: Some(tendermint_proto::v0_38::crypto::public_key::Sum::Ed25519(

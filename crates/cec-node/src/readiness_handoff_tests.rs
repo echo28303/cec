@@ -358,6 +358,7 @@ async fn networks(
             database: configs[i].database.clone(),
             minimum_free_disk_bytes: 1,
             anchor_sync: crate::anchor_sync::Shared::new()?,
+            p5_stage: std::sync::Mutex::new(None),
         }));
     }
     let mut jobs = Vec::new();

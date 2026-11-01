@@ -1,6 +1,8 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
 //! No network, database, clock, local reservations, worker cache or peer fetch.
 pub mod descriptor;
+/// Canonical registry bound for callers reserving durable checkpoint capacity.
+pub const MAX_REGISTRY_STATE_BYTES: usize = cec_nam::registry::MAX_STATE_BYTES;
 pub mod genesis_import_observation;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;
@@ -30,7 +32,12 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
     payment.nam_candidate().and_then(|c| match c.body.kind {
         Kind::DposClaim { ref statement } => cec_nam::dpos::Statement::decode(statement)
             .ok()
-            .filter(|s| s.action == cec_nam::dpos::Action::Adopt)
+            .filter(|s| {
+                matches!(
+                    s.action,
+                    cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::AdoptCommission
+                )
+            })
             .map(|s| AuthorityClaim::Entitlement {
                 identity: s.entitlement,
             }),
@@ -237,21 +244,24 @@ pub(crate) fn cec_roster(
     let snapshot = staking
         .authority_snapshot(height)
         .map_err(LedgerError::Staking)?;
-    let mut matched = false;
+    let mut matched = std::collections::BTreeSet::new();
     let keys = descriptor
         .members()
         .iter()
         .map(|member| {
-            let power = if member.comet_public_key == snapshot.power.consensus {
-                matched = true;
-                snapshot.power.power
-            } else {
-                0
-            };
+            let power = snapshot
+                .powers
+                .iter()
+                .find(|p| p.consensus == member.comet_public_key)
+                .map(|p| {
+                    matched.insert(p.pool);
+                    p.power
+                })
+                .unwrap_or(0);
             (member.cec_public_key, power)
         })
         .collect::<Vec<_>>();
-    if !matched {
+    if matched.len() != snapshot.powers.len() {
         return Err(LedgerError::Descriptor);
     }
     Ok(cec_core::certificate::Roster::from_weighted_keys(
@@ -692,7 +702,7 @@ pub struct PreparedCheckpoint {
     delta: Arc<CheckpointDelta>,
     next: State,
     native_authenticated: bool,
-    validator_update: Option<staking::Power>,
+    validator_update: Option<Vec<staking::Power>>,
 }
 impl PreparedCheckpoint {
     pub fn staking(&self) -> Option<&staking::State> {
@@ -713,8 +723,8 @@ impl PreparedCheckpoint {
             .transpose()
     }
 
-    pub fn validator_update(&self) -> Option<staking::Power> {
-        self.validator_update
+    pub fn validator_update(&self) -> Option<Vec<staking::Power>> {
+        self.validator_update.clone()
     }
 
     pub fn block_context(&self) -> BlockContext {
@@ -999,6 +1009,9 @@ impl Ledger {
     }
     /// Verify exact public bytes against this committed snapshot, without effects.
     pub fn verify_payment(&self, crypto: &NativeCrypto, bytes: &[u8]) -> Result<VerifiedPayment> {
+        self.descriptor.check_payment_kind(
+            &cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?,
+        )?;
         if let Some(p) = self
             .state
             .payments
@@ -1020,6 +1033,9 @@ impl Ledger {
         crypto: &NativeCrypto,
         bytes: &[u8],
     ) -> Result<VerifiedPayment> {
+        self.descriptor.check_payment_kind(
+            &cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?,
+        )?;
         if let Some(p) = self
             .state
             .payments

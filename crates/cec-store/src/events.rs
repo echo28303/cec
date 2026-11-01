@@ -4,7 +4,12 @@ use crate::{
     StoreError,
     codec::{self, MAX_RECORD_BYTES},
 };
-use cec_core::{Id, block_context::ConsensusTime, wire::Reader};
+use cec_core::{
+    Id,
+    block_context::ConsensusTime,
+    certificate::AuthorityTag,
+    wire::{Phase, Reader},
+};
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     Initialize(Vec<u8>),
@@ -20,6 +25,21 @@ pub(crate) enum Event {
     ReportIntent(Vec<u8>),
     ReportSigned(Vec<u8>),
     ResourceRefusal(Id),
+    FinancialSeal(Vec<u8>),
+    FinancialReport(Vec<u8>),
+    FinancialInstall(Vec<u8>),
+    FinancialAck(Vec<u8>),
+    FinancialRelease(Vec<u8>),
+    Continue {
+        authority: AuthorityTag,
+        phase: Phase,
+        payment: Vec<u8>,
+        rc: Vec<u8>,
+    },
+    ContinuationSigned {
+        authority: AuthorityTag,
+        vote: Vec<u8>,
+    },
     Stage {
         height: u64,
         time: Option<ConsensusTime>,
@@ -31,7 +51,7 @@ pub(crate) enum Event {
         tree_size: u64,
         engine_block_hash: Id,
         native_input: Option<cec_ledger::NativeBlockInput>,
-        validator_update: Option<cec_ledger::staking::Power>,
+        validator_update: Option<Vec<cec_ledger::staking::Power>>,
         entries: Vec<Vec<u8>>,
     },
     Activate {
@@ -80,6 +100,38 @@ impl Event {
                 });
                 codec::bytes(&mut b, raw)?;
             }
+            Self::FinancialSeal(raw)
+            | Self::FinancialReport(raw)
+            | Self::FinancialInstall(raw)
+            | Self::FinancialAck(raw)
+            | Self::FinancialRelease(raw) => {
+                b.push(match self {
+                    Self::FinancialSeal(_) => 16,
+                    Self::FinancialReport(_) => 17,
+                    Self::FinancialInstall(_) => 18,
+                    Self::FinancialAck(_) => 19,
+                    Self::FinancialRelease(_) => 20,
+                    _ => unreachable!(),
+                });
+                codec::bytes(&mut b, raw)?;
+            }
+            Self::Continue {
+                authority,
+                phase,
+                payment,
+                rc,
+            } => {
+                b.push(21);
+                b.extend(authority.encode());
+                b.push(*phase as u8);
+                codec::bytes(&mut b, payment)?;
+                codec::bytes(&mut b, rc)?;
+            }
+            Self::ContinuationSigned { authority, vote } => {
+                b.push(22);
+                b.extend(authority.encode());
+                codec::bytes(&mut b, vote)?;
+            }
             Self::ResourceRefusal(id) => {
                 b.push(12);
                 b.extend(id);
@@ -108,7 +160,7 @@ impl Event {
                     return Err(StoreError::Integrity);
                 }
                 b.push(if native_input.is_some() {
-                    14
+                    15
                 } else if time.is_some() {
                     13
                 } else {
@@ -130,10 +182,14 @@ impl Event {
                 if let Some(input) = native_input {
                     codec::bytes(&mut b, &input.encode()?)?;
                     b.push(u8::from(validator_update.is_some()));
-                    if let Some(update) = validator_update {
-                        b.extend(update.pool);
-                        b.extend(update.consensus);
-                        b.extend(update.power.to_le_bytes());
+                    if let Some(updates) = validator_update {
+                        validate_updates(updates)?;
+                        b.push(u8::try_from(updates.len()).map_err(|_| StoreError::Limit)?);
+                        for update in updates {
+                            b.extend(update.pool);
+                            b.extend(update.consensus);
+                            b.extend(update.power.to_le_bytes());
+                        }
                     }
                 }
                 b.extend(
@@ -177,9 +233,9 @@ impl Event {
             3 => Self::Receipt(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             4 => Self::Signed(r.bytes(cec_core::certificate::Vote::SIZE)?.to_vec()),
             5 => Self::Delivered(r.u64()?),
-            6 | 13 | 14 => {
+            6 | 13 | 15 => {
                 let height = r.u64()?;
-                let time = if matches!(tag, 13 | 14) {
+                let time = if matches!(tag, 13 | 15) {
                     Some(
                         ConsensusTime {
                             seconds: i64::from_le_bytes(r.fixed()?),
@@ -197,29 +253,31 @@ impl Event {
                 let history = r.fixed()?;
                 let tree_size = r.u64()?;
                 let engine_block_hash = r.fixed()?;
-                let native_input = if tag == 14 {
+                let native_input = if tag == 15 {
                     Some(cec_ledger::NativeBlockInput::decode(
                         r.bytes(MAX_RECORD_BYTES)?,
                     )?)
                 } else {
                     None
                 };
-                let validator_update = if tag == 14 {
+                let validator_update = if tag == 15 {
                     match r.u8()? {
                         0 => None,
                         1 => {
-                            let update = cec_ledger::staking::Power {
-                                pool: r.fixed()?,
-                                consensus: r.fixed()?,
-                                power: r.u64()?,
-                            };
-                            if update.pool == [0; 32]
-                                || update.consensus == [0; 32]
-                                || update.power == 0
-                            {
-                                return Err(StoreError::Integrity);
+                            let count = usize::from(r.u8()?);
+                            if !(1..=32).contains(&count) {
+                                return Err(StoreError::Limit);
                             }
-                            Some(update)
+                            let mut updates = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                updates.push(cec_ledger::staking::Power {
+                                    pool: r.fixed()?,
+                                    consensus: r.fixed()?,
+                                    power: r.u64()?,
+                                });
+                            }
+                            validate_updates(&updates)?;
+                            Some(updates)
                         }
                         _ => return Err(StoreError::Integrity),
                     }
@@ -261,6 +319,21 @@ impl Event {
             10 => Self::ReportIntent(r.bytes(cec_core::recovery_v2::MAX_REPORT_BYTES)?.to_vec()),
             11 => Self::ReportSigned(r.bytes(cec_core::recovery_v2::MAX_REPORT_BYTES)?.to_vec()),
             12 => Self::ResourceRefusal(r.fixed()?),
+            16 => Self::FinancialSeal(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            17 => Self::FinancialReport(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            18 => Self::FinancialInstall(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            19 => Self::FinancialAck(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            20 => Self::FinancialRelease(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            21 => Self::Continue {
+                authority: AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?,
+                phase: Phase::try_from(r.u8()?)?,
+                payment: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+                rc: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+            },
+            22 => Self::ContinuationSigned {
+                authority: AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?,
+                vote: r.bytes(cec_core::certificate::Vote::SIZE)?.to_vec(),
+            },
             _ => return Err(StoreError::Integrity),
         };
         r.finish()?;
@@ -351,11 +424,37 @@ mod consensus_time_tests {
         } = &mut event
         {
             *native_input = Some(input);
-            *validator_update = Some(update);
+            *validator_update = Some(vec![update]);
         }
         let encoded = event.encode().unwrap();
-        assert_eq!(&encoded[..2], &[1, 14]);
+        assert_eq!(&encoded[..2], &[1, 15]);
         assert!(Event::decode(&encoded).unwrap() == event);
+        let mut old = encoded.clone();
+        old[1] = 14;
+        assert!(Event::decode(&old).is_err());
+        if let Event::Stage {
+            validator_update, ..
+        } = &mut event
+        {
+            let second = cec_ledger::staking::Power {
+                pool: [10; 32],
+                consensus: [11; 32],
+                power: 17,
+            };
+            *validator_update = Some(vec![update, second]);
+            let mut bad = vec![update, second];
+            bad[1].consensus = update.consensus;
+            assert!(validate_updates(&bad).is_err());
+            bad = vec![second, update];
+            assert!(validate_updates(&bad).is_err());
+            bad = vec![cec_ledger::staking::Power {
+                power: u64::MAX,
+                ..update
+            }];
+            assert!(validate_updates(&bad).is_err());
+        }
+        let vector = event.encode().unwrap();
+        assert!(Event::decode(&vector).unwrap() == event);
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(Event::decode(&trailing).is_err());
@@ -376,4 +475,29 @@ mod consensus_time_tests {
         }
         assert!(event.encode().is_err());
     }
+}
+
+// Full effective rosters use stable pool order. Native removal entries are not
+// admitted by this core format; the native I5 adapters refuse the P2 profile.
+fn validate_updates(updates: &[cec_ledger::staking::Power]) -> Result<(), StoreError> {
+    if !(1..=32).contains(&updates.len()) {
+        return Err(StoreError::Limit);
+    }
+    let mut consensus = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    for (index, update) in updates.iter().enumerate() {
+        if update.pool == [0; 32]
+            || update.consensus == [0; 32]
+            || update.power == 0
+            || (index > 0 && updates[index - 1].pool >= update.pool)
+            || !consensus.insert(update.consensus)
+        {
+            return Err(StoreError::Integrity);
+        }
+        total = total.checked_add(update.power).ok_or(StoreError::Limit)?;
+        if total > i64::MAX as u64 / 8 {
+            return Err(StoreError::Limit);
+        }
+    }
+    Ok(())
 }

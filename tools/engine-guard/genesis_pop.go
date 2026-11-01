@@ -13,6 +13,7 @@ import (
 	"flag"
 	"math/big"
 	"os"
+	"strconv"
 )
 
 type genesisRegistration struct {
@@ -53,6 +54,12 @@ func decodeGenesisPop(raw []byte) (genesisPopRequest, error) {
 		return request, errors.New("genesis possession registration fields")
 	}
 	for _, name := range []string{"initial_commission", "commission", "maximum_commission", "sequence"} {
+		var value uint32
+		if json.Unmarshal(registration[name], &value) != nil || string(registration[name]) != strconv.FormatUint(uint64(value), 10) {
+			return request, errors.New("genesis possession canonical integer field")
+		}
+	}
+	for _, name := range []string{"sequence"} {
 		if !bytes.Equal(bytes.TrimSpace(registration[name]), []byte("0")) {
 			return request, errors.New("genesis possession exact zero field")
 		}
@@ -81,13 +88,31 @@ func namGenesisDigest(domain string, parts ...[]byte) []byte {
 	}
 	return h.Sum(nil)
 }
+func genesisPopResultSchema(requestSchema string) string {
+	if requestSchema == "cec-dpos-s05-p5-genesis-pop-v1" {
+		return "cec-dpos-s05-p5-genesis-pop-result-v1"
+	}
+	if requestSchema == "cec-dpos-s05-p3-genesis-pop-v1" {
+		return "cec-dpos-s05-p3-genesis-pop-result-v1"
+	}
+	return "cec-dpos-i5-genesis-pop-result-v1"
+}
+
 func genesisPopMessage(request genesisPopRequest, publicKey string) ([]byte, error) {
 	r := request.Registration
-	if request.Schema != "cec-dpos-i5-genesis-pop-v1" || !lowerHex(request.Context, 32) || request.Context == hex.EncodeToString(make([]byte, 32)) ||
+	p3 := request.Schema == "cec-dpos-s05-p3-genesis-pop-v1"
+	p5 := request.Schema == "cec-dpos-s05-p5-genesis-pop-v1"
+	profileOK := request.Schema == "cec-dpos-i5-genesis-pop-v1" && r.InitialCommission == 0 && r.Commission == 0 && r.MaximumCommission == 0 && r.SelfBondMinimum <= 3_000_000_000_000 && r.Metadata == "CEC DPoS I5 isolated development"
+	if p3 || p5 {
+		metadata := "CEC DPoS S05 P3 isolated development"
+		if p5 {
+			metadata = "CEC DPoS S05 P5 isolated development"
+		}
+		profileOK = r.InitialCommission == r.Commission && r.Commission <= r.MaximumCommission && r.MaximumCommission <= 1_000_000 && r.SelfBondMinimum <= 200_000_000_000_000 && r.Metadata == metadata
+	}
+	if !profileOK || !lowerHex(request.Context, 32) || request.Context == hex.EncodeToString(make([]byte, 32)) ||
 		!lowerHex(r.Pool, 32) || !lowerHex(r.Operator, 32) || !lowerHex(r.Consensus, 32) || r.Consensus != publicKey || r.Operator == r.Consensus ||
-		!lowerHex(r.FinancialOwner, 32) || r.InitialCommission != 0 || r.Commission != 0 || r.MaximumCommission != 0 ||
-		r.SelfBondMinimum == 0 || r.SelfBondMinimum > 3_000_000_000_000 || r.Sequence != 0 || r.Paused || r.Retired ||
-		r.Metadata != "CEC DPoS I5 isolated development" {
+		!lowerHex(r.FinancialOwner, 32) || r.SelfBondMinimum == 0 || r.Sequence != 0 || r.Paused || r.Retired {
 		return nil, errors.New("genesis possession registration rejected")
 	}
 	owner, _ := hex.DecodeString(r.FinancialOwner)
@@ -154,7 +179,7 @@ func (g *guard) acceptGenesisPop(r record) error {
 		message, err := genesisPopMessage(*g.genesisPopIntent, g.id.PublicKey)
 		signature, decodeErr := hex.DecodeString(result.Signature)
 		public, _ := hex.DecodeString(g.id.PublicKey)
-		if err != nil || decodeErr != nil || !lowerHex(result.Signature, 64) || result.Schema != "cec-dpos-i5-genesis-pop-result-v1" ||
+		if err != nil || decodeErr != nil || !lowerHex(result.Signature, 64) || result.Schema != genesisPopResultSchema(g.genesisPopIntent.Schema) ||
 			result.Context != g.genesisPopIntent.Context || result.PublicKey != g.id.PublicKey || result.RequestSHA256 != sha(raw) || !ed25519.Verify(public, message, signature) {
 			return errors.New("genesis possession result authentication")
 		}
@@ -201,7 +226,7 @@ func signGenesisPop(home, directory string, request genesisPopRequest) (genesisP
 	if err != nil {
 		return empty, errors.New("genesis possession signature failed")
 	}
-	result := genesisPopResult{Schema: "cec-dpos-i5-genesis-pop-result-v1", Context: request.Context, PublicKey: g.id.PublicKey, Signature: hex.EncodeToString(signature), RequestSHA256: sha(raw)}
+	result := genesisPopResult{Schema: genesisPopResultSchema(request.Schema), Context: request.Context, PublicKey: g.id.PublicKey, Signature: hex.EncodeToString(signature), RequestSHA256: sha(raw)}
 	if _, err = g.journal.append("GENESIS_POP_RESULT", result, "genesis_pop_result"); err != nil {
 		return empty, err
 	}

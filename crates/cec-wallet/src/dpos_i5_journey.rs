@@ -1472,6 +1472,15 @@ impl Journey {
                 "asset":hex::encode(opening.asset),"amount":opening.amount,"eligible":eligible,"spent":ck(owner.view.spend(&note.nullifier),"I5_SPEND")?.is_some()}));
         }
         let state = ck(owner.view.staking(), "I5_STAKING")?.ok_or("I5_STAKING")?;
+        need(
+            state.config().local_profile == cec_core::pndr_s28_capacity::DposI5Local::identity(),
+            "I5_STAKING_PROFILE",
+        )?;
+        let pool_ids = state.pool_ids();
+        let [pool_id] = pool_ids.as_slice() else {
+            return Err("I5_STAKING_SINGLE_POOL".into());
+        };
+        let pool = ck(state.pool_for(*pool_id), "I5_STAKING_POOL")?;
         let d = state.diagnostics();
         let result = if let Some(request) = &input.request {
             state.result(id(request)?).map(|r|json!({"request":hex::encode(r.request),"result_id":r.identity().map(hex::encode).ok(),
@@ -1508,7 +1517,7 @@ impl Journey {
             "notes":rows,"claims":ck(owner.dpos_command(crate::dpos_owner::Command::Status),"I5_CLAIMS")?,"exit_result":result,
             "staking":{"backing_quanta":d.backing.get(),"reserve_quanta":d.held_reserve.get(),"paid_native_quanta":d.paid_native.to_string(),
                 "funded_rewards_quanta":d.funded_rewards.to_string(),"operator_units":d.operator_units.get(),"delegator_units":d.delegator_units.get(),
-                "supply_units":state.pool().supply.get(),"claim_count":d.claim_count,"reserved_slots":d.reserved_slots,"evidence_complete":matches!(d.evidence,cec_ledger::staking::EvidenceStatus::Complete)},
+                "supply_units":pool.supply.get(),"claim_count":d.claim_count,"reserved_slots":d.reserved_slots,"evidence_complete":matches!(d.evidence,cec_ledger::staking::EvidenceStatus::Complete)},
             "native_supply":{"genesis_issued":native.genesis_issued.to_string(),"future_issued":native.future_issued.to_string(),"burned":native.burned.to_string(),"eligible_rewards":native.eligible_rewards.to_string()},
             "payment":payment,"collected_fees_atomic":ck(owner.view.collected_fees(),"I5_FEES")?.to_string()});
         if let Some(metadata) = funding_metadata {
@@ -2662,7 +2671,9 @@ fn poll_recipient_discovery(client: &RuntimeClient) -> Check<Option<u16>> {
                 Err("I5_RECIPIENT_DISCOVERY_REFUSED")
             }
             ResponseStatus::Stopped => Err("I5_RECIPIENT_DISCOVERY_STOPPED"),
-            ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown => Ok(None),
+            ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown => {
+                Ok(None)
+            }
         },
         Err(
             ClientError::UnknownQueryOriginal

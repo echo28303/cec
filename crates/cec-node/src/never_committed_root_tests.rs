@@ -527,6 +527,7 @@ async fn run_case(mode: Mode) -> Check {
         database: root.join("database"),
         minimum_free_disk_bytes: 0,
         anchor_sync: checked(anchor_sync::Shared::new(), "ANCHOR_SYNC_STATE")?,
+        p5_stage: std::sync::Mutex::new(None),
     });
     let before = durable_view(&writer, &root, [&parent, &child])?;
     need(

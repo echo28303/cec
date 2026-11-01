@@ -23,7 +23,7 @@ const ENTITLEMENT_BYTES: usize = 32 + 36 + 32 + 32 + 1 + 8 + 1;
 const LOCKED_BYTES: usize = 32 + 36 + 32 + 8 + 8 + 8 + 1 + 8 + 8 + 3 + 16 + 16;
 const MAX_RECORDS: usize = 4096;
 const MAX_METADATA: usize = 256;
-const COMMISSION_SCALE: u32 = 1_000_000;
+pub const COMMISSION_SCALE: u32 = 1_000_000;
 const PLAN_TAG: &[u8; 6] = b"NAMPD1";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

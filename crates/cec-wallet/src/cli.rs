@@ -35,6 +35,9 @@ pub enum CliError {
     History,
     #[error("INVALID_REMOTE_EVIDENCE")]
     Evidence,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[error("{0}")]
+    DposFixture(String),
     #[error("LOCAL_WALLET_RESOURCE_LIMIT")]
     Limit,
     #[error("WALLET_IO_ERROR")]
@@ -396,6 +399,21 @@ fn finish_timed_run(result: Result<Outcome>, timings: &mut CommandTimings) -> Re
     result
 }
 
+#[cfg(feature = "pndr-local-network-candidate")]
+fn dpos_fixture_error(code: String) -> CliError {
+    // Only bounded fixed stage codes may cross the private fixture CLI boundary.
+    if code.starts_with("DPOS_")
+        && code.len() <= 96
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        CliError::DposFixture(code)
+    } else {
+        CliError::Evidence
+    }
+}
+
 fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Result<Outcome> {
     #[cfg(feature = "pndr-local-network-candidate")]
     if args.first().is_some_and(|a| a == "dpos-genesis") {
@@ -407,7 +425,7 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
         }
         return crate::dpos_genesis::run(&args[1], Path::new(&args[2]), Path::new(&args[3]))
             .map(success)
-            .map_err(|_| CliError::Evidence);
+            .map_err(dpos_fixture_error);
     }
     #[cfg(feature = "pndr-local-network-candidate")]
     if args.first().is_some_and(|a| a == "dpos-journey") {
@@ -617,6 +635,28 @@ pub fn main_entry() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn dpos_fixture_errors_expose_only_bounded_fixed_codes() {
+        assert_eq!(
+            super::dpos_fixture_error("DPOS_P5_FIXTURE_CLAIM".into()).to_string(),
+            "DPOS_P5_FIXTURE_CLAIM"
+        );
+        for rejected in [
+            "private witness",
+            "DPOS_SECRET=bytes",
+            "DPOS_lowercase",
+            "DPOS_A\nPRIVATE",
+            "DPOS_é",
+            "OTHER_ERROR",
+            &format!("DPOS_{}", "A".repeat(92)),
+        ] {
+            assert!(matches!(
+                super::dpos_fixture_error(rejected.into()),
+                super::CliError::Evidence
+            ));
+        }
+    }
     use super::*;
     #[test]
     fn public_cache_lock_refuses_before_creation_and_reuses_existing_lock() {

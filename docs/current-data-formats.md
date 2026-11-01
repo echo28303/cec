@@ -194,9 +194,27 @@ original guarded native genesis and loopback cohort. Monetary and claim state
 remain in the common authenticated ledger/writer; owner recovery retains the
 required private claim material. See the [native exit contract](dpos-native-exit.md).
 
-I5 uses the explicit paged schema `cec-paged-ledger-dpos-i5-v1` and guarded
-store schema `CEC-STORE-DPOS-I5-1`. Journal stage tag 14 retains the complete
-authenticated native input and the original validator update; proposal previews
+The independent P3 descriptor is `cec-network-dpos-s05-p3-local-v1`, with the
+same exact staking fields and a distinct `DposP3Local` identity. Its separate
+`cec-dpos-s05-p3-local-network-authorization-v1` permit additionally requires
+`local_profile_hex` and all four nodes' authenticated `pool_id_hex`,
+`operator_public_key_hex` and integer `initial_power`, alongside the existing
+context, key, endpoint and configuration pins. It permits fixed-member empty
+reward blocks; client financial admission and signing remain closed. Complete
+native powers map by key, while validator hashes use the pinned engine's native
+representation. See the [native authority contract](dpos-native-authority.md).
+
+The current DPoS codec is `CECSTK` v3 and includes commission, owned residuals,
+materialization provenance and replay arithmetic. `DPCM` adds BondedReserve class8;
+`DPCS` adds AdoptCommission action10 using the existing 0-input/1-output proof
+shape. Compiled claim profiles change; old stores/proofs have no conversion or
+fallback. The separate `cec-network-dpos-s05-p2-core-v1` descriptor binds the
+core-only commission rules identity and cannot obtain an I5 permit. See the
+[fixed commission contract](dpos-commission.md).
+
+Current DPoS uses the explicit paged schema `cec-paged-ledger-dpos-p2-v1` and guarded
+store schema `CEC-STORE-DPOS-P2-1`. Journal stage tag 15 retains the complete
+authenticated native input and the original canonical validator update vector; proposal previews
 cannot produce an activatable record. Ordinary NAM stage formats remain unchanged.
 Claim statements bind the outer native root as well as the full NAM context.
 The canonical claim formats are `DPCM`, `DPCS`, `DPCC` and `DPCE`, version 1;
@@ -206,3 +224,11 @@ Original I5 recovery kits protect HistoryTrust v2 with independent genesis,
 proof, policy and descriptor pins and the canonical original permit. Missing
 current trust refuses restoration before writer takeover or credit. Retained
 v1 trust remains inspectable as historical evidence only.
+
+
+S05-P2 replaces scalar pool/authority fields with canonical stable-pool maps and
+complete authority vectors. Global source records retain S,F, finalized block,
+effective snapshot and local allocation/conversion records. The v3 codec replays
+all accounts and reconstructs H+2 authority; old scalar stores/profiles refuse.
+See [the maintained reward contract](dpos-commission.md) for current bounds and
+core-only admission. Historical reports and retained native stores remain intact.

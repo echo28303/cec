@@ -278,3 +278,225 @@ fn untagged_recovery_reports_and_controls_are_not_i5_authority() {
     let raw = seal.encode_entry().unwrap();
     assert!(Control::decode_entry(&raw, &context(), &weighted, 1024, 4096).is_err());
 }
+
+fn subset_certificate(
+    roster: &Roster,
+    keys: &[SigningKey],
+    signers: &[u32],
+    phase: Phase,
+    tx: [u8; 32],
+) -> cec_core::Result<Certificate> {
+    Certificate::collect(
+        &context(),
+        roster,
+        phase,
+        tx,
+        &signers
+            .iter()
+            .map(|&index| vote(roster, &keys[index as usize], index, phase, tx))
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn p3_genuine_weighted_quorums_and_full_authority_vector_refusals() {
+    let keys = signing_keys();
+    let tx = [49; 32];
+    let selected = roster(&keys, &[40, 30, 20, 10], 1, 41);
+    let cert = subset_certificate(&selected, &keys, &[0, 1], Phase::Reserve, tx).unwrap();
+    let raw = cert.encode().unwrap();
+    Certificate::decode(&raw, &selected)
+        .unwrap()
+        .verify(&context(), &selected)
+        .unwrap();
+    assert!(subset_certificate(&selected, &keys, &[1, 2, 3], Phase::Reserve, tx).is_err());
+    assert!(subset_certificate(&selected, &keys, &[0, 0], Phase::Reserve, tx).is_err());
+    let mut unknown = vote(&selected, &keys[0], 0, Phase::Reserve, tx);
+    unknown.signer = 4;
+    assert!(selected.verify_vote(&context(), &unknown).is_err());
+    let zero = roster(&keys, &[40, 30, 30, 0], 1, 41);
+    assert!(subset_certificate(&zero, &keys, &[0, 1, 3], Phase::Reserve, tx).is_err());
+
+    let exact = roster(&keys, &[2, 1, 0, 0], 1, 41);
+    assert!(subset_certificate(&exact, &keys, &[0], Phase::Reserve, tx).is_err());
+    subset_certificate(&exact, &keys, &[0, 1], Phase::Reserve, tx)
+        .unwrap()
+        .verify(&context(), &exact)
+        .unwrap();
+
+    // Even members absent from the certificate bind the complete authority.
+    let mut changed_keys = signing_keys();
+    changed_keys[3] = SigningKey::from_bytes(&[99; 32]);
+    let mut reordered = signing_keys();
+    reordered.swap(2, 3);
+    let mut extended = signing_keys();
+    extended.push(SigningKey::from_bytes(&[98; 32]));
+    for changed in [
+        roster(&keys, &[40, 30, 20, 11], 1, 41),
+        roster(&changed_keys, &[40, 30, 20, 10], 1, 41),
+        roster(&reordered, &[40, 30, 20, 10], 1, 41),
+        roster(&keys[..3], &[40, 30, 20], 1, 41),
+        roster(&extended, &[40, 30, 20, 10, 1], 1, 41),
+        roster(&keys, &[40, 30, 20, 10], 2, 41),
+        roster(&keys, &[40, 30, 20, 10], 1, 42),
+    ] {
+        assert_ne!(selected.authority_tag(), changed.authority_tag());
+        assert!(cert.verify(&context(), &changed).is_err());
+        assert!(Certificate::decode(&raw, &changed).is_err());
+    }
+    let duplicate_keys = vec![keys[0].verifying_key().to_bytes(); 4];
+    assert!(
+        Roster::from_weighted_keys(
+            &duplicate_keys
+                .into_iter()
+                .map(|key| (key, 25))
+                .collect::<Vec<_>>(),
+            1,
+            [41; 32]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn p3_warm_weighted_cache_refuses_retagging_phase_message_and_context_changes() {
+    let keys = signing_keys();
+    let selected = roster(&keys, &[40, 30, 20, 10], 1, 41);
+    let tx = [49; 32];
+    let cert = subset_certificate(&selected, &keys, &[0, 1], Phase::Reserve, tx).unwrap();
+    cert.verify(&context(), &selected).unwrap();
+    let before = selected.verification_metrics();
+    cert.verify(&context(), &selected.clone()).unwrap();
+    let warm = selected.verification_metrics();
+    assert_eq!(
+        warm["positive_hits"].as_u64().unwrap(),
+        before["positive_hits"].as_u64().unwrap() + 1
+    );
+    assert_eq!(
+        warm["strict_signature_calls"],
+        before["strict_signature_calls"]
+    );
+    for changed in [
+        Context {
+            network: [91; 32],
+            ..context()
+        },
+        Context {
+            config: [92; 32],
+            ..context()
+        },
+        Context {
+            profile: [93; 32],
+            ..context()
+        },
+    ] {
+        assert!(cert.verify(&changed, &selected).is_err());
+    }
+    let original = cert.encode().unwrap();
+    let mut wrong_phase = original.clone();
+    wrong_phase[0] = (Phase::Publish as u8) | 0x80;
+    let mut wrong_tx = original.clone();
+    wrong_tx[1 + cec_core::certificate::AuthorityTag::SIZE] ^= 1;
+    for changed in [wrong_phase, wrong_tx] {
+        assert!(
+            Certificate::decode(&changed, &selected)
+                .unwrap()
+                .verify(&context(), &selected)
+                .is_err()
+        );
+    }
+    // Matching keys and powers at a later snapshot cannot reuse old signatures,
+    // including when the wire tag is deliberately replaced with the new tag.
+    let next = roster(&keys, &[40, 30, 20, 10], 242, 42);
+    let mut retagged = original;
+    retagged[1..1 + cec_core::certificate::AuthorityTag::SIZE]
+        .copy_from_slice(&next.authority_tag().unwrap().encode());
+    assert!(
+        Certificate::decode(&retagged, &next)
+            .unwrap()
+            .verify(&context(), &next)
+            .is_err()
+    );
+    assert_eq!(
+        next.verification_metrics()["positive_hits"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        selected.verification_metrics()["positive_hits"],
+        warm["positive_hits"]
+    );
+}
+
+#[test]
+fn p3_disjoint_weighted_quorums_preserve_local_obligations_without_handover_claim() {
+    let keys = signing_keys();
+    let old = roster(&keys, &[70, 10, 10, 10], 1, 41);
+    let next = roster(&keys, &[10, 70, 10, 10], 242, 42);
+    let payment = PaymentFacts {
+        tx: [49; 32],
+        nullifiers: vec![[50; 32]],
+        authority: None,
+        output_count: 1,
+    };
+    let reserve = subset_certificate(&old, &keys, &[0], Phase::Reserve, payment.tx).unwrap();
+    let publish = subset_certificate(&old, &keys, &[0], Phase::Publish, payment.tx).unwrap();
+    assert!(subset_certificate(&old, &keys, &[1, 2, 3], Phase::Reserve, payment.tx).is_err());
+    let mut retained = LocalState::new(context(), 0, &old).unwrap();
+    retained.reserve(&payment).unwrap();
+    retained
+        .publish(&payment, &reserve.verify(&context(), &old).unwrap())
+        .unwrap();
+    let history = (
+        retained.reserve_count(),
+        retained.obligated_leaves(),
+        retained.reserve_history().clone(),
+        retained.active_reservations().clone(),
+    );
+    retained.transition_authority(&next).unwrap();
+    assert_eq!(retained.reserve(&payment).unwrap(), Outcome::ExistingIntent);
+    assert_eq!(
+        retained
+            .publish(&payment, &reserve.verify(&context(), &old).unwrap())
+            .unwrap(),
+        Outcome::ExistingIntent
+    );
+    for phase in [Phase::Reserve, Phase::Publish] {
+        assert_eq!(
+            retained.signing_authority(phase, payment.tx).unwrap(),
+            old.authority_tag()
+        );
+        assert!(retained.signing_permitted(phase, payment.tx));
+    }
+    assert_eq!(
+        history,
+        (
+            retained.reserve_count(),
+            retained.obligated_leaves(),
+            retained.reserve_history().clone(),
+            retained.active_reservations().clone()
+        )
+    );
+    assert!(retained.transition_authority(&old).is_err());
+    publish.verify(&context(), &old).unwrap();
+    assert!(publish.verify(&context(), &next).is_err());
+    let conflict = PaymentFacts {
+        tx: [51; 32],
+        ..payment.clone()
+    };
+    assert!(retained.reserve(&conflict).is_err());
+
+    // This second signer has no copy of the original private obligation. A
+    // different singleton can satisfy the new weighted quorum. Local retention
+    // alone therefore cannot establish safe cross-authority financial handover.
+    let new_reserve = subset_certificate(&next, &keys, &[1], Phase::Reserve, conflict.tx).unwrap();
+    new_reserve.verify(&context(), &next).unwrap();
+    assert!(subset_certificate(&next, &keys, &[0, 2, 3], Phase::Reserve, conflict.tx).is_err());
+    let mut uninformed = LocalState::new(context(), 0, &next).unwrap();
+    assert_eq!(uninformed.reserve(&conflict).unwrap(), Outcome::NewIntent);
+    assert!(!uninformed.signing_permitted(Phase::Reserve, payment.tx));
+    assert!(
+        uninformed
+            .signing_authority(Phase::Reserve, payment.tx)
+            .is_err()
+    );
+}

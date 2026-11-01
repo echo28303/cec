@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -658,7 +659,7 @@ func llwrCecBuildCompeting(jobPath string) error {
 			return e
 		}
 		tip.GenesisSHA = digest(genesisRaw)
-		if tip != native[2] {
+		if !reflect.DeepEqual(tip, native[2]) {
 			return errors.New("LLWR_CEC_NATIVE_TIP_RECOMPUTE")
 		}
 		branches[name] = map[string]interface{}{"directory": name, "files": pins, "tip": tip, "native_verifier_source_component": "PASS_complete3heightstream"}
@@ -671,7 +672,7 @@ func llwrCecBuildCompeting(jobPath string) error {
 			return errors.New("LLWR_CEC_EXACT_COMMON_SIGNED_HEIGHT")
 		}
 	}
-	if prefixes["branch-a"][0] != prefixes["branch-b"][0] || prefixes["branch-a"][1].BlockHash == prefixes["branch-b"][1].BlockHash || prefixes["branch-a"][2].BlockHash == prefixes["branch-b"][2].BlockHash || prefixes["branch-a"][1].TimeSeconds != prefixes["branch-b"][1].TimeSeconds || prefixes["branch-a"][1].TimeNanos != prefixes["branch-b"][1].TimeNanos || prefixes["branch-a"][2].TimeSeconds == prefixes["branch-b"][2].TimeSeconds && prefixes["branch-a"][2].TimeNanos == prefixes["branch-b"][2].TimeNanos {
+	if !reflect.DeepEqual(prefixes["branch-a"][0], prefixes["branch-b"][0]) || prefixes["branch-a"][1].BlockHash == prefixes["branch-b"][1].BlockHash || prefixes["branch-a"][2].BlockHash == prefixes["branch-b"][2].BlockHash || prefixes["branch-a"][1].TimeSeconds != prefixes["branch-b"][1].TimeSeconds || prefixes["branch-a"][1].TimeNanos != prefixes["branch-b"][1].TimeNanos || prefixes["branch-a"][2].TimeSeconds == prefixes["branch-b"][2].TimeSeconds && prefixes["branch-a"][2].TimeNanos == prefixes["branch-b"][2].TimeNanos {
 		return errors.New("LLWR_CEC_DISTINCT_LEGAL_NATIVE_FORK")
 	}
 	configPath := filepath.Join(directory, "recipient-config.json")

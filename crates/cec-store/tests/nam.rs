@@ -385,6 +385,29 @@ fn dpos_fixture(
     cec_nam::registry::AllocationState,
     gp::OwnerArtifacts,
 ) {
+    dpos_fixture_mode(writer_key, false)
+}
+fn dpos_fixture_mode(
+    writer_key: Id,
+    commissioned: bool,
+) -> (
+    Fixture,
+    gp::Plan,
+    cec_nam::registry::AllocationState,
+    gp::OwnerArtifacts,
+) {
+    dpos_fixture_config(writer_key, commissioned, false)
+}
+fn dpos_fixture_config(
+    writer_key: Id,
+    commissioned: bool,
+    multipool: bool,
+) -> (
+    Fixture,
+    gp::Plan,
+    cec_nam::registry::AllocationState,
+    gp::OwnerArtifacts,
+) {
     let artifacts = Arc::new(Artifacts::derive().unwrap());
     let prover = Prover::new(artifacts.clone()).unwrap();
     let policy = ResourcePolicy {
@@ -397,8 +420,16 @@ fn dpos_fixture(
             nullifier_writes: 1,
             output_appends: 1,
         },
-        max_public_bytes: 1_048_576,
-        max_work: 2_000_000,
+        max_public_bytes: if multipool {
+            16 * 1024 * 1024
+        } else {
+            1_048_576
+        },
+        max_work: if multipool {
+            32 * 1024 * 1024
+        } else {
+            2_000_000
+        },
     };
     let finalizer = SigningKey::from_bytes(&[41; 32]);
     let bootstrap = Bootstrap {
@@ -425,21 +456,33 @@ fn dpos_fixture(
         authority_nonce: 0,
     };
     let t = gp::TRILLION;
-    let allocations = [
-        (NATIVE, 0, 1000, 11),
-        (NATIVE, 1, 30 * t - 1000, 77),
-        (NATIVE, 2, 120 * t, 88),
-        (NATIVE, 3, 50 * t, 44),
-        (A, 0, 555, 11),
-    ]
-    .into_iter()
-    .map(|(asset, ordinal, amount, secret)| Allocation {
-        asset,
-        ordinal,
-        amount,
-        owner: owner(secret),
-    })
-    .collect::<Vec<_>>();
+    let declarations = if multipool {
+        vec![
+            (NATIVE, 0, 1000, 11),
+            (NATIVE, 1, 20 * t - 1000, 77),
+            (NATIVE, 2, 120 * t, 88),
+            (NATIVE, 3, 50 * t, 44),
+            (NATIVE, 4, 10 * t, 66),
+            (A, 0, 555, 11),
+        ]
+    } else {
+        vec![
+            (NATIVE, 0, 1000, 11),
+            (NATIVE, 1, 30 * t - 1000, 77),
+            (NATIVE, 2, 120 * t, 88),
+            (NATIVE, 3, 50 * t, 44),
+            (A, 0, 555, 11),
+        ]
+    };
+    let allocations = declarations
+        .into_iter()
+        .map(|(asset, ordinal, amount, secret)| Allocation {
+            asset,
+            ordinal,
+            amount,
+            owner: owner(secret),
+        })
+        .collect::<Vec<_>>();
     let registry = supply::encode_registry(&native, &[token]).unwrap();
     let allocation_bytes = supply::encode_allocations(&allocations).unwrap();
     let config = GenesisConfig {
@@ -460,13 +503,24 @@ fn dpos_fixture(
                 origin_height: 10,
                 interval_blocks: 172800,
             },
-            classes: vec![
-                AllocationClass::PublicRecipient,
-                AllocationClass::PublicRecipient,
-                AllocationClass::PublicInventory,
-                AllocationClass::PeerLync,
-                AllocationClass::Token,
-            ],
+            classes: if multipool {
+                vec![
+                    AllocationClass::PublicRecipient,
+                    AllocationClass::PublicRecipient,
+                    AllocationClass::PublicInventory,
+                    AllocationClass::PeerLync,
+                    AllocationClass::PublicRecipient,
+                    AllocationClass::Token,
+                ]
+            } else {
+                vec![
+                    AllocationClass::PublicRecipient,
+                    AllocationClass::PublicRecipient,
+                    AllocationClass::PublicInventory,
+                    AllocationClass::PeerLync,
+                    AllocationClass::Token,
+                ]
+            },
         },
         registrations: vec![],
         instructions: vec![],
@@ -476,17 +530,35 @@ fn dpos_fixture(
         .registration_context(&state, artifacts.identity(), policy.id().unwrap())
         .unwrap();
     let mut pool_ids = vec![];
-    for (admin_seed, consensus_seed, financial_secret) in [(61, 71, 77), (62, 72, 44)] {
+    for (admin_seed, consensus_seed, financial_secret) in [(61, 71, 77), (62, 72, 44), (63, 73, 66)]
+        .into_iter()
+        .take(if multipool {
+            3
+        } else if commissioned {
+            1
+        } else {
+            2
+        })
+    {
         let admin = SigningKey::from_bytes(&[admin_seed; 32]);
         let consensus = SigningKey::from_bytes(&[consensus_seed; 32]);
+        let rate = if multipool {
+            match admin_seed {
+                61 => 0,
+                62 => 250_000,
+                _ => 1_000_000,
+            }
+        } else {
+            100_000
+        };
         let registration = gp::Registration {
             pool: gp::stable_pool_id([9; 32], admin.verifying_key().to_bytes()),
             operator: admin.verifying_key().to_bytes(),
             consensus: consensus.verifying_key().to_bytes(),
             financial_owner: owner(financial_secret),
-            initial_commission: 200000,
-            commission: 100000,
-            maximum_commission: 150000,
+            initial_commission: if multipool { rate } else { 200000 },
+            commission: rate,
+            maximum_commission: if multipool { rate } else { 150000 },
             self_bond_minimum: 1,
             metadata: "synthetic I1 pool".to_owned(),
             sequence: 0,
@@ -511,42 +583,98 @@ fn dpos_fixture(
         .instruction_context(&state, artifacts.identity(), policy.id().unwrap())
         .unwrap();
     let owner_artifacts = gp::OwnerArtifacts::derive().unwrap();
-    let mut final_legs = vec![
-        gp::Leg {
+    let mut final_legs = if commissioned {
+        vec![gp::Leg {
             pool: pool_ids[0],
-            amount: t,
+            amount: 3,
             role: Role::SelfBond,
-        },
-        gp::Leg {
-            pool: pool_ids[1],
-            amount: 2 * t,
-            role: Role::Delegation,
-        },
-    ];
-    final_legs.sort_by_key(|leg| leg.pool);
-    for (ordinal, revision, secret, legs) in [
-        (
-            1,
-            1,
-            77,
-            vec![gp::Leg {
+        }]
+    } else {
+        vec![
+            gp::Leg {
                 pool: pool_ids[0],
                 amount: t,
                 role: Role::SelfBond,
-            }],
-        ),
-        (1, 2, 77, final_legs),
-        (
-            3,
-            1,
-            44,
-            vec![gp::Leg {
+            },
+            gp::Leg {
                 pool: pool_ids[1],
-                amount: t,
-                role: Role::SelfBond,
-            }],
-        ),
-    ] {
+                amount: 2 * t,
+                role: Role::Delegation,
+            },
+        ]
+    };
+    final_legs.sort_by_key(|leg| leg.pool);
+    let instructions = if multipool {
+        vec![
+            (
+                1,
+                1,
+                77,
+                vec![gp::Leg {
+                    pool: pool_ids[0],
+                    amount: 3,
+                    role: Role::SelfBond,
+                }],
+            ),
+            (
+                3,
+                1,
+                44,
+                vec![
+                    gp::Leg {
+                        pool: pool_ids[1],
+                        amount: 7,
+                        role: Role::SelfBond,
+                    },
+                    gp::Leg {
+                        pool: pool_ids[0],
+                        amount: 1,
+                        role: Role::Delegation,
+                    },
+                ],
+            ),
+            (
+                4,
+                1,
+                66,
+                vec![gp::Leg {
+                    pool: pool_ids[2],
+                    amount: 9,
+                    role: Role::SelfBond,
+                }],
+            ),
+        ]
+    } else {
+        vec![
+            (
+                1,
+                1,
+                77,
+                vec![gp::Leg {
+                    pool: pool_ids[0],
+                    amount: t,
+                    role: Role::SelfBond,
+                }],
+            ),
+            (1, 2, 77, final_legs),
+            (
+                3,
+                1,
+                44,
+                vec![gp::Leg {
+                    pool: pool_ids[if commissioned { 0 } else { 1 }],
+                    amount: if commissioned { 1 } else { t },
+                    role: if commissioned {
+                        Role::Delegation
+                    } else {
+                        Role::SelfBond
+                    },
+                }],
+            ),
+        ]
+    };
+    for (ordinal, revision, secret, mut legs) in instructions {
+        legs.sort_by_key(|leg| leg.pool);
         let instruction = gp::Instruction {
             allocation: AllocationKey {
                 asset: NATIVE,
@@ -578,7 +706,30 @@ fn dpos_fixture(
     )
     .unwrap();
     (
-        Fixture::complete(writer_key, artifacts, prover, bytes, policy),
+        {
+            let mut f = Fixture::complete(writer_key, artifacts, prover, bytes, policy);
+            if commissioned || multipool {
+                let consensus = f.genesis.partition().pools()[0].registration.consensus;
+                let mut descriptor: serde_json::Value =
+                    serde_json::from_slice(&f.descriptor).unwrap();
+                descriptor["schema_version"] = json!("cec-network-dpos-s05-p2-core-v1");
+                descriptor["roster"] = if multipool {
+                    json!(f.genesis.partition().pools().iter().enumerate().map(|(i,p)| {
+                        json!({"cec_public_key_hex":hex::encode(if i==0 {writer_key} else {SigningKey::from_bytes(&[81+i as u8;32]).verifying_key().to_bytes()}),"comet_public_key_hex":hex::encode(p.registration.consensus),"transport_peer_id":Keypair::ed25519_from_bytes([21+i as u8;32]).unwrap().public().to_peer_id().to_string()})
+                    }).collect::<Vec<_>>())
+                } else {
+                    json!([{"cec_public_key_hex":hex::encode(writer_key),"comet_public_key_hex":hex::encode(consensus),"transport_peer_id":Keypair::ed25519_from_bytes([21;32]).unwrap().public().to_peer_id().to_string()}])
+                };
+                if multipool {
+                    descriptor["consensus_limits"]["max_checkpoint_bytes"] =
+                        json!(16 * 1024 * 1024);
+                }
+                descriptor["staking"] = json!({"initial_height":1,"protocol_minimum":1,"trust_seconds":5,"evidence_seconds":6,"unbonding_seconds":7,"local_profile_hex":hex::encode(cec_ledger::staking::commission_core_profile())});
+                f.descriptor = cj::encode(&descriptor).unwrap();
+                f.trust.descriptor = cec_ledger::descriptor_digest(&f.descriptor);
+            }
+            f
+        },
         plan,
         state,
         owner_artifacts,
@@ -2273,3 +2424,12 @@ fn genuine_supply_registry_notes_fees_reopen_and_replay() {
     }
     assert_same(&replay, &mut paged);
 }
+
+#[path = "nam/dpos_commission.rs"]
+mod dpos_commission;
+
+#[path = "nam/dpos_multipool.rs"]
+mod dpos_multipool;
+
+#[path = "nam/financial_handover.rs"]
+mod financial_handover;

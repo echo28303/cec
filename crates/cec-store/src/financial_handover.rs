@@ -1,0 +1,1117 @@
+//! Fixed-four core-development handover through the ordinary guarded writer.
+//! These records are safety knowledge. They never authorize a ledger mutation.
+use super::*;
+use cec_core::handover::{Completion, InstallAck, Manifest, Report as FinancialReport, Transition};
+use std::collections::{BTreeMap, BTreeSet};
+
+const LOCAL_DEPENDENCY_BYTES: usize = 512 * 1024;
+const GLOBAL_DEPENDENCY_BYTES: usize = 4 * LOCAL_DEPENDENCY_BYTES;
+
+#[derive(Clone, Default)]
+pub(super) struct FinancialState {
+    dependencies: BTreeMap<Id, Dependency>,
+    pub(super) credit: u64,
+    new_optional: bool,
+    completing: bool,
+    authored: BTreeSet<Id>,
+    seals: BTreeMap<Id, FinancialReport>,
+    reports: BTreeMap<Id, FinancialReport>,
+    installs: BTreeMap<Id, Manifest>,
+    acks: BTreeMap<Id, InstallAck>,
+    pub(super) releases: BTreeMap<Id, Completion>,
+    pub(super) continuations: BTreeSet<(Phase, Id, AuthorityTag)>,
+    pub(super) votes: BTreeMap<(Phase, Id, AuthorityTag), PendingVote>,
+    pub(super) outbox: BTreeMap<u64, AuthorityTag>,
+}
+impl FinancialState {
+    fn installed_root(&self) -> Result<Option<Id>, StoreError> {
+        let mut latest = None;
+        for manifest in self.installs.values() {
+            let height = manifest.transition()?.target.tag.effective_height;
+            if latest.is_none_or(|(prior, _)| height > prior) {
+                latest = Some((height, manifest.root()?));
+            }
+        }
+        Ok(latest.map(|(_, root)| root))
+    }
+    pub(super) fn new(ledger: &Ledger) -> Result<Self, StoreError> {
+        Ok(Self {
+            credit: if ledger.descriptor().financial_handover_enabled() {
+                financial_headroom(ledger, cec_core::handover::MAX_TRANSITIONS as usize)?
+            } else {
+                0
+            },
+            ..Self::default()
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinancialHandoverStatus {
+    pub effective: Option<AuthorityTag>,
+    pub financial: Option<AuthorityTag>,
+    pub ready: bool,
+    pub sealed: bool,
+    pub installed: Option<Id>,
+    pub reserved_journal_bytes: u64,
+    pub max_journal_bytes: u64,
+}
+/// Public safety knowledge only; no input opening, witness or private journal
+/// record is returned. This query does not learn or install a dependency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinancialCandidateStatus {
+    pub payment_known: bool,
+    pub fact_known: bool,
+    pub restriction_count: usize,
+}
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Dependency {
+    payment: Vec<u8>,
+    certificates: BTreeMap<Phase, Vec<u8>>,
+}
+impl Dependency {
+    fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        let mut raw = b"CEC-P4-DEPENDENCY-1\0".to_vec();
+        codec::bytes(&mut raw, &self.payment)?;
+        raw.push(self.certificates.len() as u8);
+        for (phase, cert) in &self.certificates {
+            raw.push(*phase as u8);
+            codec::bytes(&mut raw, cert)?;
+        }
+        Ok(raw)
+    }
+    fn decode(raw: &[u8]) -> Result<Self, StoreError> {
+        let mut r = Reader::new(raw, cec_core::handover::MAX_DEPENDENCY_BYTES)?;
+        if r.take(b"CEC-P4-DEPENDENCY-1\0".len())? != b"CEC-P4-DEPENDENCY-1\0" {
+            return Err(StoreError::Integrity);
+        }
+        let payment = r.bytes(cec_core::handover::MAX_DEPENDENCY_BYTES)?.to_vec();
+        let count = r.u8()?;
+        if count > 3 {
+            return Err(StoreError::Limit);
+        }
+        let mut certificates = BTreeMap::new();
+        for _ in 0..count {
+            let phase = Phase::try_from(r.u8()?)?;
+            let cert = r.bytes(cec_core::handover::MAX_DEPENDENCY_BYTES)?.to_vec();
+            if certificates.insert(phase, cert).is_some() {
+                return Err(StoreError::Integrity);
+            }
+        }
+        r.finish()?;
+        let value = Self {
+            payment,
+            certificates,
+        };
+        if value.encode()? != raw {
+            return Err(StoreError::Integrity);
+        }
+        Ok(value)
+    }
+}
+fn financial_key(kind: &[u8], id: Id) -> Vec<u8> {
+    let mut key = b"dpos/p4/".to_vec();
+    key.extend(kind);
+    key.push(b'/');
+    key.extend(id);
+    key
+}
+fn continuation_key(phase: Phase, tx: Id, authority: AuthorityTag) -> Vec<u8> {
+    let mut key = b"dpos/p4/continuation/".to_vec();
+    key.push(phase as u8);
+    key.extend(tx);
+    key.extend(authority.encode());
+    key
+}
+fn continuation_intent(
+    state: &State,
+    phase: Phase,
+    tx: Id,
+    tag: AuthorityTag,
+) -> Result<Vec<u8>, StoreError> {
+    let mut value = vec![1, 0];
+    value.extend(state.signer.to_le_bytes());
+    value.extend(historical_roster(&state.ledger, Some(tag))?.statement(
+        &state.ledger.context(),
+        phase,
+        tx,
+    ));
+    Ok(value)
+}
+impl State {
+    fn vote_emission_permitted(&self, vote: &Vote, id: Option<u64>) -> bool {
+        let matches = |retained: &PendingVote| {
+            id.is_none_or(|id| retained.id == id) && retained.vote == *vote
+        };
+        self.votes
+            .get(&(vote.phase, vote.tx))
+            .is_some_and(|retained| {
+                matches(retained)
+                    && self.current_intent(vote.phase, vote.tx)
+                    && self.vote_permitted(vote.phase, vote.tx)
+            })
+            || self
+                .financial
+                .votes
+                .iter()
+                .any(|((phase, tx, tag), retained)| {
+                    matches(retained) && self.local.continuation_permitted(*phase, *tx, *tag)
+                })
+    }
+    pub(super) fn financial_pending_votes(&self) -> Vec<PendingVote> {
+        self.financial
+            .votes
+            .iter()
+            .filter(|((phase, tx, tag), v)| {
+                !v.delivered && self.local.continuation_permitted(*phase, *tx, *tag)
+            })
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+    fn require_handover(&self) -> Result<(), StoreError> {
+        if !self.ledger.descriptor().financial_handover_enabled() {
+            return Err(StoreError::FastPathDisabled);
+        }
+        if self.integrity_halt {
+            return Err(StoreError::SigningHalted);
+        }
+        Ok(())
+    }
+    fn financial_transition(&self) -> Result<Transition, StoreError> {
+        self.require_handover()?;
+        // A newer native target cannot overwrite an unfinished financial cut.
+        if let Some((_, seal)) = self
+            .financial
+            .seals
+            .iter()
+            .find(|(id, _)| !self.financial.releases.contains_key(*id))
+        {
+            return Ok(seal.transition.clone());
+        }
+        let old = historical_roster(&self.ledger, self.local.financial_authority_tag())?;
+        let target = self.ledger.cec_roster_at(
+            self.ledger
+                .height()
+                .checked_add(1)
+                .ok_or(StoreError::Limit)?,
+        )?;
+        let reference =
+            self.financial_reference(target.authority_tag().ok_or(StoreError::Configuration)?)?;
+        Ok(Transition::new(
+            self.ledger.context(),
+            &old,
+            &target,
+            reference,
+        )?)
+    }
+    fn financial_reference(&self, target: AuthorityTag) -> Result<Id, StoreError> {
+        let height = target
+            .effective_height
+            .checked_sub(1)
+            .ok_or(StoreError::Configuration)?;
+        let boundary = self
+            .checkpoints
+            .get(&height)
+            .ok_or(StoreError::HistoryUnavailable)?;
+        if !boundary.committed {
+            return Err(StoreError::HistoryUnavailable);
+        }
+        Ok(codec::digest(
+            b"CEC-P4-COMMITTED-REFERENCE-1",
+            &[
+                &self.ledger.genesis_hash(),
+                &height.to_le_bytes(),
+                &boundary.state_hash,
+                &boundary.root,
+                &boundary.history,
+                &boundary.engine_block_hash,
+            ],
+        ))
+    }
+    fn transition_rosters(&self, transition: &Transition) -> Result<(Roster, Roster), StoreError> {
+        if transition.context != self.ledger.context()
+            || transition.reference != self.financial_reference(transition.target.tag)?
+        {
+            return Err(StoreError::Integrity);
+        }
+        let old = historical_roster(&self.ledger, Some(transition.old.tag))?;
+        let target = historical_roster(&self.ledger, Some(transition.target.tag))?;
+        transition.verify(&old, &target)?;
+        Ok((old, target))
+    }
+    fn merge_dependency(&mut self, tx: Id, dependency: Dependency) -> Result<(), StoreError> {
+        if let Some(old) = self.financial.dependencies.get_mut(&tx) {
+            if old.payment != dependency.payment {
+                return Err(StoreError::Integrity);
+            }
+            for (phase, cert) in dependency.certificates {
+                if old
+                    .certificates
+                    .get(&phase)
+                    .is_none_or(|prior| cert < *prior)
+                {
+                    old.certificates.insert(phase, cert);
+                }
+            }
+        } else {
+            self.financial.dependencies.insert(tx, dependency);
+        }
+        Ok(())
+    }
+    pub(super) fn retain_financial_dependencies(
+        &mut self,
+        event: &Event,
+        checked: Option<&Validated>,
+    ) -> Result<(), StoreError> {
+        if !self.ledger.descriptor().financial_handover_enabled() {
+            return Ok(());
+        }
+        self.financial.new_optional = false;
+        self.financial.completing = matches!(
+            event,
+            Event::FinancialSeal(_)
+                | Event::FinancialReport(_)
+                | Event::FinancialInstall(_)
+                | Event::FinancialAck(_)
+                | Event::FinancialRelease(_)
+                | Event::Continue { .. }
+                | Event::ContinuationSigned { .. }
+                | Event::Signed(_)
+                | Event::Delivered(_)
+                | Event::Halt { .. }
+        );
+        if let Some(payment) = checked.and_then(|v| v.payment.as_ref()) {
+            let tx = *payment.tx_id();
+            if matches!(event, Event::Receipt(_)) {
+                self.financial.completing = self
+                    .financial
+                    .dependencies
+                    .get(&tx)
+                    .is_none_or(|d| !d.certificates.contains_key(&Phase::Publish));
+            }
+            let mut dependency = Dependency {
+                payment: payment.bytes().to_vec(),
+                certificates: BTreeMap::new(),
+            };
+            if let Some(v) = checked {
+                for cert in [v.reserve.as_ref(), v.final_certificate.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    dependency
+                        .certificates
+                        .insert(cert.phase(), cert.certificate().encode()?);
+                }
+            }
+            self.merge_dependency(tx, dependency)?;
+            if matches!(event, Event::Reserve(_) | Event::Publish { .. }) {
+                let carried = self.financial.installs.values().any(|manifest| {
+                    manifest
+                        .reports
+                        .iter()
+                        .any(|report| report.projection.facts.iter().any(|p| p.tx == tx))
+                });
+                self.financial.new_optional = !carried && self.financial.authored.insert(tx);
+                self.financial.completing = !self.financial.new_optional;
+            }
+        }
+        if let Event::Stage { .. } = event {
+            self.financial.completing = true;
+        }
+        if let Event::Activate { height, .. } = event {
+            let prepared = self.staged.get(height).ok_or(StoreError::NotFound)?.clone();
+            self.financial.completing = true;
+            for payment in prepared.payments() {
+                if !self.financial.dependencies.contains_key(payment.tx_id()) {
+                    continue;
+                }
+                self.merge_dependency(
+                    *payment.tx_id(),
+                    Dependency {
+                        payment: payment.bytes().to_vec(),
+                        certificates: BTreeMap::new(),
+                    },
+                )?;
+            }
+            for raw in prepared.entries() {
+                if let Ok(receipt) = decode_receipt(&self.ledger, raw) {
+                    if !self
+                        .financial
+                        .dependencies
+                        .contains_key(&receipt.reserve.tx_id())
+                    {
+                        continue;
+                    }
+                    let mut certificates = BTreeMap::new();
+                    certificates.insert(
+                        receipt.reserve.phase(),
+                        receipt.reserve.certificate().encode()?,
+                    );
+                    certificates.insert(
+                        receipt.publish.phase(),
+                        receipt.publish.certificate().encode()?,
+                    );
+                    self.merge_dependency(
+                        receipt.reserve.tx_id(),
+                        Dependency {
+                            payment: receipt.payment.to_vec(),
+                            certificates,
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn projection_dependencies(
+        &self,
+        projection: &cec_core::handover::SafetyProjection,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        projection
+            .payment_facts()
+            .iter()
+            .map(|p| {
+                self.financial
+                    .dependencies
+                    .get(&p.tx)
+                    .ok_or(StoreError::HistoryUnavailable)?
+                    .encode()
+            })
+            .collect()
+    }
+    fn check_report_dependencies(
+        &self,
+        crypto: &NativeCrypto,
+        report: &FinancialReport,
+    ) -> Result<Vec<(Id, Dependency)>, StoreError> {
+        if report.dependencies.len() != report.projection.payment_facts().len() {
+            return Err(StoreError::Integrity);
+        }
+        let mut sum = 0usize;
+        let mut checked = Vec::new();
+        for (fact, raw) in report
+            .projection
+            .payment_facts()
+            .iter()
+            .zip(&report.dependencies)
+        {
+            sum = sum.checked_add(raw.len()).ok_or(StoreError::Limit)?;
+            let dependency = Dependency::decode(raw)?;
+            let payment = self.ledger.verify_payment(crypto, &dependency.payment)?;
+            if facts(&payment) != *fact {
+                return Err(StoreError::Integrity);
+            }
+            for (phase, raw) in &dependency.certificates {
+                let tag =
+                    Certificate::authority_tag_from_bytes(raw)?.ok_or(StoreError::Integrity)?;
+                if tag.effective_height > report.transition.old.tag.effective_height {
+                    return Err(StoreError::Integrity);
+                }
+                let roster = certificate_roster(&self.ledger, raw)?;
+                let cert =
+                    Certificate::decode(raw, &roster)?.verify(&self.ledger.context(), &roster)?;
+                if cert.phase() != *phase || cert.tx_id() != fact.tx {
+                    return Err(StoreError::Integrity);
+                }
+            }
+            for (tx, phase) in report.projection.certified_transactions() {
+                if tx == fact.tx
+                    && !dependency.certificates.contains_key(&phase)
+                    && !self.ledger.applied().contains_key(&tx)
+                {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+            }
+            checked.push((fact.tx, dependency));
+        }
+        for intent in &report.projection.intents {
+            if intent.authority.effective_height > report.transition.old.tag.effective_height {
+                return Err(StoreError::Integrity);
+            }
+            historical_roster(&self.ledger, Some(intent.authority))?;
+        }
+        if sum > GLOBAL_DEPENDENCY_BYTES {
+            return Err(StoreError::Limit);
+        }
+        Ok(checked)
+    }
+    pub(super) fn account_financial_credit(
+        &mut self,
+        _event: &Event,
+        records: &codec::CheckedRecords,
+    ) -> Result<(), StoreError> {
+        if !self.ledger.descriptor().financial_handover_enabled() {
+            return Ok(());
+        }
+        if self.financial.new_optional {
+            self.financial.credit = financial_headroom(
+                &self.ledger,
+                (cec_core::handover::MAX_TRANSITIONS as usize)
+                    .saturating_sub(self.financial.releases.len()),
+            )?;
+        } else if self.financial.completing {
+            self.financial.credit = self
+                .financial
+                .credit
+                .checked_sub(
+                    records
+                        .encoded_len()
+                        .checked_add(190)
+                        .ok_or(StoreError::Limit)?,
+                )
+                .ok_or(StoreError::Busy)?;
+        }
+        Ok(())
+    }
+    pub(super) fn apply_financial(
+        &mut self,
+        crypto: &NativeCrypto,
+        event: &Event,
+        seq: u64,
+        checked: Option<&Validated>,
+        records: &mut Vec<Record>,
+    ) -> Result<Option<Outcome>, StoreError> {
+        self.require_handover()?;
+        match event {
+            Event::FinancialSeal(raw) => {
+                let report = FinancialReport::decode(raw)?;
+                let id = report.transition.id()?;
+                if report.signature != [0; 64]
+                    || report.signer != self.signer
+                    || report.cut != seq
+                    || self.financial.seals.contains_key(&id)
+                    || Some(report.transition.old.tag) != self.local.financial_authority_tag()
+                {
+                    return Err(StoreError::Integrity);
+                }
+                self.transition_rosters(&report.transition)?;
+                let projection = self
+                    .local
+                    .seal_handover(&report.transition, self.signer, seq)?;
+                if projection != report.projection
+                    || self.projection_dependencies(&projection)? != report.dependencies
+                {
+                    return Err(StoreError::Integrity);
+                }
+                self.financial.seals.insert(id, report);
+                records.push(Record::new("meta", financial_key(b"seal", id), raw.clone()));
+                self.retire_obsolete_pending();
+            }
+            Event::FinancialReport(raw) => {
+                let report = FinancialReport::decode(raw)?;
+                let id = report.transition.id()?;
+                let seal = self
+                    .financial
+                    .seals
+                    .get(&id)
+                    .ok_or(StoreError::HistoryUnavailable)?;
+                if report.statement()? != seal.statement()?
+                    || self.financial.reports.contains_key(&id)
+                {
+                    return Err(StoreError::Integrity);
+                }
+                let (old, target) = self.transition_rosters(&report.transition)?;
+                report.verify(&old, &target)?;
+                self.financial.reports.insert(id, report);
+                records.push(Record::new(
+                    "meta",
+                    financial_key(b"report", id),
+                    raw.clone(),
+                ));
+            }
+            Event::FinancialInstall(raw) => {
+                let manifest = Manifest::decode(raw)?;
+                let transition = manifest.transition()?;
+                let id = transition.id()?;
+                let (old, target) = self.transition_rosters(transition)?;
+                manifest.verify(&old, &target)?;
+                let own = self
+                    .financial
+                    .reports
+                    .get(&id)
+                    .ok_or(StoreError::HistoryUnavailable)?;
+                if manifest.reports.get(self.signer as usize) != Some(own)
+                    || self.financial.installs.contains_key(&id)
+                {
+                    return Err(StoreError::Integrity);
+                }
+                for report in &manifest.reports {
+                    for (tx, dependency) in self.check_report_dependencies(crypto, report)? {
+                        self.merge_dependency(tx, dependency)?;
+                    }
+                }
+                self.local.install_handover(&manifest, self.signer)?;
+                self.financial.installs.insert(id, manifest);
+                records.push(Record::new(
+                    "meta",
+                    financial_key(b"install", id),
+                    raw.clone(),
+                ));
+                self.retire_obsolete_pending();
+            }
+            Event::FinancialAck(raw) => {
+                let ack = InstallAck::decode(raw)?;
+                let id = ack.transition.id()?;
+                let manifest = self
+                    .financial
+                    .installs
+                    .get(&id)
+                    .ok_or(StoreError::HistoryUnavailable)?;
+                if ack.signer != self.signer || self.financial.acks.contains_key(&id) {
+                    return Err(StoreError::Integrity);
+                }
+                let (old, target) = self.transition_rosters(&ack.transition)?;
+                ack.verify(manifest, &old, &target)?;
+                self.financial.acks.insert(id, ack);
+                records.push(Record::new("meta", financial_key(b"ack", id), raw.clone()));
+            }
+            Event::FinancialRelease(raw) => {
+                let completion = Completion::decode(raw)?;
+                let id = completion.manifest.transition()?.id()?;
+                let (old, target) = self.transition_rosters(completion.manifest.transition()?)?;
+                completion.verify(&old, &target)?;
+                if self.financial.installs.get(&id) != Some(&completion.manifest)
+                    || self.financial.acks.get(&id) != completion.acks.get(self.signer as usize)
+                    || self.financial.releases.contains_key(&id)
+                {
+                    return Err(StoreError::Integrity);
+                }
+                self.local.release_handover(&completion)?;
+                self.financial.releases.insert(id, completion);
+                records.push(Record::new(
+                    "meta",
+                    financial_key(b"release", id),
+                    raw.clone(),
+                ));
+            }
+            Event::Continue {
+                authority,
+                phase,
+                payment,
+                rc,
+            } => {
+                let validated = checked.ok_or(StoreError::Integrity)?;
+                let p = validated.payment.as_ref().ok_or(StoreError::Integrity)?;
+                let tx = *p.tx_id();
+                let key = (*phase, tx, *authority);
+                if Some(*authority) != self.local.authority_tag()
+                    || self.financial.continuations.contains(&key)
+                    || self
+                        .financial
+                        .dependencies
+                        .get(&tx)
+                        .is_none_or(|d| d.payment != *payment)
+                {
+                    return Err(StoreError::Integrity);
+                }
+                let outcome = match phase {
+                    Phase::Reserve if rc.is_empty() => self.local.continue_reserve(&facts(p))?,
+                    Phase::Publish => self.local.continue_publish(
+                        &facts(p),
+                        validated.reserve.as_ref().ok_or(StoreError::Integrity)?,
+                    )?,
+                    _ => return Err(StoreError::Configuration),
+                };
+                if !matches!(outcome, Outcome::NewIntent | Outcome::ExistingIntent) {
+                    return Ok(Some(outcome));
+                }
+                self.financial.continuations.insert(key);
+                records.push(Record::new(
+                    "meta",
+                    continuation_key(*phase, tx, *authority),
+                    continuation_intent(self, *phase, tx, *authority)?,
+                ));
+                return Ok(Some(outcome));
+            }
+            Event::ContinuationSigned { authority, vote } => {
+                let vote = Vote::decode(vote)?;
+                let key = (vote.phase, vote.tx, *authority);
+                if vote.signer != self.signer
+                    || !self.financial.continuations.contains(&key)
+                    || self.financial.votes.contains_key(&key)
+                    || !self
+                        .local
+                        .continuation_permitted(vote.phase, vote.tx, *authority)
+                {
+                    return Err(StoreError::Integrity);
+                }
+                historical_roster(&self.ledger, Some(*authority))?
+                    .verify_vote(&self.ledger.context(), &vote)?;
+                let pending = PendingVote {
+                    id: seq,
+                    vote: vote.clone(),
+                    delivered: false,
+                };
+                self.financial.votes.insert(key, pending.clone());
+                self.financial.outbox.insert(seq, *authority);
+                self.outbox.insert(seq, pending.clone());
+                records.push(Record::new(
+                    "outbox",
+                    seq.to_be_bytes(),
+                    outbox_value(&pending),
+                ));
+                let mut value = vec![1, 1];
+                value.extend(authority.encode());
+                value.extend(vote.encode());
+                records.push(Record::new(
+                    "meta",
+                    continuation_key(vote.phase, vote.tx, *authority),
+                    value,
+                ));
+            }
+            _ => return Err(StoreError::Integrity),
+        }
+        Ok(None)
+    }
+}
+impl Inner {
+    pub(super) fn check_financial_capacity(
+        &self,
+        next: &State,
+        records: &codec::CheckedRecords,
+        event: &Event,
+    ) -> Result<(), StoreError> {
+        if !next.ledger.descriptor().financial_handover_enabled() {
+            return Ok(());
+        }
+        let mut global = 0usize;
+        let mut local = 0usize;
+        for (tx, dependency) in &next.financial.dependencies {
+            let len = dependency
+                .payment
+                .len()
+                .checked_add(
+                    Certificate::max_size(
+                        &next.ledger.cec_roster_at(
+                            next.ledger
+                                .height()
+                                .checked_add(1)
+                                .ok_or(StoreError::Limit)?,
+                        )?,
+                    )? * 3
+                        + 128,
+                )
+                .ok_or(StoreError::Limit)?;
+            global = global.checked_add(len).ok_or(StoreError::Limit)?;
+            if next.financial.authored.contains(tx) {
+                local = local.checked_add(len).ok_or(StoreError::Limit)?;
+            }
+        }
+        if global > GLOBAL_DEPENDENCY_BYTES
+            || local > LOCAL_DEPENDENCY_BYTES
+            || next.financial.authored.len() > cec_core::handover::MAX_LOCAL_PAYMENTS
+            || next.financial.dependencies.len() > cec_core::handover::MAX_PAYMENTS
+        {
+            return Err(StoreError::Busy);
+        }
+        let _ = event;
+        let headroom = next.financial.credit;
+        if self
+            .guard
+            .projected_len(records)?
+            .checked_add(headroom)
+            .is_none_or(|n| n > self.resources.max_journal_bytes)
+        {
+            return Err(StoreError::Busy);
+        }
+        Ok(())
+    }
+    pub(super) fn sign_continuation(
+        &mut self,
+        crypto: &NativeCrypto,
+        phase: Phase,
+        tx: Id,
+        authority: AuthorityTag,
+    ) -> Result<VoteOutcome, StoreError> {
+        if self.failed || self.state.integrity_halt || self.state.local.halted() {
+            return Ok(VoteOutcome::SafetyHalt);
+        }
+        self.state.require_handover()?;
+        if !self
+            .state
+            .local
+            .continuation_permitted(phase, tx, authority)
+        {
+            return Err(StoreError::Core(cec_core::Error::CertifiedConflict));
+        }
+        let key = (phase, tx, authority);
+        if let Some(vote) = self.state.financial.votes.get(&key) {
+            return Ok(VoteOutcome::Vote(vote.clone()));
+        }
+        if !self.state.financial.continuations.contains(&key) {
+            return Err(StoreError::HistoryUnavailable);
+        }
+        let approved = self
+            .store
+            .get("meta", &continuation_key(phase, tx, authority))?
+            .ok_or(StoreError::HistoryUnavailable)?;
+        if approved != continuation_intent(&self.state, phase, tx, authority)? {
+            self.failed = true;
+            return Err(StoreError::Integrity);
+        }
+        #[cfg(test)]
+        self.hit(crate::tests::Point::BeforeSign)?;
+        let vote = Vote {
+            phase,
+            tx,
+            signer: self.state.signer,
+            signature: self.key.sign(&approved[6..]).to_bytes(),
+        };
+        #[cfg(test)]
+        self.hit(crate::tests::Point::AfterSign)?;
+        self.persist(
+            crypto,
+            Event::ContinuationSigned {
+                authority,
+                vote: vote.encode(),
+            },
+            None,
+        )?;
+        #[cfg(test)]
+        self.hit(crate::tests::Point::BeforeReturn)?;
+        Ok(VoteOutcome::Vote(
+            self.state
+                .financial
+                .votes
+                .get(&key)
+                .ok_or(StoreError::Integrity)?
+                .clone(),
+        ))
+    }
+}
+/// Full remaining fixed-domain reservation, independent of current optional
+/// traffic. Every artifact/event is counted twice (row plus journal event), plus
+/// bounded per-record/guard framing. Each transition can require two report
+/// events, one manifest, one completion and one acknowledgement. The final term
+/// reserves every domain candidate's Reserve/Publish/continuation completion
+/// and the complete finite native block domain, without relying on a quorum count.
+/// Native state size is owned by the staking codec; empty consensus/reward/H+2
+/// progress consumes its reserved credit even while financial signing is paused.
+pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<u64, StoreError> {
+    let h = |n: usize| u64::try_from(n).map_err(|_| StoreError::Limit);
+    let report = h(cec_core::handover::MAX_REPORT_BYTES)?;
+    let manifest = h(cec_core::handover::MAX_MANIFEST_BYTES)?;
+    let completion = h(cec_core::handover::MAX_COMPLETION_BYTES)?;
+    let per_transition = report
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(manifest * 2))
+        .and_then(|n| n.checked_add(completion * 2))
+        .and_then(|n| n.checked_add(64 * 1024))
+        .ok_or(StoreError::Limit)?;
+    let cert = h(Certificate::max_size(&ledger.cec_roster_at(
+        ledger.height().checked_add(1).ok_or(StoreError::Limit)?,
+    )?)?)?;
+    let candidates = h(cec_core::handover::MAX_PAYMENTS)?;
+    let phase_work = (GLOBAL_DEPENDENCY_BYTES as u64)
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(candidates * (cert * 16 + 64 * 1024)))
+        .ok_or(StoreError::Limit)?;
+    let staking = ledger.staking().ok_or(StoreError::Configuration)?;
+    let processed = staking
+        .height()
+        .saturating_add(1)
+        .saturating_sub(staking.config().initial_height);
+    let blocks = (cec_ledger::staking::MAX_BLOCKS as u64).saturating_sub(processed);
+    let per_native_block = h(staking
+        .maximum_encoded_bytes()
+        .map_err(cec_ledger::LedgerError::Staking)?)?
+    .checked_add(h(cec_ledger::MAX_REGISTRY_STATE_BYTES)?)
+    .and_then(|n| n.checked_add(cec_ledger::NativeBlockInput::MAX_ENCODED_BYTES as u64 * 4))
+    .and_then(|n| n.checked_add(64 * 1024))
+    .ok_or(StoreError::Limit)?;
+    let native = blocks
+        .checked_mul(per_native_block)
+        .ok_or(StoreError::Limit)?;
+    per_transition
+        .checked_mul(transitions as u64)
+        .and_then(|n| n.checked_add(native))
+        .and_then(|n| n.checked_add(phase_work))
+        .and_then(|n| n.checked_add(ledger.descriptor().limits().max_checkpoint_bytes as u64 * 8))
+        .and_then(|n| n.checked_add(journal_halt_headroom(ledger).ok()?))
+        .ok_or(StoreError::Limit)
+}
+impl DurableWriter {
+    pub fn financial_candidate_status(
+        &self,
+        tx: Id,
+    ) -> Result<FinancialCandidateStatus, StoreError> {
+        let g = self.lock()?;
+        g.state.require_handover()?;
+        let projection = g.state.local.handover_projection()?;
+        Ok(FinancialCandidateStatus {
+            payment_known: g.state.financial.dependencies.contains_key(&tx),
+            fact_known: projection.facts.iter().any(|fact| fact.tx == tx),
+            restriction_count: projection
+                .restrictions
+                .iter()
+                .filter(|restriction| restriction.owner == tx)
+                .count(),
+        })
+    }
+    /// Recheck cached/outbox delivery against the serialized signing state.
+    /// A durable old vote remains evidence after a seal, but is no longer a
+    /// current signing response. Both original and continuation votes must match
+    /// their exact retained bytes and their own authority-specific intent.
+    pub fn validate_vote_emission(&self, pending: &PendingVote) -> Result<(), StoreError> {
+        let g = self.lock()?;
+        if g.failed
+            || g.state.integrity_halt
+            || g.state.local.halted()
+            || !g
+                .state
+                .vote_emission_permitted(&pending.vote, Some(pending.id))
+        {
+            return Err(StoreError::SigningHalted);
+        }
+        Ok(())
+    }
+    /// Recheck an exact durable response after encoding or an async handoff
+    /// discarded its outbox identifier. Delivered retries still require their
+    /// own current signing authority.
+    pub fn validate_signed_vote_emission(&self, vote: &Vote) -> Result<(), StoreError> {
+        let g = self.lock()?;
+        if g.failed
+            || g.state.integrity_halt
+            || g.state.local.halted()
+            || !g.state.vote_emission_permitted(vote, None)
+        {
+            return Err(StoreError::SigningHalted);
+        }
+        Ok(())
+    }
+    pub fn financial_handover_status(&self) -> Result<FinancialHandoverStatus, StoreError> {
+        let g = self.lock()?;
+        g.state.require_handover()?;
+        let installed = g.state.financial.installed_root()?;
+        Ok(FinancialHandoverStatus {
+            effective: g.state.local.authority_tag(),
+            financial: g.state.local.financial_authority_tag(),
+            ready: g.state.local.financial_ready() && !g.failed && !g.state.local.halted(),
+            sealed: g
+                .state
+                .financial
+                .seals
+                .keys()
+                .any(|id| !g.state.financial.releases.contains_key(id)),
+            installed,
+            reserved_journal_bytes: g.state.financial.credit,
+            max_journal_bytes: g.resources.max_journal_bytes,
+        })
+    }
+    pub fn handover_transition(&self) -> Result<Transition, StoreError> {
+        self.lock()?.state.financial_transition()
+    }
+    pub fn seal_financial(&self, transition: &Transition) -> Result<FinancialReport, StoreError> {
+        let mut g = self.lock()?;
+        g.state.require_handover()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        let id = transition.id()?;
+        if let Some(report) = g.state.financial.reports.get(&id) {
+            return Ok(report.clone());
+        }
+        if !g.state.financial.seals.contains_key(&id) {
+            if Some(transition.old.tag) != g.state.local.financial_authority_tag() {
+                return Err(StoreError::Configuration);
+            }
+            g.state.transition_rosters(transition)?;
+            let cut = g
+                .guard
+                .committed_seq
+                .checked_add(1)
+                .ok_or(StoreError::Limit)?;
+            let mut local = g.state.local.clone();
+            let projection = local.seal_handover(transition, g.state.signer, cut)?;
+            let dependencies = g.state.projection_dependencies(&projection)?;
+            let report = FinancialReport {
+                transition: transition.clone(),
+                signer: g.state.signer,
+                cut,
+                projection,
+                dependencies,
+                signature: [0; 64],
+            };
+            g.persist(&self.crypto, Event::FinancialSeal(report.encode()?), None)?;
+        }
+        let raw = g
+            .store
+            .get("meta", &financial_key(b"seal", id))?
+            .ok_or(StoreError::HistoryUnavailable)?;
+        let mut report = FinancialReport::decode(&raw)?;
+        if g.state.financial.seals.get(&id) != Some(&report) {
+            g.failed = true;
+            return Err(StoreError::Integrity);
+        }
+        report.signature = g.key.sign(&report.statement()?).to_bytes();
+        g.persist(&self.crypto, Event::FinancialReport(report.encode()?), None)?;
+        #[cfg(test)]
+        g.hit(crate::tests::Point::BeforeReturn)?;
+        Ok(report)
+    }
+    pub fn install_financial(&self, manifest: &Manifest) -> Result<InstallAck, StoreError> {
+        let mut g = self.lock()?;
+        g.state.require_handover()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        let transition = manifest.transition()?;
+        let id = transition.id()?;
+        if let Some(prior) = g.state.financial.installs.get(&id) {
+            if prior != manifest {
+                return Err(StoreError::Integrity);
+            }
+        } else {
+            g.persist(
+                &self.crypto,
+                Event::FinancialInstall(manifest.encode()?),
+                None,
+            )?;
+        }
+        if let Some(ack) = g.state.financial.acks.get(&id) {
+            return Ok(ack.clone());
+        }
+        let raw = g
+            .store
+            .get("meta", &financial_key(b"install", id))?
+            .ok_or(StoreError::HistoryUnavailable)?;
+        if raw != manifest.encode()? {
+            g.failed = true;
+            return Err(StoreError::Integrity);
+        }
+        let mut ack = InstallAck {
+            transition: transition.clone(),
+            manifest_root: manifest.root()?,
+            signer: g.state.signer,
+            signature: [0; 64],
+        };
+        ack.signature = g.key.sign(&ack.statement()?).to_bytes();
+        g.persist(&self.crypto, Event::FinancialAck(ack.encode()?), None)?;
+        #[cfg(test)]
+        g.hit(crate::tests::Point::BeforeReturn)?;
+        Ok(ack)
+    }
+    pub fn release_financial(&self, completion: &Completion) -> Result<(), StoreError> {
+        let mut g = self.lock()?;
+        g.state.require_handover()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        let id = completion.manifest.transition()?.id()?;
+        if let Some(prior) = g.state.financial.releases.get(&id) {
+            return if prior == completion {
+                Ok(())
+            } else {
+                Err(StoreError::Integrity)
+            };
+        }
+        g.persist(
+            &self.crypto,
+            Event::FinancialRelease(completion.encode()?),
+            None,
+        )?;
+        Ok(())
+    }
+    pub fn continue_financial(
+        &self,
+        phase: Phase,
+        payment: &[u8],
+        rc: Option<&[u8]>,
+    ) -> Result<VoteOutcome, StoreError> {
+        let authority = {
+            let g = self.lock()?;
+            g.state.require_handover()?;
+            g.state
+                .local
+                .authority_tag()
+                .ok_or(StoreError::Configuration)?
+        };
+        self.check_request_size(payment.len(), rc.map_or(0, |b| b.len()))?;
+        let event = Event::Continue {
+            authority,
+            phase,
+            payment: payment.to_vec(),
+            rc: rc.unwrap_or_default().to_vec(),
+        };
+        let validated = self.prevalidate(&event)?;
+        let p = validated.payment.as_ref().ok_or(StoreError::Integrity)?;
+        let tx = *p.tx_id();
+        let mut g = self.lock()?;
+        validated.check_current(&g.state.ledger, &event)?;
+        if !g
+            .state
+            .financial
+            .continuations
+            .contains(&(phase, tx, authority))
+        {
+            let result = g
+                .persist(&self.crypto, event, Some(&validated))?
+                .ok_or(StoreError::Integrity)?;
+            if result == Outcome::AlreadyCheckpointed {
+                return Ok(VoteOutcome::AlreadyCheckpointed);
+            }
+            if result == Outcome::SafetyHalt {
+                return Ok(VoteOutcome::SafetyHalt);
+            }
+        }
+        g.sign_continuation(&self.crypto, phase, tx, authority)
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    fn manifest(old_height: u64, target_height: u64) -> Manifest {
+        let keys = (1..=4)
+            .map(|n| SigningKey::from_bytes(&[n; 32]))
+            .collect::<Vec<_>>();
+        let members = keys
+            .iter()
+            .map(|key| (key.verifying_key().to_bytes(), 1))
+            .collect::<Vec<_>>();
+        let old = Roster::from_weighted_keys(&members, old_height, [old_height as u8; 32]).unwrap();
+        let target =
+            Roster::from_weighted_keys(&members, target_height, [target_height as u8; 32]).unwrap();
+        let transition = Transition::new(
+            cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            &old,
+            &target,
+            [4; 32],
+        )
+        .unwrap();
+        let reports = keys
+            .iter()
+            .enumerate()
+            .map(|(signer, key)| {
+                let mut report = FinancialReport {
+                    transition: transition.clone(),
+                    signer: signer as u32,
+                    cut: 1,
+                    projection: Default::default(),
+                    dependencies: vec![],
+                    signature: [0; 64],
+                };
+                report.signature = key.sign(&report.statement().unwrap()).to_bytes();
+                report
+            })
+            .collect();
+        Manifest::new(reports, &old, &target).unwrap()
+    }
+
+    #[test]
+    fn p5_installed_status_follows_target_height_not_hash_order() {
+        let early = manifest(1, 242);
+        let late = manifest(242, 482);
+        let expected = late.root().unwrap();
+        let mut state = FinancialState::default();
+        assert_eq!(state.installed_root().unwrap(), None);
+        // Transition IDs are hashes, with no chronological ordering guarantee.
+        state.installs.insert([255; 32], early);
+        state.installs.insert([0; 32], late);
+        assert_eq!(state.installed_root().unwrap(), Some(expected));
+    }
+}

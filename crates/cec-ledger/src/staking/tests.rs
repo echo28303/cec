@@ -8,6 +8,11 @@ use cec_nam::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::sync::OnceLock;
+fn only(s: &State) -> Id {
+    let ids = s.pool_ids();
+    assert_eq!(ids.len(), 1);
+    ids[0]
+}
 fn scalar(n: u8) -> FieldBytes {
     let mut b = [0; 32];
     b[0] = n;
@@ -41,88 +46,104 @@ fn resource_policy() -> cec_nam::fees::ResourcePolicy {
 }
 fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-    FIXTURE.get_or_init(|| {
-        let proof = nam_artifacts().identity();
-        let policy = resource_policy().id().unwrap();
-        let network = [43; 32];
-        let t = gp::TRILLION;
-        let owners =
-            [77, 88, 44].map(|n| FieldBytes::from_field(note::owner_hash(scalar(n).field())));
-        let finalizer = SigningKey::from_bytes(&[51; 32]);
-        let admin = SigningKey::from_bytes(&[52; 32]);
-        let consensus = SigningKey::from_bytes(&[53; 32]);
-        let bootstrap = Bootstrap {
+    FIXTURE.get_or_init(|| build_fixture(0))
+}
+fn build_fixture(rate: u32) -> Fixture {
+    build_fixture_sized(rate, false)
+}
+fn build_fixture_sized(rate: u32, small: bool) -> Fixture {
+    build_fixture_count(rate, small, 1)
+}
+fn build_fixture_count(rate: u32, small: bool, count: usize) -> Fixture {
+    let proof = nam_artifacts().identity();
+    let policy = resource_policy().id().unwrap();
+    let network = [43; 32];
+    let t = gp::TRILLION;
+    let owners = [77, 88, 44].map(|n| FieldBytes::from_field(note::owner_hash(scalar(n).field())));
+    let finalizer = SigningKey::from_bytes(&[51; 32]);
+    let bootstrap = Bootstrap {
+        network,
+        native_precision: 0,
+        admission_key: finalizer.verifying_key().to_bytes(),
+    }
+    .encode()
+    .unwrap();
+    let native = NativeSupply {
+        precision: 0,
+        genesis_issued: supply::GENESIS_CEC,
+        future_issued: 0,
+        burned: 0,
+        eligible_rewards: 0,
+    };
+    let registry = supply::encode_registry(&native, &[]).unwrap();
+    let allocations = [30 * t, 120 * t, 50 * t]
+        .into_iter()
+        .enumerate()
+        .map(|(i, amount)| Allocation {
+            asset: NATIVE,
+            ordinal: i as u32,
+            amount,
+            owner: owners[i],
+        })
+        .collect::<Vec<_>>();
+    let allocations = supply::encode_allocations(&allocations).unwrap();
+    let gc = GenesisConfig {
+        bootstrap: &bootstrap,
+        registry: &registry,
+        allocations: &allocations,
+    };
+    let allocation_state = AllocationState::initialize(&gc, &gc).unwrap();
+    let mut plan = gp::Plan {
+        config: gp::Config {
             network,
-            native_precision: 0,
-            admission_key: finalizer.verifying_key().to_bytes(),
-        }
-        .encode()
-        .unwrap();
-        let native = NativeSupply {
-            precision: 0,
-            genesis_issued: supply::GENESIS_CEC,
-            future_issued: 0,
-            burned: 0,
-            eligible_rewards: 0,
-        };
-        let registry = supply::encode_registry(&native, &[]).unwrap();
-        let allocations = [30 * t, 120 * t, 50 * t]
-            .into_iter()
-            .enumerate()
-            .map(|(i, amount)| Allocation {
-                asset: NATIVE,
-                ordinal: i as u32,
-                amount,
-                owner: owners[i],
-            })
-            .collect::<Vec<_>>();
-        let allocations = supply::encode_allocations(&allocations).unwrap();
-        let gc = GenesisConfig {
-            bootstrap: &bootstrap,
-            registry: &registry,
-            allocations: &allocations,
-        };
-        let allocation_state = AllocationState::initialize(&gc, &gc).unwrap();
-        let mut plan = gp::Plan {
-            config: gp::Config {
-                network,
-                campaign: [54; 32],
-                rules: [55; 32],
-                cutoff_policy: [56; 32],
-                finalizer: finalizer.verifying_key().to_bytes(),
-                protocol_self_bond_minimum: 2,
-                schedule: gp::Schedule {
-                    origin_height: 10,
-                    interval_blocks: 172800,
-                },
-                classes: vec![
-                    gp::AllocationClass::PublicRecipient,
-                    gp::AllocationClass::PublicInventory,
-                    gp::AllocationClass::PeerLync,
-                ],
+            campaign: [54; 32],
+            rules: [55; 32],
+            cutoff_policy: [56; 32],
+            finalizer: finalizer.verifying_key().to_bytes(),
+            protocol_self_bond_minimum: 2,
+            schedule: gp::Schedule {
+                origin_height: 10,
+                interval_blocks: 172800,
             },
-            registrations: vec![],
-            instructions: vec![],
-            finalizer_signature: [0; 64],
+            classes: vec![
+                gp::AllocationClass::PublicRecipient,
+                gp::AllocationClass::PublicInventory,
+                gp::AllocationClass::PeerLync,
+            ],
+        },
+        registrations: vec![],
+        instructions: vec![],
+        finalizer_signature: [0; 64],
+    };
+    let rc = plan
+        .registration_context(&allocation_state, proof, policy)
+        .unwrap();
+    let mut ids = Vec::new();
+    for i in 0..count {
+        let admin = SigningKey::from_bytes(&[52 + i as u8 * 2; 32]);
+        let consensus = SigningKey::from_bytes(&[53 + i as u8 * 2; 32]);
+        let local_rate = if count == 1 {
+            rate
+        } else if count == 33 && i == 0 {
+            100_000
+        } else {
+            [0, 100_000, 1_000_000][i % 3]
         };
-        let rc = plan
-            .registration_context(&allocation_state, proof, policy)
-            .unwrap();
         let registration = gp::Registration {
             pool: gp::stable_pool_id(network, admin.verifying_key().to_bytes()),
             operator: admin.verifying_key().to_bytes(),
             consensus: consensus.verifying_key().to_bytes(),
             financial_owner: owners[0],
-            initial_commission: 0,
-            commission: 0,
-            maximum_commission: 0,
+            initial_commission: local_rate,
+            commission: local_rate,
+            maximum_commission: local_rate,
             self_bond_minimum: 1,
             metadata: String::new(),
             sequence: 0,
-            paused: false,
+            paused: count == 5 && i == 4,
             retired: false,
         };
-        let pool = registration.pool;
+        ids.push(registration.pool);
         let admin_signature = admin
             .sign(&registration.admin_message(rc).unwrap())
             .to_bytes();
@@ -134,65 +155,127 @@ fn fixture() -> &'static Fixture {
             admin_signature,
             consensus_pop,
         });
-        let ic = plan
-            .instruction_context(&allocation_state, proof, policy)
+    }
+    plan.registrations.sort_by_key(|r| r.registration.pool);
+    let ic = plan
+        .instruction_context(&allocation_state, proof, policy)
+        .unwrap();
+    let artifacts = gp::OwnerArtifacts::derive().unwrap();
+    for (ordinal, amount, role, secret) in [
+        (0, if small { 3 } else { 3 * t }, Role::SelfBond, 77),
+        (
+            2,
+            if count == 33 {
+                40
+            } else if small {
+                1
+            } else {
+                t
+            },
+            Role::Delegation,
+            44,
+        ),
+    ] {
+        let instruction = gp::Instruction {
+            allocation: gp::AllocationKey {
+                asset: NATIVE,
+                ordinal,
+            },
+            revision: 1,
+            legs: if role == Role::SelfBond {
+                let mut legs = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| gp::Leg {
+                        pool: *id,
+                        amount: if count == 1 {
+                            amount
+                        } else {
+                            if count == 5 && i == 3 {
+                                1
+                            } else {
+                                (3 + i) as u64
+                            }
+                        },
+                        role,
+                    })
+                    .collect::<Vec<_>>();
+                legs.sort_by_key(|l| l.pool);
+                legs
+            } else {
+                let mut legs = vec![gp::Leg {
+                    pool: ids[0],
+                    amount,
+                    role,
+                }];
+                if count == 5 {
+                    for id in &ids[3..] {
+                        legs.push(gp::Leg {
+                            pool: *id,
+                            amount: 1,
+                            role,
+                        });
+                    }
+                }
+                if count == 33 {
+                    for id in &ids[1..] {
+                        legs.push(gp::Leg {
+                            pool: *id,
+                            amount: 1,
+                            role,
+                        });
+                    }
+                }
+                legs.sort_by_key(|l| l.pool);
+                legs
+            },
+        };
+        let evidence = artifacts
+            .prove(scalar(secret).field(), instruction.message(ic).unwrap())
             .unwrap();
-        let artifacts = gp::OwnerArtifacts::derive().unwrap();
-        for (ordinal, amount, role, secret) in
-            [(0, 3 * t, Role::SelfBond, 77), (2, t, Role::Delegation, 44)]
-        {
-            let instruction = gp::Instruction {
-                allocation: gp::AllocationKey {
-                    asset: NATIVE,
-                    ordinal,
-                },
-                revision: 1,
-                legs: vec![gp::Leg { pool, amount, role }],
-            };
-            let evidence = artifacts
-                .prove(scalar(secret).field(), instruction.message(ic).unwrap())
-                .unwrap();
-            plan.instructions.push(gp::SignedInstruction {
-                instruction,
-                evidence,
-            });
-        }
-        plan.finalizer_signature = finalizer
-            .sign(
-                &plan
-                    .manifest_message(&allocation_state, proof, policy)
-                    .unwrap(),
-            )
-            .to_bytes();
-        let bytes =
-            genesis::build_partitioned(&gc, proof, policy, &plan.encode().unwrap()).unwrap();
-        let trust = Trust {
-            artifact: genesis::artifact_identity(&bytes),
-            proof,
-            policy,
-        };
-        let genesis = Genesis::authenticate(&bytes, &trust).unwrap();
-        let delegator = genesis
-            .partition()
-            .entitlements()
-            .iter()
-            .find(|e| e.role == Role::Delegation)
-            .unwrap()
-            .identity;
-        let config = Config {
-            initial_height: 1,
-            protocol_minimum: 2,
-            trust_seconds: 5,
-            evidence_seconds: 6,
-            unbonding_seconds: 7,
-            local_profile: cec_core::pndr_s28_capacity::DposI5Local::identity(),
-        };
-        Fixture {
-            state: State::initialize(&genesis, &trust, config).unwrap(),
-            trust,
-            delegator,
-        }
-    })
+        plan.instructions.push(gp::SignedInstruction {
+            instruction,
+            evidence,
+        });
+    }
+    plan.finalizer_signature = finalizer
+        .sign(
+            &plan
+                .manifest_message(&allocation_state, proof, policy)
+                .unwrap(),
+        )
+        .to_bytes();
+    let bytes = genesis::build_partitioned(&gc, proof, policy, &plan.encode().unwrap()).unwrap();
+    let trust = Trust {
+        artifact: genesis::artifact_identity(&bytes),
+        proof,
+        policy,
+    };
+    let genesis = Genesis::authenticate(&bytes, &trust).unwrap();
+    let delegator = genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.role == Role::Delegation)
+        .unwrap()
+        .identity;
+    let config = Config {
+        initial_height: 1,
+        protocol_minimum: 2,
+        trust_seconds: 5,
+        evidence_seconds: 6,
+        unbonding_seconds: 7,
+        local_profile: if rate == 0 && count == 1 {
+            cec_core::pndr_s28_capacity::DposI5Local::identity()
+        } else {
+            commission_core_profile()
+        },
+    };
+    Fixture {
+        state: State::initialize(&genesis, &trust, config).unwrap(),
+        trust,
+        delegator,
+    }
 }
 fn block(s: &mut State, h: u64, reward: u64) {
     s.begin_finalized(h, h, 0, [h as u8 | 1; 32], [99; 32], &[])
@@ -207,14 +290,17 @@ fn staged(s: &mut State) -> Id {
     let id = [81; 32];
     let units = Units::new(m.units.get() / 2 + 1).unwrap();
     let pending = s.requested_metadata(&m, units, id).unwrap().pop().unwrap();
+    // Synthetic scheduler seam includes the output and first-block timestamp
+    // that the genuine common evaluator creates (covered separately).
+    s.commitments.push(scalar(201));
     s.spent.insert(id);
     s.requests.insert(
         id,
         scheduler::Request {
             statement: [82; 32],
             pending,
-            requested_height: s.height,
-            requested_seconds: s.seconds,
+            requested_height: s.height.max(s.config.initial_height),
+            requested_seconds: s.height.max(s.config.initial_height),
             effective_height: None,
             result: None,
             realized: false,
@@ -266,22 +352,22 @@ fn native_funded_order_immutable_result_repeat_and_codec() {
         }
     }
     assert_eq!(s.checkpoint(), anchor);
-    let quote = s.pool;
+    let quote = s.pools[&only(&s)].pool;
     let units = s.requests[&id].pending.units;
     let expected = quote.exit(units).unwrap();
     let begun = s
         .begin_finalized(242, 242, 0, [22; 32], [99; 32], &[])
         .unwrap();
     assert_eq!(begun.exits, vec![id]);
-    assert_eq!(s.pool, expected.0);
-    assert_eq!(s.held, expected.1);
+    assert_eq!(s.pools[&only(&s)].pool, expected.0);
+    assert_eq!(s.pools[&only(&s)].held, expected.1);
     assert!(s.encode().is_err());
     s.finish_finalized(4_000_000, 7).unwrap();
     let result = s.result(id).unwrap().clone();
     assert_eq!(result.quote_backing, quote.backing);
     assert_eq!(result.metadata.maturity_seconds, 249);
     assert_eq!(
-        s.pool.backing,
+        s.pools[&only(&s)].pool.backing,
         expected
             .0
             .backing
@@ -300,7 +386,7 @@ fn native_funded_order_immutable_result_repeat_and_codec() {
     trailing.push(0);
     assert!(State::decode(&f.state.genesis, &f.trust, s.config, &trailing).is_err());
     let mut version = bytes.clone();
-    version[6] = 2;
+    version[6] = 1;
     assert!(State::decode(&f.state.genesis, &f.trust, s.config, &version).is_err());
     for n in [0, 8, 100, bytes.len() - 1] {
         assert!(State::decode(&f.state.genesis, &f.trust, s.config, &bytes[..n]).is_err());
@@ -363,11 +449,8 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
     let entry = claim_receipt(&ledger, &e);
     let candidate = {
         let mut view = crate::state_view::MemoryView { ledger: &ledger };
-        let mut evaluator = crate::state_view::Evaluator::new(
-            &mut view,
-            ledger.descriptor(),
-            ledger.context(),
-        );
+        let mut evaluator =
+            crate::state_view::Evaluator::new(&mut view, ledger.descriptor(), ledger.context());
         let bytes = evaluator.entry_payment(&entry).unwrap().to_vec();
         let mut candidate = cec_nam::operation::Candidate::decode(&bytes).unwrap();
         assert_eq!(
@@ -386,9 +469,11 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
         let mut wrong_root = cec_nam::dpos::Statement::decode(statement).unwrap();
         wrong_root.native_root = candidate.body.root;
         *statement = wrong_root.encode().unwrap();
-        assert!(evaluator
-            .validate_candidate(&crypto, &candidate.encode().unwrap())
-            .is_err());
+        assert!(
+            evaluator
+                .validate_candidate(&crypto, &candidate.encode().unwrap())
+                .is_err()
+        );
         // A read-only bare verdict never fabricates the mandatory CEC receipt.
         assert!(evaluator.validate_payment(&crypto, &bytes).is_err());
         bytes
@@ -402,7 +487,9 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
             nanos: 0,
         }),
     };
-    let p = ledger.staking().unwrap().current();
+    let powers = ledger.staking().unwrap().current();
+    assert_eq!(powers.len(), 1);
+    let p = powers[0];
     let power = crate::NativePower {
         consensus: p.consensus,
         power: p.power,
@@ -467,13 +554,11 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
     assert!(ledger.staking().unwrap().check(&e.statement).is_err());
     {
         let mut view = crate::state_view::MemoryView { ledger: &ledger };
-        assert!(crate::state_view::Evaluator::new(
-            &mut view,
-            ledger.descriptor(),
-            ledger.context(),
-        )
-        .validate_candidate(&crypto, &candidate)
-        .is_err());
+        assert!(
+            crate::state_view::Evaluator::new(&mut view, ledger.descriptor(), ledger.context(),)
+                .validate_candidate(&crypto, &candidate)
+                .is_err()
+        );
     }
     let next_context = crate::BlockContext {
         height: 2,
@@ -590,7 +675,7 @@ fn authenticated_floor_epoch_origin_and_production_maturity() {
     s.finish_finalized(4_000_000, 0).unwrap();
     let e = ObservedEvidence {
         identity: [93; 32],
-        validator: Some(s.consensus),
+        validator: Some(s.pools[&only(&s)].consensus),
         offense_height: 250,
         offense_seconds: 250,
         offense_nanos: 0,
@@ -611,10 +696,17 @@ fn authenticated_floor_epoch_origin_and_production_maturity() {
 }
 
 fn initialized_ledger() -> (crate::Ledger, Vec<u8>, crate::InitializationTrust) {
-    let f = fixture();
+    initialized_ledger_from(fixture())
+}
+fn initialized_ledger_from(f: &Fixture) -> (crate::Ledger, Vec<u8>, crate::InitializationTrust) {
     let config = f.state.config();
-    let member = serde_json::json!({"cec_public_key_hex":hex::encode(SigningKey::from_bytes(&[52;32]).verifying_key().to_bytes()),"comet_public_key_hex":hex::encode(f.state.consensus),"transport_peer_id":libp2p_identity::Keypair::generate_ed25519().public().to_peer_id().to_string()});
-    let bytes=cec_core::cj::encode(&serde_json::json!({"schema_version":"cec-network-dpos-i5-local-v1","genesis_artifact":hex::encode(f.trust.artifact),"profile_id":hex::encode(f.trust.proof),"roster":[member],"consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":2*1024*1024,"max_checkpoint_bytes":8*1024*1024,"max_checkpoint_transactions":64},"resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":resource_policy().max_public_bytes,"max_work":resource_policy().max_work.to_string()},"staking":{"initial_height":config.initial_height,"protocol_minimum":config.protocol_minimum,"trust_seconds":config.trust_seconds,"evidence_seconds":config.evidence_seconds,"unbonding_seconds":config.unbonding_seconds,"local_profile_hex":hex::encode(config.local_profile)}})).unwrap();
+    let schema = if config.local_profile == commission_core_profile() {
+        "cec-network-dpos-s05-p2-core-v1"
+    } else {
+        "cec-network-dpos-i5-local-v1"
+    };
+    let member = serde_json::json!({"cec_public_key_hex":hex::encode(SigningKey::from_bytes(&[52;32]).verifying_key().to_bytes()),"comet_public_key_hex":hex::encode(f.state.pools[&only(&f.state)].consensus),"transport_peer_id":libp2p_identity::Keypair::generate_ed25519().public().to_peer_id().to_string()});
+    let bytes=cec_core::cj::encode(&serde_json::json!({"schema_version":schema,"genesis_artifact":hex::encode(f.trust.artifact),"profile_id":hex::encode(f.trust.proof),"roster":[member],"consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":2*1024*1024,"max_checkpoint_bytes":8*1024*1024,"max_checkpoint_transactions":64},"resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":resource_policy().max_public_bytes,"max_work":resource_policy().max_work.to_string()},"staking":{"initial_height":config.initial_height,"protocol_minimum":config.protocol_minimum,"trust_seconds":config.trust_seconds,"evidence_seconds":config.evidence_seconds,"unbonding_seconds":config.unbonding_seconds,"local_profile_hex":hex::encode(config.local_profile)}})).unwrap();
     let trust = crate::InitializationTrust {
         genesis: f.trust,
         descriptor: crate::descriptor_digest(&bytes),
@@ -649,13 +741,9 @@ fn common_memory_paged_finalized_subsidy_restart_and_preview_refusal() {
     assert_eq!(ledger.state_hash(), before);
     assert_eq!(ledger.issued(), issued);
     let st = ledger.staking().unwrap();
-    let power = |p: Power| crate::NativePower {
-        consensus: p.consensus,
-        power: p.power,
-    };
     let native = crate::NativeBlockInput {
-        current: vec![power(st.authority_at(1).unwrap())],
-        next: vec![power(st.authority_at(2).unwrap())],
+        current: scheduler::native_powers(st.authority_at(1).unwrap()),
+        next: scheduler::native_powers(st.authority_at(2).unwrap()),
         evidence_hash: [72; 32],
         evidence: vec![],
     };
@@ -799,3 +887,701 @@ fn canonical_native_input_bounds_and_nanosecond_maturity() {
     assert!(empty.encode().is_err());
     assert!(s.encode().is_ok());
 }
+
+#[test]
+fn s05_p1_finite_commission_bounds_price_carry_and_partition() {
+    use cec_nam::genesis_partition::COMMISSION_SCALE as D;
+    use rewards::accrue;
+    for rate in [0, 1, 100_000, D - 1, D] {
+        for backing in [1, 3, 100, 4096, 1_000_000] {
+            for supply in [1, backing] {
+                let mut pool =
+                    Pool::new(Units::new(backing).unwrap(), Units::new(supply).unwrap()).unwrap();
+                let mut reserve = Units::ZERO;
+                let mut carry = 0;
+                let mut assigned = 0u128;
+                let mut gross_sum = 0u128;
+                for gross in [0, 1, 7, 3, 4096, 1, 1, 0] {
+                    let old = pool;
+                    let a = accrue(pool, reserve, Units::new(gross).unwrap(), rate, carry).unwrap();
+                    assert_eq!(
+                        a.pool.backing.get() + a.reserve.get(),
+                        old.backing.get() + reserve.get() + gross
+                    );
+                    let post_net = old.backing.get() + gross - a.commission.get();
+                    assert!(a.pool.supply <= a.pool.backing);
+                    assert!(a.reserve.get() < post_net.div_ceil(old.supply.get()));
+                    let error = u128::from(a.cost.get()) * u128::from(old.supply.get())
+                        - u128::from(a.minted.get()) * u128::from(post_net);
+                    assert!(error < u128::from(a.pool.supply.get()));
+                    assigned += u128::from(a.commission.get());
+                    gross_sum += u128::from(gross);
+                    assert_eq!(
+                        assigned * u128::from(D) + u128::from(a.rate_carry),
+                        gross_sum * u128::from(rate)
+                    );
+                    pool = a.pool;
+                    reserve = a.reserve;
+                    carry = a.rate_carry;
+                }
+                let once = accrue(
+                    Pool::new(Units::new(backing).unwrap(), Units::new(supply).unwrap()).unwrap(),
+                    Units::ZERO,
+                    Units::new(gross_sum as u64).unwrap(),
+                    rate,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(once.commission.get() as u128, assigned);
+                assert_eq!(once.rate_carry, carry);
+            }
+        }
+    }
+    let p = Pool::new(Units::new(100).unwrap(), Units::new(100).unwrap()).unwrap();
+    let a = accrue(p, Units::ZERO, Units::new(10).unwrap(), 100_000, 0).unwrap();
+    assert_eq!(
+        (a.pool.backing.get(), a.pool.supply.get(), a.reserve.get()),
+        (109, 100, 1)
+    );
+    assert_eq!(a.commission.get(), 1); // ideal 100/109 shares remains an owned reserve at this scale.
+    for rate in [0, 1_000_000] {
+        let a = accrue(p, Units::ZERO, Units::new(10).unwrap(), rate, 0).unwrap();
+        assert_eq!(a.pool.backing.get() + a.reserve.get(), 110);
+        assert_eq!(a.pool.supply.get(), if rate == 0 { 100 } else { 110 });
+    }
+    assert!(accrue(p, Units::ZERO, Units::ZERO, 1_000_001, 0).is_err());
+    assert!(accrue(p, Units::ZERO, Units::ZERO, 1, 1_000_000).is_err());
+    let max = cec_nam::dpos::MAX;
+    for rate in [0, 100_000, 1_000_000] {
+        let a = accrue(
+            Pool::new(Units::new(1).unwrap(), Units::new(1).unwrap()).unwrap(),
+            Units::ZERO,
+            Units::new(max - 1).unwrap(),
+            rate,
+            0,
+        )
+        .unwrap();
+        assert_eq!(a.pool.backing.get() + a.reserve.get(), max);
+        assert!(a.pool.supply.get() <= max);
+    }
+}
+#[test]
+fn s05_p1_authenticated_rate_provenance_epoch_exit_and_codec() {
+    for rate in [100_000, 1_000_000] {
+        let f = build_fixture(rate);
+        let mut s = f.state.clone();
+        assert_eq!(s.commission_rate(only(&s)).unwrap(), rate);
+        let mut wrong = s.config;
+        wrong.local_profile = cec_core::pndr_s28_capacity::DposI5Local::identity();
+        assert!(State::initialize(&s.genesis, &f.trust, wrong).is_err());
+        let before = s.pools[&only(&s)].pool;
+        block(&mut s, 1, 4_000_000);
+        assert_eq!(
+            s.pools[&only(&s)].pool.backing.get() + s.pools[&only(&s)].commission.reserve.get(),
+            before.backing.get() + 4_000_000 * Q
+        );
+        let credit = s
+            .commission_credit(only(&s), CommissionKind::Shares)
+            .unwrap();
+        assert_ne!(
+            credit.metadata.exposures[0].history,
+            s.pools[&only(&s)].cohort
+        );
+        assert_eq!(credit.metadata.units, s.pools[&only(&s)].commission.minted);
+        assert_eq!(s.current, f.state.current);
+        // Reserve a real delegation exit without touching operator credit ownership.
+        let id = [81; 32];
+        let input = s.initial_metadata(f.delegator).unwrap();
+        let pending = s
+            .requested_metadata(&input, Units::new(input.units.get() / 2 + 1).unwrap(), id)
+            .unwrap()
+            .pop()
+            .unwrap();
+        s.commitments.push(scalar(202));
+        s.spent.insert(id);
+        s.requests.insert(
+            id,
+            scheduler::Request {
+                statement: [82; 32],
+                pending,
+                requested_height: 1,
+                requested_seconds: 1,
+                effective_height: None,
+                result: None,
+                realized: false,
+            },
+        );
+        for h in 2..=240 {
+            block(&mut s, h, 4_000_000);
+        }
+        let emitted = s.authority_at(242).unwrap();
+        let snapshot = s.pools[&only(&s)].pool;
+        block(&mut s, 241, 4_000_000);
+        assert_eq!(s.authority_at(242).unwrap(), emitted);
+        let before_e = s.pools[&only(&s)].pool;
+        block(&mut s, 242, 4_000_000);
+        let result = s.result(id).unwrap();
+        assert_eq!(result.quote_backing, before_e.backing);
+        assert_eq!(result.quote_supply, before_e.supply);
+        assert_eq!(result.metadata.maturity_seconds, 249);
+        assert_eq!(s.current, emitted);
+        assert!(snapshot.backing < before_e.backing);
+        let bytes = s.encode().unwrap();
+        let decoded = State::decode(&s.genesis, &f.trust, s.config, &bytes).unwrap();
+        assert_eq!(decoded.state_hash().unwrap(), s.state_hash().unwrap());
+        let mut old = bytes.clone();
+        old[6] = 1;
+        assert!(State::decode(&s.genesis, &f.trust, s.config, &old).is_err());
+        let mut changed = s.clone();
+        let id = only(&changed);
+        changed.pools.get_mut(&id).unwrap().commission.rate_carry ^= 1;
+        assert!(changed.encode().is_err());
+        let mut changed = s.clone();
+        let id = only(&changed);
+        changed
+            .blocks
+            .get_mut(&1)
+            .unwrap()
+            .allocations
+            .get_mut(&id)
+            .unwrap()
+            .minted = Units::ZERO;
+        assert!(changed.encode().is_err());
+    }
+}
+
+#[test]
+fn s05_p1_terminal_post_reward_owner_claims_without_extra_block() {
+    let f = build_fixture_sized(100_000, true);
+    let mut state = f.state.clone();
+    // This is the admitted core horizon, not a native network or a 200M-block replay.
+    for h in 1..MAX_BLOCKS as u64 {
+        block(&mut state, h, 1);
+    }
+    let anchor = state.checkpoint();
+    let h = MAX_BLOCKS as u64;
+    let mut quote = state.clone();
+    block(&mut quote, h, 7);
+    // Current containing block hash is excluded from the authorization digest:
+    // owners can quote economics without predicting a hash containing their proof.
+    quote.blocks.get_mut(&h).unwrap().block = [123; 32];
+    let shares = quote
+        .commission_credit(only(&quote), CommissionKind::Shares)
+        .unwrap();
+    let reserve = quote
+        .commission_credit(only(&quote), CommissionKind::Reserve)
+        .unwrap();
+    let artifacts = Artifacts::derive().unwrap();
+    let witness = |credit: &CommissionCredit| {
+        Witness::commission_adoption(
+            state.binding(),
+            anchor,
+            credit.identity,
+            scalar(77).field(),
+            credit.metadata.clone(),
+            state.genesis.context().identity(),
+            state.genesis.root(),
+        )
+        .unwrap()
+    };
+    let share_proof = artifacts.prove(&witness(&shares)).unwrap();
+    let reserve_proof = artifacts.prove(&witness(&reserve)).unwrap();
+    let share_checked = artifacts.verify(&share_proof).unwrap();
+    let reserve_checked = artifacts.verify(&reserve_proof).unwrap();
+    block(&mut state, h, 7);
+    assert_eq!(
+        state
+            .commission_credit(only(&state), CommissionKind::Shares)
+            .unwrap()
+            .identity,
+        shares.identity
+    );
+    let before = state.pools[&only(&state)].pool;
+    let held = state.pools[&only(&state)].held;
+    assert!(state.apply_checked(&share_checked).is_err());
+    state
+        .apply_commission_after_reward(&share_checked, anchor)
+        .unwrap();
+    state
+        .apply_commission_after_reward(&reserve_checked, anchor)
+        .unwrap();
+    assert_eq!(state.pools[&only(&state)].pool, before);
+    assert_eq!(
+        state.pools[&only(&state)].held,
+        held.checked_add(reserve.metadata.units).unwrap()
+    );
+    assert_eq!(
+        state.pools[&only(&state)].commission.minted,
+        state.pools[&only(&state)].commission.claimed_units
+    );
+    assert_eq!(state.pools[&only(&state)].commission.reserve, Units::ZERO);
+    assert!(
+        state
+            .apply_commission_after_reward(&share_checked, anchor)
+            .is_err()
+    );
+    let bytes = state.encode().unwrap();
+    let reopened = State::decode(&state.genesis, &f.trust, state.config, &bytes).unwrap();
+    assert_eq!(reopened.encode().unwrap(), bytes);
+    assert!(
+        state
+            .begin_finalized(h + 1, h + 1, 0, [1; 32], [99; 32], &[])
+            .is_err()
+    );
+    println!(
+        "S05-P1 terminal PASS: two genuine post-reward owner association proofs, final shares+reserve materialized in existing last block; no extra block/quota/subsidy change"
+    );
+}
+
+#[test]
+fn s05_p2_subsidy_counter_boundary_and_fees_only_commission() {
+    let f = build_fixture_count(100_000, true, 3);
+    let mut state = f.state;
+    let mut registry = state.genesis.registry().clone();
+    let old = registry.encode_records().unwrap();
+    let native = NativeSupply {
+        precision: 0,
+        genesis_issued: supply::GENESIS_CEC,
+        future_issued: 4_000_000 * u128::from(supply::ELIGIBLE_BLOCKS - 1),
+        burned: 0,
+        eligible_rewards: supply::ELIGIBLE_BLOCKS - 1,
+    };
+    let records = supply::encode_registry(&native, &[]).unwrap();
+    assert_eq!(records.len(), old.len());
+    let mut bytes = registry.encode().unwrap();
+    let start = bytes.windows(old.len()).position(|w| w == old).unwrap();
+    bytes[start..start + old.len()].copy_from_slice(&records);
+    registry = cec_nam::registry::Registry::decode(&bytes).unwrap();
+    let last = registry.finalize_native_subsidy().unwrap();
+    assert_eq!(last, 4_000_000);
+    block(&mut state, 1, last);
+    assert_eq!(registry.native().future_issued, 800_000_000_000_000);
+    assert_eq!(
+        registry.native().genesis_issued + registry.native().future_issued,
+        1_000_000_000_000_000
+    );
+    let exhausted = registry.encode().unwrap();
+    assert_eq!(registry.finalize_native_subsidy().unwrap(), 0);
+    assert_eq!(registry.encode().unwrap(), exhausted);
+    let before = state.diagnostics();
+    state
+        .begin_finalized(2, 2, 0, [2; 32], [99; 32], &[])
+        .unwrap();
+    state.finish_finalized(0, 7).unwrap();
+    let after = state.diagnostics();
+    assert_eq!(
+        after.backing.get() + after.commission_reserve.get(),
+        before.backing.get() + before.commission_reserve.get() + 7 * Q
+    );
+    assert_eq!(state.funded_subsidy_atoms(), 4_000_000);
+    assert_eq!(state.funded_fee_atoms(), 7);
+    let expected = registry::allocate(7, &state.current()).unwrap();
+    assert_eq!(
+        state.blocks[&2]
+            .allocations
+            .iter()
+            .map(|(id, a)| (*id, a.allocation_atoms))
+            .collect::<BTreeMap<_, _>>(),
+        expected
+    );
+    let before = state.pools.clone();
+    block(&mut state, 3, 0);
+    assert!(state.pools == before);
+    assert!(
+        state.blocks[&3]
+            .allocations
+            .values()
+            .all(|a| a.allocation_atoms == 0)
+    );
+    state.encode().unwrap();
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+fn s05_p1_core_profile_refuses_native_permits() {
+    let f = build_fixture(100_000);
+    let (mut ledger, _, _) = initialized_ledger_from(&f);
+    assert!(!ledger.descriptor().network_admission_allowed());
+    assert!(ledger.authorize_dpos_i5_local(b"{}", [1; 32]).is_err());
+    assert!(ledger.authorize_pndr_local(b"{}", [1; 32]).is_err());
+    assert!(!ledger.descriptor().network_admission_allowed());
+}
+
+#[test]
+fn s05_p2_combined_largest_remainder_bounds_and_authority() {
+    for n in [1usize, 3, 32] {
+        let powers = (1..=n)
+            .map(|i| Power {
+                pool: [i as u8; 32],
+                consensus: [i as u8 + 40; 32],
+                power: i as u64,
+            })
+            .collect::<Vec<_>>();
+        for gross in [0u64, 1, 2, 7, 4_000_001, cec_nam::supply::TOTAL_CEC as u64] {
+            let a = registry::allocate(gross, &powers).unwrap();
+            assert_eq!(a.values().sum::<u64>(), gross);
+            let total = powers.iter().map(|p| u128::from(p.power)).sum::<u128>();
+            for p in &powers {
+                let numerator = u128::from(gross) * u128::from(p.power);
+                let assigned = u128::from(a[&p.pool]) * total;
+                assert!(assigned.abs_diff(numerator) < total);
+                assert!(
+                    a[&p.pool] == (numerator / total) as u64
+                        || a[&p.pool] == numerator.div_ceil(total) as u64
+                );
+            }
+            let reverse_map = powers
+                .iter()
+                .rev()
+                .map(|p| (p.pool, *p))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                registry::allocate(gross, &reverse_map.into_values().collect::<Vec<_>>()).unwrap(),
+                a
+            );
+            let mut reversed = powers.clone();
+            reversed.reverse();
+            if n > 1 {
+                assert!(registry::allocate(gross, &reversed).is_err());
+            }
+        }
+    }
+    let ps = (1..=3)
+        .map(|i| Power {
+            pool: [i; 32],
+            consensus: [i + 10; 32],
+            power: 1,
+        })
+        .collect::<Vec<_>>();
+    let a = registry::allocate(4_000_001, &ps).unwrap();
+    assert_eq!(
+        a.values().copied().collect::<Vec<_>>(),
+        vec![1_333_334, 1_333_334, 1_333_333]
+    );
+    let subsidy = registry::allocate(4_000_000, &ps).unwrap();
+    let fee = registry::allocate(1, &ps).unwrap();
+    assert_ne!(a[&ps[0].pool], subsidy[&ps[0].pool] + fee[&ps[0].pool]);
+    assert_eq!(
+        registry::allocate(4_000_000 + [2, 3, 2].iter().sum::<u64>(), &ps).unwrap(),
+        registry::allocate(4_000_007, &ps).unwrap()
+    );
+    for mut bad in [
+        vec![],
+        vec![ps[0]; 2],
+        (1..=33)
+            .map(|i| Power {
+                pool: [i; 32],
+                consensus: [i + 40; 32],
+                power: 1,
+            })
+            .collect(),
+    ] {
+        assert!(registry::allocate(1, &bad).is_err());
+        bad.clear();
+    }
+    for (index, changed) in [
+        (0, Power { power: 0, ..ps[0] }),
+        (
+            1,
+            Power {
+                consensus: ps[0].consensus,
+                ..ps[1]
+            },
+        ),
+        (
+            0,
+            Power {
+                pool: [0; 32],
+                ..ps[0]
+            },
+        ),
+        (
+            0,
+            Power {
+                power: u64::MAX,
+                ..ps[0]
+            },
+        ),
+    ] {
+        let mut bad = ps.clone();
+        bad[index] = changed;
+        assert!(registry::allocate(1, &bad).is_err());
+    }
+    assert!(registry::allocate(u64::MAX, &ps).is_err());
+}
+
+#[test]
+fn s05_p2_same_owner_pool_bound_credits_and_nonfirst_tamper() {
+    let f = build_fixture_count(100_000, true, 3);
+    let mut s = f.state.clone();
+    block(&mut s, 1, 4_000_000);
+    let ids = s.pool_ids();
+    assert_eq!(s.current().len(), 3);
+    let paying = ids
+        .iter()
+        .copied()
+        .filter(|id| s.commission_rate(*id).unwrap() > 0)
+        .collect::<Vec<_>>();
+    let a = s
+        .commission_credit(paying[0], CommissionKind::Shares)
+        .unwrap();
+    let b = s
+        .commission_credit(paying[1], CommissionKind::Shares)
+        .unwrap();
+    assert!(s.financial_owner(paying[0]).unwrap() == s.financial_owner(paying[1]).unwrap());
+    assert_ne!(a.identity, b.identity);
+    let artifacts = Artifacts::derive().unwrap();
+    let witness = Witness::adoption(
+        s.binding(),
+        s.checkpoint(),
+        a.identity,
+        scalar(77).field(),
+        a.metadata.clone(),
+        s.genesis.context().identity(),
+        s.genesis.root(),
+    )
+    .unwrap();
+    let proof = artifacts.prove(&witness).unwrap();
+    let checked = artifacts.verify(&proof).unwrap();
+    let mut foreign_metadata = a.metadata.clone();
+    foreign_metadata.pool = paying[1];
+    let foreign_witness = Witness::adoption(
+        s.binding(),
+        s.checkpoint(),
+        a.identity,
+        scalar(77).field(),
+        foreign_metadata,
+        s.genesis.context().identity(),
+        s.genesis.root(),
+    )
+    .unwrap();
+    let foreign = artifacts.prove(&foreign_witness).unwrap();
+    // This owner's proof is genuine for both pools. The current pool/credit
+    // association, rather than a broken old proof, refuses the crossed right.
+    artifacts.verify(&foreign).unwrap();
+    assert!(s.check(&foreign.statement).is_err());
+    assert!(s.pending_credit(paying[1], a.identity).is_err());
+    s.begin_finalized(2, 2, 0, [3; 32], [99; 32], &[]).unwrap();
+    s.apply_checked(&checked).unwrap();
+    s.finish_finalized(0, 0).unwrap();
+    let bytes = s.encode().unwrap();
+    assert_eq!(
+        State::decode(&s.genesis, &f.trust, s.config, &bytes)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        bytes
+    );
+    let mut bad = s.clone();
+    bad.pools.get_mut(&ids[1]).unwrap().commission.rate_carry ^= 1;
+    assert!(bad.encode().is_err());
+    let mut bad = s.clone();
+    bad.blocks
+        .get_mut(&1)
+        .unwrap()
+        .allocations
+        .get_mut(&ids[1])
+        .unwrap()
+        .allocation_atoms += 1;
+    assert!(bad.encode().is_err());
+    let mut bad = s.clone();
+    bad.current[1].power += 1;
+    bad.history.get_mut(&1).unwrap()[1].power += 1;
+    assert!(bad.encode().is_err());
+    let mut wrong = checked.statement().clone();
+    wrong.binding = [7; 32];
+    assert!(s.check(&wrong).is_err());
+    assert!(s.authority_snapshot(0).is_err());
+    assert!(s.authority_snapshot(5).is_err());
+}
+
+#[test]
+fn s05_p2_inactive_exits_selection_and_storage_bounds() {
+    let f = build_fixture_count(100_000, true, 5);
+    let s = f.state;
+    let authority = s.current();
+    assert_eq!(authority.len(), 3);
+    for p in s.genesis.partition().pools().iter().filter(|p| !p.selected) {
+        let e = s
+            .genesis
+            .partition()
+            .entitlements()
+            .iter()
+            .find(|e| e.pool == p.registration.pool && e.role == Role::Delegation)
+            .unwrap();
+        let m = s.initial_metadata(e.identity).unwrap();
+        s.requested_metadata(&m, m.units, [91; 32]).unwrap();
+        let mut state = s.clone();
+        block(&mut state, 1, 0);
+        state
+            .begin_finalized(2, 2, 17, [2; 32], [99; 32], &[])
+            .unwrap();
+        let id = [91; 32];
+        let pending = state
+            .requested_metadata(&m, m.units, id)
+            .unwrap()
+            .pop()
+            .unwrap();
+        state.commitments.push(scalar(209));
+        state.spent.insert(id);
+        state.requests.insert(
+            id,
+            scheduler::Request {
+                statement: [92; 32],
+                pending,
+                requested_height: 2,
+                requested_seconds: 2,
+                effective_height: None,
+                result: None,
+                realized: false,
+            },
+        );
+        state.finish_finalized(0, 0).unwrap();
+        let result = state.result(id).unwrap();
+        assert_eq!(result.effective_height, 2);
+        assert_eq!(result.metadata.maturity_seconds, 10);
+        assert_eq!(state.current, authority);
+        state.encode().unwrap();
+    }
+    assert_eq!(s.current(), authority);
+    let mut funded = s.clone();
+    block(&mut funded, 1, 4_000_001);
+    for p in s.genesis.partition().pools().iter().filter(|p| !p.selected) {
+        let id = p.registration.pool;
+        assert_eq!(funded.diagnostics_for(id).unwrap().funded_rewards, 0);
+        assert!(funded.pools[&id].commission == s.pools[&id].commission);
+    }
+    // Existing exact ranking sees all33 candidates, truncates32, excludes one;
+    // stable-ID input normalization and incumbent ties cannot change fee tie policy.
+    let f = build_fixture_count(100_000, true, 33);
+    let mut s = f.state;
+    assert_eq!(s.current().len(), 32);
+    block(&mut s, 1, 1);
+    assert_eq!(s.blocks[&1].allocations.len(), 32);
+    for id in s
+        .pool_ids()
+        .into_iter()
+        .filter(|id| !s.blocks[&1].allocations.contains_key(id))
+    {
+        assert_eq!(s.diagnostics_for(id).unwrap().funded_rewards, 0);
+    }
+    assert!(codec::capacity_bytes(32, 32).unwrap() <= MAX_STATE_BYTES);
+    assert!(codec::capacity_bytes(0, 0).is_err());
+    let id = s.pool_ids()[1];
+    for field in [0, 1] {
+        let mut bad = s.clone();
+        let p = bad.pools.get_mut(&id).unwrap();
+        if field == 0 {
+            p.funded_rewards = u128::MAX;
+        } else {
+            p.paid_native = u128::MAX;
+        }
+        assert!(bad.encode().is_err());
+    }
+}
+
+#[test]
+fn s05_p2_membership_change_retains_local_carry_and_emitted_backing() {
+    let f = build_fixture_count(100_000, true, 33);
+    let mut s = f.state;
+    let leaving = s
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.role == Role::Delegation && e.amount == 40)
+        .unwrap()
+        .clone();
+    assert!(s.current.iter().any(|p| p.pool == leaving.pool));
+    block(&mut s, 1, 1);
+    let request = [211; 32];
+    let m = s.initial_metadata(leaving.identity).unwrap();
+    let pending = s
+        .requested_metadata(&m, m.units, request)
+        .unwrap()
+        .pop()
+        .unwrap();
+    s.commitments.push(scalar(207));
+    s.spent.insert(request);
+    s.requests.insert(
+        request,
+        scheduler::Request {
+            statement: [212; 32],
+            pending,
+            requested_height: 1,
+            requested_seconds: 1,
+            effective_height: None,
+            result: None,
+            realized: false,
+        },
+    );
+    for h in 2..=240 {
+        block(&mut s, h, 0);
+    }
+    let emitted = s.authority_at(242).unwrap();
+    let entering = emitted
+        .iter()
+        .find(|p| !s.current.iter().any(|old| old.pool == p.pool))
+        .unwrap()
+        .pool;
+    assert!(!emitted.iter().any(|p| p.pool == leaving.pool));
+    block(&mut s, 241, 1);
+    // Entering backing is committed by the finalized H update. A later owner
+    // withdrawal must not rewrite it or take backing out before activation.
+    let right = s
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.pool == entering && e.role == Role::Delegation)
+        .unwrap()
+        .identity;
+    let m = s.initial_metadata(right).unwrap();
+    let late = [213; 32];
+    let pending = s
+        .requested_metadata(&m, m.units, late)
+        .unwrap()
+        .pop()
+        .unwrap();
+    s.commitments.push(scalar(208));
+    s.spent.insert(late);
+    s.requests.insert(
+        late,
+        scheduler::Request {
+            statement: [214; 32],
+            pending,
+            requested_height: 241,
+            requested_seconds: 241,
+            effective_height: None,
+            result: None,
+            realized: false,
+        },
+    );
+    let leaving_commission = s.pools[&leaving.pool].commission.clone();
+    let entering_before = s.diagnostics_for(entering).unwrap();
+    block(&mut s, 242, 4_000_000);
+    assert_eq!(s.current, emitted);
+    assert!(s.result(late).is_none());
+    assert!(s.pools[&leaving.pool].commission == leaving_commission);
+    assert_eq!(
+        s.blocks[&242].allocations.contains_key(&leaving.pool),
+        false
+    );
+    assert!(s.diagnostics_for(entering).unwrap().funded_rewards > entering_before.funded_rewards);
+    for h in 243..=482 {
+        block(&mut s, h, 4_000_000);
+    }
+    assert_eq!(s.result(late).unwrap().effective_height, 482);
+    assert!(s.pools[&leaving.pool].commission == leaving_commission);
+    let bytes = s.encode().unwrap();
+    assert_eq!(
+        State::decode(&s.genesis, &f.trust, s.config, &bytes)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        bytes
+    );
+}
+
+#[path = "p3_tests.rs"]
+mod p3_tests;

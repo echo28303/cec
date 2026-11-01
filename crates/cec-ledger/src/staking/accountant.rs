@@ -1,5 +1,5 @@
 use super::*;
-use cec_nam::dpos::{split_metadata, Action, Artifacts, CheckedClaim, Metadata, Statement};
+use cec_nam::dpos::{Action, Artifacts, CheckedClaim, Metadata, Statement, split_metadata};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClaimEffects {
@@ -16,7 +16,7 @@ impl State {
         request: Id,
     ) -> Result<Vec<Metadata>> {
         if !input.class.is_shares()
-            || input.pool != self.pool_id
+            || !self.pools.contains_key(&input.pool)
             || input.role != Role::Delegation
             || units == Units::ZERO
             || units > input.units
@@ -38,25 +38,42 @@ impl State {
         let reserved = self
             .requests
             .values()
-            .filter(|r| r.result.is_none())
+            .filter(|r| r.result.is_none() && r.pending.pool == input.pool)
             .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.pending.units))?;
-        if reserved.checked_add(units)? > self.delegation {
+        let p = self.account(input.pool)?;
+        if reserved.checked_add(units)? > p.delegation {
             return Err(Reject::Bounds);
         }
-        let (projected, _) = self.pool.exit(reserved.checked_add(units)?)?;
-        registry::select(
-            self.pool_id,
-            self.consensus,
-            projected,
-            self.operator,
-            self.minimum,
+        let (projected, _) = p.pool.exit(reserved.checked_add(units)?)?;
+        // Preserve an eligible operator's exact self-bond guarantee, while a
+        // preexisting inactive candidate's delegation is still allowed to exit.
+        match registry::select(input.pool, p.consensus, p.pool, p.operator, p.minimum) {
+            Ok(_) => {
+                registry::select(input.pool, p.consensus, projected, p.operator, p.minimum)?;
+            }
+            Err(Reject::Authorization) => {}
+            Err(e) => return Err(e),
+        }
+        let mut accounts = self.pools.clone();
+        for r in self.requests.values().filter(|r| r.result.is_none()) {
+            let p = accounts.get_mut(&r.pending.pool).ok_or(Reject::State)?;
+            p.pool = p.pool.exit(r.pending.units)?.0;
+            p.delegation = p.delegation.checked_sub(r.pending.units)?;
+        }
+        let p = accounts.get_mut(&input.pool).ok_or(Reject::State)?;
+        p.pool = p.pool.exit(units)?.0;
+        p.delegation = p.delegation.checked_sub(units)?;
+        registry::select_all(
+            &accounts,
+            &self.current.iter().map(|p| p.pool).collect(),
+            &self.genesis,
         )?;
         Ok(outputs)
     }
     fn check_cohort(&self, m: &Metadata) -> Result<()> {
-        if m.pool != self.pool_id
+        if !self.pools.contains_key(&m.pool)
             || m.exposures.len() != 1
-            || m.exposures[0].history != self.cohort
+            || m.exposures[0].history != self.account(m.pool)?.cohort
             || m.exposures[0].accounted != Units::ZERO
             || m.exposures[0].paid != Units::ZERO
             || m.exposures[0].debt != Units::ZERO
@@ -84,7 +101,7 @@ impl State {
             .ok_or(Reject::Authorization)
     }
     pub fn redeemed_metadata(&self, input: &Metadata) -> Result<(Metadata, u64)> {
-        if input.pool != self.pool_id
+        if !self.pools.contains_key(&input.pool)
             || input.class != Class::Resolved
             || input.role != Role::Delegation
             || u128::from(self.seconds) < input.maturity_seconds
@@ -112,7 +129,7 @@ impl State {
         ))
     }
     pub fn merged_metadata(&self, a: &Metadata, b: &Metadata) -> Result<(Metadata, u64)> {
-        if a.pool != self.pool_id
+        if !self.pools.contains_key(&a.pool)
             || a.pool != b.pool
             || a.role != b.role
             || a.class != Class::Mature
@@ -129,29 +146,53 @@ impl State {
         Ok((output, atoms))
     }
     pub fn check(&self, s: &Statement) -> Result<()> {
+        self.check_at(s, self.checkpoint())
+    }
+    fn check_at(&self, s: &Statement, checkpoint: Id) -> Result<()> {
+        if self.config.reward_only()
+            || (self.config.native_financial()
+                && !matches!(s.action, Action::Adopt | Action::RequestExit))
+        {
+            return Err(Reject::Authorization);
+        }
         s.encode()?;
+        // P5 adopts only authenticated original genesis entitlements. The normal
+        // commission-credit fallback is outside its prospective action permit.
+        if self.config.native_financial() && s.action == Action::Adopt {
+            self.entitlement(s.entitlement)?;
+        }
         if s.nam_context != self.genesis.context().identity()
             || s.binding != self.binding
             || s.profile != Artifacts::profile()
         {
             return Err(Reject::Context);
         }
-        if (s.action == Action::Adopt && self.consumed.contains(&s.entitlement))
+        if (matches!(s.action, Action::Adopt | Action::AdoptCommission)
+            && self.consumed.contains(&s.entitlement))
             || s.nullifiers.iter().any(|n| self.spent.contains(&n.bytes()))
         {
             return Err(Reject::Conflict);
         }
-        if s.checkpoint != self.checkpoint() {
+        if s.checkpoint != checkpoint {
             return Err(Reject::Context);
         }
         let outputs = s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
-        if s.action == Action::Adopt {
+        if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.consumed.contains(&s.entitlement) {
                 return Err(Reject::Conflict);
             }
-            if self.entitlement(s.entitlement)?.owner != s.genesis_owner
-                || outputs != vec![self.initial_metadata(s.entitlement)?]
+            let (owner, metadata) = if s.action == Action::Adopt
+                && let Ok(e) = self.entitlement(s.entitlement)
             {
+                (e.owner, self.initial_metadata(s.entitlement)?)
+            } else {
+                (
+                    self.financial_owner(outputs[0].pool)?,
+                    self.pending_credit(outputs[0].pool, s.entitlement)?
+                        .metadata,
+                )
+            };
+            if owner != s.genesis_owner || outputs != vec![metadata] {
                 return Err(Reject::Context);
             }
         } else {
@@ -195,11 +236,17 @@ impl State {
                 return Err(Reject::Context);
             }
         }
-        if s.payout_atoms > 0 && Units::from_atoms(s.payout_atoms)? > self.held {
+        if s.payout_atoms > 0
+            && Units::from_atoms(s.payout_atoms)? > self.account(s.inputs[0].pool)?.held
+        {
             return Err(Reject::Bounds);
         }
-        let freed = if s.action == Action::Adopt {
-            8
+        let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+            if self.entitlement(s.entitlement).is_ok() {
+                8
+            } else {
+                self.commission_claim_budget(s.outputs[0].1.pool, s.entitlement)?
+            }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
         };
@@ -220,14 +267,35 @@ impl State {
     /// Opaque proof verification is mandatory before this transactional state update.
     /// The caller appends the returned native commitment in its SAME prepared clone.
     pub fn apply_checked(&mut self, checked: &CheckedClaim) -> Result<ClaimEffects> {
+        if checked.statement().action == Action::AdoptCommission {
+            return Err(Reject::Authorization);
+        }
+        self.apply_checked_at(checked, self.checkpoint())
+    }
+    /// Deferred association, after exact finalized funding, in the same common transition.
+    pub(crate) fn apply_commission_after_reward(
+        &mut self,
+        checked: &CheckedClaim,
+        checkpoint: Id,
+    ) -> Result<ClaimEffects> {
+        if self.in_progress.is_some() || checked.statement().action != Action::AdoptCommission {
+            return Err(Reject::Authorization);
+        }
+        self.apply_checked_at(checked, checkpoint)
+    }
+    fn apply_checked_at(&mut self, checked: &CheckedClaim, checkpoint: Id) -> Result<ClaimEffects> {
         let s = checked.statement();
         if checked.profile() != Artifacts::profile() {
             return Err(Reject::Context);
         }
-        self.check(s)?;
+        self.check_at(s, checkpoint)?;
         let mut next = self.clone();
-        let freed = if s.action == Action::Adopt {
-            8
+        let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+            if self.entitlement(s.entitlement).is_ok() {
+                8
+            } else {
+                self.commission_claim_budget(s.outputs[0].1.pool, s.entitlement)?
+            }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
         };
@@ -238,7 +306,14 @@ impl State {
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
         next.commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
-        if s.action == Action::Adopt {
+        if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+            if self.entitlement(s.entitlement).is_err() {
+                next.materialize_credit(
+                    s.outputs[0].1.pool,
+                    s.entitlement,
+                    s.action == Action::AdoptCommission,
+                )?;
+            }
             next.consumed.insert(s.entitlement);
         } else {
             next.spent.extend(s.nullifiers.iter().map(|n| n.bytes()));
@@ -264,11 +339,14 @@ impl State {
                 .realized = true;
         }
         let paid = Units::from_atoms(s.payout_atoms)?;
-        next.held = next.held.checked_sub(paid)?;
-        next.paid_native = next
-            .paid_native
-            .checked_add(u128::from(paid.get()))
-            .ok_or(Reject::Bounds)?;
+        if paid != Units::ZERO {
+            let p = next.account_mut(s.inputs[0].pool)?;
+            p.held = p.held.checked_sub(paid)?;
+            p.paid_native = p
+                .paid_native
+                .checked_add(u128::from(paid.get()))
+                .ok_or(Reject::Bounds)?;
+        }
         next.validate()?;
         let effects = ClaimEffects {
             native_commitment: s.payout_commitment,

@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestETHPublicWorkloadBatchedVerification(t *testing.T) {
 	}
 	wanted := llwrSuffixPrefix(t, full.Bytes(), 2)
 	got, _, err := ethPublicVerifyHistory(genesis, sha, directory, 2, 1)
-	if err != nil || got != wanted {
+	if err != nil || !reflect.DeepEqual(got, wanted) {
 		t.Fatal("AUTHENTICATED_BATCH_ORACLE_MISMATCH")
 	}
 	for _, batch := range []int64{0, maxReplayBatch + 1} {

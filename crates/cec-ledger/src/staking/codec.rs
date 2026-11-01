@@ -1,7 +1,36 @@
 use super::*;
-use scheduler::{BlockRecord, ExitResult, ObservedEvidence, Request, Scheduled};
-const MAGIC: &[u8; 8] = b"CECSTK\x01\x00";
+use scheduler::{BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, Scheduled};
+const MAGIC: &[u8; 8] = b"CECSTK\x03\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+/// Conservative complete-lifetime envelope for this fixed, one-cohort domain.
+/// Requests and credits each append a claim, so their combined count is bounded
+/// by the shared claim tree. Their largest encoding is a realized request (585).
+pub(super) fn capacity_bytes(pool_count: usize, entitlements: usize) -> Result<usize> {
+    if pool_count == 0 || pool_count > MAX_CLAIMS || entitlements > MAX_CLAIMS {
+        return Err(Reject::Bounds);
+    }
+    let members = pool_count.min(32);
+    let terms = [
+        1024usize, // All scalar fields, framing and count prefixes.
+        pool_count.checked_mul(224).ok_or(Reject::Bounds)?,
+        MAX_CLAIMS
+            .checked_mul(3 * 32 + 585 + 122 + 32)
+            .ok_or(Reject::Bounds)?,
+        MAX_BLOCKS
+            .checked_mul(136 + 92 * members)
+            .ok_or(Reject::Bounds)?,
+        4 + 72 * members,                   // Current authority.
+        2 * (8 + 8 + 4 + 72 * members + 4), // Pending snapshot framing/authority.
+        (MAX_BLOCKS / EPOCH as usize + 2) * (8 + 4 + 72 * members),
+    ];
+    let total = terms
+        .into_iter()
+        .try_fold(0usize, |sum, n| sum.checked_add(n).ok_or(Reject::Bounds))?;
+    if total > MAX_STATE_BYTES {
+        return Err(Reject::Bounds);
+    }
+    Ok(total)
+}
 pub(super) fn config_bytes(c: Config) -> Vec<u8> {
     let mut b = Vec::new();
     for n in [
@@ -33,6 +62,14 @@ fn power(b: &mut Vec<u8>, p: Power) {
     b.extend(p.consensus);
     u64b(b, p.power);
 }
+fn powers(b: &mut Vec<u8>, values: &[Power]) -> Result<()> {
+    registry::validate(values)?;
+    count(b, values.len())?;
+    for p in values {
+        power(b, *p);
+    }
+    Ok(())
+}
 fn result(b: &mut Vec<u8>, r: &ExitResult) -> Result<()> {
     b.extend(r.request);
     b.extend(r.statement);
@@ -48,6 +85,15 @@ fn result(b: &mut Vec<u8>, r: &ExitResult) -> Result<()> {
     Ok(())
 }
 impl State {
+    /// Canonical complete-lifetime encoded bound for the authenticated domain.
+    /// A durable writer can reserve native progress independently of local
+    /// financial handover availability without duplicating this codec's sizes.
+    pub fn maximum_encoded_bytes(&self) -> Result<usize> {
+        capacity_bytes(
+            self.pools.len(),
+            self.genesis.partition().entitlements().len(),
+        )
+    }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.validate_durable()?;
@@ -55,17 +101,47 @@ impl State {
         b.extend(self.genesis.artifact_identity());
         b.extend(self.genesis.partition().state_digest());
         b.extend(config_bytes(self.config));
-        for u in [
-            self.pool.backing,
-            self.pool.supply,
-            self.operator,
-            self.delegation,
-            self.held,
-        ] {
-            b.extend(u.encode());
+        count(&mut b, self.pools.len())?;
+        for (pool_id, p) in &self.pools {
+            b.extend(pool_id);
+            b.extend(p.cohort);
+            b.extend(p.consensus);
+            u64b(&mut b, p.minimum);
+            for u in [
+                p.initial_assets,
+                p.pool.backing,
+                p.pool.supply,
+                p.operator,
+                p.delegation,
+                p.held,
+            ] {
+                b.extend(u.encode());
+            }
+            b.extend(p.paid_native.to_le_bytes());
+            b.extend(p.funded_rewards.to_le_bytes());
+            for u in [
+                p.commission.minted,
+                p.commission.reserve,
+                p.commission.claimed_units,
+                p.commission.claimed_reserve,
+            ] {
+                b.extend(u.encode());
+            }
+            b.extend(p.commission.rate_carry.to_le_bytes());
+            count(&mut b, p.commission.credits.len())?;
+            for (id, c) in &p.commission.credits {
+                b.extend(id);
+                b.push(match c.kind {
+                    CommissionKind::Shares => 1,
+                    CommissionKind::Reserve => 2,
+                });
+                u64b(&mut b, c.from_height);
+                u64b(&mut b, c.through_height);
+                u64b(&mut b, c.applied_height);
+                b.push(u8::from(c.after_reward));
+                bytes(&mut b, &c.metadata.encode()?)?;
+            }
         }
-        b.extend(self.paid_native.to_le_bytes());
-        b.extend(self.funded_rewards.to_le_bytes());
         count(&mut b, self.commitments.len())?;
         for c in &self.commitments {
             b.extend(c.bytes());
@@ -106,13 +182,30 @@ impl State {
             b.extend(r.evidence_hash);
             u64b(&mut b, r.reward_atoms);
             u64b(&mut b, r.fee_atoms);
+            b.extend(r.authority);
+            count(&mut b, r.allocations.len())?;
+            for (id, a) in &r.allocations {
+                b.extend(id);
+                u64b(&mut b, a.allocation_atoms);
+                for u in [
+                    a.quote_backing,
+                    a.quote_supply,
+                    a.reserve_before,
+                    a.commission,
+                    a.minted,
+                    a.cost,
+                ] {
+                    b.extend(u.encode());
+                }
+                b.extend(a.rate_carry.to_le_bytes());
+            }
         }
-        power(&mut b, self.current);
+        powers(&mut b, &self.current)?;
         count(&mut b, self.schedules.len())?;
         for (h, s) in &self.schedules {
             u64b(&mut b, *h);
             u64b(&mut b, s.emitted_height);
-            power(&mut b, s.power);
+            powers(&mut b, &s.powers)?;
             count(&mut b, s.requests.len())?;
             for id in &s.requests {
                 b.extend(id);
@@ -121,7 +214,7 @@ impl State {
         count(&mut b, self.history.len())?;
         for (h, p) in &self.history {
             u64b(&mut b, *h);
-            power(&mut b, *p);
+            powers(&mut b, p)?;
         }
         count(&mut b, self.evidence.len())?;
         for e in &self.evidence {
@@ -170,12 +263,62 @@ impl State {
         {
             return Err(Reject::Context);
         }
-        s.pool = Pool::new(r.units()?, r.units()?)?;
-        s.operator = r.units()?;
-        s.delegation = r.units()?;
-        s.held = r.units()?;
-        s.paid_native = r.u128()?;
-        s.funded_rewards = r.u128()?;
+        let n = r.count(MAX_CLAIMS)?;
+        if n != s.pools.len() {
+            return Err(Reject::Context);
+        }
+        let mut seen_pools = BTreeSet::new();
+        let mut credit_count = 0usize;
+        for _ in 0..n {
+            let id = r.id()?;
+            if !seen_pools.insert(id) {
+                return Err(Reject::Encoding);
+            }
+            let p = s.pools.get_mut(&id).ok_or(Reject::Context)?;
+            if r.id()? != p.cohort
+                || r.id()? != p.consensus
+                || r.u64()? != p.minimum
+                || r.units()? != p.initial_assets
+            {
+                return Err(Reject::Context);
+            }
+            p.pool = Pool::new(r.units()?, r.units()?)?;
+            p.operator = r.units()?;
+            p.delegation = r.units()?;
+            p.held = r.units()?;
+            p.paid_native = r.u128()?;
+            p.funded_rewards = r.u128()?;
+            p.commission.minted = r.units()?;
+            p.commission.reserve = r.units()?;
+            p.commission.claimed_units = r.units()?;
+            p.commission.claimed_reserve = r.units()?;
+            p.commission.rate_carry = r.u32()?;
+            let m = r.count(MAX_CLAIMS)?;
+            credit_count = credit_count.checked_add(m).ok_or(Reject::Bounds)?;
+            if credit_count > MAX_CLAIMS {
+                return Err(Reject::Bounds);
+            }
+            for _ in 0..m {
+                let identity = r.id()?;
+                let kind = match r.take(1)?[0] {
+                    1 => CommissionKind::Shares,
+                    2 => CommissionKind::Reserve,
+                    _ => return Err(Reject::Encoding),
+                };
+                let credit = CommissionCredit {
+                    identity,
+                    kind,
+                    from_height: r.u64()?,
+                    through_height: r.u64()?,
+                    applied_height: r.u64()?,
+                    after_reward: r.boolean()?,
+                    metadata: r.metadata()?,
+                };
+                if p.commission.credits.insert(identity, credit).is_some() {
+                    return Err(Reject::Encoding);
+                }
+            }
+        }
         let n = r.count(MAX_CLAIMS)?;
         s.commitments = Vec::with_capacity(n);
         for _ in 0..n {
@@ -229,24 +372,51 @@ impl State {
         let n = r.count(MAX_BLOCKS)?;
         for _ in 0..n {
             let h = r.u64()?;
+            let seconds = r.u64()?;
+            let nanos = r.u32()?;
+            let block = r.id()?;
+            let evidence_hash = r.id()?;
+            let reward_atoms = r.u64()?;
+            let fee_atoms = r.u64()?;
+            let authority = r.id()?;
+            let m = r.count(32)?;
+            let mut allocations = BTreeMap::new();
+            for _ in 0..m {
+                let id = r.id()?;
+                let a = PoolAccrual {
+                    allocation_atoms: r.u64()?,
+                    quote_backing: r.units()?,
+                    quote_supply: r.units()?,
+                    reserve_before: r.units()?,
+                    commission: r.units()?,
+                    minted: r.units()?,
+                    cost: r.units()?,
+                    rate_carry: r.u32()?,
+                };
+                if allocations.insert(id, a).is_some() {
+                    return Err(Reject::Encoding);
+                }
+            }
             let v = BlockRecord {
-                seconds: r.u64()?,
-                nanos: r.u32()?,
-                block: r.id()?,
-                evidence_hash: r.id()?,
-                reward_atoms: r.u64()?,
-                fee_atoms: r.u64()?,
+                seconds,
+                nanos,
+                block,
+                evidence_hash,
+                reward_atoms,
+                fee_atoms,
+                authority,
+                allocations,
             };
             if s.blocks.insert(h, v).is_some() {
                 return Err(Reject::Encoding);
             }
         }
-        s.current = r.power()?;
+        s.current = r.powers()?;
         let n = r.count(2)?;
         for _ in 0..n {
             let h = r.u64()?;
             let emitted_height = r.u64()?;
-            let power = r.power()?;
+            let powers = r.powers()?;
             let m = r.count(MAX_CLAIMS)?;
             let mut requests = Vec::with_capacity(m);
             for _ in 0..m {
@@ -257,7 +427,7 @@ impl State {
                     h,
                     Scheduled {
                         emitted_height,
-                        power,
+                        powers,
                         requests,
                     },
                 )
@@ -267,10 +437,10 @@ impl State {
             }
         }
         s.history.clear();
-        let n = r.count(MAX_BLOCKS)?;
+        let n = r.count(MAX_BLOCKS + 1)?;
         for _ in 0..n {
             let h = r.u64()?;
-            let p = r.power()?;
+            let p = r.powers()?;
             if s.history.insert(h, p).is_some() {
                 return Err(Reject::Encoding);
             }
@@ -313,15 +483,106 @@ impl State {
         Ok(s)
     }
     fn validate_durable(&self) -> Result<()> {
-        if self.in_progress.is_some() {
+        if self.in_progress.is_some()
+            || self.spent.len() > MAX_CLAIMS
+            || self.consumed.len() > MAX_CLAIMS
+            || self.schedules.len() > 2
+            || self.history.len() > MAX_BLOCKS + 1
+        {
             return Err(Reject::State);
         }
         let base = self.config.initial_height - 1;
-        if self.height < base || self.blocks.len() as u64 != self.height - base {
+        if self.height < base
+            || self.blocks.len() as u64 != self.height - base
+            || self.pools.len() != self.genesis.partition().pools().len()
+        {
             return Err(Reject::State);
         }
+
+        // Start at authenticated genesis and replay one accountant and scheduler.
+        // Final-state maps never supply weights or override an emitted snapshot.
+        let mut accounts = BTreeMap::new();
+        let mut credit_ids = BTreeSet::new();
+        for genesis_pool in self.genesis.partition().pools() {
+            let registration = &genesis_pool.registration;
+            let id = registration.pool;
+            let actual = self.pools.get(&id).ok_or(Reject::State)?;
+            let operator = Units::from_atoms(
+                u64::try_from(genesis_pool.self_bond).map_err(|_| Reject::Bounds)?,
+            )?;
+            let delegation = Units::from_atoms(
+                u64::try_from(genesis_pool.delegation).map_err(|_| Reject::Bounds)?,
+            )?;
+            let initial_assets = operator.checked_add(delegation)?;
+            let cohort = digest(
+                b"CEC/DPoS/immutable-genesis-cohort/v1",
+                &[&self.binding, &id],
+            );
+            let minimum = self
+                .config
+                .protocol_minimum
+                .max(registration.self_bond_minimum);
+            if actual.cohort != cohort
+                || actual.consensus != registration.consensus
+                || actual.minimum != minimum
+                || actual.initial_assets != initial_assets
+            {
+                return Err(Reject::State);
+            }
+            for credit in actual.commission.credits.keys() {
+                if !credit_ids.insert(*credit) || credit_ids.len() > MAX_CLAIMS {
+                    return Err(Reject::State);
+                }
+            }
+            accounts.insert(
+                id,
+                PoolAccount {
+                    cohort,
+                    consensus: registration.consensus,
+                    minimum,
+                    initial_assets,
+                    pool: Pool::new(initial_assets, initial_assets)?,
+                    operator,
+                    delegation,
+                    commission: rewards::Commission::default(),
+                    held: Units::ZERO,
+                    paid_native: 0,
+                    funded_rewards: 0,
+                },
+            );
+        }
+        if self
+            .requests
+            .len()
+            .checked_add(credit_ids.len())
+            .ok_or(Reject::Bounds)?
+            > self.commitments.len()
+        {
+            return Err(Reject::State);
+        }
+        for (id, r) in &self.requests {
+            let p = accounts.get(&r.pending.pool).ok_or(Reject::State)?;
+            let requested_block = self.blocks.get(&r.requested_height).ok_or(Reject::State)?;
+            if *id == [0; 32]
+                || r.statement == [0; 32]
+                || r.pending.class != Class::Reserved
+                || r.pending.reservation != *id
+                || r.pending.role != Role::Delegation
+                || r.requested_seconds != requested_block.seconds
+                || !self.spent.contains(id)
+                || r.pending.exposures
+                    != vec![cec_nam::dpos::Exposure::new(p.cohort, r.pending.units)]
+            {
+                return Err(Reject::State);
+            }
+            r.pending.encode()?;
+        }
+        let mut current = registry::select_all(&accounts, &BTreeSet::new(), &self.genesis)?;
+        let mut history = BTreeMap::from([(self.config.initial_height, current.clone())]);
+        let mut schedules: BTreeMap<u64, Scheduled> = BTreeMap::new();
+        let mut assigned = BTreeMap::new();
         let mut time = (0, 0);
-        let mut funded = 0_u128;
+        let mut funded = 0u128;
         for (index, (h, b)) in self.blocks.iter().enumerate() {
             if *h != self.config.initial_height + index as u64
                 || b.nanos >= 1_000_000_000
@@ -332,144 +593,221 @@ impl State {
                 return Err(Reject::State);
             }
             time = (b.seconds, b.nanos);
-            let reward = u128::from(Units::from_atoms(b.reward_atoms)?.get());
-            let fees = u128::from(Units::from_atoms(b.fee_atoms)?.get());
-            funded = funded
-                .checked_add(reward)
-                .and_then(|v| v.checked_add(fees))
+            // E occurs before owner operations and rewards; requests use global ID order.
+            if let Some(scheduled) = schedules.remove(h) {
+                for id in &scheduled.requests {
+                    let request = self.requests.get(id).ok_or(Reject::State)?;
+                    let p = accounts
+                        .get_mut(&request.pending.pool)
+                        .ok_or(Reject::State)?;
+                    let (pool, assets, expected) = scheduler::exit_result(
+                        *id,
+                        request,
+                        p.pool,
+                        *h,
+                        b.seconds,
+                        b.nanos,
+                        b.block,
+                        self.config,
+                    )?;
+                    if request.result.as_ref() != Some(&expected) {
+                        return Err(Reject::State);
+                    }
+                    p.pool = pool;
+                    p.delegation = p.delegation.checked_sub(request.pending.units)?;
+                    p.held = p.held.checked_add(assets)?;
+                }
+                current = scheduled.powers;
+                history.insert(*h, current.clone());
+            }
+            if b.authority != self.authority_snapshot(*h)?.identity {
+                return Err(Reject::State);
+            }
+            for (id, p) in &mut accounts {
+                for c in self.pools[id]
+                    .commission
+                    .credits
+                    .values()
+                    .filter(|c| c.applied_height == *h && !c.after_reward)
+                {
+                    replay_credit(p, c)?;
+                }
+            }
+            let immediate = self
+                .requests
+                .iter()
+                .filter(|(id, r)| {
+                    r.requested_height <= *h
+                        && !assigned.contains_key(*id)
+                        && !current.iter().any(|p| p.pool == r.pending.pool)
+                        && !schedules
+                            .values()
+                            .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))
+                })
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            for id in immediate {
+                let request = &self.requests[&id];
+                let p = accounts
+                    .get_mut(&request.pending.pool)
+                    .ok_or(Reject::State)?;
+                let (pool, assets, expected) = scheduler::exit_result(
+                    id,
+                    request,
+                    p.pool,
+                    *h,
+                    b.seconds,
+                    b.nanos,
+                    b.block,
+                    self.config,
+                )?;
+                if request.result.as_ref() != Some(&expected) {
+                    return Err(Reject::State);
+                }
+                p.pool = pool;
+                p.delegation = p.delegation.checked_sub(request.pending.units)?;
+                p.held = p.held.checked_add(assets)?;
+                assigned.insert(id, *h);
+            }
+            let gross_atoms = b
+                .reward_atoms
+                .checked_add(b.fee_atoms)
                 .ok_or(Reject::Bounds)?;
-        }
-        if time != (self.seconds, self.nanos) || funded != self.funded_rewards {
-            return Err(Reject::State);
-        }
-        let valid_power = |p: Power| {
-            p.pool == self.pool_id
-                && p.consensus == self.consensus
-                && p.power > 0
-                && p.power <= i64::MAX as u64 / 8
-        };
-        if !valid_power(self.current)
-            || self.history.keys().next() != Some(&self.config.initial_height)
-            || self
-                .history
-                .range(..=self.height.max(self.config.initial_height))
-                .next_back()
-                .map(|(_, p)| *p)
-                != Some(self.current)
-        {
-            return Err(Reject::State);
-        }
-        for (h, p) in &self.history {
-            if !valid_power(*p)
-                || (*h != self.config.initial_height
-                    && (*h < 2 || !self.is_snapshot(h.saturating_sub(2)) || *h > self.height))
-            {
+            let allocations = registry::allocate(gross_atoms, &current)?;
+            if allocations.len() != b.allocations.len() {
                 return Err(Reject::State);
             }
-        }
-        let mut scheduled = BTreeSet::new();
-        for (h, s) in &self.schedules {
-            if *h <= self.height
-                || *h != s.emitted_height.checked_add(2).ok_or(Reject::Bounds)?
-                || !self.is_snapshot(s.emitted_height)
-                || !valid_power(s.power)
-                || !self.blocks.contains_key(&s.emitted_height)
-            {
-                return Err(Reject::State);
-            }
-            for id in &s.requests {
-                let r = self.requests.get(id).ok_or(Reject::State)?;
-                if !scheduled.insert(*id) || r.effective_height != Some(*h) || r.result.is_some() {
+            for (id, atoms) in allocations {
+                let p = accounts.get_mut(&id).ok_or(Reject::State)?;
+                let recorded = b.allocations.get(&id).ok_or(Reject::State)?;
+                // A zero quota is provenance, not an opportunity to convert an old reserve.
+                let accrual = if atoms == 0 {
+                    rewards::Accrual {
+                        pool: p.pool,
+                        reserve: p.commission.reserve,
+                        commission: Units::ZERO,
+                        minted: Units::ZERO,
+                        cost: Units::ZERO,
+                        rate_carry: p.commission.rate_carry,
+                    }
+                } else {
+                    rewards::accrue(
+                        p.pool,
+                        p.commission.reserve,
+                        Units::from_atoms(atoms)?,
+                        self.commission_rate(id)?,
+                        p.commission.rate_carry,
+                    )?
+                };
+                let expected = PoolAccrual {
+                    allocation_atoms: atoms,
+                    quote_backing: p.pool.backing,
+                    quote_supply: p.pool.supply,
+                    reserve_before: p.commission.reserve,
+                    commission: accrual.commission,
+                    minted: accrual.minted,
+                    cost: accrual.cost,
+                    rate_carry: accrual.rate_carry,
+                };
+                if *recorded != expected {
                     return Err(Reject::State);
                 }
+                p.pool = accrual.pool;
+                p.operator = p.operator.checked_add(accrual.minted)?;
+                p.commission.minted = p.commission.minted.checked_add(accrual.minted)?;
+                p.commission.reserve = accrual.reserve;
+                p.commission.rate_carry = accrual.rate_carry;
+                p.funded_rewards = p
+                    .funded_rewards
+                    .checked_add(u128::from(Units::from_atoms(atoms)?.get()))
+                    .ok_or(Reject::Bounds)?;
             }
-        }
-        for h in self.blocks.keys().filter(|h| self.is_snapshot(**h)) {
-            let effective = h.checked_add(2).ok_or(Reject::Bounds)?;
-            if effective <= self.height {
-                if !self.history.contains_key(&effective) {
-                    return Err(Reject::State);
+            // H's snapshot is immutable and uses post-reward backing projected through exits.
+            if self.is_snapshot(*h) {
+                let effective = h.checked_add(2).ok_or(Reject::Bounds)?;
+                let ids = self
+                    .requests
+                    .iter()
+                    .filter(|(id, r)| r.requested_height <= *h && !assigned.contains_key(*id))
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>();
+                let mut projected = accounts.clone();
+                for id in &ids {
+                    let r = &self.requests[id];
+                    let p = projected.get_mut(&r.pending.pool).ok_or(Reject::State)?;
+                    p.pool = p.pool.exit(r.pending.units)?.0;
+                    p.delegation = p.delegation.checked_sub(r.pending.units)?;
+                    assigned.insert(*id, effective);
                 }
-            } else if !self.schedules.contains_key(&effective) {
-                return Err(Reject::State);
-            }
-        }
-        let mut results = 0_u128;
-        let mut exited = Units::ZERO;
-        for (id, r) in &self.requests {
-            if *id == [0; 32]
-                || r.statement == [0; 32]
-                || r.pending.class != Class::Reserved
-                || r.pending.reservation != *id
-                || r.pending.role != Role::Delegation
-                || r.pending.pool != self.pool_id
-                || r.requested_height > self.height
-                || r.requested_seconds > self.seconds
-                || !self.spent.contains(id)
-            {
-                return Err(Reject::State);
-            }
-            r.pending.encode()?;
-            if let Some(v) = &r.result {
-                let b = self.blocks.get(&v.effective_height).ok_or(Reject::State)?;
-                let (quoted, assets) =
-                    Pool::new(v.quote_backing, v.quote_supply)?.exit(v.requested_units)?;
-                let _ = quoted;
-                let mut expected = r.pending.clone();
-                expected.class = Class::Exit;
-                expected.reservation = [0; 32];
-                expected.units = assets;
-                expected.effective_height = v.effective_height;
-                expected.maturity_seconds = u128::from(
-                    v.effective_seconds
-                        .checked_add(self.config.unbonding_seconds)
-                        .and_then(|time| time.checked_add(u64::from(v.effective_nanos > 0)))
-                        .ok_or(Reject::Bounds)?,
-                );
-                if v.request != *id
-                    || v.statement != r.statement
-                    || Some(v.effective_height) != r.effective_height
-                    || v.effective_seconds != b.seconds
-                    || v.effective_nanos != b.nanos
-                    || v.block != b.block
-                    || v.requested_units != r.pending.units
-                    || v.metadata != expected
-                    || v.liability_deadline
-                        != v.effective_seconds
-                            .checked_add(self.config.evidence_seconds)
-                            .ok_or(Reject::Bounds)?
+                let incumbents = current.iter().map(|p| p.pool).collect();
+                let powers = registry::select_all(&projected, &incumbents, &self.genesis)?;
+                if schedules
+                    .insert(
+                        effective,
+                        Scheduled {
+                            emitted_height: *h,
+                            powers,
+                            requests: ids,
+                        },
+                    )
+                    .is_some()
                 {
                     return Err(Reject::State);
                 }
-                results = results
-                    .checked_add(u128::from(assets.get()))
-                    .ok_or(Reject::Bounds)?;
-                exited = exited.checked_add(r.pending.units)?;
-            } else if r.realized || r.effective_height.is_some() && !scheduled.contains(id) {
+            }
+            for (id, p) in &mut accounts {
+                for c in self.pools[id]
+                    .commission
+                    .credits
+                    .values()
+                    .filter(|c| c.applied_height == *h && c.after_reward)
+                {
+                    replay_credit(p, c)?;
+                }
+            }
+            funded = funded
+                .checked_add(u128::from(Units::from_atoms(gross_atoms)?.get()))
+                .ok_or(Reject::Bounds)?;
+        }
+        if current != self.current
+            || history != self.history
+            || schedules != self.schedules
+            || time != (self.seconds, self.nanos)
+        {
+            return Err(Reject::State);
+        }
+        for (id, r) in &self.requests {
+            if r.effective_height != assigned.get(id).copied()
+                || r.result.is_some() != r.effective_height.is_some_and(|h| h <= self.height)
+                || (r.realized && r.result.is_none())
+            {
                 return Err(Reject::State);
             }
         }
-        let genesis_pool = &self.genesis.partition().pools()[0];
-        if self.operator
-            != Units::from_atoms(
-                u64::try_from(genesis_pool.self_bond).map_err(|_| Reject::Bounds)?,
-            )?
-            || self.delegation.checked_add(exited)?
-                != Units::from_atoms(
-                    u64::try_from(genesis_pool.delegation).map_err(|_| Reject::Bounds)?,
-                )?
-        {
-            return Err(Reject::State);
+        let mut actual_funded = 0u128;
+        for (id, mut p) in accounts {
+            let actual = &self.pools[&id];
+            // Payouts are cumulative whole-atom flow already represented by native notes.
+            let paid = Units::new(u64::try_from(actual.paid_native).map_err(|_| Reject::Bounds)?)?;
+            if paid.atoms_and_carry().1 != Units::ZERO {
+                return Err(Reject::State);
+            }
+            p.held = p.held.checked_sub(paid)?;
+            p.paid_native = actual.paid_native;
+            if p != *actual {
+                return Err(Reject::State);
+            }
+            actual_funded = actual_funded
+                .checked_add(actual.funded_rewards)
+                .ok_or(Reject::Bounds)?;
         }
-        if results
-            != u128::from(self.held.get())
-                .checked_add(self.paid_native)
-                .ok_or(Reject::Bounds)?
-        {
+        if actual_funded != funded {
             return Err(Reject::State);
         }
         for id in &self.consumed {
-            self.entitlement(*id)?;
+            if !credit_ids.contains(id) {
+                self.entitlement(*id)?;
+            }
         }
         let mut seen = BTreeSet::new();
         for e in &self.evidence {
@@ -490,6 +828,35 @@ impl State {
         Ok(())
     }
 }
+fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit) -> Result<()> {
+    match c.kind {
+        CommissionKind::Shares => {
+            if c.metadata.units
+                != p.commission
+                    .minted
+                    .checked_sub(p.commission.claimed_units)?
+            {
+                return Err(Reject::State);
+            }
+            p.commission.claimed_units =
+                p.commission.claimed_units.checked_add(c.metadata.units)?;
+        }
+        CommissionKind::Reserve => {
+            if c.metadata.units != p.commission.reserve {
+                return Err(Reject::State);
+            }
+            p.commission.reserve = p.commission.reserve.checked_sub(c.metadata.units)?;
+            p.commission.claimed_reserve =
+                p.commission.claimed_reserve.checked_add(c.metadata.units)?;
+            p.held = p.held.checked_add(c.metadata.units)?;
+        }
+    }
+    if p.commission.credits.insert(c.identity, c.clone()).is_some() {
+        return Err(Reject::State);
+    }
+    Ok(())
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     pos: usize,
@@ -546,6 +913,15 @@ impl<'a> Reader<'a> {
             consensus: self.id()?,
             power: self.u64()?,
         })
+    }
+    fn powers(&mut self) -> Result<Vec<Power>> {
+        let n = self.count(32)?;
+        let mut values = Vec::with_capacity(n);
+        for _ in 0..n {
+            values.push(self.power()?);
+        }
+        registry::validate(&values)?;
+        Ok(values)
     }
     fn result(&mut self) -> Result<ExitResult> {
         Ok(ExitResult {

@@ -2,8 +2,9 @@
 //! authenticated by the caller before this data can select a ledger context.
 use crate::{LedgerError, Result};
 use cec_core::{
+    Id,
     certificate::{Certificate, Roster},
-    cj, Id,
+    cj,
 };
 use cec_nam::{
     fees::{ResourcePolicy, ResourceUsage},
@@ -104,7 +105,15 @@ impl NetworkDescriptor {
             return Err(LedgerError::Descriptor);
         }
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
-        let dpos = v["schema_version"] == "cec-network-dpos-i5-local-v1";
+        let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
+        let core_handover = v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
+        let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
+        let native_financial = v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
+        let dpos = core_commission
+            || core_handover
+            || reward_only
+            || native_financial
+            || v["schema_version"] == "cec-network-dpos-i5-local-v1";
         let mut names = vec![
             "schema_version",
             "genesis_artifact",
@@ -145,9 +154,27 @@ impl NetworkDescriptor {
                 unbonding_seconds: number("unbonding_seconds")?,
                 local_profile: hex_id(&c["local_profile_hex"])?,
             };
-            if !genesis.partition().is_dpos()
+            if (native_financial
+                && (!genesis.allocations().tokens().is_empty()
+                    || genesis
+                        .allocations()
+                        .allocations()
+                        .iter()
+                        .any(|a| a.asset != cec_nam::note::NATIVE)))
+                || !genesis.partition().is_dpos()
                 || config.initial_height != 1
-                || config.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+                || config.local_profile
+                    != if core_handover {
+                        crate::staking::financial_handover_core_profile()
+                    } else if core_commission {
+                        crate::staking::commission_core_profile()
+                    } else if native_financial {
+                        cec_core::pndr_s28_capacity::DposP5Local::identity()
+                    } else if reward_only {
+                        cec_core::pndr_s28_capacity::DposP3Local::identity()
+                    } else {
+                        cec_core::pndr_s28_capacity::DposI5Local::identity()
+                    }
             {
                 return Err(LedgerError::Descriptor);
             }
@@ -235,13 +262,35 @@ impl NetworkDescriptor {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if dpos
-            && (members.len() != 1
-                || genesis.partition().pools().len() != 1
-                || members[0].comet_public_key
-                    != genesis.partition().pools()[0].registration.consensus)
-        {
-            return Err(LedgerError::Descriptor);
+        if dpos {
+            let registered = genesis
+                .partition()
+                .pools()
+                .iter()
+                .map(|p| p.registration.consensus)
+                .collect::<BTreeSet<_>>();
+            let configured = members
+                .iter()
+                .map(|m| m.comet_public_key)
+                .collect::<BTreeSet<_>>();
+            if registered != configured
+                || registered.len() != genesis.partition().pools().len()
+                || ((reward_only || core_handover || native_financial)
+                    && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+                        || genesis.partition().pools().iter().any(|p| {
+                            !p.selected
+                                || p.power == 0
+                                || p.registration.paused
+                                || p.registration.retired
+                        })))
+                || (!core_commission
+                    && !core_handover
+                    && !reward_only
+                    && !native_financial
+                    && members.len() != 1)
+            {
+                return Err(LedgerError::Descriptor);
+            }
         }
         let roster =
             Roster::from_keys(&members.iter().map(|m| m.cec_public_key).collect::<Vec<_>>())?;
@@ -268,6 +317,56 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
+        if core_commission || core_handover {
+            // Reserve both terminal credit shapes for EVERY configured candidate,
+            // even a currently unselected pool with retained credit. The upper
+            // bound includes the 64KiB proof, bounded owner statement, envelope,
+            // framing and two full certificate sets. No native quota is changed.
+            let count = genesis
+                .partition()
+                .pools()
+                .len()
+                .checked_mul(2)
+                .ok_or(LedgerError::Arithmetic)?;
+            let signatures = members
+                .len()
+                .checked_mul(2)
+                .ok_or(LedgerError::Arithmetic)?;
+            // Candidate encoding already bounds proof+statement+context by MAX_CANDIDATE.
+            // Full framed receipts additionally contain two weighted certificates
+            // (each AuthorityTag is40 bytes) and bounded receipt/list framing.
+            let per_claim = cec_nam::operation::MAX_CANDIDATE
+                .checked_add(
+                    Certificate::max_size(&roster)?
+                        .checked_mul(2)
+                        .ok_or(LedgerError::Arithmetic)?,
+                )
+                .and_then(|n| n.checked_add(2 * cec_core::certificate::AuthorityTag::SIZE + 256))
+                .ok_or(LedgerError::Arithmetic)?;
+            let total = per_claim
+                .checked_mul(count)
+                .and_then(|n| n.checked_add(4))
+                .ok_or(LedgerError::Arithmetic)?;
+            if count == 0
+                || count > limits.max_checkpoint_transactions
+                || per_claim > limits.max_frame_bytes
+                || total > limits.max_checkpoint_bytes
+            {
+                return Err(LedgerError::ResourceLimit);
+            }
+            let n = u64::try_from(count).map_err(|_| LedgerError::Arithmetic)?;
+            policy
+                .check_capacity(ResourceUsage {
+                    public_bytes: total as u64,
+                    decode_items: 1 + n * (signatures as u64 + 8),
+                    monetary_proofs: n,
+                    auth_signatures: n * signatures as u64,
+                    state_queries: 6 + n * 6,
+                    nullifier_writes: 0,
+                    output_appends: 0,
+                })
+                .map_err(LedgerError::Nam)?;
+        }
         Ok(Self {
             raw: raw.to_vec(),
             genesis: Arc::new(genesis.clone()),
@@ -286,6 +385,48 @@ impl NetworkDescriptor {
     }
     pub fn dpos_enabled(&self) -> bool {
         self.staking.is_some()
+    }
+    /// Fixed-four handover semantics. A live P5 network also needs its own permit.
+    pub fn financial_handover_enabled(&self) -> bool {
+        self.staking.is_some_and(|c| c.financial_handover())
+    }
+    /// Distinct native financial development profile; compilation is not admission.
+    pub fn dpos_native_financial(&self) -> bool {
+        self.staking.is_some_and(|c| c.native_financial())
+    }
+    /// Enforced at every raw/cached verifier and evaluator entry point.
+    pub(crate) fn check_payment_kind(
+        &self,
+        candidate: &cec_nam::operation::Candidate,
+    ) -> Result<()> {
+        if self.dpos_reward_only() {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        if self.dpos_native_financial() {
+            let allowed = match &candidate.body.kind {
+                cec_nam::operation::Kind::Transfer => !candidate.body.nullifiers.is_empty(),
+                cec_nam::operation::Kind::DposClaim { statement } => {
+                    let claim = cec_nam::dpos::Statement::decode(statement)
+                        .map_err(LedgerError::Staking)?;
+                    matches!(
+                        claim.action,
+                        cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::RequestExit
+                    )
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(LedgerError::UnsupportedKind);
+            }
+        }
+        Ok(())
+    }
+    /// P3 admits native empty reward blocks only. Startup authority is separate
+    /// from client financial admission, including raw evaluator entry points.
+    pub fn dpos_reward_only(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
+        })
     }
     pub fn bytes(&self) -> &[u8] {
         &self.raw
@@ -324,6 +465,9 @@ impl NetworkDescriptor {
         false
     }
     pub fn network_admission_allowed(&self) -> bool {
+        if self.financial_handover_enabled() && !self.dpos_native_financial() {
+            return false;
+        }
         // Installed genesis rights do not provide the missing staking, rewards,
         // dynamic certificate or signing-obligation transitions. A NAM fixture
         // permit cannot turn this incomplete DPoS bootstrap into a live network.
@@ -349,7 +493,11 @@ impl NetworkDescriptor {
         cec_nam::operation::MAX_CANDIDATE
     }
     pub fn payment_id(&self, bytes: &[u8]) -> Result<Id> {
+        if self.dpos_reward_only() {
+            return Err(LedgerError::UnsupportedKind);
+        }
         let c = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
+        self.check_payment_kind(&c)?;
         if c.body.context != *self.nam_context()
             || !matches!(
                 c.body.kind,

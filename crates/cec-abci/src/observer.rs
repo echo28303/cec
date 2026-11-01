@@ -557,6 +557,47 @@ fn native_powers(keys: &BTreeSet<Id>, powers: &[u64]) -> Result<Vec<NativePower>
 }
 // Economic authority comes from the authenticated staking scheduler, never an
 // otherwise correctly signed RPC-supplied voting-power vector.
+fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
+    let profile = staking.config().local_profile;
+    profile == cec_core::pndr_s28_capacity::DposI5Local::identity()
+        || profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
+        || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
+}
+fn staking_native_powers(
+    staking: &cec_ledger::staking::State,
+    height: u64,
+) -> Result<Vec<NativePower>, ReplayError> {
+    if !supported_native_staking(staking) {
+        return Err(ReplayError::Evidence);
+    }
+    let mut powers = staking
+        .authority_at(height)
+        .map_err(|_| ReplayError::Evidence)?
+        .into_iter()
+        .map(|power| NativePower {
+            consensus: power.consensus,
+            power: power.power,
+        })
+        .collect::<Vec<_>>();
+    powers.sort_by_key(|power| power.consensus);
+    if powers.is_empty()
+        || (staking.config().local_profile == cec_core::pndr_s28_capacity::DposI5Local::identity()
+            && powers.len() != 1)
+        || powers
+            .windows(2)
+            .any(|pair| pair[0].consensus == pair[1].consensus)
+        || powers
+            .iter()
+            .any(|power| power.consensus == [0; 32] || power.power == 0)
+        || powers
+            .iter()
+            .try_fold(0u64, |sum, power| sum.checked_add(power.power))
+            .is_none_or(|total| total > i64::MAX as u64 / 8)
+    {
+        return Err(ReplayError::Evidence);
+    }
+    Ok(powers)
+}
 pub(crate) fn check_staking_authority(
     staking: Option<&cec_ledger::staking::State>,
     height: u64,
@@ -570,13 +611,7 @@ pub(crate) fn check_staking_authority(
                 &native.next,
             ),
         ] {
-            let expected = staking
-                .authority_at(at)
-                .map_err(|_| ReplayError::Evidence)?;
-            if observed.len() != 1
-                || observed[0].consensus != expected.consensus
-                || observed[0].power != expected.power
-            {
+            if *observed != staking_native_powers(staking, at)? {
                 return Err(ReplayError::Evidence);
             }
         }
@@ -608,15 +643,32 @@ pub(crate) fn inspect_finalized_native(
     entries: &[Vec<u8>],
     staking: &cec_ledger::staking::State,
 ) -> Result<NativeBlockInput, ReplayError> {
+    if !supported_native_staking(staking) {
+        return Err(ReplayError::Evidence);
+    }
     let time = context.time.ok_or(ReplayError::Evidence)?;
-    let current = staking
-        .authority_at(context.height)
-        .map_err(|_| ReplayError::Evidence)?;
-    let next = staking
-        .authority_at(context.height.checked_add(1).ok_or(ReplayError::Evidence)?)
-        .map_err(|_| ReplayError::Evidence)?;
-    let input = serde_json::to_vec(&serde_json::json!({"current_powers":[current.power],"next_powers":[next.power],"app_hash_hex":hex::encode(previous_app_hash)}))
-        .map_err(|_|ReplayError::Evidence)?;
+    let current = staking_native_powers(staking, context.height)?;
+    let next = staking_native_powers(
+        staking,
+        context.height.checked_add(1).ok_or(ReplayError::Evidence)?,
+    )?;
+    // H+2 uses the newly emitted authority, but its last commit is still H+1.
+    // H+3 is the first block whose last commit uses that new authority.
+    let last = if context.height == 1 {
+        Vec::new()
+    } else {
+        staking_native_powers(
+            staking,
+            context.height.checked_sub(1).ok_or(ReplayError::Evidence)?,
+        )?
+    };
+    let input = serde_json::to_vec(&serde_json::json!({
+        "current_powers": current.iter().map(|power| power.power).collect::<Vec<_>>(),
+        "next_powers": next.iter().map(|power| power.power).collect::<Vec<_>>(),
+        "last_commit_powers": last.iter().map(|power| power.power).collect::<Vec<_>>(),
+        "app_hash_hex": hex::encode(previous_app_hash)
+    }))
+    .map_err(|_| ReplayError::Evidence)?;
     let sha = hex::encode(genesis.engine_sha256());
     let block_hash = hex::encode(context.engine_hash.ok_or(ReplayError::Evidence)?);
     let height = context.height.to_string();
@@ -677,14 +729,8 @@ pub(crate) fn inspect_finalized_native(
     }
     child.finish()?;
     let input = NativeBlockInput {
-        current: vec![NativePower {
-            consensus: current.consensus,
-            power: current.power,
-        }],
-        next: vec![NativePower {
-            consensus: next.consensus,
-            power: next.power,
-        }],
+        current,
+        next,
         evidence_hash: id(&inspected.native_evidence_hash_hex)?,
         evidence: inspected
             .native_evidence
@@ -719,6 +765,13 @@ pub(crate) fn replay_batch_controlled(
 ) -> Result<CompletedBatch, ReplayError> {
     let mut work = ReplayWork::default();
     let result = (|| {
+        if genesis
+            .ledger()
+            .staking()
+            .is_some_and(|staking| !supported_native_staking(staking))
+        {
+            return Err(ReplayError::Evidence);
+        }
         let initial_height = previous.map_or(0, |prefix| prefix.height);
         if end_height > i64::MAX as u64
             || end_height <= initial_height
@@ -1032,6 +1085,54 @@ impl VerifiedReplay {
     /// apply to every new height; a caller supplies no ledger or prefix bytes.
     #[cfg(any(test, feature = "local-fault-tests"))]
     pub fn qualification_extend_until(
+        &self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        end_height: u64,
+        deadline: Instant,
+    ) -> Result<Self, ReplayError> {
+        self.extend_until(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            end_height,
+            deadline,
+        )
+    }
+    /// Authenticate exactly the next signed native header and its CEC input.
+    /// The returned F+1 block binds this replay's immutable F application hash;
+    /// the accounting snapshot exposed by `self` remains at F.
+    pub fn verify_follow_on_until(
+        &self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        deadline: Instant,
+    ) -> Result<BlockEvidence, ReplayError> {
+        let target = self
+            .ledger
+            .height()
+            .checked_add(1)
+            .ok_or(ReplayError::Evidence)?;
+        let extended = self.extend_until(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            target,
+            deadline,
+        )?;
+        let block = extended.blocks.last().ok_or(ReplayError::Evidence)?;
+        if block.height != target {
+            return Err(ReplayError::Evidence);
+        }
+        Ok(block.clone())
+    }
+    fn extend_until(
         &self,
         genesis: &ApplicationGenesis,
         helper: &Path,
