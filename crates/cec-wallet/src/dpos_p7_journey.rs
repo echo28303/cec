@@ -475,7 +475,11 @@ impl Journey {
             |error| matches!(error, crate::WalletError::Network),
         )?;
         let mut wrong_receive = request.trust.clone();
-        wrong_receive.receive_root[0] ^= 1;
+        need(
+            wrong_receive.receive_root != wrong_receive.change_root,
+            "P10_DISTINCT_ORIGINAL_CONTACT_ROOTS",
+        )?;
+        wrong_receive.receive_root = wrong_receive.change_root;
         refuse(
             "wrong-receive-root",
             wrong_receive,
