@@ -51,6 +51,31 @@ class P5Plumbing(unittest.TestCase):
         self.assertEqual(driver.BUDGETS['max_height'],4096)
         self.assertEqual(driver.BUDGETS['max_handovers'],8)
 
+    def test_submission_waits_for_signed_prefix_to_cover_included_dependency(self):
+        # Reproduce the native H40/F39 boundary: CHECKPOINTED alone is earlier
+        # than the authenticated prefix used by the next owner proof.
+        journey=object.__new__(driver.Journey)
+        journey.labels={'B':{'api_address':'127.0.0.1:1'}}
+        class Runtime:
+            def public_request(self,address,request,timeout):
+                return {'status':'CHECKPOINTED','checkpoint_height':40}
+        journey.run=Runtime()
+        journey.certificate=lambda *args,**kwargs:'AA=='
+        journey.assemble=lambda *args,**kwargs:{'receipt_hex':'00'}
+        journey.control=lambda *args,**kwargs:{}
+        checked=[]
+        def wait(predicate,label):
+            if label=='SIGNED_DEPENDENCY_COVERAGE':
+                self.assertFalse(predicate({},[40,40,40,40]))
+                self.assertFalse(predicate({},[41,41,40,41]))
+                self.assertTrue(predicate({},[41,41,41,41]))
+                checked.append(label)
+            else:
+                self.assertTrue(predicate({},[40,40,40,40]))
+        journey.wait=wait
+        journey.submit({'candidate_b64':'AA==','transaction_hex':'11'*32})
+        self.assertEqual(checked,['SIGNED_DEPENDENCY_COVERAGE'])
+
     def test_private_assembly_accepts_large_complete_envelope_without_global_widening(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/'assembly.json'

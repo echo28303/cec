@@ -265,6 +265,12 @@ class Journey:
         self.control(self.labels['B'],'learn_receipt',receipt_b64=b64(bytes.fromhex(result['receipt_hex'])))
         self.wait(lambda status,heights:self.run.public_request(self.labels['B']['api_address'],
             {'operation':'get_payment_status','tx_id_hex':row['transaction_hex']},timeout=30).get('status')=='CHECKPOINTED','NATIVE_PAYMENT_INCLUSION')
+        checkpoint = self.run.public_request(self.labels['B']['api_address'],
+            {'operation':'get_payment_status','tx_id_hex':row['transaction_hex']},timeout=30)['checkpoint_height']
+        need(type(checkpoint) is int and 1 <= checkpoint < BUDGETS['max_height'],'NATIVE_INCLUSION_HEIGHT')
+        # The next owner fixture authenticates F=min(native heights)-1. Its
+        # signed prefix must include this effect, rather than its predecessor.
+        self.wait(lambda status,heights:min(heights)>=checkpoint+1,'SIGNED_DEPENDENCY_COVERAGE')
         return result
 
 
