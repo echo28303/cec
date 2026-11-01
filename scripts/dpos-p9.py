@@ -26,7 +26,7 @@ def module(name,path):
 shared=module('p9_original_owner_transport',CHECKOUT/'scripts/dpos-p7.py')
 base=shared.base
 need,read,save,put=shared.need,shared.read,shared.save,shared.put
-BUDGETS={**shared.BUDGETS}
+BUDGETS={**shared.BUDGETS,'funding_warmup_height':16}
 MAX_CAPTURES=3
 
 
@@ -218,6 +218,8 @@ def execute(args,lab,before,store,build,workers):
         selected=[p for p in pools if p['commission']==333333];need(len(selected)==1,'ONE_SELECTED_RESERVE_OWNER')
         pool=selected[0]['pool_id_hex'];need(selected[0]['financial_owner_hex']==read(ROOT/'identities.json')['owners']['operator'],'ACTUAL_FINANCIAL_OWNER')
         save(ROOT/'owner-ready-start.json',run.start());journey.native_live=True;journey.ready()
+        journey.wait(lambda:min(journey.health()[1])>=BUDGETS['funding_warmup_height'],
+            'ORDINARY_REWARD_FUNDING_WINDOW',300)
         operations=[]
         def settle(label,plan_id,candidate):
             submitted=journey.phase(command=dict(op='submit',plan=plan_id))
