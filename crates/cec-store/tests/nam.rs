@@ -66,6 +66,10 @@ impl Directory {
 }
 impl Drop for Directory {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("retaining failed NAM core fixture at {}", self.0.display());
+            return;
+        }
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
@@ -2436,3 +2440,5 @@ mod financial_handover;
 
 #[path = "nam/dpos_prefix.rs"]
 mod dpos_prefix;
+#[path = "nam/dpos_reserve.rs"]
+mod dpos_reserve;

@@ -498,7 +498,22 @@ impl LocalState {
         })
     }
     pub fn reserve(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
-        self.financial_request(payment)?;
+        self.reserve_inner(payment, false)
+    }
+    /// Complete a previously prepaid, ledger-authenticated entitlement obligation.
+    /// The durable caller must verify the genuine operation, current ownership,
+    /// exact source and prepaid completion status before selecting this path.
+    /// This bypasses only optional admission after the last handover; readiness,
+    /// conflicts, signing history and the unchanged 64/256 fact caps still apply.
+    pub fn reserve_completion(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
+        self.reserve_inner(payment, true)
+    }
+    fn reserve_inner(
+        &mut self,
+        payment: &PaymentFacts,
+        prepaid_completion: bool,
+    ) -> Result<Outcome> {
+        self.financial_request(payment, prepaid_completion)?;
         self.common(payment)?;
         self.check_learned(payment, false)?;
         if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
@@ -586,7 +601,24 @@ impl LocalState {
     }
 
     pub fn publish(&mut self, payment: &PaymentFacts, rc: &VerifiedCertificate) -> Result<Outcome> {
-        self.financial_request(payment)?;
+        self.publish_inner(payment, rc, false)
+    }
+    /// Publish the exact prepaid entitlement completion authenticated by the
+    /// durable caller, with the same verification contract as reserve_completion.
+    pub fn publish_completion(
+        &mut self,
+        payment: &PaymentFacts,
+        rc: &VerifiedCertificate,
+    ) -> Result<Outcome> {
+        self.publish_inner(payment, rc, true)
+    }
+    fn publish_inner(
+        &mut self,
+        payment: &PaymentFacts,
+        rc: &VerifiedCertificate,
+        prepaid_completion: bool,
+    ) -> Result<Outcome> {
+        self.financial_request(payment, prepaid_completion)?;
         self.common(payment)?;
         if !self.certificate_matches(payment, rc, Phase::Reserve) {
             return Err(Error::InvalidCertificate);
@@ -664,7 +696,7 @@ impl LocalState {
     /// precede either input fence; the durable adapter persists this plan before
     /// exposing a Recover signature. Reserve certificates alone do not forbid it.
     pub fn recover(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
-        self.financial_request(payment)?;
+        self.financial_request(payment, false)?;
         if self.handover_enabled {
             return Err(Error::RecoveryGuarded);
         }

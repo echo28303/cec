@@ -35,13 +35,20 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
             .filter(|s| {
                 matches!(
                     s.action,
-                    cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::AdoptCommission
+                    cec_nam::dpos::Action::Adopt
+                        | cec_nam::dpos::Action::AdoptCommission
+                        | cec_nam::dpos::Action::CaptureReserve
+                        | cec_nam::dpos::Action::RealizeReserve
                 )
             })
             .map(|s| AuthorityClaim::Entitlement {
                 identity: s
-                    .commission_selection
-                    .map(|selection| selection.source(s.binding, s.outputs[0].1.pool))
+                    .reserve_selection
+                    .map(|selection| selection.source(s.binding))
+                    .or_else(|| {
+                        s.commission_selection
+                            .map(|selection| selection.source(s.binding, s.outputs[0].1.pool))
+                    })
                     .unwrap_or(s.entitlement),
             }),
         Kind::Register { asset, .. } => Some(AuthorityClaim::Admission { asset }),

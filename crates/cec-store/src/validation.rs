@@ -193,6 +193,28 @@ impl Validated {
                     .registry()
                     .check(candidate)
                     .map_err(cec_ledger::LedgerError::Nam)?;
+                if let Some(claim) = self
+                    .payment
+                    .as_ref()
+                    .and_then(|p| p.nam())
+                    .and_then(|p| p.dpos_claim())
+                    && matches!(
+                        claim.statement().action,
+                        cec_nam::dpos::Action::CaptureReserve
+                            | cec_nam::dpos::Action::RealizeReserve
+                    )
+                {
+                    // The proof establishes association. Before admitting a
+                    // new financial obligation, the live accountant also owns
+                    // its pool owner, predecessor, pending slot and completion
+                    // capacity. A durable retry after inclusion retains the
+                    // existing applied candidate/result rather than recapturing.
+                    ledger
+                        .staking()
+                        .ok_or(StoreError::Configuration)?
+                        .check(claim.statement())
+                        .map_err(cec_ledger::LedgerError::Staking)?;
+                }
             }
         }
         if self.prepared.as_ref().is_some_and(|p| {

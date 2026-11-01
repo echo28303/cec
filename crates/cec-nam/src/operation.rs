@@ -1032,6 +1032,7 @@ mod dpos_wire_tests {
             profile: [6; 32],
             checkpoint: [7; 32],
             action: Action::RequestExit,
+            reserve_selection: None,
             entitlement: [0; 32],
             commission_selection: None,
             genesis_owner: field(0),

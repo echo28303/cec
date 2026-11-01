@@ -1,4 +1,4 @@
-# Finalized-prefix commission shares (S05-P7)
+# Commission SHARE prefixes and stable Reserve capture (S05-P7/P8)
 
 P7 is a fixed-four loopback DEVELOPMENT profile. It materializes already-minted
 commission SHARE units into their existing financial owner's private claim tree.
@@ -56,13 +56,11 @@ a proof/hash cycle. Completed historical selection includes its cutoff block and
 cannot borrow the terminal exception. P7 native admission uses completed-prefix
 `Adopt`, not this terminal action.
 
-The current statement codec is `DPCS` version 2. Only the small adoption shape
-has the optional 17-byte selector trailer; the existing 1105-byte maximum is
-unchanged. Both selector integers are bound in the proof. Staking uses `CECSTK`
-version 4 and existing credit `from/through/applied/phase` fields, with no new
-per-reward claim rows or persistent capacity. Old formats fail closed; no retained
-fixture is migrated or reinterpreted. Optional claims preserve prepaid terminal
-rights for every pool and the unchanged finite domain.
+The statement codec is `DPCS` version 3, with bounded, action-specific SHARE and
+Reserve selection trailers. The 1105-byte maximum is unchanged. All selector
+fields are public proof inputs. Old formats fail closed; no retained fixture is
+migrated or reinterpreted. Optional claims preserve prepaid terminal rights for
+every pool and the unchanged finite domain. Staking uses `CECSTK` version 5.
 
 ## Original owner and local authority
 
@@ -95,3 +93,79 @@ An exact P7 node-correction selection can appoint reviewed immutable node and
 launcher artifacts for the stopped original fixture. It preserves the original
 manifest, generator, native roles, owner command and signing history. A durable
 receipt resumes through the existing backlog relay without another owner Submit.
+
+## P8 core Reserve request and result
+
+S05-C01 authorizes the distinct `cec-network-dpos-s05-p8-core-v1` fixed-four
+DEVELOPMENT descriptor and `staking::reserve_core_profile()`. It has no native
+startup permit. Earlier core and native profiles refuse the new actions and
+Reserve selector; P7 remains SHARE-only, P6 Transfer-only and P3 reward-only.
+Native Reserve delivery, protection, device-loss recovery, operator withdrawal,
+weighted recovery and public activation require separate work and authority.
+
+`Witness::reserve_capture` proves possession of the authenticated pool financial
+owner's secret. `CaptureReserve` fixes ALL_CURRENT_AT_EXECUTION; its
+`ReserveSelection { pool, predecessor }` and complete NAM/staking context are
+proof-bound. It has no claim output, selected amount, predicted completion
+height, beneficiary or future result hash. Administrator and consensus keys do
+not substitute for the financial owner. An earlier display remains an estimate.
+
+After due effective exits and at the request's canonical operation position,
+before the containing block's reward, capture moves the entire actual live
+reserve `q` into existing held accounting. It records the real block, timestamp,
+source, owner statement and economic origin prefix. Backing, shares, eligible
+self-bond, issuance and payouts do not change. Later normal rewards see the
+remaining live reserve, initially zero; the frozen held amount never compounds.
+Rate carry remains with the normal accountant and is not captured.
+
+Positive results occupy one pending slot per pool. An optional capture refuses
+while that slot is occupied; rewards, SHARE claims and authority progression
+continue. EMPTY records consume the source once, add no held asset or claim and
+occupy no positive slot. Exact retries resolve to the original committed result,
+including EMPTY after subsequent rewards. Missing replies neither release a
+financial reservation nor authorize replacement.
+
+Every live Reserve consumer, including direct and exact post-reward terminal
+claims, binds the same `ReserveSelection` predecessor and maps to one
+`AuthorityClaim::Entitlement` source. Only committed consumption advances it;
+rewards, quotes and proof construction do not. Realization uses the frozen
+result's identity as its separate once-only source. Different output randomness
+cannot realize it twice or consume later live reserve.
+
+`Witness::reserve_realization` proves the same owner and binds the exact positive
+result as the claim origin, amount, pool and BondedReserve metadata. It changes
+pending ownership into a private nonspendable claim without crediting held value
+again. Realization does not start unbonding, clear liability, add eligible
+self-bond or produce a native note. Earlier economic provenance remains attached;
+the later realization height does not reprice the result or restart its history.
+
+The existing accountant, claim tree, consumed namespace, canonical pages,
+Stage/Activate writer, signing journal and H01 carry these effects. There is no
+second reserve ledger or per-reward private note. Proposal interfaces fold source
+consumption and capacity only in a transient, nonencodable clone; they do not
+fabricate a finalized result, engine hash, timestamp or reward. Historical results
+bind their real inclusion hash; only the existing exact post-reward terminal
+construction retains its limited containing-block hash-cycle exception.
+
+Admission preserves the finite 4096-claim/block and eight-handover DEVELOPMENT
+domains. Every capture, including EMPTY, consumes bounded history capacity;
+positive capture also prepays its eventual claim append and retained claim slot.
+The P8 descriptor reserves three terminal operations per pool: final SHARE, final
+live Reserve and one earlier result realization. Shared candidate/framing, bytes,
+proof work, state/pages and guarded journal limits remain in force; global quotas
+are unchanged. No new deferred capture is admitted in the last block. An earlier
+result may realize before rewards while final live credits materialize in their
+established post-reward phase in that same block.
+
+P8 additionally bounds its fixed K12 owner-association candidates to 16 KiB.
+Every later optional signing admission preserves twelve local and forty-eight
+global candidate/dependency envelopes, including three weighted certificates and
+framing per candidate. The global count covers four signer-specific variants.
+This preserves the existing 64/256 candidate and 512 KiB/2 MiB dependency caps;
+the unchanged guarded-journal credit covers durable completion. Verified result
+realization and final current-source credits consume their prepaid room. They
+retain all readiness, certificate and conflict checks, and may complete after
+the eighth handover without opening another transition or admitting new optional
+work. The core completion API requires caller-authenticated completion; the
+guarded writer derives that classification from the checked owner operation and
+the current accountant. A public caller flag does not authorize capture or money.

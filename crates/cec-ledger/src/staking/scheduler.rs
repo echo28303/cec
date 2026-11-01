@@ -253,7 +253,8 @@ impl State {
     pub(crate) fn begin_commission_proposal(&mut self, height: u64) -> Result<()> {
         if !(self.config.native_commission_shares()
             || self.config.local_profile == commission_core_profile()
-            || self.config.local_profile == financial_handover_core_profile())
+            || self.config.local_profile == financial_handover_core_profile()
+            || self.config.reserve_capture())
             || self.blocks.contains_key(&height)
             || self.blocks.len() >= MAX_BLOCKS
         {

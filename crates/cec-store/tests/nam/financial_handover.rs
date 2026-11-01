@@ -7,13 +7,19 @@ use cec_ledger::{ConsensusTime, NativeBlockInput, NativePower};
 use cec_store::VoteOutcome;
 
 fn fixture(public: &[Id; 4]) -> Fixture {
-    fixture_with_commission(public, false)
+    fixture_with_commission(public, false, 1)
 }
 /// Same authenticated fixed-four core fixture, with rates selected prospectively.
 pub(super) fn commissioned_fixture(public: &[Id; 4]) -> Fixture {
-    fixture_with_commission(public, true)
+    fixture_with_commission(public, true, 1)
 }
-fn fixture_with_commission(public: &[Id; 4], commissioned: bool) -> Fixture {
+/// P8-only monetary scale, selected prospectively in genuine genesis instructions.
+/// Existing P4/P7 fixtures retain scale one and their original allocations.
+pub(super) fn commissioned_fixture_scaled(public: &[Id; 4], scale: u64) -> Fixture {
+    assert!(scale > 0);
+    fixture_with_commission(public, true, scale)
+}
+fn fixture_with_commission(public: &[Id; 4], commissioned: bool, scale: u64) -> Fixture {
     let base = Fixture::new(public[0]);
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
@@ -164,7 +170,7 @@ fn fixture_with_commission(public: &[Id; 4], commissioned: bool) -> Fixture {
     // Two independent allocation owners: immutable operator bonds remain at all
     // four pools when the delegation owner later requests its complete exit.
     for (ordinal, secret, role, amounts) in [
-        (1, 77, Role::Delegation, [69, 0, 9, 9]),
+        (1, 77, Role::Delegation, [69u64, 0, 9, 9]),
         (2, 88, Role::SelfBond, [1, 10, 1, 1]),
     ] {
         let instruction = gp::Instruction {
@@ -180,7 +186,7 @@ fn fixture_with_commission(public: &[Id; 4], commissioned: bool) -> Fixture {
                 .filter(|(_, amount)| *amount > 0)
                 .map(|(p, amount)| gp::Leg {
                     pool: p.registration.pool,
-                    amount,
+                    amount: amount.checked_mul(scale).unwrap(),
                     role,
                 })
                 .collect(),

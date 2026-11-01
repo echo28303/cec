@@ -3,6 +3,7 @@
 mod accountant;
 mod codec;
 mod registry;
+mod reserve;
 mod rewards;
 mod scheduler;
 #[cfg(test)]
@@ -18,6 +19,7 @@ use cec_nam::{
 };
 pub use codec::MAX_STATE_BYTES;
 pub use registry::{AuthoritySnapshot, Power};
+pub use reserve::{ReserveResult, reserve_core_profile};
 pub use rewards::{
     CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
 };
@@ -46,7 +48,12 @@ pub struct Config {
 }
 impl Config {
     pub fn financial_handover(self) -> bool {
-        self.local_profile == financial_handover_core_profile() || self.native_financial()
+        self.local_profile == financial_handover_core_profile()
+            || self.reserve_capture()
+            || self.native_financial()
+    }
+    pub fn reserve_capture(self) -> bool {
+        self.local_profile == reserve_core_profile()
     }
     pub fn native_financial(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
@@ -105,6 +112,8 @@ pub struct State {
     history: BTreeMap<u64, Vec<Power>>,
     evidence: Vec<ObservedEvidence>,
     in_progress: Option<BlockEffects>,
+    // Proposal-only source fold; never encoded or interpreted as finalized results.
+    transient_reserve_captures: BTreeMap<Id, (Id, u64, Units)>,
 }
 
 /// Pool-local assets and rights. Sources, claim conflicts and activation are global.
@@ -134,6 +143,8 @@ pub struct Diagnostics {
     pub commission_reserve: Units,
     pub commission_materialized_units: Units,
     pub commission_materialized_reserve: Units,
+    pub commission_pending_reserve: Units,
+    pub reserve_predecessor: u64,
     pub commission_rate_carry: u32,
     pub claim_count: usize,
     pub reserved_slots: u32,
@@ -253,6 +264,7 @@ impl State {
             history,
             evidence: vec![],
             in_progress: None,
+            transient_reserve_captures: BTreeMap::new(),
         };
         state.validate()?;
         Ok(state)
@@ -354,6 +366,8 @@ impl State {
             commission_reserve: p.commission.reserve,
             commission_materialized_units: p.commission.claimed_units,
             commission_materialized_reserve: p.commission.claimed_reserve,
+            commission_pending_reserve: self.pending_reserve(id)?,
+            reserve_predecessor: p.commission.reserve_predecessor,
             commission_rate_carry: p.commission.rate_carry,
             claim_count: self.commitments.len(),
             reserved_slots: self.reserved_slots,
@@ -398,6 +412,11 @@ impl State {
                 .commission_materialized_reserve
                 .checked_add(p.commission_materialized_reserve)
                 .expect("conserved assets");
+            d.commission_pending_reserve = d
+                .commission_pending_reserve
+                .checked_add(p.commission_pending_reserve)
+                .expect("conserved assets");
+            d.reserve_predecessor = 0;
             d.commission_rate_carry = 0;
         }
         d
@@ -424,7 +443,8 @@ impl State {
     }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
-        if self.commitments.len() + self.reserved_slots as usize > MAX_CLAIMS
+        if self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()
+            > MAX_CLAIMS
             || self.requests.len() > MAX_CLAIMS
             || self.blocks.len() > MAX_BLOCKS
             || self.evidence.len() > MAX_CLAIMS
@@ -481,6 +501,7 @@ impl State {
             }
             total = total.checked_add(assets).ok_or(Reject::Bounds)?;
             self.validate_commission(*id)?;
+            self.validate_reserve(*id)?;
             let reserved = self
                 .requests
                 .values()

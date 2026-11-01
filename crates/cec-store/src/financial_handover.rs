@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const LOCAL_DEPENDENCY_BYTES: usize = 512 * 1024;
 const GLOBAL_DEPENDENCY_BYTES: usize = 4 * LOCAL_DEPENDENCY_BYTES;
+const P8_LOCAL_COMPLETIONS: usize = 3 * cec_core::handover::SIGNERS;
+const P8_GLOBAL_COMPLETIONS: usize = P8_LOCAL_COMPLETIONS * cec_core::handover::SIGNERS;
 
 #[derive(Clone, Default)]
 pub(super) struct FinancialState {
@@ -138,6 +140,71 @@ fn continuation_intent(
     Ok(value)
 }
 impl State {
+    /// Classification only after genuine operation verification. Realizations
+    /// consume an existing exact result; final credits occupy at most one
+    /// SHARE and one live Reserve lane per pool. Monetary application remains
+    /// with the common reducer, including its distinct post-reward phase.
+    pub(super) fn p8_completion(&self, payment: &CheckedPayment) -> Result<bool, StoreError> {
+        let Some(staking) = self
+            .ledger
+            .staking()
+            .filter(|s| s.config().reserve_capture())
+        else {
+            return Ok(false);
+        };
+        let Some(checked) = payment.nam().and_then(|p| p.dpos_claim()) else {
+            return Ok(false);
+        };
+        let s = checked.statement();
+        if s.action == cec_nam::dpos::Action::RealizeReserve {
+            return Ok(
+                self.ledger.applied().contains_key(payment.tx_id()) || staking.check(s).is_ok()
+            );
+        }
+        let last = staking.config().initial_height + cec_ledger::staking::MAX_BLOCKS as u64 - 1;
+        if s.action != cec_nam::dpos::Action::AdoptCommission
+            || staking.height() + 1 != last
+            || s.binding != staking.binding()
+            || s.checkpoint != staking.checkpoint()
+            || s.outputs.len() != 1
+        {
+            return Ok(false);
+        }
+        let metadata = &s.outputs[0].1;
+        if s.genesis_owner
+            != staking
+                .financial_owner(metadata.pool)
+                .map_err(cec_ledger::LedgerError::Staking)?
+        {
+            return Ok(false);
+        }
+        Ok(match metadata.class {
+            cec_nam::dpos::Class::Active => {
+                let predecessor = staking
+                    .commission_credits(metadata.pool)
+                    .map_err(cec_ledger::LedgerError::Staking)?
+                    .values()
+                    .filter(|c| c.kind == cec_ledger::staking::CommissionKind::Shares)
+                    .map(|c| c.through_height)
+                    .max()
+                    .unwrap_or(staking.config().initial_height - 1);
+                s.commission_selection
+                    == Some(cec_nam::dpos::CommissionSelection {
+                        predecessor,
+                        through_height: last,
+                    })
+            }
+            cec_nam::dpos::Class::BondedReserve => {
+                s.reserve_selection
+                    == Some(
+                        staking
+                            .reserve_selection(metadata.pool)
+                            .map_err(cec_ledger::LedgerError::Staking)?,
+                    )
+            }
+            _ => false,
+        })
+    }
     fn vote_emission_permitted(&self, vote: &Vote, id: Option<u64>) -> bool {
         let matches = |retained: &PendingVote| {
             id.is_none_or(|id| retained.id == id) && retained.vote == *vote
@@ -312,6 +379,10 @@ impl State {
                 });
                 self.financial.new_optional = !carried && self.financial.authored.insert(tx);
                 self.financial.completing = !self.financial.new_optional;
+                if self.p8_completion(payment)? {
+                    self.financial.new_optional = false;
+                    self.financial.completing = true;
+                }
             }
         }
         if let Event::Stage { .. } = event {
@@ -702,6 +773,33 @@ impl Inner {
             || next.financial.dependencies.len() > cec_core::handover::MAX_PAYMENTS
         {
             return Err(StoreError::Busy);
+        }
+        if next
+            .ledger
+            .staking()
+            .is_some_and(|s| s.config().reserve_capture())
+        {
+            if next.financial.new_optional {
+                next.local.check_financial_completion_headroom(
+                    P8_LOCAL_COMPLETIONS,
+                    P8_GLOBAL_COMPLETIONS,
+                )?;
+            }
+            let dependency = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES
+                .checked_add(
+                    Certificate::max_size(&next.ledger.cec_roster_at(next.ledger.height() + 1)?)?
+                        * 3
+                        + 128,
+                )
+                .ok_or(StoreError::Limit)?;
+            check_p8_dependency_capacity(
+                next.financial.authored.len(),
+                next.financial.dependencies.len(),
+                local,
+                global,
+                dependency,
+                next.financial.new_optional,
+            )?;
         }
         let _ = event;
         let headroom = next.financial.credit;
@@ -1113,5 +1211,95 @@ mod status_tests {
         state.installs.insert([255; 32], early);
         state.installs.insert([0; 32], late);
         assert_eq!(state.installed_root().unwrap(), Some(expected));
+    }
+}
+
+// The same prospective calculation owns count and byte admission. Completed
+// facts use their prepaid room, while all later optional traffic preserves it.
+fn check_p8_dependency_capacity(
+    authored: usize,
+    dependencies: usize,
+    local: usize,
+    global: usize,
+    per: usize,
+    optional: bool,
+) -> Result<(), StoreError> {
+    let local_slots = if optional { P8_LOCAL_COMPLETIONS } else { 0 };
+    let global_slots = if optional { P8_GLOBAL_COMPLETIONS } else { 0 };
+    if authored
+        .checked_add(local_slots)
+        .is_none_or(|n| n > cec_core::handover::MAX_LOCAL_PAYMENTS)
+        || dependencies
+            .checked_add(global_slots)
+            .is_none_or(|n| n > cec_core::handover::MAX_PAYMENTS)
+        || local_slots
+            .checked_mul(per)
+            .and_then(|n| local.checked_add(n))
+            .is_none_or(|n| n > LOCAL_DEPENDENCY_BYTES)
+        || global_slots
+            .checked_mul(per)
+            .and_then(|n| global.checked_add(n))
+            .is_none_or(|n| n > GLOBAL_DEPENDENCY_BYTES)
+    {
+        return Err(StoreError::Busy);
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod p8_capacity_tests {
+    use super::*;
+    #[test]
+    fn p8_dependency_completion_envelope_preserves_counts_bytes_and_prepaid_room() {
+        // Constructed boundary counters only; joined integration supplies the
+        // actual genuine candidate/owner classifier and durable completion.
+        let per =
+            cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 1 + 4 * 64) + 128;
+        let local = LOCAL_DEPENDENCY_BYTES - P8_LOCAL_COMPLETIONS * per;
+        let global = GLOBAL_DEPENDENCY_BYTES - P8_GLOBAL_COMPLETIONS * per;
+        assert!(check_p8_dependency_capacity(52, 208, local, global, per, true).is_ok());
+        for (a, d, l, g) in [
+            (53, 208, local, global),
+            (52, 209, local, global),
+            (52, 208, local + 1, global),
+            (52, 208, local, global + 1),
+        ] {
+            assert!(matches!(
+                check_p8_dependency_capacity(a, d, l, g, per, true),
+                Err(StoreError::Busy)
+            ));
+        }
+        assert!(
+            check_p8_dependency_capacity(
+                64,
+                256,
+                LOCAL_DEPENDENCY_BYTES,
+                GLOBAL_DEPENDENCY_BYTES,
+                per,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            check_p8_dependency_capacity(
+                65,
+                256,
+                LOCAL_DEPENDENCY_BYTES,
+                GLOBAL_DEPENDENCY_BYTES,
+                per,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_p8_dependency_capacity(
+                64,
+                256,
+                LOCAL_DEPENDENCY_BYTES + 1,
+                GLOBAL_DEPENDENCY_BYTES,
+                per,
+                false
+            )
+            .is_err()
+        );
     }
 }

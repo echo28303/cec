@@ -1420,7 +1420,11 @@ impl State {
                     .and_then(|v| v.payment.as_ref())
                     .ok_or(StoreError::Integrity)?;
                 let tx = *payment.tx_id();
-                let result = self.local.reserve(&facts(payment))?;
+                let result = if self.p8_completion(payment)? {
+                    self.local.reserve_completion(&facts(payment))?
+                } else {
+                    self.local.reserve(&facts(payment))?
+                };
                 if matches!(result, Outcome::NewIntent | Outcome::ExistingIntent) {
                     self.add_intent((Phase::Reserve, tx))?;
                     records.push(Record::new("tx", tx, raw.clone()));
@@ -1477,7 +1481,11 @@ impl State {
                 let cert = checked
                     .and_then(|v| v.reserve.as_ref())
                     .ok_or(StoreError::Integrity)?;
-                let result = self.local.publish(&facts(p), cert)?;
+                let result = if self.p8_completion(p)? {
+                    self.local.publish_completion(&facts(p), cert)?
+                } else {
+                    self.local.publish(&facts(p), cert)?
+                };
                 records.push(Record::new("tx", tx, payment.clone()));
                 records.push(Record::new("rc", keyed_variant(tx, rc), rc.clone()));
                 if result == Outcome::SafetyHalt {

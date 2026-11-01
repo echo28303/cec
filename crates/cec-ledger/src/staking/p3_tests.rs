@@ -853,3 +853,90 @@ fn p7_is_distinct_share_only_and_preserves_closed_profiles() {
         assert!(mutable.authorize_dpos_i5_local(&[], [1; 32]).is_err());
     }
 }
+
+#[test]
+fn s05_p8_profile_reserves_all_pool_completion_and_closes_old_shapes() {
+    let f = fixture_p3();
+    let mut value = descriptor_value(f);
+    value["schema_version"] = json!("cec-network-dpos-s05-p8-core-v1");
+    value["staking"]["local_profile_hex"] = json!(hex::encode(reserve_core_profile()));
+    let parse = |v: &Value| {
+        let bytes = cec_core::cj::encode(v).unwrap();
+        crate::NetworkDescriptor::parse_nam(
+            &bytes,
+            &f.state.genesis,
+            nam_artifacts(),
+            crate::descriptor_digest(&bytes),
+        )
+    };
+    let descriptor = parse(&value).unwrap();
+    assert!(descriptor.financial_handover_enabled());
+    assert!(!descriptor.network_admission_allowed());
+    let state = State::initialize(
+        &f.state.genesis,
+        &f.trust,
+        descriptor.staking_config().unwrap(),
+    )
+    .unwrap();
+    let witness = Witness::reserve_capture(
+        state.binding(),
+        state.checkpoint(),
+        state.reserve_selection(state.pool_ids()[0]).unwrap(),
+        scalar(77).field(),
+        f.state.genesis.context().identity(),
+        f.state.genesis.root(),
+    )
+    .unwrap();
+    // Structural admission test; genuine valid proof success is established by
+    // the separate maintained-proof and four-store joined tests.
+    let mut candidate = cec_nam::operation::Candidate {
+        body: cec_nam::operation::Body {
+            context: f.state.genesis.context().clone(),
+            root: f.state.genesis.root(),
+            nullifiers: vec![],
+            outputs: vec![],
+            fee: 0,
+            kind: cec_nam::operation::Kind::DposClaim {
+                statement: witness.statement.encode().unwrap(),
+            },
+        },
+        proof: vec![1; 64],
+        signature: None,
+    };
+    descriptor.check_payment_kind(&candidate).unwrap();
+    candidate.proof = vec![1; crate::descriptor::P8_OWNER_CANDIDATE_BYTES];
+    assert!(matches!(
+        descriptor.check_payment_kind(&candidate),
+        Err(crate::LedgerError::ResourceLimit)
+    ));
+    candidate.proof = vec![1; 64];
+    for (schema, profile) in [
+        ("cec-network-dpos-s05-p2-core-v1", commission_core_profile()),
+        (
+            "cec-network-dpos-s05-p4-core-v1",
+            financial_handover_core_profile(),
+        ),
+        ("cec-network-dpos-s05-p3-local-v1", DposP3Local::identity()),
+        ("cec-network-dpos-s05-p5-local-v1", DposP5Local::identity()),
+        ("cec-network-dpos-s05-p6-local-v1", DposP6Local::identity()),
+        (
+            "cec-network-dpos-s05-p7-local-v1",
+            cec_core::pndr_s28_capacity::DposP7Local::identity(),
+        ),
+    ] {
+        let mut old = value.clone();
+        old["schema_version"] = json!(schema);
+        old["staking"]["local_profile_hex"] = json!(hex::encode(profile));
+        assert!(matches!(
+            parse(&old).unwrap().check_payment_kind(&candidate),
+            Err(crate::LedgerError::UnsupportedKind)
+        ));
+    }
+    let mut too_few = value.clone();
+    too_few["consensus_limits"]["max_checkpoint_transactions"] = json!(11);
+    assert!(parse(&too_few).is_err());
+    let mut too_small = value;
+    too_small["consensus_limits"]["max_checkpoint_bytes"] =
+        json!(cec_nam::operation::MAX_CANDIDATE * 9);
+    assert!(parse(&too_small).is_err());
+}

@@ -33,7 +33,7 @@ const MAX_PROOF_BYTES: usize = 65536;
 
 pub(crate) fn shape_k(inputs: usize, outputs: usize) -> Result<u32> {
     match (inputs, outputs) {
-        (0, 1) => Ok(ADOPTION_K),
+        (0, 0 | 1) => Ok(ADOPTION_K),
         (1, 1 | 2) => Ok(CONTINUATION_K),
         (2, 1) => Ok(MERGE_K),
         _ => Err(Reject::Bounds),
@@ -45,7 +45,9 @@ pub(crate) fn shape_k(inputs: usize, outputs: usize) -> Result<u32> {
 fn statement_shape(s: &Statement) -> Result<(usize, usize)> {
     let shape = (s.inputs.len(), s.outputs.len());
     match (s.action, shape) {
-        (Action::Adopt | Action::AdoptCommission, (0, 1)) | (Action::Merge, (2, 1)) => Ok(shape),
+        (Action::CaptureReserve, (0, 0))
+        | (Action::Adopt | Action::AdoptCommission | Action::RealizeReserve, (0, 1))
+        | (Action::Merge, (2, 1)) => Ok(shape),
         (
             Action::Split
             | Action::AttachSelectedHistory
@@ -158,9 +160,9 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
     fn synthesize(&self, c: Config, mut l: impl Layouter<Fp>) -> std::result::Result<(), Error> {
         shape_k(INPUTS, OUTPUTS).map_err(|_| Error::Synthesis)?;
         let expected = if INPUTS == 0 {
-            20
+            20 + 3 * OUTPUTS
         } else {
-            15 + 3 * INPUTS + 3 * OUTPUTS
+            18 + 3 * INPUTS + 3 * OUTPUTS
         };
         if self.public.len() != expected
             || self.witness.inputs.len() != INPUTS
@@ -172,18 +174,19 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
         let mut public = Vec::with_capacity(expected);
         for (i, v) in self.public.iter().enumerate() {
             let cell = self.load(&c, &mut l, *v)?;
-            let limb = (i >= expected - 4 && i < expected - 2)
+            let limb = (i >= expected - 7 && i < expected - 5)
+                || (i >= expected - 3 && i < expected - 1)
                 || i < 6
                 || if INPUTS == 0 {
-                    matches!(i, 8 | 9 | 12 | 13)
+                    matches!(i, 8 | 9) || (i >= 11 && i < 11 + 3 * OUTPUTS && (i - 11) % 3 != 0)
                 } else {
-                    i >= 9 && i < expected - 6 && (i - 9) % 3 != 0
+                    i >= 9 && i < expected - 9 && (i - 9) % 3 != 0
                 };
             if limb {
                 c.range(&mut l, &cell, 128)?;
             } else if i == 6 {
                 c.range(&mut l, &cell, 4)?;
-            } else if i == 7 || i >= expected - 2 {
+            } else if i == 7 || (i >= expected - 5 && i < expected - 3) || i == expected - 1 {
                 c.range(&mut l, &cell, 64)?;
             }
             l.constrain_instance(cell.cell(), c.instance, i)?;
@@ -195,17 +198,19 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
         let owner = c.hash(&mut l, [tag, secret.clone()])?;
         if INPUTS == 0 {
             c.equal(&mut l, &owner, &public[10])?;
-            let (cm, _, origin) = self.opening(
-                &c,
-                &mut l,
-                &self.witness.outputs[0],
-                &public,
-                [public[12].clone(), public[13].clone()],
-                &owner,
-            )?;
-            c.equal(&mut l, &origin[0], &public[8])?;
-            c.equal(&mut l, &origin[1], &public[9])?;
-            c.equal(&mut l, &cm, &public[11])?;
+            if OUTPUTS == 1 {
+                let (cm, _, origin) = self.opening(
+                    &c,
+                    &mut l,
+                    &self.witness.outputs[0],
+                    &public,
+                    [public[12].clone(), public[13].clone()],
+                    &owner,
+                )?;
+                c.equal(&mut l, &origin[0], &public[8])?;
+                c.equal(&mut l, &origin[1], &public[9])?;
+                c.equal(&mut l, &cm, &public[11])?;
+            }
         } else {
             let mut rhos = Vec::with_capacity(INPUTS + OUTPUTS);
             let mut first_origin = None;
@@ -264,7 +269,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
         // native commitment are active together. Inactive carry has amount/cm 0.
         // Economic legality remains the ledger's responsibility.
         let amount = &public[7];
-        let payout_cm = &public[expected - 6];
+        let payout_cm = &public[expected - 9];
         let active = self.load(
             &c,
             &mut l,
@@ -352,6 +357,7 @@ pub struct Artifacts {
     adoption_params: Params<vesta::Affine>,
     continuation_params: Params<vesta::Affine>,
     merge_params: Params<vesta::Affine>,
+    capture: Keys,
     adoption: Keys,
     single: Keys,
     split: Keys,
@@ -363,7 +369,7 @@ pub struct Artifacts {
 impl Artifacts {
     pub fn profile() -> Id {
         digest(b"CEC/DPoS/maintained-private-claim/v1", &[
-            b"Q4096:metadata-v1:0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action4:payout64:native-self-note:origin256:meta256:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
+            b"Q4096:metadata-v1:statement-v3:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action4:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
             include_bytes!("mod.rs"), include_bytes!("claim.rs"), include_bytes!("units.rs"),
             include_bytes!("proof.rs"), include_bytes!("gadget.rs"), include_bytes!("../note.rs"),
             include_bytes!("../supply.rs"), include_bytes!("../genesis_partition.rs"),
@@ -381,7 +387,7 @@ impl Artifacts {
     }
     pub fn derive() -> Result<Self> {
         let profile = Self::profile();
-        let mut setup = Vec::with_capacity(4);
+        let mut setup = Vec::with_capacity(5);
         let started = Instant::now();
         let adoption_params = Params::new(ADOPTION_K);
         let adoption = Keys::derive::<0, 1>(
@@ -389,6 +395,22 @@ impl Artifacts {
             &keygen_witness::<0, 1>(profile, Action::Adopt)?,
         )?;
         setup.push((0, 1, started.elapsed()));
+        let started = Instant::now();
+        let capture = Keys::derive::<0, 0>(
+            &adoption_params,
+            &Witness::reserve_capture(
+                [4; 32],
+                [5; 32],
+                i2::ReserveSelection {
+                    pool: [1; 32],
+                    predecessor: 0,
+                },
+                Fp::ONE,
+                [6; 32],
+                FieldBytes::from_field(Fp::from(9)),
+            )?,
+        )?;
+        setup.push((0, 0, started.elapsed()));
         let started = Instant::now();
         let continuation_params = Params::new(CONTINUATION_K);
         let single = Keys::derive::<1, 1>(
@@ -414,6 +436,7 @@ impl Artifacts {
             adoption_params,
             continuation_params,
             merge_params,
+            capture,
             adoption,
             single,
             split,
@@ -427,6 +450,9 @@ impl Artifacts {
         }
         let fields = w.statement.fields()?;
         let proof = match statement_shape(&w.statement)? {
+            (0, 0) => self
+                .capture
+                .prove::<0, 0>(&self.adoption_params, w, &fields),
             (0, 1) => self
                 .adoption
                 .prove::<0, 1>(&self.adoption_params, w, &fields),
@@ -453,6 +479,7 @@ impl Artifacts {
             return Err(Reject::Encoding);
         }
         let (params, keys) = match statement_shape(&e.statement)? {
+            (0, 0) => (&self.adoption_params, &self.capture),
             (0, 1) => (&self.adoption_params, &self.adoption),
             (1, 1) => (&self.continuation_params, &self.single),
             (1, 2) => (&self.continuation_params, &self.split),
@@ -550,6 +577,7 @@ fn keygen_witness<const INPUTS: usize, const OUTPUTS: usize>(
             action,
             entitlement: if INPUTS == 0 { [2; 32] } else { [0; 32] },
             commission_selection: None,
+            reserve_selection: None,
             genesis_owner: if INPUTS == 0 { owner } else { zero },
             root,
             nullifiers,

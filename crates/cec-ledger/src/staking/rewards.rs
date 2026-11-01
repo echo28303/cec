@@ -19,6 +19,7 @@ pub fn commission_core_profile() -> Id {
                 include_bytes!("scheduler.rs"),
                 include_bytes!("accountant.rs"),
                 include_bytes!("codec.rs"),
+                include_bytes!("reserve.rs"),
             ],
         )
     })
@@ -54,9 +55,17 @@ pub struct CommissionCredit {
     /// Actual reducer block boundary; phase is given by `after_reward`.
     pub applied_height: u64,
     pub after_reward: bool,
+    /// Current live Reserve generation; zero for SHARE.
+    pub reserve_predecessor: u64,
     pub metadata: Metadata,
 }
 impl CommissionCredit {
+    pub fn reserve_selection(&self) -> Option<cec_nam::dpos::ReserveSelection> {
+        (self.kind == CommissionKind::Reserve).then_some(cec_nam::dpos::ReserveSelection {
+            pool: self.metadata.pool,
+            predecessor: self.reserve_predecessor,
+        })
+    }
     pub fn selection(&self) -> CommissionSelection {
         CommissionSelection {
             predecessor: self.from_height - 1,
@@ -71,6 +80,8 @@ pub(super) struct Commission {
     pub claimed_units: Units,
     pub claimed_reserve: Units,
     pub rate_carry: u32,
+    pub reserve_predecessor: u64,
+    pub reserve_results: BTreeMap<Id, ReserveResult>,
     pub credits: BTreeMap<Id, CommissionCredit>,
 }
 impl Default for Commission {
@@ -81,6 +92,8 @@ impl Default for Commission {
             claimed_units: Units::ZERO,
             claimed_reserve: Units::ZERO,
             rate_carry: 0,
+            reserve_predecessor: 0,
+            reserve_results: BTreeMap::new(),
             credits: BTreeMap::new(),
         }
     }
@@ -256,7 +269,20 @@ impl State {
             return Err(Reject::Authorization);
         }
         let from = predecessor + 1;
-        let identity = self.credit_identity(pool, kind, from, through, units, after_reward)?;
+        let reserve_predecessor = if kind == CommissionKind::Reserve {
+            p.commission.reserve_predecessor
+        } else {
+            0
+        };
+        let identity = self.credit_identity(
+            pool,
+            kind,
+            from,
+            through,
+            units,
+            after_reward,
+            reserve_predecessor,
+        )?;
         Ok(CommissionCredit {
             identity,
             kind,
@@ -268,6 +294,7 @@ impl State {
                 self.height + u64::from(self.in_progress.is_none())
             },
             after_reward,
+            reserve_predecessor,
             metadata: Metadata {
                 pool,
                 role: Role::SelfBond,
@@ -291,6 +318,7 @@ impl State {
         through: u64,
         units: Units,
         after_reward: bool,
+        reserve_predecessor: u64,
     ) -> Result<Id> {
         if from > through {
             return Err(Reject::Context);
@@ -335,6 +363,7 @@ impl State {
                 &through.to_le_bytes(),
                 &units.encode(),
                 &[u8::from(after_reward)],
+                &reserve_predecessor.to_le_bytes(),
                 &origin,
             ],
         ))
@@ -364,6 +393,16 @@ impl State {
                 after_reward,
             )?
         };
+        if credit.kind == CommissionKind::Reserve {
+            let expected = self.reserve_selection(pool)?;
+            expected.predecessor.checked_add(1).ok_or(Reject::Bounds)?;
+            if (self.config.reserve_capture() && s.reserve_selection != Some(expected))
+                || s.reserve_selection
+                    .is_some_and(|selection| selection != expected)
+            {
+                return Err(Reject::Conflict);
+            }
+        }
         if credit.identity != s.entitlement {
             return Err(Reject::Authorization);
         }
@@ -387,6 +426,14 @@ impl State {
                     .checked_add(credit.metadata.units)?
             }
             CommissionKind::Reserve => {
+                if credit.reserve_predecessor != p.commission.reserve_predecessor {
+                    return Err(Reject::Conflict);
+                }
+                p.commission.reserve_predecessor = p
+                    .commission
+                    .reserve_predecessor
+                    .checked_add(1)
+                    .ok_or(Reject::Bounds)?;
                 p.commission.reserve = p.commission.reserve.checked_sub(credit.metadata.units)?;
                 p.commission.claimed_reserve = p
                     .commission
@@ -431,6 +478,7 @@ impl State {
                     c.through_height,
                     c.metadata.units,
                     c.after_reward,
+                    c.reserve_predecessor,
                 )? != *id
                 || c.metadata.pool != pool
                 || c.metadata.role != Role::SelfBond
@@ -443,7 +491,7 @@ impl State {
             }
             match c.kind {
                 CommissionKind::Shares => {
-                    if c.metadata.class != Class::Active {
+                    if c.metadata.class != Class::Active || c.reserve_predecessor != 0 {
                         return Err(Reject::State);
                     }
                     shares = shares.checked_add(c.metadata.units)?;
@@ -490,7 +538,15 @@ impl State {
                 prior = c.through_height;
             }
         }
-        if shares != p.commission.claimed_units || reserve != p.commission.claimed_reserve {
+        let realized = p
+            .commission
+            .reserve_results
+            .values()
+            .filter(|r| r.realized_height.is_some())
+            .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.amount))?;
+        if shares != p.commission.claimed_units
+            || reserve.checked_add(realized)? != p.commission.claimed_reserve
+        {
             return Err(Reject::State);
         }
         Ok(())

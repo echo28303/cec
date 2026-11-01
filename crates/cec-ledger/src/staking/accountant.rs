@@ -159,6 +159,12 @@ impl State {
             return Err(Reject::Authorization);
         }
         s.encode()?;
+        if (matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
+            || s.reserve_selection.is_some())
+            && !self.config.reserve_capture()
+        {
+            return Err(Reject::Authorization);
+        }
         // P5 adopts only authenticated original genesis entitlements. The normal
         // commission-credit fallback is outside its prospective action permit.
         if self.config.native_financial()
@@ -181,6 +187,15 @@ impl State {
         }
         if s.checkpoint != checkpoint {
             return Err(Reject::Context);
+        }
+        if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
+            self.check_reserve_statement(s)?;
+            let mut commitments = self.commitments.clone();
+            commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
+            if !commitments.is_empty() {
+                cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
+            }
+            return Ok(());
         }
         let outputs = s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
         if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
@@ -264,7 +279,16 @@ impl State {
             .checked_sub(freed)
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
-        if self.commitments.len() + s.outputs.len() + reserved as usize > MAX_CLAIMS {
+        if self.commitments.len()
+            + s.outputs.len()
+            + reserved as usize
+            + self.reserve_record_slots()
+            > MAX_CLAIMS
+            || self.consumed.len()
+                + usize::from(matches!(s.action, Action::Adopt | Action::AdoptCommission))
+                + reserved as usize
+                > MAX_CLAIMS
+        {
             return Err(Reject::Bounds);
         }
         let mut commitments = self.commitments.clone();
@@ -293,28 +317,43 @@ impl State {
     }
     fn apply_checked_at(&mut self, checked: &CheckedClaim, checkpoint: Id) -> Result<ClaimEffects> {
         let s = checked.statement();
+        if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
+            && self.in_progress.is_none()
+        {
+            return Err(Reject::Context);
+        }
         if checked.profile() != Artifacts::profile() {
             return Err(Reject::Context);
         }
         self.check_at(s, checkpoint)?;
         let mut next = self.clone();
-        let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
-            if self.entitlement(s.entitlement).is_ok() {
-                8
-            } else {
-                self.commission_claim_budget(&self.statement_credit(s)?)
-            }
+        let (freed, added) = if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
+        {
+            self.reserve_freed_added(s)?
         } else {
-            s.inputs.iter().map(Metadata::reserved_slots).sum()
+            let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+                if self.entitlement(s.entitlement).is_ok() {
+                    8
+                } else {
+                    self.commission_claim_budget(&self.statement_credit(s)?)
+                }
+            } else {
+                s.inputs.iter().map(Metadata::reserved_slots).sum()
+            };
+            (
+                freed,
+                s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum(),
+            )
         };
-        let added: u32 = s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum();
         next.reserved_slots = next
             .reserved_slots
             .checked_sub(freed)
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
         next.commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
-        if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+        if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
+            next.apply_reserve_statement(s)?;
+        } else if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_err() {
                 next.materialize_credit(self.statement_credit(s)?)?;
             }

@@ -147,7 +147,7 @@ fn self_native_note_and_private_owner_constraints() {
     let payout = witness.payout_opening().unwrap();
     let mut substituted = payout.clone();
     substituted.owner = FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
-    let last = wrong_owner.public.len() - 6;
+    let last = wrong_owner.public.len() - 9;
     wrong_owner.public[last] = substituted.commitment().unwrap().field();
     assert!(
         MockProver::run(14, &wrong_owner, vec![wrong_owner.public.clone()])
@@ -229,4 +229,198 @@ fn genuine_adoption_self_redemption_and_public_substitution_refusal() {
     let mut bad = evidence;
     bad.proof.push(0);
     assert!(artifacts.verify(&bad).is_err());
+}
+
+fn capture_witness() -> Witness {
+    Witness::reserve_capture(
+        [3; 32],
+        [8; 32],
+        ReserveSelection {
+            pool: [1; 32],
+            predecessor: 0,
+        },
+        Fp::from(7),
+        [9; 32],
+        FieldBytes::from_field(Fp::from(9)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn reserve_request_has_no_quote_output_or_future_result_and_uses_current_codec() {
+    let witness = capture_witness();
+    let statement = &witness.statement;
+    assert!(statement.inputs.is_empty() && statement.outputs.is_empty());
+    assert!(statement.nullifiers.is_empty() && statement.root.is_zero());
+    assert!(statement.payout_commitment.is_none() && statement.payout_atoms == 0);
+    let selection = statement.reserve_selection.unwrap();
+    assert_eq!(statement.entitlement, selection.source(statement.binding));
+    assert_ne!(
+        statement.entitlement,
+        ReserveSelection {
+            predecessor: 1,
+            ..selection
+        }
+        .source(statement.binding)
+    );
+    assert_ne!(
+        statement.entitlement,
+        CommissionSelection {
+            predecessor: 0,
+            through_height: 1
+        }
+        .source(statement.binding, selection.pool)
+    );
+    let bytes = statement.encode().unwrap();
+    assert_eq!(bytes.len(), 345);
+    assert!(Statement::decode(&bytes).unwrap() == *statement);
+    for end in 0..bytes.len() {
+        assert!(Statement::decode(&bytes[..end]).is_err());
+    }
+    let mut old = bytes.clone();
+    old[4] = 2;
+    assert!(Statement::decode(&old).is_err());
+    let mut bad = statement.clone();
+    bad.action = Action::AdoptCommission;
+    assert!(bad.encode().is_err());
+    let mut bad = statement.clone();
+    bad.reserve_selection = None;
+    assert!(bad.encode().is_err());
+    let mut bad = statement.clone();
+    bad.reserve_selection.as_mut().unwrap().predecessor = 1;
+    assert!(bad.encode().is_err());
+    let mut bad = statement.clone();
+    let impossible = ReserveSelection {
+        pool: selection.pool,
+        predecessor: u64::MAX,
+    };
+    bad.reserve_selection = Some(impossible);
+    bad.entitlement = impossible.source(bad.binding);
+    assert!(bad.encode().is_err());
+    let mut bad = statement.clone();
+    bad.payout_atoms = 1;
+    bad.payout_commitment = Some(FieldBytes::from_field(Fp::from(99)));
+    assert!(bad.encode().is_err());
+    assert!(
+        Witness::retained(statement.clone(), Fp::from(8), vec![], vec![], vec![], None,).is_err()
+    );
+}
+
+#[test]
+fn no_output_reserve_relation_still_requires_owner_secret() {
+    use super::proof::Relation;
+    let witness = capture_witness();
+    let circuit = Relation::<0, 0>::new(&witness).unwrap();
+    assert_eq!(circuit.public.len(), 20);
+    assert!(
+        MockProver::run(12, &circuit, vec![circuit.public.clone()])
+            .unwrap()
+            .verify()
+            .is_ok()
+    );
+    let mut bad = circuit.clone();
+    bad.witness.secret = Fp::from(8);
+    assert!(
+        MockProver::run(12, &bad, vec![bad.public.clone()])
+            .unwrap()
+            .verify()
+            .is_err()
+    );
+    assert!(Relation::<0, 1>::new(&witness).is_err());
+}
+
+#[test]
+#[ignore = "genuine K12 no-output owner capture and exact reserve-result realization; primary owns execution"]
+fn genuine_reserve_owner_capture_realization_and_public_substitution_refusal() {
+    let artifacts = Artifacts::shared().unwrap();
+    let capture = capture_witness();
+    let capture_evidence = artifacts.prove(&capture).unwrap();
+    let checked = artifacts.verify(&capture_evidence).unwrap();
+    assert_eq!(checked.statement().action, Action::CaptureReserve);
+    assert!(checked.statement().outputs.is_empty());
+    let mut bad = capture_evidence.clone();
+    let mut selection = bad.statement.reserve_selection.unwrap();
+    selection.pool = [2; 32];
+    bad.statement.reserve_selection = Some(selection);
+    bad.statement.entitlement = selection.source(bad.statement.binding);
+    assert!(bad.statement.encode().is_ok());
+    assert!(artifacts.verify(&bad).is_err());
+    let mut bad = capture_evidence.clone();
+    let mut selection = bad.statement.reserve_selection.unwrap();
+    selection.predecessor += 1;
+    bad.statement.reserve_selection = Some(selection);
+    bad.statement.entitlement = selection.source(bad.statement.binding);
+    assert!(bad.statement.encode().is_ok());
+    assert!(artifacts.verify(&bad).is_err());
+    let mut bad = capture_evidence.clone();
+    bad.statement.genesis_owner = FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
+    assert!(artifacts.verify(&bad).is_err());
+    let mut bad = capture_evidence.clone();
+    bad.statement.nam_context[0] ^= 1;
+    assert!(artifacts.verify(&bad).is_err());
+    let mut bad = capture_evidence;
+    bad.proof.push(0);
+    assert!(artifacts.verify(&bad).is_err());
+
+    let mut reserve = metadata(Class::BondedReserve, 17);
+    reserve.role = Role::SelfBond;
+    reserve.exposures = vec![Exposure::new([20; 32], reserve.units)];
+    let realization = Witness::reserve_realization(
+        [3; 32],
+        [8; 32],
+        [20; 32],
+        Fp::from(7),
+        reserve.clone(),
+        [9; 32],
+        FieldBytes::from_field(Fp::from(9)),
+    )
+    .unwrap();
+    let evidence = artifacts.prove(&realization).unwrap();
+    assert_eq!(
+        artifacts.verify(&evidence).unwrap().statement().action,
+        Action::RealizeReserve
+    );
+    assert_eq!(realization.output_claims()[0].origin(), [20; 32]);
+    let mut bad = evidence.clone();
+    bad.statement.entitlement[0] ^= 1;
+    assert!(artifacts.verify(&bad).is_err());
+    let mut bad = evidence.clone();
+    bad.statement.outputs[0].1.units = Units::new(18).unwrap();
+    assert!(artifacts.verify(&bad).is_err());
+    let mut bad = evidence.clone();
+    bad.statement.outputs[0].1.pool = [2; 32];
+    assert!(artifacts.verify(&bad).is_err());
+    let mut bad = evidence;
+    bad.statement.action = Action::Adopt;
+    assert!(artifacts.verify(&bad).is_err());
+    let mut zero = reserve.clone();
+    zero.units = Units::ZERO;
+    assert!(
+        Witness::reserve_realization(
+            [3; 32],
+            [8; 32],
+            [20; 32],
+            Fp::from(7),
+            zero,
+            [9; 32],
+            FieldBytes::from_field(Fp::from(9)),
+        )
+        .is_err()
+    );
+    let ordinary = Witness::adoption(
+        [3; 32],
+        [8; 32],
+        [20; 32],
+        Fp::from(7),
+        reserve,
+        [9; 32],
+        FieldBytes::from_field(Fp::from(9)),
+    )
+    .unwrap()
+    .with_reserve_selection(ReserveSelection {
+        pool: [1; 32],
+        predecessor: 0,
+    })
+    .unwrap();
+    assert!(ordinary.statement.encode().is_ok());
 }

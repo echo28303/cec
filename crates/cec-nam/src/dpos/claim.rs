@@ -244,6 +244,33 @@ pub enum Action {
     RealizeExit = 9,
     /// Owner association checked after this block's funded rewards by the common reducer.
     AdoptCommission = 10,
+    /// ALL_CURRENT_AT_EXECUTION: authorize the live reserve source, not a quote.
+    CaptureReserve = 11,
+    /// Realize one immutable captured result into a nonspendable owned claim.
+    RealizeReserve = 12,
+}
+impl Action {
+    pub fn owner_association(self) -> bool {
+        matches!(
+            self,
+            Self::Adopt | Self::AdoptCommission | Self::CaptureReserve | Self::RealizeReserve
+        )
+    }
+}
+/// A live Reserve generation. Rewards never advance this predecessor; every
+/// committed live consumer does. SHARE prefixes use their separate selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReserveSelection {
+    pub pool: Id,
+    pub predecessor: u64,
+}
+impl ReserveSelection {
+    pub fn source(self, binding: Id) -> Id {
+        digest(
+            b"CEC/DPoS/commission-reserve-source/v1",
+            &[&binding, &self.pool, &self.predecessor.to_le_bytes()],
+        )
+    }
 }
 /// A bounded selector into authenticated cumulative SHARE accrual. The reducer
 /// checks the live predecessor and reconstructs all selected economics.
@@ -275,6 +302,7 @@ pub struct Statement {
     pub action: Action,
     pub entitlement: Id,
     pub commission_selection: Option<CommissionSelection>,
+    pub reserve_selection: Option<ReserveSelection>,
     pub genesis_owner: FieldBytes,
     pub root: FieldBytes,
     pub nullifiers: Vec<FieldBytes>,
@@ -308,9 +336,43 @@ impl Statement {
         }) {
             return Err(Reject::Encoding);
         }
+        let reserve_output = self.outputs.len() == 1
+            && self.outputs[0].1.role == Role::SelfBond
+            && self.outputs[0].1.class == Class::BondedReserve
+            && self.outputs[0].1.units != Units::ZERO;
+        match self.action {
+            Action::CaptureReserve => {
+                let selection = self.reserve_selection.ok_or(Reject::Encoding)?;
+                if selection.pool == [0; 32]
+                    || selection.predecessor == u64::MAX
+                    || self.entitlement != selection.source(self.binding)
+                    || self.commission_selection.is_some()
+                {
+                    return Err(Reject::Encoding);
+                }
+            }
+            Action::RealizeReserve => {
+                if !reserve_output || self.reserve_selection.is_some() {
+                    return Err(Reject::Encoding);
+                }
+            }
+            Action::Adopt | Action::AdoptCommission => {
+                if self.reserve_selection.is_some_and(|selection| {
+                    !reserve_output
+                        || selection.pool != self.outputs[0].1.pool
+                        || selection.predecessor == u64::MAX
+                        || self.commission_selection.is_some()
+                }) {
+                    return Err(Reject::Encoding);
+                }
+            }
+            _ if self.reserve_selection.is_some() => return Err(Reject::Encoding),
+            _ => (),
+        }
         let shape = (self.inputs.len(), self.outputs.len());
         let valid = match self.action {
-            Action::Adopt | Action::AdoptCommission => shape == (0, 1),
+            Action::Adopt | Action::AdoptCommission | Action::RealizeReserve => shape == (0, 1),
+            Action::CaptureReserve => shape == (0, 0),
             Action::Split => shape == (1, 2),
             Action::AttachSelectedHistory | Action::RequestExit => {
                 matches!(shape, (1, 1) | (1, 2))
@@ -334,7 +396,7 @@ impl Statement {
             vec![Fp::from(self.action as u64), Fp::from(self.payout_atoms)],
         ]
         .concat();
-        if matches!(self.action, Action::Adopt | Action::AdoptCommission) {
+        if self.action.owner_association() {
             if self.entitlement == [0; 32]
                 || self.genesis_owner.is_zero()
                 || !self.root.is_zero()
@@ -385,11 +447,17 @@ impl Statement {
         });
         fields.push(Fp::from(selection.predecessor));
         fields.push(Fp::from(selection.through_height));
+        let reserve = self.reserve_selection.unwrap_or(ReserveSelection {
+            pool: [0; 32],
+            predecessor: 0,
+        });
+        fields.extend(note::asset_limbs(reserve.pool));
+        fields.push(Fp::from(reserve.predecessor));
         Ok(fields)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPCS\x02\x00".to_vec();
+        let mut b = b"DPCS\x03\x00".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -428,18 +496,30 @@ impl Statement {
                 b.extend(selection.through_height.to_le_bytes());
             }
         }
+        if matches!(
+            self.action,
+            Action::Adopt | Action::AdoptCommission | Action::CaptureReserve
+        ) {
+            b.push(u8::from(self.reserve_selection.is_some()));
+            if let Some(selection) = self.reserve_selection {
+                b.extend(selection.pool);
+                b.extend(selection.predecessor.to_le_bytes());
+            }
+        }
         if b.len() > MAX_STATEMENT_BYTES {
             return Err(Reject::Bounds);
         }
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x02\x00" {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x03\x00" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {
             1 => Action::Adopt,
             10 => Action::AdoptCommission,
+            11 => Action::CaptureReserve,
+            12 => Action::RealizeReserve,
             2 => Action::Split,
             3 => Action::AttachSelectedHistory,
             4 => Action::Exit,
@@ -450,7 +530,7 @@ impl Statement {
             9 => Action::RealizeExit,
             _ => return Err(Reject::Encoding),
         };
-        let ni = if matches!(action, Action::Adopt | Action::AdoptCommission) {
+        let ni = if action.owner_association() {
             0
         } else if action == Action::Merge {
             2
@@ -458,7 +538,7 @@ impl Statement {
             1
         };
         let no = b[207] as usize;
-        if no == 0 || no > 2 {
+        if no > 2 || (no == 0 && action != Action::CaptureReserve) {
             return Err(Reject::Encoding);
         }
         let mut offset = 208;
@@ -538,6 +618,34 @@ impl Statement {
         } else {
             None
         };
+        let reserve_selection = if matches!(
+            action,
+            Action::Adopt | Action::AdoptCommission | Action::CaptureReserve
+        ) {
+            let tag = *b.get(offset).ok_or(Reject::Encoding)?;
+            offset += 1;
+            match tag {
+                0 => None,
+                1 => {
+                    let pool = b
+                        .get(offset..offset + 32)
+                        .ok_or(Reject::Encoding)?
+                        .try_into()
+                        .unwrap();
+                    let predecessor = u64::from_le_bytes(
+                        b.get(offset + 32..offset + 40)
+                            .ok_or(Reject::Encoding)?
+                            .try_into()
+                            .unwrap(),
+                    );
+                    offset += 40;
+                    Some(ReserveSelection { pool, predecessor })
+                }
+                _ => return Err(Reject::Encoding),
+            }
+        } else {
+            None
+        };
         if offset != b.len() {
             return Err(Reject::Encoding);
         }
@@ -552,6 +660,7 @@ impl Statement {
             payout_commitment: (!payout.is_zero()).then_some(payout),
             entitlement: b[111..143].try_into().unwrap(),
             commission_selection,
+            reserve_selection,
             genesis_owner: field(143)?,
             root: field(175)?,
             nullifiers,
@@ -704,6 +813,7 @@ impl Witness {
             action: Action::Adopt,
             entitlement,
             commission_selection: None,
+            reserve_selection: None,
             genesis_owner: claim.owner,
             root: FieldBytes::from_field(Fp::ZERO),
             nullifiers: vec![],
@@ -746,6 +856,77 @@ impl Witness {
         witness.statement.fields()?;
         Ok(witness)
     }
+    /// Authorize all then-current live Reserve at eventual pre-reward execution.
+    /// No amount, result identity, completion height or claim opening is quoted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_capture(
+        binding: Id,
+        checkpoint: Id,
+        selection: ReserveSelection,
+        secret: Fp,
+        nam_context: Id,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        let statement = Statement {
+            nam_context,
+            native_root,
+            binding,
+            profile: Artifacts::profile(),
+            checkpoint,
+            action: Action::CaptureReserve,
+            entitlement: selection.source(binding),
+            commission_selection: None,
+            reserve_selection: Some(selection),
+            genesis_owner: FieldBytes::from_field(
+                note::owner(secret).map_err(|_| Reject::Authorization)?,
+            ),
+            root: FieldBytes::from_field(Fp::ZERO),
+            nullifiers: vec![],
+            inputs: vec![],
+            outputs: vec![],
+            payout_atoms: 0,
+            payout_commitment: None,
+        };
+        statement.fields()?;
+        Ok(Self {
+            secret,
+            inputs: vec![],
+            memberships: vec![],
+            outputs: vec![],
+            payout: None,
+            statement,
+        })
+    }
+    /// Owner association to the exact immutable result and bonded metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_realization(
+        binding: Id,
+        checkpoint: Id,
+        result: Id,
+        secret: Fp,
+        metadata: Metadata,
+        nam_context: Id,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        let mut witness = Self::adoption(
+            binding,
+            checkpoint,
+            result,
+            secret,
+            metadata,
+            nam_context,
+            native_root,
+        )?;
+        witness.statement.action = Action::RealizeReserve;
+        witness.statement.fields()?;
+        Ok(witness)
+    }
+    /// Bind a live Reserve generation to a direct Reserve adoption.
+    pub fn with_reserve_selection(mut self, selection: ReserveSelection) -> Result<Self> {
+        self.statement.reserve_selection = Some(selection);
+        self.statement.fields()?;
+        Ok(self)
+    }
     /// Bind a finalized-prefix selector in the same owner association proof.
     pub fn with_commission_selection(mut self, selection: CommissionSelection) -> Result<Self> {
         self.statement.commission_selection = Some(selection);
@@ -771,7 +952,7 @@ impl Witness {
         if inputs.is_empty()
             || inputs.len() > 2
             || memberships.len() != inputs.len()
-            || matches!(action, Action::Adopt | Action::AdoptCommission)
+            || action.owner_association()
         {
             return Err(Reject::Encoding);
         }
@@ -809,6 +990,7 @@ impl Witness {
             action,
             entitlement: [0; 32],
             commission_selection: None,
+            reserve_selection: None,
             genesis_owner: FieldBytes::from_field(Fp::ZERO),
             root,
             nullifiers,
@@ -920,9 +1102,7 @@ impl Witness {
                 return Err(Reject::Authorization);
             }
         }
-        if matches!(statement.action, Action::Adopt | Action::AdoptCommission)
-            && statement.genesis_owner != owner
-        {
+        if statement.action.owner_association() && statement.genesis_owner != owner {
             return Err(Reject::Authorization);
         }
         match &payout {

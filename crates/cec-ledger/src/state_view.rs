@@ -916,7 +916,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         }
                         deferred_commission.push(claim.clone());
                     } else {
-                        if !native_authenticated && claim.statement().commission_selection.is_some()
+                        if !native_authenticated
+                            && (claim.statement().commission_selection.is_some()
+                                || claim.statement().reserve_selection.is_some()
+                                || claim.statement().action
+                                    == cec_nam::dpos::Action::RealizeReserve)
                         {
                             // Descriptor admission and the staking profile both
                             // retain their class gates. This ordered proposal

@@ -1732,3 +1732,6 @@ fn s05_p7_prefix_selection_is_bounded_and_live_cursor_checked() {
         "S05-P7 economic prefix checks PASS: exact completed history, stable old quote, common overlap source, current cursor, bounded selection and nine economic refusals; two genuine genesis-owner setup proofs, no claim proof construction"
     );
 }
+
+#[path = "reserve_tests.rs"]
+mod reserve_tests;

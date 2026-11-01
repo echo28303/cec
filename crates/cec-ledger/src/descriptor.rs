@@ -16,6 +16,8 @@ use serde_json::Value;
 use std::{collections::BTreeSet, str::FromStr, sync::Arc};
 
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+/// Prospective P8 K12 owner-shape bound for prepaid dependency capacity.
+pub const P8_OWNER_CANDIDATE_BYTES: usize = 16 * 1024;
 // Retained interface names for the S09 recovery and swap consumer ports. Current
 // NAM has no runtime recovery/supply/swap operation until its complete transition.
 pub const RECOVERY_CONTRACT: &str = "cec-safe-contention-recovery-v1";
@@ -107,6 +109,7 @@ impl NetworkDescriptor {
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let core_handover = v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
+        let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
         let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
         let commission_share = v["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
@@ -115,6 +118,7 @@ impl NetworkDescriptor {
             || v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
         let dpos = core_commission
             || core_handover
+            || core_reserve
             || reward_only
             || native_financial
             || v["schema_version"] == "cec-network-dpos-i5-local-v1";
@@ -168,7 +172,9 @@ impl NetworkDescriptor {
                 || !genesis.partition().is_dpos()
                 || config.initial_height != 1
                 || config.local_profile
-                    != if core_handover {
+                    != if core_reserve {
+                        crate::staking::reserve_core_profile()
+                    } else if core_handover {
                         crate::staking::financial_handover_core_profile()
                     } else if core_commission {
                         crate::staking::commission_core_profile()
@@ -283,7 +289,7 @@ impl NetworkDescriptor {
                 .collect::<BTreeSet<_>>();
             if registered != configured
                 || registered.len() != genesis.partition().pools().len()
-                || ((reward_only || core_handover || native_financial)
+                || ((reward_only || core_handover || core_reserve || native_financial)
                     && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                         || genesis.partition().pools().iter().any(|p| {
                             !p.selected
@@ -293,6 +299,7 @@ impl NetworkDescriptor {
                         })))
                 || (!core_commission
                     && !core_handover
+                    && !core_reserve
                     && !reward_only
                     && !native_financial
                     && members.len() != 1)
@@ -325,16 +332,16 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
-        if core_commission || core_handover {
-            // Reserve both terminal credit shapes for EVERY configured candidate,
-            // even a currently unselected pool with retained credit. The upper
+        if core_commission || core_handover || core_reserve {
+            // Reserve both terminal credits for EVERY configured candidate,
+            // plus one frozen-result realization per pool in P8. The upper
             // bound includes the 64KiB proof, bounded owner statement, envelope,
             // framing and two full certificate sets. No native quota is changed.
             let count = genesis
                 .partition()
                 .pools()
                 .len()
-                .checked_mul(2)
+                .checked_mul(if core_reserve { 3 } else { 2 })
                 .ok_or(LedgerError::Arithmetic)?;
             let signatures = members
                 .len()
@@ -419,6 +426,27 @@ impl NetworkDescriptor {
     ) -> Result<()> {
         if self.dpos_reward_only() {
             return Err(LedgerError::UnsupportedKind);
+        }
+        if let cec_nam::operation::Kind::DposClaim { statement } = &candidate.body.kind {
+            if self.dpos_owner_transfer() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            let claim =
+                cec_nam::dpos::Statement::decode(statement).map_err(LedgerError::Staking)?;
+            if self.staking.is_some_and(|c| c.reserve_capture())
+                && claim.action.owner_association()
+                && candidate.encode().map_err(LedgerError::Nam)?.len() > P8_OWNER_CANDIDATE_BYTES
+            {
+                return Err(LedgerError::ResourceLimit);
+            }
+            if (matches!(
+                claim.action,
+                cec_nam::dpos::Action::CaptureReserve | cec_nam::dpos::Action::RealizeReserve
+            ) || claim.reserve_selection.is_some())
+                && !self.staking.is_some_and(|c| c.reserve_capture())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
         }
         if self.dpos_native_financial() {
             let allowed = match &candidate.body.kind {

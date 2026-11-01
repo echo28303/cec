@@ -1,10 +1,12 @@
 use super::*;
 use scheduler::{BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, Scheduled};
-const MAGIC: &[u8; 8] = b"CECSTK\x04\x00";
+const MAGIC: &[u8; 8] = b"CECSTK\x05\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for this fixed, one-cohort domain.
 /// Requests and credits each append a claim, so their combined count is bounded
-/// by the shared claim tree. Their largest encoding is a realized request (585).
+/// by the shared claim tree. Capture records, including EMPTY, each debit one
+/// additional shared history slot; their encoding (277) is smaller than the
+/// per-slot envelope below. The largest request encoding remains 585 bytes.
 pub(super) fn capacity_bytes(pool_count: usize, entitlements: usize) -> Result<usize> {
     if pool_count == 0 || pool_count > MAX_CLAIMS || entitlements > MAX_CLAIMS {
         return Err(Reject::Bounds);
@@ -12,9 +14,9 @@ pub(super) fn capacity_bytes(pool_count: usize, entitlements: usize) -> Result<u
     let members = pool_count.min(32);
     let terms = [
         1024usize, // All scalar fields, framing and count prefixes.
-        pool_count.checked_mul(224).ok_or(Reject::Bounds)?,
+        pool_count.checked_mul(240).ok_or(Reject::Bounds)?,
         MAX_CLAIMS
-            .checked_mul(3 * 32 + 585 + 122 + 32)
+            .checked_mul(3 * 32 + 585 + 130 + 32)
             .ok_or(Reject::Bounds)?,
         MAX_BLOCKS
             .checked_mul(136 + 92 * members)
@@ -128,6 +130,26 @@ impl State {
                 b.extend(u.encode());
             }
             b.extend(p.commission.rate_carry.to_le_bytes());
+            u64b(&mut b, p.commission.reserve_predecessor);
+            count(&mut b, p.commission.reserve_results.len())?;
+            for (source, r) in &p.commission.reserve_results {
+                b.extend(source);
+                b.extend(r.identity);
+                b.extend(r.statement);
+                b.extend(r.pool);
+                u64b(&mut b, r.predecessor);
+                u64b(&mut b, r.applied_height);
+                u64b(&mut b, r.applied_seconds);
+                b.extend(r.applied_nanos.to_le_bytes());
+                b.extend(r.block);
+                b.extend(r.origin);
+                u64b(&mut b, r.origin_height);
+                b.extend(r.amount.encode());
+                b.push(u8::from(r.realized_height.is_some()));
+                if let Some(h) = r.realized_height {
+                    u64b(&mut b, h);
+                }
+            }
             count(&mut b, p.commission.credits.len())?;
             for (id, c) in &p.commission.credits {
                 b.extend(id);
@@ -139,6 +161,7 @@ impl State {
                 u64b(&mut b, c.through_height);
                 u64b(&mut b, c.applied_height);
                 b.push(u8::from(c.after_reward));
+                u64b(&mut b, c.reserve_predecessor);
                 bytes(&mut b, &c.metadata.encode()?)?;
             }
         }
@@ -293,6 +316,37 @@ impl State {
             p.commission.claimed_units = r.units()?;
             p.commission.claimed_reserve = r.units()?;
             p.commission.rate_carry = r.u32()?;
+            p.commission.reserve_predecessor = r.u64()?;
+            let results = r.count(MAX_CLAIMS)?;
+            credit_count = credit_count.checked_add(results).ok_or(Reject::Bounds)?;
+            if credit_count > MAX_CLAIMS {
+                return Err(Reject::Bounds);
+            }
+            for _ in 0..results {
+                let source = r.id()?;
+                let result = ReserveResult {
+                    source,
+                    identity: r.id()?,
+                    statement: r.id()?,
+                    pool: r.id()?,
+                    predecessor: r.u64()?,
+                    applied_height: r.u64()?,
+                    applied_seconds: r.u64()?,
+                    applied_nanos: r.u32()?,
+                    block: r.id()?,
+                    origin: r.id()?,
+                    origin_height: r.u64()?,
+                    amount: r.units()?,
+                    realized_height: if r.boolean()? { Some(r.u64()?) } else { None },
+                };
+                if p.commission
+                    .reserve_results
+                    .insert(source, result)
+                    .is_some()
+                {
+                    return Err(Reject::Encoding);
+                }
+            }
             let m = r.count(MAX_CLAIMS)?;
             credit_count = credit_count.checked_add(m).ok_or(Reject::Bounds)?;
             if credit_count > MAX_CLAIMS {
@@ -312,6 +366,7 @@ impl State {
                     through_height: r.u64()?,
                     applied_height: r.u64()?,
                     after_reward: r.boolean()?,
+                    reserve_predecessor: r.u64()?,
                     metadata: r.metadata()?,
                 };
                 if p.commission.credits.insert(identity, credit).is_some() {
@@ -482,8 +537,99 @@ impl State {
         }
         Ok(s)
     }
+    fn replay_commission_phase(
+        &self,
+        id: Id,
+        p: &mut PoolAccount,
+        height: u64,
+        after_reward: bool,
+    ) -> Result<()> {
+        let actual = &self.pools[&id].commission;
+        // Realizing a prior result only changes its ownership representation.
+        if !after_reward {
+            for result in actual
+                .reserve_results
+                .values()
+                .filter(|r| r.realized_height == Some(height))
+            {
+                let retained = p
+                    .commission
+                    .reserve_results
+                    .get_mut(&result.source)
+                    .ok_or(Reject::State)?;
+                if retained.realized_height.is_some() || retained.amount == Units::ZERO {
+                    return Err(Reject::State);
+                }
+                retained.realized_height = Some(height);
+                p.commission.claimed_reserve =
+                    p.commission.claimed_reserve.checked_add(retained.amount)?;
+            }
+        }
+        for credit in actual.credits.values().filter(|c| {
+            c.kind == CommissionKind::Shares
+                && c.applied_height == height
+                && c.after_reward == after_reward
+        }) {
+            replay_credit(p, credit, self.minted_through(id, credit.through_height)?)?;
+        }
+        // All live Reserve consumers retain one monotonically ordered generation.
+        // This reconstructs even capture/direct sequences within the same block.
+        let mut events = actual
+            .credits
+            .values()
+            .filter(|c| {
+                c.kind == CommissionKind::Reserve
+                    && c.applied_height == height
+                    && c.after_reward == after_reward
+            })
+            .map(|c| (c.reserve_predecessor, Some(c), None))
+            .collect::<Vec<_>>();
+        if !after_reward {
+            events.extend(
+                actual
+                    .reserve_results
+                    .values()
+                    .filter(|r| r.applied_height == height)
+                    .map(|r| (r.predecessor, None, Some(r))),
+            );
+        }
+        events.sort_by_key(|(generation, _, _)| *generation);
+        for (generation, credit, result) in events {
+            if generation != p.commission.reserve_predecessor {
+                return Err(Reject::State);
+            }
+            if let Some(c) = credit {
+                replay_credit(p, c, self.minted_through(id, c.through_height)?)?;
+            }
+            if let Some(r) = result {
+                if r.amount != p.commission.reserve
+                    || p.commission
+                        .reserve_results
+                        .values()
+                        .any(|prior| prior.amount != Units::ZERO && prior.realized_height.is_none())
+                {
+                    return Err(Reject::State);
+                }
+                p.commission.reserve = Units::ZERO;
+                p.held = p.held.checked_add(r.amount)?;
+                p.commission.reserve_predecessor =
+                    generation.checked_add(1).ok_or(Reject::Bounds)?;
+                let mut retained = r.clone();
+                retained.realized_height = None;
+                if p.commission
+                    .reserve_results
+                    .insert(r.source, retained)
+                    .is_some()
+                {
+                    return Err(Reject::State);
+                }
+            }
+        }
+        Ok(())
+    }
     fn validate_durable(&self) -> Result<()> {
         if self.in_progress.is_some()
+            || !self.transient_reserve_captures.is_empty()
             || self.spent.len() > MAX_CLAIMS
             || self.consumed.len() > MAX_CLAIMS
             || self.schedules.len() > 2
@@ -555,6 +701,20 @@ impl State {
             .requests
             .len()
             .checked_add(credit_ids.len())
+            .and_then(|n| {
+                n.checked_add(
+                    self.pools
+                        .values()
+                        .map(|p| {
+                            p.commission
+                                .reserve_results
+                                .values()
+                                .filter(|r| r.realized_height.is_some())
+                                .count()
+                        })
+                        .sum::<usize>(),
+                )
+            })
             .ok_or(Reject::Bounds)?
             > self.commitments.len()
         {
@@ -624,14 +784,7 @@ impl State {
                 return Err(Reject::State);
             }
             for (id, p) in &mut accounts {
-                for c in self.pools[id]
-                    .commission
-                    .credits
-                    .values()
-                    .filter(|c| c.applied_height == *h && !c.after_reward)
-                {
-                    replay_credit(p, c, self.minted_through(*id, c.through_height)?)?;
-                }
+                self.replay_commission_phase(*id, p, *h, false)?;
             }
             let immediate = self
                 .requests
@@ -756,14 +909,7 @@ impl State {
                 }
             }
             for (id, p) in &mut accounts {
-                for c in self.pools[id]
-                    .commission
-                    .credits
-                    .values()
-                    .filter(|c| c.applied_height == *h && c.after_reward)
-                {
-                    replay_credit(p, c, self.minted_through(*id, c.through_height)?)?;
-                }
+                self.replay_commission_phase(*id, p, *h, true)?;
             }
             funded = funded
                 .checked_add(u128::from(Units::from_atoms(gross_atoms)?.get()))
@@ -805,7 +951,13 @@ impl State {
             return Err(Reject::State);
         }
         for id in &self.consumed {
-            if !credit_ids.contains(id) {
+            if !credit_ids.contains(id)
+                && !self
+                    .pools
+                    .values()
+                    .flat_map(|p| p.commission.reserve_results.values())
+                    .any(|r| r.source == *id || (r.realized_height.is_some() && r.identity == *id))
+            {
                 self.entitlement(*id)?;
             }
         }
@@ -840,9 +992,16 @@ fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit, selected_minted: Uni
                 p.commission.claimed_units.checked_add(c.metadata.units)?;
         }
         CommissionKind::Reserve => {
-            if c.metadata.units != p.commission.reserve {
+            if c.metadata.units != p.commission.reserve
+                || c.reserve_predecessor != p.commission.reserve_predecessor
+            {
                 return Err(Reject::State);
             }
+            p.commission.reserve_predecessor = p
+                .commission
+                .reserve_predecessor
+                .checked_add(1)
+                .ok_or(Reject::Bounds)?;
             p.commission.reserve = p.commission.reserve.checked_sub(c.metadata.units)?;
             p.commission.claimed_reserve =
                 p.commission.claimed_reserve.checked_add(c.metadata.units)?;
