@@ -108,9 +108,11 @@ impl NetworkDescriptor {
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let core_handover = v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
+        let native_financial = v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
         let dpos = core_commission
             || core_handover
             || reward_only
+            || native_financial
             || v["schema_version"] == "cec-network-dpos-i5-local-v1";
         let mut names = vec![
             "schema_version",
@@ -152,13 +154,22 @@ impl NetworkDescriptor {
                 unbonding_seconds: number("unbonding_seconds")?,
                 local_profile: hex_id(&c["local_profile_hex"])?,
             };
-            if !genesis.partition().is_dpos()
+            if (native_financial
+                && (!genesis.allocations().tokens().is_empty()
+                    || genesis
+                        .allocations()
+                        .allocations()
+                        .iter()
+                        .any(|a| a.asset != cec_nam::note::NATIVE)))
+                || !genesis.partition().is_dpos()
                 || config.initial_height != 1
                 || config.local_profile
                     != if core_handover {
                         crate::staking::financial_handover_core_profile()
                     } else if core_commission {
                         crate::staking::commission_core_profile()
+                    } else if native_financial {
+                        cec_core::pndr_s28_capacity::DposP5Local::identity()
                     } else if reward_only {
                         cec_core::pndr_s28_capacity::DposP3Local::identity()
                     } else {
@@ -264,7 +275,7 @@ impl NetworkDescriptor {
                 .collect::<BTreeSet<_>>();
             if registered != configured
                 || registered.len() != genesis.partition().pools().len()
-                || ((reward_only || core_handover)
+                || ((reward_only || core_handover || native_financial)
                     && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                         || genesis.partition().pools().iter().any(|p| {
                             !p.selected
@@ -272,7 +283,11 @@ impl NetworkDescriptor {
                                 || p.registration.paused
                                 || p.registration.retired
                         })))
-                || (!core_commission && !core_handover && !reward_only && members.len() != 1)
+                || (!core_commission
+                    && !core_handover
+                    && !reward_only
+                    && !native_financial
+                    && members.len() != 1)
             {
                 return Err(LedgerError::Descriptor);
             }
@@ -371,10 +386,40 @@ impl NetworkDescriptor {
     pub fn dpos_enabled(&self) -> bool {
         self.staking.is_some()
     }
-    /// Fixed-four maintained development contract. This is never a live permit.
+    /// Fixed-four handover semantics. A live P5 network also needs its own permit.
     pub fn financial_handover_enabled(&self) -> bool {
-        self.staking
-            .is_some_and(|c| c.local_profile == crate::staking::financial_handover_core_profile())
+        self.staking.is_some_and(|c| c.financial_handover())
+    }
+    /// Distinct native financial development profile; compilation is not admission.
+    pub fn dpos_native_financial(&self) -> bool {
+        self.staking.is_some_and(|c| c.native_financial())
+    }
+    /// Enforced at every raw/cached verifier and evaluator entry point.
+    pub(crate) fn check_payment_kind(
+        &self,
+        candidate: &cec_nam::operation::Candidate,
+    ) -> Result<()> {
+        if self.dpos_reward_only() {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        if self.dpos_native_financial() {
+            let allowed = match &candidate.body.kind {
+                cec_nam::operation::Kind::Transfer => !candidate.body.nullifiers.is_empty(),
+                cec_nam::operation::Kind::DposClaim { statement } => {
+                    let claim = cec_nam::dpos::Statement::decode(statement)
+                        .map_err(LedgerError::Staking)?;
+                    matches!(
+                        claim.action,
+                        cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::RequestExit
+                    )
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(LedgerError::UnsupportedKind);
+            }
+        }
+        Ok(())
     }
     /// P3 admits native empty reward blocks only. Startup authority is separate
     /// from client financial admission, including raw evaluator entry points.
@@ -420,7 +465,7 @@ impl NetworkDescriptor {
         false
     }
     pub fn network_admission_allowed(&self) -> bool {
-        if self.financial_handover_enabled() {
+        if self.financial_handover_enabled() && !self.dpos_native_financial() {
             return false;
         }
         // Installed genesis rights do not provide the missing staking, rewards,
@@ -452,6 +497,7 @@ impl NetworkDescriptor {
             return Err(LedgerError::UnsupportedKind);
         }
         let c = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
+        self.check_payment_kind(&c)?;
         if c.body.context != *self.nam_context()
             || !matches!(
                 c.body.kind,

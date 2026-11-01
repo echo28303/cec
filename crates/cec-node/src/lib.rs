@@ -2,6 +2,7 @@
 mod anchor_sync;
 mod bench_events;
 mod collector;
+mod dpos_p5;
 pub mod engine;
 mod error;
 mod health;
@@ -68,6 +69,7 @@ pub struct Node {
     database: std::path::PathBuf,
     minimum_free_disk_bytes: u64,
     anchor_sync: Arc<anchor_sync::Shared>,
+    p5_stage: Mutex<Option<dpos_p5::Staged>>,
 }
 impl Node {
     pub(crate) fn current_roster(&self) -> Result<cec_core::certificate::Roster> {
@@ -149,7 +151,7 @@ impl Node {
     pub(crate) fn reservation_space(&self) -> Result<()> {
         health::reservation_space(&self.database, self.minimum_free_disk_bytes)
     }
-    pub fn require_ready(&self) -> Result<()> {
+    pub(crate) fn require_consensus_ready(&self) -> Result<()> {
         self.require_network_admission()?;
         if self.descriptor.dpos_reward_only() {
             return Err(Code::FastPathDisabled);
@@ -160,6 +162,19 @@ impl Node {
         .map_err(|_| Code::NotReady)?;
         // The writer independently checks its durable halt state at every
         // signing transition. This quick readiness check never blocks I/O.
+        Ok(())
+    }
+    pub fn require_ready(&self) -> Result<()> {
+        self.require_consensus_ready()?;
+        if self.descriptor.dpos_native_financial()
+            && !self
+                .writer
+                .financial_handover_status()
+                .map_err(error::store)?
+                .ready
+        {
+            return Err(Code::NotReady);
+        }
         Ok(())
     }
     /// Called inside the already bounded worker after ordinary validation.
@@ -503,7 +518,10 @@ impl Node {
             return Err(Code::WrongNetwork);
         }
         let p3 = descriptor.dpos_reward_only();
-        let expected_profile = if p3 {
+        let p5 = descriptor.dpos_native_financial();
+        let expected_profile = if p5 {
+            cec_core::pndr_s28_capacity::DposP5Local::identity()
+        } else if p3 {
             cec_core::pndr_s28_capacity::DposP3Local::identity()
         } else {
             cec_core::pndr_s28_capacity::DposI5Local::identity()
@@ -513,7 +531,7 @@ impl Node {
             || descriptor
                 .staking_config()
                 .is_none_or(|config| config.local_profile != expected_profile)
-            || descriptor.members().len() != if p3 { 4 } else { 1 }
+            || descriptor.members().len() != if p3 || p5 { 4 } else { 1 }
         {
             return Err(Code::WrongProfile);
         }
@@ -537,7 +555,7 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        native_validators_members_source(permit.manifest(), &self.engine, &keys, p3)?;
+        native_validators_members_source(permit.manifest(), &self.engine, &keys, p3, p5)?;
         if self.engine.expected_chain_id != original.chain_id() {
             return Err(Code::WrongNetwork);
         }
@@ -582,6 +600,7 @@ impl Node {
             return Err(Code::FastPathDisabled);
         }
         match request {
+            Request::DposP5Control { action } => dpos_p5::control(self.clone(), action, authorization.as_deref()).await,
             Request::GetSwapCapabilities => Ok(swap::capabilities(self)),
             Request::SubmitSwapSeal { lock_b64 } => swap::seal(self.clone(), lock_b64).await,
             Request::FundSwap { seal_id_hex } => swap::fund(self.clone(), cec_api::id(&seal_id_hex)?).await,
@@ -645,8 +664,12 @@ impl Node {
                 let head = snapshot.head;
                 let writer = snapshot.status;
                 let payment_backlog = health::payment_backlog(snapshot.payment_backlog);
+                let financial = if node.descriptor.dpos_native_financial() {
+                    let status = node.writer.financial_handover_status().map_err(error::store)?;
+                    json!({"ready":status.ready,"sealed":status.sealed,"installed_root_hex":status.installed.map(hex::encode)})
+                } else { Value::Null };
                 Ok(
-                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"recovery_count":writer.recovery_count,"recovery_budget":writer.recovery_budget,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire),"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"recovery_count":writer.recovery_count,"recovery_budget":writer.recovery_budget,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {
@@ -749,7 +772,7 @@ fn native_validators_height(height: u64, committed_native_height: u64) -> Result
 
 #[cfg(feature = "pndr-local-network-candidate")]
 fn native_validators_source(manifest: &Value, engine: &engine::Engine, key: &Id) -> Result<()> {
-    native_validators_members_source(manifest, engine, &[*key], false)
+    native_validators_members_source(manifest, engine, &[*key], false, false)
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -758,13 +781,16 @@ fn native_validators_members_source(
     engine: &engine::Engine,
     keys: &[Id],
     p3: bool,
+    p5: bool,
 ) -> Result<()> {
-    let schema = if p3 {
+    let schema = if p5 {
+        "cec-dpos-s05-p5-local-network-authorization-v1"
+    } else if p3 {
         "cec-dpos-s05-p3-local-network-authorization-v1"
     } else {
         "cec-dpos-i5-local-network-authorization-v1"
     };
-    if manifest["schema_version"] != schema || keys.len() != if p3 { 4 } else { 1 } {
+    if manifest["schema_version"] != schema || keys.len() != if p3 || p5 { 4 } else { 1 } {
         return Err(Code::WrongProfile);
     }
     let nodes = manifest["nodes"]
@@ -970,29 +996,29 @@ fn dpos_p3_native_validators_source_binds_all_members() {
     let valid =
         json!({"schema_version":"cec-dpos-s05-p3-local-network-authorization-v1", "nodes":nodes});
     assert_eq!(
-        native_validators_members_source(&valid, &engine, &keys, true),
+        native_validators_members_source(&valid, &engine, &keys, true, false),
         Ok(())
     );
     assert_eq!(
-        native_validators_members_source(&valid, &engine, &keys, false),
+        native_validators_members_source(&valid, &engine, &keys, false, false),
         Err(Code::WrongProfile)
     );
     let mut wrong = valid.clone();
     wrong["nodes"][3]["comet_public_key_hex"] = json!(hex::encode([9; 32]));
     assert_eq!(
-        native_validators_members_source(&wrong, &engine, &keys, true),
+        native_validators_members_source(&wrong, &engine, &keys, true, false),
         Err(Code::WrongNetwork)
     );
     wrong = valid.clone();
     wrong["nodes"][3] = wrong["nodes"][2].clone();
     assert_eq!(
-        native_validators_members_source(&wrong, &engine, &keys, true),
+        native_validators_members_source(&wrong, &engine, &keys, true, false),
         Err(Code::WrongNetwork)
     );
     wrong = valid.clone();
     wrong["schema_version"] = json!("cec-dpos-i5-local-network-authorization-v1");
     assert_eq!(
-        native_validators_members_source(&wrong, &engine, &keys, true),
+        native_validators_members_source(&wrong, &engine, &keys, true, false),
         Err(Code::WrongProfile)
     );
 }

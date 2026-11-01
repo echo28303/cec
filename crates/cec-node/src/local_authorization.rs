@@ -216,7 +216,7 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         nodes,
         own,
         descriptor.dpos_enabled(),
-        descriptor.dpos_reward_only(),
+        descriptor.dpos_reward_only() || descriptor.dpos_native_financial(),
     )?;
     let key = identity::Keypair::from_protobuf_encoding(&super::runtime::private(
         &config.transport_key,

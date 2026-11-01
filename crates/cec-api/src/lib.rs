@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod checkpoints;
+pub mod dpos_p5;
 pub mod http;
 pub mod private_transport;
 
@@ -106,8 +107,18 @@ mod swap_envelope_tests {
         assert!(!format!("{request:?}").contains("PRIVATE_CANARY"));
         assert!(matches!(request, Request::ClaimSwap { .. }));
         assert!(serde_json::from_slice::<Request>(br#"{"operation":"claim_swap","lock_id_hex":"id","secret_b64":"one","secret_b64":"two"}"#).is_err());
-        assert!(serde_json::from_slice::<Request>(br#"{"operation":"refund_swap","lock_id_hex":"id","destination":"other"}"#).is_err());
-        assert!(serde_json::from_slice::<Request>(br#"{"operation":"get_swap_capabilities","secret":"extra"}"#).is_err());
+        assert!(
+            serde_json::from_slice::<Request>(
+                br#"{"operation":"refund_swap","lock_id_hex":"id","destination":"other"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_slice::<Request>(
+                br#"{"operation":"get_swap_capabilities","secret":"extra"}"#
+            )
+            .is_err()
+        );
     }
 }
 
@@ -143,6 +154,9 @@ pub enum Request {
     },
     GetSwapReport {
         seal_id_hex: String,
+    },
+    DposP5Control {
+        action: dpos_p5::Action,
     },
     GetNetwork,
     SubmitPayment {
@@ -195,6 +209,7 @@ impl Request {
             Self::RefundSwap { .. } => "refund_swap",
             Self::GetSwap { .. } => "get_swap",
             Self::GetSwapReport { .. } => "get_swap_report",
+            Self::DposP5Control { .. } => "dpos_p5_control",
             Self::GetNetwork => "get_network",
             Self::SubmitPayment { .. } => "submit_payment",
             Self::SubmitRecovery { .. } => "submit_recovery",
@@ -241,6 +256,9 @@ enum StrictRequest {
     },
     GetSwapReport {
         seal_id_hex: String,
+    },
+    DposP5Control {
+        action: dpos_p5::Action,
     },
     GetNetwork {},
     SubmitPayment {
@@ -300,6 +318,7 @@ impl<'de> Deserialize<'de> for Request {
             StrictRequest::RefundSwap { lock_id_hex } => Self::RefundSwap { lock_id_hex },
             StrictRequest::GetSwap { lock_id_hex } => Self::GetSwap { lock_id_hex },
             StrictRequest::GetSwapReport { seal_id_hex } => Self::GetSwapReport { seal_id_hex },
+            StrictRequest::DposP5Control { action } => Self::DposP5Control { action },
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
             StrictRequest::SubmitRecovery { payment_b64 } => Self::SubmitRecovery { payment_b64 },

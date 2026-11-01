@@ -1,6 +1,6 @@
 package main
 
-// P3 permits changing positive powers only for this complete, frozen member set.
+// P3 and P5 permit changing positive powers only for this complete, frozen member set.
 // The application authenticates the economic history; the guard independently
 // binds every native key to the hash-pinned descriptor and retained PoP journal.
 import (
@@ -12,6 +12,8 @@ import (
 
 	"github.com/cometbft/cometbft/types"
 )
+
+const dposP5Profile = "8dd8e7bab4efbf02638f72ee1399fc659e89da2c8cb8c602c6bb49b81d0f3eae"
 
 const dposP3Profile = "0ddd97fbfb11ce121cddf39900987fe31024545a4d3ae506cff39c41afee0654"
 
@@ -57,17 +59,21 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	var selector struct {
 		Schema string `json:"schema_version"`
 	}
-	if json.Unmarshal(raw, &selector) != nil || selector.Schema != "cec-network-dpos-s05-p3-local-v1" {
+	if json.Unmarshal(raw, &selector) != nil || (selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1") {
 		return nil, nil
 	}
-	refused := errors.New("P3 frozen descriptor refused")
+	profile := dposP3Profile
+	if selector.Schema == "cec-network-dpos-s05-p5-local-v1" {
+		profile = dposP5Profile
+	}
+	refused := errors.New("fixed-four frozen descriptor refused")
 	if strictJSON(genesis.AppState, &wrapper) != nil || wrapper.Schema != "cec-engine-app-state-nam-v1" ||
 		wrapper.Config != config || !lowerHex(config, 32) || genesis.ChainID != "cec0-"+config[:40] ||
 		len(raw) > 1024*1024 || !lowerHex(wrapper.Descriptor, len(raw)) || len(wrapper.Genesis) == 0 || !lowerHex(wrapper.Genesis, len(wrapper.Genesis)/2) {
 		return nil, refused
 	}
 	var descriptor dposP3DescriptorData
-	if strictJSON(raw, &descriptor) != nil || descriptor.Staking.Profile != dposP3Profile || descriptor.Staking.Initial != 1 ||
+	if strictJSON(raw, &descriptor) != nil || descriptor.Staking.Profile != profile || descriptor.Staking.Initial != 1 ||
 		!lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) || len(descriptor.Roster) != 4 || len(genesis.Validators) != 4 {
 		return nil, refused
 	}
@@ -104,8 +110,12 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 	if err != nil || descriptor == nil {
 		return nil, err
 	}
-	refused := errors.New("P3 retained possession refused")
-	if bound.ChainID != genesis.ChainID || possession == nil || result == nil || possession.Schema != "cec-dpos-s05-p3-genesis-pop-v1" ||
+	schema := "cec-dpos-s05-p3-genesis-pop-v1"
+	if descriptor.Schema == "cec-network-dpos-s05-p5-local-v1" {
+		schema = "cec-dpos-s05-p5-genesis-pop-v1"
+	}
+	refused := errors.New("fixed-four retained possession refused")
+	if bound.ChainID != genesis.ChainID || possession == nil || result == nil || possession.Schema != schema ||
 		result.Schema != genesisPopResultSchema(possession.Schema) || result.PublicKey != id.PublicKey || result.Context != possession.Context {
 		return nil, refused
 	}

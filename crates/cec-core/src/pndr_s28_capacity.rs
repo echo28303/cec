@@ -156,6 +156,33 @@ impl DposP3Local {
     }
 }
 
+/// Exact fixed-four native financial development contract. The distinct
+/// identity binds the existing native horizon and all-four handover domain;
+/// selecting these data alone grants no startup or signing authority.
+pub struct DposP5Local;
+impl DposP5Local {
+    pub const MEMBERS: usize = DposP3Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP3Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P5-LOCAL-NATIVE-FINANCIAL-v1\0");
+        hash.update(DposP3Local::identity());
+        for bound in [
+            crate::handover::MAX_LOCAL_PAYMENTS as u64,
+            crate::handover::MAX_PAYMENTS as u64,
+            crate::handover::MAX_TRANSITIONS as u64,
+            crate::handover::MAX_DEPENDENCY_BYTES as u64,
+            crate::handover::MAX_REPORT_BYTES as u64,
+            crate::handover::MAX_MANIFEST_BYTES as u64,
+            crate::handover::MAX_COMPLETION_BYTES as u64,
+        ] {
+            hash.update(bound.to_be_bytes());
+        }
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;

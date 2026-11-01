@@ -60,7 +60,7 @@ impl Validated {
                 },
                 _ => return Err(StoreError::Configuration),
             };
-            let mut validated = Self::validate(ledger, crypto, &original, false)?;
+            let mut validated = Self::validate(ledger, crypto, &original, admission)?;
             validated.event = event.clone();
             return Ok(validated);
         }
@@ -77,7 +77,10 @@ impl Validated {
                 return Err(StoreError::Limit);
             }
             Ok(
-                if admission && !ledger.descriptor().financial_handover_enabled() {
+                if admission
+                    && (!ledger.descriptor().financial_handover_enabled()
+                        || ledger.descriptor().dpos_native_financial())
+                {
                     ledger
                         .verify_payment_admission(crypto, raw)
                         .map_err(|error| match error {

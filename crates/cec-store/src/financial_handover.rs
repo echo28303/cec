@@ -43,6 +43,15 @@ pub struct FinancialHandoverStatus {
     pub sealed: bool,
     pub installed: Option<Id>,
     pub reserved_journal_bytes: u64,
+    pub max_journal_bytes: u64,
+}
+/// Public safety knowledge only; no input opening, witness or private journal
+/// record is returned. This query does not learn or install a dependency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinancialCandidateStatus {
+    pub payment_known: bool,
+    pub fact_known: bool,
+    pub restriction_count: usize,
 }
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Dependency {
@@ -119,6 +128,25 @@ fn continuation_intent(
     Ok(value)
 }
 impl State {
+    fn vote_emission_permitted(&self, vote: &Vote, id: Option<u64>) -> bool {
+        let matches = |retained: &PendingVote| {
+            id.is_none_or(|id| retained.id == id) && retained.vote == *vote
+        };
+        self.votes
+            .get(&(vote.phase, vote.tx))
+            .is_some_and(|retained| {
+                matches(retained)
+                    && self.current_intent(vote.phase, vote.tx)
+                    && self.vote_permitted(vote.phase, vote.tx)
+            })
+            || self
+                .financial
+                .votes
+                .iter()
+                .any(|((phase, tx, tag), retained)| {
+                    matches(retained) && self.local.continuation_permitted(*phase, *tx, *tag)
+                })
+    }
     pub(super) fn financial_pending_votes(&self) -> Vec<PendingVote> {
         self.financial
             .votes
@@ -792,6 +820,54 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .ok_or(StoreError::Limit)
 }
 impl DurableWriter {
+    pub fn financial_candidate_status(
+        &self,
+        tx: Id,
+    ) -> Result<FinancialCandidateStatus, StoreError> {
+        let g = self.lock()?;
+        g.state.require_handover()?;
+        let projection = g.state.local.handover_projection()?;
+        Ok(FinancialCandidateStatus {
+            payment_known: g.state.financial.dependencies.contains_key(&tx),
+            fact_known: projection.facts.iter().any(|fact| fact.tx == tx),
+            restriction_count: projection
+                .restrictions
+                .iter()
+                .filter(|restriction| restriction.owner == tx)
+                .count(),
+        })
+    }
+    /// Recheck cached/outbox delivery against the serialized signing state.
+    /// A durable old vote remains evidence after a seal, but is no longer a
+    /// current signing response. Both original and continuation votes must match
+    /// their exact retained bytes and their own authority-specific intent.
+    pub fn validate_vote_emission(&self, pending: &PendingVote) -> Result<(), StoreError> {
+        let g = self.lock()?;
+        if g.failed
+            || g.state.integrity_halt
+            || g.state.local.halted()
+            || !g
+                .state
+                .vote_emission_permitted(&pending.vote, Some(pending.id))
+        {
+            return Err(StoreError::SigningHalted);
+        }
+        Ok(())
+    }
+    /// Recheck an exact durable response after encoding or an async handoff
+    /// discarded its outbox identifier. Delivered retries still require their
+    /// own current signing authority.
+    pub fn validate_signed_vote_emission(&self, vote: &Vote) -> Result<(), StoreError> {
+        let g = self.lock()?;
+        if g.failed
+            || g.state.integrity_halt
+            || g.state.local.halted()
+            || !g.state.vote_emission_permitted(vote, None)
+        {
+            return Err(StoreError::SigningHalted);
+        }
+        Ok(())
+    }
     pub fn financial_handover_status(&self) -> Result<FinancialHandoverStatus, StoreError> {
         let g = self.lock()?;
         g.state.require_handover()?;
@@ -815,6 +891,7 @@ impl DurableWriter {
                 .any(|id| !g.state.financial.releases.contains_key(id)),
             installed,
             reserved_journal_bytes: g.state.financial.credit,
+            max_journal_bytes: g.resources.max_journal_bytes,
         })
     }
     pub fn handover_transition(&self) -> Result<Transition, StoreError> {

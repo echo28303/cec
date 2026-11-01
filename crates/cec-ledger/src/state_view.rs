@@ -382,6 +382,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return Err(LedgerError::UnsupportedKind);
         }
         let candidate = cec_nam::operation::Candidate::decode(raw).map_err(LedgerError::Nam)?;
+        self.descriptor.check_payment_kind(&candidate)?;
         if !matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::Transfer

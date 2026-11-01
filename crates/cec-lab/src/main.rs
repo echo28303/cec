@@ -15,6 +15,13 @@ fn internal(args: &[String]) -> Result<serde_json::Value> {
             let plan = Plan::read(Path::new(&args[1]))?;
             Ok(serde_json::json!({"status":"VALIDATED_LOCAL_PLAN", "plan":plan}))
         }
+        Some("__p5_assemble") if args.len() == 6 => cec_lab::dpos_p5::assemble(
+            Path::new(&args[1]),
+            Path::new(&args[2]),
+            args[3].parse()?,
+            Path::new(&args[4]),
+            Path::new(&args[5]),
+        ),
         Some("__generate") if args.len() == 2 => {
             cec_lab::generate(cec_lab::read_json(Path::new(&args[1]))?)
         }

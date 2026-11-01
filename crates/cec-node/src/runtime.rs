@@ -278,7 +278,16 @@ fn outbox_id(node: &Node, kind: u8, body: &[u8]) -> Option<u64> {
 /// Read-only startup admission check; opens no writer, queues or listeners.
 pub fn preflight(config: &Config) -> Result<()> {
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
-    load_admitted_genesis(config, &profile)?;
+    let genesis = load_admitted_genesis(config, &profile)?;
+    if genesis.ledger().descriptor().dpos_native_financial() {
+        crate::dpos_p5::preflight(
+            api_admission_limits(
+                genesis.ledger().descriptor().limits().max_frame_bytes,
+                config.max_pending,
+            )?
+            .max_body_bytes,
+        )?;
+    }
     Ok(())
 }
 
@@ -320,6 +329,9 @@ fn load_admitted_genesis(
                 .get("schema_version")
                 .and_then(|value| value.as_str())
             {
+                Some("cec-dpos-s05-p5-local-network-authorization-v1") => {
+                    ApplicationGenesis::load_dpos_p5_local
+                }
                 Some("cec-dpos-s05-p3-local-network-authorization-v1") => {
                     ApplicationGenesis::load_dpos_p3_local
                 }
@@ -374,7 +386,14 @@ fn assemble_application(
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
 ) -> Result<CecApplication> {
-    if genesis.ledger().descriptor().dpos_reward_only() {
+    if genesis.ledger().descriptor().dpos_native_financial() {
+        CecApplication::new_dpos_p5(
+            writer,
+            genesis,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+        )
+    } else if genesis.ledger().descriptor().dpos_reward_only() {
         CecApplication::new_dpos_p3(
             writer,
             genesis,
@@ -430,6 +449,14 @@ where
     let resources = WriterResourceLimits {
         proof_workers: config.verification_workers,
         queued_verifications: config.max_pending,
+        // The distinctly bound P5 domain retains eight complete all-four
+        // handovers. Its prospective completion credit exceeds the ordinary
+        // writer's 16GiB budget; no other profile's limit changes.
+        max_journal_bytes: if genesis.ledger().descriptor().dpos_native_financial() {
+            64 * 1024 * 1024 * 1024
+        } else {
+            WriterResourceLimits::default().max_journal_bytes
+        },
         ..Default::default()
     };
     let readers = Arc::new(Semaphore::new(2));
@@ -486,6 +513,9 @@ where
     let descriptor = genesis.ledger().descriptor().clone();
     let context = genesis.ledger().context();
     let api_limits = api_admission_limits(descriptor.limits().max_frame_bytes, config.max_pending)?;
+    if descriptor.dpos_native_financial() {
+        crate::dpos_p5::preflight(api_limits.max_body_bytes)?;
+    }
     crate::recovery::startup_bounds(
         &descriptor,
         api_limits.max_body_bytes,
@@ -616,6 +646,7 @@ where
         database: config.database.clone(),
         minimum_free_disk_bytes: config.minimum_free_disk_bytes,
         anchor_sync: shared_sync,
+        p5_stage: Mutex::new(None),
     });
     let api_node = node.clone();
     // Select exactly one public API transport, preserving the aggregate request
@@ -819,7 +850,14 @@ where
                         Ok((result,hint))
                     }).await;
                     let result=checked.and_then(|value|node.finish_validation(value));
-                    let (kind,body,pending)=match result {Ok(response)=>response,Err(code)=>(10,(code as u16).to_le_bytes().to_vec(),None)};
+                    let (mut kind,mut body,mut pending)=match result {Ok(response)=>response,Err(code)=>(10,(code as u16).to_le_bytes().to_vec(),None)};
+                    // A seal/authority change may have happened after the
+                    // blocking worker returned its durable cached response.
+                    if matches!(kind,2|4|12) {
+                        let emission=cec_core::certificate::Vote::decode(&body).map_err(error::core)
+                            .and_then(|vote|node.writer.validate_signed_vote_emission(&vote).map_err(error::store));
+                        if let Err(code)=emission {kind=10;body=(code as u16).to_le_bytes().to_vec();pending=None;}
+                    }
                     if incoming.respond_confirmed(kind,&body).await.is_ok()&& let Some(id)=pending{let writer=node.writer.clone();let _=node.blocking(move||writer.mark_delivered(id).map_err(error::store)).await;}
                 });
             }
@@ -1037,7 +1075,8 @@ fn nam_runtime_startup_requires_exact_local_permit_before_state_or_listener() {
 #[test]
 #[ignore = "requires selected original I5 native configuration; read-only"]
 fn dpos_i5_runtime_startup_requires_distinct_original_permit() {
-    let path = PathBuf::from(std::env::var_os("CEC_DPOS_I5_NODE_CONFIG").expect("DPOS_NODE_CONFIG"));
+    let path =
+        PathBuf::from(std::env::var_os("CEC_DPOS_I5_NODE_CONFIG").expect("DPOS_NODE_CONFIG"));
     let mut config = read_config(&path).unwrap();
     let profile = NamProfileFiles::load(&config.profile_dir).unwrap();
     let selected = load_admitted_genesis(&config, &profile).unwrap();
@@ -1048,16 +1087,18 @@ fn dpos_i5_runtime_startup_requires_distinct_original_permit() {
         cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64,
     )
     .unwrap();
-    assert!(ApplicationGenesis::load_nam_local(
-        &config.native_observer,
-        &config.engine_genesis,
-        cec_api::id(&config.engine_genesis_sha256_hex).unwrap(),
-        cec_api::id(&config.config_hash_hex).unwrap(),
-        profile.artifacts(),
-        profile.trust(),
-        &authorization,
-    )
-    .is_err());
+    assert!(
+        ApplicationGenesis::load_nam_local(
+            &config.native_observer,
+            &config.engine_genesis,
+            cec_api::id(&config.engine_genesis_sha256_hex).unwrap(),
+            cec_api::id(&config.config_hash_hex).unwrap(),
+            profile.artifacts(),
+            profile.trust(),
+            &authorization,
+        )
+        .is_err()
+    );
     config.pndr_local_authorization = None;
     assert!(matches!(
         load_admitted_genesis(&config, &profile),
@@ -1070,25 +1111,29 @@ fn dpos_i5_runtime_startup_requires_distinct_original_permit() {
 #[ignore = "requires original I5 writer; no engine, signing or financial operation"]
 fn dpos_i5_retained_application_joins_original_native_evidence_source() {
     use sha2::{Digest, Sha256};
-    let path = PathBuf::from(std::env::var_os("CEC_DPOS_I5_NODE_CONFIG").expect("DPOS_NODE_CONFIG"));
+    let path =
+        PathBuf::from(std::env::var_os("CEC_DPOS_I5_NODE_CONFIG").expect("DPOS_NODE_CONFIG"));
     let config = read_config(&path).unwrap();
     let profile = NamProfileFiles::load(&config.profile_dir).unwrap();
     let genesis = load_admitted_genesis(&config, &profile).unwrap();
     assert!(genesis.ledger().descriptor().dpos_enabled());
     let continuity = config.identity.join("cec-continuity.bin");
     let before = Sha256::digest(fs::read(&continuity).unwrap());
-    let writer = Arc::new(DurableWriter::open_nam_with_limits(
-        WriterConfig {
-            database: config.database.clone(),
-            identity: config.identity.clone(),
-        },
-        genesis.ledger().clone(),
-        WriterResourceLimits {
-            proof_workers: config.verification_workers,
-            queued_verifications: config.max_pending,
-            ..Default::default()
-        },
-    ).unwrap());
+    let writer = Arc::new(
+        DurableWriter::open_nam_with_limits(
+            WriterConfig {
+                database: config.database.clone(),
+                identity: config.identity.clone(),
+            },
+            genesis.ledger().clone(),
+            WriterResourceLimits {
+                proof_workers: config.verification_workers,
+                queued_verifications: config.max_pending,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     assert_eq!(writer.committed_head().unwrap().height, 0);
     assert!(matches!(
         CecApplication::new(writer.clone(), genesis.clone()),

@@ -4,8 +4,8 @@
 mod financial_handover;
 #[path = "publication_index.rs"]
 mod publication_index;
-pub use financial_handover::FinancialHandoverStatus;
 use financial_handover::FinancialState;
+pub use financial_handover::{FinancialCandidateStatus, FinancialHandoverStatus};
 use publication_index::PublicationIndex;
 
 use crate::{
@@ -3082,7 +3082,10 @@ impl DurableWriter {
                 g.state
                     .outbox
                     .get(id)
-                    .filter(|v| g.state.current_intent(v.vote.phase, v.vote.tx))
+                    .filter(|v| {
+                        g.state.current_intent(v.vote.phase, v.vote.tx)
+                            && g.state.vote_permitted(v.vote.phase, v.vote.tx)
+                    })
                     .cloned()
             })
             .collect::<Vec<_>>();
@@ -3128,7 +3131,10 @@ impl DurableWriter {
                 g.state
                     .outbox
                     .get(id)
-                    .filter(|v| g.state.current_intent(v.vote.phase, v.vote.tx))
+                    .filter(|v| {
+                        g.state.current_intent(v.vote.phase, v.vote.tx)
+                            && g.state.vote_permitted(v.vote.phase, v.vote.tx)
+                    })
                     .cloned()
             })
             .collect::<Vec<_>>();
@@ -3353,8 +3359,9 @@ impl DurableWriter {
             } else {
                 Phase::Publish
             };
-            if g.state.ledger.descriptor().recovery_v2_enabled()
-                && !g.state.vote_permitted(phase, tx)
+            if (g.state.ledger.descriptor().recovery_v2_enabled()
+                || g.state.ledger.descriptor().financial_handover_enabled())
+                && (!g.state.vote_permitted(phase, tx) || !g.state.current_intent(phase, tx))
             {
                 return Err(StoreError::SigningHalted);
             }
@@ -3402,8 +3409,9 @@ impl DurableWriter {
                 } else {
                     Phase::Recover
                 };
-                if g.state.ledger.descriptor().recovery_v2_enabled()
-                    && !g.state.vote_permitted(phase, tx)
+                if (g.state.ledger.descriptor().recovery_v2_enabled()
+                    || g.state.ledger.descriptor().financial_handover_enabled())
+                    && (!g.state.vote_permitted(phase, tx) || !g.state.current_intent(phase, tx))
                 {
                     return Err(StoreError::SigningHalted);
                 }

@@ -235,7 +235,18 @@ async fn phase(
                                 Phase::Recover => writer.recover(&payment),
                                 Phase::Publish => {
                                     let rc = rc.as_ref().ok_or(Code::Malformed)?;
-                                    writer.publish(&payment, rc)
+                                    if admission.descriptor.dpos_native_financial()
+                                        && admission.certificate_roster(rc)?.authority_tag()
+                                            != admission.current_roster()?.authority_tag()
+                                    {
+                                        writer.continue_financial(
+                                            Phase::Publish,
+                                            &payment,
+                                            Some(rc),
+                                        )
+                                    } else {
+                                        writer.publish(&payment, rc)
+                                    }
                                 }
                                 Phase::Reserve => writer.reserve(&payment),
                             }
@@ -246,6 +257,9 @@ async fn phase(
                     let outcome = node.finish_validation(outcome)?;
                     match outcome {
                         VoteOutcome::Vote(pending) => {
+                            node.writer
+                                .validate_vote_emission(&pending)
+                                .map_err(error::store)?;
                             if pending.vote.signer != index as u32
                                 || pending.vote.phase != phase
                                 || pending.vote.tx != tx
@@ -382,7 +396,7 @@ async fn phase(
     node.metrics.diagnostic(summary);
     Err(code)
 }
-async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
+pub(crate) async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
     let mut retention = Diagnostic::new(
         Some(tx),
         Stage::ReceiptRetention,
@@ -399,7 +413,7 @@ async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()
             crate::low_disk_tests::readiness_handoff_tests::before_retention(
                 &admission, tx, &retained,
             );
-            admission.require_ready()?;
+            admission.require_consensus_ready()?;
             admission.metrics.bench_event(retention);
             let result = writer.learn_receipt(&retained).map_err(error::store);
             // The store has finished retaining this COMPLETE receipt. Capture
@@ -531,7 +545,7 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
         #[cfg(test)]
         crate::low_disk_tests::readiness_handoff_tests::before_round(&node, tx, attempt);
         let round: Result<bool> = async {
-            node.require_ready()?;
+            node.require_consensus_ready()?;
             if retained_candidate {
                 // Preserve the existing invalid-retained-candidate fallback.
                 // Only NotReady keeps this exact candidate for a later round.
@@ -547,6 +561,9 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                     }
                 }
             }
+            // Valid historical receipts remain relayable while a financial
+            // handover pauses only new signatures.
+            node.require_ready()?;
             if receipt.is_none() && recovery {
                 match phase(
                     node.clone(),

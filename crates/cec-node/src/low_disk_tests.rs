@@ -577,6 +577,7 @@ async fn case(readiness_handoff: bool) -> TestResult {
         database: config.database.clone(),
         minimum_free_disk_bytes: if readiness_handoff { 1 } else { minimum },
         anchor_sync: crate::anchor_sync::Shared::new()?,
+        p5_stage: std::sync::Mutex::new(None),
     });
     if readiness_handoff {
         readiness_handoff_tests::run_case(

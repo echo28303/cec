@@ -282,6 +282,76 @@ impl ApplicationGenesis {
         check_control(&cancel, deadline)?;
         Ok(genesis)
     }
+    /// A separate, descriptor-bound local permit selects P5 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p5_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p5_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p5_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+        )?;
+        check_control(&cancel, deadline)?;
+        if genesis.ledger.staking().is_none() {
+            return Err(BootstrapError::Contract);
+        }
+        genesis
+            .ledger
+            .authorize_dpos_p5_local(authorization, expected_engine_sha256)?;
+        // NativeExecutable has already pinned the actual open observer against
+        // this immutable build lock; bind that same identity to the P5 permit.
+        let observer_lock: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../artifacts/abci-observer-lock.json"))
+                .map_err(|_| BootstrapError::Contract)?;
+        let permit = genesis
+            .ledger
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or(BootstrapError::Contract)?
+            .manifest();
+        if permit["native_artifacts"]["observer_sha256_hex"] != observer_lock["binary_sha256"] {
+            return Err(BootstrapError::Contract);
+        }
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
     /// Retained caller boundary until the S06-S09 runtime port. Predecessor
     /// initialization is unsupported; local authorization cannot enable it.
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -550,8 +620,9 @@ impl ApplicationGenesis {
         }
         if let Some(staking) = ledger.staking() {
             let profile = staking.config().local_profile;
-            let p3 = profile == cec_core::pndr_s28_capacity::DposP3Local::identity();
-            if !p3 && profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
+            let fixed_four = profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
+                || profile == cec_core::pndr_s28_capacity::DposP5Local::identity();
+            if !fixed_four && profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
                 return Err(BootstrapError::Contract);
             }
             let powers = staking
@@ -559,7 +630,7 @@ impl ApplicationGenesis {
                 .map_err(|_| BootstrapError::Contract)?;
             // Economic vectors use pool order; native vectors use consensus
             // keys. Authenticate every association before comparing powers.
-            if (!p3 && powers.len() != 1)
+            if (!fixed_four && powers.len() != 1)
                 || powers.len() != validators.len()
                 || powers
                     .iter()

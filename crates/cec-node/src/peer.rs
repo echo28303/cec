@@ -96,12 +96,23 @@ fn vote(node: &Node, raw: &[u8], rc: Option<&[u8]>) -> Result<(u8, Vec<u8>)> {
         node.reservation_space()?;
     }
     let outcome = match rc {
+        Some(rc)
+            if node.descriptor.dpos_native_financial()
+                && node.certificate_roster(rc)?.authority_tag()
+                    != node.current_roster()?.authority_tag() =>
+        {
+            node.writer
+                .continue_financial(cec_core::wire::Phase::Publish, raw, Some(rc))
+        }
         Some(rc) => node.writer.publish(raw, rc),
         None => node.writer.reserve(raw),
     }
     .map_err(error::store)?;
     match outcome {
         VoteOutcome::Vote(pending) => {
+            node.writer
+                .validate_vote_emission(&pending)
+                .map_err(error::store)?;
             node.current_roster()?
                 .verify_vote(&node.context, &pending.vote)
                 .map_err(error::core)?;
@@ -161,7 +172,7 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
             }
         }
         5 => {
-            node.require_ready()?;
+            node.require_network_admission()?;
             let compact = crate::receipt_relay::receipt(frame.body)?;
             let receipt = compact.unwrap_or(frame.body);
             // Verification and durable storage complete before either ACK.

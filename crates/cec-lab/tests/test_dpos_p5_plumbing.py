@@ -1,0 +1,64 @@
+"""Focused public P5 routing and finite private assembly boundary checks."""
+import copy
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+ROOT=Path(__file__).resolve().parents[3]
+os.environ['CEC_LAB_REPOSITORY']=str(ROOT)
+def load(name,path):
+    loader=importlib.machinery.SourceFileLoader(name,str(path));spec=importlib.util.spec_from_loader(name,loader)
+    value=importlib.util.module_from_spec(spec);loader.exec_module(value);return value
+lab=load('p5_plumbing_lab',ROOT/'scripts/cec-lab')
+driver=load('p5_plumbing_driver',ROOT/'scripts/dpos-p5.py')
+
+class P5Plumbing(unittest.TestCase):
+    def test_distinct_compiled_profile_field_is_mandatory(self):
+        hashes={name:hashlib.sha256(name.encode()).hexdigest() for name in lab.PROFILE_FILES}
+        value={'schema':'cec-lab-profile-identity-v1','profile_name':lab.ACTIVE_PROFILE_NAME,
+            'profile_id_hex':'11'*32,'dpos_i5_local_profile_hex':'22'*32,'dpos_p3_local_profile_hex':'33'*32,
+            'dpos_p5_local_profile_hex':'44'*32,'artifact_sha256':hashes,'driver_sha256':lab.digest(Path(lab.__file__))}
+        lab.validate_profile_identity(value,hashes)
+        for bad_value in (None,1,'44'*31,'GG'*32):
+            bad=copy.deepcopy(value);bad['dpos_p5_local_profile_hex']=bad_value
+            with self.assertRaises(lab.LabError):lab.validate_profile_identity(bad,hashes)
+        del value['dpos_p5_local_profile_hex']
+        with self.assertRaises(lab.LabError):lab.validate_profile_identity(value,hashes)
+
+    def test_fixed_four_is_exclusive_and_uses_separate_root_and_guard(self):
+        self.assertTrue(lab._current_local_topology({'validator_count':4,'dpos_p5':{}}))
+        for count in (True,1,3,9):self.assertFalse(lab._current_local_topology({'validator_count':count,'dpos_p5':{}}))
+        for old in ('dpos_i5','dpos_p3'):
+            self.assertFalse(lab._current_local_topology({'validator_count':4,'dpos_p5':{},old:{}}))
+        self.assertTrue(lab.p5_run_path(driver.ROOT/'native'))
+        self.assertFalse(lab.p3_run_path(driver.ROOT/'native'))
+        for i5,p3 in ((False,False),(True,False),(False,True)):
+            self.assertFalse(lab.matches_guarded_engine_provenance(lab.guarded_engine_provenance(i5,p3),dpos_p5=True))
+        self.assertTrue(lab.matches_guarded_engine_provenance(lab.guarded_engine_provenance(dpos_p5=True),dpos_p5=True))
+
+    def test_prospective_plan_uses_practical_cadence_and_disjoint_identity(self):
+        owners={name:f'{i:064x}' for i,name in enumerate(('alice','bob','carol','dave','reserve'),1)}
+        plan=driver.plan({'dpos_p5_local_profile_hex':'55'*32},{'owners':owners,'admission_key_hex':'66'*32})
+        self.assertNotIn('dpos_p3',plan)
+        self.assertEqual(plan['dpos_p5']['local_profile_hex'],'55'*32)
+        self.assertEqual(plan['local']['checkpoint_interval_ms'],3000)
+        self.assertEqual(plan['validator_count'],4)
+        self.assertEqual(driver.BUDGETS['max_height'],4096)
+        self.assertEqual(driver.BUDGETS['max_handovers'],8)
+
+    def test_private_assembly_accepts_large_complete_envelope_without_global_widening(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/'assembly.json'
+            value={'completion_hex':'ab'*(3*1024*1024)}
+            path.write_text(json.dumps(value))
+            self.assertEqual(driver.private_read(path),value)
+            with self.assertRaises(ValueError):driver.read(path)
+            alias=Path(temp)/'alias.json';alias.symlink_to(path)
+            with self.assertRaises(ValueError):driver.private_read(alias)
+
+if __name__=='__main__':unittest.main()

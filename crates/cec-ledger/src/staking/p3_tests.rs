@@ -1,6 +1,6 @@
 //! Fixed-member admission tests reuse the genuine authenticated partition fixture.
 use super::*;
-use cec_core::pndr_s28_capacity::{DposI5Local, DposP3Local};
+use cec_core::pndr_s28_capacity::{DposI5Local, DposP3Local, DposP5Local};
 use serde_json::{Value, json};
 
 fn fixture_p3() -> &'static Fixture {
@@ -320,6 +320,190 @@ fn p3_separate_permit_binds_nonfirst_candidate_and_all_pins() {
     assert!(ledger.descriptor().network_admission_allowed());
     assert!(matches!(
         ledger.validate_entry(&crate::NativeCrypto::new(), &[0xff]),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+}
+
+fn ledger_p5() -> crate::Ledger {
+    let f = fixture_p3();
+    let mut value = descriptor_value(f);
+    value["schema_version"] = json!("cec-network-dpos-s05-p5-local-v1");
+    value["staking"]["local_profile_hex"] = json!(hex::encode(DposP5Local::identity()));
+    let bytes = cec_core::cj::encode(&value).unwrap();
+    crate::Ledger::initialize_nam(
+        &crate::NativeCrypto::new(),
+        nam_artifacts(),
+        &bytes,
+        f.state.genesis.bytes(),
+        &crate::InitializationTrust {
+            genesis: f.trust,
+            descriptor: crate::descriptor_digest(&bytes),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn p5_profile_has_its_own_rules_and_keeps_consensus_accounting_independent() {
+    for other in [
+        DposI5Local::identity(),
+        DposP3Local::identity(),
+        commission_core_profile(),
+        financial_handover_core_profile(),
+    ] {
+        assert_ne!(DposP5Local::identity(), other);
+    }
+    let mut ledger = ledger_p5();
+    assert!(ledger.descriptor().dpos_native_financial());
+    assert!(ledger.descriptor().financial_handover_enabled());
+    assert!(!ledger.descriptor().network_admission_allowed());
+    assert!(!ledger.descriptor().recovery_enabled());
+    assert!(!ledger.descriptor().recovery_v2_enabled());
+    assert!(!ledger.descriptor().swaps_enabled());
+    // No local financial permit or handover readiness is needed to derive the
+    // native finalized reward/effects. Use the ordinary maintained accountant.
+    let crypto = crate::NativeCrypto::new();
+    let state = ledger.staking().unwrap();
+    let native = crate::NativeBlockInput {
+        current: scheduler::native_powers(state.authority_at(1).unwrap()),
+        next: scheduler::native_powers(state.authority_at(2).unwrap()),
+        evidence_hash: [72; 32],
+        evidence: vec![],
+    };
+    let prepared = ledger
+        .prepare_with_native_context(&crypto, block_context(), &[], &native)
+        .unwrap();
+    ledger.activate(&prepared).unwrap();
+    assert_eq!(
+        ledger
+            .staking()
+            .unwrap()
+            .funding_record(1)
+            .unwrap()
+            .reward_atoms,
+        4_000_000
+    );
+    let mut corrupt = ledger.staking().unwrap().clone();
+    corrupt.current[3].power = 0;
+    assert!(corrupt.validate().is_err());
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+fn p5_distinct_permit_binds_all_four_and_refuses_old_profiles() {
+    let mut ledger = ledger_p5();
+    let mut permit = manifest(&ledger);
+    permit["schema_version"] = json!("cec-dpos-s05-p5-local-network-authorization-v1");
+    permit["local_profile_hex"] = json!(hex::encode(DposP5Local::identity()));
+    permit["native_artifacts"] = json!({"engine_sha256_hex":hex::encode([6;32]), "guard_sha256_hex":hex::encode([7;32]), "observer_sha256_hex":hex::encode([8;32])});
+    let raw = cec_core::cj::encode(&permit).unwrap();
+    assert!(
+        ledger
+            .clone()
+            .authorize_dpos_p3_local(&raw, [3; 32])
+            .is_err()
+    );
+    assert!(
+        ledger
+            .clone()
+            .authorize_dpos_i5_local(&raw, [3; 32])
+            .is_err()
+    );
+    assert!(ledger.clone().authorize_pndr_local(&raw, [3; 32]).is_err());
+    for schema in [
+        "cec-dpos-s05-p3-local-network-authorization-v1",
+        "cec-dpos-i5-local-network-authorization-v1",
+        "cec-nam-local-network-authorization-v1",
+    ] {
+        let mut wrong = permit.clone();
+        wrong["schema_version"] = json!(schema);
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_p5_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
+                .is_err()
+        );
+    }
+    for field in [
+        "cec_public_key_hex",
+        "comet_public_key_hex",
+        "pool_id_hex",
+        "operator_public_key_hex",
+        "transport_peer_id",
+    ] {
+        let mut wrong = permit.clone();
+        wrong["nodes"][3][field] = permit["nodes"][0][field].clone();
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_p5_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
+                .is_err(),
+            "{field}"
+        );
+    }
+    ledger.authorize_dpos_p5_local(&raw, [3; 32]).unwrap();
+    assert!(ledger.descriptor().network_admission_allowed());
+}
+
+#[test]
+fn p5_raw_verifier_allowlist_refuses_asset_controls_and_contributions() {
+    use cec_nam::operation::{Body, Candidate, Kind};
+    let ledger = ledger_p5();
+    let crypto = crate::NativeCrypto::new();
+    let mut candidate = Candidate {
+        body: Body {
+            context: ledger.descriptor().nam_context().clone(),
+            root: scalar(1),
+            nullifiers: vec![scalar(2)],
+            outputs: vec![scalar(3)],
+            fee: 7,
+            kind: Kind::Transfer,
+        },
+        proof: vec![1],
+        signature: None,
+    };
+    assert!(ledger.descriptor().check_payment_kind(&candidate).is_ok());
+    candidate.body.kind = Kind::FeeContribution {
+        target: [4; 32],
+        exclusion: [5; 32],
+    };
+    candidate.body.outputs.clear();
+    let contribution = candidate.encode().unwrap();
+    assert!(matches!(
+        ledger.verify_payment(&crypto, &contribution),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    assert!(matches!(
+        ledger.verify_payment_admission(&crypto, &contribution),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    assert!(matches!(
+        ledger.validate_retained_payment(&crypto, &contribution),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    candidate.body.nullifiers.clear();
+    candidate.body.fee = 0;
+    candidate.body.root = FieldBytes::new([0; 32]).unwrap();
+    candidate.body.kind = Kind::Register {
+        asset: [6; 32],
+        precision: 0,
+        policy: cec_nam::supply::SupplyPolicy::IssuerManaged,
+        issuer: SigningKey::from_bytes(&[71; 32]).verifying_key().to_bytes(),
+        nonce: 0,
+    };
+    candidate.proof.clear();
+    candidate.signature = Some([0; 64]);
+    let control = candidate.encode().unwrap();
+    assert!(matches!(
+        ledger.verify_payment(&crypto, &control),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    assert!(matches!(
+        ledger.verify_payment_admission(&crypto, &control),
+        Err(crate::LedgerError::UnsupportedKind)
+    ));
+    assert!(matches!(
+        ledger.descriptor().payment_id(&control),
         Err(crate::LedgerError::UnsupportedKind)
     ));
 }

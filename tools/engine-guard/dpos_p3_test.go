@@ -163,3 +163,70 @@ func TestDposP3FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 		t.Fatal("non-first zero initial power accepted")
 	}
 }
+
+func TestDposP5FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	options, request := genesisPopFixture(t)
+	request.Schema = "cec-dpos-s05-p5-genesis-pop-v1"
+	request.Registration.Metadata = "CEC DPoS S05 P5 isolated development"
+	request.Registration.InitialCommission = 500000
+	request.Registration.Commission = 500000
+	request.Registration.MaximumCommission = 1000000
+	result, err := signGenesisPop(options.Home, options.GuardDirectory, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := syncNativeFixture(t, 4)
+	public, _ := hex.DecodeString(result.PublicKey)
+	validators := make([]types.GenesisValidator, 0, 4)
+	roster := make([]map[string]string, 0, 4)
+	for i, validator := range fixture.state.Validators.Validators {
+		key := validator.PubKey
+		if i == 0 {
+			key = ed25519.PubKey(public)
+		}
+		validators = append(validators, types.GenesisValidator{PubKey: key, Power: int64(40 - 10*i)})
+		roster = append(roster, map[string]string{"cec_public_key_hex": fmt.Sprintf("%064x", i+1), "comet_public_key_hex": hex.EncodeToString(key.Bytes()), "transport_peer_id": fmt.Sprintf("component-%d", i)})
+	}
+	config := strings.Repeat("02", 32)
+	descriptor := map[string]interface{}{"schema_version": "cec-network-dpos-s05-p5-local-v1", "genesis_artifact": strings.Repeat("03", 32), "profile_id": strings.Repeat("04", 32), "consensus_limits": map[string]interface{}{}, "resource_policy": map[string]interface{}{}, "roster": roster,
+		"staking": map[string]interface{}{"initial_height": 1, "protocol_minimum": 1000000, "trust_seconds": 300, "evidence_seconds": 360, "unbonding_seconds": 420, "local_profile_hex": dposP5Profile}}
+	genesis := types.GenesisDoc{ChainID: "cec0-" + config[:40], InitialHeight: 1, Validators: validators}
+	setApp := func() {
+		raw, _ := json.Marshal(descriptor)
+		genesis.AppState = syncEncodeTest(t, map[string]interface{}{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(raw), "nam_genesis_hex": "00", "config_hash_hex": config})
+	}
+	setApp()
+	id := identity{PublicKey: result.PublicKey}
+	bound := binding{CECConfigHash: config, ChainID: genesis.ChainID}
+	keys, err := dposP3SyncKeys(&genesis, bound, id, &request, &result)
+	if err != nil || len(keys) != 4 {
+		t.Fatal("complete P5 context refused", err)
+	}
+	request.Schema = "cec-dpos-s05-p3-genesis-pop-v1"
+	if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+		t.Fatal("P3 possession cannot open P5")
+	}
+	request.Schema = "cec-dpos-s05-p5-genesis-pop-v1"
+	descriptor["staking"].(map[string]interface{})["local_profile_hex"] = dposP3Profile
+	setApp()
+	if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+		t.Fatal("P3 rules cannot open P5")
+	}
+	descriptor["staking"].(map[string]interface{})["local_profile_hex"] = dposP5Profile
+	setApp()
+	if _, err = dposP3SyncKeys(&genesis, bound, id, nil, nil); err == nil {
+		t.Fatal("missing private possession accepted")
+	}
+	saved := roster[3]["comet_public_key_hex"]
+	roster[3]["comet_public_key_hex"] = roster[2]["comet_public_key_hex"]
+	setApp()
+	if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+		t.Fatal("duplicated non-first member accepted")
+	}
+	roster[3]["comet_public_key_hex"] = saved
+	setApp()
+	genesis.Validators[3].Power = 0
+	if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+		t.Fatal("non-first zero initial power accepted")
+	}
+}

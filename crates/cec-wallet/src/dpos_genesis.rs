@@ -1,4 +1,4 @@
-//! Fresh isolated I5 and P3 genesis composition. Existing owner identities/proofs and
+//! Fresh isolated I5, P3 and P5 genesis composition. Existing owner identities/proofs and
 //! the current authenticated initializer retain all monetary authority.
 use crate::pndr_owner_setup as setup;
 use cec_nam::{
@@ -18,6 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+
+#[path = "dpos_p5_fixture.rs"]
+mod p5_fixture;
 
 const ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
@@ -523,7 +526,11 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         input.is_absolute() && output.is_absolute(),
         "DPOS_GENESIS_ABSOLUTE_PATHS",
     )?;
-    if input.starts_with(p3::ROOT) || output.starts_with(p3::ROOT) {
+    if input.starts_with(p3::ROOT)
+        || output.starts_with(p3::ROOT)
+        || input.starts_with(p3::P5_ROOT)
+        || output.starts_with(p3::P5_ROOT)
+    {
         return p3::run(stage, input, output);
     }
     match stage {
@@ -542,6 +549,17 @@ mod p3 {
 
     pub(super) const ROOT: &str =
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P3/run-01";
+    pub(super) const P5_ROOT: &str =
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01";
+    fn p5(root: &Path) -> bool {
+        root == Path::new(P5_ROOT)
+    }
+    fn schema(root: &Path, suffix: &str) -> String {
+        format!(
+            "cec-dpos-s05-{}-{suffix}-v1",
+            if p5(root) { "p5" } else { "p3" }
+        )
+    }
     const OWNERS: [(&str, &str); 4] = [("p", "alice"), ("q", "bob"), ("r", "carol"), ("s", "dave")];
     const BONDS: [u64; 4] = [
         1_600_000_000_000,
@@ -585,7 +603,11 @@ mod p3 {
         )?;
         need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
         let mut h = Sha256::new();
-        h.update(b"CEC-DPOS-S05-P3-FRESH-GENESIS-KEY-v1\0");
+        h.update(if p5(root) {
+            b"CEC-DPOS-S05-P5-FRESH-GENESIS-KEY-v1\0"
+        } else {
+            b"CEC-DPOS-S05-P3-FRESH-GENESIS-KEY-v1\0"
+        });
         h.update(purpose.as_bytes());
         h.update(&master[..96]);
         let seed = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
@@ -595,7 +617,7 @@ mod p3 {
     fn identities(root: &Path, input: &Path, output: &Path) -> Check<Value> {
         let request: IdentityInput = read(input)?;
         need(
-            request.schema == "cec-dpos-s05-p3-identity-v1" && request.root == root,
+            request.schema == schema(root, "identity") && request.root == root,
             "DPOS_P3_IDENTITY_SCOPE",
         )?;
         directory(&root.join("w"))?;
@@ -615,7 +637,7 @@ mod p3 {
                 )?),
             );
         }
-        let result = json!({"schema":"cec-dpos-s05-p3-identities-v1", "owners":owners,
+        let result = json!({"schema":schema(root,"identities"), "owners":owners,
             "admission_key_hex":hex::encode(authority(root,"admission")?.verifying_key().to_bytes())});
         save(output, &result)?;
         Ok(result)
@@ -626,11 +648,12 @@ mod p3 {
             Bootstrap::decode(&ck(hex::decode(&prepared.bootstrap_hex), "DPOS_P3_HEX")?),
             "DPOS_P3_BOOTSTRAP",
         )?;
+        let is_p5 = prepared.schema == "cec-dpos-s05-p5-genesis-prepared-v1";
         need(
-            prepared.schema == "cec-dpos-s05-p3-genesis-prepared-v1"
+            (prepared.schema == "cec-dpos-s05-p3-genesis-prepared-v1" || is_p5)
                 && prepared.registrations.len() == DposP3Local::MEMBERS
                 && prepared.protocol_minimum > 0
-                && prepared.protocol_minimum <= BONDS[3]
+                && prepared.protocol_minimum <= if is_p5 { 40_000_000_000 } else { BONDS[3] }
                 && bootstrap.native_precision == 0,
             "DPOS_P3_PREPARED",
         )?;
@@ -649,7 +672,12 @@ mod p3 {
                         && registration.commission == RATES[i]
                         && registration.maximum_commission == RATES[i]
                         && registration.self_bond_minimum == prepared.protocol_minimum
-                        && registration.metadata == "CEC DPoS S05 P3 isolated development"
+                        && registration.metadata
+                            == if is_p5 {
+                                "CEC DPoS S05 P5 isolated development"
+                            } else {
+                                "CEC DPoS S05 P3 isolated development"
+                            }
                         && registration.sequence == 0
                         && !registration.paused
                         && !registration.retired
@@ -669,22 +697,49 @@ mod p3 {
         Ok(gp::Plan {
             config: gp::Config {
                 network,
-                campaign: cec_nam::digest(b"CEC/DPoS/S05-P3/campaign", &[&network]),
-                rules: cec_nam::digest(b"CEC/DPoS/S05-P3/rules", &[&network]),
-                cutoff_policy: cec_nam::digest(b"CEC/DPoS/S05-P3/cutoff", &[&network]),
+                campaign: cec_nam::digest(
+                    if is_p5 {
+                        b"CEC/DPoS/S05-P5/campaign"
+                    } else {
+                        b"CEC/DPoS/S05-P3/campaign"
+                    },
+                    &[&network],
+                ),
+                rules: cec_nam::digest(
+                    if is_p5 {
+                        b"CEC/DPoS/S05-P5/rules"
+                    } else {
+                        b"CEC/DPoS/S05-P3/rules"
+                    },
+                    &[&network],
+                ),
+                cutoff_policy: cec_nam::digest(
+                    if is_p5 {
+                        b"CEC/DPoS/S05-P5/cutoff"
+                    } else {
+                        b"CEC/DPoS/S05-P3/cutoff"
+                    },
+                    &[&network],
+                ),
                 finalizer,
                 protocol_self_bond_minimum: prepared.protocol_minimum,
                 schedule: gp::Schedule {
                     origin_height: 0,
                     interval_blocks: 1_000_000,
                 },
-                classes: vec![
-                    gp::AllocationClass::PublicRecipient,
-                    gp::AllocationClass::PublicInventory,
-                    gp::AllocationClass::PeerLync,
-                    gp::AllocationClass::PublicRecipient,
-                    gp::AllocationClass::PublicRecipient,
-                ],
+                classes: {
+                    let mut classes = vec![
+                        gp::AllocationClass::PublicRecipient,
+                        gp::AllocationClass::PublicInventory,
+                        gp::AllocationClass::PeerLync,
+                        gp::AllocationClass::PublicRecipient,
+                        gp::AllocationClass::PublicRecipient,
+                    ];
+                    if is_p5 {
+                        classes.extend([gp::AllocationClass::PublicRecipient; 4]);
+                    }
+                    classes
+                },
             },
             registrations,
             instructions: vec![],
@@ -703,7 +758,7 @@ mod p3 {
             "DPOS_P3_REQUEST_SCOPE",
         )?;
         let plan = &request["plan"];
-        let selected = &plan["dpos_p3"];
+        let selected = &plan[if p5(root) { "dpos_p5" } else { "dpos_p3" }];
         let validators = request["validators"].as_array().ok_or("DPOS_P3_TOPOLOGY")?;
         need(
             plan["validator_count"].as_u64() == Some(4)
@@ -711,13 +766,23 @@ mod p3 {
                 && selected["initial_height"].as_u64() == Some(1)
                 && plan["dpos_i5"].is_null()
                 && selected["local_profile_hex"].as_str()
-                    == Some(hex::encode(DposP3Local::identity()).as_str()),
+                    == Some(
+                        hex::encode(if p5(root) {
+                            cec_core::pndr_s28_capacity::DposP5Local::identity()
+                        } else {
+                            DposP3Local::identity()
+                        })
+                        .as_str(),
+                    ),
             "DPOS_P3_PROFILE",
         )?;
         let minimum = selected["protocol_minimum"]
             .as_u64()
             .ok_or("DPOS_P3_MINIMUM")?;
-        need(minimum > 0 && minimum <= BONDS[3], "DPOS_P3_MINIMUM")?;
+        need(
+            minimum > 0 && minimum <= if p5(root) { 40_000_000_000 } else { BONDS[3] },
+            "DPOS_P3_MINIMUM",
+        )?;
         let admission = authority(root, "admission")?.verifying_key().to_bytes();
         need(
             plan["nam_admission_key_hex"].as_str() == Some(hex::encode(admission).as_str()),
@@ -769,19 +834,51 @@ mod p3 {
             ),
             "DPOS_P3_REGISTRY",
         )?;
-        let allocations = [
-            (0, 100_000_000_000_000, owners[0]),
+        let mut allocations = vec![
+            (
+                0,
+                100_000_000_000_000 - if p5(root) { 2_760_000_001_000 } else { 0 },
+                owners[0],
+            ),
             (1, 48_000_000_000_000, owner("reserve")?),
             (2, 50_000_000_000_000, owners[1]),
-            (3, 1_000_000_000_000, owners[2]),
-            (4, 1_000_000_000_000, owners[3]),
-        ]
-        .map(|(ordinal, amount, owner)| Allocation {
-            asset: NATIVE,
-            ordinal,
-            amount,
-            owner,
-        });
+            (
+                3,
+                if p5(root) {
+                    640_000_000_000
+                } else {
+                    1_000_000_000_000
+                },
+                owners[2],
+            ),
+            (
+                4,
+                if p5(root) {
+                    640_000_000_000
+                } else {
+                    1_000_000_000_000
+                },
+                owners[3],
+            ),
+        ];
+        // Dedicated 1000-atom liquid note; carved from alice, never added supply.
+        if p5(root) {
+            allocations.extend([
+                (5, 1000, owners[0]),
+                (6, 2_760_000_000_000, owners[0]),
+                (7, 360_000_000_000, owners[2]),
+                (8, 360_000_000_000, owners[3]),
+            ]);
+        }
+        let allocations = allocations
+            .into_iter()
+            .map(|(ordinal, amount, owner)| Allocation {
+                asset: NATIVE,
+                ordinal,
+                amount,
+                owner,
+            })
+            .collect::<Vec<_>>();
         let allocations = ck(
             supply::encode_allocations(&allocations),
             "DPOS_P3_ALLOCATIONS",
@@ -835,14 +932,19 @@ mod p3 {
                 commission: RATES[i],
                 maximum_commission: RATES[i],
                 self_bond_minimum: minimum,
-                metadata: "CEC DPoS S05 P3 isolated development".into(),
+                metadata: if p5(root) {
+                    "CEC DPoS S05 P5 isolated development"
+                } else {
+                    "CEC DPoS S05 P3 isolated development"
+                }
+                .into(),
                 sequence: 0,
                 paused: false,
                 retired: false,
             });
         }
         let mut prepared = PreparedP3 {
-            schema: "cec-dpos-s05-p3-genesis-prepared-v1".into(),
+            schema: schema(root, "genesis-prepared"),
             bootstrap_hex: hex::encode(bootstrap),
             registry_hex: hex::encode(registry),
             allocations_hex: hex::encode(allocations),
@@ -869,7 +971,7 @@ mod p3 {
             save(
                 &native.join(format!("dpos-genesis-pop-request-v{i:03}.json")),
                 &json!({
-                "schema":"cec-dpos-s05-p3-genesis-pop-v1", "context_hex":hex::encode(context), "registration":registration }),
+                "schema":schema(root,"genesis-pop"), "context_hex":hex::encode(context), "registration":registration }),
             )?;
         }
         save(output, &prepared)?;
@@ -884,6 +986,10 @@ mod p3 {
             "DPOS_P3_FINISH_SCOPE",
         )?;
         let prepared: PreparedP3 = read(input)?;
+        need(
+            prepared.schema == schema(root, "genesis-prepared"),
+            "DPOS_P3_PREPARED_SCOPE",
+        )?;
         let bootstrap = ck(hex::decode(&prepared.bootstrap_hex), "DPOS_P3_HEX")?;
         let registry = ck(hex::decode(&prepared.registry_hex), "DPOS_P3_HEX")?;
         let allocations = ck(hex::decode(&prepared.allocations_hex), "DPOS_P3_HEX")?;
@@ -911,7 +1017,7 @@ mod p3 {
         for (i, registration) in prepared.registrations.iter().enumerate() {
             let pop: Value = read(&native.join(format!("dpos-genesis-pop-result-v{i:03}.json")))?;
             need(
-                pop["schema"] == "cec-dpos-s05-p3-genesis-pop-result-v1"
+                pop["schema"] == schema(root, "genesis-pop-result")
                     && pop["context_hex"] == prepared.registration_context_hex
                     && pop["public_key_hex"] == registration.consensus_hex,
                 "DPOS_P3_POP_BINDING",
@@ -952,8 +1058,37 @@ mod p3 {
             "DPOS_P3_INSTRUCTION_CONTEXT",
         )?;
         let artifacts = ck(gp::OwnerArtifacts::derive(), "DPOS_P3_OWNER_RELATION")?;
-        // Ordinal order is canonical even though validator/pool order need not be.
+        // One allocation instruction has at most one leg per pool. Carve P5
+        // delegation allocations separately rather than changing the canonical codec.
+        let mut instructions = Vec::new();
         for (i, (owner, _)) in OWNERS.iter().enumerate() {
+            instructions.push((
+                ORDINALS[i],
+                *owner,
+                i,
+                if p5(root) {
+                    [
+                        40_000_000_000,
+                        400_000_000_000,
+                        40_000_000_000,
+                        40_000_000_000,
+                    ][i]
+                } else {
+                    BONDS[i]
+                },
+                gp::Role::SelfBond,
+            ));
+        }
+        if p5(root) {
+            instructions.extend([
+                (6, "p", 0, 2_760_000_000_000, gp::Role::Delegation),
+                (7, "r", 2, 360_000_000_000, gp::Role::Delegation),
+                (8, "s", 3, 360_000_000_000, gp::Role::Delegation),
+            ]);
+        }
+        instructions.sort_by_key(|(ordinal, ..)| *ordinal);
+        let owner_proofs = instructions.len();
+        for (ordinal, owner, i, amount, role) in instructions {
             let directory = root.join("w").join(owner);
             need(
                 !directory.join("setup-command").exists(),
@@ -969,13 +1104,13 @@ mod p3 {
             let instruction = gp::Instruction {
                 allocation: gp::AllocationKey {
                     asset: NATIVE,
-                    ordinal: ORDINALS[i],
+                    ordinal,
                 },
                 revision: 1,
                 legs: vec![gp::Leg {
                     pool: id(&prepared.registrations[i].pool_hex)?,
-                    amount: BONDS[i],
-                    role: gp::Role::SelfBond,
+                    amount,
+                    role,
                 }],
             };
             let evidence = ck(
@@ -1013,18 +1148,24 @@ mod p3 {
             genesis::build_partitioned(&config, proof, policy, &partition),
             "DPOS_P3_GENESIS",
         )?;
-        let result = json!({"schema":"cec-dpos-s05-p3-genesis-bundle-v1", "bootstrap_hex":prepared.bootstrap_hex,
+        let result = json!({"schema":schema(root,"genesis-bundle"), "bootstrap_hex":prepared.bootstrap_hex,
             "registry_hex":prepared.registry_hex,"allocations_hex":prepared.allocations_hex,"partition_hex":hex::encode(partition),
             "genesis_artifact_hex":hex::encode(genesis::artifact_identity(&genesis))});
         save(output, &result)?;
         Ok(
-            json!({"status":"AUTHENTICATED_GENESIS_BUNDLE_CREATED", "owner_proofs_generated":4,
+            json!({"status":"AUTHENTICATED_GENESIS_BUNDLE_CREATED", "owner_proofs_generated":owner_proofs,
             "consensus_pops_verified":4, "admin_signatures_generated":4, "finalizer_signatures_generated":1}),
         )
     }
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
-        let root = PathBuf::from(ROOT);
+        let root = PathBuf::from(
+            if input.starts_with(P5_ROOT) || output.starts_with(P5_ROOT) {
+                P5_ROOT
+            } else {
+                ROOT
+            },
+        );
         ck(setup::private_directory(&root), "DPOS_P3_PRIVATE_ROOT")?;
         need(
             input.starts_with(&root) && output.starts_with(&root),
@@ -1034,6 +1175,9 @@ mod p3 {
             "identity" => identities(&root, input, output),
             "prepare" => prepare(&root, input, output),
             "finish" => finish(&root, input, output),
+            "adopt" | "request" | "payments" if p5(&root) => {
+                super::p5_fixture::run(stage, &root, input, output)
+            }
             _ => Err("DPOS_P3_STAGE".into()),
         }
     }

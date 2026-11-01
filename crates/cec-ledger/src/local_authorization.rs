@@ -46,6 +46,24 @@ impl Ledger {
         Ok(())
     }
 
+    /// Independently pinned permission for a fresh fixed-four-member native
+    /// financial network. Ordinary NAM, P3 and I5 permits cannot open it.
+    pub fn authorize_dpos_p5_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
+        if !self.descriptor().dpos_native_financial() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Separate owner-bound I5 local authority. An ordinary NAM permit cannot enter here.
     pub fn authorize_dpos_i5_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
         if self.descriptor().staking_config().map(|c| c.local_profile)
@@ -108,12 +126,34 @@ impl LocalPndrAuthorization {
             "descriptor_id_hex",
             "nodes",
         ];
-        if descriptor.dpos_reward_only() {
+        if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
             fields.push("local_profile_hex");
         }
+        if descriptor.dpos_native_financial() {
+            fields.push("native_artifacts");
+        }
         let m = cj::exact_fields(&manifest, &fields)?;
+        if descriptor.dpos_native_financial() {
+            let artifacts = cj::exact_fields(
+                &m["native_artifacts"],
+                &[
+                    "engine_sha256_hex",
+                    "guard_sha256_hex",
+                    "observer_sha256_hex",
+                ],
+            )?;
+            for value in artifacts.values() {
+                if descriptor::hex_id(value)? == [0; 32] {
+                    return Err(LedgerError::Descriptor);
+                }
+            }
+        }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.dpos_reward_only() {
+        let correct_schema = if descriptor.dpos_native_financial() {
+            m["schema_version"] == "cec-dpos-s05-p5-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::DposP5Local::identity()
+        } else if descriptor.dpos_reward_only() {
             m["schema_version"] == "cec-dpos-s05-p3-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::DposP3Local::identity()
@@ -128,7 +168,7 @@ impl LocalPndrAuthorization {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || height != 0
-            || if descriptor.dpos_reward_only() {
+            || if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
                 descriptor.members().len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                     || !descriptor.nam_genesis().partition().is_dpos()
             } else if descriptor.dpos_enabled() {
@@ -173,11 +213,11 @@ impl LocalPndrAuthorization {
                 "engine_config_path",
                 "engine_config_sha256_hex",
             ];
-            if descriptor.dpos_reward_only() {
+            if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
                 fields.extend(["pool_id_hex", "operator_public_key_hex", "initial_power"]);
             }
             let n = cj::exact_fields(node, &fields)?;
-            if descriptor.dpos_reward_only() {
+            if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
                 let pool = descriptor
                     .nam_genesis()
                     .partition()

@@ -1,5 +1,6 @@
 //! Genuine local experiment construction. Plan/resource limits are operational
 //! choices; the exact CEC descriptor and genesis remain ledger-validated bytes.
+pub mod dpos_p5;
 use cec_abci::{cli::NamProfileFiles, genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_core::{Id, cj};
 use cec_nam::{genesis, proof::Artifacts};
@@ -50,6 +51,7 @@ pub fn profile_identity() -> Result<Value> {
         "profile_id_hex": hex::encode(artifacts.identity()),
         "dpos_i5_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposI5Local::identity()),
         "dpos_p3_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP3Local::identity()),
+        "dpos_p5_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP5Local::identity()),
         "artifact_sha256": {
             "nam-parameters.bin": hex::encode(Sha256::digest(artifacts.parameter_bytes())),
             "nam-verifier.bin": hex::encode(Sha256::digest(artifacts.verifier_bytes())),
@@ -119,6 +121,9 @@ pub struct Plan {
     /// Fixed four-member reward-only native profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpos_p3: Option<DposI5Plan>,
+    /// Fixed four-member native financial handover profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpos_p5: Option<DposI5Plan>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -188,6 +193,20 @@ impl Plan {
     pub fn validate(&self) -> Result<()> {
         let limits = &self.consensus_limits;
         let local = &self.local;
+        if let Some(config) = &self.dpos_p5 {
+            config.validate_profile(cec_core::pndr_s28_capacity::DposP5Local::identity())?;
+            if self.dpos_i5.is_some()
+                || self.dpos_p3.is_some()
+                || self.pndr_local_authorization != Some(true)
+                || self.validator_count != 4
+                || self.nam_admission_key_hex.is_none()
+                || !["carol", "dave"]
+                    .iter()
+                    .all(|name| self.nam_owners.contains_key(*name))
+            {
+                return Err("LAB_DPOS_P5_SELECTION".into());
+            }
+        }
         if let Some(config) = &self.dpos_p3 {
             config.validate_profile(cec_core::pndr_s28_capacity::DposP3Local::identity())?;
             if self.dpos_i5.is_some()
@@ -235,7 +254,7 @@ impl Plan {
                     .all(|name| self.nam_owners.contains_key(name))
                 || self.nam_owners.keys().any(|name| {
                     !["alice", "bob", "carol", "reserve"].contains(&name.as_str())
-                        && !(self.dpos_p3.is_some() && name == "dave")
+                        && !((self.dpos_p3.is_some() || self.dpos_p5.is_some()) && name == "dave")
                 })
                 || self.nam_owners.values().any(|value| {
                     id(value)
@@ -424,10 +443,13 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     let initializer_threads = cec_wallet::current_proof_pool_threads();
     require_initializer_pool_threads(plan.local.initializer_proof_threads, initializer_threads)?;
     let artifacts = Arc::new(Artifacts::derive()?);
-    let dpos_bundle = if plan.dpos_i5.is_some() || plan.dpos_p3.is_some() {
+    let dpos_bundle = if plan.dpos_i5.is_some() || plan.dpos_p3.is_some() || plan.dpos_p5.is_some()
+    {
         let bundle: DposGenesisBundle = read_json(&run.join("dpos-genesis-output.json"))?;
         if bundle.schema
-            != if plan.dpos_p3.is_some() {
+            != if plan.dpos_p5.is_some() {
+                "cec-dpos-s05-p5-genesis-bundle-v1"
+            } else if plan.dpos_p3.is_some() {
                 "cec-dpos-s05-p3-genesis-bundle-v1"
             } else {
                 "cec-dpos-i5-genesis-bundle-v1"
@@ -641,6 +663,10 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         descriptor_value["schema_version"] = json!("cec-network-dpos-s05-p3-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
+    if let Some(config) = &plan.dpos_p5 {
+        descriptor_value["schema_version"] = json!("cec-network-dpos-s05-p5-local-v1");
+        descriptor_value["staking"] = serde_json::to_value(config)?;
+    }
     let descriptor = cj::encode(&descriptor_value)?;
     let trust = InitializationTrust {
         genesis: genesis_trust,
@@ -680,7 +706,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             return Err("LAB_DPOS_I5_GENESIS_PARTITION".into());
         }
     }
-    if let Some(selected) = &plan.dpos_p3 {
+    if let Some(selected) = plan.dpos_p3.as_ref().or(plan.dpos_p5.as_ref()) {
         let partition = ledger.descriptor().nam_genesis().partition();
         let pools = partition.pools();
         let mut amounts = pools
@@ -698,7 +724,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             .iter()
             .map(|v| id(&v.comet_public_key_hex))
             .collect::<Result<BTreeSet<_>>>()?;
-        if !ledger.descriptor().dpos_reward_only()
+        if !(ledger.descriptor().dpos_reward_only() || ledger.descriptor().dpos_native_financial())
             || partition.totals().liquid != 151_000_000_000_000
             || partition.totals().bonded != 4_000_000_000_000
             || partition.totals().locked != 45_000_000_000_000
@@ -718,12 +744,21 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                 .len()
                 != 4
             || amounts
-                != [
-                    400_000_000_000,
-                    800_000_000_000,
-                    1_200_000_000_000,
-                    1_600_000_000_000,
-                ]
+                != if plan.dpos_p5.is_some() {
+                    [
+                        400_000_000_000,
+                        400_000_000_000,
+                        400_000_000_000,
+                        2_800_000_000_000,
+                    ]
+                } else {
+                    [
+                        400_000_000_000,
+                        800_000_000_000,
+                        1_200_000_000_000,
+                        1_600_000_000_000,
+                    ]
+                }
             || rates != [0, 250_000, 500_000, 1_000_000]
         {
             return Err("LAB_DPOS_P3_GENESIS_PARTITION".into());
@@ -769,13 +804,21 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     write_new(&run.join("app-state.json"), &app_state)?;
     for (validator, identity) in request.validators.iter().zip(identities) {
         let directory = run.join("validators").join(&validator.operator_id);
-        let writer = DurableWriter::create_nam(
+        let writer = DurableWriter::create_nam_with_limits(
             WriterConfig {
                 database: directory.join("cec-data"),
                 identity: directory.join("identity"),
             },
             identity,
             ledger.clone(),
+            cec_store::WriterResourceLimits {
+                max_journal_bytes: if plan.dpos_p5.is_some() {
+                    64 * 1024 * 1024 * 1024
+                } else {
+                    cec_store::WriterResourceLimits::default().max_journal_bytes
+                },
+                ..Default::default()
+            },
         )?;
         if writer.committed_head()?.state_hash != ledger.state_hash()
             || writer.status()?.reserve_count != 0
@@ -805,7 +848,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         "genesis_root_hex":hex::encode(ledger.root()),"issued_atomic":ledger.issued().to_string(),
         "validators":resolved_validators,"wallet_names":plan.wallets,
         "chain_id":ledger.chain_id(),"tree_size":ledger.tree_size(),"pndr_local_authorization":true,
-        "dpos_i5":plan.dpos_i5.is_some(),"dpos_p3":plan.dpos_p3.is_some(),
+        "dpos_i5":plan.dpos_i5.is_some(),"dpos_p3":plan.dpos_p3.is_some(),"dpos_p5":plan.dpos_p5.is_some(),
         "native_genesis_pools":ledger.descriptor().nam_genesis().partition().pools().iter().map(|p|json!({"pool_id_hex":hex::encode(p.registration.pool),"operator_public_key_hex":hex::encode(p.registration.operator),"consensus_hex":hex::encode(p.registration.consensus),"initial_power":p.power,"commission":p.registration.commission,"financial_owner_hex":hex::encode(p.registration.financial_owner.bytes())})).collect::<Vec<_>>(),
         "native_genesis_powers":ledger.descriptor().nam_genesis().partition().pools().iter().filter(|p|p.selected).map(|p|json!({"consensus_hex":hex::encode(p.registration.consensus),"power":p.power.to_string()})).collect::<Vec<_>>(),
         "genesis_entitlements":ledger.descriptor().nam_genesis().partition().entitlements().iter().map(|e|json!({"identity_hex":hex::encode(e.identity),"owner_hex":hex::encode(e.owner.bytes()),"role":if e.role==cec_nam::genesis_partition::Role::SelfBond {"self_bond"} else {"delegation"},"amount":e.amount})).collect::<Vec<_>>(),
@@ -842,6 +885,22 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
                 != Some(sha256(&authorization_path)?.as_str())
         {
             return Err("LAB_PNDR_LOCAL_AUTHORIZATION_PIN".into());
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if generated.get("dpos_p5") == Some(&json!(true)) {
+            return Ok(ApplicationGenesis::load_dpos_p5_local(
+                &run.join("bin/cec-engine-observer"),
+                &run.join("engine-genesis.json"),
+                id(manifest["engine_genesis_sha256"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                id(generated["config_hash_hex"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                profile.artifacts(),
+                profile.trust(),
+                &fs::read(&authorization_path)?,
+            )?);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
         if generated.get("dpos_p3") == Some(&json!(true)) {
@@ -950,7 +1009,7 @@ fn replay_summary(history: &VerifiedReplay) -> Result<Value> {
                 *gross.entry(*pool).or_default() += u128::from(allocation.allocation_atoms);
                 *commission.entry(*pool).or_default() += u128::from(allocation.commission.get());
             }
-            if (239..=243).contains(&height) || height == s.height() {
+            if ledger.descriptor().dpos_native_financial() || (239..=243).contains(&height) || height == s.height() {
                 records.push(json!({"height":height,"reward_atoms":r.reward_atoms,"fee_atoms":r.fee_atoms,
                     "authority_hex":hex::encode(r.authority),
                     "effective":power_vector(s.historical(height)?),
@@ -1009,7 +1068,11 @@ fn replay_summary(history: &VerifiedReplay) -> Result<Value> {
             "future_issued":native.future_issued.to_string(),"burned":native.burned.to_string(),"eligible_rewards":native.eligible_rewards},
         "genesis_partition":{"liquid":totals.liquid.to_string(),"bonded":totals.bonded.to_string(),"locked":totals.locked.to_string(),
             "issued":totals.issued.to_string(),"future_unissued":totals.future_unissued.to_string()},
-        "operation_count":ledger.committed_payments().len(),"registry_records_sha256_hex":hex::encode(Sha256::digest(ledger.registry().encode_records()?)),
+        "operation_count":ledger.committed_payments().len(),
+        "monetary_records":ledger.committed_payments().iter().map(|r|json!({"transaction":hex::encode(r.payment().tx_id()),"height":r.height(),"index":r.index(),"fee":r.payment().fee(),"nullifiers":r.payment().nullifiers().iter().map(hex::encode).collect::<Vec<_>>(),"outputs":r.payment().commitments().iter().map(hex::encode).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+        "applied_transactions":ledger.applied().iter().map(|(tx,(height,index))|json!({"transaction":hex::encode(tx),"height":height,"index":index})).collect::<Vec<_>>(),
+        "commitments_hex":ledger.commitments().iter().map(hex::encode).collect::<Vec<_>>(),
+        "nullifiers_hex":ledger.spends().keys().map(hex::encode).collect::<Vec<_>>(),"registry_records_sha256_hex":hex::encode(Sha256::digest(ledger.registry().encode_records()?)),
         "registry_digest_hex":hex::encode(ledger.registry().digest()?),
         "native_tip_hex":hex::encode(history.native_tip()),"verified_blocks":history.blocks().len(),
         "engine_genesis_sha256":hex::encode(history.engine_genesis_sha256()),"staking":staking,
@@ -1026,7 +1089,9 @@ pub fn replay(run: &Path, blocks: &Path, height: u64) -> Result<Value> {
     let history =
         VerifiedReplay::replay_until(&genesis, &helper, &engine, blocks, height, deadline)?;
     let mut result = replay_summary(&history)?;
-    if genesis.ledger().descriptor().dpos_reward_only() {
+    if genesis.ledger().descriptor().dpos_reward_only()
+        || genesis.ledger().descriptor().dpos_native_financial()
+    {
         let follow_on =
             history.verify_follow_on_until(&genesis, &helper, &engine, blocks, deadline)?;
         result["signed_state_checkpoint"] = json!({"height":height,

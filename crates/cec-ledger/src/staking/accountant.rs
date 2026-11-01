@@ -149,10 +149,18 @@ impl State {
         self.check_at(s, self.checkpoint())
     }
     fn check_at(&self, s: &Statement, checkpoint: Id) -> Result<()> {
-        if self.config.reward_only() {
+        if self.config.reward_only()
+            || (self.config.native_financial()
+                && !matches!(s.action, Action::Adopt | Action::RequestExit))
+        {
             return Err(Reject::Authorization);
         }
         s.encode()?;
+        // P5 adopts only authenticated original genesis entitlements. The normal
+        // commission-credit fallback is outside its prospective action permit.
+        if self.config.native_financial() && s.action == Action::Adopt {
+            self.entitlement(s.entitlement)?;
+        }
         if s.nam_context != self.genesis.context().identity()
             || s.binding != self.binding
             || s.profile != Artifacts::profile()

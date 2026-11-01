@@ -527,7 +527,34 @@ fn genuine_four_store_handover_continues_original_payment_once() {
     initial.verify_payment(&crypto, &u).unwrap();
     let decoded = Candidate::decode(&t).unwrap();
     assert!(decoded.body.nullifiers == Candidate::decode(&u).unwrap().body.nullifiers);
-    let original_a = vote(writers[0].reserve(&t).unwrap());
+    let tx = decoded.identity().unwrap();
+    for writer in &writers {
+        let unknown = writer.financial_candidate_status(tx).unwrap();
+        assert!(!unknown.payment_known && !unknown.fact_known);
+        assert_eq!(unknown.restriction_count, 0);
+    }
+    let original_pending = match writers[0].reserve(&t).unwrap() {
+        VoteOutcome::Vote(pending) => pending,
+        other => panic!("expected durable original vote, got {other:?}"),
+    };
+    writers[0]
+        .validate_vote_emission(&original_pending)
+        .unwrap();
+    let mut substituted_vote = original_pending.clone();
+    substituted_vote.vote.signature[0] ^= 1;
+    assert!(
+        writers[0]
+            .validate_vote_emission(&substituted_vote)
+            .is_err()
+    );
+    let original_a = original_pending.vote.clone();
+    // Merely querying the untouched participant cannot install knowledge.
+    assert!(
+        !writers[1]
+            .financial_candidate_status(tx)
+            .unwrap()
+            .payment_known
+    );
     let original_b = vote(writers[1].reserve(&t).unwrap());
     let old_rc = certificate(
         &initial,
@@ -582,6 +609,11 @@ fn genuine_four_store_handover_continues_original_payment_once() {
         assert!(w.reserve(&u).is_err());
         assert!(w.reserve(&t).is_err());
     }
+    assert!(
+        writers[0]
+            .validate_vote_emission(&original_pending)
+            .is_err()
+    );
     let transition = writers[0].handover_transition().unwrap();
     let credit = writers[0]
         .financial_handover_status()
@@ -738,6 +770,9 @@ fn genuine_four_store_handover_continues_original_payment_once() {
             next.authority_tag()
         );
         assert!(w.reserve(&u).is_err());
+        let carried = w.financial_candidate_status(tx).unwrap();
+        assert!(carried.payment_known && carried.fact_known);
+        assert!(carried.restriction_count > 0);
     }
     target = next;
     let local_reserves_before = writers[1].status().unwrap().reserve_count;
@@ -770,11 +805,22 @@ fn genuine_four_store_handover_continues_original_payment_once() {
         local_reserves_before
     );
     let rc_bytes = old_rc.encode().unwrap();
-    let published_b = vote(
-        writers[1]
-            .continue_financial(Phase::Publish, &t, Some(&rc_bytes))
-            .unwrap(),
+    let continuing_pending = match writers[1]
+        .continue_financial(Phase::Publish, &t, Some(&rc_bytes))
+        .unwrap()
+    {
+        VoteOutcome::Vote(pending) => pending,
+        other => panic!("expected durable continuation, got {other:?}"),
+    };
+    writers[1]
+        .validate_vote_emission(&continuing_pending)
+        .unwrap();
+    assert!(
+        writers[0]
+            .validate_vote_emission(&original_pending)
+            .is_err()
     );
+    let published_b = continuing_pending.vote.clone();
     assert_eq!(
         vote(
             writers[1]
@@ -793,6 +839,11 @@ fn genuine_four_store_handover_continues_original_payment_once() {
     let (ctx, n) = advance(&writers, std::slice::from_ref(&e));
     journal.push((ctx, vec![e.clone()], n));
     let settled = writers[0].snapshot().unwrap();
+    assert!(
+        writers[1]
+            .validate_vote_emission(&continuing_pending)
+            .is_err()
+    );
     assert_eq!(settled.staking().unwrap().funded_fee_atoms(), 7);
     assert_eq!(settled.tree_size(), initial.tree_size() + 2);
     assert_eq!(

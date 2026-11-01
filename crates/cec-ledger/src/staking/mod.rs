@@ -46,7 +46,10 @@ pub struct Config {
 }
 impl Config {
     pub fn financial_handover(self) -> bool {
-        self.local_profile == financial_handover_core_profile()
+        self.local_profile == financial_handover_core_profile() || self.native_financial()
+    }
+    pub fn native_financial(self) -> bool {
+        self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
     }
     fn commission_enabled(self) -> bool {
         self.local_profile == commission_core_profile() || self.financial_handover()
@@ -446,6 +449,15 @@ impl State {
                 if !scheduled.requests.is_empty() {
                     return Err(Reject::Authorization);
                 }
+            }
+        }
+        if self.config.native_financial() {
+            self.validate_fixed_members(&self.current)?;
+            for powers in self.history.values() {
+                self.validate_fixed_members(powers)?;
+            }
+            for scheduled in self.schedules.values() {
+                self.validate_fixed_members(&scheduled.powers)?;
             }
         }
         let mut total = 0u128;

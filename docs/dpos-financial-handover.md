@@ -5,6 +5,10 @@ S05-H01 is owner-approved for maintained **DEVELOPMENT only**. The
 profile and exactly four fixed, positive-power identities. It has no native
 startup permit or network financial admission. P3 remains reward-only.
 
+The separate [P5 native financial contract](dpos-native-financial.md) joins these
+writer methods to a distinctly permitted local native profile and bounded control
+transport. It does not widen the P4 descriptor or approve mainnet liveness.
+
 Every signer must participate. One absent or withholding signer can pause
 financial signing indefinitely. This is not financial BFT availability,
 membership/key replacement, a mainnet policy, or permission to start a native run.

@@ -424,6 +424,7 @@ async fn case(
         database: root.join("database"),
         minimum_free_disk_bytes: 1,
         anchor_sync: checked(anchor_sync::Shared::new(), "ANCHOR_SYNC")?,
+        p5_stage: std::sync::Mutex::new(None),
     });
     let v1 = signed(&signers[1], &context, tx, 1)?;
     let v2 = signed(&signers[2], &context, tx, 2)?;

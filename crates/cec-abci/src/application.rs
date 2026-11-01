@@ -254,6 +254,18 @@ impl CecApplication {
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
     }
+    /// Fixed-four local native money with separately bound financial authority.
+    pub fn new_dpos_p5(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_native_financial() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
     fn new_dpos_native(
         writer: Arc<DurableWriter>,
         genesis: Arc<ApplicationGenesis>,
@@ -296,7 +308,8 @@ impl CecApplication {
             // Each supported local profile retains its own authorization.
             let profile = staking.config().local_profile;
             if (profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
-                && profile != cec_core::pndr_s28_capacity::DposP3Local::identity())
+                && profile != cec_core::pndr_s28_capacity::DposP3Local::identity()
+                && profile != cec_core::pndr_s28_capacity::DposP5Local::identity())
                 || native_source.is_none()
             {
                 return Err(cec_store::StoreError::Configuration);

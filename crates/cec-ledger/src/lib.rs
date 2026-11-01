@@ -1009,6 +1009,9 @@ impl Ledger {
     }
     /// Verify exact public bytes against this committed snapshot, without effects.
     pub fn verify_payment(&self, crypto: &NativeCrypto, bytes: &[u8]) -> Result<VerifiedPayment> {
+        self.descriptor.check_payment_kind(
+            &cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?,
+        )?;
         if let Some(p) = self
             .state
             .payments
@@ -1030,6 +1033,9 @@ impl Ledger {
         crypto: &NativeCrypto,
         bytes: &[u8],
     ) -> Result<VerifiedPayment> {
+        self.descriptor.check_payment_kind(
+            &cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?,
+        )?;
         if let Some(p) = self
             .state
             .payments

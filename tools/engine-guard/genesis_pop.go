@@ -89,6 +89,9 @@ func namGenesisDigest(domain string, parts ...[]byte) []byte {
 	return h.Sum(nil)
 }
 func genesisPopResultSchema(requestSchema string) string {
+	if requestSchema == "cec-dpos-s05-p5-genesis-pop-v1" {
+		return "cec-dpos-s05-p5-genesis-pop-result-v1"
+	}
 	if requestSchema == "cec-dpos-s05-p3-genesis-pop-v1" {
 		return "cec-dpos-s05-p3-genesis-pop-result-v1"
 	}
@@ -98,9 +101,14 @@ func genesisPopResultSchema(requestSchema string) string {
 func genesisPopMessage(request genesisPopRequest, publicKey string) ([]byte, error) {
 	r := request.Registration
 	p3 := request.Schema == "cec-dpos-s05-p3-genesis-pop-v1"
+	p5 := request.Schema == "cec-dpos-s05-p5-genesis-pop-v1"
 	profileOK := request.Schema == "cec-dpos-i5-genesis-pop-v1" && r.InitialCommission == 0 && r.Commission == 0 && r.MaximumCommission == 0 && r.SelfBondMinimum <= 3_000_000_000_000 && r.Metadata == "CEC DPoS I5 isolated development"
-	if p3 {
-		profileOK = r.InitialCommission == r.Commission && r.Commission <= r.MaximumCommission && r.MaximumCommission <= 1_000_000 && r.SelfBondMinimum <= 200_000_000_000_000 && r.Metadata == "CEC DPoS S05 P3 isolated development"
+	if p3 || p5 {
+		metadata := "CEC DPoS S05 P3 isolated development"
+		if p5 {
+			metadata = "CEC DPoS S05 P5 isolated development"
+		}
+		profileOK = r.InitialCommission == r.Commission && r.Commission <= r.MaximumCommission && r.MaximumCommission <= 1_000_000 && r.SelfBondMinimum <= 200_000_000_000_000 && r.Metadata == metadata
 	}
 	if !profileOK || !lowerHex(request.Context, 32) || request.Context == hex.EncodeToString(make([]byte, 32)) ||
 		!lowerHex(r.Pool, 32) || !lowerHex(r.Operator, 32) || !lowerHex(r.Consensus, 32) || r.Consensus != publicKey || r.Operator == r.Consensus ||

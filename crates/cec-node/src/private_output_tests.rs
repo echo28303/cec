@@ -1104,6 +1104,7 @@ async fn run_case(compact_relay_only: bool) -> Check {
         database: root.join("database"),
         minimum_free_disk_bytes: 0,
         anchor_sync: checked(crate::anchor_sync::Shared::new(), "ANCHOR_SYNC_STATE")?,
+        p5_stage: std::sync::Mutex::new(None),
     });
     checked(work::register(&node.workers, 1), "VERIFY_POOL_REGISTER")?;
     // Admission diagnostics are observed at actual API boundaries, with no
@@ -2681,6 +2682,7 @@ async fn run_v2_private_case() -> Check {
         database: root.join("database-0"),
         minimum_free_disk_bytes: 0,
         anchor_sync: checked(crate::anchor_sync::Shared::new(), "V2_ANCHOR_SYNC")?,
+        p5_stage: std::sync::Mutex::new(None),
     });
     checked(work::register(&node.workers, 1), "V2_WORKERS")?;
     for artifact in &reports {
@@ -3135,6 +3137,7 @@ pub(crate) async fn publish_reference_fixture() -> Check<PublishReferenceFixture
                 database: root.join(format!("database-{i}")),
                 minimum_free_disk_bytes: 0,
                 anchor_sync: checked(crate::anchor_sync::Shared::new(), "E05_ANCHOR_SYNC")?,
+                p5_stage: std::sync::Mutex::new(None),
             });
             checked(work::register(&node.workers, 1), "E05_WORKERS")?;
             Ok(node)
