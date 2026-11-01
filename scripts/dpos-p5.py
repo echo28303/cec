@@ -312,21 +312,32 @@ def accounting(summary, initial, payment_rows):
     f=summary['height'];s=summary['staking'];subsidy=f*4_000_000
     need(summary['native_supply']['eligible_rewards']==f and int(summary['native_supply']['future_issued'])==subsidy
          and int(summary['issued_atomic'])==200_000_000_000_000+subsidy and int(summary['native_supply']['burned'])==0,'ONCE_ONLY_NATIVE_ISSUANCE')
-    need(int(summary['collected_fees_atomic'])==7 and int(summary['outstanding_fee_holdings_atomic'])==0
+    # Collected fees are the unallocated balance; staking consumed T's fee once.
+    need(int(summary['collected_fees_atomic'])==0 and int(summary['outstanding_fee_holdings_atomic'])==0
          and int(s['funded_fee_atoms'])==7 and int(s['funded_subsidy_atoms'])==subsidy
          and int(s['funded_rewards_quanta'])==(subsidy+7)*4096,'EXACT_SUBSIDY_AND_FEE_SOURCE')
     need(summary['genesis_partition']=={k:str(v) for k,v in dict(liquid=151_000_000_000_000,bonded=4_000_000_000_000,
         locked=45_000_000_000_000,issued=200_000_000_000_000,future_unissued=800_000_000_000_000).items()},'EXACT_NATIVE_GENESIS_PARTITION')
     need(s['evidence_complete'] is True and len(s['pools'])==4,'COMPLETE_ALL_POOL_ACCOUNTING')
     need(sum(int(p['cumulative_gross_atoms']) for p in s['pools'])==subsidy+7,'NO_DUPLICATED_POOL_SOURCES')
+    retained_pool_quanta=0
     for p in s['pools']:
         gross=int(p['cumulative_gross_atoms'])*4096
         commission,carry=divmod(gross*p['commission_rate'],1_000_000)
         need(commission==int(p['cumulative_commission_quanta']) and carry==p['commission_rate_carry'],'POOL_COMMISSION_AND_CARRY')
         assets=sum(int(p[k]) for k in ('backing_quanta','commission_reserve_quanta','held_reserve_quanta','paid_native_quanta'))
+        retained_pool_quanta+=assets
         need(assets==initial[p['pool_id_hex']]*4096+gross,'POOL_EXIT_RESERVE_AND_BACKING_CONSERVATION')
         need(int(p['operator_units'])+int(p['delegator_units'])==int(p['supply_units']) and int(p['commission_units'])<=int(p['operator_units']),'POOL_SHARE_OWNERSHIP')
+        # All three delegation entitlements were adopted and exited; the four
+        # original operator entitlements and commission credits stay unconverted.
+        self_bond=400_000_000_000 if p['commission_rate']==250_000 else 40_000_000_000
+        need(int(p['operator_units'])-int(p['commission_units'])==self_bond*4096
+             and int(p['delegator_units'])==0,'CONVERTED_AND_UNCONVERTED_OWNERSHIP')
         need(p['commission_materialized_units']==p['commission_materialized_reserve_quanta']==0,'NO_COMMISSION_MATERIALIZATION')
+    need(retained_pool_quanta%4096==0
+         and (151_000_000_000_000-7)+45_000_000_000_000+retained_pool_quanta//4096==int(summary['issued_atomic']),
+         'GLOBAL_LIQUID_LOCKED_AND_POOL_CONSERVATION')
     records=s['funding_records'];need(len(records)==f,'ALL_NATIVE_FUNDING_RECORDS')
     for record in records:
         powers={p['pool_id_hex']:p['power'] for p in record['effective']};total=sum(powers.values())

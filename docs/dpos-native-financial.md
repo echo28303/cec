@@ -80,6 +80,13 @@ openings establish no PNDR protection, recipient import or clean-device recovery
 No private-delivery gate is removed. Actual acceptance and retained failures are
 recorded in the single S05-P5 support summary.
 
+Collected fees are the unallocated balance. That balance is zero after the common
+staking consumer funds the fee once; the transaction record and historical funded
+fee counter retain the seven atoms. Historical funding counters are sources, not
+additional balances. Reconciliation includes converted delegation exit reserves,
+unconverted operator entitlements and commission credits, liquid value and the
+protected locked partition.
+
 This finite all-four barrier can stall financial signing while consensus advances.
 It establishes no mainnet financial liveness, membership/key replacement,
 arbitrary staking lifecycle, commission materialization or BFT availability policy.
