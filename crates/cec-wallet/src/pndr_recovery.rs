@@ -858,7 +858,8 @@ pub(crate) trait DposRecoveryView {
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
     fn note_tree(&mut self) -> Result<(Id, u64)> {
-        self.note_tree().map_err(|_| WalletError::History)
+        cec_abci::incremental::GuardedRecoveryReplay::note_tree(self)
+            .map_err(|_| WalletError::History)
     }
     fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
         self.staking().map_err(|_| WalletError::History)

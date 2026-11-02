@@ -920,7 +920,17 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                             && (claim.statement().commission_selection.is_some()
                                 || claim.statement().reserve_selection.is_some()
                                 || claim.statement().action
-                                    == cec_nam::dpos::Action::RealizeReserve)
+                                    == cec_nam::dpos::Action::RealizeReserve
+                                || (!self.descriptor.network_admission_allowed()
+                                    && self.descriptor.staking_config().is_some_and(|c| {
+                                        c.local_profile == crate::staking::reserve_core_profile()
+                                    })
+                                    && matches!(
+                                        claim.statement().action,
+                                        cec_nam::dpos::Action::Adopt
+                                            | cec_nam::dpos::Action::RequestExit
+                                            | cec_nam::dpos::Action::RealizeExit
+                                    )))
                         {
                             // Descriptor admission and the staking profile both
                             // retain their class gates. This ordered proposal

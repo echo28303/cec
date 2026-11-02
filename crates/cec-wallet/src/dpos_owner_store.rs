@@ -350,23 +350,77 @@ impl WalletStore {
         }
         let plans = self.dpos_plans()?;
         let statement = plan.public()?;
-        // Optional capture cannot spend its own later realization's plan slot.
-        // The exact local P9 permit has three prospective EMPTY attempts and
-        // one eventual realization. Distinct confirmed results may each be
-        // realized; the result source lock below excludes a second realization
-        // of the same result, including different output randomness.
-        if plans.len() >= MAX_PLANS
-            || (statement.action == cec_nam::dpos::Action::CaptureReserve
-                && (plans.len() + 2 > MAX_PLANS
-                    || plans
-                        .iter()
-                        .filter(|p| {
-                            p.public()
-                                .is_ok_and(|s| s.action == cec_nam::dpos::Action::CaptureReserve)
-                        })
-                        .count()
-                        >= MAX_RESERVE_CAPTURES))
-        {
+        if plans.len() >= MAX_PLANS {
+            return Err(WalletError::Limit);
+        }
+        // Optional work must preserve BOTH delegation and commission-reserve
+        // realization slots. An uncertain capture may still produce a positive
+        // result; only its confirmed EMPTY record removes that obligation.
+        // A retained realization already occupies its promised plan slot, even
+        // when its outcome is uncertain. Original locks remain unchanged.
+        let mut exits = std::collections::BTreeSet::new();
+        let mut exit_realizations = std::collections::BTreeSet::new();
+        let mut reserve_realizations = std::collections::BTreeSet::new();
+        let mut captures = Vec::new();
+        for p in plans.iter().chain(std::iter::once(plan)) {
+            let s = p.public()?;
+            match s.action {
+                cec_nam::dpos::Action::CaptureReserve => {
+                    captures.push((p.id, s));
+                }
+                cec_nam::dpos::Action::RequestExit => {
+                    exits.insert(s.nullifiers.first().ok_or(WalletError::Artifact)?.bytes());
+                }
+                cec_nam::dpos::Action::RealizeExit => {
+                    exit_realizations
+                        .insert(s.inputs.first().ok_or(WalletError::Artifact)?.reservation);
+                }
+                cec_nam::dpos::Action::RealizeReserve => {
+                    reserve_realizations.insert(s.entitlement);
+                }
+                _ => (),
+            }
+        }
+        let adding_capture = statement.action == cec_nam::dpos::Action::CaptureReserve;
+        if adding_capture && captures.len() > MAX_RESERVE_CAPTURES {
+            return Err(WalletError::Limit);
+        }
+        let mut future = exits.difference(&exit_realizations).count();
+        let results = self.dpos_results()?;
+        for (id, s) in captures {
+            if id == plan.id {
+                future += 1;
+                continue;
+            }
+            let status = self.dpos_status(&id)?;
+            let mut matching = results.iter().filter(|r| r.plan == id);
+            let result = matching.next();
+            let selection = s.reserve_selection.ok_or(WalletError::Artifact)?;
+            let statement_id = cec_nam::digest(
+                b"CEC/DPoS/reserve-owner-request/v1",
+                &[&s.encode().map_err(|_| WalletError::Artifact)?],
+            );
+            if matching.next().is_some()
+                || status.confirmed.is_some() != result.is_some()
+                || result.is_some_and(|r| {
+                    status.tx != Some(r.transaction)
+                        || status.confirmed != Some((r.applied_height, r.index))
+                        || r.source != s.entitlement
+                        || r.binding != s.binding
+                        || r.profile != s.profile
+                        || r.nam_context != s.nam_context
+                        || r.pool != selection.pool
+                        || r.predecessor != selection.predecessor
+                        || r.statement != statement_id
+                })
+            {
+                return Err(WalletError::Artifact);
+            }
+            if result.is_none_or(|r| r.amount != 0 && !reserve_realizations.contains(&r.identity)) {
+                future += 1;
+            }
+        }
+        if plans.len() + 1 + future > MAX_PLANS {
             return Err(WalletError::Limit);
         }
         let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;

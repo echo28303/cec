@@ -68,6 +68,12 @@ fn certificate(l: &Ledger, r: &Roster, phase: Phase, votes: &[Vote]) -> Certific
 
 impl Core {
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
+        Self::new_mode(root, own, foreign, false)
+    }
+    pub fn new_delegation(root: &Path, own: FieldBytes, operator: FieldBytes) -> Self {
+        Self::new_mode(root, own, operator, true)
+    }
+    fn new_mode(root: &Path, own: FieldBytes, foreign: FieldBytes, delegation: bool) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
             .collect::<Vec<_>>();
@@ -107,7 +113,7 @@ impl Core {
         let registry = supply::encode_registry(&native, &[]).unwrap();
         // Exact self-bond allocations leave neither financial owner an ordinary note.
         let own_amount = 1_200_000_000;
-        let foreign_amount = 100_000_000;
+        let foreign_amount = if delegation { 400_000_000 } else { 100_000_000 };
         let allocations = [
             Allocation {
                 asset: NATIVE,
@@ -196,12 +202,16 @@ impl Core {
                 pool: gp::stable_pool_id([9; 32], operator.verifying_key().to_bytes()),
                 operator: operator.verifying_key().to_bytes(),
                 consensus: consensus.verifying_key().to_bytes(),
-                financial_owner: owner(if rank == 2 { foreign } else { own }),
+                financial_owner: owner(if delegation || rank == 2 {
+                    foreign
+                } else {
+                    own
+                }),
                 initial_commission: rate,
                 commission: rate,
                 maximum_commission: rate,
                 self_bond_minimum: 1,
-                metadata: "P12 component pool".into(),
+                metadata: "Core component pool".into(),
                 sequence: 0,
                 paused: false,
                 retired: false,
@@ -227,7 +237,7 @@ impl Core {
         let foreign_pool = plan
             .registrations
             .iter()
-            .find(|r| r.registration.financial_owner == owner(foreign))
+            .find(|r| r.registration.commission == 500_000)
             .unwrap()
             .registration
             .pool;
@@ -246,20 +256,27 @@ impl Core {
                     ordinal,
                 },
                 revision: 1,
-                legs: plan
-                    .registrations
-                    .iter()
-                    .filter(|r| r.registration.financial_owner == owner(secret))
-                    .map(|r| gp::Leg {
-                        pool: r.registration.pool,
-                        amount: if r.registration.pool == own_pool {
-                            1_000_000_000
-                        } else {
-                            100_000_000
-                        },
-                        role: gp::Role::SelfBond,
-                    })
-                    .collect(),
+                legs: if delegation && ordinal == 0 {
+                    vec![gp::Leg {
+                        pool: own_pool,
+                        amount: own_amount,
+                        role: gp::Role::Delegation,
+                    }]
+                } else {
+                    plan.registrations
+                        .iter()
+                        .filter(|r| r.registration.financial_owner == owner(secret))
+                        .map(|r| gp::Leg {
+                            pool: r.registration.pool,
+                            amount: if !delegation && r.registration.pool == own_pool {
+                                1_000_000_000
+                            } else {
+                                100_000_000
+                            },
+                            role: gp::Role::SelfBond,
+                        })
+                        .collect()
+                },
             };
             plan.instructions.push(gp::SignedInstruction {
                 evidence: owners
@@ -297,12 +314,27 @@ impl Core {
             "schema_version":"cec-network-dpos-s05-p8-core-v1", "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
             "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},
-            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":5,"evidence_seconds":6,"unbonding_seconds":7,"local_profile_hex":hex::encode(cec_ledger::staking::reserve_core_profile())}
+            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(cec_ledger::staking::reserve_core_profile())}
         })).unwrap();
         let trust = InitializationTrust {
             genesis: trust,
             descriptor: cec_ledger::descriptor_digest(&descriptor),
         };
+        if delegation {
+            std::fs::write(root.join("descriptor.json"), &descriptor).unwrap();
+            std::fs::write(root.join("genesis.bin"), &bytes).unwrap();
+            std::fs::write(
+                root.join("pins.json"),
+                serde_json::to_vec(&[
+                    trust.genesis.artifact,
+                    trust.genesis.proof,
+                    trust.genesis.policy,
+                    trust.descriptor,
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+        }
         let crypto = NativeCrypto::new();
         let make_ledger = || {
             Ledger::initialize_nam(&crypto, artifacts.clone(), &descriptor, &bytes, &trust).unwrap()
@@ -426,6 +458,12 @@ impl Core {
         }
     }
     pub fn apply(&mut self, candidate: Option<&Candidate>) {
+        self.apply_inner(candidate, false)
+    }
+    pub fn apply_with_stage_interruption(&mut self, candidate: &Candidate) {
+        self.apply_inner(Some(candidate), true)
+    }
+    fn apply_inner(&mut self, candidate: Option<&Candidate>, interrupt: bool) {
         let entries = candidate
             .map(|c| {
                 let bytes = c.encode().unwrap();
@@ -485,6 +523,43 @@ impl Core {
             evidence_hash: [188; 32],
             evidence: vec![],
         };
+        if !entries.is_empty() {
+            // Both maintained proposal interfaces are ordered transient folds.
+            let selected = self
+                .ledger
+                .proposal_candidates_with_context(&self.crypto, ctx, entries.clone())
+                .prepare_selected(&[0])
+                .unwrap();
+            let processed = self
+                .ledger
+                .prepare_with_context(&self.crypto, ctx, &entries)
+                .unwrap();
+            for preview in [&selected, &processed] {
+                assert!(!preview.native_authenticated());
+                assert!(preview.staking().unwrap().encode().is_err());
+                assert!(self.ledger.clone().activate(preview).is_err());
+            }
+            assert!(
+                self.ledger
+                    .proposal_candidates_with_context(
+                        &self.crypto,
+                        ctx,
+                        vec![entries[0].clone(), entries[0].clone()]
+                    )
+                    .prepare_selected(&[0, 1])
+                    .is_err()
+            );
+            assert!(
+                self.ledger
+                    .prepare_with_context(
+                        &self.crypto,
+                        ctx,
+                        &[entries[0].clone(), entries[0].clone()]
+                    )
+                    .is_err()
+            );
+            assert!(self.writers[0].stage_checkpoint(processed, engine).is_err());
+        }
         let expected = self
             .ledger
             .prepare_with_native_context(&self.crypto, ctx, &entries, &native)
@@ -494,6 +569,32 @@ impl Core {
             .prepare_with_native_context(&self.crypto, ctx, &entries, &native)
             .unwrap();
         assert_eq!(expected.state_hash(), pages.state_hash());
+        if interrupt {
+            std::fs::write(self.root.join("stage-entry.bin"), &entries[0]).unwrap();
+            drop(self.writers.remove(0));
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "wallet_store::dpos_mixed_tests::exit_tests::genuine_partial_delegation_exit_archive_and_replay", "--ignored", "--nocapture", "--test-threads=1"])
+                .env("CEC_S06_P1_STAGE_CHILD", &self.root)
+                .output().unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(73),
+                "Stage child: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let writer = DurableWriter::open_nam_with_limits(
+                config(&self.root, 0),
+                self.initial.clone(),
+                limits(),
+            )
+            .unwrap();
+            assert_eq!(
+                writer.snapshot().unwrap().state_hash(),
+                self.ledger.state_hash()
+            );
+            assert!(!writer.checkpoint_record(h).unwrap().unwrap().committed);
+            self.writers.insert(0, writer);
+        }
         for writer in &self.writers {
             let record = writer
                 .prepare_checkpoint_with_native_context(ctx, &entries, engine, &native)
@@ -506,8 +607,59 @@ impl Core {
         }
         self.ledger.activate(&expected).unwrap();
         self.pages.activate(&pages).unwrap();
+        if interrupt {
+            let retried = self.writers[0]
+                .prepare_checkpoint_with_native_context(ctx, &entries, engine, &native)
+                .unwrap();
+            assert!(retried.committed);
+            assert_eq!(
+                self.writers[0].snapshot().unwrap().state_hash(),
+                self.ledger.state_hash()
+            );
+        }
         self.journal.push((ctx, entries, native));
         self.conservation();
+    }
+    pub fn complete_handover(&self, old_height: u64, new_height: u64) {
+        use cec_core::handover::{Completion, Manifest};
+        let old = self.ledger.cec_roster_at(old_height).unwrap();
+        let new = self.ledger.cec_roster_at(new_height).unwrap();
+        let transition = self.writers[0].handover_transition().unwrap();
+        let reports = self
+            .writers
+            .iter()
+            .map(|w| w.seal_financial(&transition).unwrap())
+            .collect();
+        let manifest = Manifest::new(reports, &old, &new).unwrap();
+        let acks = self
+            .writers
+            .iter()
+            .map(|w| w.install_financial(&manifest).unwrap())
+            .collect();
+        let completion = Completion { manifest, acks };
+        completion.verify(&old, &new).unwrap();
+        for w in &self.writers {
+            w.release_financial(&completion).unwrap();
+        }
+    }
+    pub fn contradictory_stage_refuses(&self) {
+        let (ctx, _, native) = self.journal.last().unwrap();
+        let head = self.writers[0].committed_head().unwrap();
+        assert!(matches!(
+            self.writers[0].prepare_checkpoint_with_native_context(
+                *ctx,
+                &[],
+                ctx.engine_hash.unwrap(),
+                native
+            ),
+            Err(cec_store::StoreError::ReplayMismatch)
+        ));
+        assert!(self.writers[0].status().unwrap().signing_halted);
+        assert_eq!(self.writers[0].committed_head().unwrap(), head);
+        assert_eq!(
+            self.writers[0].snapshot().unwrap().state_hash(),
+            self.ledger.state_hash()
+        );
     }
     pub fn replay_and_reopen(&mut self) {
         let mut replay = self.initial.clone();
@@ -522,6 +674,35 @@ impl Core {
             replay.staking().unwrap().encode().unwrap(),
             self.ledger.staking().unwrap().encode().unwrap()
         );
+        let pins: [[u8; 32]; 4] = match std::fs::read(self.root.join("pins.json")) {
+            Ok(raw) => serde_json::from_slice(&raw).unwrap(),
+            Err(_) => [[0; 32]; 4],
+        };
+        if pins[0] != [0; 32] {
+            let trust = InitializationTrust {
+                genesis: genesis::Trust {
+                    artifact: pins[0],
+                    proof: pins[1],
+                    policy: pins[2],
+                },
+                descriptor: pins[3],
+            };
+            let reopened = PagedLedger::open_nam(
+                &self.root.join("pages"),
+                &std::fs::read(self.root.join("descriptor.json")).unwrap(),
+                &std::fs::read(self.root.join("genesis.bin")).unwrap(),
+                &trust,
+                Arc::new(Artifacts::derive().unwrap()),
+                &self.pages.descriptor(),
+            )
+            .unwrap();
+            assert_eq!(reopened.state_hash(), self.ledger.state_hash());
+            assert_eq!(
+                reopened.staking().unwrap().encode().unwrap(),
+                self.ledger.staking().unwrap().encode().unwrap()
+            );
+            self.pages = reopened;
+        }
         self.writers.clear();
         self.writers = (0..4)
             .map(|i| {
@@ -623,4 +804,77 @@ impl crate::wallet_store::pndr_recovery::DposRecoveryView for Core {
             .payment(index)
             .map_err(|_| crate::WalletError::History)
     }
+}
+
+fn limits() -> WriterResourceLimits {
+    WriterResourceLimits {
+        max_journal_bytes: 64 * 1024 * 1024 * 1024,
+        ..Default::default()
+    }
+}
+/// A real child stops after durable Stage, before Activate; reopens the SAME guard.
+pub(super) fn stage_child() -> bool {
+    let Ok(root) = std::env::var("CEC_S06_P1_STAGE_CHILD") else {
+        return false;
+    };
+    let root = std::path::PathBuf::from(root);
+    let pins: [[u8; 32]; 4] =
+        serde_json::from_slice(&std::fs::read(root.join("pins.json")).unwrap()).unwrap();
+    let trust = InitializationTrust {
+        genesis: genesis::Trust {
+            artifact: pins[0],
+            proof: pins[1],
+            policy: pins[2],
+        },
+        descriptor: pins[3],
+    };
+    let ledger = Ledger::initialize_nam(
+        &NativeCrypto::new(),
+        Arc::new(Artifacts::derive().unwrap()),
+        &std::fs::read(root.join("descriptor.json")).unwrap(),
+        &std::fs::read(root.join("genesis.bin")).unwrap(),
+        &trust,
+    )
+    .unwrap();
+    let writer = DurableWriter::open_nam_with_limits(config(&root, 0), ledger, limits()).unwrap();
+    let ledger = writer.snapshot().unwrap();
+    let h = ledger.height() + 1;
+    let mut engine = [91; 32];
+    engine[..8].copy_from_slice(&h.to_le_bytes());
+    let ctx = BlockContext {
+        height: h,
+        time: Some(ConsensusTime {
+            seconds: h as i64,
+            nanos: 37,
+        }),
+        engine_hash: Some(engine),
+    };
+    let powers = |height| {
+        let mut p = ledger
+            .staking()
+            .unwrap()
+            .authority_at(height)
+            .unwrap()
+            .into_iter()
+            .map(|v| NativePower {
+                consensus: v.consensus,
+                power: v.power,
+            })
+            .collect::<Vec<_>>();
+        p.sort_by_key(|p| p.consensus);
+        p
+    };
+    let native = NativeBlockInput {
+        current: powers(h),
+        next: powers(h + 1),
+        evidence_hash: [188; 32],
+        evidence: vec![],
+    };
+    let entry = std::fs::read(root.join("stage-entry.bin")).unwrap();
+    let record = writer
+        .prepare_checkpoint_with_native_context(ctx, &[entry], engine, &native)
+        .unwrap();
+    assert!(!record.committed);
+    assert_eq!(writer.snapshot().unwrap().state_hash(), ledger.state_hash());
+    std::process::exit(73);
 }

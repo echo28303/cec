@@ -23,7 +23,9 @@ fn context(ledger: &cec_ledger::Ledger) -> Context {
     }
 }
 fn metadata(ledger: &cec_ledger::Ledger, seed: [u8; 32]) -> Metadata {
-    let c = ledger.context();
+    metadata_for_context(&context(ledger), seed, ledger.descriptor().fee())
+}
+fn metadata_for_context(c: &Context, seed: [u8; 32], fee: u64) -> Metadata {
     Metadata {
         schema: DOMAIN.into(),
         seed,
@@ -31,8 +33,8 @@ fn metadata(ledger: &cec_ledger::Ledger, seed: [u8; 32]) -> Metadata {
         profile: c.profile,
         binding: Some(BindingData {
             config: c.config,
-            genesis: ledger.genesis_hash(),
-            fee: ledger.descriptor().fee(),
+            genesis: c.genesis,
+            fee,
         }),
         recovery_v2: false,
         next_receiver: [0; 11],
@@ -938,6 +940,44 @@ fn genuine_mixed_inventory_archive_import_and_recovered_continuation() {
         r1_result_before.amount + pending_result.amount
     );
     let witness = core.realize(pending_result.identity, recovered_secret);
+    // A real confirmed R2 must keep its completion slot even while optional
+    // SHARE work is available. Only the occupancy aliases are synthetic DATA;
+    // R1/R2 results, original locks and both proposed witnesses are genuine.
+    let mut occupied = Vec::new();
+    for i in 0..dpos_owner_store::MAX_PLANS - store.dpos_plans().unwrap().len() - 1 {
+        let mut alias = [98; 32];
+        alias[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        occupied.push((
+            key(b"p/dpos-plan/", &alias),
+            wrapped(serde_json::to_value(&c1).unwrap()),
+        ));
+    }
+    let mut capacity = from_engine(
+        store
+            .engine
+            .component_changed_snapshot(
+                &root.join("mixed-completion-slot"),
+                context(&core.initial),
+                &[],
+                &occupied,
+                None,
+            )
+            .unwrap(),
+    );
+    let generation = capacity.generation();
+    assert!(matches!(
+        capacity.dpos_reserve(&pending_plan),
+        Err(WalletError::Limit)
+    ));
+    assert_eq!(capacity.generation(), generation);
+    let realization = PlanData::from_witness(&witness, core.ledger.root()).unwrap();
+    capacity.dpos_reserve(&realization).unwrap();
+    assert_eq!(
+        capacity.dpos_plans().unwrap().len(),
+        dpos_owner_store::MAX_PLANS
+    );
+    assert!(capacity.dpos_result(&pending_result.identity).unwrap() == pending_result);
+    drop(capacity);
     let duplicate_witness = core.realize(pending_result.identity, recovered_secret);
     let duplicate_plan = PlanData::from_witness(&duplicate_witness, core.ledger.root()).unwrap();
     settle(&mut core, &mut store, witness);
@@ -1078,3 +1118,6 @@ fn genuine_mixed_inventory_archive_import_and_recovered_continuation() {
         "P12 COMPONENT_PUBLIC_INPUTS PASS: 2 genuine genesis allocation proofs; 7 genuine commission proofs; 4 guarded writers/common memory+paged evaluator; encrypted mixed archive import/reopen; exact recovered R2/C2 continuation; owner-scoped foreign coverage; stale/missing/altered/uncertain guarded; native/FENCE/provider/writable recovery NOT_RUN"
     );
 }
+
+#[path = "dpos_exit_tests.rs"]
+mod exit_tests;

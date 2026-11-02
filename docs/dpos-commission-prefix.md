@@ -394,5 +394,6 @@ verification authority. Its DATA storage adapters grant no production writer
 permission. Mixed native recovery, service availability, device-loss restoration,
 weighted recovery and public/default activation remain disabled and `NOT_RUN`.
 Their revisit trigger is a separately authorized broader wallet/testnet
-integration, not an automatic successor S05 campaign. S06 lifecycle work requires
-its own bounded authorization.
+integration, not an automatic successor S05 campaign. The separately scoped [S06-P1 delegation join](dpos-delegation-exit.md) extends
+only the closed core inventory to consumed ancestry and delegation exits. It
+does not enlarge any live commission recovery permit.

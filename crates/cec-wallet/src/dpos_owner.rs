@@ -188,6 +188,105 @@ fn check_admitted_history(
     }
     Ok(())
 }
+/// Shared owner composition from authenticated state and private consumed claims.
+/// This grants no live admission, replay capability or writable archive authority.
+pub(crate) fn continuation_witness(
+    state: &cec_ledger::staking::State,
+    secret: FieldBytes,
+    mut inputs: Vec<dpos::Claim>,
+    action: Action,
+    units: Option<u64>,
+    context: Id,
+    native_root: Id,
+) -> Result<Witness> {
+    if inputs.len() != if action == Action::Merge { 2 } else { 1 } {
+        return Err(WalletError::Request);
+    }
+    inputs.sort_by_key(|c| {
+        c.nullifier(state.binding(), dpos::Artifacts::profile(), secret.field())
+            .map(|n| n.bytes())
+            .unwrap_or([0; 32])
+    });
+    let first = &inputs[0];
+    let (outputs, atoms) = match action {
+        Action::Split => (
+            checked(dpos::split_metadata(
+                &first.metadata,
+                checked(Units::new(units.ok_or(WalletError::Request)?))?,
+            ))?,
+            0,
+        ),
+        Action::RequestExit => {
+            let nf = checked(first.nullifier(
+                state.binding(),
+                dpos::Artifacts::profile(),
+                secret.field(),
+            ))?;
+            (
+                checked(state.requested_metadata(
+                    &first.metadata,
+                    checked(Units::new(units.ok_or(WalletError::Request)?))?,
+                    nf.bytes(),
+                ))?,
+                0,
+            )
+        }
+        Action::RealizeExit => (vec![checked(state.realized_metadata(&first.metadata))?], 0),
+        Action::Settle => (vec![checked(state.closure_metadata(&first.metadata))?], 0),
+        Action::Redeem => {
+            let (out, atoms) = checked(state.redeemed_metadata(&first.metadata))?;
+            (vec![out], atoms)
+        }
+        Action::Merge => {
+            let (out, atoms) =
+                checked(state.merged_metadata(&first.metadata, &inputs[1].metadata))?;
+            (vec![out], atoms)
+        }
+        _ => return Err(WalletError::Request),
+    };
+    let commitments = state.commitments();
+    let tree = cec_nam::proof::NoteTree::new(commitments).map_err(|_| WalletError::History)?;
+    let memberships = inputs
+        .iter()
+        .map(|claim| {
+            let cm = checked(claim.commitment(state.binding(), dpos::Artifacts::profile()))?;
+            let index = commitments
+                .iter()
+                .position(|c| *c == cm)
+                .ok_or(WalletError::History)?;
+            tree.membership(index as u32)
+                .map_err(|_| WalletError::History)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let payout = if atoms > 0 {
+        Some(
+            Opening::new(
+                note::NATIVE,
+                atoms,
+                FieldBytes::from_field(
+                    note::owner(secret.field()).map_err(|_| WalletError::Crypto)?,
+                ),
+            )
+            .map_err(|_| WalletError::Note)?,
+        )
+    } else {
+        None
+    };
+    checked(Witness::continuation(
+        state.binding(),
+        state.checkpoint(),
+        checked(state.root())?,
+        &inputs,
+        memberships,
+        secret.field(),
+        outputs,
+        action,
+        payout,
+        context,
+        FieldBytes::new(native_root).map_err(|_| WalletError::History)?,
+    ))
+}
+
 impl CurrentWallet {
     fn dpos_gate(&mut self) -> Result<()> {
         let descriptor = self.genesis.ledger().descriptor();
@@ -580,89 +679,19 @@ impl CurrentWallet {
                     }
                     inputs.push(row.opening()?);
                 }
-                inputs.sort_by_key(|c| {
-                    c.nullifier(state.binding(), dpos::Artifacts::profile(), secret.field())
-                        .map(|n| n.bytes())
-                        .unwrap_or([0; 32])
-                });
-                let first = &inputs[0];
-                let (outputs, atoms) = match command {
-                    Command::Split { units, .. } => (
-                        checked(dpos::split_metadata(
-                            &first.metadata,
-                            checked(Units::new(units))?,
-                        ))?,
-                        0,
-                    ),
-                    Command::Request { units, .. } => {
-                        let nf = checked(first.nullifier(
-                            state.binding(),
-                            dpos::Artifacts::profile(),
-                            secret.field(),
-                        ))?;
-                        (
-                            checked(state.requested_metadata(
-                                &first.metadata,
-                                checked(Units::new(units))?,
-                                nf.bytes(),
-                            ))?,
-                            0,
-                        )
-                    }
-                    Command::Realize { .. } => {
-                        (vec![checked(state.realized_metadata(&first.metadata))?], 0)
-                    }
-                    Command::Close { .. } => {
-                        (vec![checked(state.closure_metadata(&first.metadata))?], 0)
-                    }
-                    Command::Redeem { .. } => {
-                        let (out, atoms) = checked(state.redeemed_metadata(&first.metadata))?;
-                        (vec![out], atoms)
-                    }
-                    Command::Merge { .. } => {
-                        let (out, atoms) =
-                            checked(state.merged_metadata(&first.metadata, &inputs[1].metadata))?;
-                        (vec![out], atoms)
-                    }
-                    _ => return Err(WalletError::Request),
+                let units = match command {
+                    Command::Split { units, .. } | Command::Request { units, .. } => Some(units),
+                    _ => None,
                 };
-                let commitments = state.commitments();
-                let tree =
-                    cec_nam::proof::NoteTree::new(commitments).map_err(|_| WalletError::History)?;
-                let memberships = inputs
-                    .iter()
-                    .map(|claim| {
-                        let cm =
-                            checked(claim.commitment(state.binding(), dpos::Artifacts::profile()))?;
-                        let index = commitments
-                            .iter()
-                            .position(|c| *c == cm)
-                            .ok_or(WalletError::History)?;
-                        tree.membership(index as u32)
-                            .map_err(|_| WalletError::History)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let payout = if atoms > 0 {
-                    Some(
-                        Opening::new(note::NATIVE, atoms, self.wallet.nam_owner()?)
-                            .map_err(|_| WalletError::Note)?,
-                    )
-                } else {
-                    None
-                };
-                checked(Witness::continuation(
-                    state.binding(),
-                    state.checkpoint(),
-                    checked(state.root())?,
-                    &inputs,
-                    memberships,
-                    secret.field(),
-                    outputs,
+                continuation_witness(
+                    &state,
+                    secret,
+                    inputs,
                     action,
-                    payout,
+                    units,
                     context,
-                    FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
-                ))?
+                    self.view.root(),
+                )?
             }
         };
         if matches!(

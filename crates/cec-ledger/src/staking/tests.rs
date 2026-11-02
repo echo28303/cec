@@ -1735,3 +1735,108 @@ fn s05_p7_prefix_selection_is_bounded_and_live_cursor_checked() {
 
 #[path = "reserve_tests.rs"]
 mod reserve_tests;
+
+#[test]
+fn s06_p1_genuine_partial_request_reserves_completion_and_refuses_overflow() {
+    let f = fixture();
+    let mut state = f.state.clone();
+    let artifacts = Artifacts::shared().unwrap();
+    let secret = scalar(44);
+    let adoption = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        f.delegator,
+        secret.field(),
+        state.initial_metadata(f.delegator).unwrap(),
+        state.genesis.context().identity(),
+        state.genesis.root(),
+    )
+    .unwrap();
+    let evidence = artifacts.prove(&adoption).unwrap();
+    state
+        .apply_checked(&artifacts.verify(&evidence).unwrap())
+        .unwrap();
+    let input = adoption.output_claims()[0].clone();
+    let cm = input
+        .commitment(state.binding(), Artifacts::profile())
+        .unwrap();
+    let tree = cec_nam::proof::NoteTree::new(state.commitments()).unwrap();
+    let index = state.commitments().iter().position(|c| *c == cm).unwrap();
+    let nf = input
+        .nullifier(state.binding(), Artifacts::profile(), secret.field())
+        .unwrap();
+    let outputs = state
+        .requested_metadata(
+            &input.metadata,
+            Units::new(input.metadata.units.get() / 2 + 1).unwrap(),
+            nf.bytes(),
+        )
+        .unwrap();
+    let request = Witness::continuation(
+        state.binding(),
+        state.checkpoint(),
+        state.root().unwrap(),
+        &[input.clone()],
+        vec![tree.membership(index as u32).unwrap()],
+        secret.field(),
+        outputs,
+        Action::RequestExit,
+        None,
+        state.genesis.context().identity(),
+        state.genesis.root(),
+    )
+    .unwrap();
+    let checked = artifacts
+        .verify(&artifacts.prove(&request).unwrap())
+        .unwrap();
+    state.check(&request.statement).unwrap();
+    let freed = input.metadata.reserved_slots();
+    let added: u32 = request
+        .statement
+        .outputs
+        .iter()
+        .map(|(_, m)| m.reserved_slots())
+        .sum();
+    assert!(added > freed);
+    // Only the finite occupancy counter is synthetic. Both proofs, membership,
+    // owner, outputs and economics are genuine, with the current claim anchor.
+    let mut exact = state.clone();
+    exact.reserved_slots = (MAX_CLAIMS
+        - exact.commitments.len()
+        - request.statement.outputs.len()
+        - exact.reserve_record_slots()) as u32
+        + freed
+        - added;
+    exact.check(&request.statement).unwrap();
+    let mut overflow = exact.clone();
+    overflow.reserved_slots += 1;
+    let original = overflow.encode().unwrap();
+    assert!(matches!(
+        overflow.apply_checked(&checked),
+        Err(Reject::Bounds)
+    ));
+    assert_eq!(overflow.encode().unwrap(), original);
+    exact.apply_checked(&checked).unwrap();
+    assert_eq!(
+        exact.commitments.len() + exact.reserved_slots as usize + exact.reserve_record_slots(),
+        MAX_CLAIMS
+    );
+    let reserved = request.output_claims().last().unwrap();
+    assert_eq!(reserved.metadata.reserved_slots(), 4);
+    assert_eq!(
+        reserved.metadata.exposures,
+        input
+            .metadata
+            .exposures
+            .iter()
+            .map(|e| {
+                let mut e = e.clone();
+                e.basis = request.statement.outputs.last().unwrap().1.units;
+                e
+            })
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "S06-P1 capacity PASS: two genuine proofs, partial outputs prepay terminal slots, optional overflow refuses atomically; occupancy counter synthetic, no cap increase"
+    );
+}
