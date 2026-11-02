@@ -21,6 +21,7 @@ fn plan_with_role(role: Role) -> PlanData {
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
+        target_lineage: [0; 32],
         exposures: vec![],
     };
     let witness = Witness::adoption(
@@ -578,6 +579,7 @@ fn genuine_share_wallet_archive_opening_cursor_and_reentry() {
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
+        target_lineage: [0; 32],
         exposures: vec![cec_nam::dpos::Exposure::new(
             [72; 32],
             Units::new(17).unwrap(),
@@ -863,5 +865,16 @@ fn live_owner_keeps_self_bond_withdrawals_closed_when_core_composes_them() {
     for action in [Action::Adopt, Action::Split] {
         statement.action = action;
         crate::dpos_owner::check_live_claim_actions(&statement).unwrap();
+    }
+    for action in [Action::RequestTarget, Action::RealizeTarget] {
+        statement.action = action;
+        for role in [Role::SelfBond, Role::Delegation] {
+            statement.inputs[0].role = role;
+            statement.outputs[0].1.role = role;
+            assert!(matches!(
+                crate::dpos_owner::check_live_claim_actions(&statement),
+                Err(crate::WalletError::Network)
+            ));
+        }
     }
 }

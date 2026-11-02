@@ -37,7 +37,11 @@ impl State {
         // Pending exits reserve their actual role without changing the effective
         // financial book. A self-bond shortfall removes eligibility, not ownership.
         let mut accounts = self.pools.clone();
-        for r in self.requests.values().filter(|r| r.result.is_none()) {
+        for r in self
+            .requests
+            .values()
+            .filter(|r| self.economically_pending(r) && r.pending.units != Units::ZERO)
+        {
             let p = accounts.get_mut(&r.pending.pool).ok_or(Reject::State)?;
             p.pool = p.pool.exit(r.pending.units)?.0;
             p.debit_role(r.pending.role, r.pending.units)?;
@@ -61,7 +65,8 @@ impl State {
         if e.accounted != Units::ZERO
             || e.paid != Units::ZERO
             || e.debt != Units::ZERO
-            || ((m.class.is_shares() || m.class == Class::Reserved) && e.basis != m.units)
+            || ((m.class.is_shares() || matches!(m.class, Class::Reserved | Class::TargetReserved))
+                && e.basis != m.units)
         {
             return Err(Reject::Context);
         }
@@ -86,7 +91,7 @@ impl State {
                 != vec![cec_nam::dpos::Exposure::new(c.identity, c.metadata.units)]
             || !self.consumed.contains(&c.identity)
             || e.basis > c.metadata.units
-            || ((m.class.is_shares() || m.class == Class::Reserved)
+            || ((m.class.is_shares() || matches!(m.class, Class::Reserved | Class::TargetReserved))
                 && m.effective_height != c.metadata.effective_height)
         {
             return Err(Reject::Context);
@@ -101,7 +106,7 @@ impl State {
             .requests
             .get(&input.reservation)
             .ok_or(Reject::Authorization)?;
-        if r.realized || &r.pending != input {
+        if !matches!(r.mode, scheduler::RequestMode::Fixed) || r.realized || &r.pending != input {
             return Err(Reject::Conflict);
         }
         r.result
@@ -153,6 +158,7 @@ impl State {
                 effective_height: input.effective_height,
                 maturity_seconds: 0,
                 reservation: [0; 32],
+                target_lineage: [0; 32],
                 exposures: vec![],
             },
             atoms,
@@ -192,6 +198,11 @@ impl State {
             return Err(Reject::Authorization);
         }
         s.encode()?;
+        if matches!(s.action, Action::RequestTarget | Action::RealizeTarget)
+            && !self.config.target_withdrawal()
+        {
+            return Err(Reject::Authorization);
+        }
         if (matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
             || s.reserve_selection.is_some())
             && !self.config.reserve_capture()
@@ -275,6 +286,21 @@ impl State {
                     }
                     (self.requested_metadata(input, pending.units, id)?, 0)
                 }
+                Action::RequestTarget => {
+                    let id = s.nullifiers[0].bytes();
+                    if self.requests.contains_key(&id) {
+                        return Err(Reject::Conflict);
+                    }
+                    (
+                        self.requested_target_metadata(
+                            input,
+                            s.target_atoms.ok_or(Reject::Encoding)?,
+                            id,
+                        )?,
+                        0,
+                    )
+                }
+                Action::RealizeTarget => (self.realized_target_metadata(input)?, 0),
                 Action::RealizeExit => (vec![self.realized_metadata(input)?], 0),
                 Action::Settle => (vec![self.closure_metadata(input)?], 0),
                 Action::Redeem => {
@@ -335,7 +361,18 @@ impl State {
         if checked.statement().action == Action::AdoptCommission {
             return Err(Reject::Authorization);
         }
-        self.apply_checked_at(checked, self.checkpoint())
+        self.apply_checked_at_position(checked, self.checkpoint(), None)
+    }
+    /// Actual canonical operation position, supplied by the common evaluator.
+    pub fn apply_checked_at_operation(
+        &mut self,
+        checked: &CheckedClaim,
+        operation_index: u32,
+    ) -> Result<ClaimEffects> {
+        if checked.statement().action == Action::AdoptCommission {
+            return Err(Reject::Authorization);
+        }
+        self.apply_checked_at_position(checked, self.checkpoint(), Some(operation_index))
     }
     /// Deferred association, after exact finalized funding, in the same common transition.
     pub(crate) fn apply_commission_after_reward(
@@ -349,7 +386,20 @@ impl State {
         self.apply_checked_at(checked, checkpoint)
     }
     fn apply_checked_at(&mut self, checked: &CheckedClaim, checkpoint: Id) -> Result<ClaimEffects> {
+        self.apply_checked_at_position(checked, checkpoint, None)
+    }
+    fn apply_checked_at_position(
+        &mut self,
+        checked: &CheckedClaim,
+        checkpoint: Id,
+        operation_index: Option<u32>,
+    ) -> Result<ClaimEffects> {
         let s = checked.statement();
+        if s.action == Action::RequestTarget
+            && (self.in_progress.is_none() || operation_index.is_none())
+        {
+            return Err(Reject::Context);
+        }
         if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
             && self.in_progress.is_none()
         {
@@ -398,6 +448,7 @@ impl State {
             next.requests.insert(
                 s.nullifiers[0].bytes(),
                 scheduler::Request {
+                    mode: scheduler::RequestMode::Fixed,
                     statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
                     pending: s.outputs.last().ok_or(Reject::Encoding)?.1.clone(),
                     requested_height: self.height,
@@ -408,7 +459,30 @@ impl State {
                 },
             );
         }
-        if s.action == Action::RealizeExit {
+        if s.action == Action::RequestTarget {
+            let id = s.nullifiers[0].bytes();
+            let selected = self.select_target(
+                &s.inputs[0],
+                s.target_atoms.ok_or(Reject::Encoding)?,
+                id,
+                operation_index.ok_or(Reject::Context)?,
+            )?;
+            let pending = selected.pending()?;
+            next.requests.insert(
+                id,
+                scheduler::Request {
+                    mode: scheduler::RequestMode::Target(selected),
+                    statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                    pending,
+                    requested_height: self.height,
+                    requested_seconds: self.seconds,
+                    effective_height: None,
+                    result: None,
+                    realized: false,
+                },
+            );
+        }
+        if matches!(s.action, Action::RealizeExit | Action::RealizeTarget) {
             next.requests
                 .get_mut(&s.inputs[0].reservation)
                 .ok_or(Reject::State)?

@@ -46,6 +46,13 @@ pub enum Command {
         claim: String,
         units: u64,
     },
+    WithdrawAboveTarget {
+        claim: String,
+        target_atoms: u64,
+    },
+    RealizeTarget {
+        claim: String,
+    },
     Realize {
         claim: String,
     },
@@ -83,6 +90,7 @@ pub struct PlanSummary {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     pub payout_atoms: u64,
+    pub target_atoms: Option<u64>,
     pub commission_selection: Option<CommissionSummary>,
     pub reserve_selection: Option<ReserveSummary>,
     pub reserve_result: Option<String>,
@@ -142,6 +150,7 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
             .map(|(c, _)| hex::encode(c.bytes()))
             .collect(),
         payout_atoms: s.payout_atoms,
+        target_atoms: s.target_atoms,
         commission_selection: s.commission_selection.map(|selection| CommissionSummary {
             pool: hex::encode(s.outputs[0].1.pool),
             predecessor: selection.predecessor,
@@ -161,6 +170,12 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
 /// The admitted live owner profiles retain their earlier action sets. Extending
 /// the closed accountant/inventory never appoints a live SelfBond withdrawal path.
 pub(crate) fn check_live_claim_actions(statement: &dpos::Statement) -> Result<()> {
+    if matches!(
+        statement.action,
+        Action::RequestTarget | Action::RealizeTarget
+    ) {
+        return Err(WalletError::Network);
+    }
     if matches!(
         statement.action,
         Action::RequestExit | Action::RealizeExit | Action::Settle | Action::Redeem | Action::Merge
@@ -247,6 +262,22 @@ pub(crate) fn continuation_witness(
                 0,
             )
         }
+        Action::RequestTarget => {
+            let nf = checked(first.nullifier(
+                state.binding(),
+                dpos::Artifacts::profile(),
+                secret.field(),
+            ))?;
+            (
+                checked(state.requested_target_metadata(
+                    &first.metadata,
+                    units.ok_or(WalletError::Request)?,
+                    nf.bytes(),
+                ))?,
+                0,
+            )
+        }
+        Action::RealizeTarget => (checked(state.realized_target_metadata(&first.metadata))?, 0),
         Action::RealizeExit => (vec![checked(state.realized_metadata(&first.metadata))?], 0),
         Action::Settle => (vec![checked(state.closure_metadata(&first.metadata))?], 0),
         Action::Redeem => {
@@ -288,6 +319,21 @@ pub(crate) fn continuation_witness(
     } else {
         None
     };
+    let native_root = FieldBytes::new(native_root).map_err(|_| WalletError::History)?;
+    if action == Action::RequestTarget {
+        return checked(Witness::target_request(
+            state.binding(),
+            state.checkpoint(),
+            checked(state.root())?,
+            &inputs,
+            memberships,
+            secret.field(),
+            outputs.into_iter().next().ok_or(WalletError::Request)?,
+            units.ok_or(WalletError::Request)?,
+            context,
+            native_root,
+        ));
+    }
     checked(Witness::continuation(
         state.binding(),
         state.checkpoint(),
@@ -299,7 +345,7 @@ pub(crate) fn continuation_witness(
         action,
         payout,
         context,
-        FieldBytes::new(native_root).map_err(|_| WalletError::History)?,
+        native_root,
     ))
 }
 
@@ -762,6 +808,10 @@ impl CurrentWallet {
                 let (ids, action) = match &command {
                     Command::Split { claim, .. } => (vec![id(claim)?], Action::Split),
                     Command::Request { claim, .. } => (vec![id(claim)?], Action::RequestExit),
+                    Command::WithdrawAboveTarget { claim, .. } => {
+                        (vec![id(claim)?], Action::RequestTarget)
+                    }
+                    Command::RealizeTarget { claim } => (vec![id(claim)?], Action::RealizeTarget),
                     Command::Realize { claim } => (vec![id(claim)?], Action::RealizeExit),
                     Command::Close { claim } => (vec![id(claim)?], Action::Settle),
                     Command::Redeem { claim } => (vec![id(claim)?], Action::Redeem),
@@ -778,6 +828,7 @@ impl CurrentWallet {
                 }
                 let units = match command {
                     Command::Split { units, .. } | Command::Request { units, .. } => Some(units),
+                    Command::WithdrawAboveTarget { target_atoms, .. } => Some(target_atoms),
                     _ => None,
                 };
                 continuation_witness(

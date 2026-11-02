@@ -290,13 +290,15 @@ fn staged(s: &mut State) -> Id {
     let id = [81; 32];
     let units = Units::new(m.units.get() / 2 + 1).unwrap();
     let pending = s.requested_metadata(&m, units, id).unwrap().pop().unwrap();
-    // Synthetic scheduler seam includes the output and first-block timestamp
-    // that the genuine common evaluator creates (covered separately).
+    // COMPONENT DATA: retain both the distinct synthetic SHARE source and
+    // Reserved append, matching the genuine common evaluator's count invariant.
+    s.commitments.push(scalar(200));
     s.commitments.push(scalar(201));
     s.spent.insert(id);
     s.requests.insert(
         id,
         scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
             statement: [82; 32],
             pending,
             requested_height: s.height.max(s.config.initial_height),
@@ -1320,11 +1322,13 @@ fn s05_p1_authenticated_rate_provenance_epoch_exit_and_codec() {
             .unwrap()
             .pop()
             .unwrap();
+        s.commitments.push(scalar(200)); // DATA: distinct SHARE source append.
         s.commitments.push(scalar(202));
         s.spent.insert(id);
         s.requests.insert(
             id,
             scheduler::Request {
+                mode: scheduler::RequestMode::Fixed,
                 statement: [82; 32],
                 pending,
                 requested_height: 1,
@@ -1779,11 +1783,13 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
             .unwrap()
             .pop()
             .unwrap();
+        state.commitments.push(scalar(208)); // DATA: distinct SHARE source append.
         state.commitments.push(scalar(209));
         state.spent.insert(id);
         state.requests.insert(
             id,
             scheduler::Request {
+                mode: scheduler::RequestMode::Fixed,
                 statement: [92; 32],
                 pending,
                 requested_height: 2,
@@ -1822,7 +1828,9 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
     {
         assert_eq!(s.diagnostics_for(id).unwrap().funded_rewards, 0);
     }
-    assert!(codec::capacity_bytes(32, 32).unwrap() <= MAX_STATE_BYTES);
+    let lifetime_bound = codec::capacity_bytes(32, 32).unwrap();
+    assert_eq!(lifetime_bound, 16_288_024);
+    assert!(lifetime_bound <= MAX_STATE_BYTES);
     assert!(codec::capacity_bytes(0, 0).is_err());
     let id = s.pool_ids()[1];
     for field in [0, 1] {
@@ -1867,11 +1875,13 @@ fn emitted_backing_with_late_exit_role(late_role: Role) {
         .unwrap()
         .pop()
         .unwrap();
+    s.commitments.push(scalar(206)); // DATA: distinct SHARE source append.
     s.commitments.push(scalar(207));
     s.spent.insert(request);
     s.requests.insert(
         request,
         scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
             statement: [212; 32],
             pending,
             requested_height: 1,
@@ -1909,11 +1919,13 @@ fn emitted_backing_with_late_exit_role(late_role: Role) {
         .unwrap()
         .pop()
         .unwrap();
+    s.commitments.push(scalar(205)); // DATA: distinct SHARE source append.
     s.commitments.push(scalar(208));
     s.spent.insert(late);
     s.requests.insert(
         late,
         scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
             statement: [214; 32],
             pending,
             requested_height: 241,
@@ -2479,11 +2491,13 @@ fn s06_p5_commission_history_refusals_and_role_pending_bounds() {
         .unwrap()
         .pop()
         .unwrap();
+    s.commitments.push(scalar(209)); // DATA: original genesis SHARE source append.
     s.commitments.push(scalar(210));
     s.spent.insert([91; 32]);
     s.requests.insert(
         [91; 32],
         scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
             statement: [92; 32],
             pending,
             requested_height: 2,
@@ -2511,6 +2525,7 @@ fn s06_p5_commission_history_refusals_and_role_pending_bounds() {
     s.requests.insert(
         [93; 32],
         scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
             statement: [94; 32],
             pending,
             requested_height: 2,
@@ -2562,11 +2577,13 @@ fn s06_p5_operator_inactive_finality_and_mixed_role_reservations() {
         let id = [101 + i as u8; 32];
         let units = Units::new(m.units.get() / 2).unwrap();
         let pending = s.requested_metadata(&m, units, id).unwrap().pop().unwrap();
+        s.commitments.push(scalar(221 + i as u8)); // DATA: distinct SHARE source append.
         s.commitments.push(scalar(211 + i as u8));
         s.spent.insert(id);
         s.requests.insert(
             id,
             scheduler::Request {
+                mode: scheduler::RequestMode::Fixed,
                 statement: [103 + i as u8; 32],
                 pending,
                 requested_height: 2,
@@ -2599,3 +2616,6 @@ fn s06_p5_operator_inactive_finality_and_mixed_role_reservations() {
         bytes
     );
 }
+
+#[path = "target_tests.rs"]
+mod target_tests;

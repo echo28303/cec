@@ -59,7 +59,13 @@ impl ExitResult {
     }
 }
 #[derive(Clone, PartialEq, Eq)]
+pub(super) enum RequestMode {
+    Fixed,
+    Target(TargetSelection),
+}
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Request {
+    pub mode: RequestMode,
     pub statement: Id,
     pub pending: Metadata,
     pub requested_height: u64,
@@ -281,6 +287,24 @@ impl State {
             reward_atoms: 0,
             fee_atoms: 0,
         });
+        // Reuse the same beginning-of-block arithmetic for a hypothetical E,
+        // without timestamps, accepted result bytes, or durable authority.
+        if let Some(scheduled) = next.schedules.remove(&height) {
+            for id in scheduled.requests {
+                let r = next.requests.get(&id).ok_or(Reject::State)?.clone();
+                if r.result.is_some() || r.effective_height != Some(height) {
+                    return Err(Reject::State);
+                }
+                let p = next.account_mut(r.pending.pool)?;
+                let (pool, assets) = p.pool.exit(r.pending.units)?;
+                p.pool = pool;
+                p.debit_role(r.pending.role, r.pending.units)?;
+                p.held = p.held.checked_add(assets)?;
+            }
+            next.current = scheduled.powers.clone();
+            next.history.insert(height, scheduled.powers);
+            next.in_progress.as_mut().ok_or(Reject::State)?.effective = next.current.clone();
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -411,7 +435,8 @@ impl State {
             .requests
             .iter()
             .filter(|(_, r)| {
-                r.result.is_none()
+                r.pending.units != Units::ZERO
+                    && r.result.is_none()
                     && r.effective_height.is_none()
                     && !next.current.iter().any(|p| p.pool == r.pending.pool)
                     && !next
@@ -485,7 +510,11 @@ impl State {
             let ids = next
                 .requests
                 .iter()
-                .filter(|(_, r)| r.result.is_none() && r.effective_height.is_none())
+                .filter(|(_, r)| {
+                    r.pending.units != Units::ZERO
+                        && r.result.is_none()
+                        && r.effective_height.is_none()
+                })
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
             let mut projected = next.pools.clone();

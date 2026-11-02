@@ -1016,6 +1016,7 @@ mod dpos_wire_tests {
             effective_height: 1,
             maturity_seconds: 0,
             reservation: [0; 32],
+            target_lineage: [0; 32],
             exposures: vec![
                 Exposure::new([10; 32], Units::new(12).unwrap()),
                 Exposure::new([11; 32], Units::new(18).unwrap()),
@@ -1033,6 +1034,7 @@ mod dpos_wire_tests {
             checkpoint: [7; 32],
             action: Action::RequestExit,
             reserve_selection: None,
+            target_atoms: None,
             entitlement: [0; 32],
             commission_selection: None,
             genesis_owner: field(0),

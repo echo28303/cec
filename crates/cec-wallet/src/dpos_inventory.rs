@@ -75,6 +75,7 @@ fn share_lifecycle(s: &Statement) -> bool {
     let role = first.role;
     s.commission_selection.is_none()
         && s.reserve_selection.is_none()
+        && (s.action == Action::RequestTarget) == s.target_atoms.is_some()
         && matches!(role, Role::Delegation | Role::SelfBond)
         && s.outputs.iter().all(|(_, m)| m.role == role)
         && s.inputs.iter().all(|m| m.role == role)
@@ -100,6 +101,25 @@ fn share_lifecycle(s: &Statement) -> bool {
                     && s.outputs
                         .last()
                         .is_some_and(|(_, m)| m.class == Class::Reserved)
+            }
+            Action::RequestTarget => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::Active
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::TargetReserved
+            }
+            Action::RealizeTarget => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::TargetReserved
+                    && matches!(s.outputs.len(), 1 | 2)
+                    && s.outputs
+                        .iter()
+                        .all(|(_, m)| matches!(m.class, Class::Active | Class::Exit))
+                    && (s.outputs.len() == 1
+                        || (s.outputs[0].1.class == Class::Active
+                            && s.outputs[1].1.class == Class::Exit))
             }
             Action::RealizeExit => {
                 s.inputs.len() == 1
@@ -147,6 +167,7 @@ fn statement_pool(s: &Statement) -> Result<Id> {
 fn common(s: &Statement, state: &State, d: &NetworkDescriptor, domain: Domain) -> Result<Id> {
     let pool = statement_pool(s)?;
     if !domain.allows(s)
+        || (s.action == Action::RequestTarget) != s.target_atoms.is_some()
         || s.binding != state.binding()
         || s.profile != Artifacts::profile()
         || s.nam_context != d.nam_context().identity()
@@ -217,6 +238,17 @@ fn request_outputs(s: &Statement) -> Result<()> {
     }
     Ok(())
 }
+/// Retain the whole-source ownership lock without treating its U as the
+/// selected economic withdrawal x or consulting a changing preview quote.
+fn target_request_outputs(s: &Statement) -> Result<()> {
+    let mut expected = s.inputs.first().ok_or(WalletError::History)?.clone();
+    expected.class = Class::TargetReserved;
+    expected.reservation = s.nullifiers.first().ok_or(WalletError::History)?.bytes();
+    if s.target_atoms.is_none() || s.outputs.len() != 1 || s.outputs[0].1 != expected {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
 /// Retention owns the immutable proposed representation, not current readiness.
 /// A prepared Settle remains locked and archivable if new evidence later blocks
 /// inclusion. Accepted history separately checks the inclusion-time authority.
@@ -246,6 +278,7 @@ fn redemption_output(s: &Statement) -> Result<()> {
     expected.units = carry;
     expected.maturity_seconds = 0;
     expected.reservation = [0; 32];
+    expected.target_lineage = [0; 32];
     expected.exposures.clear();
     if s.outputs[0].1 != expected
         || s.payout_atoms != atoms
@@ -273,7 +306,7 @@ fn merge_output(s: &Statement, state: &State) -> Result<()> {
 /// Validate the public effect against the accountant, including foreign owners.
 /// The view already owns proof/finality authentication; private candidate proof
 /// verification below owns the retained witness-to-public-statement boundary.
-fn included(s: &Statement, state: &State, pool: Id, height: u64) -> Result<()> {
+fn included(s: &Statement, state: &State, pool: Id, height: u64, index: u32) -> Result<()> {
     match s.action {
         Action::Adopt if share_lifecycle(s) => {
             if !state.source_consumed(s.entitlement) {
@@ -350,6 +383,35 @@ fn included(s: &Statement, state: &State, pool: Id, height: u64) -> Result<()> {
                 {
                     return Err(WalletError::History);
                 }
+            }
+        }
+        Action::RequestTarget => {
+            target_request_outputs(s)?;
+            let request = s.nullifiers[0].bytes();
+            let selected = state
+                .historical_target_selection(request)
+                .map_err(|_| WalletError::History)?;
+            if selected.height != height
+                || selected.operation_index != index
+                || selected.source != request
+                || selected.original != s.inputs[0]
+                || Some(selected.target_atoms) != s.target_atoms
+                || selected.original_units != s.inputs[0].units
+                || state.target_request_statement(request)
+                    != Some(cec_nam::digest(
+                        b"CEC/DPoS/owner-request/v1",
+                        &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                    ))
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RealizeTarget => {
+            let expected = state
+                .historical_realized_target_metadata(&s.inputs[0], height)
+                .map_err(|_| WalletError::History)?;
+            if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+                return Err(WalletError::History);
             }
         }
         Action::RealizeExit => {
@@ -438,6 +500,15 @@ fn pending(s: &Statement, state: &State, pool: Id) -> Result<()> {
         }
         Action::Split => split_outputs(s)?,
         Action::RequestExit => request_outputs(s)?,
+        Action::RequestTarget => target_request_outputs(s)?,
+        Action::RealizeTarget => {
+            let expected = state
+                .realized_target_metadata(&s.inputs[0])
+                .map_err(|_| WalletError::History)?;
+            if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+                return Err(WalletError::History);
+            }
+        }
         Action::RealizeExit => {
             let r = state
                 .result(s.inputs[0].reservation)
@@ -463,6 +534,7 @@ fn opening_summary(
     s: &Statement,
     output: usize,
     secret: cec_nam::note::FieldBytes,
+    state: &State,
 ) -> Result<serde_json::Value> {
     let (cm, metadata) = s.outputs.get(output).ok_or(WalletError::Artifact)?;
     let nf = opening
@@ -481,17 +553,61 @@ fn opening_summary(
     let source = crate::wallet_store::dpos_owner_store::financial_source(s)?
         .or_else(|| s.nullifiers.first().map(|nf| nf.bytes()))
         .ok_or(WalletError::History)?;
-    Ok(serde_json::json!({
+    let mut row = serde_json::json!({
         "claim":hex::encode(cm.bytes()),"opening_sha256":hex::encode(Sha256::digest(opening.encode().map_err(|_| WalletError::Artifact)?)),
         "owner_nullifier_sha256":hex::encode(Sha256::digest(nf.bytes())),"owner":hex::encode(opening.owner().bytes()),
         "pool":hex::encode(metadata.pool),"units":metadata.units.get(),"class":metadata.class as u8,
         "role":metadata.role as u8,"maturity_seconds":metadata.maturity_seconds,
-        "dimension":if matches!(metadata.class, Class::Active | Class::Reserved) {"SHARE_UNITS"} else {"ASSET_QUANTA"},
+        "dimension":if metadata.class == Class::TargetReserved {"MIXED_COMPONENTS"} else if matches!(metadata.class, Class::Active | Class::Reserved) {"SHARE_UNITS"} else {"ASSET_QUANTA"},
         "origin_height":metadata.effective_height,"source":hex::encode(source),"origin":hex::encode(opening.origin()),
         "metadata_sha256":hex::encode(Sha256::digest(metadata.encode().map_err(|_| WalletError::Artifact)?)),
         "predecessor":s.commission_selection.map(|v|v.predecessor),"through_height":s.commission_selection.map(|v|v.through_height),
         "consumed_claim_nullifiers":s.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>()
-    }))
+    });
+    if metadata.class == Class::TargetReserved {
+        let request = metadata.reservation;
+        let selected = state
+            .target_selection(request)
+            .ok_or(WalletError::History)?;
+        let pool = state
+            .pool_for(metadata.pool)
+            .map_err(|_| WalletError::History)?;
+        let current = !state.claim_spent(nf.bytes());
+        let value = |units: Units| -> Result<Units> {
+            if !current || units == Units::ZERO {
+                Ok(Units::ZERO)
+            } else {
+                pool.exit(units)
+                    .map(|(_, q)| q)
+                    .map_err(|_| WalletError::History)
+            }
+        };
+        let retained = value(selected.retained_units)?;
+        let result = state.result(request);
+        let exited = result.map(|r| r.metadata.units).unwrap_or(Units::ZERO);
+        let pending = if result.is_none() {
+            selected.withdrawn_units
+        } else {
+            Units::ZERO
+        };
+        let pending_value = value(pending)?;
+        let total = if current {
+            retained
+                .checked_add(exited)
+                .and_then(|q| q.checked_add(pending_value))
+                .map_err(|_| WalletError::History)?
+        } else {
+            Units::ZERO
+        };
+        row["original_locked_share_units"] = selected.original_units.get().into();
+        row["retained_share_units"] = selected.retained_units.get().into();
+        row["retained_value_asset_quanta"] = retained.get().into();
+        row["pending_exit_share_units"] = pending.get().into();
+        row["exited_asset_quanta"] = exited.get().into();
+        row["current_value_asset_quanta"] = total.get().into();
+        row["target_atoms"] = selected.target_atoms.into();
+    }
+    Ok(row)
 }
 
 pub(crate) fn audit_commission_inventory(
@@ -635,7 +751,7 @@ pub(crate) fn audit_commission_inventory(
         {
             return Err(WalletError::History);
         }
-        included(&s, &state, pool, row.height)?;
+        included(&s, &state, pool, row.height, row.index)?;
         if matches!(s.action, Action::Redeem | Action::Merge) {
             let paid = paid_quanta.entry(pool).or_insert(Units::ZERO);
             *paid = paid
@@ -647,7 +763,7 @@ pub(crate) fn audit_commission_inventory(
                 return Err(WalletError::History);
             }
         }
-        if s.action == Action::RequestExit {
+        if matches!(s.action, Action::RequestExit | Action::RequestTarget) {
             let request = s.nullifiers[0].bytes();
             if public_requests.insert(request, s.clone()).is_some() {
                 return Err(WalletError::History);
@@ -683,7 +799,7 @@ pub(crate) fn audit_commission_inventory(
     // A realization represents an existing effective request. It contributes no
     // additional held assets and must preserve that request's exact Reserved input.
     for (s, at) in public.values() {
-        if s.action == Action::RealizeExit
+        if matches!(s.action, Action::RealizeExit | Action::RealizeTarget)
             && public_requests
                 .get(&s.inputs[0].reservation)
                 .is_none_or(|request| {
@@ -699,9 +815,9 @@ pub(crate) fn audit_commission_inventory(
         // before this historical Settle. Read its actual public predecessor.
         if s.action == Action::Settle
             && !public.values().any(|(prior, prior_at)| {
-                prior.action == Action::RealizeExit
+                matches!(prior.action, Action::RealizeExit | Action::RealizeTarget)
                     && prior_at < at
-                    && prior.outputs[0].1 == s.inputs[0]
+                    && prior.outputs.iter().any(|(_, m)| *m == s.inputs[0])
             })
         {
             return Err(WalletError::History);
@@ -829,7 +945,7 @@ pub(crate) fn audit_commission_inventory(
         {
             return Err(WalletError::History);
         }
-        included(s, &state, pool, at.0)?;
+        included(s, &state, pool, at.0, at.1)?;
         if status.confirmed.is_some()
             && let Some((note, association)) = crate::dpos_owner::confirmed_payout_note(
                 view,
@@ -902,7 +1018,44 @@ pub(crate) fn audit_commission_inventory(
                     "liability_deadline":result.map(|r|r.liability_deadline)
                 }));
             }
-            Action::RealizeExit => (),
+            Action::RequestTarget => {
+                let request = s.nullifiers[0].bytes();
+                let selected = state
+                    .target_selection(request)
+                    .ok_or(WalletError::History)?;
+                let reserved = witness
+                    .output_claims()
+                    .first()
+                    .ok_or(WalletError::Artifact)?;
+                let nf = reserved
+                    .nullifier(s.binding, s.profile, secret.field())
+                    .map_err(|_| WalletError::Crypto)?
+                    .bytes();
+                let result = state.result(request);
+                summary.results.push(serde_json::json!({
+                    "kind":if selected.original.role == Role::SelfBond {"SELF_BOND_TARGET"} else {"DELEGATION_TARGET"},
+                    "request":hex::encode(request),"pool":hex::encode(pool),
+                    "source":hex::encode(selected.source),"target_atoms":selected.target_atoms,
+                    "requested_height":selected.height,"requested_index":selected.operation_index,
+                    "selection_backing_asset_quanta":selected.quote_backing.get(),
+                    "selection_supply_share_units":selected.quote_supply.get(),
+                    "original_units":selected.original_units.get(),
+                    "retained_share_units":selected.retained_units.get(),
+                    "withdrawn_share_units":selected.withdrawn_units.get(),
+                    "status":if state.claim_spent(nf) {"REALIZED"} else if selected.withdrawn_units == Units::ZERO {"NO_EXCESS_PENDING_RETURN"} else if result.is_some() {"EFFECTIVE_PENDING_REALIZATION"} else {"PENDING_EFFECTIVE"},
+                    "identity":result.map(|r|r.identity().map(hex::encode)).transpose().map_err(|_| WalletError::History)?,
+                    "amount_asset_quanta":result.map(|r|r.metadata.units.get()),
+                    "effective_height":result.map(|r|r.effective_height),
+                    "effective_seconds":result.map(|r|r.effective_seconds),
+                    "effective_nanos":result.map(|r|r.effective_nanos),
+                    "effective_block":result.map(|r|hex::encode(r.block)),
+                    "effective_backing_asset_quanta":result.map(|r|r.quote_backing.get()),
+                    "effective_supply_share_units":result.map(|r|r.quote_supply.get()),
+                    "maturity_seconds":result.map(|r|r.metadata.maturity_seconds),
+                    "liability_deadline":result.map(|r|r.liability_deadline)
+                }));
+            }
+            Action::RealizeExit | Action::RealizeTarget => (),
             Action::Settle => {
                 summary.results.push(serde_json::json!({
                     "kind":if s.inputs[0].role == Role::SelfBond {"SELF_BOND_SETTLEMENT"} else {"DELEGATION_SETTLEMENT"}, "transaction":hex::encode(c.id),
@@ -932,7 +1085,7 @@ pub(crate) fn audit_commission_inventory(
             _ => return Err(WalletError::History),
         }
         for (output, opening) in witness.output_claims().iter().enumerate() {
-            let mut row = opening_summary(opening, s, output, secret)?;
+            let mut row = opening_summary(opening, s, output, secret, &state)?;
             if status.confirmed.is_some() {
                 let private = store.dpos_claim(&s.outputs[output].0.bytes())?;
                 if private.plan != plan.id
@@ -1590,6 +1743,7 @@ mod tests {
             effective_height: 1,
             maturity_seconds: 0,
             reservation: [0; 32],
+            target_lineage: [0; 32],
             exposures: vec![],
         };
         let mut request = Witness::adoption(
@@ -1624,6 +1778,42 @@ mod tests {
         request_outputs(&operator_request).unwrap();
         operator_request.outputs[0].1.role = Role::Delegation;
         assert!(!Domain::MixedCore.allows(&operator_request));
+        let mut target = request.clone();
+        target.action = Action::RequestTarget;
+        target.target_atoms = Some(5);
+        target.outputs[0].1.class = Class::TargetReserved;
+        assert!(Domain::MixedCore.allows(&target));
+        assert!(!Domain::Shares.allows(&target));
+        assert!(!Domain::Reserve.allows(&target));
+        target_request_outputs(&target).unwrap();
+        let mut changed_lock = target.clone();
+        changed_lock.outputs[0].1.units = Units::new(16).unwrap();
+        assert!(target_request_outputs(&changed_lock).is_err());
+        let mut missing_target = target.clone();
+        missing_target.target_atoms = None;
+        assert!(!Domain::MixedCore.allows(&missing_target));
+        let mut realize = target.clone();
+        realize.action = Action::RealizeTarget;
+        realize.target_atoms = None;
+        realize.inputs = vec![target.outputs[0].1.clone()];
+        realize.outputs = vec![(field(9), request.inputs[0].clone())];
+        assert!(Domain::MixedCore.allows(&realize));
+        assert!(!Domain::Shares.allows(&realize));
+        assert!(!Domain::Reserve.allows(&realize));
+        realize.target_atoms = Some(5);
+        assert!(!Domain::MixedCore.allows(&realize));
+        // A later exit of the retained branch keeps target provenance until
+        // redemption. Mature carry ends that lineage, as in the accountant.
+        let mut redemption = request.clone();
+        redemption.inputs[0].class = Class::Resolved;
+        redemption.inputs[0].target_lineage = [42; 32];
+        redemption.inputs[0].units = Units::new(17).unwrap();
+        redemption.outputs[0].1 = redemption.inputs[0].clone();
+        redemption.outputs[0].1.class = Class::Mature;
+        redemption.outputs[0].1.target_lineage = [0; 32];
+        redemption_output(&redemption).unwrap();
+        redemption.outputs[0].1.target_lineage = [42; 32];
+        assert!(redemption_output(&redemption).is_err());
         let mut duplicate = request.clone();
         duplicate.outputs.push((field(9), reserved));
         assert!(request_outputs(&duplicate).is_err());
@@ -1678,6 +1868,7 @@ mod tests {
             effective_height: 1,
             maturity_seconds: 0,
             reservation: [0; 32],
+            target_lineage: [0; 32],
             exposures: vec![],
         };
         let adoption = Witness::adoption(

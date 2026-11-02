@@ -921,6 +921,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                 || claim.statement().reserve_selection.is_some()
                                 || claim.statement().action
                                     == cec_nam::dpos::Action::RealizeReserve
+                                || matches!(
+                                    claim.statement().action,
+                                    cec_nam::dpos::Action::RequestTarget
+                                        | cec_nam::dpos::Action::RealizeTarget
+                                )
                                 || (!self.descriptor.network_admission_allowed()
                                     && self.descriptor.staking_config().is_some_and(|c| {
                                         c.local_profile == crate::staking::reserve_core_profile()
@@ -942,7 +947,12 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                 .begin_commission_proposal(height)
                                 .map_err(LedgerError::Staking)?;
                         }
-                        staking.apply_checked(claim).map_err(LedgerError::Staking)?;
+                        staking
+                            .apply_checked_at_operation(
+                                claim,
+                                i.try_into().map_err(|_| LedgerError::Arithmetic)?,
+                            )
+                            .map_err(LedgerError::Staking)?;
                     }
                 }
 

@@ -367,9 +367,77 @@ S06-P5 report records actual amounts, proof counts and the precise removal scope
 
 ## Remaining boundary
 
-S06 remaining groups are target-at-processing semantics, unconverted operator
+S06 remaining groups are broader target inventory where needed, unconverted operator
 Reserve/whole-pool lifecycle where needed, direct redelegation, and separately
 authorized native/financial-membership/protection joins. S07 separately owns positive-evidence
 assessment/slashing/holds and native clock/halt security. No automatic successor,
 new deposit/cohort, live cash-out, mixed live recovery, native/PNDR qualification,
 public activation, release or real-fund use follows from the component result.
+
+## Finalized-request Withdraw Above Target (S06-P6 / S06-T01)
+
+The owner approved S06-T01 for maintained-core/guarded-archive DEVELOPMENT.
+`RequestTarget` consumes one explicitly selected Active claim and authorizes an
+exact whole-native-atom target T. It is a one-time per-claim instruction. Neither
+a wallet-wide balance nor a balance at effectiveness, redemption or a later time
+is promised. Existing live profiles refuse both target actions.
+
+At the request's actual finalized operation position, after beginning-of-block
+transitions/evidence and earlier ordered operations but before current rewards,
+the common accountant selects from current bonded backing B, supply S and owned
+units U. For T=0 it withdraws U. For T>0 with no excess it retains U. Otherwise it
+retains `k = ceil((T*4096)*S/B)` and withdraws `x = U-k`. If rounding leaves no whole
+share to withdraw, the same no-exit ownership return applies. Supported exact
+exposure partitions and checked finite arithmetic are mandatory. The retained
+quote is at least T, with excess rounding bounded by one share's quote.
+
+The explicit statement-v4/proof-profile extension constrains target64 alongside
+the full context, owner continuity, membership and action. Different targets and
+ordinary actions share the original action-independent claim nullifier. A saved
+preview grants no result authority; reward-only drift does not require reproving.
+The finalized selection retains h/index, B/S/U/T/k/x and original source metadata;
+the existing effective exit independently retains E/time/block, conversion quote,
+assets, maturity and liabilities. Proposal folds remain nonactivatable.
+
+One `TargetReserved(U)` temporarily protects ownership. Only x is a pending
+economic withdrawal; k stays bonded, eligible and reward-bearing while its owner
+is offline. At E the existing role-aware scheduler moves only x's assets to held.
+Late `RealizeTarget` creates exact same-owner Active(k), when positive, and the
+frozen Exit, with original exposures and maturity. It does not reprice, credit
+held twice, reset history or remint commission prefixes. NO_EXCESS returns only
+Active(U), consumes its instruction once and creates no Exit, maturity or payout.
+Full exit omits a zero Active output. A zero-valued effective exit still follows
+the existing legitimate Exit lifecycle.
+
+Metadata-v2 adds an explicit optional target lineage, set on the returned Active
+branch and preserved by ordinary transforms. This public per-request provenance
+lets the writer track prepaid rights even when two owners have otherwise equal
+metadata. It introduces no stable owner identifier or public private-claim
+commitment/future nullifier. The same-owner proof and exact reducer outputs
+prevent arbitrary introduction; equal split leaves retain their multiplicity.
+Canonical old formats refuse rather than convert. Existing count/byte limits do
+not increase; unsupported large shapes refuse before reservation.
+
+Before optional admission, wallet and financial writer reserve the temporary
+return, both possible successors, the retained branch's ordinary future exit,
+Settle/Redeem and same-role carry Merge, alongside mixed Reserve obligations.
+Authenticated selections/realizations remove only nonexistent branches. Unknown
+outcomes keep locks and worst-case promises. Finite-height admission leaves room
+for effectiveness and the retained branch's later ordinary completion.
+
+Inventory values the temporary right as retained SHARE NAV plus pending/effective
+exit assets once, and audits selection and both private branches against imported
+canonical state and independently retained public pages. Retain preserves uncertain
+candidates; Complete refuses incomplete closure. All imports remain guarded.
+The representative component test continues through original-maturity
+Settle/Redeem and ordinary spending of ONLY the resulting payout note as
+recipient100 + exact owner change + fee7. Blocks, clocks, evidence and delivery
+remain COMPONENT DATA; genuine proofs/signatures and durable writer operations
+establish component behavior only. Existing S04-R01/P01, S05-R01/H01 DEVELOPMENT,
+C01, primary-four membership and no-observed-evidence restrictions remain.
+
+Simplification: this extends the existing owner/claim/request/scheduler, encrypted
+archive and ordinary spend implementations. There is no target balance ledger,
+second scheduler, watcher or recurring withdrawal service. Remaining groups are
+broader target inventory as needed, unconverted Reserve/whole-pool lifecycle,
+direct redelegation and separately authorized native/membership/protection joins.

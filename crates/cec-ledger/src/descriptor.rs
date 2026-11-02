@@ -462,6 +462,13 @@ impl NetworkDescriptor {
             }
             let claim =
                 cec_nam::dpos::Statement::decode(statement).map_err(LedgerError::Staking)?;
+            if matches!(
+                claim.action,
+                cec_nam::dpos::Action::RequestTarget | cec_nam::dpos::Action::RealizeTarget
+            ) && !self.staking.is_some_and(|c| c.operator_share_exits())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
             // Operator withdrawal is a closed component action set. Existing
             // live profiles keep their original admission even when they share
             // the maintained economic reducer and private claim relation.
@@ -485,6 +492,8 @@ impl NetworkDescriptor {
                     || matches!(
                         claim.action,
                         cec_nam::dpos::Action::RequestExit
+                            | cec_nam::dpos::Action::RequestTarget
+                            | cec_nam::dpos::Action::RealizeTarget
                             | cec_nam::dpos::Action::RealizeExit
                             | cec_nam::dpos::Action::Settle
                             | cec_nam::dpos::Action::Redeem

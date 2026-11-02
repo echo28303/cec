@@ -57,7 +57,8 @@ fn statement_shape(s: &Statement) -> Result<(usize, usize)> {
             | Action::RequestExit,
             (1, 1 | 2),
         ) => Ok(shape),
-        (Action::RealizeExit, (1, 1)) => Ok(shape),
+        (Action::RealizeExit | Action::RequestTarget, (1, 1))
+        | (Action::RealizeTarget, (1, 1 | 2)) => Ok(shape),
         _ => Err(Reject::Encoding),
     }
 }
@@ -164,14 +165,16 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
         } else {
             18 + 3 * INPUTS + 3 * OUTPUTS
         };
-        if self.public.len() != expected
+        // The final target instance extends every compiled shape, preserving
+        // the existing indices for metadata, anchors, payout and Reserve data.
+        if self.public.len() != expected + 1
             || self.witness.inputs.len() != INPUTS
             || self.witness.memberships.len() != INPUTS
             || self.witness.outputs.len() != OUTPUTS
         {
             return Err(Error::Synthesis);
         }
-        let mut public = Vec::with_capacity(expected);
+        let mut public = Vec::with_capacity(expected + 1);
         for (i, v) in self.public.iter().enumerate() {
             let cell = self.load(&c, &mut l, *v)?;
             let limb = (i >= expected - 7 && i < expected - 5)
@@ -186,7 +189,11 @@ impl<const INPUTS: usize, const OUTPUTS: usize> Circuit<Fp> for Relation<INPUTS,
                 c.range(&mut l, &cell, 128)?;
             } else if i == 6 {
                 c.range(&mut l, &cell, 4)?;
-            } else if i == 7 || (i >= expected - 5 && i < expected - 3) || i == expected - 1 {
+            } else if i == 7
+                || (i >= expected - 5 && i < expected - 3)
+                || i == expected - 1
+                || i == expected
+            {
                 c.range(&mut l, &cell, 64)?;
             }
             l.constrain_instance(cell.cell(), c.instance, i)?;
@@ -369,7 +376,7 @@ pub struct Artifacts {
 impl Artifacts {
     pub fn profile() -> Id {
         digest(b"CEC/DPoS/maintained-private-claim/v1", &[
-            b"Q4096:metadata-v1:statement-v3:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action4:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
+            b"Q4096:metadata-v2:target-lineage256:statement-v4:target64:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action4:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
             include_bytes!("mod.rs"), include_bytes!("claim.rs"), include_bytes!("units.rs"),
             include_bytes!("proof.rs"), include_bytes!("gadget.rs"), include_bytes!("../note.rs"),
             include_bytes!("../supply.rs"), include_bytes!("../genesis_partition.rs"),
@@ -521,6 +528,7 @@ fn keygen_witness<const INPUTS: usize, const OUTPUTS: usize>(
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
+        target_lineage: [0; 32],
         exposures: vec![],
     };
     let binding = [4; 32];
@@ -578,6 +586,7 @@ fn keygen_witness<const INPUTS: usize, const OUTPUTS: usize>(
             entitlement: if INPUTS == 0 { [2; 32] } else { [0; 32] },
             commission_selection: None,
             reserve_selection: None,
+            target_atoms: None,
             genesis_owner: if INPUTS == 0 { owner } else { zero },
             root,
             nullifiers,

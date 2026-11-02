@@ -45,6 +45,7 @@ fn linked_exits_capacity(role: Role) {
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
+        target_lineage: [0; 32],
         exposures: vec![],
     };
     let adoption = |source| {
@@ -446,6 +447,7 @@ fn mixed_role_exits_reserve_each_chain_without_cross_role_merge_promise() {
                 effective_height: 1,
                 maturity_seconds: 0,
                 reservation: [0; 32],
+                target_lineage: [0; 32],
                 exposures: vec![],
             },
             context.config,

@@ -306,6 +306,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
+        target_lineage: [0; 32],
         exposures: vec![],
     };
     let adoption = |source| {
@@ -627,6 +628,9 @@ mod merge_capacity_tests;
 
 #[path = "dpos_settle_tests.rs"]
 mod settlement_tests;
+
+#[path = "dpos_target_tests.rs"]
+mod target_tests;
 
 fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
     if fixture::stage_child() {

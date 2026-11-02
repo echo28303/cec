@@ -32,8 +32,13 @@ pub enum Class {
     Reserved = 7,
     /// Owned commission asset quanta, still bonded; no exit/clearance is selected.
     BondedReserve = 8,
+    /// Temporarily locked full source units for a finalized target selection.
+    TargetReserved = 9,
 }
 impl Class {
+    pub fn is_reserved(self) -> bool {
+        matches!(self, Self::Reserved | Self::TargetReserved)
+    }
     pub fn is_shares(self) -> bool {
         matches!(self, Self::Pending | Self::Committed | Self::Active)
     }
@@ -57,8 +62,8 @@ impl Exposure {
         }
     }
 }
-/// Share and Reserved classes use ownership units. Reserved units are bound to
-/// one accepted request. Exit uses asset quanta. Mature contains only the same
+/// Share and both Reserved classes use ownership units. Reserved units are bound
+/// to one accepted request; TargetReserved retains the entire source ownership. Exit uses asset quanta. Mature contains only the same
 /// owner's freely mergeable carry strictly below one native atom.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Metadata {
@@ -69,6 +74,8 @@ pub struct Metadata {
     pub effective_height: u64,
     pub maturity_seconds: u128,
     pub reservation: Id,
+    /// Authenticated target remainder provenance; zero for ordinary claims.
+    pub target_lineage: Id,
     pub exposures: Vec<Exposure>,
 }
 impl Metadata {
@@ -76,9 +83,9 @@ impl Metadata {
         if self.pool == [0; 32]
             || self.effective_height == 0
             || self.exposures.len() > MAX_HISTORIES
-            || ((self.class.is_shares() || self.class == Class::Reserved)
+            || ((self.class.is_shares() || self.class.is_reserved())
                 && (self.units == Units::ZERO || self.maturity_seconds != 0))
-            || ((self.class == Class::Reserved) != (self.reservation != [0; 32]))
+            || (self.class.is_reserved() != (self.reservation != [0; 32]))
             || (matches!(self.class, Class::Exit | Class::Resolved) && self.maturity_seconds == 0)
             || (self.class == Class::Mature
                 && (self.units.get() >= Q
@@ -88,7 +95,8 @@ impl Metadata {
         {
             return Err(Reject::Bounds);
         }
-        let mut b = b"DPCM\x01\x00".to_vec();
+        let mut b = b"DPCM\x02\x00".to_vec();
+        b[5] = u8::from(self.target_lineage != [0; 32]);
         b.extend(self.pool);
         b.push(match self.role {
             Role::SelfBond => 1,
@@ -119,17 +127,20 @@ impl Metadata {
             b.extend(e.paid.encode());
             b.extend(e.debt.encode());
         }
+        if self.target_lineage != [0; 32] {
+            b.extend(self.target_lineage);
+        }
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 105 || &b[..6] != b"DPCM\x01\x00" {
+        if b.len() < 105 || &b[..5] != b"DPCM\x02" || b[5] > 1 {
             return Err(Reject::Encoding);
         }
         let count = b[104] as usize;
-        if count > MAX_HISTORIES || b.len() != 105 + 64 * count {
+        if count > MAX_HISTORIES || b.len() != 105 + 64 * count + 32 * usize::from(b[5]) {
             return Err(Reject::Encoding);
         }
-        let exposures = b[105..]
+        let exposures = b[105..105 + 64 * count]
             .chunks_exact(64)
             .map(|e| {
                 Ok(Exposure {
@@ -157,12 +168,18 @@ impl Metadata {
                 6 => Class::Resolved,
                 7 => Class::Reserved,
                 8 => Class::BondedReserve,
+                9 => Class::TargetReserved,
                 _ => return Err(Reject::Encoding),
             },
             units: Units::decode(&b[40..48])?,
             effective_height: u64::from_le_bytes(b[48..56].try_into().unwrap()),
             maturity_seconds: u128::from_le_bytes(b[56..72].try_into().unwrap()),
             reservation: b[72..104].try_into().unwrap(),
+            target_lineage: if b[5] == 1 {
+                b[105 + 64 * count..].try_into().unwrap()
+            } else {
+                [0; 32]
+            },
             exposures,
         };
         if value.encode()? != b {
@@ -183,6 +200,10 @@ impl Metadata {
     pub fn reserved_slots(&self) -> u32 {
         if self.class.is_shares() {
             (MAX_HISTORIES - self.exposures.len()) as u32 + 5
+        } else if self.class == Class::TargetReserved {
+            // Two realization appends plus the retained Active future rights
+            // and the Exit/Settle/Redeem/carry chain.
+            (MAX_HISTORIES - self.exposures.len()) as u32 + 10
         } else if self.class == Class::Reserved {
             4
         } else if self.class == Class::Exit {
@@ -248,6 +269,10 @@ pub enum Action {
     CaptureReserve = 11,
     /// Realize one immutable captured result into a nonspendable owned claim.
     RealizeReserve = 12,
+    /// Authorize this exact retained native-atom target at finalized execution.
+    RequestTarget = 13,
+    /// Realize the immutable target selection into Active and/or Exit rights.
+    RealizeTarget = 14,
 }
 impl Action {
     pub fn owner_association(self) -> bool {
@@ -303,6 +328,8 @@ pub struct Statement {
     pub entitlement: Id,
     pub commission_selection: Option<CommissionSelection>,
     pub reserve_selection: Option<ReserveSelection>,
+    /// Present exactly for RequestTarget; zero means full exit, never a default.
+    pub target_atoms: Option<u64>,
     pub genesis_owner: FieldBytes,
     pub root: FieldBytes,
     pub nullifiers: Vec<FieldBytes>,
@@ -334,6 +361,9 @@ impl Statement {
                 || self.outputs[0].1.role != Role::SelfBond
                 || self.outputs[0].1.class != Class::Active
         }) {
+            return Err(Reject::Encoding);
+        }
+        if (self.action == Action::RequestTarget) != self.target_atoms.is_some() {
             return Err(Reject::Encoding);
         }
         let reserve_output = self.outputs.len() == 1
@@ -379,6 +409,8 @@ impl Statement {
             }
             Action::Exit | Action::Redeem | Action::Settle | Action::RealizeExit => shape == (1, 1),
             Action::Merge => shape == (2, 1),
+            Action::RequestTarget => shape == (1, 1),
+            Action::RealizeTarget => matches!(shape, (1, 1) | (1, 2)),
         };
         if !valid
             || self.nullifiers.len() != shape.0
@@ -453,11 +485,14 @@ impl Statement {
         });
         fields.extend(note::asset_limbs(reserve.pool));
         fields.push(Fp::from(reserve.predecessor));
+        // A separate constrained 64-bit public instance; the action distinguishes
+        // an authorized zero target from the inactive zero on ordinary actions.
+        fields.push(Fp::from(self.target_atoms.unwrap_or(0)));
         Ok(fields)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPCS\x03\x00".to_vec();
+        let mut b = b"DPCS\x04\x00".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -506,13 +541,16 @@ impl Statement {
                 b.extend(selection.predecessor.to_le_bytes());
             }
         }
+        if let Some(target) = self.target_atoms {
+            b.extend(target.to_le_bytes());
+        }
         if b.len() > MAX_STATEMENT_BYTES {
             return Err(Reject::Bounds);
         }
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x03\x00" {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x04\x00" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {
@@ -520,6 +558,8 @@ impl Statement {
             10 => Action::AdoptCommission,
             11 => Action::CaptureReserve,
             12 => Action::RealizeReserve,
+            13 => Action::RequestTarget,
+            14 => Action::RealizeTarget,
             2 => Action::Split,
             3 => Action::AttachSelectedHistory,
             4 => Action::Exit,
@@ -565,7 +605,7 @@ impl Statement {
                     .unwrap(),
             ) as usize;
             offset += 2;
-            if len > 233 {
+            if len > 265 {
                 return Err(Reject::Bounds);
             }
             metadata.push(Metadata::decode(
@@ -646,6 +686,18 @@ impl Statement {
         } else {
             None
         };
+        let target_atoms = if action == Action::RequestTarget {
+            let value = u64::from_le_bytes(
+                b.get(offset..offset + 8)
+                    .ok_or(Reject::Encoding)?
+                    .try_into()
+                    .unwrap(),
+            );
+            offset += 8;
+            Some(value)
+        } else {
+            None
+        };
         if offset != b.len() {
             return Err(Reject::Encoding);
         }
@@ -661,6 +713,7 @@ impl Statement {
             entitlement: b[111..143].try_into().unwrap(),
             commission_selection,
             reserve_selection,
+            target_atoms,
             genesis_owner: field(143)?,
             root: field(175)?,
             nullifiers,
@@ -730,7 +783,7 @@ impl Claim {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if !(207..=335).contains(&b.len()) || &b[..6] != b"DPCC\x01\x00" {
+        if !(207..=367).contains(&b.len()) || &b[..6] != b"DPCC\x01\x00" {
             return Err(Reject::Encoding);
         }
         let field = |bytes: &[u8]| {
@@ -814,6 +867,7 @@ impl Witness {
             entitlement,
             commission_selection: None,
             reserve_selection: None,
+            target_atoms: None,
             genesis_owner: claim.owner,
             root: FieldBytes::from_field(Fp::ZERO),
             nullifiers: vec![],
@@ -877,6 +931,7 @@ impl Witness {
             entitlement: selection.source(binding),
             commission_selection: None,
             reserve_selection: Some(selection),
+            target_atoms: None,
             genesis_owner: FieldBytes::from_field(
                 note::owner(secret).map_err(|_| Reject::Authorization)?,
             ),
@@ -949,6 +1004,66 @@ impl Witness {
         nam_context: Id,
         native_root: FieldBytes,
     ) -> Result<Self> {
+        Self::continuation_with_target(
+            binding,
+            checkpoint,
+            root,
+            inputs,
+            memberships,
+            secret,
+            outputs,
+            action,
+            payout,
+            nam_context,
+            native_root,
+            None,
+        )
+    }
+    /// Authorize one exact public target while consuming the original Active claim.
+    /// Economic selection is deferred to the finalized common ledger operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn target_request(
+        binding: Id,
+        checkpoint: Id,
+        root: FieldBytes,
+        inputs: &[Claim],
+        memberships: Vec<Membership>,
+        secret: Fp,
+        output: Metadata,
+        target_atoms: u64,
+        nam_context: Id,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        Self::continuation_with_target(
+            binding,
+            checkpoint,
+            root,
+            inputs,
+            memberships,
+            secret,
+            vec![output],
+            Action::RequestTarget,
+            None,
+            nam_context,
+            native_root,
+            Some(target_atoms),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn continuation_with_target(
+        binding: Id,
+        checkpoint: Id,
+        root: FieldBytes,
+        inputs: &[Claim],
+        memberships: Vec<Membership>,
+        secret: Fp,
+        outputs: Vec<Metadata>,
+        action: Action,
+        payout: Option<note::Opening>,
+        nam_context: Id,
+        native_root: FieldBytes,
+        target_atoms: Option<u64>,
+    ) -> Result<Self> {
         if inputs.is_empty()
             || inputs.len() > 2
             || memberships.len() != inputs.len()
@@ -991,6 +1106,7 @@ impl Witness {
             entitlement: [0; 32],
             commission_selection: None,
             reserve_selection: None,
+            target_atoms,
             genesis_owner: FieldBytes::from_field(Fp::ZERO),
             root,
             nullifiers,

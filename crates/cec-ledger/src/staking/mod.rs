@@ -6,6 +6,7 @@ mod registry;
 mod reserve;
 mod rewards;
 mod scheduler;
+mod target;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,7 @@ pub use scheduler::{
     PoolAccrual as PoolFunding,
 };
 use std::collections::{BTreeMap, BTreeSet};
+pub use target::{TargetSelection, select_target_units};
 
 pub const MAX_CLAIMS: usize = 4096;
 pub const MAX_BLOCKS: usize = cec_core::pndr_s28_capacity::DposI5Local::MAX_NATIVE_HEIGHT as usize;
@@ -70,6 +72,9 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::DposP10Local::identity()
     }
     /// Source-bound component action set; native descriptors keep their old permissions.
+    pub fn target_withdrawal(self) -> bool {
+        self.operator_share_exits() && !self.native_financial()
+    }
     pub fn operator_share_exits(self) -> bool {
         self.local_profile == commission_core_profile()
             || self.local_profile == financial_handover_core_profile()
@@ -329,11 +334,17 @@ impl State {
     pub fn pool_for(&self, id: Id) -> Result<Pool> {
         Ok(self.account(id)?.pool)
     }
+    fn economically_pending(&self, r: &scheduler::Request) -> bool {
+        r.result.is_none()
+            && !(self.in_progress.is_some() && r.effective_height.is_some_and(|h| h <= self.height))
+    }
     fn effective_operator_exits(&self, id: Id) -> Result<Units> {
         self.requests
             .values()
             .filter(|r| {
-                r.pending.pool == id && r.pending.role == Role::SelfBond && r.result.is_some()
+                r.pending.pool == id
+                    && r.pending.role == Role::SelfBond
+                    && !self.economically_pending(r)
             })
             .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.pending.units))
     }
@@ -394,6 +405,7 @@ impl State {
             effective_height: self.config.initial_height,
             maturity_seconds: 0,
             reservation: [0; 32],
+            target_lineage: [0; 32],
             exposures: vec![cec_nam::dpos::Exposure::new(
                 self.account(e.pool)?.cohort,
                 Units::from_atoms(e.amount)?,
@@ -565,7 +577,9 @@ impl State {
                     .requests
                     .values()
                     .filter(|r| {
-                        r.result.is_none() && r.pending.pool == *id && r.pending.role == role
+                        self.economically_pending(r)
+                            && r.pending.pool == *id
+                            && r.pending.role == role
                     })
                     .try_fold(Units::ZERO, |u, r| u.checked_add(r.pending.units))?;
                 if reserved > p.role_units(role) {

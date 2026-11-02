@@ -1,12 +1,21 @@
 use super::*;
-use scheduler::{BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, Scheduled};
-const MAGIC: &[u8; 8] = b"CECSTK\x05\x00";
+use scheduler::{
+    BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
+};
+const MAGIC: &[u8; 8] = b"CECSTK\x06\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
-/// Conservative complete-lifetime envelope for this fixed, one-cohort domain.
-/// Requests and credits each append a claim, so their combined count is bounded
-/// by the shared claim tree. Capture records, including EMPTY, each debit one
-/// additional shared history slot; their encoding (277) is smaller than the
-/// per-slot envelope below. The largest request encoding remains 585 bytes.
+/// Conservative complete-lifetime envelope for the supported one-history domain.
+/// Let C be appended claims and R be all fixed/target request records. A request
+/// consumes a unique SHARE source and appends Reserved/TargetReserved; these
+/// classes are disjoint, so 2R <= C (also checked by durable replay below).
+/// Replay separately checks R + credits + realized Reserve results <= C.
+/// A full target record is at most 947 bytes, including original/pending/Exit
+/// metadata with 201-byte single-history + lineage encodings. A fixed record is
+/// at most 650; a commission credit at most 271. Thus combined request/credit
+/// records cost <= 947R + 271(C-R) <= 609C; 624 is a conservative rounded bound.
+/// Reserve capture records cost 277 bytes each and consume separate history
+/// slots; C + captures <= MAX_CLAIMS, so the same 624-per-shared-slot bound
+/// covers mixed Reserve histories too, without raising the byte/count caps.
 pub(super) fn capacity_bytes(pool_count: usize, entitlements: usize) -> Result<usize> {
     if pool_count == 0 || pool_count > MAX_CLAIMS || entitlements > MAX_CLAIMS {
         return Err(Reject::Bounds);
@@ -16,7 +25,7 @@ pub(super) fn capacity_bytes(pool_count: usize, entitlements: usize) -> Result<u
         1024usize, // All scalar fields, framing and count prefixes.
         pool_count.checked_mul(240).ok_or(Reject::Bounds)?,
         MAX_CLAIMS
-            .checked_mul(3 * 32 + 585 + 130 + 32)
+            .checked_mul(3 * 32 + 624 + 130 + 32)
             .ok_or(Reject::Bounds)?,
         MAX_BLOCKS
             .checked_mul(136 + 92 * members)
@@ -180,7 +189,32 @@ impl State {
         for (id, r) in &self.requests {
             b.extend(id);
             b.extend(r.statement);
-            bytes(&mut b, &r.pending.encode()?)?;
+            match &r.mode {
+                RequestMode::Fixed => b.push(0),
+                RequestMode::Target(t) => {
+                    b.push(1);
+                    u64b(&mut b, t.height);
+                    b.extend(t.operation_index.to_le_bytes());
+                    for units in [
+                        t.quote_backing,
+                        t.quote_supply,
+                        t.original_units,
+                        t.retained_units,
+                        t.withdrawn_units,
+                    ] {
+                        b.extend(units.encode());
+                    }
+                    u64b(&mut b, t.target_atoms);
+                    b.extend(t.source);
+                    bytes(&mut b, &t.original.encode()?)?;
+                }
+            }
+            // NO_EXCESS has no zero private claim or economic exit.
+            let pending = match &r.mode {
+                RequestMode::Target(t) if t.withdrawn_units == Units::ZERO => t.owner_lock(),
+                _ => r.pending.clone(),
+            };
+            bytes(&mut b, &pending.encode()?)?;
             u64b(&mut b, r.requested_height);
             u64b(&mut b, r.requested_seconds);
             b.push(u8::from(r.effective_height.is_some()));
@@ -393,7 +427,32 @@ impl State {
         for _ in 0..n {
             let id = r.id()?;
             let statement = r.id()?;
-            let pending = r.metadata()?;
+            let mode = match r.take(1)?[0] {
+                0 => RequestMode::Fixed,
+                1 => RequestMode::Target(TargetSelection {
+                    height: r.u64()?,
+                    operation_index: r.u32()?,
+                    quote_backing: r.units()?,
+                    quote_supply: r.units()?,
+                    original_units: r.units()?,
+                    retained_units: r.units()?,
+                    withdrawn_units: r.units()?,
+                    target_atoms: r.u64()?,
+                    source: r.id()?,
+                    original: r.metadata()?,
+                }),
+                _ => return Err(Reject::Encoding),
+            };
+            let encoded_pending = r.metadata()?;
+            let pending = match &mode {
+                RequestMode::Target(t) if t.withdrawn_units == Units::ZERO => {
+                    if encoded_pending != t.owner_lock() {
+                        return Err(Reject::Encoding);
+                    }
+                    t.pending()?
+                }
+                _ => encoded_pending,
+            };
             let requested_height = r.u64()?;
             let requested_seconds = r.u64()?;
             let effective_height = if r.boolean()? { Some(r.u64()?) } else { None };
@@ -407,6 +466,7 @@ impl State {
                 .insert(
                     id,
                     Request {
+                        mode,
                         statement,
                         pending,
                         requested_height,
@@ -627,7 +687,7 @@ impl State {
         }
         Ok(())
     }
-    fn validate_durable(&self) -> Result<()> {
+    pub(super) fn validate_durable(&self) -> Result<()> {
         if self.in_progress.is_some()
             || !self.transient_reserve_captures.is_empty()
             || self.spent.len() > MAX_CLAIMS
@@ -697,6 +757,13 @@ impl State {
                 },
             );
         }
+        // Every accepted request requires its distinct earlier SHARE source
+        // append as well as its Reserved/TargetReserved append. This necessary
+        // count invariant also underpins the complete-lifetime byte envelope;
+        // exact source membership remains the common proof/public-page audit.
+        if self.requests.len().checked_mul(2).ok_or(Reject::Bounds)? > self.commitments.len() {
+            return Err(Reject::State);
+        }
         if self
             .requests
             .len()
@@ -722,6 +789,10 @@ impl State {
         }
         for (id, r) in &self.requests {
             let requested_block = self.blocks.get(&r.requested_height).ok_or(Reject::State)?;
+            let original = match &r.mode {
+                RequestMode::Fixed => &r.pending,
+                RequestMode::Target(t) => &t.original,
+            };
             if *id == [0; 32]
                 || r.statement == [0; 32]
                 || r.pending.class != Class::Reserved
@@ -729,8 +800,17 @@ impl State {
                 || (r.pending.role == Role::SelfBond && !self.config.operator_share_exits())
                 || r.requested_seconds != requested_block.seconds
                 || !self.spent.contains(id)
-                || self.check_cohort(&r.pending).is_err()
-                || r.pending.exposures.first().is_some_and(|e| {
+                || match &r.mode {
+                    RequestMode::Fixed => self.check_cohort(&r.pending).is_err(),
+                    RequestMode::Target(t) => {
+                        !self.config.target_withdrawal()
+                            || t.height != r.requested_height
+                            || t.source != *id
+                            || self.check_cohort(&t.original).is_err()
+                            || t.pending()? != r.pending
+                    }
+                }
+                || original.exposures.first().is_some_and(|e| {
                     self.pools[&r.pending.pool]
                         .commission
                         .credits
@@ -740,7 +820,14 @@ impl State {
             {
                 return Err(Reject::State);
             }
-            r.pending.encode()?;
+            match &r.mode {
+                RequestMode::Target(t) if t.withdrawn_units == Units::ZERO => {
+                    t.owner_lock().encode()?;
+                }
+                _ => {
+                    r.pending.encode()?;
+                }
+            }
         }
         let mut current = registry::select_all(&accounts, &BTreeSet::new(), &self.genesis)?;
         let mut history = BTreeMap::from([(self.config.initial_height, current.clone())]);
@@ -791,11 +878,22 @@ impl State {
             for (id, p) in &mut accounts {
                 self.replay_commission_phase(*id, p, *h, false)?;
             }
+            let mut positions = BTreeSet::new();
+            for r in self.requests.values().filter(|r| r.requested_height == *h) {
+                if let RequestMode::Target(t) = &r.mode {
+                    if !positions.insert(t.operation_index) {
+                        return Err(Reject::State);
+                    }
+                    t.validate_quote(accounts.get(&t.original.pool).ok_or(Reject::State)?.pool)?;
+                    self.check_target_horizon_at(t.height, t.retained_units, t.withdrawn_units)?;
+                }
+            }
             let immediate = self
                 .requests
                 .iter()
                 .filter(|(id, r)| {
-                    r.requested_height <= *h
+                    r.pending.units != Units::ZERO
+                        && r.requested_height <= *h
                         && !assigned.contains_key(*id)
                         && !current.iter().any(|p| p.pool == r.pending.pool)
                         && !schedules
@@ -886,7 +984,11 @@ impl State {
                 let ids = self
                     .requests
                     .iter()
-                    .filter(|(id, r)| r.requested_height <= *h && !assigned.contains_key(*id))
+                    .filter(|(id, r)| {
+                        r.pending.units != Units::ZERO
+                            && r.requested_height <= *h
+                            && !assigned.contains_key(*id)
+                    })
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>();
                 let mut projected = accounts.clone();
@@ -930,7 +1032,7 @@ impl State {
         for (id, r) in &self.requests {
             if r.effective_height != assigned.get(id).copied()
                 || r.result.is_some() != r.effective_height.is_some_and(|h| h <= self.height)
-                || (r.realized && r.result.is_none())
+                || (r.realized && r.result.is_none() && r.pending.units != Units::ZERO)
             {
                 return Err(Reject::State);
             }

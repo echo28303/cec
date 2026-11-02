@@ -143,7 +143,8 @@ impl State {
     /// These bytes were proof-checked before retention/import. Re-decoding the
     /// public statement does not grant monetary or signing authorization.
     fn exit_statements(&self) -> Result<Vec<(Id, cec_nam::dpos::Statement)>, StoreError> {
-        self.financial
+        let statements = self
+            .financial
             .dependencies
             .iter()
             .filter_map(|(tx, dependency)| {
@@ -161,9 +162,20 @@ impl State {
                     Err(_) => Some(Err(StoreError::Integrity)),
                 }
             })
-            .collect()
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(target_completion_statements(
+            &statements,
+            &|tx| self.ledger.applied().contains_key(tx),
+            &|input| self.ledger.staking()?.realized_target_metadata(input).ok(),
+            &|s| {
+                self.ledger
+                    .staking()
+                    .is_some_and(|staking| staking.check(s).is_ok())
+            },
+        ))
     }
-    /// Every retained request prepays three future facts on every signer. Each
+    /// Ordinary requests prepay three facts; targets also prepay ownership
+    /// return and every retained Active branch's full-exit future. Each
     /// additional eventual carry in a pool/role prepays one two-input Merge.
     /// Public metadata cannot reveal owners, so this conservatively includes
     /// carries which their owners may choose never to merge. The bound remains
@@ -172,9 +184,18 @@ impl State {
     /// Exact metadata, accepted producer and membership proof own the public
     /// linkage; the wallet additionally retains the exact private predecessor.
     fn exit_completion_room(&self) -> Result<usize, StoreError> {
-        exit_completion_room(&self.exit_statements()?, &|tx| {
-            self.ledger.applied().contains_key(tx)
-        })
+        exit_completion_room_with_targets(
+            &self.exit_statements()?,
+            &|tx| self.ledger.applied().contains_key(tx),
+            &|request| {
+                self.ledger.staking()?.target_selection(request).map(|s| {
+                    (
+                        s.retained_units != cec_nam::dpos::Units::ZERO,
+                        s.withdrawn_units != cec_nam::dpos::Units::ZERO,
+                    )
+                })
+            },
+        )
     }
     fn exit_predecessor_retained(
         &self,
@@ -227,7 +248,9 @@ impl State {
         let s = checked.statement();
         if matches!(
             s.action,
-            cec_nam::dpos::Action::RealizeExit
+            cec_nam::dpos::Action::RequestExit
+                | cec_nam::dpos::Action::RealizeExit
+                | cec_nam::dpos::Action::RealizeTarget
                 | cec_nam::dpos::Action::Settle
                 | cec_nam::dpos::Action::Redeem
                 | cec_nam::dpos::Action::Merge
@@ -1309,39 +1332,153 @@ mod status_tests {
     }
 }
 
+/// A handover imports owner-proof-checked dependencies without granting them
+/// economic authority. Only accepted realizations, or the exact canonical
+/// current result vector, may trade prepaid target work for their successors.
+/// Unknown/invalid dependencies remain retained and count toward byte/row caps;
+/// excluding them here preserves the original target's worst-case promises.
+fn target_completion_statements(
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+    canonical_outputs: &impl Fn(&cec_nam::dpos::Metadata) -> Option<Vec<cec_nam::dpos::Metadata>>,
+    canonical_request: &impl Fn(&cec_nam::dpos::Statement) -> bool,
+) -> Vec<(Id, cec_nam::dpos::Statement)> {
+    use cec_nam::dpos::Action;
+    statements
+        .iter()
+        .filter(|(tx, s)| {
+            if is_applied(tx) {
+                return true;
+            }
+            let outputs = || s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
+            if s.action == Action::RealizeTarget {
+                return s.inputs.len() == 1
+                    && canonical_outputs(&s.inputs[0])
+                        .is_some_and(|expected| expected == outputs());
+            }
+            // The target Exit branch reuses these ordinary continuations.
+            // Imported owner proofs cannot establish maturity, a frozen result
+            // or carry accounting; unresolved facts must pass the accountant.
+            if matches!(
+                s.action,
+                Action::RealizeExit | Action::Settle | Action::Redeem | Action::Merge
+            ) {
+                return canonical_request(s);
+            }
+            if !s.inputs.iter().any(|m| m.target_lineage != [0; 32]) {
+                return true;
+            }
+            match s.action {
+                Action::Split => {
+                    s.inputs.len() == 1
+                        && s.outputs.len() == 2
+                        && cec_nam::dpos::split_metadata(&s.inputs[0], s.outputs[0].1.units)
+                            .is_ok_and(|expected| expected == outputs())
+                }
+                // This operation has no maintained economic implementation.
+                Action::AttachSelectedHistory => false,
+                Action::RequestExit | Action::RequestTarget => canonical_request(s),
+                _ => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 // The same prospective calculation owns count and byte admission. Completed
 // facts use their prepaid room, while all later optional traffic preserves it.
 // Pure projections of the same retained, verified writer dependencies. Callers
 // supply current inclusion, spend and local-intent facts; no new state is stored.
+#[cfg(test)]
 fn exit_completion_room(
     statements: &[(Id, cec_nam::dpos::Statement)],
     is_applied: &impl Fn(&Id) -> bool,
 ) -> Result<usize, StoreError> {
+    exit_completion_room_with_targets(statements, is_applied, &|_| None)
+}
+fn exit_completion_room_with_targets(
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+    target_branches: &impl Fn(Id) -> Option<(bool, bool)>,
+) -> Result<usize, StoreError> {
     use cec_nam::dpos::Action;
-    let mut requests = BTreeSet::new();
     let mut used = BTreeSet::new();
     let mut remaining = 0usize;
     let mut carries = BTreeMap::new();
     let mut mature = BTreeMap::<Id, usize>::new();
-    for (_, request) in statements {
-        if request.action != Action::RequestExit || !requests.insert(request.nullifiers[0].bytes())
-        {
+    // Competing policies on one private source are alternatives, never
+    // independent assets. Prefer its accepted instruction; until then prepay
+    // the more expensive target shape independently of hash/map order.
+    let mut selected = BTreeMap::new();
+    for (tx, request) in statements {
+        if !matches!(request.action, Action::RequestExit | Action::RequestTarget) {
             continue;
         }
-        remaining = remaining.checked_add(3).ok_or(StoreError::Limit)?;
+        let nf = request
+            .nullifiers
+            .first()
+            .ok_or(StoreError::Integrity)?
+            .bytes();
+        let replace =
+            selected
+                .get(&nf)
+                .is_none_or(|(prior_tx, prior): &(&Id, &cec_nam::dpos::Statement)| {
+                    (!is_applied(prior_tx) && is_applied(tx))
+                        || (!is_applied(prior_tx)
+                            && request.action == Action::RequestTarget
+                            && prior.action != Action::RequestTarget)
+                });
+        if replace {
+            selected.insert(nf, (tx, request));
+        }
+    }
+    for (_, request) in selected.values() {
         let pending = &request.outputs.last().ok_or(StoreError::Integrity)?.1;
-        *carries
-            .entry((pending.pool, pending.role as u8))
-            .or_insert(0usize) += 1;
-        let mut predecessor = request;
-        for action in [Action::RealizeExit, Action::Settle, Action::Redeem] {
+        let key = (pending.pool, pending.role as u8);
+        let mut predecessor = *request;
+        let actions: &[Action];
+        if request.action == Action::RequestTarget {
+            let realization = statements.iter().find(|(_, s)| {
+                s.action == Action::RealizeTarget
+                    && s.inputs.len() == 1
+                    && s.inputs[0] == *pending
+                    && !used.contains(&s.nullifiers[0].bytes())
+                    && exit_predecessor_retained(s, statements, is_applied)
+            });
+            if let Some((_, realized)) = realization {
+                used.insert(realized.nullifiers[0].bytes());
+                // Actual returned Active leaves and their later transformations
+                // are counted below. An authenticated no-exit shape has no
+                // Settle/Redeem or carry promise, but still occupied its return.
+                if !realized
+                    .outputs
+                    .iter()
+                    .any(|(_, m)| m.class == cec_nam::dpos::Class::Exit)
+                {
+                    continue;
+                }
+                predecessor = realized;
+                remaining = remaining.checked_add(2).ok_or(StoreError::Limit)?;
+                *carries.entry(key).or_insert(0usize) += 1;
+                actions = &[Action::Settle, Action::Redeem];
+            } else {
+                let (active, exit) = target_branches(pending.reservation).unwrap_or((true, true));
+                remaining = remaining
+                    .checked_add(1 + usize::from(active) * 4 + usize::from(exit) * 2)
+                    .ok_or(StoreError::Limit)?;
+                *carries.entry(key).or_insert(0usize) += usize::from(active) + usize::from(exit);
+                continue;
+            }
+        } else {
+            remaining = remaining.checked_add(3).ok_or(StoreError::Limit)?;
+            *carries.entry(key).or_insert(0usize) += 1;
+            actions = &[Action::RealizeExit, Action::Settle, Action::Redeem];
+        }
+        for &action in actions {
             let Some((_, successor)) = statements.iter().find(|(_, s)| {
                 s.action == action
                     && s.inputs.len() == 1
-                    && predecessor
-                        .outputs
-                        .last()
-                        .is_some_and(|(_, m)| *m == s.inputs[0])
+                    && predecessor.outputs.iter().any(|(_, m)| *m == s.inputs[0])
                     && !used.contains(&s.nullifiers[0].bytes())
                     && exit_predecessor_retained(s, statements, is_applied)
             }) else {
@@ -1357,6 +1494,16 @@ fn exit_completion_room(
                 .entry(metadata.identity().map_err(|_| StoreError::Integrity)?)
                 .or_default() += 1;
         }
+    }
+    // A returned retained branch prepays its ordinary full-exit request as
+    // well as all three continuations. Lineage is owner-proof constrained;
+    // equal metadata within a lineage is a multiset of the same owner's rights.
+    // Split/history changes are optional and replace exactly one prepaid leaf.
+    for (_, metadata) in target_active_frontier(statements, is_applied)? {
+        remaining = remaining.checked_add(4).ok_or(StoreError::Limit)?;
+        *carries
+            .entry((metadata.pool, metadata.role as u8))
+            .or_insert(0usize) += 1;
     }
     let mut merged_inputs = BTreeSet::new();
     // Transaction IDs are hashes, so consume the bounded public lineage in
@@ -1410,6 +1557,86 @@ fn exit_completion_room(
     })?;
     Ok(remaining)
 }
+/// Current private-ownership rights with target provenance, reconstructed only
+/// from retained verified statements. The immutable request's source is unique
+/// to one owner. Ordinary transformations preserve that lineage in their proof.
+fn target_active_frontier(
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+) -> Result<Vec<(Id, cec_nam::dpos::Metadata)>, StoreError> {
+    use cec_nam::dpos::{Action, Class};
+    let mut leaves = Vec::new();
+    let mut consumed = BTreeSet::new();
+    for (tx, s) in statements {
+        if s.action == Action::RealizeTarget
+            && exit_predecessor_retained(s, statements, is_applied)
+            && consumed.insert(s.nullifiers[0].bytes())
+        {
+            leaves.extend(
+                s.outputs
+                    .iter()
+                    .filter(|(_, m)| m.class == Class::Active)
+                    .map(|(_, m)| (*tx, m.clone())),
+            );
+        }
+    }
+    let mut transforms = BTreeMap::new();
+    for (tx, s) in statements {
+        if s.inputs.len() != 1
+            || !matches!(
+                s.action,
+                Action::Split
+                    | Action::AttachSelectedHistory
+                    | Action::RequestExit
+                    | Action::RequestTarget
+            )
+            || s.inputs[0].target_lineage == [0; 32]
+        {
+            continue;
+        }
+        let active_count = |s: &cec_nam::dpos::Statement| {
+            s.outputs
+                .iter()
+                .filter(|(_, m)| m.class == Class::Active)
+                .count()
+        };
+        let replace = transforms.get(&s.nullifiers[0].bytes()).is_none_or(
+            |(prior_tx, prior): &(&Id, &cec_nam::dpos::Statement)| {
+                !is_applied(prior_tx) && (is_applied(tx) || active_count(s) > active_count(prior))
+            },
+        );
+        if replace {
+            transforms.insert(s.nullifiers[0].bytes(), (tx, s));
+        }
+    }
+    loop {
+        let mut progress = false;
+        for (tx, s) in transforms.values() {
+            if consumed.contains(&s.nullifiers[0].bytes()) {
+                continue;
+            }
+            let Some(index) = leaves
+                .iter()
+                .position(|(producer, m)| is_applied(producer) && *m == s.inputs[0])
+            else {
+                continue;
+            };
+            leaves.remove(index);
+            consumed.insert(s.nullifiers[0].bytes());
+            leaves.extend(
+                s.outputs
+                    .iter()
+                    .filter(|(_, m)| m.class == Class::Active)
+                    .map(|(_, m)| (**tx, m.clone())),
+            );
+            progress = true;
+        }
+        if !progress {
+            break;
+        }
+    }
+    Ok(leaves)
+}
 fn exit_predecessor_retained(
     statement: &cec_nam::dpos::Statement,
     statements: &[(Id, cec_nam::dpos::Statement)],
@@ -1426,15 +1653,34 @@ fn exit_predecessor_retained(
                 })
             });
     }
-    let action = match statement.action {
-        Action::RealizeExit => Action::RequestExit,
-        Action::Settle => Action::RealizeExit,
-        Action::Redeem => Action::Settle,
+    if statement.action == Action::RequestExit {
+        return statement.inputs.len() == 1
+            && statement.outputs.len() == 1
+            && statement.inputs[0].target_lineage != [0; 32]
+            && target_active_frontier(
+                &statements
+                    .iter()
+                    .filter(|(_, s)| s.nullifiers != statement.nullifiers)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                is_applied,
+            )
+            .is_ok_and(|leaves| {
+                leaves
+                    .iter()
+                    .any(|(tx, m)| is_applied(tx) && *m == statement.inputs[0])
+            });
+    }
+    let actions: &[Action] = match statement.action {
+        Action::RealizeTarget => &[Action::RequestTarget],
+        Action::RealizeExit => &[Action::RequestExit],
+        Action::Settle => &[Action::RealizeExit, Action::RealizeTarget],
+        Action::Redeem => &[Action::Settle],
         _ => return false,
     };
     statement.inputs.len() == 1
         && statements.iter().any(|(tx, prior)| {
-            prior.action == action
+            actions.contains(&prior.action)
                 && is_applied(tx)
                 && prior
                     .outputs
@@ -1471,7 +1717,7 @@ fn exit_note_reserve(
                 .iter()
                 .map(|m| i64::from(m.reserved_slots()))
                 .sum::<i64>();
-        if s.action == Action::RequestExit && delta > 0 {
+        if matches!(s.action, Action::RequestExit | Action::RequestTarget) && delta > 0 {
             increases
                 .entry(nf)
                 .and_modify(|old| *old = (*old).max(delta))
@@ -1551,6 +1797,7 @@ mod p8_capacity_tests {
             effective_height: 1,
             maturity_seconds: 0,
             reservation: [0; 32],
+            target_lineage: [0; 32],
             exposures: vec![],
         };
         let template = Witness::adoption(
@@ -1616,6 +1863,270 @@ mod p8_capacity_tests {
         merge.payout_commitment = Some(field(73));
         ordered.push(([80; 32], merge));
         ordered
+    }
+    #[test]
+    fn s06_p6_target_return_two_branches_and_future_exit_prepaid_exact_fit() {
+        use cec_nam::dpos::{Action, Class, Units};
+        // Verified-statement/accepted-state seam DATA. Genuine proof shapes and
+        // durable writer exclusion are exercised by the joined owner test.
+        let base = projected_exit_statements();
+        let mut request = base[0].clone();
+        request.0 = [90; 32];
+        request.1.action = Action::RequestTarget;
+        request.1.target_atoms = Some(1);
+        request.1.outputs[0].1.class = Class::TargetReserved;
+        request.1.outputs[0].1.units = request.1.inputs[0].units;
+        let mut realized = base[2].clone();
+        realized.1.action = Action::RealizeTarget;
+        realized.1.inputs = vec![request.1.outputs[0].1.clone()];
+        let mut active = request.1.inputs[0].clone();
+        active.units = Units::new(2500).unwrap();
+        active.target_lineage = request.1.nullifiers[0].bytes();
+        realized
+            .1
+            .outputs
+            .insert(0, (request.1.outputs[0].0, active.clone()));
+        let applied = BTreeSet::from([request.0, realized.0]);
+        let mut rows = vec![request.clone()];
+        assert_eq!(exit_completion_room(&rows, &|_| false).unwrap(), 8);
+        let mut competing = vec![base[0].clone(), request.clone()];
+        assert_eq!(exit_completion_room(&competing, &|_| false).unwrap(), 8);
+        competing.reverse();
+        assert_eq!(exit_completion_room(&competing, &|_| false).unwrap(), 8);
+        // Explicit units and targets share the same source even if learned
+        // in the reverse order; accepted fixed selection retires target work.
+        assert_eq!(
+            exit_completion_room(&competing, &|tx| *tx == base[0].0).unwrap(),
+            3
+        );
+        let mut other_role = base[1].clone();
+        other_role.1.inputs[0].role = cec_nam::genesis_partition::Role::SelfBond;
+        other_role.1.outputs[0].1.role = cec_nam::genesis_partition::Role::SelfBond;
+        assert_eq!(
+            exit_completion_room(&[request.clone(), other_role], &|_| false).unwrap(),
+            11
+        );
+        // Immutable no-excess releases only the nonexistent exit and Merge;
+        // ownership return plus the Active full-exit future still cost five.
+        assert_eq!(
+            exit_completion_room_with_targets(&rows, &|_| true, &|_| Some((true, false))).unwrap(),
+            5
+        );
+        assert_eq!(
+            exit_completion_room_with_targets(&rows, &|_| true, &|_| Some((false, true))).unwrap(),
+            3
+        );
+        rows.push(realized.clone());
+        // Imported dependencies are genuine-owner-proof-shaped DATA, not
+        // economic authority. Neither a missing Exit nor changed retained
+        // quantity can erase promises before canonical acceptance.
+        let canonical = realized
+            .1
+            .outputs
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect::<Vec<_>>();
+        let request_applied = |tx: &Id| *tx == request.0;
+        for mutation in 0..2 {
+            let mut forged = realized.clone();
+            if mutation == 0 {
+                forged.1.outputs.truncate(1);
+                forged.1.outputs[0].1.units = request.1.inputs[0].units;
+            } else {
+                forged.1.outputs[0].1.units = Units::new(2501).unwrap();
+            }
+            let filtered = target_completion_statements(
+                &[request.clone(), forged],
+                &request_applied,
+                &|_| Some(canonical.clone()),
+                &|_| true,
+            );
+            assert_eq!(
+                exit_completion_room(&filtered, &request_applied).unwrap(),
+                8
+            );
+            assert!(
+                target_active_frontier(&filtered, &request_applied)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let unknown = target_completion_statements(&rows, &request_applied, &|_| None, &|_| true);
+        assert_eq!(exit_completion_room(&unknown, &request_applied).unwrap(), 8);
+        let valid = target_completion_statements(
+            &rows,
+            &request_applied,
+            &|_| Some(canonical.clone()),
+            &|_| true,
+        );
+        assert_eq!(exit_completion_room(&valid, &request_applied).unwrap(), 7);
+        let mut no_excess = realized.clone();
+        no_excess.1.outputs.truncate(1);
+        no_excess.1.outputs[0].1.units = request.1.inputs[0].units;
+        let no_excess_canonical = no_excess
+            .1
+            .outputs
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect::<Vec<_>>();
+        let returned = target_completion_statements(
+            &[request.clone(), no_excess],
+            &request_applied,
+            &|_| Some(no_excess_canonical.clone()),
+            &|_| true,
+        );
+        assert_eq!(
+            exit_completion_room(&returned, &request_applied).unwrap(),
+            4
+        );
+        assert_eq!(
+            exit_completion_room(&rows, &|tx| applied.contains(tx)).unwrap(),
+            7
+        );
+        // Proof-only imported exit facts do not establish an effective
+        // result, maturity or carry eligibility. This refusal seam represents
+        // the current accountant rejecting an early/altered-maturity closure.
+        let exit_facts = vec![
+            base[2].clone(),
+            base[3].clone(),
+            base[4].clone(),
+            base[8].clone(),
+        ];
+        assert!(
+            target_completion_statements(&exit_facts, &|_| false, &|_| None, &|_| false).is_empty()
+        );
+        assert_eq!(
+            target_completion_statements(&exit_facts, &|_| true, &|_| None, &|_| false).len(),
+            exit_facts.len()
+        );
+        let mut early = base[3].clone();
+        early.1.inputs[0].maturity_seconds += 1;
+        let mut early_rows = rows.clone();
+        early_rows.push(early);
+        let filtered = target_completion_statements(
+            &early_rows,
+            &|tx| applied.contains(tx),
+            &|_| None,
+            &|_| false,
+        );
+        assert_eq!(
+            exit_completion_room(&filtered, &|tx| applied.contains(tx)).unwrap(),
+            7
+        );
+        let mut split = base[1].clone();
+        split.1.action = Action::Split;
+        split.1.inputs = vec![active.clone()];
+        split.1.outputs = cec_nam::dpos::split_metadata(&active, Units::new(1250).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|m| (request.1.outputs[0].0, m))
+            .collect();
+        let mut split_rows = rows.clone();
+        split_rows.push(split.clone());
+        let split_valid = target_completion_statements(
+            &split_rows,
+            &|tx| applied.contains(tx),
+            &|_| None,
+            &|_| true,
+        );
+        assert_eq!(
+            exit_completion_room(&split_valid, &|tx| applied.contains(tx)).unwrap(),
+            12
+        );
+        for mutation in 0..3 {
+            let mut forged = split.clone();
+            match mutation {
+                0 => forged
+                    .1
+                    .outputs
+                    .iter_mut()
+                    .for_each(|(_, m)| m.class = Class::Exit),
+                1 => forged.1.outputs[0].1.target_lineage = [0; 32],
+                _ => forged.1.outputs[0].1.units = Units::new(1).unwrap(),
+            }
+            let mut forged_rows = rows.clone();
+            forged_rows.push(forged);
+            let filtered = target_completion_statements(
+                &forged_rows,
+                &|tx| applied.contains(tx),
+                &|_| None,
+                &|_| true,
+            );
+            assert_eq!(
+                exit_completion_room(&filtered, &|tx| applied.contains(tx)).unwrap(),
+                7
+            );
+        }
+        let mut unsupported = split;
+        unsupported.1.action = Action::AttachSelectedHistory;
+        let mut unsupported_rows = rows.clone();
+        unsupported_rows.push(unsupported);
+        let filtered = target_completion_statements(
+            &unsupported_rows,
+            &|tx| applied.contains(tx),
+            &|_| None,
+            &|_| true,
+        );
+        assert_eq!(
+            exit_completion_room(&filtered, &|tx| applied.contains(tx)).unwrap(),
+            7
+        );
+        let mut future = base[1].clone();
+        future.1.inputs = vec![active.clone()];
+        future.1.outputs[0].1.target_lineage = active.target_lineage;
+        future.1.outputs[0].1.units = active.units;
+        future.1.outputs[0].1.pool = active.pool;
+        future.1.outputs[0].1.role = active.role;
+        rows.push(future.clone());
+        assert!(exit_predecessor_retained(&future.1, &rows, &|tx| applied.contains(tx)));
+        assert_eq!(
+            exit_completion_room(&rows, &|tx| applied.contains(tx)).unwrap(),
+            6
+        );
+        let mut unrelated = future.1.clone();
+        unrelated.inputs[0].target_lineage = [99; 32];
+        assert!(!exit_predecessor_retained(&unrelated, &rows, &|tx| applied.contains(tx)));
+        // A changed output randomness candidate has the same source and cannot
+        // discharge a second leaf or increase the finite future reservation.
+        let mut duplicate = future;
+        duplicate.0 = [98; 32];
+        duplicate.1.outputs[0].0 = request.1.outputs[0].0;
+        rows.push(duplicate);
+        assert_eq!(
+            exit_completion_room(&rows, &|tx| applied.contains(tx)).unwrap(),
+            6
+        );
+        let per =
+            cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 1 + 4 * 64) + 128;
+        // These unchanged optional lanes include pending Reserve completion;
+        // the lineage-derived six includes both target branches/carry Merge.
+        let remaining = 6;
+        let local_slots = P8_LOCAL_COMPLETIONS + remaining;
+        let global_slots = P8_GLOBAL_COMPLETIONS + remaining;
+        let authored = cec_core::handover::MAX_LOCAL_PAYMENTS - local_slots;
+        let dependencies = cec_core::handover::MAX_PAYMENTS - global_slots;
+        let local = LOCAL_DEPENDENCY_BYTES - local_slots * per;
+        let global = GLOBAL_DEPENDENCY_BYTES - global_slots * per;
+        assert!(
+            check_p8_dependency_capacity(
+                authored,
+                dependencies,
+                local,
+                global,
+                per,
+                true,
+                remaining
+            )
+            .is_ok()
+        );
+        for (a, d, l, g) in [
+            (authored + 1, dependencies, local, global),
+            (authored, dependencies + 1, local, global),
+            (authored, dependencies, local + 1, global),
+            (authored, dependencies, local, global + 1),
+        ] {
+            assert!(check_p8_dependency_capacity(a, d, l, g, per, true, remaining).is_err());
+        }
     }
     #[test]
     fn s06_p4_retained_lineage_derives_capacity_and_local_merge_note_trade() {

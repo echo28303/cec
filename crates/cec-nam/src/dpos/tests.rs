@@ -20,6 +20,7 @@ fn metadata(class: Class, units: u64) -> Metadata {
             0
         },
         reservation: [0; 32],
+        target_lineage: [0; 32],
         exposures: vec![],
     }
 }
@@ -147,7 +148,7 @@ fn self_native_note_and_private_owner_constraints() {
     let payout = witness.payout_opening().unwrap();
     let mut substituted = payout.clone();
     substituted.owner = FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
-    let last = wrong_owner.public.len() - 9;
+    let last = wrong_owner.public.len() - 10;
     wrong_owner.public[last] = substituted.commitment().unwrap().field();
     assert!(
         MockProver::run(14, &wrong_owner, vec![wrong_owner.public.clone()])
@@ -261,7 +262,7 @@ fn merge_two_private_inputs_memberships_and_self_payout_constraints() {
     let mut wrong_beneficiary = circuit.clone();
     let mut substituted = witness.payout_opening().unwrap().clone();
     substituted.owner = FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
-    let payout_index = wrong_beneficiary.public.len() - 9;
+    let payout_index = wrong_beneficiary.public.len() - 10;
     wrong_beneficiary.public[payout_index] = substituted.commitment().unwrap().field();
     refuses(&wrong_beneficiary);
     let mut wrong_amount = circuit.clone();
@@ -441,7 +442,7 @@ fn no_output_reserve_relation_still_requires_owner_secret() {
     use super::proof::Relation;
     let witness = capture_witness();
     let circuit = Relation::<0, 0>::new(&witness).unwrap();
-    assert_eq!(circuit.public.len(), 20);
+    assert_eq!(circuit.public.len(), 21);
     assert!(
         MockProver::run(12, &circuit, vec![circuit.public.clone()])
             .unwrap()
@@ -553,4 +554,151 @@ fn genuine_reserve_owner_capture_realization_and_public_substitution_refusal() {
     })
     .unwrap();
     assert!(ordinary.statement.encode().is_ok());
+}
+
+fn target_witness(target_atoms: u64) -> Witness {
+    let secret = Fp::from(7);
+    let binding = [3; 32];
+    let claim = Claim::new(secret, [4; 32], metadata(Class::Active, 6 * Q)).unwrap();
+    let tree = NoteTree::new(&[claim.commitment(binding, Artifacts::profile()).unwrap()]).unwrap();
+    let mut reserved = claim.metadata.clone();
+    reserved.class = Class::TargetReserved;
+    reserved.reservation = [6; 32];
+    Witness::target_request(
+        binding,
+        [8; 32],
+        tree.root(),
+        &[claim],
+        vec![tree.membership(0).unwrap()],
+        secret,
+        reserved,
+        target_atoms,
+        [9; 32],
+        FieldBytes::from_field(Fp::from(9)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn target_current_codec_exact_policy_and_completion_budget() {
+    let witness = target_witness(2);
+    let statement = &witness.statement;
+    assert_eq!(statement.target_atoms, Some(2));
+    assert_eq!(statement.inputs[0].units, statement.outputs[0].1.units);
+    let bytes = statement.encode().unwrap();
+    assert_eq!(&bytes[..6], b"DPCS\x04\x00");
+    assert!(Statement::decode(&bytes).unwrap() == *statement);
+    for end in 0..bytes.len() {
+        assert!(Statement::decode(&bytes[..end]).is_err());
+    }
+    let mut old = bytes.clone();
+    old[4] = 3;
+    assert!(Statement::decode(&old).is_err());
+    let mut missing = statement.clone();
+    missing.target_atoms = None;
+    assert!(missing.encode().is_err());
+    let mut ordinary = statement.clone();
+    ordinary.action = Action::RequestExit;
+    assert!(ordinary.encode().is_err());
+    ordinary.target_atoms = None;
+    ordinary.encode().unwrap();
+    assert!(ordinary.nullifiers == statement.nullifiers);
+    let mut other_target = statement.clone();
+    other_target.target_atoms = Some(0);
+    assert!(other_target.nullifiers == statement.nullifiers);
+    assert_ne!(other_target.encode().unwrap(), bytes);
+    assert!(Statement::decode(&other_target.encode().unwrap()).unwrap() == other_target);
+    let mut reserved = statement.outputs[0].1.clone();
+    assert!(Metadata::decode(&reserved.encode().unwrap()).unwrap() == reserved);
+    let ordinary_size = reserved.encode().unwrap().len();
+    reserved.target_lineage = [31; 32];
+    let lineage_bytes = reserved.encode().unwrap();
+    assert_eq!(lineage_bytes.len(), ordinary_size + 32);
+    assert_eq!(&lineage_bytes[..6], b"DPCM\x02\x01");
+    assert!(Metadata::decode(&lineage_bytes).unwrap() == reserved);
+    let mut noncanonical = lineage_bytes.clone();
+    noncanonical[ordinary_size..].fill(0);
+    assert!(Metadata::decode(&noncanonical).is_err());
+    let mut old_metadata = lineage_bytes;
+    old_metadata[4] = 1;
+    assert!(Metadata::decode(&old_metadata).is_err());
+    let mut active = reserved.clone();
+    active.class = Class::Active;
+    active.reservation = [0; 32];
+    let exit = metadata(Class::Exit, Q);
+    assert_eq!(
+        reserved.reserved_slots(),
+        2 + active.reserved_slots() + exit.reserved_slots()
+    );
+    reserved.reservation = [0; 32];
+    assert!(reserved.encode().is_err());
+    reserved.reservation = [6; 32];
+    reserved.units = Units::ZERO;
+    assert!(reserved.encode().is_err());
+}
+
+#[test]
+fn target_public_instance_is_constrained_to_u64_and_owner_continues() {
+    use super::proof::Relation;
+    let witness = target_witness(u64::MAX);
+    let circuit = Relation::<1, 1>::new(&witness).unwrap();
+    assert_eq!(*circuit.public.last().unwrap(), Fp::from(u64::MAX));
+    assert!(
+        MockProver::run(14, &circuit, vec![circuit.public.clone()])
+            .unwrap()
+            .verify()
+            .is_ok()
+    );
+    // Bypass the Rust u64/codec envelope to exercise the actual range gadget.
+    let mut oversized = circuit.clone();
+    *oversized.public.last_mut().unwrap() = Fp::from(u64::MAX) + Fp::from(1);
+    assert!(
+        MockProver::run(14, &oversized, vec![oversized.public.clone()])
+            .unwrap()
+            .verify()
+            .is_err()
+    );
+    let mut wrong_owner = circuit;
+    wrong_owner.witness.secret = Fp::from(8);
+    assert!(
+        MockProver::run(14, &wrong_owner, vec![wrong_owner.public.clone()])
+            .unwrap()
+            .verify()
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "genuine current-profile target proof and public substitution refusal; primary owns execution"]
+fn genuine_target_owner_proof_binds_exact_target_and_scope() {
+    let artifacts = Artifacts::shared().unwrap();
+    let witness = target_witness(2);
+    let evidence = artifacts.prove(&witness).unwrap();
+    assert_eq!(
+        artifacts
+            .verify(&evidence)
+            .unwrap()
+            .statement()
+            .target_atoms,
+        Some(2)
+    );
+    let mut other_target = evidence.clone();
+    other_target.statement.target_atoms = Some(3);
+    other_target.statement.encode().unwrap();
+    assert_eq!(artifacts.verify(&other_target).err(), Some(Reject::Proof));
+    let mut zero_target = evidence.clone();
+    zero_target.statement.target_atoms = Some(0);
+    assert_eq!(artifacts.verify(&zero_target).err(), Some(Reject::Proof));
+    let mut ordinary = evidence.clone();
+    ordinary.statement.action = Action::RequestExit;
+    ordinary.statement.target_atoms = None;
+    ordinary.statement.encode().unwrap();
+    assert!(ordinary.statement.nullifiers == evidence.statement.nullifiers);
+    assert_eq!(artifacts.verify(&ordinary).err(), Some(Reject::Proof));
+    let mut wrong_context = evidence.clone();
+    wrong_context.statement.nam_context[0] ^= 1;
+    assert_eq!(artifacts.verify(&wrong_context).err(), Some(Reject::Proof));
+    let mut wrong_scope = evidence;
+    wrong_scope.statement.inputs[0].pool = [2; 32];
+    assert_eq!(artifacts.verify(&wrong_scope).err(), Some(Reject::Proof));
 }

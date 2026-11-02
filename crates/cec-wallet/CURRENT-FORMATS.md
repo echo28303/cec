@@ -162,3 +162,10 @@ The original I5 run remains BLOCKED because its historical archive omitted those
 sources. Its original report, kit, root and failed restores are retained. R1's
 one fresh fixture uses a separate exact root and fresh original setup identities;
 its implementation checks and native acceptance are reported separately.
+
+S06-P6 closed-core target plans use explicit `DPCS` v4 target64 and `DPCM` v2
+optional per-request lineage under a new source-bound claim proof profile. Old
+claim/proof formats refuse without conversion. Temporary target ownership and both
+late successors use the existing encrypted plan/claim archive; imported component
+archives stay recovery-guarded. No live profile gains target actions. See the
+[maintained target contract](../../docs/dpos-delegation-exit.md#finalized-request-withdraw-above-target-s06-p6--s06-t01).
