@@ -263,6 +263,10 @@ a fixed absent public cache after fresh original-kit and provider authentication
 its prior pages and private state remain retained. Resume uses that same destination, generation,
 session and FENCE; it cannot repeat takeover or reset partial state. FENCE changes
 PNDR publication authority and does not revoke a chain spending or validator key.
+A published successor restart verifies the original pair, complete signed FENCE
+ancestry and both retained successor grants before installing those already issued
+credentials in memory. Missing provenance refuses; no new FENCE or credential mint
+is inferred from local phase files.
 
 Only the recovered owner may then derive the first genuine realization proof and
 private BondedReserve opening for that same frozen positive result. Complete
