@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -88,7 +89,7 @@ def preflight(args, lab, artifacts):
         put(path, raw)
         normalized, _ = lab.validated_local_plan(generator, build['roles']['generator']['sha256'], path, raw)
     subprocess.run(['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
-                    '--unshare-user', '--unshare-pid', '--die-with-parent', '/usr/bin/true'],
+                    '--unshare-user', '--die-with-parent', '/usr/bin/true'],
                    check=True, capture_output=True, timeout=30)
     return dict(schema='cec-dpos-s05-p10-preflight-v1', source_revision=revision,
                 artifact_build=build_id, worker_build=worker_id,
@@ -126,7 +127,7 @@ class Journey(shared.Journey):
 
     def sandbox(self, argv, stale_request=False):
         args = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
-                '--unshare-user', '--unshare-pid', '--die-with-parent', '--tmpfs', '/tmp',
+                '--unshare-user', '--die-with-parent', '--tmpfs', '/tmp',
                 '--perms', '0700', '--tmpfs', str(ROOT),
                 '--perms', '0700', '--dir', str(ROOT / 'native'),
                 '--perms', '0700', '--dir', str(ROOT / 'native/bin'),
@@ -296,6 +297,13 @@ def complete(journey, run, lab):
     journey.record('guarded-post-fence-interruption', interrupted)
     restored = journey.phase('restore-resume')
     journey.record('independently-restored-pending-owner', restored)
+    return finish_recovered(journey, run, lab, capture, operations, kit_hashes, loss, restored)
+
+
+def finish_recovered(journey, run, lab, capture, operations, kit_hashes, loss, restored):
+    # Pre-loss observations enter comparisons only after independent restore.
+    frozen = capture['confirmed']['reserve_result']
+    pools = read(run.path / 'generated-public.json')['native_genesis_pools']
     stale_refusal = journey.phase('check-stale-writer')
     journey.record('stale-writer-publication-refused', stale_refusal)
     recovered = journey.phase('status')
@@ -505,9 +513,129 @@ def continue_initial_protection(args, lab, artifacts):
             journey.record('continuation-owned-children-cleanup', journey.stop_children())
 
 
+def continue_restore(args, lab):
+    """Resume the retained pre-FENCE transport failure; never revisit old owner."""
+    review = read(args.review)
+    correction = read(args.client_correction)
+    before, origin = read(ROOT / 'preflight.json'), read(ROOT / 'controller-origin.json')
+    need(correction['schema'] == 'cec-dpos-s05-p10-client-correction-v1'
+         and correction['focused_checks'] == correction['independent_review'] == 'PASS'
+         and review['client_correction_sha256'] == lab.digest(args.client_correction),
+         'EXACT_REVIEWED_IMMUTABLE_CLIENT_CORRECTION')
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=CHECKOUT, text=True).strip()
+    subprocess.run(['git', 'merge-base', '--is-ancestor', correction['source_revision'], revision],
+                   cwd=CHECKOUT, check=True)
+    need(review['source_revision'] == revision and review['controller_sha256'] == lab.digest(Path(__file__))
+         and review['focused_checks'] == review['independent_review'] == 'PASS'
+         and not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=CHECKOUT),
+         'EXACT_REVIEWED_RESTORE_CONTINUATION')
+    need(origin['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+         and time.monotonic() < origin['monotonic_deadline'] and time.time() < origin['unix_deadline'],
+         'ORIGINAL_CONTROLLER_DEADLINE_NO_RENEWAL')
+    need(args.artifact_build == before['artifact_build'] == correction['original_runtime_build']
+         and args.worker_build == before['worker_build'] == correction['original_worker_build']
+         and before['budgets'] == BUDGETS and before['max_capture_commands'] == MAX_CAPTURES
+         and lab.digest(CHECKOUT / 'scripts/dpos-p7.py') == before['shared_journey_sha256']
+         and lab.digest(CHECKOUT / 'scripts/dpos-p9.py') == before['reserve_accounting_sha256'],
+         'ORIGINAL_ROLES_FORECAST_AND_SHARED_CODE')
+    for name, digest in correction['retained_bindings'].items():
+        if not name.startswith('w/'):
+            need(lab.digest(ROOT / name) == digest, 'ORIGINAL_CONTEXT_AND_HORIZON_UNCHANGED')
+    need((ROOT / 'w').stat().st_mode & 0o777 == 0
+         and (ROOT / 'original-owner-offline.json').is_file()
+         and not (ROOT / 'result.json').exists(), 'RETAINED_LOSS_BOUNDARY')
+    destination = ROOT / 'restored/operator'
+    need({p.name for p in destination.iterdir()} == {'engine-genesis.json', 'original-inputs'}
+         and not (ROOT / 'restored/kit-check-resume').exists(), 'EXACT_PRE_FENCE_PARTIAL_DESTINATION')
+    need(bool(review['retained_recovery_bindings']), 'RETAINED_RECOVERY_BINDINGS_REQUIRED')
+    for name, digest in review['retained_recovery_bindings'].items():
+        need(not name.startswith('w/') and lab.digest(ROOT / name) == digest, 'PARTIAL_RESTORE_BYTES_UNCHANGED')
+    kit_hashes = read(ROOT / 'original-kit-digests.json')
+    need(all(lab.digest(ROOT / 'saved-recovery' / name) == digest for name, digest in kit_hashes.items()),
+         'ORIGINAL_KIT_CARD_NEVER_REFRESHED')
+    run = lab.Run(ROOT / 'native')
+    run.enforce_workload_envelope()
+    need(all(not any(n['processes'].values()) for n in run.status()['nodes']), 'RETAINED_NATIVE_STOPPED')
+    roles = read(ROOT / 'runtime.json')['roles']
+    wallet = Path(correction['wallet_path'])
+    need(wallet.parent == ROOT / 'native/bin' and lab.digest(wallet) == correction['wallet_sha256']
+         and wallet.stat().st_mode & 0o777 == 0o500, 'SAME_REVIEWED_IMMUTABLE_CLIENT')
+    roles = {**roles, 'wallet': dict(path=str(wallet), sha256_hex=correction['wallet_sha256'])}
+    journey = object.__new__(Journey)
+    journey.lab, journey.run, journey.roles = lab, run, roles
+    journey.deadline = origin['monotonic_deadline']
+    names = [p.name.split('-')[0] for directory in (ROOT, ROOT / 'captures', ROOT / 'restore-control')
+             for p in directory.iterdir()]
+    journey.serial = max([int(n) for n in names if n.isdecimal()] + [0]) + 100
+    journey.handovers = len(list(ROOT.glob('*-all-four-handover.json')))
+    journey.processes, journey.provider = [], None
+    journey.native_live, journey.lost = False, True
+    journey.clock_origin = read(ROOT / 'service-origin.json')['unix_seconds']
+    journey.last_control, journey.status_cache = 0, {}
+    forecasts = list(ROOT.glob('*-prospective-pndr-capacity.json'))
+    need(len(forecasts) == 1, 'ORIGINAL_FORECAST_REQUIRED')
+    journey.forecast = read(forecasts[0])
+    journey.history, journey.working = ROOT / 'history', ROOT / 'handover-history'
+    generated = read(run.path / 'generated-public.json')
+    public = {n['operator_id']: n for n in generated['validators']}
+    journey.nodes = [{**n, **public[n['operator_id']]} for n in run.manifest['validators']]
+    journey.tokens = {n['operator_id']: (run.path / 'validators' / n['operator_id'] / 'metrics-token').read_text().strip()
+                      for n in journey.nodes}
+    try:
+        journey.clock()
+        journey.provider, _ = journey.spawn('original-providers-pre-fence-resume',
+            [roles['provider']['path'], '--local-current', ROOT / 'provider-plan'])
+        journey.wait(lambda: (ROOT / 'p/c.sock').is_socket(), 'RETAINED_PROVIDER_STARTUP', 900)
+        # Same-UID Unix transport requires a nonzero peer PID. User/mount isolation
+        # denies outside-process aliases as well as direct masked paths.
+        left, right = socket.socketpair()
+        probes = [ROOT / 'original-kit-digests.json', ROOT / 'history', ROOT / 'w/operator/recovery-backend']
+        probes += [Path('/proc') / str(pid) / 'root' / str(path).lstrip('/')
+                   for pid in (os.getpid(), journey.provider.pid) for path in probes[:3]]
+        script = ("import os,socket,struct,sys\n"
+                  "p,u,g=struct.unpack('3i',socket.socket(fileno=int(sys.argv[1])).getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))\n"
+                  "assert p>0 and u==os.getuid()\n"
+                  "for name in sys.argv[2:]:\n"
+                  " try: fd=os.open(name,os.O_RDONLY)\n"
+                  " except (PermissionError,FileNotFoundError): continue\n"
+                  " os.close(fd); raise AssertionError(name)\n")
+        try:
+            subprocess.run(journey.sandbox(['/usr/bin/python3', '-c', script, right.fileno(), *probes]),
+                           pass_fds=(right.fileno(),), check=True, capture_output=True, timeout=30)
+        finally:
+            left.close()
+            right.close()
+        journey.record('shared-pid-loss-boundary', dict(status='PASS', peer_pid_positive=True,
+                       direct_and_proc_aliases_denied=list(map(str, probes)), old_owner_mode='000'))
+        journey.record('retained-restore-native-start', run.start())
+        journey.native_live = True
+        journey.wait(lambda: min(journey.health()[1]) >= 2, 'SAME_NATIVE_RESTART', 300)
+        journey.ready()
+        restored = journey.phase('restore-resume')
+        journey.record('pre-fence-interruption-same-destination-resumed', restored)
+        # All observations below are controller-only; restore input above was {}.
+        observed = read(ROOT / 'owner-293-command-output.json')
+        duplicate = read(ROOT / 'owner-339-command-output.json')
+        need(observed['claims'] == [] and observed['reserve_results'] == duplicate['reserve_results']
+             and len(observed['candidates']) == 1 and observed['candidates'][0]['action'] == 11,
+             'RETAINED_ONE_CAPTURE_NO_PRELOSS_REALIZATION')
+        capture = dict(candidate=observed['candidates'][0], confirmed=observed['result'],
+                       submitted=read(ROOT / 'owner-242-command-output.json')['result'],
+                       protected_selection=observed['protected_selection'], duplicate_confirm_no_credit=True,
+                       terminal_duplicate=read(ROOT / 'owner-378-terminal-output.json')['result'])
+        need(capture['confirmed']['reserve_result']['amount'] > 0, 'EXACT_PENDING_POSITIVE_CAPTURE')
+        return finish_recovered(journey, run, lab, capture, [capture], kit_hashes,
+                                read(ROOT / '0423-loss-boundary.json'), restored)
+    finally:
+        try:
+            journey.record('restore-continuation-owned-native-cleanup', run.stop())
+        finally:
+            journey.record('restore-continuation-owned-children-cleanup', journey.stop_children())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('preflight', 'run', 'continue-initial-protection'))
+    parser.add_argument('command', choices=('preflight', 'run', 'continue-initial-protection', 'continue-restore'))
     parser.add_argument('--artifact-build', required=True)
     parser.add_argument('--worker-build', required=True)
     parser.add_argument('--engine-guard-candidate', type=Path, required=True)
@@ -521,6 +649,10 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     lab = module('p10_lab', CHECKOUT / 'scripts/cec-lab')
     artifacts = module('p10_artifacts', CHECKOUT / 'scripts/cec_artifacts.py')
+    if args.command == 'continue-restore':
+        need(args.review is not None and args.client_correction is not None, 'RESTORE_REVIEW_REQUIRED')
+        print(json.dumps(continue_restore(args, lab), sort_keys=True))
+        return
     if args.command == 'continue-initial-protection':
         need(args.client_correction is not None, 'CLIENT_CORRECTION_REQUIRED')
         print(json.dumps(continue_initial_protection(args, lab, artifacts), sort_keys=True))
