@@ -1,0 +1,626 @@
+//! Genuine P8 core composition. Public block inputs are COMPONENT_PUBLIC_INPUTS.
+use cec_core::{
+    certificate::{Certificate, Receipt, ReceiptProfile, Roster, Vote},
+    cj,
+    wire::{Phase, put_bytes},
+};
+use cec_crypto::NativeCrypto;
+use cec_ledger::{
+    BlockContext, ConsensusTime, InitializationTrust, Ledger, NativeBlockInput, NativePower,
+    paged_state::{PagedLedger, PublicPaymentRow},
+};
+use cec_nam::{
+    dpos::{self, Witness},
+    fees::{ResourcePolicy, ResourceUsage},
+    genesis::{self, Genesis},
+    genesis_partition as gp,
+    note::{self, FieldBytes, NATIVE},
+    operation::{Body, Candidate, Kind},
+    proof::Artifacts,
+    registry::GenesisConfig,
+    supply::{self, Allocation, Bootstrap, NativeSupply},
+};
+use cec_store::{
+    DurableWriter, ProvisionedIdentity, VoteOutcome, WriterConfig, WriterResourceLimits,
+};
+use ed25519_dalek::{Signer, SigningKey};
+use libp2p_identity::Keypair;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+pub(super) struct Core {
+    pub ledger: Ledger,
+    pub initial: Ledger,
+    pub pages: PagedLedger,
+    pub writers: Vec<DurableWriter>,
+    pub proofs: dpos::Artifacts,
+    pub proof_count: usize,
+    pub own_pool: [u8; 32],
+    pub foreign_pool: [u8; 32],
+    crypto: NativeCrypto,
+    initial_backing: BTreeMap<[u8; 32], dpos::Units>,
+    root: std::path::PathBuf,
+    journal: Vec<(BlockContext, Vec<Vec<u8>>, NativeBlockInput)>,
+}
+
+pub(super) fn field(n: u64) -> FieldBytes {
+    let mut b = [0; 32];
+    b[..8].copy_from_slice(&n.to_le_bytes());
+    FieldBytes::new(b).unwrap()
+}
+fn owner(secret: FieldBytes) -> FieldBytes {
+    FieldBytes::from_field(note::owner(secret.field()).unwrap())
+}
+fn config(root: &Path, i: usize) -> WriterConfig {
+    WriterConfig {
+        database: root.join(format!("db-{i}")),
+        identity: root.join(format!("identity-{i}")),
+    }
+}
+fn vote(result: VoteOutcome) -> Vote {
+    match result {
+        VoteOutcome::Vote(v) => v.vote,
+        other => panic!("guarded vote required: {other:?}"),
+    }
+}
+fn certificate(l: &Ledger, r: &Roster, phase: Phase, votes: &[Vote]) -> Certificate {
+    Certificate::collect(&l.context(), r, phase, votes[0].tx, votes).unwrap()
+}
+
+impl Core {
+    pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
+        let identities = (0..4)
+            .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
+            .collect::<Vec<_>>();
+        let public = identities
+            .iter()
+            .map(ProvisionedIdentity::public_key)
+            .collect::<Vec<_>>();
+        let artifacts = Arc::new(Artifacts::derive().unwrap());
+        let policy = ResourcePolicy {
+            weights: ResourceUsage {
+                public_bytes: 1,
+                decode_items: 1,
+                monetary_proofs: 1,
+                auth_signatures: 1,
+                state_queries: 1,
+                nullifier_writes: 1,
+                output_appends: 1,
+            },
+            max_public_bytes: 1_048_576,
+            max_work: 2_000_000,
+        };
+        let finalizer = SigningKey::from_bytes(&[41; 32]);
+        let bootstrap = Bootstrap {
+            network: [9; 32],
+            native_precision: 0,
+            admission_key: finalizer.verifying_key().to_bytes(),
+        }
+        .encode()
+        .unwrap();
+        let native = NativeSupply {
+            precision: 0,
+            genesis_issued: supply::GENESIS_CEC,
+            future_issued: 0,
+            burned: 0,
+            eligible_rewards: 0,
+        };
+        let registry = supply::encode_registry(&native, &[]).unwrap();
+        // Exact self-bond allocations leave neither financial owner an ordinary note.
+        let own_amount = 1_200_000_000;
+        let foreign_amount = 100_000_000;
+        let allocations = [
+            Allocation {
+                asset: NATIVE,
+                ordinal: 0,
+                amount: own_amount,
+                owner: owner(own),
+            },
+            Allocation {
+                asset: NATIVE,
+                ordinal: 1,
+                amount: foreign_amount,
+                owner: owner(foreign),
+            },
+            Allocation {
+                asset: NATIVE,
+                ordinal: 2,
+                amount: 150 * gp::TRILLION - own_amount - foreign_amount,
+                owner: owner(field(44)),
+            },
+            Allocation {
+                asset: NATIVE,
+                ordinal: 3,
+                amount: 50 * gp::TRILLION,
+                owner: owner(field(44)),
+            },
+        ];
+        let allocation_bytes = supply::encode_allocations(&allocations).unwrap();
+        let input = GenesisConfig {
+            bootstrap: &bootstrap,
+            registry: &registry,
+            allocations: &allocation_bytes,
+        };
+        let unpartitioned =
+            genesis::build(&input, artifacts.identity(), policy.id().unwrap()).unwrap();
+        let trust = genesis::Trust {
+            artifact: genesis::artifact_identity(&unpartitioned),
+            proof: artifacts.identity(),
+            policy: policy.id().unwrap(),
+        };
+        let ordinary = Genesis::authenticate(&unpartitioned, &trust).unwrap();
+        let mut plan = gp::Plan {
+            config: gp::Config {
+                network: [9; 32],
+                campaign: [181; 32],
+                rules: [182; 32],
+                cutoff_policy: [183; 32],
+                finalizer: finalizer.verifying_key().to_bytes(),
+                protocol_self_bond_minimum: 1,
+                schedule: gp::Schedule {
+                    origin_height: 10,
+                    interval_blocks: 172800,
+                },
+                classes: vec![
+                    gp::AllocationClass::PublicRecipient,
+                    gp::AllocationClass::PublicRecipient,
+                    gp::AllocationClass::PublicRecipient,
+                    gp::AllocationClass::PeerLync,
+                ],
+            },
+            registrations: vec![],
+            instructions: vec![],
+            finalizer_signature: [0; 64],
+        };
+        let rc = plan
+            .registration_context(
+                ordinary.allocations(),
+                artifacts.identity(),
+                policy.id().unwrap(),
+            )
+            .unwrap();
+        let mut order = (0..4u8)
+            .map(|i| {
+                let key = SigningKey::from_bytes(&[111 + i; 32]);
+                (
+                    gp::stable_pool_id([9; 32], key.verifying_key().to_bytes()),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>();
+        order.sort_by_key(|(pool, _)| *pool);
+        for (rank, (_, i)) in order.into_iter().enumerate() {
+            let operator = SigningKey::from_bytes(&[111 + i; 32]);
+            let consensus = SigningKey::from_bytes(&[121 + i; 32]);
+            let rate = [0, 250_000, 500_000, 1_000_000][rank];
+            let registration = gp::Registration {
+                pool: gp::stable_pool_id([9; 32], operator.verifying_key().to_bytes()),
+                operator: operator.verifying_key().to_bytes(),
+                consensus: consensus.verifying_key().to_bytes(),
+                financial_owner: owner(if rank == 2 { foreign } else { own }),
+                initial_commission: rate,
+                commission: rate,
+                maximum_commission: rate,
+                self_bond_minimum: 1,
+                metadata: "P12 component pool".into(),
+                sequence: 0,
+                paused: false,
+                retired: false,
+            };
+            plan.registrations.push(gp::SignedRegistration {
+                admin_signature: operator
+                    .sign(&registration.admin_message(rc).unwrap())
+                    .to_bytes(),
+                consensus_pop: consensus
+                    .sign(&registration.pop_message(rc).unwrap())
+                    .to_bytes(),
+                registration,
+            });
+        }
+        plan.registrations.sort_by_key(|r| r.registration.pool);
+        let own_pool = plan
+            .registrations
+            .iter()
+            .find(|r| r.registration.commission == 250_000)
+            .unwrap()
+            .registration
+            .pool;
+        let foreign_pool = plan
+            .registrations
+            .iter()
+            .find(|r| r.registration.financial_owner == owner(foreign))
+            .unwrap()
+            .registration
+            .pool;
+        let ic = plan
+            .instruction_context(
+                ordinary.allocations(),
+                artifacts.identity(),
+                policy.id().unwrap(),
+            )
+            .unwrap();
+        let owners = gp::OwnerArtifacts::derive().unwrap();
+        for (ordinal, secret) in [(0, own), (1, foreign)] {
+            let instruction = gp::Instruction {
+                allocation: gp::AllocationKey {
+                    asset: NATIVE,
+                    ordinal,
+                },
+                revision: 1,
+                legs: plan
+                    .registrations
+                    .iter()
+                    .filter(|r| r.registration.financial_owner == owner(secret))
+                    .map(|r| gp::Leg {
+                        pool: r.registration.pool,
+                        amount: if r.registration.pool == own_pool {
+                            1_000_000_000
+                        } else {
+                            100_000_000
+                        },
+                        role: gp::Role::SelfBond,
+                    })
+                    .collect(),
+            };
+            plan.instructions.push(gp::SignedInstruction {
+                evidence: owners
+                    .prove(secret.field(), instruction.message(ic).unwrap())
+                    .unwrap(),
+                instruction,
+            });
+        }
+        plan.finalizer_signature = finalizer
+            .sign(
+                &plan
+                    .manifest_message(
+                        ordinary.allocations(),
+                        artifacts.identity(),
+                        policy.id().unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .to_bytes();
+        let bytes = genesis::build_partitioned(
+            &input,
+            artifacts.identity(),
+            policy.id().unwrap(),
+            &plan.encode().unwrap(),
+        )
+        .unwrap();
+        let trust = genesis::Trust {
+            artifact: genesis::artifact_identity(&bytes),
+            proof: artifacts.identity(),
+            policy: policy.id().unwrap(),
+        };
+        let g = Genesis::authenticate(&bytes, &trust).unwrap();
+        let roster = g.partition().pools().iter().zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
+        let descriptor = cj::encode(&serde_json::json!({
+            "schema_version":"cec-network-dpos-s05-p8-core-v1", "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
+            "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
+            "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},
+            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":5,"evidence_seconds":6,"unbonding_seconds":7,"local_profile_hex":hex::encode(cec_ledger::staking::reserve_core_profile())}
+        })).unwrap();
+        let trust = InitializationTrust {
+            genesis: trust,
+            descriptor: cec_ledger::descriptor_digest(&descriptor),
+        };
+        let crypto = NativeCrypto::new();
+        let make_ledger = || {
+            Ledger::initialize_nam(&crypto, artifacts.clone(), &descriptor, &bytes, &trust).unwrap()
+        };
+        let ledger = make_ledger();
+        let initial_backing = ledger
+            .staking()
+            .unwrap()
+            .pool_ids()
+            .into_iter()
+            .map(|p| {
+                (
+                    p,
+                    ledger
+                        .staking()
+                        .unwrap()
+                        .diagnostics_for(p)
+                        .unwrap()
+                        .backing,
+                )
+            })
+            .collect();
+        let pages = PagedLedger::import_genesis(&root.join("pages"), &ledger).unwrap();
+        let writers = identities
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                DurableWriter::create_nam_with_limits(
+                    config(root, i),
+                    id,
+                    make_ledger(),
+                    WriterResourceLimits {
+                        max_journal_bytes: 64 * 1024 * 1024 * 1024,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        Self {
+            initial: ledger.clone(),
+            ledger,
+            pages,
+            writers,
+            proofs: dpos::Artifacts::derive().unwrap(),
+            proof_count: 0,
+            own_pool,
+            foreign_pool,
+            crypto,
+            initial_backing,
+            root: root.to_path_buf(),
+            journal: vec![],
+        }
+    }
+    pub fn share(&self, pool: [u8; 32], secret: FieldBytes) -> Witness {
+        let s = self.ledger.staking().unwrap();
+        let credit = s
+            .commission_credit_through(pool, self.ledger.height())
+            .unwrap();
+        Witness::adoption(
+            s.binding(),
+            s.checkpoint(),
+            credit.identity,
+            secret.field(),
+            credit.metadata.clone(),
+            self.ledger.descriptor().nam_context().identity(),
+            FieldBytes::new(self.ledger.root()).unwrap(),
+        )
+        .unwrap()
+        .with_commission_selection(credit.selection())
+        .unwrap()
+    }
+    pub fn capture(&self, pool: [u8; 32], secret: FieldBytes) -> Witness {
+        let s = self.ledger.staking().unwrap();
+        Witness::reserve_capture(
+            s.binding(),
+            s.checkpoint(),
+            s.reserve_selection(pool).unwrap(),
+            secret.field(),
+            self.ledger.descriptor().nam_context().identity(),
+            FieldBytes::new(self.ledger.root()).unwrap(),
+        )
+        .unwrap()
+    }
+    pub fn realize(&self, result: [u8; 32], secret: FieldBytes) -> Witness {
+        let s = self.ledger.staking().unwrap();
+        Witness::reserve_realization(
+            s.binding(),
+            s.checkpoint(),
+            result,
+            secret.field(),
+            s.reserve_realization_metadata(result).unwrap(),
+            self.ledger.descriptor().nam_context().identity(),
+            FieldBytes::new(self.ledger.root()).unwrap(),
+        )
+        .unwrap()
+    }
+    pub fn prove(&mut self, witness: &Witness) -> Candidate {
+        let evidence = self.proofs.prove(witness).unwrap();
+        self.proofs.verify(&evidence).unwrap();
+        self.proof_count += 1;
+        Candidate {
+            body: Body {
+                context: self.ledger.descriptor().nam_context().clone(),
+                root: evidence.statement.native_root,
+                nullifiers: evidence.statement.nullifiers.clone(),
+                outputs: evidence.statement.payout_commitment.into_iter().collect(),
+                fee: 0,
+                kind: Kind::DposClaim {
+                    statement: evidence.statement.encode().unwrap(),
+                },
+            },
+            proof: evidence.proof,
+            signature: None,
+        }
+    }
+    pub fn rejects_candidate(&self, candidate: &Candidate) -> bool {
+        match candidate.encode() {
+            Ok(bytes) => self.ledger.verify_payment(&self.crypto, &bytes).is_err(),
+            Err(_) => true,
+        }
+    }
+    pub fn apply(&mut self, candidate: Option<&Candidate>) {
+        let entries = candidate
+            .map(|c| {
+                let bytes = c.encode().unwrap();
+                self.ledger.verify_payment(&self.crypto, &bytes).unwrap();
+                let r = self.ledger.cec_roster_at(self.ledger.height() + 1).unwrap();
+                let rv = self
+                    .writers
+                    .iter()
+                    .map(|w| vote(w.reserve(&bytes).unwrap()))
+                    .collect::<Vec<_>>();
+                let rc = certificate(&self.ledger, &r, Phase::Reserve, &rv);
+                let pv = self
+                    .writers
+                    .iter()
+                    .map(|w| vote(w.publish(&bytes, &rc.encode().unwrap()).unwrap()))
+                    .collect::<Vec<_>>();
+                let pc = certificate(&self.ledger, &r, Phase::Publish, &pv);
+                let mut entry = vec![];
+                put_bytes(
+                    &mut entry,
+                    &Receipt::encode_selected(&bytes, &rc, &pc, ReceiptProfile::Nam).unwrap(),
+                )
+                .unwrap();
+                vec![entry]
+            })
+            .unwrap_or_default();
+        let h = self.ledger.height() + 1;
+        let mut engine = [91; 32];
+        engine[..8].copy_from_slice(&h.to_le_bytes());
+        let ctx = BlockContext {
+            height: h,
+            time: Some(ConsensusTime {
+                seconds: h as i64,
+                nanos: 37,
+            }),
+            engine_hash: Some(engine),
+        };
+        let powers = |height| {
+            let mut p = self
+                .ledger
+                .staking()
+                .unwrap()
+                .authority_at(height)
+                .unwrap()
+                .into_iter()
+                .map(|v| NativePower {
+                    consensus: v.consensus,
+                    power: v.power,
+                })
+                .collect::<Vec<_>>();
+            p.sort_by_key(|p| p.consensus);
+            p
+        };
+        let native = NativeBlockInput {
+            current: powers(h),
+            next: powers(h + 1),
+            evidence_hash: [188; 32],
+            evidence: vec![],
+        };
+        let expected = self
+            .ledger
+            .prepare_with_native_context(&self.crypto, ctx, &entries, &native)
+            .unwrap();
+        let pages = self
+            .pages
+            .prepare_with_native_context(&self.crypto, ctx, &entries, &native)
+            .unwrap();
+        assert_eq!(expected.state_hash(), pages.state_hash());
+        for writer in &self.writers {
+            let record = writer
+                .prepare_checkpoint_with_native_context(ctx, &entries, engine, &native)
+                .unwrap();
+            writer.commit_checkpoint(h, record.input_hash).unwrap();
+            assert_eq!(
+                writer.snapshot().unwrap().state_hash(),
+                expected.state_hash()
+            );
+        }
+        self.ledger.activate(&expected).unwrap();
+        self.pages.activate(&pages).unwrap();
+        self.journal.push((ctx, entries, native));
+        self.conservation();
+    }
+    pub fn replay_and_reopen(&mut self) {
+        let mut replay = self.initial.clone();
+        for (context, entries, native) in &self.journal {
+            let checked = replay
+                .prepare_with_native_context(&self.crypto, *context, entries, native)
+                .unwrap();
+            replay.activate(&checked).unwrap();
+        }
+        assert_eq!(replay.state_hash(), self.ledger.state_hash());
+        assert_eq!(
+            replay.staking().unwrap().encode().unwrap(),
+            self.ledger.staking().unwrap().encode().unwrap()
+        );
+        self.writers.clear();
+        self.writers = (0..4)
+            .map(|i| {
+                let writer = DurableWriter::open_nam_with_limits(
+                    config(&self.root, i),
+                    self.initial.clone(),
+                    WriterResourceLimits {
+                        max_journal_bytes: 64 * 1024 * 1024 * 1024,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    writer.snapshot().unwrap().state_hash(),
+                    self.ledger.state_hash()
+                );
+                assert_eq!(
+                    writer
+                        .snapshot()
+                        .unwrap()
+                        .staking()
+                        .unwrap()
+                        .encode()
+                        .unwrap(),
+                    self.ledger.staking().unwrap().encode().unwrap()
+                );
+                writer
+            })
+            .collect();
+    }
+    pub fn public_accounting(&self) -> serde_json::Value {
+        let state = self.ledger.staking().unwrap();
+        let pools = state.pool_ids().into_iter().map(|pool| {
+            let d = state.diagnostics_for(pool).unwrap();
+            serde_json::json!({"pool":hex::encode(pool),"backing_quanta":d.backing.get(),"live_reserve_quanta":d.commission_reserve.get(),"held_reserve_quanta":d.held_reserve.get(),"funded_reward_quanta":d.funded_rewards.to_string(),"minted_share_units":d.commission_units.get(),"materialized_share_units":d.commission_materialized_units.get(),"outstanding_share_units":d.commission_units.checked_sub(d.commission_materialized_units).unwrap().get(),"pending_reserve_quanta":d.commission_pending_reserve.get(),"realized_reserve_quanta":d.commission_materialized_reserve.get(),"paid_native_quanta":d.paid_native.to_string()})
+        }).collect::<Vec<_>>();
+        serde_json::json!({"height":self.ledger.height(),"funded_subsidy_atoms":state.funded_subsidy_atoms().to_string(),"funded_fee_atoms":state.funded_fee_atoms().to_string(),"ordinary_tree_count_initial":self.initial.tree_size(),"ordinary_tree_count_final":self.ledger.tree_size(),"ordinary_tree_root_unchanged":self.initial.root()==self.ledger.root(),"pools":pools})
+    }
+    pub fn accrue(&mut self, require_share: bool) {
+        for _ in 0..96 {
+            self.apply(None);
+            let s = self.ledger.staking().unwrap();
+            if s.diagnostics_for(self.own_pool).unwrap().commission_reserve > dpos::Units::ZERO
+                && (!require_share
+                    || s.commission_credit_through(self.own_pool, self.ledger.height())
+                        .is_ok())
+            {
+                return;
+            }
+        }
+        panic!("bounded funded accounting did not produce mixed commission inventory");
+    }
+    pub fn conservation(&self) {
+        let s = self.ledger.staking().unwrap();
+        let mut assets = 0u128;
+        for pool in s.pool_ids() {
+            let d = s.diagnostics_for(pool).unwrap();
+            let actual = u128::from(d.backing.get())
+                + u128::from(d.held_reserve.get())
+                + u128::from(d.commission_reserve.get())
+                + d.paid_native;
+            assert_eq!(
+                actual,
+                u128::from(self.initial_backing[&pool].get()) + d.funded_rewards
+            );
+            assert_eq!(d.paid_native, 0);
+            assets += actual;
+        }
+        assert_eq!(
+            assets,
+            self.initial_backing
+                .values()
+                .map(|x| u128::from(x.get()))
+                .sum::<u128>()
+                + (s.funded_subsidy_atoms() + s.funded_fee_atoms()) * u128::from(dpos::Q)
+        );
+        assert_eq!(self.ledger.root(), self.initial.root());
+    }
+}
+
+impl crate::wallet_store::pndr_recovery::DposRecoveryView for Core {
+    fn note_tree(&mut self) -> crate::Result<([u8; 32], u64)> {
+        Ok((self.ledger.root(), self.ledger.tree_size()))
+    }
+    fn staking(&mut self) -> crate::Result<Option<cec_ledger::staking::State>> {
+        Ok(self.ledger.staking().cloned())
+    }
+    fn accepted_root(&mut self, root: &[u8; 32]) -> crate::Result<bool> {
+        Ok(self.ledger.accepted_roots().contains(root))
+    }
+    fn applied(&mut self, tx: &[u8; 32]) -> crate::Result<Option<(u64, u32)>> {
+        Ok(self.ledger.applied().get(tx).copied())
+    }
+    fn payment_count(&self) -> crate::Result<u64> {
+        Ok(self.ledger.committed_payments().len() as u64)
+    }
+    fn payment(&mut self, index: u64) -> crate::Result<PublicPaymentRow> {
+        self.pages
+            .payment(index)
+            .map_err(|_| crate::WalletError::History)
+    }
+}

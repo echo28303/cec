@@ -486,6 +486,18 @@ impl CurrentWallet {
                 if !self.genesis.ledger().descriptor().dpos_reserve_capture() {
                     return Err(WalletError::Network);
                 }
+                // Live P9/P10 retain their original single-realization scope.
+                // The core store separately locks each immutable result, so
+                // archived R1 does not prohibit component continuation of R2.
+                if self
+                    .wallet
+                    .store
+                    .dpos_plans()?
+                    .iter()
+                    .any(|p| p.public().is_ok_and(|s| s.action == Action::RealizeReserve))
+                {
+                    return Err(WalletError::Limit);
+                }
                 let identity = id(&result)?;
                 let protected = self.wallet.store.dpos_result(&identity)?;
                 let result = checked(state.reserve_result_by_identity(identity))?;

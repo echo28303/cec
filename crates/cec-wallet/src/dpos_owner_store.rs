@@ -352,7 +352,9 @@ impl WalletStore {
         let statement = plan.public()?;
         // Optional capture cannot spend its own later realization's plan slot.
         // The exact local P9 permit has three prospective EMPTY attempts and
-        // one eventual realization, rather than an unbounded owner lifecycle.
+        // one eventual realization. Distinct confirmed results may each be
+        // realized; the result source lock below excludes a second realization
+        // of the same result, including different output randomness.
         if plans.len() >= MAX_PLANS
             || (statement.action == cec_nam::dpos::Action::CaptureReserve
                 && (plans.len() + 2 > MAX_PLANS
@@ -364,11 +366,6 @@ impl WalletStore {
                         })
                         .count()
                         >= MAX_RESERVE_CAPTURES))
-            || (statement.action == cec_nam::dpos::Action::RealizeReserve
-                && plans.iter().any(|p| {
-                    p.public()
-                        .is_ok_and(|s| s.action == cec_nam::dpos::Action::RealizeReserve)
-                }))
         {
             return Err(WalletError::Limit);
         }
@@ -674,6 +671,10 @@ impl WalletStore {
         drop(expect);
         // Enumerate owning namespaces as well as following references: an orphan
         // candidate/status/claim/source cannot disappear behind a missing plan.
+        let known_keys = inventory
+            .values()
+            .flat_map(|keys| keys.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>();
         for (prefix, expected) in inventory {
             let page = self.engine.prefix(
                 &prefix,
@@ -690,6 +691,32 @@ impl WalletStore {
                     != expected
             {
                 return Err(WalletError::Artifact);
+            }
+        }
+        // Reject unknown DPoS namespaces too, rather than silently ignoring
+        // unsupported inventory. Page within existing limits; fail on the first
+        // unknown key, so traversal is bounded by the expected closure plus one.
+        let current_prefix = CurrentIndexKey::new(b"dpos-")?;
+        for prefix in [b"p/dpos-".as_slice(), current_prefix.as_bytes()] {
+            let mut cursor = None;
+            let mut seen = 0usize;
+            loop {
+                let page = self.engine.prefix(
+                    prefix,
+                    cursor.as_ref(),
+                    32,
+                    indexed_store::MAX_PAGE_BYTES,
+                )?;
+                for (key, _) in page.rows {
+                    seen = seen.checked_add(1).ok_or(WalletError::Limit)?;
+                    if seen > known_keys.len() || !known_keys.contains(&key) {
+                        return Err(WalletError::Artifact);
+                    }
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
             }
         }
         Ok(())

@@ -334,3 +334,65 @@ common F with F+1. Actual epoch transitions require the unchanged H01 process;
 the journey does not deliberately wait for another epoch. This scope does not
 qualify redemption, provider replacement, validator recovery, arbitrary mixed
 staking-state restoration or mainnet availability.
+
+## P12 mixed commission inventory (maintained core/archive only)
+
+`cec-wallet`'s `pndr_recovery::audit_commission_inventory` joins the existing
+private owner audit to the selected common public state. Its private typed domain
+comes from the original descriptor: P11 SHARE, P10 Reserve, or the source-bound
+P8 core descriptor with network admission disabled. Archive rows cannot select a
+broader policy. The audit returns ownership DATA, never a replay token, provider
+FENCE authorization, recovery completion or a writable wallet. Existing P10/P11
+wrappers retain their original permit, selected-context and ordinary-state gates;
+P11 still allows at most two SHARE plans, no Reserve results and only its
+original single-owner global claim shape. Live Reserve
+commands retain their single-realization limit; the core store instead excludes
+reuse by the exact frozen-result source lock, allowing distinct R1 and R2.
+
+The supported complete inventory consists of confirmed commission SHARE claims,
+confirmed positive pending CaptureReserve results, confirmed realized
+BondedReserve claims and confirmed EMPTY capture history. All are bonded and
+nonspendable. Every retained plan, candidate, status, source lock, result and claim
+must have its exact dependency; orphan and duplicate aliases fail closed. The
+shared audit checks owner/context, genuine retained candidate proofs, exact public
+inclusions, output openings, owner nullifiers, metadata/exposures, consumed sources,
+Reserve predecessors and contiguous SHARE cutoffs. It traverses the complete
+bounded private indexes, retaining the existing plan, capture and archive limits.
+
+Public operation coverage and private ownership coverage are different counts.
+A CaptureReserve has no claim output. A foreign owner's valid public claim needs
+no opening in this wallet. Conversely, every materialized credit and frozen result
+belonging to this owner requires its complete private representation, so an
+internally consistent stale subset fails. Missing credits cannot be repaired by
+taking the greatest locally retained cutoff. Outstanding unmaterialized SHARE
+units require no invented opening. The unchanged ordinary-note tree, empty
+ordinary/swap domains and absence of a liquid genesis allocation to this owner
+remain necessary for this transfer-free contract.
+
+SHARE quantities are ownership units; current NAV is derived from backing and
+supply. Reserve quantities are fixed asset quanta. A positive capture is already
+in `held`; realization replaces its pending representation with BondedReserve,
+without increasing `held`. In the supported no-exit history:
+
+- `backing + live_reserve + held + paid = initial + funded` (asset quanta);
+- `held = pending_positive_reserve + materialized_reserve` (a decomposition);
+- `materialized_share_units + outstanding_share_units = cumulative_minted_units`.
+
+Rate carry is arithmetic state, not another asset. Import and audit create no
+backing, supply, power, fee, payout, burn or ordinary note and clear no liability.
+Normal archive retention preserves uncertain and included-but-unconfirmed plans
+with their exact candidates and locks. `InventoryCompletion::Complete` classifies
+those states as `RecoveryGuarded`; `HistoryBoundJointRecovery::into_authorized`
+requires this check before activating publication authority. Absence of a reply
+is no cancellation authority.
+
+The P12 joined test uses fresh authenticated genesis, real proofs/signatures,
+common reward accounting, guarded writers and encrypted archive import/reopen.
+Its public block/time/evidence inputs are `COMPONENT_PUBLIC_INPUTS`. A private
+`cfg(test)` view reads the executed ledger/pages without manufacturing native
+verification authority. Its DATA storage adapters grant no production writer
+permission. Mixed native recovery, service availability, device-loss restoration,
+weighted recovery and public/default activation remain disabled and `NOT_RUN`.
+Their revisit trigger is a separately authorized broader wallet/testnet
+integration, not an automatic successor S05 campaign. S06 lifecycle work requires
+its own bounded authorization.

@@ -6,6 +6,11 @@ use std::{fs::File, path::Path};
 #[cfg(feature = "pndr-send-candidate")]
 #[path = "pndr_archive_order.rs"]
 mod archive_order;
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "dpos_inventory.rs"]
+mod dpos_inventory;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) use dpos_inventory::{InventoryCompletion, audit_commission_inventory};
 pub(crate) const DESCRIPTOR_CAP: usize = 4096;
 
 /// Independently retained original enrollment, not an archive-supplied flag.
@@ -842,7 +847,8 @@ fn audit_joint_financial_history(
 // The same audit reads only two existing authenticated replay types. Neither
 // recovered DATA nor a caller readiness flag can implement this private port.
 #[cfg(feature = "pndr-send-candidate")]
-trait DposRecoveryView {
+pub(crate) trait DposRecoveryView {
+    fn note_tree(&mut self) -> Result<(Id, u64)>;
     fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>>;
     fn accepted_root(&mut self, root: &Id) -> Result<bool>;
     fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>>;
@@ -851,6 +857,9 @@ trait DposRecoveryView {
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
+    fn note_tree(&mut self) -> Result<(Id, u64)> {
+        self.note_tree().map_err(|_| WalletError::History)
+    }
     fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
         self.staking().map_err(|_| WalletError::History)
     }
@@ -869,6 +878,9 @@ impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
+    fn note_tree(&mut self) -> Result<(Id, u64)> {
+        Ok((self.root(), self.tree_size()))
+    }
     fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
         self.staking().map_err(|_| WalletError::History)
     }
@@ -1009,11 +1021,16 @@ fn audit_joint_dpos_history(
     replay: &mut impl DposRecoveryView,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<()> {
+    store.audit_dpos_owner()?;
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if dpos_inventory::supports(genesis.ledger().descriptor()) {
+        audit_commission_inventory(store, replay, genesis.ledger(), InventoryCompletion::Retain)?;
+        return Ok(());
+    }
     let plans = store.dpos_plans()?;
     if plans.is_empty() {
         return Ok(());
     }
-    store.audit_dpos_owner()?;
     let state = replay
         .staking()
         .map_err(|_| WalletError::History)?
@@ -1296,6 +1313,7 @@ pub(crate) fn audit_p10_reserve_recovery(
     store.check_joint_selection(view.selection_hash())?;
     audit_joint_dpos_history(store, view, genesis)?;
     audit_transfer_free_dpos_native_positions(store, view, genesis)?;
+    audit_commission_inventory(store, view, genesis.ledger(), InventoryCompletion::Complete)?;
     store.audit_p10_zero_ordinary_state(genesis, view.root(), view.tree_size())?;
     store.check_joint_selection(view.selection_hash())
 }
@@ -1339,197 +1357,50 @@ fn audit_p11_share_state(
     genesis: &cec_abci::genesis::ApplicationGenesis,
     require_complete: bool,
 ) -> Result<serde_json::Value> {
-    use cec_ledger::staking::CommissionKind;
-    use cec_nam::dpos::{Action, Class, Units};
-    let descriptor = genesis.ledger().descriptor();
-    if !descriptor.dpos_share_recovery() {
+    if !genesis.ledger().descriptor().dpos_share_recovery() {
         return Err(WalletError::Network);
     }
-    store.audit_dpos_owner()?;
-    let state = view.staking()?.ok_or(WalletError::Network)?;
-    let secret = crate::nam_spending_secret(&*store.seed_copy()?)?;
-    let owner = cec_nam::note::owner(secret.field())
-        .map(cec_nam::note::FieldBytes::from_field)
-        .map_err(|_| WalletError::Crypto)?;
+    // Preserve the original narrow live profile; the shared semantic audit
+    // does not select or widen admission from recovered data.
     let plans = store.dpos_plans()?;
-    let claims = store.dpos_claims()?;
-    // Normal archive protection also contains the next pending plan. The
-    // restore boundary separately requires the already confirmed C1/C2 state.
-    if plans.len() > 2
-        || claims.len() > plans.len()
-        || (require_complete && (claims.is_empty() || claims.len() != plans.len()))
-        || !store.dpos_results()?.is_empty()
-    {
+    if plans.len() > 2 || !store.dpos_results()?.is_empty() {
         return Err(WalletError::RecoveryGuarded);
     }
-    let mut seen_claims = std::collections::BTreeSet::new();
-    let mut seen_credits = std::collections::BTreeSet::new();
-    let mut summary = Vec::new();
     let mut pending = 0usize;
-    let mut included = 0usize;
-    for plan in plans {
-        let witness = plan.witness(secret)?;
-        let statement = &witness.statement;
-        let selection = statement.commission_selection.ok_or(WalletError::History)?;
-        let status = store.dpos_status(&plan.id)?;
-        if statement.action != Action::Adopt
-            || statement.outputs.len() != 1
-            || !statement.nullifiers.is_empty()
-            || !statement.inputs.is_empty()
-            || statement.reserve_selection.is_some()
-            || statement.payout_atoms != 0
-            || statement.payout_commitment.is_some()
-            || statement.genesis_owner != owner
-            || statement.binding != state.binding()
-            || statement.profile != cec_nam::dpos::Artifacts::profile()
-            || statement.nam_context != descriptor.nam_context().identity()
-        {
-            return Err(WalletError::History);
-        }
-        let (commitment, metadata) = &statement.outputs[0];
-        let candidate = store.dpos_candidate(&plan.id)?;
-        let actual_inclusion = match candidate.as_ref() {
+    for plan in &plans {
+        let inclusion = match store.dpos_candidate(&plan.id)? {
             Some(candidate) => view.applied(&candidate.id)?,
             None => None,
         };
-        if require_complete && status.confirmed.is_none() {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        if actual_inclusion.is_none() {
+        if inclusion.is_none() {
             pending += 1;
-            if require_complete || pending > 1 {
-                return Err(WalletError::RecoveryGuarded);
-            }
-            let next = state
-                .commission_credit_through(metadata.pool, selection.through_height)
-                .map_err(|_| WalletError::History)?;
-            if next.identity != statement.entitlement
-                || next.selection() != selection
-                || next.metadata != *metadata
-                || state
-                    .financial_owner(metadata.pool)
-                    .map_err(|_| WalletError::History)?
-                    != owner
-                || state.source_consumed(statement.entitlement)
-            {
-                return Err(WalletError::History);
-            }
-            continue;
         }
-        included += 1;
-        let inclusion = actual_inclusion.ok_or(WalletError::History)?;
-        let candidate = candidate.ok_or(WalletError::Artifact)?;
-        if status.tx != Some(candidate.id) || status.confirmed.is_some_and(|at| at != inclusion) {
-            return Err(WalletError::History);
-        }
-        let credit = state
-            .commission_credits(metadata.pool)
-            .map_err(|_| WalletError::History)?
-            .get(&statement.entitlement)
-            .ok_or(WalletError::History)?;
-        let source = crate::wallet_store::dpos_owner_store::financial_source(statement)?
-            .ok_or(WalletError::History)?;
-        if credit.kind != CommissionKind::Shares
-            || credit.after_reward
-            || credit.selection() != selection
-            || credit.metadata != *metadata
-            || credit.applied_height != inclusion.0
-            || metadata.class != Class::Active
-            || metadata.units == Units::ZERO
-            || state
-                .financial_owner(metadata.pool)
-                .map_err(|_| WalletError::History)?
-                != owner
-            || !state.source_consumed(statement.entitlement)
-            || !state.commitments().contains(commitment)
-            || !seen_claims.insert(commitment.bytes())
-            || !seen_credits.insert((metadata.pool, credit.identity))
-        {
-            return Err(WalletError::History);
-        }
-        // Inclusion may precede local Confirm during ordinary settlement. The
-        // retained plan already owns the exact private opening; Confirm merely
-        // installs its ClaimData reference. Recovery itself requires confirmed
-        // rows and can never use this transient state to synthesize a lost C1.
-        let opening = witness
-            .output_claims()
-            .first()
-            .ok_or(WalletError::Artifact)?;
-        let nullifier = opening
-            .nullifier(statement.binding, statement.profile, secret.field())
-            .map_err(|_| WalletError::Crypto)?;
-        if opening
-            .commitment(statement.binding, statement.profile)
-            .map_err(|_| WalletError::Crypto)?
-            != *commitment
-            || opening.owner() != owner
-            || opening.metadata != *metadata
-            || opening.origin() != credit.identity
-            || state.claim_spent(nullifier.bytes())
-        {
-            return Err(WalletError::History);
-        }
-        if status.confirmed.is_some() {
-            let row = store.dpos_claim(&commitment.bytes())?;
-            if row.plan != plan.id
-                || row.binding != statement.binding
-                || row.profile != statement.profile
-                || row.claim != plan.outputs[0]
-            {
-                return Err(WalletError::History);
-            }
-        }
-        summary.push(serde_json::json!({
-            "claim":hex::encode(commitment.bytes()),
-            "opening_sha256":hex::encode(Sha256::digest(opening.encode().map_err(|_| WalletError::Artifact)?)),
-            "owner_nullifier_sha256":hex::encode(Sha256::digest(nullifier.bytes())),
-            "owner":hex::encode(owner.bytes()),"pool":hex::encode(metadata.pool),"units":metadata.units.get(),
-            "origin_height":metadata.effective_height,"source":hex::encode(source),
-            "origin":hex::encode(opening.origin()),"metadata_sha256":hex::encode(Sha256::digest(metadata.encode().map_err(|_| WalletError::Artifact)?)),
-            "predecessor":selection.predecessor,"through_height":selection.through_height,
-            "inclusion_height":inclusion.0,"inclusion_index":inclusion.1,"unspent":true,
-            "plan":hex::encode(plan.id),"transaction":hex::encode(candidate.id)
-        }));
     }
-    if state.commitments().len() != included || view.payment_count()? != included as u64 {
-        return Err(WalletError::History);
+    if pending > 1 {
+        return Err(WalletError::RecoveryGuarded);
     }
-    let mut pools = Vec::new();
-    for pool in state.pool_ids() {
-        let credits = state
-            .commission_credits(pool)
-            .map_err(|_| WalletError::History)?;
-        let mut cursor = state.config().initial_height - 1;
-        let mut claimed = Units::ZERO;
-        let mut ordered = credits.values().collect::<Vec<_>>();
-        ordered.sort_by_key(|credit| credit.through_height);
-        for credit in ordered {
-            if credit.kind != CommissionKind::Shares
-                || credit.from_height != cursor + 1
-                || !seen_credits.contains(&(pool, credit.identity))
-            {
-                return Err(WalletError::History);
-            }
-            cursor = credit.through_height;
-            claimed = claimed
-                .checked_add(credit.metadata.units)
-                .map_err(|_| WalletError::History)?;
-        }
-        let diagnostics = state
-            .diagnostics_for(pool)
-            .map_err(|_| WalletError::History)?;
-        if claimed != diagnostics.commission_materialized_units
-            || diagnostics.commission_materialized_reserve != Units::ZERO
-            || diagnostics.commission_pending_reserve != Units::ZERO
-            || diagnostics.paid_native != 0
-        {
-            return Err(WalletError::History);
-        }
-        pools.push(serde_json::json!({"pool":hex::encode(pool),"cursor":cursor,
-            "claimed_units":claimed.get(),"minted_units":diagnostics.commission_units.get()}));
+    let summary = audit_commission_inventory(
+        store,
+        view,
+        genesis.ledger(),
+        if require_complete {
+            InventoryCompletion::Complete
+        } else {
+            InventoryCompletion::Retain
+        },
+    )?;
+    if require_complete && summary.claims.is_empty() {
+        return Err(WalletError::RecoveryGuarded);
     }
-    summary.sort_by_key(|row| row["through_height"].as_u64());
-    Ok(serde_json::json!({"claims":summary,"pools":pools}))
+    // Preserve P11's original single-owner/global shape restriction. The core
+    // audit's owner-scoped coverage does not broaden this live wrapper.
+    let state = view.staking()?.ok_or(WalletError::Network)?;
+    if state.commitments().len() != summary.claims.len()
+        || view.payment_count()? != summary.claims.len() as u64
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    serde_json::to_value(summary).map_err(|_| WalletError::Artifact)
 }
 
 /// Test-only detached encrypted DATA audit against a genuine selected native
@@ -2387,6 +2258,21 @@ impl HistoryBoundJointRecovery {
         public_directory: &Path,
     ) -> Result<(WalletStore, cec_abci::incremental::VerifiedIncremental)> {
         self.check_current()?;
+        // Retention is intentionally permissive for uncertain protected work.
+        // Recovery completion must establish the stricter supported inventory
+        // before activating any publication/writer authority.
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if genesis.ledger().descriptor().dpos_share_recovery() {
+            audit_p11_share_state(&mut self.guarded.store, &mut self.replay, genesis, true)?;
+        } else if dpos_inventory::supports(genesis.ledger().descriptor()) {
+            audit_commission_inventory(
+                &mut self.guarded.store,
+                &mut self.replay,
+                genesis.ledger(),
+                InventoryCompletion::Complete,
+            )?;
+        }
+
         self.guarded
             .store
             .engine

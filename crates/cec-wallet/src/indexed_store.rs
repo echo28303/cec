@@ -27,6 +27,9 @@ use std::{
     time::Instant,
 };
 use zeroize::Zeroizing;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[path = "dpos_mixed_storage.rs"]
+pub(crate) mod dpos_mixed_storage;
 
 const SCHEMA: &str = "cec-wallet-store-v2-prototype-1";
 const HEAD: &[u8] = b"CEC-WALLET-INDEXED-HEAD-v2\n";
@@ -1040,6 +1043,8 @@ pub struct IndexedStore {
     failpoint: Option<Failpoint>,
     #[cfg(test)]
     fixture_export_hook: Option<RuntimeExportHook>,
+    #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+    component_data: Option<dpos_mixed_storage::ComponentData>,
 }
 
 pub struct Transaction<'a> {
@@ -1114,6 +1119,8 @@ impl IndexedStore {
             failpoint: None,
             #[cfg(test)]
             fixture_export_hook: None,
+            #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+            component_data: None,
         };
         if selected.rooted_manifest_commitment != digest(&encode_anchor(&store.anchor)?) {
             return Err(WalletError::JournalRollback);
@@ -1180,6 +1187,8 @@ impl IndexedStore {
             failpoint: None,
             #[cfg(test)]
             fixture_export_hook: None,
+            #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+            component_data: None,
         };
         store.restore_initialization_stage()?;
         #[cfg(test)]
@@ -1509,6 +1518,10 @@ impl IndexedStore {
         history_stage("GENERATION_GROWTH", growth)
     }
     pub(crate) fn check_native_writable(&mut self) -> Result<()> {
+        #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+        if self.component_data.is_some() {
+            return self.component_check_writable();
+        }
         self.check_current()?;
         if self.export_snapshot.is_some() {
             return Err(WalletError::Permissions);
@@ -2151,6 +2164,8 @@ impl IndexedStore {
                 failpoint: None,
                 #[cfg(test)]
                 fixture_export_hook: None,
+                #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+                component_data: None,
             };
             if private.rooted_manifest_commitment != digest(&encode_anchor(&reader.anchor)?) {
                 return Err(WalletError::JournalRollback);
@@ -2209,6 +2224,10 @@ impl IndexedStore {
         expected.check_current()
     }
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+        #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+        if self.component_data.is_some() {
+            return self.component_transaction();
+        }
         if self.export_snapshot.is_some() {
             return Err(WalletError::Permissions);
         }
@@ -2266,6 +2285,8 @@ impl IndexedStore {
                 failpoint: None,
                 #[cfg(test)]
                 fixture_export_hook: None,
+                #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+                component_data: None,
             },
         })
     }
@@ -2341,6 +2362,8 @@ impl IndexedStore {
             failpoint: None,
             #[cfg(test)]
             fixture_export_hook: None,
+            #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+            component_data: None,
         };
         // Parse the staged manifest itself before using copied root/metadata.
         // This proves that prepared head, actual ciphertext and all domain
@@ -2465,6 +2488,8 @@ impl IndexedStore {
             failpoint: None,
             #[cfg(test)]
             fixture_export_hook: None,
+            #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+            component_data: None,
         };
         reader.load_joint_manifest()?;
         Ok(FrozenExport {
@@ -2588,6 +2613,8 @@ impl IndexedStore {
             failpoint: None,
             #[cfg(test)]
             fixture_export_hook: None,
+            #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+            component_data: None,
         }
     }
 
@@ -3587,6 +3614,10 @@ impl IndexedStore {
     }
 
     fn check_current(&mut self) -> Result<()> {
+        #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+        if self.component_data.is_some() {
+            return self.component_check_current();
+        }
         self.check_export_control()?;
         if let Some(lease) = &self.history_overlay {
             lease.check().map_err(joint_error)?;
@@ -4526,6 +4557,10 @@ impl Transaction<'_> {
         Ok(self.store.anchor.generation)
     }
     pub fn commit(self) -> Result<u64> {
+        #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+        if self.store.component_data.is_some() {
+            return self.component_commit();
+        }
         if self.store.history_overlay.is_some() {
             return Err(WalletError::Permissions);
         }
@@ -6041,6 +6076,8 @@ pub(crate) mod tests {
             work: Work::default(),
             failpoint: None,
             fixture_export_hook: None,
+            #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+            component_data: None,
         };
         (directory, store)
     }
