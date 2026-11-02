@@ -1306,7 +1306,8 @@ fn checked_committed_replay(
 
 fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     if capacity == w::Capacity::DposI5LocalV1 {
-        return work == Path::new(l::PRIVATE_DPOS_I5).join("r/send");
+        return work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
+            || work.as_os_str() == Path::new(l::PRIVATE_DPOS_P10).join("p/send").as_os_str();
     }
     s26::j6(work)
         || (capacity == w::Capacity::S28LocalV1
@@ -1326,7 +1327,7 @@ fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
 }
 
 /// A complete authenticated FENCE authorizes exactly its declared successor.
-/// Only the S26, current S30 or exact current I5 restored service uses this parent;
+/// Only S26, current S30, or the exact I5/P10 restored service uses this parent;
 /// other retained paths keep their original signed-FENCE refusal behavior.
 pub(super) fn s26_successor_fence_matches(
     work: &Path,
@@ -1610,6 +1611,85 @@ mod successor_tests {
             ),
         ];
         assert!(!s26_successor_fence_matches(&work, &proof, parent, old));
+    }
+
+    #[test]
+    fn authenticated_p10_successor_requires_exact_original_pair_epoch_grants_and_head() {
+        // Genuine publication authentication: all five original-pair records
+        // are signed and verified before the path/epoch predicate is exercised.
+        let (pair, statement, raw) = signed_fence_for_capacity(w::Capacity::DposI5LocalV1);
+        let proof =
+            w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
+                .unwrap();
+        let run = Path::new(l::PRIVATE_DPOS_P10);
+        let work = run.join("p/send");
+        let parent = statement.native.head;
+        let writers = [
+            (2, statement.next_session, statement.next_grants[0]),
+            (2, statement.next_session, statement.next_grants[1]),
+        ];
+        assert!(s26_successor_fence_matches(&work, &proof, parent, writers));
+        for domain in 0..2 {
+            for generation in [statement.generation, 3] {
+                let mut wrong = writers;
+                wrong[domain].0 = generation;
+                assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+            }
+            let mut wrong = writers;
+            wrong[domain].1 = statement.session;
+            assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+            wrong = writers;
+            wrong[domain].2 = statement.next_grants[1 - domain];
+            assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+        }
+        assert!(!s26_successor_fence_matches(
+            &work, &proof, [99; 32], writers
+        ));
+        for tail in [
+            "q/send",
+            "r/send",
+            "p/recv",
+            "recovery/p/send",
+            "p/./send",
+            "p/../p/send",
+        ] {
+            assert!(!s26_successor_fence_matches(
+                &run.join(tail),
+                &proof,
+                parent,
+                writers
+            ));
+        }
+        for foreign in [
+            run.parent().unwrap().join("run-01/p/send"),
+            run.parent().unwrap().join("run-03/p/send"),
+            PathBuf::from(format!("{}-other/p/send", run.display())),
+        ] {
+            assert!(!s26_successor_fence_matches(
+                &foreign, &proof, parent, writers
+            ));
+        }
+        let (other_pair, other_statement, other_raw) =
+            signed_fence_for_capacity(w::Capacity::S28LocalV1);
+        let other = w::Committed::verify(
+            &other_pair,
+            other_statement,
+            other_raw.each_ref().map(Vec::as_slice),
+        )
+        .unwrap();
+        assert!(!s26_successor_fence_matches(&work, &other, parent, writers));
+        for index in 0..5 {
+            let mut changed = raw.clone();
+            changed[index][100] ^= 1;
+            assert!(
+                w::Committed::verify(
+                    &pair,
+                    statement.clone(),
+                    changed.each_ref().map(Vec::as_slice)
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
