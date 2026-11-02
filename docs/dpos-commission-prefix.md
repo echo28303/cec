@@ -243,6 +243,15 @@ cannot replace archived bytes. A zero ordinary-note balance is valid: completion
 also audits retained DPoS ownership, source consumption and pending results against
 the authenticated native ledger.
 
+This P10 path requires the pinned owner to have no genesis liquid allocation,
+an unchanged ordinary-note tree, exactly one positive retained Reserve result and
+empty ordinary note, delivery, send, intent and swap state. Orphan rows refuse as
+well as nonzero counters. The profile already forbids ordinary transfers and
+native payouts, so this checked case omits ordinary incoming-payment discovery.
+Original-pair grant/currentness checks, complete archive and native DPoS audits,
+route registration and FENCE remain required. General received-note recovery is
+outside this path.
+
 The original pair accepts factor rebinding only from authenticated kit-imported
 material and establishes successor writer authority through its maintained FENCE.
 A P10-only interruption boundary can stop after the durable FENCE/context while

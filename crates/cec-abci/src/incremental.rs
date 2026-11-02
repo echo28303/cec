@@ -1498,6 +1498,17 @@ impl GuardedRecoveryReplay {
     pub fn height(&self) -> u64 {
         self.completed.height()
     }
+    /// Ordinary-note tree identity from the completed exact-history replay.
+    pub fn note_tree(&self) -> Result<(Id, u64), ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let tree = (self.completed.root(), self.completed.tree_size());
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(tree)
+    }
     /// Recovered staking DATA is read only under the same exact-history lease.
     /// It grants neither a writer nor monetary application authority.
     pub fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>, ReplayError> {

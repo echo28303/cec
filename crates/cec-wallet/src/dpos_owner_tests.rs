@@ -362,6 +362,61 @@ fn genuine_reserve_wallet_pending_result_reentry_and_exact_realization() {
             )
             .unwrap();
     }
+    wallet.store.audit_p10_empty_ordinary_rows().unwrap();
+    // This NAM component has genuine owner proofs but no P10 admission. It
+    // exercises the shared empty-row guard, never fabricates P10 authority.
+    assert!(
+        wallet
+            .store
+            .audit_p10_zero_ordinary_state(&genesis, view.root(), view.tree_size())
+            .is_err()
+    );
+    let ordinary = cec_nam::note::Opening::new(
+        note::NATIVE,
+        1,
+        note::owner(secret.field())
+            .map(FieldBytes::from_field)
+            .unwrap(),
+    )
+    .unwrap();
+    let ordinary_note = crate::wallet_store::NamNoteData {
+        origin: genesis.ledger().genesis_hash(),
+        output_index: 0,
+        nullifier: ordinary.nullifier(secret.field()).unwrap().bytes(),
+        commitment: ordinary.commitment().unwrap().bytes(),
+        opening: ordinary.encode().unwrap().to_vec(),
+        internal: false,
+        position: 0,
+    };
+    let delivery_state = crate::wallet_store::pndr_import::DeliveryState {
+        disposition: crate::wallet_store::pndr_import::ImportDisposition::Pending,
+        next_payment: 0,
+        nullifier: None,
+    };
+    let mut delivery_key = b"nam-delivery-state/".to_vec();
+    delivery_key.extend(1u64.to_be_bytes());
+    wallet
+        .store
+        .prepare_export()
+        .unwrap()
+        .dpos_fixture_zero_ordinary_audit(
+            &publication_context,
+            publication_wallet,
+            &[
+                (
+                    retained_key(b"p/nam-note/", &ordinary_note.nullifier),
+                    serde_json::to_value(&ordinary_note).unwrap(),
+                ),
+                (
+                    crate::indexed_store::CurrentIndexKey::new(&delivery_key)
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec(),
+                    serde_json::to_value(&delivery_state).unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
     wallet
         .store
         .dpos_confirm_rows(&plan, tx, (1, 0), None, Some(&pending))

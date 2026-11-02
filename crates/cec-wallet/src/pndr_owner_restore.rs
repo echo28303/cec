@@ -1580,6 +1580,26 @@ fn restore_mode(
         directory(&owner_root)?;
     }
     if stop_after_fence {
+        // The ordinary runtime/native openers reject this exact retained guard
+        // before acquiring any owner authority. Retaining a verified FENCE does
+        // not make an interrupted restore ready for financial commands.
+        let keyring = quarantine.join("keyring");
+        if read(
+            &keyring.join(crate::pndr_owner_runtime::RESTORE_INCOMPLETE_MARKER),
+            64,
+        )?
+        .as_slice()
+            != b"CEC-OWNER-RESTORE-INCOMPLETE\n"
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        match fs::symlink_metadata(request.destination.join("restore-complete")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(WalletError::RecoveryGuarded),
+        }
+        native
+            .check_retained_epoch(&keyring)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
         let verified_height = view.height();
         drop((wallet, view));
         return Ok(OwnerRestoreReport {
@@ -1642,16 +1662,35 @@ fn restore_mode(
         "ADVANCE_HISTORY",
         services.advance_history(&mut wallet, &mut view, tip, deadline),
     )?;
-    let deliveries = restore_stage("DISCOVER_DELIVERIES", services.discover(Some(deadline)))?;
-    let imported = restore_stage(
-        "IMPORT_DELIVERIES",
-        services.import_discovered(&mut wallet, &mut view, deliveries),
-    )?;
-    let available_received = imported.iter().filter(|d| d.spendable).count();
-    let nullifiers = imported
-        .iter()
-        .filter_map(|d| if d.spendable { d.nullifier } else { None })
-        .collect::<Vec<_>>();
+    let (available_received, nullifiers): (usize, Vec<cec_core::Id>) = if p10 {
+        // This exact profile admits only pending Reserve ownership and its
+        // nonspendable realization. The authenticated complete private/native
+        // audit must prove that no ordinary payment state or liquid ownership
+        // exists before omitting the unrelated incoming-payment discovery.
+        // An audit error refuses restoration; no worker failure selects this path.
+        restore_stage(
+            "P10_RESERVE_ONLY_SUFFIX_AUDIT",
+            crate::wallet_store::pndr_recovery::audit_p10_reserve_recovery(
+                &mut wallet.store,
+                &mut view,
+                &genesis,
+            ),
+        )?;
+        (0, Vec::new())
+    } else {
+        let deliveries = restore_stage("DISCOVER_DELIVERIES", services.discover(Some(deadline)))?;
+        let imported = restore_stage(
+            "IMPORT_DELIVERIES",
+            services.import_discovered(&mut wallet, &mut view, deliveries),
+        )?;
+        (
+            imported.iter().filter(|d| d.spendable).count(),
+            imported
+                .iter()
+                .filter_map(|d| if d.spendable { d.nullifier } else { None })
+                .collect(),
+        )
+    };
     let verified_height = view.height();
     let selection = view.selection_hash();
     restore_stage(
@@ -1703,6 +1742,16 @@ fn restore_mode(
         )?;
     }
     restore_stage("DISK_DPOS_OWNER", reopened.store.audit_dpos_owner())?;
+    if p10 {
+        restore_stage(
+            "P10_RESERVE_ONLY_DISK_AUDIT",
+            crate::wallet_store::pndr_recovery::audit_p10_reserve_recovery(
+                &mut reopened.store,
+                &mut reopened_view,
+                &genesis,
+            ),
+        )?;
+    }
     restore_stage("DISK_WRITABLE", reopened.store.check_native_writable())?;
     drop((reopened, reopened_view));
     retain_exact(

@@ -12,6 +12,9 @@ const P7_ROOT: &str =
 const P9_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
 
+const P10_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-02";
+
 type Id = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -738,7 +741,10 @@ pub fn verify_local_endpoint_files(
     let p9 = root
         .parent()
         .is_some_and(|parent| parent.as_os_str() == std::path::Path::new(P9_ROOT).as_os_str());
-    need((i5 || p6 || p7 || p9) == (expected_capacity == DposI5Local::identity()))?;
+    let p10 = root
+        .parent()
+        .is_some_and(|parent| parent.as_os_str() == std::path::Path::new(P10_ROOT).as_os_str());
+    need((i5 || p6 || p7 || p9 || p10) == (expected_capacity == DposI5Local::identity()))?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
     let mut current = R::new(&enrollment);
     current.tag(b"PNDRS17EN\x01")?;
@@ -758,6 +764,12 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     let p9 = std::path::Path::new(P9_ROOT).join("p");
     if endpoint.as_os_str() == p9.join("c.sock").as_os_str() {
         return Ok(p9);
+    }
+    // The selected P10 owner retains its original pair after recovery. Its
+    // restored wallet directory is not another provider endpoint namespace.
+    let p10 = std::path::Path::new(P10_ROOT).join("p");
+    if endpoint.as_os_str() == p10.join("c.sock").as_os_str() {
+        return Ok(p10);
     }
     for run in ["run-01", "check-b-absent-02", "check-r2-01"] {
         for role in ["q", "r"] {
@@ -914,6 +926,63 @@ mod tests {
             assert!(s28_endpoint_root(&run.join("p/c.sock")).is_err());
         }
     }
+    #[test]
+    fn p10_endpoint_scope_is_exact_original_pair_and_capacity_only() {
+        let run = std::path::Path::new(P10_ROOT);
+        let endpoint = run.join("p/c.sock");
+        assert_eq!(s28_endpoint_root(&endpoint).unwrap(), run.join("p"));
+        // Capacity mismatch refuses before reading any retained enrollment.
+        assert!(matches!(
+            verify_local_endpoint_files(&endpoint, L::identity()),
+            Err(Error::Context)
+        ));
+        assert!(matches!(
+            verify_local_endpoint_files(&endpoint, [0; 32]),
+            Err(Error::Context)
+        ));
+        for tail in [
+            "q/c.sock",
+            "r/c.sock",
+            "p/./c.sock",
+            "p/../p/c.sock",
+            "recovery/p/c.sock",
+            "restored/operator/p/c.sock",
+            "p/c.sock/extra",
+        ] {
+            let endpoint = run.join(tail);
+            assert!(s28_endpoint_root(&endpoint).is_err(), "{tail}");
+            assert!(
+                verify_local_endpoint_files(&endpoint, DposI5Local::identity()).is_err(),
+                "{tail}"
+            );
+        }
+        for other in [
+            run.parent().unwrap().join("run-01"),
+            run.parent().unwrap().join("run-03"),
+            std::path::PathBuf::from(format!("{P10_ROOT}-other")),
+        ] {
+            assert!(s28_endpoint_root(&other.join("p/c.sock")).is_err());
+            assert!(
+                verify_local_endpoint_files(&other.join("p/c.sock"), DposI5Local::identity())
+                    .is_err()
+            );
+        }
+    }
+
+    /// Read only the existing run's original signed enrollment, recovery kit and
+    /// provider configuration. No socket exchange, wallet/DB open or mutation.
+    #[test]
+    #[ignore = "requires the actually enrolled selected P10 fixture"]
+    fn p10_existing_original_endpoint_authenticates_actual_signed_files() {
+        let endpoint = std::path::Path::new(P10_ROOT).join("p/c.sock");
+        let authority = verify_local_endpoint_files(&endpoint, DposI5Local::identity())
+            .expect("ACTUAL_P10_ORIGINAL_ENDPOINT_AUTHORITY");
+        assert!(authority.origin > 0);
+        assert!(authority.max_funded_until > authority.origin);
+        assert!(authority.prepaid.iter().all(|amount| *amount > 0));
+        assert!(verify_local_endpoint_files(&endpoint, L::identity()).is_err());
+    }
+
     #[test]
     fn local_pair_profile_requires_the_exact_tag_and_identity() {
         for (identity, version) in [(L::identity(), 3u8), (DposI5Local::identity(), 4)] {

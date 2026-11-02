@@ -817,15 +817,56 @@ fn audit_joint_financial_history(
             }
         }
     }
-    audit_joint_dpos_history(store, replay, genesis)
+    #[cfg(feature = "pndr-send-candidate")]
+    audit_joint_dpos_history(store, replay, genesis)?;
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if genesis.ledger().descriptor().dpos_reserve_recovery() {
+        let (root, size) = replay.note_tree().map_err(|_| WalletError::History)?;
+        store.audit_p10_zero_ordinary_state(genesis, root, size)?;
+    }
+    Ok(())
+}
+
+// The same audit reads only two existing authenticated replay types. Neither
+// recovered DATA nor a caller readiness flag can implement this private port.
+#[cfg(feature = "pndr-send-candidate")]
+trait DposRecoveryView {
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>>;
+    fn accepted_root(&mut self, root: &Id) -> Result<bool>;
+    fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>>;
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+        self.staking().map_err(|_| WalletError::History)
+    }
+    fn accepted_root(&mut self, root: &Id) -> Result<bool> {
+        self.accepted_root(root).map_err(|_| WalletError::History)
+    }
+    fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>> {
+        self.applied(transaction).map_err(|_| WalletError::History)
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+        self.staking().map_err(|_| WalletError::History)
+    }
+    fn accepted_root(&mut self, root: &Id) -> Result<bool> {
+        self.accepted_root(root).map_err(|_| WalletError::History)
+    }
+    fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>> {
+        self.applied(transaction).map_err(|_| WalletError::History)
+    }
 }
 
 /// The protected owner can have a positive pending Reserve and no liquid note
 /// or claim output. Authenticate that ownership against the exact native replay
 /// before recovery can acquire a writable successor.
+#[cfg(feature = "pndr-send-candidate")]
 fn audit_joint_dpos_history(
     store: &mut WalletStore,
-    replay: &mut cec_abci::incremental::GuardedRecoveryReplay,
+    replay: &mut impl DposRecoveryView,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<()> {
     let plans = store.dpos_plans()?;
@@ -908,6 +949,181 @@ fn audit_joint_dpos_history(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl WalletStore {
+    /// P10 has no ordinary monetary workflow. Check both the maintained
+    /// inventory APIs and one-row namespace probes so orphan rows cannot hide
+    /// behind zero counters. Enrolled receive-key grants remain retained.
+    pub(crate) fn audit_p10_empty_ordinary_rows(&mut self) -> Result<()> {
+        self.ensure_committed()?;
+        let metadata = self.metadata()?;
+        if metadata.operation_count != 0
+            || metadata.receipt_count != 0
+            || metadata.intent_count != 0
+            || metadata.active_ordinary != 0
+            || metadata.active_recovery != 0
+            || metadata.swap_count != 0
+            || metadata.native_control_count != 0
+            || metadata.seed_only_guard
+            || metadata.contradiction_guard
+            || metadata.completion.ordinary_open != 0
+            || metadata.completion.recovery_open != 0
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let progress = self.pndr_progress()?;
+        let (notes, next) = self.current_note_page(None, 1)?;
+        let (ordinary_notes, locks) = self.inspection_notes_and_locks()?;
+        if progress.delivered != 0
+            || progress.reconciled != 0
+            || progress.completed != 0
+            || !progress.cursor.is_empty()
+            || !notes.is_empty()
+            || next.is_some()
+            || !ordinary_notes.is_empty()
+            || !locks.is_empty()
+            || !self.nam_notes(None, 1)?.is_empty()
+            || !self.pndr_imported_nullifiers(None, 1)?.is_empty()
+            || !self.pndr_send_commands(1)?.is_empty()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for prefix in [
+            b"p/nam-note".as_slice(),
+            b"p/nam-commitment/",
+            b"p/nam-delivery/",
+            b"p/nam-send-",
+            b"p/nam-authority/",
+            b"p/nam-authority-sequence/",
+            b"p/nam-owner-authorized-proof-recovery/",
+            b"p/intent",
+            b"p/op/",
+            b"p/op-seq/",
+            b"p/receipt",
+            b"p/note",
+            b"p/swap-",
+            b"p/s25-workflow/",
+            b"p/child/",
+            b"p/candidate/",
+            b"p/receiver-command/",
+            b"p/invalidation/",
+            b"p/terminal-",
+            b"p/credit-",
+            b"p/recovery-budget",
+            b"p/native-control-event/",
+        ] {
+            let page = self
+                .engine
+                .prefix(prefix, None, 1, crate::indexed_store::MAX_PAGE_BYTES)?;
+            if !page.rows.is_empty() || page.next.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        for prefix in [
+            b"note/".as_slice(),
+            b"note-event/",
+            b"lock/",
+            b"state/",
+            b"nam-delivery-state/",
+            b"active/",
+            b"active-intent/",
+            b"original/",
+            b"lineage/",
+            b"candidate/",
+            b"receipt-final/",
+            b"proof-intent/",
+            b"public-payment/",
+            b"swap-",
+            b"s25-",
+            b"completion/",
+            b"recovery-budget/",
+            b"invalidation/",
+            b"native-control-budget/",
+        ] {
+            let prefix = CurrentIndexKey::new(prefix)?;
+            let page = self.engine.prefix(
+                prefix.as_bytes(),
+                None,
+                1,
+                crate::indexed_store::MAX_PAGE_BYTES,
+            )?;
+            if !page.rows.is_empty() || page.next.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
+    }
+
+    /// A closed P10-only ordinary-state guard. It cannot authorize a restore;
+    /// callers separately retain full native DPoS and private ownership audits.
+    pub(crate) fn audit_p10_zero_ordinary_state(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        ordinary_root: Id,
+        ordinary_size: u64,
+    ) -> Result<()> {
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_reserve_recovery()
+            || !descriptor.network_admission_allowed()
+            || ordinary_root != genesis.ledger().root()
+            || ordinary_size != genesis.ledger().tree_size()
+        {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
+        let owner = cec_nam::note::owner(secret.field())
+            .map(cec_nam::note::FieldBytes::from_field)
+            .map_err(|_| WalletError::Crypto)?;
+        let metadata = self.metadata()?;
+        let native = genesis.ledger().context();
+        let private_binding = metadata.binding.as_ref().ok_or(WalletError::Network)?;
+        if binding.owners.len() != 1
+            || binding.owners[0].owner_key != owner.bytes()
+            || metadata.network != native.network
+            || metadata.profile != native.profile
+            || private_binding.config != native.config
+            || private_binding.genesis != genesis.ledger().genesis_hash()
+            || descriptor
+                .nam_genesis()
+                .partition()
+                .liquid_allocations()
+                .iter()
+                .any(|a| a.owner == owner)
+            || self.dpos_results()?.iter().filter(|r| r.amount > 0).count() != 1
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.audit_dpos_owner()?;
+        self.audit_p10_empty_ordinary_rows()
+    }
+}
+
+/// Recheck the exact current selected native view after fresh suffix progress
+/// and normal successor reopen. Downloaded bytes themselves grant no authority.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn audit_p10_reserve_recovery(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    if !genesis.ledger().descriptor().dpos_reserve_recovery()
+        || view.network_descriptor().bytes() != genesis.ledger().descriptor().bytes()
+        || view.context() != genesis.ledger().context()
+        || view.genesis_hash() != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    store.check_joint_selection(view.selection_hash())?;
+    audit_joint_dpos_history(store, view, genesis)?;
+    store.audit_p10_zero_ordinary_state(genesis, view.root(), view.tree_size())?;
+    store.check_joint_selection(view.selection_hash())
 }
 /// Actual recovered store remains private to the recovery coordinator. DATA
 /// audits do not expose a writer, selected view or a public replay capability.

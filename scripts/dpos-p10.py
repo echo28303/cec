@@ -256,6 +256,102 @@ def settle(journey, label, plan_id, candidate, operations):
     return result, confirmed
 
 
+def complete(journey, run, lab):
+    journey.phase('protect', height=1)
+    kit = journey.phase('save-kit', height=1)
+    journey.record('original-kit-before-any-capture', kit)
+    kit_hashes = {name: lab.digest(ROOT / 'saved-recovery' / name)
+                  for name in ('operator-original-kit', 'operator-trust.json')}
+    need(kit_hashes, 'ORIGINAL_KIT_AND_PUBLIC_CARD_REQUIRED')
+    save(ROOT / 'original-kit-digests.json', kit_hashes)
+    pools = read(run.path / 'generated-public.json')['native_genesis_pools']
+    selected = [p for p in pools if p['commission'] == 333333]
+    need(len(selected) == 1 and selected[0]['financial_owner_hex'] == read(ROOT / 'identities.json')['owners']['operator'],
+         'ORIGINAL_FINANCIAL_OWNER')
+    pool = selected[0]['pool_id_hex']
+    save(ROOT / 'owner-ready-start.json', run.start())
+    journey.native_live = True
+    journey.ready()
+    journey.wait(lambda: min(journey.health()[1]) >= BUDGETS['funding_warmup_height'], 'ORDINARY_FUNDED_RESERVE', 300)
+    operations = []
+    for attempt in range(MAX_CAPTURES):
+        prepared = journey.phase(command=dict(op='capture_reserve', pool=pool))
+        plan_id = prepared['result']['plan']
+        proved = journey.phase(command=dict(op='prove', plan=plan_id))
+        candidate = shared.exact_candidate(proved, plan_id)
+        need(candidate['action'] == 11 and candidate['outputs'] == 0
+             and candidate['output_commitment'] is None, 'GENUINE_NO_OUTPUT_CAPTURE')
+        capture, pending = settle(journey, 'CAPTURE_' + str(attempt + 1), plan_id, candidate, operations)
+        frozen = capture['confirmed']['reserve_result']
+        if int(frozen['amount']) > 0:
+            break
+        need(frozen['outcome'] == 'EMPTY', 'ONLY_SIGNED_EMPTY_ALLOWS_ANOTHER_CAPTURE')
+    need(int(frozen['amount']) > 0, 'POSITIVE_CAPTURE_GATE_UNMET')
+    need(all(lab.digest(ROOT / 'saved-recovery' / name) == digest for name, digest in kit_hashes.items()),
+         'ORIGINAL_KIT_UNCHANGED_BEFORE_LOSS')
+    stale_request = journey.phase('save-stale-writer')
+    journey.record('saved-old-publication-request', stale_request)
+    loss = journey.lose_device(pending)
+    interrupted = journey.phase('restore-fence')
+    journey.record('guarded-post-fence-interruption', interrupted)
+    restored = journey.phase('restore-resume')
+    journey.record('independently-restored-pending-owner', restored)
+    stale_refusal = journey.phase('check-stale-writer')
+    journey.record('stale-writer-publication-refused', stale_refusal)
+    recovered = journey.phase('status')
+    matching = [r for r in recovered['reserve_results'] if r['identity'] == frozen['identity']]
+    need(len(matching) == 1 and prior.immutable_result(matching[0]) == prior.immutable_result(frozen)
+         and recovered['claims'] == [], 'INDEPENDENT_SAME_PENDING_RESULT_WITHOUT_OPENING')
+    prepared = journey.phase(command=dict(op='realize_reserve', result=matching[0]['identity']))
+    realization_plan = prepared['result']['plan']
+    proved = journey.phase(command=dict(op='prove', plan=realization_plan))
+    candidate = shared.exact_candidate(proved, realization_plan)
+    need(candidate['action'] == 12 and candidate['outputs'] == 1 and candidate['source'] == frozen['identity'],
+         'FIRST_POST_RESTORE_REALIZATION')
+    journey.record('first-recovered-realization-proof', dict(candidate=candidate,
+                   protected_selection=proved['protected_selection'], private_generation=proved['private_generation']))
+    realization, confirmed = settle(journey, 'REALIZATION', realization_plan, candidate, operations)
+    reopened = journey.phase('reopen')
+    need(len(reopened['claims']) == 1 and reopened['claims'] == confirmed['claims'], 'RESTORED_SUCCESSOR_REOPEN')
+    f, _ = journey.prefix(all_nodes=True)
+    owner = journey.phase('status', height=f)
+    journey.ready()
+    final_financial = {n['operator_id']: journey.control(n, 'status') for n in journey.nodes}
+    need(all(s['financial_ready'] and s['effective_authority_hex'] == s['financial_authority_hex']
+             for s in final_financial.values()), 'ALL_ACTUAL_H01_READY')
+    save(ROOT / 'final-native-stop.json', run.stop())
+    journey.native_live = False
+    terminal = {n['operator_id']: run.native_preflight(n) for n in run.manifest['validators']}
+    save(ROOT / 'terminal-stopped-signers.json', terminal)
+    replays = [journey.call('final-replay-' + n['operator_id'],
+               [run.binary('generator'), '__replay', run.path, journey.working / n['operator_id'], f],
+               BUDGETS['replay_seconds']) for n in journey.nodes]
+    need(all(r['signed_state_checkpoint']['signed_follow_on_height'] == f + 1 for r in replays),
+         'ALL_FOUR_SIGNED_F_PLUS_ONE')
+    comparable = lambda row: {k: v for k, v in row.items() if k != 'signed_state_checkpoint'}
+    need(all(comparable(r) == comparable(replays[0]) for r in replays), 'ALL_FOUR_SIGNED_REPLAYS_AGREE')
+    need(owner['height'] == f and owner['state_hash'] == replays[0]['state_hash_hex']
+         and owner['tree_root'] == replays[0]['root_hex'] and owner['tree_size'] == replays[0]['tree_size'],
+         'RECOVERED_OWNER_SIGNED_STATE_AGREEMENT')
+    accounting = prior.reconcile(replays[0], {p['pool_id_hex']: p['initial_power'] for p in pools}, operations, owner)
+    boundaries = [journey.call('capture-boundary-' + str(h),
+                  [run.binary('generator'), '__replay', run.path, journey.working / journey.nodes[0]['operator_id'], h],
+                  BUDGETS['replay_seconds']) for h in (frozen['applied_height'] - 1, frozen['applied_height'])]
+    capture_accounting = prior.reconcile_capture(*boundaries, capture)
+    need(all(lab.digest(ROOT / 'saved-recovery' / name) == digest for name, digest in kit_hashes.items()),
+         'ORIGINAL_KIT_NEVER_REFRESHED')
+    result = dict(schema='cec-dpos-s05-p10-result-v1', status='PASS', F=f, F_plus_one=f + 1,
+                  original_kit_digests=kit_hashes, loss=loss, restore=restored,
+                  stale_writer_refusal=stale_refusal, recovered_pending=recovered,
+                  accounting=accounting, capture_accounting=capture_accounting, operations=operations,
+                  owner=owner, replays=replays, handovers=journey.handovers,
+                  final_live_financial_authorities=final_financial,
+                  stopped_signing_highwaters={k: v['height'] for k, v in terminal.items()},
+                  stopped_children=journey.stop_children(), native_status=run.status())
+    save(ROOT / 'result.json', result)
+    return dict(status='PASS', root=str(ROOT), captured_quanta=int(frozen['amount']), F=f, F_plus_one=f + 1)
+
+
 def execute(args, lab, before, store, build, workers):
     review = read(args.review)
     identity = ('source_revision', 'artifact_build', 'worker_build', 'controller_sha256',
@@ -294,99 +390,7 @@ def execute(args, lab, before, store, build, workers):
         journey.phase('create', height=1)
         journey.capacity_preflight()
         journey.providers()
-        journey.phase('protect', height=1)
-        kit = journey.phase('save-kit', height=1)
-        journey.record('original-kit-before-any-capture', kit)
-        kit_hashes = {name: lab.digest(ROOT / 'saved-recovery' / name)
-                      for name in ('operator-original-kit', 'operator-trust.json')}
-        need(kit_hashes, 'ORIGINAL_KIT_AND_PUBLIC_CARD_REQUIRED')
-        save(ROOT / 'original-kit-digests.json', kit_hashes)
-        pools = read(run.path / 'generated-public.json')['native_genesis_pools']
-        selected = [p for p in pools if p['commission'] == 333333]
-        need(len(selected) == 1 and selected[0]['financial_owner_hex'] == read(ROOT / 'identities.json')['owners']['operator'],
-             'ORIGINAL_FINANCIAL_OWNER')
-        pool = selected[0]['pool_id_hex']
-        save(ROOT / 'owner-ready-start.json', run.start())
-        journey.native_live = True
-        journey.ready()
-        journey.wait(lambda: min(journey.health()[1]) >= BUDGETS['funding_warmup_height'], 'ORDINARY_FUNDED_RESERVE', 300)
-        operations = []
-        for attempt in range(MAX_CAPTURES):
-            prepared = journey.phase(command=dict(op='capture_reserve', pool=pool))
-            plan_id = prepared['result']['plan']
-            proved = journey.phase(command=dict(op='prove', plan=plan_id))
-            candidate = shared.exact_candidate(proved, plan_id)
-            need(candidate['action'] == 11 and candidate['outputs'] == 0
-                 and candidate['output_commitment'] is None, 'GENUINE_NO_OUTPUT_CAPTURE')
-            capture, pending = settle(journey, 'CAPTURE_' + str(attempt + 1), plan_id, candidate, operations)
-            frozen = capture['confirmed']['reserve_result']
-            if int(frozen['amount']) > 0:
-                break
-            need(frozen['outcome'] == 'EMPTY', 'ONLY_SIGNED_EMPTY_ALLOWS_ANOTHER_CAPTURE')
-        need(int(frozen['amount']) > 0, 'POSITIVE_CAPTURE_GATE_UNMET')
-        need(all(lab.digest(ROOT / 'saved-recovery' / name) == digest for name, digest in kit_hashes.items()),
-             'ORIGINAL_KIT_UNCHANGED_BEFORE_LOSS')
-        stale_request = journey.phase('save-stale-writer')
-        journey.record('saved-old-publication-request', stale_request)
-        loss = journey.lose_device(pending)
-        interrupted = journey.phase('restore-fence')
-        journey.record('guarded-post-fence-interruption', interrupted)
-        restored = journey.phase('restore-resume')
-        journey.record('independently-restored-pending-owner', restored)
-        stale_refusal = journey.phase('check-stale-writer')
-        journey.record('stale-writer-publication-refused', stale_refusal)
-        recovered = journey.phase('status')
-        matching = [r for r in recovered['reserve_results'] if r['identity'] == frozen['identity']]
-        need(len(matching) == 1 and prior.immutable_result(matching[0]) == prior.immutable_result(frozen)
-             and recovered['claims'] == [], 'INDEPENDENT_SAME_PENDING_RESULT_WITHOUT_OPENING')
-        prepared = journey.phase(command=dict(op='realize_reserve', result=matching[0]['identity']))
-        realization_plan = prepared['result']['plan']
-        proved = journey.phase(command=dict(op='prove', plan=realization_plan))
-        candidate = shared.exact_candidate(proved, realization_plan)
-        need(candidate['action'] == 12 and candidate['outputs'] == 1 and candidate['source'] == frozen['identity'],
-             'FIRST_POST_RESTORE_REALIZATION')
-        journey.record('first-recovered-realization-proof', dict(candidate=candidate,
-                       protected_selection=proved['protected_selection'], private_generation=proved['private_generation']))
-        realization, confirmed = settle(journey, 'REALIZATION', realization_plan, candidate, operations)
-        reopened = journey.phase('reopen')
-        need(len(reopened['claims']) == 1 and reopened['claims'] == confirmed['claims'], 'RESTORED_SUCCESSOR_REOPEN')
-        f, _ = journey.prefix(all_nodes=True)
-        owner = journey.phase('status', height=f)
-        journey.ready()
-        final_financial = {n['operator_id']: journey.control(n, 'status') for n in journey.nodes}
-        need(all(s['financial_ready'] and s['effective_authority_hex'] == s['financial_authority_hex']
-                 for s in final_financial.values()), 'ALL_ACTUAL_H01_READY')
-        save(ROOT / 'final-native-stop.json', run.stop())
-        journey.native_live = False
-        terminal = {n['operator_id']: run.native_preflight(n) for n in run.manifest['validators']}
-        save(ROOT / 'terminal-stopped-signers.json', terminal)
-        replays = [journey.call('final-replay-' + n['operator_id'],
-                   [run.binary('generator'), '__replay', run.path, journey.working / n['operator_id'], f],
-                   BUDGETS['replay_seconds']) for n in journey.nodes]
-        need(all(r['signed_state_checkpoint']['signed_follow_on_height'] == f + 1 for r in replays),
-             'ALL_FOUR_SIGNED_F_PLUS_ONE')
-        comparable = lambda row: {k: v for k, v in row.items() if k != 'signed_state_checkpoint'}
-        need(all(comparable(r) == comparable(replays[0]) for r in replays), 'ALL_FOUR_SIGNED_REPLAYS_AGREE')
-        need(owner['height'] == f and owner['state_hash'] == replays[0]['state_hash_hex']
-             and owner['tree_root'] == replays[0]['root_hex'] and owner['tree_size'] == replays[0]['tree_size'],
-             'RECOVERED_OWNER_SIGNED_STATE_AGREEMENT')
-        accounting = prior.reconcile(replays[0], {p['pool_id_hex']: p['initial_power'] for p in pools}, operations, owner)
-        boundaries = [journey.call('capture-boundary-' + str(h),
-                      [run.binary('generator'), '__replay', run.path, journey.working / journey.nodes[0]['operator_id'], h],
-                      BUDGETS['replay_seconds']) for h in (frozen['applied_height'] - 1, frozen['applied_height'])]
-        capture_accounting = prior.reconcile_capture(*boundaries, capture)
-        need(all(lab.digest(ROOT / 'saved-recovery' / name) == digest for name, digest in kit_hashes.items()),
-             'ORIGINAL_KIT_NEVER_REFRESHED')
-        result = dict(schema='cec-dpos-s05-p10-result-v1', status='PASS', F=f, F_plus_one=f + 1,
-                      original_kit_digests=kit_hashes, loss=loss, restore=restored,
-                      stale_writer_refusal=stale_refusal, recovered_pending=recovered,
-                      accounting=accounting, capture_accounting=capture_accounting, operations=operations,
-                      owner=owner, replays=replays, handovers=journey.handovers,
-                      final_live_financial_authorities=final_financial,
-                      stopped_signing_highwaters={k: v['height'] for k, v in terminal.items()},
-                      stopped_children=journey.stop_children(), native_status=run.status())
-        save(ROOT / 'result.json', result)
-        return dict(status='PASS', root=str(ROOT), captured_quanta=int(frozen['amount']), F=f, F_plus_one=f + 1)
+        return complete(journey, run, lab)
     finally:
         try:
             if run is not None:
@@ -396,13 +400,118 @@ def execute(args, lab, before, store, build, workers):
                 save(ROOT / 'cleanup-children.json', journey.stop_children())
 
 
+def continue_initial_protection(args, lab, artifacts):
+    """Only the retained pre-kit failure: preserve every original binding/clock."""
+    correction = read(args.client_correction)
+    before = read(ROOT / 'preflight.json')
+    origin = read(ROOT / 'controller-origin.json')
+    need(correction['schema'] == 'cec-dpos-s05-p10-client-correction-v1'
+         and correction['focused_checks'] == correction['independent_review'] == 'PASS',
+         'REVIEWED_CLIENT_CORRECTION_REQUIRED')
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=CHECKOUT, text=True).strip()
+    need(correction['source_revision'] == revision
+         and not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=CHECKOUT),
+         'EXACT_COMMITTED_CLIENT_CORRECTION')
+    need(args.artifact_build == before['artifact_build'] == correction['original_runtime_build']
+         and args.worker_build == before['worker_build'] == correction['original_worker_build']
+         and before['source_revision'] == correction['original_source_revision'], 'PRESERVE_ORIGINAL_ROLE_SELECTIONS')
+    need(before['budgets'] == BUDGETS and before['max_capture_commands'] == MAX_CAPTURES
+         and lab.digest(CHECKOUT / 'scripts/dpos-p7.py') == before['shared_journey_sha256']
+         and lab.digest(CHECKOUT / 'scripts/dpos-p9.py') == before['reserve_accounting_sha256'],
+         'PRESERVE_ORIGINAL_FORECAST_AND_SHARED_CODE')
+    subprocess.run(['git', 'merge-base', '--is-ancestor', before['source_revision'], revision], cwd=CHECKOUT, check=True)
+    changed = set(subprocess.check_output(['git', 'diff', '--name-only', before['source_revision'], revision],
+                                        cwd=CHECKOUT, text=True).splitlines())
+    allowed = {'crates/cec-core/src/pndr_s28_grant.rs', 'crates/cec-abci/src/incremental.rs',
+               'crates/cec-wallet/src/pndr_owner_restore.rs', 'crates/cec-wallet/src/pndr_recovery.rs',
+               'crates/cec-wallet/src/indexed_store.rs', 'crates/cec-wallet/src/dpos_owner_tests.rs',
+               'docs/dpos-commission-prefix.md',
+               'scripts/dpos-p10.py'}
+    need(changed <= allowed and sorted(changed) == correction['source_paths'], 'CLIENT_ONLY_CORRECTION_SCOPE')
+    need(origin['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+         and time.monotonic() < origin['monotonic_deadline'] and time.time() < origin['unix_deadline'],
+         'ORIGINAL_CONTROLLER_DEADLINE_NO_RENEWAL')
+    required_bindings = {'runtime.json', 'plan.json', 'provider-plan', 'provider-setup-inputs',
+        'native/manifest.json', 'native/manifest.sha256', 'native/engine-genesis.json',
+        'native/network-descriptor.json', 'native/pndr-local-authorization.json',
+        'native/normalized-plan.json', 'controller-origin.json', 'service-origin.json',
+        'funding-origin', 'service-a', 'service-b', 'p/enrollment', 'p/own-receive-enrollment',
+        'p/sa/config', 'p/sb/config', 'w/operator/original', 'w/operator/setup-command',
+        'w/operator/setup-secrets', 'w/operator/recovery-backend', 'w/operator/protection-context'}
+    need(set(correction['retained_bindings']) == required_bindings, 'COMPLETE_ORIGINAL_BINDING_INVENTORY')
+    for name, digest in correction['retained_bindings'].items():
+        need(lab.digest(ROOT / name) == digest, 'ORIGINAL_CONTEXT_AND_HORIZON_UNCHANGED')
+    need(not any((ROOT / name).exists() for name in
+                 ('saved-recovery', 'original-kit-digests.json', 'owner-ready-start.json',
+                  'original-owner-offline.json', 'result.json', 'w/operator/protection-ready')),
+         'EXACT_PRE_KIT_PROTECTION_FAILURE_ONLY')
+    need((ROOT / 'w/operator/identity-ready').is_file()
+         and (ROOT / 'w/operator/protection-context').is_file()
+         and not list((ROOT / 'p/send').glob('native-*'))
+         and not list(ROOT.glob('owner-*-command-input.json')), 'NO_PUBLICATION_OR_FINANCIAL_COMMAND_RESTART')
+    run = lab.Run(ROOT / 'native')
+    need(all(not any(n['processes'].values()) for n in run.status()['nodes']),
+         'RETAINED_NATIVE_MUST_BE_STOPPED')
+    runtime = read(ROOT / 'runtime.json')
+    roles = runtime['roles']
+    need(roles['wallet']['sha256_hex'] == correction['original_wallet_sha256'], 'EXACT_ORIGINAL_OWNER_ROLE')
+    new_digest = correction['wallet_sha256']
+    need(new_digest != correction['original_wallet_sha256'], 'CORRECTED_CLIENT_REQUIRED')
+    new_path = ROOT / 'native/bin' / ('cec-wallet-p10-client-' + new_digest)
+    need(correction['wallet_path'] == str(new_path), 'OWNED_IMMUTABLE_CLIENT_ALIAS')
+    store = artifacts.Store(create=False)
+    store.verify(new_digest)
+    if not new_path.exists():
+        store.materialize(new_digest, new_path)
+    need(lab.digest(new_path) == new_digest and new_path.stat().st_mode & 0o777 == 0o500,
+         'EXACT_CORRECTED_CLIENT_BYTES')
+    roles = {**roles, 'wallet': dict(path=str(new_path), sha256_hex=new_digest)}
+    journey = object.__new__(Journey)
+    journey.lab, journey.run, journey.roles = lab, run, roles
+    journey.deadline = origin['monotonic_deadline']
+    names = [p.name.split('-')[0] for p in ROOT.iterdir()]
+    names += [p.name.split('-')[0] for p in (ROOT / 'captures').iterdir()]
+    journey.serial = max([int(n) for n in names if n.isdecimal()] + [0]) + 100
+    journey.handovers = 0
+    need(not list(ROOT.glob('*all-four-handover.json')), 'PRE_CAPTURE_EPOCH_ONLY')
+    journey.processes, journey.provider = [], None
+    journey.native_live, journey.lost = False, False
+    journey.clock_origin = read(ROOT / 'service-origin.json')['unix_seconds']
+    journey.last_control, journey.status_cache = 0, {}
+    forecasts = list(ROOT.glob('*-prospective-pndr-capacity.json'))
+    need(len(forecasts) == 1, 'ORIGINAL_FORECAST_REQUIRED')
+    journey.forecast = read(forecasts[0])
+    journey.history, journey.working = ROOT / 'history', ROOT / 'handover-history'
+    generated = read(run.path / 'generated-public.json')
+    public = {n['operator_id']: n for n in generated['validators']}
+    journey.nodes = [{**n, **public[n['operator_id']]} for n in run.manifest['validators']]
+    journey.tokens = {n['operator_id']: (run.path / 'validators' / n['operator_id'] / 'metrics-token').read_text().strip()
+                      for n in journey.nodes}
+    try:
+        journey.clock()
+        journey.record('same-state-client-continuation', dict(source_revision=revision,
+                       original_source_revision=before['source_revision'], wallet_sha256=new_digest,
+                       original_deadline=origin['unix_deadline'], original_worker_bindings_unchanged=True))
+        # Existing plan, original factor files and retained prepaid provider state.
+        journey.provider, _ = journey.spawn('original-providers-resume',
+            [roles['provider']['path'], '--local-current', ROOT / 'provider-plan'])
+        journey.wait(lambda: (ROOT / 'p/c.sock').is_socket(), 'RETAINED_PROVIDER_STARTUP', 900)
+        return complete(journey, run, lab)
+    finally:
+        try:
+            journey.record('continuation-owned-native-cleanup', run.stop())
+        finally:
+            journey.record('continuation-owned-children-cleanup', journey.stop_children())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('preflight', 'run'))
+    parser.add_argument('command', choices=('preflight', 'run', 'continue-initial-protection'))
     parser.add_argument('--artifact-build', required=True)
     parser.add_argument('--worker-build', required=True)
     parser.add_argument('--engine-guard-candidate', type=Path, required=True)
     parser.add_argument('--review', type=Path)
+    parser.add_argument('--client-correction', type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     os.environ['CEC_LAB_REPOSITORY'] = str(CHECKOUT)
@@ -411,6 +520,10 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     lab = module('p10_lab', CHECKOUT / 'scripts/cec-lab')
     artifacts = module('p10_artifacts', CHECKOUT / 'scripts/cec_artifacts.py')
+    if args.command == 'continue-initial-protection':
+        need(args.client_correction is not None, 'CLIENT_CORRECTION_REQUIRED')
+        print(json.dumps(continue_initial_protection(args, lab, artifacts), sort_keys=True))
+        return
     before, store, build, workers = preflight(args, lab, artifacts)
     if args.command == 'preflight':
         result = before

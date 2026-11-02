@@ -6781,6 +6781,61 @@ pub(crate) struct RuntimeExportCensus {
 }
 #[cfg(test)]
 impl FrozenExport {
+    /// Detached encrypted DATA checks for P10's zero-ordinary-state guard.
+    /// This never constructs a P10 genesis, native replay or writable restore.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn dpos_fixture_zero_ordinary_audit(
+        self,
+        context: &JointContext,
+        wallet: Hash,
+        forbidden: &[(Vec<u8>, serde_json::Value)],
+    ) -> Result<()> {
+        let mut reader = crate::wallet_store::WalletStore::audit_publication_candidate(
+            self.reader,
+            context,
+            wallet,
+        )?;
+        let page = reader.page(None, FANOUT)?;
+        if page.next.is_some() || page.rows.len() >= FANOUT {
+            return Err(WalletError::Limit);
+        }
+        let rows = page
+            .rows
+            .into_iter()
+            .map(|(key, value)| (key, value.to_vec()))
+            .collect::<Vec<_>>();
+        let metadata = reader.metadata()?.to_vec();
+        let mut intact = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+        intact.audit_p10_empty_ordinary_rows()?;
+        drop(intact);
+        for (key, value) in forbidden {
+            if rows.iter().any(|(old, _)| old == key) {
+                return Err(WalletError::Artifact);
+            }
+            let mut altered = rows.clone();
+            altered.push((
+                key.clone(),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema":crate::wallet_store::DOMAIN,"data":value,
+                }))
+                .map_err(|_| WalletError::Artifact)?,
+            ));
+            let (directory, reader) = tests::workflow_audit_snapshot(
+                metadata.clone(),
+                wallet,
+                context_digest(context)?,
+                altered,
+            );
+            let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+            let refused = data.audit_p10_empty_ordinary_rows().is_err();
+            drop(data);
+            fs::remove_dir_all(directory).map_err(|_| WalletError::Io)?;
+            if !refused {
+                return Err(WalletError::Artifact);
+            }
+        }
+        Ok(())
+    }
     /// Exercise the unchanged publication audit on a real frozen selection,
     /// then read every archive dependency and the complete expected private
     /// records. The malformed copies below are disposable encrypted DATA;
