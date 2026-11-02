@@ -57,7 +57,7 @@ fn statement_shape(s: &Statement) -> Result<(usize, usize)> {
             | Action::RequestExit,
             (1, 1 | 2),
         ) => Ok(shape),
-        (Action::RealizeExit | Action::RequestTarget, (1, 1))
+        (Action::RealizeExit | Action::RequestTarget | Action::RequestReserve, (1, 1))
         | (Action::RealizeTarget, (1, 1 | 2)) => Ok(shape),
         _ => Err(Reject::Encoding),
     }
@@ -376,7 +376,7 @@ pub struct Artifacts {
 impl Artifacts {
     pub fn profile() -> Id {
         digest(b"CEC/DPoS/maintained-private-claim/v1", &[
-            b"Q4096:metadata-v2:target-lineage256:statement-v4:target64:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action4:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
+            b"Q4096:metadata-v3:reserve-reserved10:target-lineage256:statement-v5:request-reserve15:target64:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action4:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
             include_bytes!("mod.rs"), include_bytes!("claim.rs"), include_bytes!("units.rs"),
             include_bytes!("proof.rs"), include_bytes!("gadget.rs"), include_bytes!("../note.rs"),
             include_bytes!("../supply.rs"), include_bytes!("../genesis_partition.rs"),

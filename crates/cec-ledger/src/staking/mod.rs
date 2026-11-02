@@ -25,8 +25,8 @@ pub use rewards::{
     CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
 };
 pub use scheduler::{
-    BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitResult, ObservedEvidence,
-    PoolAccrual as PoolFunding,
+    BlockEffects, BlockFunding, EvidenceAssessment, EvidenceStatus, ExitDimension, ExitResult,
+    ObservedEvidence, PoolAccrual as PoolFunding,
 };
 use std::collections::{BTreeMap, BTreeSet};
 pub use target::{TargetSelection, select_target_units};
@@ -72,6 +72,9 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::DposP10Local::identity()
     }
     /// Source-bound component action set; native descriptors keep their old permissions.
+    pub fn reserve_withdrawal(self) -> bool {
+        self.local_profile == reserve_core_profile()
+    }
     pub fn target_withdrawal(self) -> bool {
         self.operator_share_exits() && !self.native_financial()
     }
@@ -335,14 +338,16 @@ impl State {
         Ok(self.account(id)?.pool)
     }
     fn economically_pending(&self, r: &scheduler::Request) -> bool {
-        r.result.is_none()
+        !matches!(r.mode, scheduler::RequestMode::Reserve { .. })
+            && r.result.is_none()
             && !(self.in_progress.is_some() && r.effective_height.is_some_and(|h| h <= self.height))
     }
     fn effective_operator_exits(&self, id: Id) -> Result<Units> {
         self.requests
             .values()
             .filter(|r| {
-                r.pending.pool == id
+                !matches!(r.mode, scheduler::RequestMode::Reserve { .. })
+                    && r.pending.pool == id
                     && r.pending.role == Role::SelfBond
                     && !self.economically_pending(r)
             })

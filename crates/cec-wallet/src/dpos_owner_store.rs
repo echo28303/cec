@@ -467,6 +467,105 @@ fn target_capacity(
     }
     Ok((future, exits, carries))
 }
+/// Positive captures already promise materialization, a full asset request and
+/// three exit continuations. Follow authenticated result metadata and the exact
+/// private materialized claim; entitlement labels alone cannot trade that promise.
+fn reserve_capacity(
+    plans: &[&PlanData],
+    results: &std::collections::BTreeMap<Id, ResultData>,
+) -> Result<(usize, Vec<CarryGroup>)> {
+    use cec_nam::dpos::{Action, Class};
+    let statements = plans
+        .iter()
+        .map(|p| p.public())
+        .collect::<Result<Vec<_>>>()?;
+    let mut future = 0usize;
+    let mut carries = Vec::new();
+    for (capture, statement) in plans.iter().zip(&statements) {
+        if statement.action != Action::CaptureReserve {
+            continue;
+        }
+        let selection = statement.reserve_selection.ok_or(WalletError::Artifact)?;
+        let group = (
+            statement.binding,
+            statement.profile,
+            statement.nam_context,
+            selection.pool,
+            cec_nam::genesis_partition::Role::SelfBond as u8,
+        );
+        let Some(result) = results.get(&capture.id) else {
+            future += 5;
+            carries.push(group);
+            continue;
+        };
+        if result.amount == 0 {
+            continue;
+        }
+        let expected = cec_ledger::staking::ReserveResult {
+            identity: result.identity,
+            source: result.source,
+            statement: result.statement,
+            pool: result.pool,
+            predecessor: result.predecessor,
+            applied_height: result.applied_height,
+            applied_seconds: result.applied_seconds,
+            applied_nanos: result.applied_nanos,
+            block: result.block,
+            origin: result.origin,
+            origin_height: result.origin_height,
+            amount: cec_nam::dpos::Units::new(result.amount).map_err(|_| WalletError::Artifact)?,
+            realized_height: None,
+        }
+        .metadata()
+        .map_err(|_| WalletError::Artifact)?;
+        let mut matching = plans.iter().zip(&statements).filter(|(_, s)| {
+            s.action == Action::RealizeReserve
+                && s.entitlement == result.identity
+                && s.binding == statement.binding
+                && s.profile == statement.profile
+                && s.nam_context == statement.nam_context
+        });
+        let Some((realized, realization)) = matching.next() else {
+            future += 5;
+            carries.push(group);
+            continue;
+        };
+        if matching.next().is_some()
+            || realization.genesis_owner != statement.genesis_owner
+            || realization.outputs.len() != 1
+            || realization.outputs[0].1 != expected
+            || realized.outputs.len() != 1
+        {
+            return Err(WalletError::Artifact);
+        }
+        let materialized = private_claim(realization, &realized.outputs[0]);
+        let mut requests = plans.iter().zip(&statements).filter(|(p, s)| {
+            s.action == Action::RequestReserve
+                && p.inputs
+                    .first()
+                    .is_some_and(|input| private_claim(s, input) == materialized)
+        });
+        if let Some((request, s)) = requests.next() {
+            let mut pending = expected.clone();
+            pending.class = Class::ReserveReserved;
+            pending.reservation = s.nullifiers.first().ok_or(WalletError::Artifact)?.bytes();
+            if requests.next().is_some()
+                || s.inputs != vec![expected]
+                || s.outputs.len() != 1
+                || s.outputs[0].1 != pending
+                || request.inputs.len() != 1
+                || request.outputs.len() != 1
+            {
+                return Err(WalletError::Artifact);
+            }
+            // The shared request loop owns its three continuations and carry.
+        } else {
+            future += 4;
+            carries.push(group);
+        }
+    }
+    Ok((future, carries))
+}
 impl WalletStore {
     pub(crate) fn dpos_plan(&mut self, id: &Id) -> Result<PlanData> {
         self.optional(&key(PLAN, id))?
@@ -550,7 +649,7 @@ impl WalletStore {
         }
         // Optional work preserves either role's realization, settlement, redemption
         // and the two-input Merge of the resulting carries,
-        // in the same budget as commission Reserve realization. An uncertain capture
+        // in the same budget as the complete captured-Reserve lifecycle. An uncertain capture
         // may produce a positive result; only confirmed EMPTY removes that obligation.
         // A retained realization already occupies its promised plan slot, even
         // when its outcome is uncertain. Original locks remain unchanged.
@@ -560,7 +659,6 @@ impl WalletStore {
         let mut redemptions = std::collections::BTreeMap::new();
         let mut merges = Vec::new();
         let mut carry_counts = std::collections::BTreeMap::new();
-        let mut reserve_realizations = std::collections::BTreeSet::new();
         let mut captures = Vec::new();
         for p in plans.iter().chain(std::iter::once(plan)) {
             let s = p.public()?;
@@ -568,7 +666,7 @@ impl WalletStore {
                 cec_nam::dpos::Action::CaptureReserve => {
                     captures.push((p.id, s));
                 }
-                cec_nam::dpos::Action::RequestExit => {
+                cec_nam::dpos::Action::RequestExit | cec_nam::dpos::Action::RequestReserve => {
                     let pending = &s.outputs.last().ok_or(WalletError::Artifact)?.1;
                     *carry_counts
                         .entry((
@@ -640,9 +738,6 @@ impl WalletStore {
                 cec_nam::dpos::Action::Merge => {
                     merges.push((p, s));
                 }
-                cec_nam::dpos::Action::RealizeReserve => {
-                    reserve_realizations.insert(s.entitlement);
-                }
                 _ => (),
             }
         }
@@ -665,6 +760,45 @@ impl WalletStore {
         }
         let (mut future, target_exits, target_carries) = target_capacity(&all_plans, &confirmed)?;
         for group in target_carries {
+            *carry_counts.entry(group).or_insert(0usize) += 1;
+        }
+        let results = self.dpos_results()?;
+        let mut captured_results = std::collections::BTreeMap::new();
+        for (id, s) in captures {
+            if id == plan.id {
+                continue;
+            }
+            let status = self.dpos_status(&id)?;
+            let mut matching = results.iter().filter(|r| r.plan == id);
+            let result = matching.next();
+            let selection = s.reserve_selection.ok_or(WalletError::Artifact)?;
+            let statement_id = cec_nam::digest(
+                b"CEC/DPoS/reserve-owner-request/v1",
+                &[&s.encode().map_err(|_| WalletError::Artifact)?],
+            );
+            if matching.next().is_some()
+                || status.confirmed.is_some() != result.is_some()
+                || result.is_some_and(|r| {
+                    status.tx != Some(r.transaction)
+                        || status.confirmed != Some((r.applied_height, r.index))
+                        || r.source != s.entitlement
+                        || r.binding != s.binding
+                        || r.profile != s.profile
+                        || r.nam_context != s.nam_context
+                        || r.pool != selection.pool
+                        || r.predecessor != selection.predecessor
+                        || r.statement != statement_id
+                })
+            {
+                return Err(WalletError::Artifact);
+            }
+            if let Some(result) = result {
+                captured_results.insert(id, result.clone());
+            }
+        }
+        let (reserve_future, reserve_carries) = reserve_capacity(&all_plans, &captured_results)?;
+        future += reserve_future;
+        for group in reserve_carries {
             *carry_counts.entry(group).or_insert(0usize) += 1;
         }
         let mut mature = std::collections::BTreeSet::new();
@@ -744,40 +878,6 @@ impl WalletStore {
             .values()
             .map(|count| count.saturating_sub(1))
             .sum::<usize>();
-        let results = self.dpos_results()?;
-        for (id, s) in captures {
-            if id == plan.id {
-                future += 1;
-                continue;
-            }
-            let status = self.dpos_status(&id)?;
-            let mut matching = results.iter().filter(|r| r.plan == id);
-            let result = matching.next();
-            let selection = s.reserve_selection.ok_or(WalletError::Artifact)?;
-            let statement_id = cec_nam::digest(
-                b"CEC/DPoS/reserve-owner-request/v1",
-                &[&s.encode().map_err(|_| WalletError::Artifact)?],
-            );
-            if matching.next().is_some()
-                || status.confirmed.is_some() != result.is_some()
-                || result.is_some_and(|r| {
-                    status.tx != Some(r.transaction)
-                        || status.confirmed != Some((r.applied_height, r.index))
-                        || r.source != s.entitlement
-                        || r.binding != s.binding
-                        || r.profile != s.profile
-                        || r.nam_context != s.nam_context
-                        || r.pool != selection.pool
-                        || r.predecessor != selection.predecessor
-                        || r.statement != statement_id
-                })
-            {
-                return Err(WalletError::Artifact);
-            }
-            if result.is_none_or(|r| r.amount != 0 && !reserve_realizations.contains(&r.identity)) {
-                future += 1;
-            }
-        }
         check_plan_capacity(plans.len() + 1, future)?;
         let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
         let witness = plan.witness(secret)?;
@@ -1335,6 +1435,154 @@ mod target_capacity_tests {
             .unwrap()
             .bytes();
         continuation(input, outputs, Action::RequestExit)
+    }
+    // Authenticated-result seam DATA with real randomized private openings.
+    // The joined funded trace owns the monetary and finalized-result evidence.
+    fn reserve_fixture(predecessor: u64, amount: u64) -> (PlanData, ResultData, Witness) {
+        use cec_nam::dpos::ReserveSelection;
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let capture = plan(
+            &Witness::reserve_capture(
+                [3; 32],
+                [8; 32],
+                ReserveSelection {
+                    pool: [1; 32],
+                    predecessor,
+                },
+                secret.field(),
+                [9; 32],
+                native_root(),
+            )
+            .unwrap(),
+        );
+        let statement = capture.public().unwrap();
+        let result = cec_ledger::staking::ReserveResult {
+            identity: [40 + predecessor as u8; 32],
+            source: statement.entitlement,
+            statement: cec_nam::digest(
+                b"CEC/DPoS/reserve-owner-request/v1",
+                &[&statement.encode().unwrap()],
+            ),
+            pool: [1; 32],
+            predecessor,
+            applied_height: predecessor + 2,
+            applied_seconds: 10 + predecessor,
+            applied_nanos: 0,
+            block: [12; 32],
+            origin: [13; 32],
+            origin_height: 1,
+            amount: Units::new(amount).unwrap(),
+            realized_height: None,
+        };
+        let row =
+            ResultData::authenticated(&capture, [14; 32], (result.applied_height, 0), &result)
+                .unwrap();
+        let realized = Witness::reserve_realization(
+            [3; 32],
+            [8; 32],
+            result.identity,
+            secret.field(),
+            result.metadata().unwrap(),
+            [9; 32],
+            native_root(),
+        )
+        .unwrap();
+        (capture, row, realized)
+    }
+    fn reserve_request(input: Claim) -> Witness {
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let mut pending = input.metadata.clone();
+        pending.class = Class::ReserveReserved;
+        pending.reservation = input
+            .nullifier([3; 32], Artifacts::profile(), secret.field())
+            .unwrap()
+            .bytes();
+        continuation(input, vec![pending], Action::RequestReserve)
+    }
+    #[test]
+    fn s06_p7_wallet_unknown_empty_positive_and_exact_private_completion_capacity() {
+        let (capture, row, realized) = reserve_fixture(0, Q + 17);
+        let realization = plan(&realized);
+        let request = plan(&reserve_request(realized.output_claims()[0].clone()));
+        let no_results = std::collections::BTreeMap::new();
+        let results = std::collections::BTreeMap::from([(capture.id, row.clone())]);
+        assert_eq!(reserve_capacity(&[&capture], &no_results).unwrap().0, 5);
+        assert_eq!(
+            reserve_capacity(&[&capture, &realization], &no_results)
+                .unwrap()
+                .0,
+            5
+        );
+        assert_eq!(reserve_capacity(&[&capture], &results).unwrap().0, 5);
+        let (future, carries) = reserve_capacity(&[&capture, &realization], &results).unwrap();
+        assert_eq!((future, carries.len()), (4, 1));
+        // Each exact retained operation occupies one prepaid slot; an uncertain
+        // proposal cannot remove the future exit, payout or carry obligation.
+        assert!(check_plan_capacity(27, 5).is_ok());
+        assert!(check_plan_capacity(28, future).is_ok());
+        assert!(check_plan_capacity(29, future).is_err());
+        let (future, carries) =
+            reserve_capacity(&[&capture, &realization, &request], &results).unwrap();
+        assert_eq!((future, carries.len()), (0, 0)); // shared request loop owns 3 + carry
+        assert!(check_plan_capacity(29, future + 3).is_ok());
+        let mut empty = row.clone();
+        empty.amount = 0;
+        let empty = std::collections::BTreeMap::from([(capture.id, empty)]);
+        assert_eq!(reserve_capacity(&[&capture], &empty).unwrap(), (0, vec![]));
+        // A genuine positive sub-atom source still promises the complete chain.
+        let (tiny, tiny_row, _) = reserve_fixture(1, 1);
+        let tiny_result = std::collections::BTreeMap::from([(tiny.id, tiny_row)]);
+        assert_eq!(reserve_capacity(&[&tiny], &tiny_result).unwrap().0, 5);
+        // Equal public metadata does not identify the realized private claim.
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let other = Claim::new(
+            secret.field(),
+            [4; 32],
+            realized.output_claims()[0].metadata.clone(),
+        )
+        .unwrap();
+        let foreign = plan(&reserve_request(other));
+        assert_eq!(
+            reserve_capacity(&[&capture, &realization, &foreign], &results)
+                .unwrap()
+                .0,
+            4
+        );
+        let mut wrong = realized.output_claims()[0].metadata.clone();
+        wrong.units = Units::new(1).unwrap();
+        wrong.exposures[0].basis = wrong.units;
+        let invalid = plan(
+            &Witness::reserve_realization(
+                [3; 32],
+                [8; 32],
+                row.identity,
+                secret.field(),
+                wrong,
+                [9; 32],
+                native_root(),
+            )
+            .unwrap(),
+        );
+        assert!(reserve_capacity(&[&capture, &invalid], &results).is_err());
+    }
+    #[test]
+    fn s06_p7_wallet_capture_target_and_carry_promises_share_unchanged_limit() {
+        let target = plan(&request(None, 7));
+        let (a, _, _) = reserve_fixture(0, 1);
+        let (b, _, _) = reserve_fixture(1, 1);
+        let (c, _, _) = reserve_fixture(2, 1);
+        let plans = [&target, &a, &b, &c];
+        let (target_future, _, target_carries) =
+            target_capacity(&plans, &Default::default()).unwrap();
+        let (reserve_future, reserve_carries) =
+            reserve_capacity(&plans, &Default::default()).unwrap();
+        let future = target_future
+            + reserve_future
+            + target_carries.len().saturating_sub(1)
+            + reserve_carries.len().saturating_sub(1);
+        assert_eq!(future, 25); // 7 target + 15 Reserve + 1 target Merge + 2 Reserve Merges
+        assert!(check_plan_capacity(7, future).is_ok());
+        assert!(check_plan_capacity(8, future).is_err());
     }
     #[test]
     fn target_completion_counts_exact_fit_and_one_over() {

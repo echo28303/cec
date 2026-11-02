@@ -179,7 +179,7 @@ impl State {
     pub fn target_selection(&self, request: Id) -> Option<&TargetSelection> {
         match &self.requests.get(&request)?.mode {
             RequestMode::Target(s) => Some(s),
-            RequestMode::Fixed => None,
+            RequestMode::Fixed | RequestMode::Reserve { .. } => None,
         }
     }
     pub fn target_request_statement(&self, request: Id) -> Option<Id> {

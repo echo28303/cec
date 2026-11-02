@@ -56,6 +56,45 @@ impl State {
         )?;
         Ok(outputs)
     }
+    /// Entire accepted captured asset claim; this never quotes or exits shares.
+    pub fn requested_reserve_metadata(&self, input: &Metadata, request: Id) -> Result<Metadata> {
+        if !self.config.reserve_withdrawal()
+            || input.class != Class::BondedReserve
+            || request == [0; 32]
+        {
+            return Err(Reject::Authorization);
+        }
+        self.check_cohort(input)?;
+        let result = self.reserve_result_by_identity(input.exposures[0].history)?;
+        if result.metadata()? != *input || result.realized_height.is_none() {
+            return Err(Reject::Context);
+        }
+        // Request, realization, Settle, Redeem and native spend must fit the
+        // existing finite horizon, even when all final blocks have zero rewards.
+        let request_height = self.height + u64::from(self.in_progress.is_none());
+        let terminal = self.config.initial_height + MAX_BLOCKS as u64 - 1;
+        if request_height.checked_add(4).ok_or(Reject::Bounds)? > terminal {
+            return Err(Reject::Bounds);
+        }
+        let mut pending = input.clone();
+        pending.class = Class::ReserveReserved;
+        pending.reservation = request;
+        pending.encode()?;
+        Ok(pending)
+    }
+    /// Audit accepted request ownership without consulting current clearance.
+    pub fn historical_reserve_request(&self, request: Id) -> Result<(Id, u64, Metadata)> {
+        self.validate_durable()?;
+        let r = self.requests.get(&request).ok_or(Reject::Context)?;
+        let scheduler::RequestMode::Reserve { result } = r.mode else {
+            return Err(Reject::Context);
+        };
+        Ok((
+            r.statement,
+            r.requested_height,
+            self.reserve_result_by_identity(result)?.metadata()?,
+        ))
+    }
     pub(super) fn check_cohort(&self, m: &Metadata) -> Result<()> {
         let p = self.account(m.pool)?;
         if m.exposures.len() != 1 {
@@ -68,6 +107,32 @@ impl State {
             || ((m.class.is_shares() || matches!(m.class, Class::Reserved | Class::TargetReserved))
                 && e.basis != m.units)
         {
+            return Err(Reject::Context);
+        }
+        // A captured Reserve has its own typed accepted history. It cannot be
+        // relabelled as a SHARE cohort or a legacy commission Reserve credit.
+        if let Ok(result) = self.reserve_result_by_identity(e.history) {
+            if !self.config.reserve_withdrawal()
+                || m.role != Role::SelfBond
+                || !matches!(
+                    m.class,
+                    Class::BondedReserve | Class::ReserveReserved | Class::Exit | Class::Resolved
+                )
+                || result.pool != m.pool
+                || result.amount != m.units
+                || e.basis != result.amount
+                || result.realized_height.is_none()
+                || !self.consumed.contains(&result.identity)
+                || !self.consumed.contains(&result.source)
+                || m.target_lineage != [0; 32]
+                || (matches!(m.class, Class::BondedReserve | Class::ReserveReserved)
+                    && m.effective_height != result.origin_height)
+            {
+                return Err(Reject::Context);
+            }
+            return Ok(());
+        }
+        if matches!(m.class, Class::BondedReserve | Class::ReserveReserved) {
             return Err(Reject::Context);
         }
         if e.history == p.cohort {
@@ -99,14 +164,19 @@ impl State {
         Ok(())
     }
     pub fn realized_metadata(&self, input: &Metadata) -> Result<Metadata> {
-        if input.class != Class::Reserved {
+        if !matches!(input.class, Class::Reserved | Class::ReserveReserved) {
             return Err(Reject::Authorization);
         }
         let r = self
             .requests
             .get(&input.reservation)
             .ok_or(Reject::Authorization)?;
-        if !matches!(r.mode, scheduler::RequestMode::Fixed) || r.realized || &r.pending != input {
+        if !matches!(
+            r.mode,
+            scheduler::RequestMode::Fixed | scheduler::RequestMode::Reserve { .. }
+        ) || r.realized
+            || &r.pending != input
+        {
             return Err(Reject::Conflict);
         }
         r.result
@@ -198,6 +268,9 @@ impl State {
             return Err(Reject::Authorization);
         }
         s.encode()?;
+        if s.action == Action::RequestReserve && !self.config.reserve_withdrawal() {
+            return Err(Reject::Authorization);
+        }
         if matches!(s.action, Action::RequestTarget | Action::RealizeTarget)
             && !self.config.target_withdrawal()
         {
@@ -285,6 +358,13 @@ impl State {
                         return Err(Reject::Conflict);
                     }
                     (self.requested_metadata(input, pending.units, id)?, 0)
+                }
+                Action::RequestReserve => {
+                    let id = s.nullifiers[0].bytes();
+                    if self.requests.contains_key(&id) {
+                        return Err(Reject::Conflict);
+                    }
+                    (vec![self.requested_reserve_metadata(input, id)?], 0)
                 }
                 Action::RequestTarget => {
                     let id = s.nullifiers[0].bytes();
@@ -395,7 +475,7 @@ impl State {
         operation_index: Option<u32>,
     ) -> Result<ClaimEffects> {
         let s = checked.statement();
-        if s.action == Action::RequestTarget
+        if matches!(s.action, Action::RequestTarget | Action::RequestReserve)
             && (self.in_progress.is_none() || operation_index.is_none())
         {
             return Err(Reject::Context);
@@ -458,6 +538,34 @@ impl State {
                     realized: false,
                 },
             );
+        }
+        if s.action == Action::RequestReserve {
+            let id = s.nullifiers[0].bytes();
+            next.requests.insert(
+                id,
+                scheduler::Request {
+                    mode: scheduler::RequestMode::Reserve {
+                        result: s.inputs[0].exposures[0].history,
+                    },
+                    statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                    pending: s.outputs[0].1.clone(),
+                    requested_height: self.height,
+                    requested_seconds: self.seconds,
+                    effective_height: None,
+                    result: None,
+                    realized: false,
+                },
+            );
+            // Actual finalized operation position, before rewards. Proposals
+            // retain only the opaque lock and cannot fabricate result time.
+            if next.blocks.contains_key(&next.height) {
+                next.settle_request(id)?;
+                next.in_progress
+                    .as_mut()
+                    .ok_or(Reject::Context)?
+                    .exits
+                    .push(id);
+            }
         }
         if s.action == Action::RequestTarget {
             let id = s.nullifiers[0].bytes();

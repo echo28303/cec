@@ -34,15 +34,15 @@ pub(super) struct ExactSpendSummary {
     pub genuine_proofs: usize,
 }
 
-struct SharedSpendSummary {
-    tx: Id,
-    payout_nullifier: Id,
-    change: Option<NamNoteData>,
-    recipient_commitment: Id,
-    recipient_atoms: u64,
-    fee_atoms: u64,
-    seconds: u64,
-    genuine_proofs: usize,
+pub(super) struct SharedSpendSummary {
+    pub tx: Id,
+    pub payout_nullifier: Id,
+    pub change: Option<NamNoteData>,
+    pub recipient_commitment: Id,
+    pub recipient_atoms: u64,
+    pub fee_atoms: u64,
+    pub seconds: u64,
+    pub genuine_proofs: usize,
 }
 
 // Deliberately syntactic delivery DATA for the private retained-output codec.
@@ -102,7 +102,7 @@ pub(super) fn run(
     secret: FieldBytes,
     payout: &NamNoteData,
 ) -> SpendSummary {
-    let result = run_shared(root, core, store, secret, payout, false);
+    let result = run_shared(root, core, store, secret, payout, 100, 7);
     SpendSummary {
         tx: result.tx,
         payout_nullifier: result.payout_nullifier,
@@ -123,7 +123,7 @@ pub(super) fn run_exact(
     payout: &NamNoteData,
 ) -> ExactSpendSummary {
     assert_eq!(payout.opening().unwrap().amount, 1);
-    let result = run_shared(root, core, store, secret, payout, true);
+    let result = run_shared(root, core, store, secret, payout, 1, 0);
     assert!(result.change.is_none());
     ExactSpendSummary {
         tx: result.tx,
@@ -136,16 +136,28 @@ pub(super) fn run_exact(
     }
 }
 
+/// Spend the selected Reserve-derived payout only, preserving ordinary zero-fee policy.
+pub(super) fn run_reserve(
+    root: &Path,
+    core: &mut Core,
+    store: &mut WalletStore,
+    secret: FieldBytes,
+    payout: &NamNoteData,
+) -> SharedSpendSummary {
+    run_shared(root, core, store, secret, payout, 1, 0)
+}
+
 fn run_shared(
     root: &Path,
     core: &mut Core,
     store: &mut WalletStore,
     secret: FieldBytes,
     payout: &NamNoteData,
-    exact: bool,
+    recipient_atoms: u64,
+    fee_atoms: u64,
 ) -> SharedSpendSummary {
     assert!(root.is_dir());
-    let (recipient_atoms, fee_atoms) = if exact { (1, 0) } else { (100, 7) };
+    let exact = payout.opening().unwrap().amount == recipient_atoms + fee_atoms;
     let crypto = NativeCrypto::new();
     let opening = payout.opening().unwrap();
     let owner = FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap());

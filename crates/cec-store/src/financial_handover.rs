@@ -184,7 +184,7 @@ impl State {
     /// Exact metadata, accepted producer and membership proof own the public
     /// linkage; the wallet additionally retains the exact private predecessor.
     fn exit_completion_room(&self) -> Result<usize, StoreError> {
-        exit_completion_room_with_targets(
+        exit_completion_room_with_reserves(
             &self.exit_statements()?,
             &|tx| self.ledger.applied().contains_key(tx),
             &|request| {
@@ -194,6 +194,27 @@ impl State {
                         s.withdrawn_units != cec_nam::dpos::Units::ZERO,
                     )
                 })
+            },
+            &|tx, statement| {
+                let selection = statement.reserve_selection?;
+                let inclusion = self.ledger.applied().get(tx)?;
+                let result = self
+                    .ledger
+                    .staking()?
+                    .reserve_result(selection.pool, statement.entitlement)
+                    .ok()?;
+                let bytes = statement.encode().ok()?;
+                (result.applied_height == inclusion.0
+                    && result.predecessor == selection.predecessor
+                    && result.statement
+                        == cec_nam::digest(b"CEC/DPoS/reserve-owner-request/v1", &[&bytes]))
+                .then_some(())?;
+                let metadata = if result.amount == cec_nam::dpos::Units::ZERO {
+                    None
+                } else {
+                    Some(result.metadata().ok()?)
+                };
+                Some((result.identity, metadata))
             },
         )
     }
@@ -249,6 +270,7 @@ impl State {
         if matches!(
             s.action,
             cec_nam::dpos::Action::RequestExit
+                | cec_nam::dpos::Action::RequestReserve
                 | cec_nam::dpos::Action::RealizeExit
                 | cec_nam::dpos::Action::RealizeTarget
                 | cec_nam::dpos::Action::Settle
@@ -260,9 +282,19 @@ impl State {
                     || staking.check(s).is_ok()));
         }
         if s.action == cec_nam::dpos::Action::RealizeReserve {
-            return Ok(
-                self.ledger.applied().contains_key(payment.tx_id()) || staking.check(s).is_ok()
-            );
+            let Ok(result) = staking.reserve_result_by_identity(s.entitlement) else {
+                return Ok(false);
+            };
+            return Ok(self.exit_statements()?.iter().any(|(tx, capture)| {
+                capture.action == cec_nam::dpos::Action::CaptureReserve
+                    && self.ledger.applied().contains_key(tx)
+                    && capture.entitlement == result.source
+                    && capture.encode().is_ok_and(|bytes| {
+                        cec_nam::digest(b"CEC/DPoS/reserve-owner-request/v1", &[&bytes])
+                            == result.statement
+                    })
+            }) && (self.ledger.applied().contains_key(payment.tx_id())
+                || staking.check(s).is_ok()));
         }
         let last = staking.config().initial_height + cec_ledger::staking::MAX_BLOCKS as u64 - 1;
         if s.action != cec_nam::dpos::Action::AdoptCommission
@@ -1351,6 +1383,9 @@ fn target_completion_statements(
                 return true;
             }
             let outputs = || s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
+            if matches!(s.action, Action::RealizeReserve | Action::RequestReserve) {
+                return canonical_request(s);
+            }
             if s.action == Action::RealizeTarget {
                 return s.inputs.len() == 1
                     && canonical_outputs(&s.inputs[0])
@@ -1396,22 +1431,90 @@ fn exit_completion_room(
 ) -> Result<usize, StoreError> {
     exit_completion_room_with_targets(statements, is_applied, &|_| None)
 }
+#[cfg(test)]
 fn exit_completion_room_with_targets(
     statements: &[(Id, cec_nam::dpos::Statement)],
     is_applied: &impl Fn(&Id) -> bool,
     target_branches: &impl Fn(Id) -> Option<(bool, bool)>,
+) -> Result<usize, StoreError> {
+    exit_completion_room_with_reserves(statements, is_applied, target_branches, &|_, _| None)
+}
+/// Captures prepay their entire non-voting asset lifecycle before the result is
+/// known. Only the authenticated EMPTY result removes it; a positive result
+/// trades its exact materialization and request for the shared exit chain.
+fn exit_completion_room_with_reserves(
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+    target_branches: &impl Fn(Id) -> Option<(bool, bool)>,
+    captured: &impl Fn(&Id, &cec_nam::dpos::Statement) -> Option<(Id, Option<cec_nam::dpos::Metadata>)>,
 ) -> Result<usize, StoreError> {
     use cec_nam::dpos::Action;
     let mut used = BTreeSet::new();
     let mut remaining = 0usize;
     let mut carries = BTreeMap::new();
     let mut mature = BTreeMap::<Id, usize>::new();
+    let mut sources = BTreeMap::new();
+    for (tx, capture) in statements {
+        if capture.action == Action::CaptureReserve
+            && sources
+                .get(&capture.entitlement)
+                .is_none_or(|(prior, _)| !is_applied(prior) && is_applied(tx))
+        {
+            sources.insert(capture.entitlement, (*tx, capture));
+        }
+    }
+    for (tx, capture) in sources.values() {
+        let selection = capture.reserve_selection.ok_or(StoreError::Integrity)?;
+        let result = captured(tx, capture);
+        // None means unknown, while Some((_, None)) is authenticated EMPTY.
+        if result
+            .as_ref()
+            .is_some_and(|(_, metadata)| metadata.is_none())
+        {
+            continue;
+        }
+        let realization = result.as_ref().and_then(|(identity, expected)| {
+            statements.iter().find(|(_, s)| {
+                s.action == Action::RealizeReserve
+                    && s.entitlement == *identity
+                    && s.binding == capture.binding
+                    && s.profile == capture.profile
+                    && s.nam_context == capture.nam_context
+                    && s.genesis_owner == capture.genesis_owner
+                    && s.outputs.len() == 1
+                    && Some(&s.outputs[0].1) == expected.as_ref()
+            })
+        });
+        if let Some((_, realized)) = realization {
+            if statements.iter().any(|(_, request)| {
+                request.action == Action::RequestReserve
+                    && exit_predecessor_retained(request, statements, is_applied)
+                    && request.inputs == vec![realized.outputs[0].1.clone()]
+            }) {
+                // The request loop below owns its three remaining transitions
+                // and the eventual carry, exactly once.
+                continue;
+            }
+        }
+        remaining = remaining
+            .checked_add(if realization.is_some() { 4 } else { 5 })
+            .ok_or(StoreError::Limit)?;
+        *carries
+            .entry((
+                selection.pool,
+                cec_nam::genesis_partition::Role::SelfBond as u8,
+            ))
+            .or_insert(0usize) += 1;
+    }
     // Competing policies on one private source are alternatives, never
     // independent assets. Prefer its accepted instruction; until then prepay
     // the more expensive target shape independently of hash/map order.
     let mut selected = BTreeMap::new();
     for (tx, request) in statements {
-        if !matches!(request.action, Action::RequestExit | Action::RequestTarget) {
+        if !matches!(
+            request.action,
+            Action::RequestExit | Action::RequestTarget | Action::RequestReserve
+        ) {
             continue;
         }
         let nf = request
@@ -1673,7 +1776,8 @@ fn exit_predecessor_retained(
     }
     let actions: &[Action] = match statement.action {
         Action::RealizeTarget => &[Action::RequestTarget],
-        Action::RealizeExit => &[Action::RequestExit],
+        Action::RequestReserve => &[Action::RealizeReserve],
+        Action::RealizeExit => &[Action::RequestExit, Action::RequestReserve],
         Action::Settle => &[Action::RealizeExit, Action::RealizeTarget],
         Action::Redeem => &[Action::Settle],
         _ => return false,
@@ -1700,7 +1804,20 @@ fn exit_note_reserve(
     let mut reserved = initial as i64;
     let mut increases = BTreeMap::<Id, i64>::new();
     let mut traded = BTreeSet::new();
+    let mut capture_sources = statements
+        .iter()
+        .filter(|(tx, s)| s.action == Action::CaptureReserve && is_applied(tx))
+        .map(|(_, s)| s.entitlement)
+        .collect::<BTreeSet<_>>();
     for (tx, s) in statements {
+        if s.action == Action::CaptureReserve
+            && !is_applied(tx)
+            && capture_sources.insert(s.entitlement)
+        {
+            // Six prospective claim slots plus the immutable result-history
+            // slot move together into native_completion_reserve at execution.
+            reserved = reserved.checked_add(7).ok_or(StoreError::Integrity)?;
+        }
         if is_applied(tx)
             || s.nullifiers.is_empty()
             || s.nullifiers.iter().any(|nf| is_spent(&nf.bytes()))
@@ -1863,6 +1980,178 @@ mod p8_capacity_tests {
         merge.payout_commitment = Some(field(73));
         ordered.push(([80; 32], merge));
         ordered
+    }
+    /// Projection seam DATA: immutable result and inclusion facts are supplied
+    /// here; the joined owner test establishes the genuine funded economics.
+    fn projected_reserve_statements() -> Vec<(Id, cec_nam::dpos::Statement)> {
+        use cec_nam::{
+            dpos::{Action, Class, Exposure, ReserveSelection},
+            genesis_partition::Role,
+        };
+        let base = projected_exit_statements();
+        let mut rows = Vec::new();
+        for branch in 0..2usize {
+            let request_index = branch;
+            let chain_index = if branch == 0 { 2 } else { 5 };
+            let mut request = base[request_index].clone();
+            request.1.action = Action::RequestReserve;
+            request.1.inputs[0].role = Role::SelfBond;
+            request.1.inputs[0].class = Class::BondedReserve;
+            request.1.inputs[0].units = request.1.outputs[0].1.units;
+            request.1.inputs[0].effective_height = request.1.outputs[0].1.effective_height;
+            request.1.inputs[0].exposures = vec![Exposure::new(
+                [120 + branch as u8; 32],
+                request.1.inputs[0].units,
+            )];
+            request.1.outputs[0].1 = request.1.inputs[0].clone();
+            request.1.outputs[0].1.class = Class::ReserveReserved;
+            request.1.outputs[0].1.reservation = request.1.nullifiers[0].bytes();
+            let mut capture = request.1.clone();
+            capture.action = Action::CaptureReserve;
+            capture.reserve_selection = Some(ReserveSelection {
+                pool: request.1.inputs[0].pool,
+                predecessor: branch as u64,
+            });
+            capture.entitlement = capture.reserve_selection.unwrap().source(capture.binding);
+            capture.inputs.clear();
+            capture.outputs.clear();
+            capture.nullifiers.clear();
+            let mut realization = capture.clone();
+            realization.action = Action::RealizeReserve;
+            realization.reserve_selection = None;
+            realization.entitlement = [120 + branch as u8; 32];
+            realization.outputs = vec![(request.1.outputs[0].0, request.1.inputs[0].clone())];
+            rows.push(([100 + branch as u8; 32], capture));
+            rows.push(([110 + branch as u8; 32], realization));
+            rows.push(request.clone());
+            let mut predecessor = request.1.outputs[0].1.clone();
+            for i in 0..3 {
+                let mut next = base[chain_index + i].clone();
+                next.1.inputs = vec![predecessor.clone()];
+                next.1.outputs[0].1.role = Role::SelfBond;
+                next.1.outputs[0].1.effective_height = predecessor.effective_height;
+                next.1.outputs[0].1.exposures = if i == 2 {
+                    vec![]
+                } else {
+                    predecessor.exposures.clone()
+                };
+                predecessor = next.1.outputs[0].1.clone();
+                rows.push(next);
+            }
+        }
+        let mut merge = base[8].clone();
+        merge.1.inputs = vec![
+            rows[5].1.outputs[0].1.clone(),
+            rows[11].1.outputs[0].1.clone(),
+        ];
+        merge.1.outputs[0].1.role = Role::SelfBond;
+        rows.push(merge);
+        rows
+    }
+    #[test]
+    fn s06_p7_capture_prepays_entire_chain_and_merge_at_count_and_byte_limits() {
+        use cec_nam::dpos::Action;
+        let rows = projected_reserve_statements();
+        let mut applied = BTreeSet::new();
+        let per =
+            cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 1 + 4 * 64) + 128;
+        for count in 1..=rows.len() {
+            let remaining = exit_completion_room_with_reserves(
+                &rows[..count],
+                &|tx| applied.contains(tx),
+                &|_| None,
+                &|tx, capture| {
+                    if !applied.contains(tx) {
+                        return None;
+                    }
+                    let branch = capture.reserve_selection.unwrap().predecessor as usize;
+                    Some((
+                        rows[branch * 6 + 1].1.entitlement,
+                        Some(rows[branch * 6 + 1].1.outputs[0].1.clone()),
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                remaining,
+                if count <= 6 { 6 - count } else { 13 - count },
+                "retained {count}"
+            );
+            let local_slots = P8_LOCAL_COMPLETIONS + remaining;
+            let global_slots = P8_GLOBAL_COMPLETIONS + remaining;
+            let authored = cec_core::handover::MAX_LOCAL_PAYMENTS - local_slots;
+            let dependencies = cec_core::handover::MAX_PAYMENTS - global_slots;
+            let local = LOCAL_DEPENDENCY_BYTES - local_slots * per;
+            let global = GLOBAL_DEPENDENCY_BYTES - global_slots * per;
+            assert!(
+                check_p8_dependency_capacity(
+                    authored,
+                    dependencies,
+                    local,
+                    global,
+                    per,
+                    true,
+                    remaining
+                )
+                .is_ok()
+            );
+            for (a, d, l, g) in [
+                (authored + 1, dependencies, local, global),
+                (authored, dependencies + 1, local, global),
+                (authored, dependencies, local + 1, global),
+                (authored, dependencies, local, global + 1),
+            ] {
+                assert!(check_p8_dependency_capacity(a, d, l, g, per, true, remaining).is_err());
+            }
+            applied.insert(rows[count - 1].0);
+        }
+        let pending = &rows[..2];
+        // A learned proof cannot replace the unknown capture result, nor can a
+        // malformed owner proposal discharge the canonical positive amount.
+        let no_economics = target_completion_statements(pending, &|_| false, &|_| None, &|_| false);
+        assert_eq!(
+            exit_completion_room_with_reserves(&no_economics, &|_| false, &|_| None, &|_, _| None)
+                .unwrap(),
+            5
+        );
+        let mut bad = pending.to_vec();
+        bad[1].1.outputs[0].1.units = cec_nam::dpos::Units::new(1).unwrap();
+        assert_eq!(
+            exit_completion_room_with_reserves(&bad, &|tx| *tx == rows[0].0, &|_| None, &|_, _| {
+                Some((rows[1].1.entitlement, Some(rows[1].1.outputs[0].1.clone())))
+            })
+            .unwrap(),
+            5
+        );
+        // Confirmed EMPTY, unlike an unknown quote, releases the whole promise.
+        assert_eq!(
+            exit_completion_room_with_reserves(&rows[..1], &|_| true, &|_| None, &|_, _| Some((
+                [1; 32], None
+            )))
+            .unwrap(),
+            0
+        );
+        let nf = |_: &Id| false;
+        let valid = |_: &cec_nam::dpos::Statement| true;
+        assert_eq!(
+            exit_note_reserve(0, &rows[..1], &nf, &nf, &nf, &valid).unwrap(),
+            7
+        );
+        let mut duplicate = rows[..1].to_vec();
+        duplicate.push(([199; 32], duplicate[0].1.clone()));
+        assert_eq!(
+            exit_note_reserve(0, &duplicate, &nf, &nf, &nf, &valid).unwrap(),
+            7
+        );
+        assert_eq!(
+            exit_note_reserve(7, &rows[..1], &|_| true, &nf, &nf, &valid).unwrap(),
+            7
+        );
+        assert_eq!(
+            exit_note_reserve(0, &rows[..1], &|_| true, &nf, &nf, &valid).unwrap(),
+            0
+        );
+        assert!(rows.iter().any(|(_, s)| s.action == Action::Merge));
     }
     #[test]
     fn s06_p6_target_return_two_branches_and_future_exit_prepaid_exact_fit() {

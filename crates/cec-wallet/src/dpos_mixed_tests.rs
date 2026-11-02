@@ -940,11 +940,11 @@ fn genuine_mixed_inventory_archive_import_and_recovered_continuation() {
         r1_result_before.amount + pending_result.amount
     );
     let witness = core.realize(pending_result.identity, recovered_secret);
-    // A real confirmed R2 must keep its completion slot even while optional
-    // SHARE work is available. Only the occupancy aliases are synthetic DATA;
-    // R1/R2 results, original locks and both proposed witnesses are genuine.
+    // Both positive captures retain their complete Reserve withdrawal paths:
+    // R1's four operations, R2's realization plus four, and one carry Merge.
+    // Only occupancy aliases are synthetic DATA; both results and locks are real.
     let mut occupied = Vec::new();
-    for i in 0..dpos_owner_store::MAX_PLANS - store.dpos_plans().unwrap().len() - 1 {
+    for i in 0..dpos_owner_store::MAX_PLANS - store.dpos_plans().unwrap().len() - 10 {
         let mut alias = [98; 32];
         alias[..8].copy_from_slice(&(i as u64).to_le_bytes());
         occupied.push((
@@ -973,7 +973,7 @@ fn genuine_mixed_inventory_archive_import_and_recovered_continuation() {
     let realization = PlanData::from_witness(&witness, core.ledger.root()).unwrap();
     capacity.dpos_reserve(&realization).unwrap();
     assert_eq!(
-        capacity.dpos_plans().unwrap().len(),
+        capacity.dpos_plans().unwrap().len() + 9,
         dpos_owner_store::MAX_PLANS
     );
     assert!(capacity.dpos_result(&pending_result.identity).unwrap() == pending_result);

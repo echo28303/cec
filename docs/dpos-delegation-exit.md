@@ -441,3 +441,53 @@ archive and ordinary spend implementations. There is no target balance ledger,
 second scheduler, watcher or recurring withdrawal service. Remaining groups are
 broader target inventory as needed, unconverted Reserve/whole-pool lifecycle,
 direct redelegation and separately authorized native/membership/protection joins.
+
+## Captured commission Reserve withdrawal (S06-P7 / S06-R01)
+
+The owner approved S06-R01 for maintained-core/guarded-archive DEVELOPMENT.
+Only the entire selected, already-realized captured `BondedReserve` can enter
+`RequestReserve`. Its amount is fixed asset quanta. The accepted capture result,
+its complete accrual origin and source predecessor, actual realization and private
+owner continuation authenticate that source. Initial SelfBond and commission SHARE
+histories keep their separate authority. Live and historical native profiles do
+not gain this action.
+
+A `ReserveReserved` claim temporarily locks ownership. Finalized execution records
+an immediate-effective immutable result using the actual request height, block,
+seconds and nanos, before rewards. Its dimension is explicitly Reserve with the
+original capture identity; share quote fields are zero. Neither request nor late
+`RealizeExit` changes backing, held, supply, either role's units or power. The
+original capture already credited held once. A capture or materialization time
+cannot start the seven-day withdrawal clock. Nonzero nanos retain the existing
+maturity ceiling and strict evidence deadline.
+
+The existing private continuation proof and Settle/Redeem path materialize and
+close that exact Exit. Current clearance conservatively refuses every retained
+observation and incompatible liability; historical inclusion audits use original
+accepted state. Payout is `floor(q/4096)` native atoms and the exact remainder is
+same-owner Mature carry, with no zero-valued native note for a sub-atom claim.
+Only paid atoms debit held. Captured/materialized counters and SHARE prefixes
+remain cumulative; they are historical flow, not additional current assets.
+
+Completion admission reserves the entire captured Reserve chain alongside SHARE
+and target obligations using existing claim, wallet, native append, writer and
+journal limits. Exact accepted lineage trades its own prepaid work; unknown
+outcomes retain locks and promises. The archive retains the capture, realization,
+withdrawal result, consumed private predecessors, current successors and any
+ordinary payout/spend association against its own retained public dependencies.
+Imports remain guarded.
+
+This reuses the common claim proof, accountant, writer and archive. No parallel
+Reserve ledger or synthetic share-price adapter is introduced. Partial/target
+Reserve requests, direct legacy reserve adoption, positive-evidence settlement,
+whole-pool closure and new financial membership remain outside this slice.
+
+The current finite component lifetime remains a completion-contract limitation:
+capture/request admission checks that their remaining operations fit the current
+4,096-block horizon, but unrelated finalized blocks do not reserve that horizon
+for offline owners. An accepted request can therefore retain every claim/storage
+slot and still be unable to realize or redeem after the block lifetime is exhausted.
+This is an unresolved S06-P7 rights blocker, not a successful no-stranding guarantee.
+Preserving completion block headroom requires a separately resolved admission
+policy; raising the cap, changing the request clock or releasing held value is not
+an authorized repair.

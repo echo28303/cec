@@ -30,14 +30,19 @@ pub enum Class {
     Mature = 5,
     Resolved = 6,
     Reserved = 7,
-    /// Owned commission asset quanta, still bonded; no exit/clearance is selected.
+    /// Owned captured commission asset quanta, carrying no voting power.
     BondedReserve = 8,
     /// Temporarily locked full source units for a finalized target selection.
     TargetReserved = 9,
+    /// Full captured Reserve assets locked to one withdrawal request.
+    ReserveReserved = 10,
 }
 impl Class {
     pub fn is_reserved(self) -> bool {
-        matches!(self, Self::Reserved | Self::TargetReserved)
+        matches!(
+            self,
+            Self::Reserved | Self::TargetReserved | Self::ReserveReserved
+        )
     }
     pub fn is_shares(self) -> bool {
         matches!(self, Self::Pending | Self::Committed | Self::Active)
@@ -62,8 +67,10 @@ impl Exposure {
         }
     }
 }
-/// Share and both Reserved classes use ownership units. Reserved units are bound
-/// to one accepted request; TargetReserved retains the entire source ownership. Exit uses asset quanta. Mature contains only the same
+/// Shares and share Reserved classes use share units. ReserveReserved uses
+/// fixed captured asset quanta. Reserved claims bind one accepted request;
+/// TargetReserved retains the entire source ownership. Exit uses asset quanta.
+/// Mature contains only the same
 /// owner's freely mergeable carry strictly below one native atom.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Metadata {
@@ -87,6 +94,11 @@ impl Metadata {
                 && (self.units == Units::ZERO || self.maturity_seconds != 0))
             || (self.class.is_reserved() != (self.reservation != [0; 32]))
             || (matches!(self.class, Class::Exit | Class::Resolved) && self.maturity_seconds == 0)
+            || (matches!(self.class, Class::BondedReserve | Class::ReserveReserved)
+                && (self.units == Units::ZERO
+                    || self.maturity_seconds != 0
+                    || self.role != Role::SelfBond
+                    || self.target_lineage != [0; 32]))
             || (self.class == Class::Mature
                 && (self.units.get() >= Q
                     || self.maturity_seconds != 0
@@ -95,7 +107,7 @@ impl Metadata {
         {
             return Err(Reject::Bounds);
         }
-        let mut b = b"DPCM\x02\x00".to_vec();
+        let mut b = b"DPCM\x03\x00".to_vec();
         b[5] = u8::from(self.target_lineage != [0; 32]);
         b.extend(self.pool);
         b.push(match self.role {
@@ -133,7 +145,7 @@ impl Metadata {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 105 || &b[..5] != b"DPCM\x02" || b[5] > 1 {
+        if b.len() < 105 || &b[..5] != b"DPCM\x03" || b[5] > 1 {
             return Err(Reject::Encoding);
         }
         let count = b[104] as usize;
@@ -169,6 +181,7 @@ impl Metadata {
                 7 => Class::Reserved,
                 8 => Class::BondedReserve,
                 9 => Class::TargetReserved,
+                10 => Class::ReserveReserved,
                 _ => return Err(Reject::Encoding),
             },
             units: Units::decode(&b[40..48])?,
@@ -204,7 +217,9 @@ impl Metadata {
             // Two realization appends plus the retained Active future rights
             // and the Exit/Settle/Redeem/carry chain.
             (MAX_HISTORIES - self.exposures.len()) as u32 + 10
-        } else if self.class == Class::Reserved {
+        } else if self.class == Class::BondedReserve {
+            5
+        } else if matches!(self.class, Class::Reserved | Class::ReserveReserved) {
             4
         } else if self.class == Class::Exit {
             3
@@ -273,6 +288,8 @@ pub enum Action {
     RequestTarget = 13,
     /// Realize the immutable target selection into Active and/or Exit rights.
     RealizeTarget = 14,
+    /// Withdraw the entire accepted captured Reserve in asset quanta.
+    RequestReserve = 15,
 }
 impl Action {
     pub fn owner_association(self) -> bool {
@@ -407,7 +424,11 @@ impl Statement {
             Action::AttachSelectedHistory | Action::RequestExit => {
                 matches!(shape, (1, 1) | (1, 2))
             }
-            Action::Exit | Action::Redeem | Action::Settle | Action::RealizeExit => shape == (1, 1),
+            Action::Exit
+            | Action::Redeem
+            | Action::Settle
+            | Action::RealizeExit
+            | Action::RequestReserve => shape == (1, 1),
             Action::Merge => shape == (2, 1),
             Action::RequestTarget => shape == (1, 1),
             Action::RealizeTarget => matches!(shape, (1, 1) | (1, 2)),
@@ -492,7 +513,7 @@ impl Statement {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPCS\x04\x00".to_vec();
+        let mut b = b"DPCS\x05\x00".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -550,7 +571,7 @@ impl Statement {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x04\x00" {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x05\x00" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {
@@ -560,6 +581,7 @@ impl Statement {
             12 => Action::RealizeReserve,
             13 => Action::RequestTarget,
             14 => Action::RealizeTarget,
+            15 => Action::RequestReserve,
             2 => Action::Split,
             3 => Action::AttachSelectedHistory,
             4 => Action::Exit,

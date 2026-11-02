@@ -62,13 +62,13 @@ impl Domain {
         match self {
             Self::Shares => share,
             Self::Reserve => reserve,
-            Self::MixedCore => share || reserve || share_lifecycle(s),
+            Self::MixedCore => share || reserve || claim_lifecycle(s),
         }
     }
 }
 /// These public shapes identify the core-only lifecycle; they do not identify a
 /// continuation's private owner. That requires its exact input opening below.
-fn share_lifecycle(s: &Statement) -> bool {
+fn claim_lifecycle(s: &Statement) -> bool {
     let Some((_, first)) = s.outputs.first() else {
         return false;
     };
@@ -102,6 +102,14 @@ fn share_lifecycle(s: &Statement) -> bool {
                         .last()
                         .is_some_and(|(_, m)| m.class == Class::Reserved)
             }
+            Action::RequestReserve => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::BondedReserve
+                    && role == Role::SelfBond
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::ReserveReserved
+            }
             Action::RequestTarget => {
                 s.inputs.len() == 1
                     && s.nullifiers.len() == 1
@@ -124,7 +132,7 @@ fn share_lifecycle(s: &Statement) -> bool {
             Action::RealizeExit => {
                 s.inputs.len() == 1
                     && s.nullifiers.len() == 1
-                    && s.inputs[0].class == Class::Reserved
+                    && matches!(s.inputs[0].class, Class::Reserved | Class::ReserveReserved)
                     && s.outputs.len() == 1
                     && s.outputs[0].1.class == Class::Exit
             }
@@ -176,7 +184,7 @@ fn common(s: &Statement, state: &State, d: &NetworkDescriptor, domain: Domain) -
     {
         return Err(WalletError::History);
     }
-    if share_lifecycle(s) {
+    if claim_lifecycle(s) {
         if s.action == Action::Adopt {
             let e = state
                 .entitlement(s.entitlement)
@@ -237,6 +245,27 @@ fn request_outputs(s: &Statement) -> Result<()> {
         return Err(WalletError::History);
     }
     Ok(())
+}
+fn reserve_request_outputs(s: &Statement, state: &State) -> Result<Id> {
+    let input = s.inputs.first().ok_or(WalletError::History)?;
+    let history = input.exposures.first().ok_or(WalletError::History)?.history;
+    let result = state
+        .reserve_result_by_identity(history)
+        .map_err(|_| WalletError::History)?;
+    if input.class != Class::BondedReserve
+        || input.role != Role::SelfBond
+        || result.realized_height.is_none()
+        || result.metadata().map_err(|_| WalletError::History)? != *input
+    {
+        return Err(WalletError::History);
+    }
+    let mut expected = input.clone();
+    expected.class = Class::ReserveReserved;
+    expected.reservation = s.nullifiers.first().ok_or(WalletError::History)?.bytes();
+    if s.outputs.len() != 1 || s.outputs[0].1 != expected {
+        return Err(WalletError::History);
+    }
+    Ok(history)
 }
 /// Retain the whole-source ownership lock without treating its U as the
 /// selected economic withdrawal x or consulting a changing preview quote.
@@ -308,7 +337,7 @@ fn merge_output(s: &Statement, state: &State) -> Result<()> {
 /// verification below owns the retained witness-to-public-statement boundary.
 fn included(s: &Statement, state: &State, pool: Id, height: u64, index: u32) -> Result<()> {
     match s.action {
-        Action::Adopt if share_lifecycle(s) => {
+        Action::Adopt if claim_lifecycle(s) => {
             if !state.source_consumed(s.entitlement) {
                 return Err(WalletError::History);
             }
@@ -385,6 +414,32 @@ fn included(s: &Statement, state: &State, pool: Id, height: u64, index: u32) -> 
                 }
             }
         }
+        Action::RequestReserve => {
+            let source = reserve_request_outputs(s, state)?;
+            let request = s.nullifiers[0].bytes();
+            let (statement, requested_height, original) = state
+                .historical_reserve_request(request)
+                .map_err(|_| WalletError::History)?;
+            let r = state.result(request).ok_or(WalletError::History)?;
+            if original != s.inputs[0]
+                || requested_height != height
+                || statement != r.statement
+                || r.dimension != (cec_ledger::staking::ExitDimension::Reserve { result: source })
+                || r.statement
+                    != cec_nam::digest(
+                        b"CEC/DPoS/owner-request/v1",
+                        &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                    )
+                || r.effective_height != height
+                || r.requested_units != s.inputs[0].units
+                || r.metadata.units != s.inputs[0].units
+                || r.metadata.exposures != s.inputs[0].exposures
+                || r.quote_backing != Units::ZERO
+                || r.quote_supply != Units::ZERO
+            {
+                return Err(WalletError::History);
+            }
+        }
         Action::RequestTarget => {
             target_request_outputs(s)?;
             let request = s.nullifiers[0].bytes();
@@ -456,7 +511,7 @@ fn included(s: &Statement, state: &State, pool: Id, height: u64, index: u32) -> 
 }
 fn pending(s: &Statement, state: &State, pool: Id) -> Result<()> {
     match s.action {
-        Action::Adopt if share_lifecycle(s) => (),
+        Action::Adopt if claim_lifecycle(s) => (),
         Action::Adopt => {
             let c = state
                 .commission_credit_through(
@@ -500,6 +555,9 @@ fn pending(s: &Statement, state: &State, pool: Id) -> Result<()> {
         }
         Action::Split => split_outputs(s)?,
         Action::RequestExit => request_outputs(s)?,
+        Action::RequestReserve => {
+            reserve_request_outputs(s, state)?;
+        }
         Action::RequestTarget => target_request_outputs(s)?,
         Action::RealizeTarget => {
             let expected = state
@@ -763,12 +821,18 @@ pub(crate) fn audit_commission_inventory(
                 return Err(WalletError::History);
             }
         }
-        if matches!(s.action, Action::RequestExit | Action::RequestTarget) {
+        if matches!(
+            s.action,
+            Action::RequestExit | Action::RequestTarget | Action::RequestReserve
+        ) {
             let request = s.nullifiers[0].bytes();
             if public_requests.insert(request, s.clone()).is_some() {
                 return Err(WalletError::History);
             }
-            if let Some(r) = state.result(request) {
+            if let Some(r) = state
+                .result(request)
+                .filter(|r| r.dimension == cec_ledger::staking::ExitDimension::Shares)
+            {
                 let held = exit_held.entry(pool).or_insert(Units::ZERO);
                 *held = held
                     .checked_add(r.metadata.units)
@@ -799,6 +863,15 @@ pub(crate) fn audit_commission_inventory(
     // A realization represents an existing effective request. It contributes no
     // additional held assets and must preserve that request's exact Reserved input.
     for (s, at) in public.values() {
+        if s.action == Action::RequestReserve
+            && !public.values().any(|(prior, prior_at)| {
+                prior.action == Action::RealizeReserve
+                    && prior_at < at
+                    && prior.outputs[0].1 == s.inputs[0]
+            })
+        {
+            return Err(WalletError::History);
+        }
         if matches!(s.action, Action::RealizeExit | Action::RealizeTarget)
             && public_requests
                 .get(&s.inputs[0].reservation)
@@ -992,7 +1065,7 @@ pub(crate) fn audit_commission_inventory(
                     return Err(WalletError::History);
                 }
             }
-            Action::RequestExit => {
+            Action::RequestExit | Action::RequestReserve => {
                 let request = s.nullifiers[0].bytes();
                 let reserved = witness
                     .output_claims()
@@ -1004,7 +1077,7 @@ pub(crate) fn audit_commission_inventory(
                     .bytes();
                 let result = state.result(request);
                 summary.results.push(serde_json::json!({
-                    "kind":if reserved.metadata.role == Role::SelfBond {"SELF_BOND_EXIT"} else {"DELEGATION_EXIT"}, "request":hex::encode(request),
+                    "kind":if s.action == Action::RequestReserve {"RESERVE_EXIT"} else if reserved.metadata.role == Role::SelfBond {"SELF_BOND_EXIT"} else {"DELEGATION_EXIT"}, "request":hex::encode(request),
                     "pool":hex::encode(pool), "requested_height":at.0,
                     "requested_units":reserved.metadata.units.get(),
                     "status":if state.claim_spent(reserved_nf) {"REALIZED"} else if result.is_some() {"EFFECTIVE_PENDING_REALIZATION"} else {"PENDING_EFFECTIVE"},
@@ -1776,6 +1849,17 @@ mod tests {
         assert!(!Domain::Shares.allows(&operator_request));
         assert!(!Domain::Reserve.allows(&operator_request));
         request_outputs(&operator_request).unwrap();
+        let mut reserve = operator_request.clone();
+        reserve.action = Action::RequestReserve;
+        reserve.inputs[0].class = Class::BondedReserve;
+        reserve.outputs[0].1.class = Class::ReserveReserved;
+        assert!(Domain::MixedCore.allows(&reserve));
+        assert!(!Domain::Shares.allows(&reserve));
+        assert!(!Domain::Reserve.allows(&reserve));
+        assert!(crate::dpos_owner::check_live_claim_actions(&reserve).is_err());
+        reserve.inputs[0].role = Role::Delegation;
+        reserve.outputs[0].1.role = Role::Delegation;
+        assert!(!Domain::MixedCore.allows(&reserve));
         operator_request.outputs[0].1.role = Role::Delegation;
         assert!(!Domain::MixedCore.allows(&operator_request));
         let mut target = request.clone();

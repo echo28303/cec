@@ -24,6 +24,12 @@ pub struct ObservedEvidence {
     pub finalized_nanos: u32,
     pub kind: u32,
 }
+/// Economic dimension is authenticated in the immutable result identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitDimension {
+    Shares,
+    Reserve { result: Id },
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExitResult {
     pub request: Id,
@@ -32,6 +38,8 @@ pub struct ExitResult {
     pub effective_seconds: u64,
     pub effective_nanos: u32,
     pub block: Id,
+    pub dimension: ExitDimension,
+    /// Zero for the asset-valued Reserve dimension.
     pub quote_backing: Units,
     pub quote_supply: Units,
     pub requested_units: Units,
@@ -41,8 +49,12 @@ pub struct ExitResult {
 impl ExitResult {
     pub fn identity(&self) -> Result<Id> {
         Ok(digest(
-            b"CEC/DPoS/immutable-exit/v1",
+            b"CEC/DPoS/immutable-exit/v2",
             &[
+                &match self.dimension {
+                    ExitDimension::Shares => vec![0],
+                    ExitDimension::Reserve { result } => [vec![1], result.to_vec()].concat(),
+                },
                 &self.request,
                 &self.statement,
                 &self.effective_height.to_le_bytes(),
@@ -62,6 +74,7 @@ impl ExitResult {
 pub(super) enum RequestMode {
     Fixed,
     Target(TargetSelection),
+    Reserve { result: Id },
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Request {
@@ -392,7 +405,7 @@ impl State {
         *self = next;
         Ok(effects)
     }
-    fn settle_request(&mut self, id: Id) -> Result<()> {
+    pub(super) fn settle_request(&mut self, id: Id) -> Result<()> {
         let r = self.requests.get(&id).ok_or(Reject::State)?.clone();
         if r.result.is_some() || r.effective_height.is_some_and(|h| h != self.height) {
             return Err(Reject::State);
@@ -408,10 +421,12 @@ impl State {
             self.blocks.get(&self.height).ok_or(Reject::State)?.block,
             self.config,
         )?;
-        let p = self.account_mut(r.pending.pool)?;
-        p.pool = pool;
-        p.debit_role(r.pending.role, r.pending.units)?;
-        p.held = p.held.checked_add(assets)?;
+        if !matches!(r.mode, RequestMode::Reserve { .. }) {
+            let p = self.account_mut(r.pending.pool)?;
+            p.pool = pool;
+            p.debit_role(r.pending.role, r.pending.units)?;
+            p.held = p.held.checked_add(assets)?;
+        }
         let r = self.requests.get_mut(&id).ok_or(Reject::State)?;
         r.effective_height = Some(self.height);
         r.result = Some(result);
@@ -438,11 +453,12 @@ impl State {
                 r.pending.units != Units::ZERO
                     && r.result.is_none()
                     && r.effective_height.is_none()
-                    && !next.current.iter().any(|p| p.pool == r.pending.pool)
-                    && !next
-                        .schedules
-                        .values()
-                        .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))
+                    && (matches!(r.mode, RequestMode::Reserve { .. })
+                        || (!next.current.iter().any(|p| p.pool == r.pending.pool)
+                            && !next
+                                .schedules
+                                .values()
+                                .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))))
             })
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
@@ -645,7 +661,25 @@ pub(super) fn exit_result(
     block: Id,
     config: Config,
 ) -> Result<(Pool, Units, ExitResult)> {
-    let (pool, assets) = quote.exit(r.pending.units)?;
+    let (pool, assets, dimension, quote_backing, quote_supply) = match r.mode {
+        RequestMode::Reserve { result } => (
+            quote,
+            r.pending.units,
+            ExitDimension::Reserve { result },
+            Units::ZERO,
+            Units::ZERO,
+        ),
+        _ => {
+            let (pool, assets) = quote.exit(r.pending.units)?;
+            (
+                pool,
+                assets,
+                ExitDimension::Shares,
+                quote.backing,
+                quote.supply,
+            )
+        }
+    };
     let mut metadata = r.pending.clone();
     metadata.class = Class::Exit;
     metadata.reservation = [0; 32];
@@ -665,8 +699,9 @@ pub(super) fn exit_result(
         effective_seconds: seconds,
         effective_nanos: nanos,
         block,
-        quote_backing: quote.backing,
-        quote_supply: quote.supply,
+        dimension,
+        quote_backing,
+        quote_supply,
         requested_units: r.pending.units,
         metadata,
         liability_deadline: seconds

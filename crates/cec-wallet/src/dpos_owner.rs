@@ -46,6 +46,10 @@ pub enum Command {
         claim: String,
         units: u64,
     },
+    /// Full withdrawal of one realized captured asset claim; core/archive only.
+    WithdrawReserve {
+        claim: String,
+    },
     WithdrawAboveTarget {
         claim: String,
         target_atoms: u64,
@@ -172,7 +176,7 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
 pub(crate) fn check_live_claim_actions(statement: &dpos::Statement) -> Result<()> {
     if matches!(
         statement.action,
-        Action::RequestTarget | Action::RealizeTarget
+        Action::RequestTarget | Action::RealizeTarget | Action::RequestReserve
     ) {
         return Err(WalletError::Network);
     }
@@ -259,6 +263,22 @@ pub(crate) fn continuation_witness(
                     checked(Units::new(units.ok_or(WalletError::Request)?))?,
                     nf.bytes(),
                 ))?,
+                0,
+            )
+        }
+        Action::RequestReserve => {
+            if units.is_some() {
+                return Err(WalletError::Request);
+            }
+            let nf = checked(first.nullifier(
+                state.binding(),
+                dpos::Artifacts::profile(),
+                secret.field(),
+            ))?;
+            (
+                vec![checked(
+                    state.requested_reserve_metadata(&first.metadata, nf.bytes()),
+                )?],
                 0,
             )
         }
@@ -808,6 +828,9 @@ impl CurrentWallet {
                 let (ids, action) = match &command {
                     Command::Split { claim, .. } => (vec![id(claim)?], Action::Split),
                     Command::Request { claim, .. } => (vec![id(claim)?], Action::RequestExit),
+                    Command::WithdrawReserve { claim } => {
+                        (vec![id(claim)?], Action::RequestReserve)
+                    }
                     Command::WithdrawAboveTarget { claim, .. } => {
                         (vec![id(claim)?], Action::RequestTarget)
                     }

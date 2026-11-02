@@ -421,13 +421,15 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     .unwrap();
     let capture_plan = PlanData::from_witness(&capture, native_root.bytes()).unwrap();
     store.dpos_reserve(&capture_plan).unwrap();
-    for i in 0..dpos_owner_store::MAX_PLANS - 7 {
+    // The positive Reserve already owns five full-path slots, alongside the
+    // delegation's future request and three continuations (different roles).
+    for i in 0..dpos_owner_store::MAX_PLANS - 11 {
         let mut source = [11; 32];
         source[..8].copy_from_slice(&(i as u64).to_le_bytes());
         let plan = PlanData::from_witness(&adoption(source), native_root.bytes()).unwrap();
         store.dpos_reserve(&plan).unwrap();
     }
-    assert_eq!(store.dpos_plans().unwrap().len(), 27);
+    assert_eq!(store.dpos_plans().unwrap().len(), 23);
     let optional = PlanData::from_witness(&adoption([12; 32]), native_root.bytes()).unwrap();
     let result = cec_ledger::staking::ReserveResult {
         identity: [13; 32],
@@ -515,7 +517,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     assert_eq!(positive.generation(), generation);
     positive.dpos_reserve(&reserve_plan).unwrap();
     positive.dpos_reserve(&exit_plan).unwrap();
-    assert_eq!(positive.dpos_plans().unwrap().len(), 30);
+    assert_eq!(positive.dpos_plans().unwrap().len(), 26);
     assert!(matches!(
         positive.dpos_reserve(&optional),
         Err(WalletError::Limit)
@@ -562,7 +564,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
         Err(WalletError::RecoveryGuarded)
     ));
     assert_eq!(
-        positive.dpos_plans().unwrap().len(),
+        positive.dpos_plans().unwrap().len() + 4,
         dpos_owner_store::MAX_PLANS
     );
     assert!(positive.dpos_claim_locked(&nf.bytes()).unwrap());
@@ -577,6 +579,15 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     completed_empty.dpos_reserve(&exit_plan).unwrap();
     completed_empty.dpos_reserve(&settle_plan).unwrap();
     completed_empty.dpos_reserve(&redeem_plan).unwrap();
+    // Accepted EMPTY releases the four remaining asset-withdrawal slots which
+    // the positive branch still reserves after its materialization.
+    for i in 0..4u8 {
+        completed_empty
+            .dpos_reserve(
+                &PlanData::from_witness(&adoption([31 + i; 32]), native_root.bytes()).unwrap(),
+            )
+            .unwrap();
+    }
     assert_eq!(
         completed_empty.dpos_plans().unwrap().len(),
         dpos_owner_store::MAX_PLANS
@@ -1243,3 +1254,6 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
     drop(core);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[path = "dpos_reserve_exit_tests.rs"]
+mod reserve_exit;

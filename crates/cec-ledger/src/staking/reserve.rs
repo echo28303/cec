@@ -6,7 +6,7 @@ pub fn reserve_core_profile() -> Id {
     static PROFILE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
     *PROFILE.get_or_init(|| {
         digest(
-            b"CEC/DPoS/S05-P8/core-only/v1",
+            b"CEC/DPoS/S06-P7/core-only/v1",
             &[
                 &financial_handover_core_profile(),
                 include_bytes!("reserve.rs"),
@@ -130,12 +130,12 @@ impl State {
                     if self.account(pool)?.commission.reserve == Units::ZERO {
                         0
                     } else {
-                        2
+                        6
                     },
                 ))
             }
             Action::RealizeReserve => {
-                Ok((2, s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum()))
+                Ok((6, s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum()))
             }
             _ => Err(Reject::Authorization),
         }
@@ -173,7 +173,8 @@ impl State {
                     self.height.checked_add(1).ok_or(Reject::Bounds)?
                 };
                 if p.commission.reserve != Units::ZERO
-                    && execution_height >= self.config.initial_height + MAX_BLOCKS as u64 - 1
+                    && execution_height.checked_add(6).ok_or(Reject::Bounds)?
+                        > self.config.initial_height + MAX_BLOCKS as u64 - 1
                 {
                     return Err(Reject::Bounds);
                 }
@@ -201,7 +202,7 @@ impl State {
         // A zero quote can become positive before finalized execution. Admission
         // therefore checks the full positive completion envelope even for EMPTY.
         let added = if s.action == Action::CaptureReserve {
-            2
+            6
         } else {
             actual_added
         };
@@ -369,7 +370,8 @@ impl State {
                 || r.origin_height != self.config.initial_height
                 || r.applied_height < self.config.initial_height
                 || (r.amount != Units::ZERO
-                    && r.applied_height >= self.config.initial_height + MAX_BLOCKS as u64 - 1)
+                    && r.applied_height.checked_add(6).ok_or(Reject::Bounds)?
+                        > self.config.initial_height + MAX_BLOCKS as u64 - 1)
                 || r.applied_height > self.height
                 || r.block == [0; 32]
                 || r.applied_nanos >= 1_000_000_000

@@ -2,17 +2,18 @@ use super::*;
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
-const MAGIC: &[u8; 8] = b"CECSTK\x06\x00";
+const MAGIC: &[u8; 8] = b"CECSTK\x07\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
-/// Let C be appended claims and R be all fixed/target request records. A request
-/// consumes a unique SHARE source and appends Reserved/TargetReserved; these
+/// Let C be appended claims and R be all fixed/target/Reserve request records. A request
+/// consumes a unique SHARE or captured asset source and appends its typed lock; these
 /// classes are disjoint, so 2R <= C (also checked by durable replay below).
 /// Replay separately checks R + credits + realized Reserve results <= C.
-/// A full target record is at most 947 bytes, including original/pending/Exit
+/// A full target record is at most 948 bytes, including original/pending/Exit
 /// metadata with 201-byte single-history + lineage encodings. A fixed record is
-/// at most 650; a commission credit at most 271. Thus combined request/credit
-/// records cost <= 947R + 271(C-R) <= 609C; 624 is a conservative rounded bound.
+/// at most 751 (with lineage), as is an asset Reserve request; a commission credit
+/// at most 271. Thus combined request/credit
+/// records cost <= 948R + 271(C-R) <= 610C; 624 is a conservative rounded bound.
 /// Reserve capture records cost 277 bytes each and consume separate history
 /// slots; C + captures <= MAX_CLAIMS, so the same 624-per-shared-slot bound
 /// covers mixed Reserve histories too, without raising the byte/count caps.
@@ -82,6 +83,13 @@ fn powers(b: &mut Vec<u8>, values: &[Power]) -> Result<()> {
     Ok(())
 }
 fn result(b: &mut Vec<u8>, r: &ExitResult) -> Result<()> {
+    match r.dimension {
+        ExitDimension::Shares => b.push(0),
+        ExitDimension::Reserve { result } => {
+            b.push(1);
+            b.extend(result);
+        }
+    }
     b.extend(r.request);
     b.extend(r.statement);
     u64b(b, r.effective_height);
@@ -191,6 +199,10 @@ impl State {
             b.extend(r.statement);
             match &r.mode {
                 RequestMode::Fixed => b.push(0),
+                RequestMode::Reserve { result } => {
+                    b.push(2);
+                    b.extend(result);
+                }
                 RequestMode::Target(t) => {
                     b.push(1);
                     u64b(&mut b, t.height);
@@ -429,6 +441,7 @@ impl State {
             let statement = r.id()?;
             let mode = match r.take(1)?[0] {
                 0 => RequestMode::Fixed,
+                2 => RequestMode::Reserve { result: r.id()? },
                 1 => RequestMode::Target(TargetSelection {
                     height: r.u64()?,
                     operation_index: r.u32()?,
@@ -790,18 +803,35 @@ impl State {
         for (id, r) in &self.requests {
             let requested_block = self.blocks.get(&r.requested_height).ok_or(Reject::State)?;
             let original = match &r.mode {
-                RequestMode::Fixed => &r.pending,
+                RequestMode::Fixed | RequestMode::Reserve { .. } => &r.pending,
                 RequestMode::Target(t) => &t.original,
             };
             if *id == [0; 32]
                 || r.statement == [0; 32]
-                || r.pending.class != Class::Reserved
+                || r.pending.class
+                    != if matches!(r.mode, RequestMode::Reserve { .. }) {
+                        Class::ReserveReserved
+                    } else {
+                        Class::Reserved
+                    }
                 || r.pending.reservation != *id
                 || (r.pending.role == Role::SelfBond && !self.config.operator_share_exits())
                 || r.requested_seconds != requested_block.seconds
                 || !self.spent.contains(id)
                 || match &r.mode {
                     RequestMode::Fixed => self.check_cohort(&r.pending).is_err(),
+                    RequestMode::Reserve { result } => {
+                        self.check_cohort(&r.pending).is_err()
+                            || !self.config.reserve_withdrawal()
+                            || self.reserve_result_by_identity(*result).is_err()
+                            || r.pending.exposures[0].history != *result
+                            || self
+                                .reserve_result_by_identity(*result)?
+                                .realized_height
+                                .is_none_or(|h| h > r.requested_height)
+                            || r.result.is_none()
+                            || r.effective_height != Some(r.requested_height)
+                    }
                     RequestMode::Target(t) => {
                         !self.config.target_withdrawal()
                             || t.height != r.requested_height
@@ -895,10 +925,11 @@ impl State {
                     r.pending.units != Units::ZERO
                         && r.requested_height <= *h
                         && !assigned.contains_key(*id)
-                        && !current.iter().any(|p| p.pool == r.pending.pool)
-                        && !schedules
-                            .values()
-                            .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))
+                        && (matches!(r.mode, RequestMode::Reserve { .. })
+                            || (!current.iter().any(|p| p.pool == r.pending.pool)
+                                && !schedules
+                                    .values()
+                                    .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))))
                 })
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
@@ -920,9 +951,11 @@ impl State {
                 if request.result.as_ref() != Some(&expected) {
                     return Err(Reject::State);
                 }
-                p.pool = pool;
-                p.debit_role(request.pending.role, request.pending.units)?;
-                p.held = p.held.checked_add(assets)?;
+                if !matches!(request.mode, RequestMode::Reserve { .. }) {
+                    p.pool = pool;
+                    p.debit_role(request.pending.role, request.pending.units)?;
+                    p.held = p.held.checked_add(assets)?;
+                }
                 assigned.insert(id, *h);
             }
             let gross_atoms = b
@@ -1189,6 +1222,11 @@ impl<'a> Reader<'a> {
     }
     fn result(&mut self) -> Result<ExitResult> {
         Ok(ExitResult {
+            dimension: match self.take(1)?[0] {
+                0 => ExitDimension::Shares,
+                1 => ExitDimension::Reserve { result: self.id()? },
+                _ => return Err(Reject::Encoding),
+            },
             request: self.id()?,
             statement: self.id()?,
             effective_height: self.u64()?,

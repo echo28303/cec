@@ -137,9 +137,11 @@ fn linked_exits_capacity(role: Role) {
     .unwrap();
     let capture_plan = plan(&capture);
     store.dpos_reserve(&capture_plan).unwrap();
-    // 1 adoption + 2 requests + 1 capture + 20 optional plans, plus six
-    // exit continuations, one Merge and one uncertain Reserve realization =32.
-    for index in 0..20u64 {
+    // One adoption + two requests + one capture + optional plans must retain
+    // six share continuations, their Merge, and five Reserve continuations.
+    // SelfBond also owes the later Merge with that same-role Reserve carry.
+    let reserve_merge = usize::from(role == Role::SelfBond);
+    for index in 0..(16 - reserve_merge) as u64 {
         let mut source = [11; 32];
         source[..8].copy_from_slice(&index.to_le_bytes());
         store.dpos_reserve(&plan(&adoption(source))).unwrap();
@@ -238,7 +240,9 @@ fn linked_exits_capacity(role: Role) {
         carries.push(redeemed.output_claims()[0].clone());
         refuse_optional(&mut store);
     }
-    assert_eq!(store.dpos_plans().unwrap().len(), 30);
+    // Both share redemptions are retained. Their pending Merge, the full
+    // Reserve chain, and any later same-role Merge still exactly fill 32.
+    assert_eq!(store.dpos_plans().unwrap().len() + 6 + reserve_merge, 32);
     let mut successor = carries[1].metadata.clone();
     successor.units = Units::new(5000 % dpos::Q).unwrap();
     assert_eq!(successor.reserved_slots(), 1);
@@ -289,7 +293,7 @@ fn linked_exits_capacity(role: Role) {
     let generation = store.generation();
     store.dpos_reserve(&merge_plan).unwrap();
     assert_eq!(store.generation(), generation);
-    assert_eq!(store.dpos_plans().unwrap().len(), 31);
+    assert_eq!(store.dpos_plans().unwrap().len() + 5 + reserve_merge, 32);
     refuse_optional(&mut store);
     assert!(
         merge
@@ -389,7 +393,7 @@ fn linked_exits_capacity(role: Role) {
     );
     known.dpos_reserve(&realization).unwrap();
     assert_eq!(
-        known.dpos_plans().unwrap().len(),
+        known.dpos_plans().unwrap().len() + 4 + reserve_merge,
         dpos_owner_store::MAX_PLANS
     );
     refuse_optional(&mut known);
@@ -409,7 +413,8 @@ fn linked_exits_capacity(role: Role) {
 fn mixed_role_exits_reserve_each_chain_without_cross_role_merge_promise() {
     // Encrypted capacity DATA with actual retained private witness lineage.
     // SelfBond and Delegation each owe three continuations, but their carries
-    // cannot merge; the uncertain Reserve realization remains prepaid too.
+    // cannot merge with each other. The Reserve's full five-step completion
+    // and its later same-role SelfBond Merge are both already prepaid.
     let root = crate::tests::scratch();
     let context = Context {
         network: [1; 32],
@@ -504,7 +509,7 @@ fn mixed_role_exits_reserve_each_chain_without_cross_role_merge_promise() {
     )
     .unwrap();
     store.dpos_reserve(&plan(&capture)).unwrap();
-    for index in 0..20u64 {
+    for index in 0..15u64 {
         let mut source = [12; 32];
         source[..8].copy_from_slice(&index.to_le_bytes());
         store
@@ -531,7 +536,7 @@ fn mixed_role_exits_reserve_each_chain_without_cross_role_merge_promise() {
             .unwrap()
     );
     store.dpos_reserve(&second_plan).unwrap();
-    assert_eq!(store.dpos_plans().unwrap().len() + 3 + 3 + 1, 32);
+    assert_eq!(store.dpos_plans().unwrap().len() + 3 + 3 + 5 + 1, 32);
     let generation = store.generation();
     assert!(matches!(
         store.dpos_reserve(&optional),

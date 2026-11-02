@@ -586,7 +586,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     assert_eq!(statement.target_atoms, Some(2));
     assert_eq!(statement.inputs[0].units, statement.outputs[0].1.units);
     let bytes = statement.encode().unwrap();
-    assert_eq!(&bytes[..6], b"DPCS\x04\x00");
+    assert_eq!(&bytes[..6], b"DPCS\x05\x00");
     assert!(Statement::decode(&bytes).unwrap() == *statement);
     for end in 0..bytes.len() {
         assert!(Statement::decode(&bytes[..end]).is_err());
@@ -614,7 +614,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     reserved.target_lineage = [31; 32];
     let lineage_bytes = reserved.encode().unwrap();
     assert_eq!(lineage_bytes.len(), ordinary_size + 32);
-    assert_eq!(&lineage_bytes[..6], b"DPCM\x02\x01");
+    assert_eq!(&lineage_bytes[..6], b"DPCM\x03\x01");
     assert!(Metadata::decode(&lineage_bytes).unwrap() == reserved);
     let mut noncanonical = lineage_bytes.clone();
     noncanonical[ordinary_size..].fill(0);
@@ -701,4 +701,44 @@ fn genuine_target_owner_proof_binds_exact_target_and_scope() {
     let mut wrong_scope = evidence;
     wrong_scope.statement.inputs[0].pool = [2; 32];
     assert_eq!(artifacts.verify(&wrong_scope).err(), Some(Reject::Proof));
+}
+
+#[test]
+fn reserve_current_codec_asset_dimension_and_completion_budget() {
+    // Public codec/resource facts only; joined ledger tests own acceptance.
+    let mut statement = target_witness(0).statement.clone();
+    statement.action = Action::RequestReserve;
+    statement.target_atoms = None;
+    let input = &mut statement.inputs[0];
+    input.class = Class::BondedReserve;
+    input.role = Role::SelfBond;
+    input.target_lineage = [0; 32];
+    let mut lock = input.clone();
+    lock.class = Class::ReserveReserved;
+    lock.reservation = statement.nullifiers[0].bytes();
+    statement.outputs[0].1 = lock.clone();
+    let bytes = statement.encode().unwrap();
+    assert!(Statement::decode(&bytes).unwrap() == statement);
+    assert_eq!(statement.inputs[0].reserved_slots(), 5);
+    assert_eq!(lock.reserved_slots(), 4);
+    assert!(!lock.class.is_shares() && lock.class.is_reserved());
+    let mut old = bytes.clone();
+    old[4] = 4;
+    assert!(Statement::decode(&old).is_err());
+    let mut wrong = statement.clone();
+    wrong.target_atoms = Some(0);
+    assert!(wrong.encode().is_err());
+    wrong = statement.clone();
+    wrong.outputs.push(wrong.outputs[0].clone());
+    assert!(wrong.encode().is_err());
+    for n in 0..4 {
+        let mut malformed = lock.clone();
+        match n {
+            0 => malformed.units = Units::ZERO,
+            1 => malformed.role = Role::Delegation,
+            2 => malformed.maturity_seconds = 1,
+            _ => malformed.target_lineage = [8; 32],
+        }
+        assert!(malformed.encode().is_err());
+    }
 }

@@ -201,12 +201,21 @@ fn certificate(l: &Ledger, r: &Roster, phase: Phase, votes: &[Vote]) -> Certific
 
 impl Core {
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
-        Self::new_mode(root, own, foreign, false)
+        Self::new_mode(root, own, foreign, false, false)
     }
     pub fn new_delegation(root: &Path, own: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, own, operator, true)
+        Self::new_mode(root, own, operator, true, false)
     }
-    fn new_mode(root: &Path, own: FieldBytes, foreign: FieldBytes, delegation: bool) -> Self {
+    pub fn new_reserve(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
+        Self::new_mode(root, delegator, operator, true, true)
+    }
+    fn new_mode(
+        root: &Path,
+        own: FieldBytes,
+        foreign: FieldBytes,
+        delegation: bool,
+        reserve: bool,
+    ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
             .collect::<Vec<_>>();
@@ -228,7 +237,11 @@ impl Core {
             max_public_bytes: 1_048_576,
             max_work: 2_000_000,
         };
-        let finalizer = SigningKey::from_bytes(&[41; 32]);
+        let mut finalizer_seed = [41; 32];
+        if reserve {
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut finalizer_seed);
+        }
+        let finalizer = SigningKey::from_bytes(&finalizer_seed);
         let bootstrap = Bootstrap {
             network: [9; 32],
             native_precision: 0,
@@ -245,8 +258,14 @@ impl Core {
         };
         let registry = supply::encode_registry(&native, &[]).unwrap();
         // Exact self-bond allocations leave neither financial owner an ordinary note.
-        let own_amount = 1_200_000_000;
-        let foreign_amount = if delegation { 400_000_000 } else { 100_000_000 };
+        let own_amount = if reserve { 2 } else { 1_200_000_000 };
+        let foreign_amount = if reserve {
+            4
+        } else if delegation {
+            400_000_000
+        } else {
+            100_000_000
+        };
         let allocations = [
             Allocation {
                 asset: NATIVE,
@@ -319,18 +338,28 @@ impl Core {
             .unwrap();
         let mut order = (0..4u8)
             .map(|i| {
-                let key = SigningKey::from_bytes(&[111 + i; 32]);
+                let mut admin_seed = [111 + i; 32];
+                let mut consensus_seed = [121 + i; 32];
+                if reserve {
+                    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut admin_seed);
+                    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut consensus_seed);
+                }
+                let admin = SigningKey::from_bytes(&admin_seed);
+                let consensus = SigningKey::from_bytes(&consensus_seed);
                 (
-                    gp::stable_pool_id([9; 32], key.verifying_key().to_bytes()),
-                    i,
+                    gp::stable_pool_id([9; 32], admin.verifying_key().to_bytes()),
+                    admin,
+                    consensus,
                 )
             })
             .collect::<Vec<_>>();
-        order.sort_by_key(|(pool, _)| *pool);
-        for (rank, (_, i)) in order.into_iter().enumerate() {
-            let operator = SigningKey::from_bytes(&[111 + i; 32]);
-            let consensus = SigningKey::from_bytes(&[121 + i; 32]);
-            let rate = [0, 250_000, 500_000, 1_000_000][rank];
+        order.sort_by_key(|(pool, _, _)| *pool);
+        for (rank, (_, operator, consensus)) in order.into_iter().enumerate() {
+            let rate = if reserve && rank == 1 {
+                333_333
+            } else {
+                [0, 250_000, 500_000, 1_000_000][rank]
+            };
             let registration = gp::Registration {
                 pool: gp::stable_pool_id([9; 32], operator.verifying_key().to_bytes()),
                 operator: operator.verifying_key().to_bytes(),
@@ -363,7 +392,7 @@ impl Core {
         let own_pool = plan
             .registrations
             .iter()
-            .find(|r| r.registration.commission == 250_000)
+            .find(|r| r.registration.commission == if reserve { 333_333 } else { 250_000 })
             .unwrap()
             .registration
             .pool;
@@ -401,7 +430,9 @@ impl Core {
                         .filter(|r| r.registration.financial_owner == owner(secret))
                         .map(|r| gp::Leg {
                             pool: r.registration.pool,
-                            amount: if !delegation && r.registration.pool == own_pool {
+                            amount: if reserve {
+                                1
+                            } else if !delegation && r.registration.pool == own_pool {
                                 1_000_000_000
                             } else {
                                 100_000_000

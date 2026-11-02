@@ -934,6 +934,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                         claim.statement().action,
                                         cec_nam::dpos::Action::Adopt
                                             | cec_nam::dpos::Action::RequestExit
+                                            | cec_nam::dpos::Action::RequestReserve
                                             | cec_nam::dpos::Action::RealizeExit
                                             | cec_nam::dpos::Action::Settle
                                             | cec_nam::dpos::Action::Redeem
