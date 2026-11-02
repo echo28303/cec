@@ -243,6 +243,13 @@ cannot replace archived bytes. A zero ordinary-note balance is valid: completion
 also audits retained DPoS ownership, source consumption and pending results against
 the authenticated native ledger.
 
+The restored cache can contain complete, unselected suffix DATA from an earlier
+download. P10 retains those exact block/certificate bytes when a fresh response
+has the identical block, even if its later commit certificate has different signatures.
+Partial or unsafe pairs and changed blocks refuse. The observed service tip must
+cover the retained suffix; native replay still starts at the actual selected head
+and authenticates every retained or new block before wallet advancement.
+
 This P10 path requires the pinned owner to have no genesis liquid allocation,
 an unchanged ordinary-note tree, exactly one positive retained Reserve result and
 empty ordinary note, delivery, send, intent and swap state. Orphan rows refuse as

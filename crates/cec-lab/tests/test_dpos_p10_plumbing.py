@@ -17,7 +17,31 @@ lab = importlib.util.module_from_spec(spec)
 loader.exec_module(lab)
 
 
+def recovered_driver():
+    loader = importlib.machinery.SourceFileLoader('p10_recovered_driver_test', str(ROOT/'scripts/dpos-p10.py'))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    driver = importlib.util.module_from_spec(spec)
+    loader.exec_module(driver)
+    return driver
+
+
 class P10Plumbing(unittest.TestCase):
+    def test_recovered_owner_refuses_existing_realization_intent_without_a_claim(self):
+        driver = recovered_driver()
+        pending = {'current_protection_verified':True, 'claims':[], 'plans':[{'action':11}],
+                   'candidates':[{'action':11}], 'reserve_results':[{'realized_height':None}]}
+        driver.require_unrealized_recovered_owner(pending)
+        for key in ('plans', 'candidates'):
+            existing = copy.deepcopy(pending)
+            existing[key].append({'action':12})
+            with self.assertRaisesRegex(ValueError,'NO_REALIZATION_INTENT_OR_CLAIM'):
+                driver.require_unrealized_recovered_owner(existing)
+        existing = copy.deepcopy(pending)
+        existing['reserve_results'][0]['realized_height'] = 100
+        with self.assertRaises(ValueError):driver.require_unrealized_recovered_owner(existing)
+        pending['current_protection_verified'] = False
+        with self.assertRaises(ValueError):driver.require_unrealized_recovered_owner(pending)
+
     def test_fixed_four_root_and_profile_exclusion(self):
         self.assertTrue(lab._current_local_topology({'validator_count':4, 'dpos_p10':{}}))
         for count in (True, 1, 3, 9):

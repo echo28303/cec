@@ -668,16 +668,16 @@ pub(crate) fn p10_refresh_restored_history(
     )?;
     let cache = destination.join("history-cache");
     crate::pndr_owner_setup::private_directory(&cache)?;
-    // download_snapshot retains every existing source file byte-for-byte; a
-    // changed or incomplete cached pair is checked by its maintained refusal
-    // rules. It never replaces the archive's original prefix with RPC bytes.
+    // Reuse complete retained pairs only as DATA after comparing fresh block
+    // bytes. A later commit certificate never replaces the exact retained
+    // transcript. The caller's native replay remains the advancement boundary.
     let config = HistoryConfig {
         address: trust.history.source.address,
         private_network: None,
         cache,
         request_timeout: Duration::from_secs(30),
     };
-    runtime_history::download_snapshot(
+    runtime_history::download_p10_snapshot(
         &config,
         after_height,
         Arc::new(AtomicBool::new(false)),

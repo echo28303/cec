@@ -457,13 +457,49 @@ pub(crate) fn download_suffix(
 /// downloaded heights and bytes remain untrusted evidence.
 pub(crate) fn download_snapshot(
     config: &HistoryConfig,
-    mut after: u64,
+    after: u64,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
 ) -> Result<u64, HistoryFailure> {
+    download_snapshot_with_pairs(config, after, cancel, deadline, CachePairs::Strict)
+}
+
+/// P10's restored cache may contain a still-unselected terminal certificate
+/// from an earlier snapshot. Retain that exact evidence as DATA when the fresh
+/// block is identical; the caller must replay it from its actual selected head.
+pub(crate) fn download_p10_snapshot(
+    config: &HistoryConfig,
+    after: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<u64, HistoryFailure> {
+    download_snapshot_with_pairs(config, after, cancel, deadline, CachePairs::P10Retained)
+}
+
+#[derive(Clone, Copy)]
+enum CachePairs {
+    Strict,
+    P10Retained,
+}
+
+fn download_snapshot_with_pairs(
+    config: &HistoryConfig,
+    mut after: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    pairs: CachePairs,
+) -> Result<u64, HistoryFailure> {
     let mut snapshot = None;
     loop {
-        let result = download_suffix(config, after, MAX_TURN, cancel.clone(), deadline)?;
+        let result = download_suffix_with_pairs(
+            config,
+            after,
+            MAX_TURN,
+            cancel.clone(),
+            deadline,
+            None,
+            pairs,
+        )?;
         let wanted = *snapshot.get_or_insert(result.observed_tip);
         if result.after_height != after
             || result.target_height < after
@@ -1088,6 +1124,37 @@ fn complete_native_validators(
     publish(&config.cache, &name, &bytes, work, budget, height)
 }
 
+fn p10_retained_pair(cache: &Path, height: u64, fresh_block: &[u8]) -> Result<bool, HistoryError> {
+    // Inspect both paths before choosing any fast path, including a partial
+    // pair's unsafe second leaf. A filename or prior tip is never authority.
+    let complete = s23_cached_pair(cache, height)?;
+    let block = retained_cache(cache, &format!("block-{height}.json"), MAX_BLOCK)?;
+    let commit = retained_cache(cache, &format!("commit-{height}.json"), MAX_COMMIT)?;
+    match (block, commit) {
+        (None, None) if !complete => Ok(false),
+        (Some(block), Some(_)) if complete && block == fresh_block => Ok(true),
+        _ => Err(HistoryError::Evidence),
+    }
+}
+
+fn p10_retained_through(cache: &Path, after: u64, max_blocks: u64) -> Result<u64, HistoryError> {
+    let end = after.checked_add(max_blocks).ok_or(HistoryError::Counter)?;
+    let mut through = after;
+    for height in after.checked_add(1).ok_or(HistoryError::Counter)?..=end {
+        if !s23_cached_pair(cache, height)? {
+            // A partial pair cannot act as a retained prefix or be overwritten.
+            for (name, bound) in [("block", MAX_BLOCK), ("commit", MAX_COMMIT)] {
+                if retained_cache(cache, &format!("{name}-{height}.json"), bound)?.is_some() {
+                    return Err(HistoryError::Evidence);
+                }
+            }
+            break;
+        }
+        through = height;
+    }
+    Ok(through)
+}
+
 pub(crate) fn download_suffix_budgeted(
     config: &HistoryConfig,
     after: u64,
@@ -1095,6 +1162,26 @@ pub(crate) fn download_suffix_budgeted(
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     budget: Option<cec_ledger::page_store::PublicationBudget>,
+) -> Result<HistoryResult, HistoryFailure> {
+    download_suffix_with_pairs(
+        config,
+        after,
+        max_blocks,
+        cancel,
+        deadline,
+        budget,
+        CachePairs::Strict,
+    )
+}
+
+fn download_suffix_with_pairs(
+    config: &HistoryConfig,
+    after: u64,
+    max_blocks: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    budget: Option<cec_ledger::page_store::PublicationBudget>,
+    pairs: CachePairs,
 ) -> Result<HistoryResult, HistoryFailure> {
     let mut work = HistoryWork::default();
     let result = (|| {
@@ -1104,6 +1191,7 @@ pub(crate) fn download_suffix_budgeted(
         let owner = acquire(config)?;
         let mut next = after.checked_add(1).ok_or(HistoryError::Counter)?;
         let mut target = None;
+        let mut retained_through = None;
         loop {
             control(&cancel, deadline)?;
             let response = checkpoint_page(config, next, &cancel, deadline, &mut work)?;
@@ -1116,6 +1204,19 @@ pub(crate) fn download_suffix_budgeted(
                 return Err(HistoryError::Evidence);
             }
             let observed_tip = page.tip_height;
+            if matches!(pairs, CachePairs::P10Retained) {
+                let through = match retained_through {
+                    Some(through) => through,
+                    None => {
+                        let through = p10_retained_through(&config.cache, after, max_blocks)?;
+                        retained_through = Some(through);
+                        through
+                    }
+                };
+                if observed_tip < through {
+                    return Err(HistoryError::Evidence);
+                }
+            }
             let end = *target.get_or_insert(
                 page.tip_height
                     .min(after.checked_add(max_blocks).ok_or(HistoryError::Counter)?),
@@ -1142,14 +1243,20 @@ pub(crate) fn download_suffix_budgeted(
             add(&mut work.block_bytes_downloaded, block.len() as u64)?;
             add(&mut work.commit_bytes_downloaded, commit.len() as u64)?;
             control(&cancel, deadline)?;
-            preserve_cached_pair(
-                &config.cache,
-                next,
-                block,
-                commit,
-                &mut work,
-                budget.as_ref(),
-            )?;
+            let retained = match pairs {
+                CachePairs::Strict => false,
+                CachePairs::P10Retained => p10_retained_pair(&config.cache, next, block)?,
+            };
+            if !retained {
+                preserve_cached_pair(
+                    &config.cache,
+                    next,
+                    block,
+                    commit,
+                    &mut work,
+                    budget.as_ref(),
+                )?;
+            }
             // This also backfills a missing export when this suffix's matching
             // block/commit pair was already retained by an interrupted read.
             complete_native_validators(
@@ -1323,6 +1430,116 @@ mod inner_limit_tests {
             &old,
             &vec![b' '; MAX_COMMIT + 1],
         ));
+    }
+
+    #[test]
+    fn p10_retained_pair_refuses_partial_unsafe_and_changed_block_data() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = pair_cache();
+        assert_eq!(p10_retained_pair(&cache, 99, b"block"), Ok(false));
+        assert_eq!(p10_retained_through(&cache, 98, 2), Ok(98));
+        s23_test_cached(&cache, 99, b"block", None);
+        assert_eq!(
+            p10_retained_pair(&cache, 99, b"block"),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(
+            p10_retained_through(&cache, 98, 2),
+            Err(HistoryError::Evidence)
+        );
+        publish(
+            &cache,
+            "commit-99.json",
+            b"commit",
+            &mut HistoryWork::default(),
+            None,
+            99,
+        )
+        .unwrap();
+        assert_eq!(p10_retained_pair(&cache, 99, b"block"), Ok(true));
+        assert_eq!(p10_retained_through(&cache, 98, 2), Ok(99));
+        assert_eq!(
+            p10_retained_pair(&cache, 99, b"changed block"),
+            Err(HistoryError::Evidence)
+        );
+        fs::set_permissions(
+            cache.join("commit-99.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(
+            p10_retained_pair(&cache, 99, b"block"),
+            Err(HistoryError::Permissions)
+        );
+        assert_eq!(fs::read(cache.join("block-99.json")).unwrap(), b"block");
+        assert_eq!(fs::read(cache.join("commit-99.json")).unwrap(), b"commit");
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    #[ignore = "read-only retained Run04 public H99/H100 evidence required"]
+    fn p10_retained_run04_terminal_certificate_stays_exact_data() {
+        use sha2::{Digest, Sha256};
+        let run = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04",
+        );
+        let pinned = |name: &str, digest: &str| {
+            let bytes = fs::read(run.join(name)).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(&bytes)), digest);
+            bytes
+        };
+        let block = pinned(
+            "restored/operator/history-cache/block-99.json",
+            "1b4675c42787a35878b141d0723f34171b9ea708ba5b0d1b5b688f1fd5ded990",
+        );
+        let old = pinned(
+            "restored/operator/history-cache/commit-99.json",
+            "88a8b06739553ee7f3ecf64c7ea4754e586832339377509f00e6d9c6c3fffa13",
+        );
+        let next = pinned(
+            "history/block-100.json",
+            "8ec1032e39a5b1472eee1d961563d2471051bbdad881e3ef5104df2c2c7bdeff",
+        );
+        // Construct disposable request DATA from the actual public next block.
+        // This test neither verifies signatures nor supplies a native verdict.
+        let mut fresh: serde_json::Value = serde_json::from_slice(&old).unwrap();
+        let next: serde_json::Value = serde_json::from_slice(&next).unwrap();
+        assert_eq!(fresh["result"]["canonical"], false);
+        let old_commit = fresh["result"]["signed_header"]["commit"].clone();
+        let next_commit = next["result"]["block"]["last_commit"].clone();
+        assert_eq!(old_commit["height"], "99");
+        assert_eq!(old_commit["block_id"], next_commit["block_id"]);
+        assert_eq!(old_commit["round"], next_commit["round"]);
+        assert_ne!(old_commit["signatures"], next_commit["signatures"]);
+        fresh["result"]["canonical"] = true.into();
+        fresh["result"]["signed_header"]["commit"] = next_commit;
+        let fresh = serde_json::to_vec(&fresh).unwrap();
+        let cache = pair_cache();
+        s23_test_cached(&cache, 99, &block, Some(&old));
+        let identity = ["block-99.json", "commit-99.json"].map(|name| {
+            let metadata = fs::symlink_metadata(cache.join(name)).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+        let lease = acquire_public_body_guard(&cache).unwrap();
+        assert_eq!(p10_retained_through(&cache, 98, MAX_TURN), Ok(99));
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            preserve_cached_pair(&cache, 99, &block, &fresh, &mut work, None),
+            Err(HistoryError::Evidence)
+        );
+        assert_eq!(p10_retained_pair(&cache, 99, &block), Ok(true));
+        assert_eq!(fs::read(cache.join("block-99.json")).unwrap(), block);
+        assert_eq!(fs::read(cache.join("commit-99.json")).unwrap(), old);
+        for (name, expected) in ["block-99.json", "commit-99.json"]
+            .into_iter()
+            .zip(identity)
+        {
+            let metadata = fs::symlink_metadata(cache.join(name)).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), expected);
+        }
+        assert_eq!((work.files_written, work.bytes_written), (0, 0));
+        drop(lease);
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
