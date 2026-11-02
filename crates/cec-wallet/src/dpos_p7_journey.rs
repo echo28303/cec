@@ -516,8 +516,39 @@ impl Journey {
                 factor: crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
                 kit: self.root.join("saved-recovery/operator-original-kit"),
                 worker: role("archive")?,
-                workspace: parent.join(if resume {
-                    "kit-check-resume"
+                workspace: parent.join(if resume && stop_after_fence {
+                    "kit-check-imported-resume01"
+                } else if resume {
+                    // Phase DATA chooses one fixed fresh checking workspace.
+                    // The restore path independently authenticates any saved
+                    // FENCE/current provider chain before writer authority.
+                    let destination = Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
+                    let present = |name: &str| -> Check<bool> {
+                        match std::fs::symlink_metadata(destination.join(name)) {
+                            Ok(metadata)
+                                if metadata.is_file() && !metadata.file_type().is_symlink() =>
+                            {
+                                Ok(true)
+                            }
+                            Ok(_) => Err("P10_RESUME_PHASE_TYPE"),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                            Err(_) => Err("P10_RESUME_PHASE_METADATA"),
+                        }
+                    };
+                    match (present("writer-context")?, present("same-pair-fence")?) {
+                        (true, true) => "kit-check-writer-resume01",
+                        (false, false) => {
+                            need(
+                                ck(
+                                    crate::pndr_owner_restore::pre_history_resume(destination),
+                                    "P10_PRE_HISTORY_PHASE",
+                                )?,
+                                "P10_PRE_HISTORY_PHASE",
+                            )?;
+                            "kit-check-resume"
+                        }
+                        _ => return Err("P10_RESUME_PARTIAL_FENCE"),
+                    }
                 } else {
                     "kit-check"
                 }),
@@ -534,7 +565,9 @@ impl Journey {
             timeout_seconds: 7200,
         };
         let report = ck(
-            if stop_after_fence {
+            if stop_after_fence && resume {
+                crate::pndr_owner_restore::resume_p10_imported_to_fence(request)
+            } else if stop_after_fence {
                 crate::pndr_owner_restore::restore_to_fence(request)
             } else if resume {
                 crate::pndr_owner_restore::resume(request)
@@ -800,7 +833,11 @@ fn run_selected(stage: &str, input: &Path, output: &Path, p9: bool, p10: bool) -
             && output.starts_with(root),
         "P7_ABSOLUTE_PATHS",
     )?;
-    let restore = p10 && matches!(stage, "restore" | "restore-fence" | "restore-resume");
+    let restore = p10
+        && matches!(
+            stage,
+            "restore" | "restore-fence" | "restore-resume" | "restore-imported-fence"
+        );
     let stale_writer = p10 && matches!(stage, "save-stale-writer" | "check-stale-writer");
     let raw: Value = read(input)?;
     if restore || stale_writer {
@@ -838,9 +875,11 @@ fn run_selected(stage: &str, input: &Path, output: &Path, p9: bool, p10: bool) -
         "create" => journey.create()?,
         "protect" => journey.protect()?,
         "save-kit" if p10 => journey.check_saved_kit()?,
-        "restore" | "restore-fence" | "restore-resume" if p10 => {
-            journey.restore(stage == "restore-resume", stage == "restore-fence")?
-        }
+        "restore" | "restore-fence" | "restore-resume" | "restore-imported-fence" if p10 => journey
+            .restore(
+                matches!(stage, "restore-resume" | "restore-imported-fence"),
+                matches!(stage, "restore-fence" | "restore-imported-fence"),
+            )?,
         "config" => journey.config(&input)?,
         "restored-config" if p10 => journey.restored_config(&input)?,
         "restored-command" | "restored-status" | "restored-reopen" if p10 => {

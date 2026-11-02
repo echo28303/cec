@@ -246,7 +246,10 @@ the authenticated native ledger.
 This P10 path requires the pinned owner to have no genesis liquid allocation,
 an unchanged ordinary-note tree, exactly one positive retained Reserve result and
 empty ordinary note, delivery, send, intent and swap state. Orphan rows refuse as
-well as nonzero counters. The profile already forbids ordinary transfers and
+well as nonzero counters. Native inclusion-position rows also cover C01 operations;
+each retained row must match its authenticated native candidate and exact position,
+with zero ordinary outputs, nullifiers and fees. They cannot authorize a note.
+The profile already forbids ordinary transfers and
 native payouts, so this checked case omits ordinary incoming-payment discovery.
 Original-pair grant/currentness checks, complete archive and native DPoS audits,
 route registration and FENCE remain required. General received-note recovery is
@@ -255,7 +258,9 @@ outside this path.
 The original pair accepts factor rebinding only from authenticated kit-imported
 material and establishes successor writer authority through its maintained FENCE.
 A P10-only interruption boundary can stop after the durable FENCE/context while
-the incomplete guard remains. Resume uses that same destination, generation,
+the incomplete guard remains. An interrupted archive import may also resume into
+a fixed absent public cache after fresh original-kit and provider authentication;
+its prior pages and private state remain retained. Resume uses that same destination, generation,
 session and FENCE; it cannot repeat takeover or reset partial state. FENCE changes
 PNDR publication authority and does not revoke a chain spending or validator key.
 

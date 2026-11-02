@@ -156,7 +156,7 @@ class Journey(shared.Journey):
             return super().phase(stage, command, height)
         if stage in ('command', 'status', 'terminal', 'reopen'):
             stage = 'restored-' + stage
-        if stage in ('restore', 'restore-fence', 'restore-resume', 'save-stale-writer', 'check-stale-writer'):
+        if stage in ('restore', 'restore-fence', 'restore-resume', 'restore-imported-fence', 'save-stale-writer', 'check-stale-writer'):
             need(command is None and height is None, 'NO_RECOVERY_SELECTOR')
             request = {}
         else:
@@ -514,7 +514,8 @@ def continue_initial_protection(args, lab, artifacts):
 
 
 def continue_restore(args, lab):
-    """Resume the retained pre-FENCE transport failure; never revisit old owner."""
+    """Resume the reviewed retained failure; never revisit the old owner."""
+    imported = args.command == 'continue-imported'
     review = read(args.review)
     correction = read(args.client_correction)
     before, origin = read(ROOT / 'preflight.json'), read(ROOT / 'controller-origin.json')
@@ -545,8 +546,17 @@ def continue_restore(args, lab):
          and (ROOT / 'original-owner-offline.json').is_file()
          and not (ROOT / 'result.json').exists(), 'RETAINED_LOSS_BOUNDARY')
     destination = ROOT / 'restored/operator'
-    need({p.name for p in destination.iterdir()} == {'engine-genesis.json', 'original-inputs'}
-         and not (ROOT / 'restored/kit-check-resume').exists(), 'EXACT_PRE_FENCE_PARTIAL_DESTINATION')
+    expected = {'engine-genesis.json', 'original-inputs'}
+    if imported:
+        expected |= {'archive-work', 'observer-verifier', 'history-cache', 'public-pages',
+                     'public-pages.original-sources', 'restored'}
+        need(review['resume_boundary'] == 'GUARDED_IMPORTED_PRE_FENCE'
+             and all(not (ROOT / 'restored' / name).exists() for name in
+                     ('kit-check-imported-resume01', 'kit-check-writer-resume01'))
+             and not (destination / 'public-pages-resume-01').exists(), 'FRESH_RETAINED_IMPORT_RESUME_WORKSPACES')
+    else:
+        need(not (ROOT / 'restored/kit-check-resume').exists(), 'FRESH_PRE_HISTORY_RESUME_WORKSPACE')
+    need({p.name for p in destination.iterdir()} == expected, 'EXACT_PRE_FENCE_PARTIAL_DESTINATION')
     need(bool(review['retained_recovery_bindings']), 'RETAINED_RECOVERY_BINDINGS_REQUIRED')
     for name, digest in review['retained_recovery_bindings'].items():
         need(not name.startswith('w/') and lab.digest(ROOT / name) == digest, 'PARTIAL_RESTORE_BYTES_UNCHANGED')
@@ -611,6 +621,12 @@ def continue_restore(args, lab):
         journey.native_live = True
         journey.wait(lambda: min(journey.health()[1]) >= 2, 'SAME_NATIVE_RESTART', 300)
         journey.ready()
+        if imported:
+            fenced = journey.phase('restore-imported-fence')
+            need(fenced['status'] == 'FENCE_DURABLE_GUARDED'
+                 and not fenced['disk_reopened'] and not fenced['writable_owner'],
+                 'ONE_FENCE_INTERRUPTED_BEFORE_WRITABLE_SUCCESS')
+            journey.record('guarded-post-fence-interruption', fenced)
         restored = journey.phase('restore-resume')
         journey.record('pre-fence-interruption-same-destination-resumed', restored)
         # All observations below are controller-only; restore input above was {}.
@@ -635,7 +651,7 @@ def continue_restore(args, lab):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('preflight', 'run', 'continue-initial-protection', 'continue-restore'))
+    parser.add_argument('command', choices=('preflight', 'run', 'continue-initial-protection', 'continue-restore', 'continue-imported'))
     parser.add_argument('--artifact-build', required=True)
     parser.add_argument('--worker-build', required=True)
     parser.add_argument('--engine-guard-candidate', type=Path, required=True)
@@ -649,7 +665,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     lab = module('p10_lab', CHECKOUT / 'scripts/cec-lab')
     artifacts = module('p10_artifacts', CHECKOUT / 'scripts/cec_artifacts.py')
-    if args.command == 'continue-restore':
+    if args.command in ('continue-restore', 'continue-imported'):
         need(args.review is not None and args.client_correction is not None, 'RESTORE_REVIEW_REQUIRED')
         print(json.dumps(continue_restore(args, lab), sort_keys=True))
         return

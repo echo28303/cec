@@ -1551,6 +1551,31 @@ impl GuardedRecoveryReplay {
             .map_err(|_| ReplayError::ProtectedState)?;
         Ok(present)
     }
+    /// Dense native inclusion rows remain protected by this same original
+    /// recovery lease. Reading them does not activate or replace a writer.
+    pub fn payment_count(&self) -> Result<u64, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let count = self.completed.payment_count();
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(count)
+    }
+    pub fn payment(
+        &mut self,
+        index: u64,
+    ) -> Result<cec_ledger::paged_state::PublicPaymentRow, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let row = self.completed.payment(index)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(row)
+    }
     pub fn applied(&mut self, tx: &Id) -> Result<Option<(u64, u32)>, ReplayError> {
         self.lease
             .check_current()

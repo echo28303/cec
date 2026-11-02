@@ -537,7 +537,9 @@ pub(crate) fn check_selected_runtime_workers(
         .ok_or(Error::Configuration)?;
         if config.restored_indexed_directory.as_ref() != Some(&restored.join("restored/data"))
             || config.keyring_directory != restored.join("restored/keyring")
-            || config.public_pages != restored.join("public-pages")
+            || !["public-pages", "public-pages-resume-01"]
+                .iter()
+                .any(|name| config.public_pages.as_os_str() == restored.join(name).as_os_str())
             || config.history_blocks != restored.join("history-cache")
         {
             return Err(Error::Configuration);

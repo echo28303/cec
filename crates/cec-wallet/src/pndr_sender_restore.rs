@@ -356,6 +356,30 @@ impl PinnedArchiveWorker {
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
         imported_guarded_archive_context(original, pair, current.statement(), archive_codec)?;
+        let p10 = Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
+        if private_root == p10.join("archive-work") && quarantine == p10.join("restored") {
+            if backend != p10.join("original-inputs/software-backend")
+                || !crate::pndr_owner_restore::p10_imported_guarded_resume(p10)?
+            {
+                return Err(WalletError::Permissions);
+            }
+            // The fixed destination only selects a DATA continuation. Fresh
+            // original-factor decryption, complete authenticated provider
+            // journal selection and exact existing-quarantine equality remain
+            // owned by the maintained common decoder below.
+            return self.recover_discovered_sender_archive_mode(
+                original,
+                backend,
+                pair,
+                current,
+                committed_history,
+                providers,
+                private_root,
+                quarantine,
+                true,
+                archive_codec,
+            );
+        }
         let destination = Path::new(crate::pndr_owner_restore::I5_RESTORE_ROOT).join("recovery/r");
         if private_root != destination.join("archive-work")
             || quarantine != destination.join("restored")
