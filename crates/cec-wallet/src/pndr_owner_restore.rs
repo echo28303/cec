@@ -832,8 +832,22 @@ pub(crate) fn p10_save_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     write(path, &bytes)?;
     Ok(Sha256::digest(bytes).into())
 }
+fn p10_stale_writer_denial(response: &[u8]) -> Result<()> {
+    // Before authorization the maintained provider intentionally discloses no
+    // operation, query or internal refusal class. Accept only that exact frame.
+    if response.len() != 47
+        || response[..4] != 43u32.to_be_bytes()
+        || &response[4..13] != b"PNDRS09R\x01"
+        || response[13] != 0
+        || response[14] != 1
+        || response[15..] != [0; 32]
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
 /// Exercise real provider publication authorization with the saved old signed
-/// WRITER. Both providers must classify it STALE after the authenticated FENCE.
+/// WRITER. Both providers must return the exact preauthorization DENIED frame.
 /// Send only the complete fixed header: actual providers authenticate it before
 /// reading the declared body, so this check cannot create a new publication.
 pub(crate) fn p10_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
@@ -862,13 +876,27 @@ pub(crate) fn p10_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
         &pair,
     )?;
     let (generation, session) = epoch(&current)?;
-    if generation
-        != publication
-            .statement()
-            .generation
-            .checked_add(1)
-            .ok_or(WalletError::Limit)?
-        || session == publication.statement().session
+    let restored = Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
+    let fence = committed(
+        &read(&restored.join("same-pair-fence"), pair.capacity.max_body())?,
+        &pair,
+    )?;
+    let old = publication.statement();
+    let mut fenced_native = old.native.clone();
+    fenced_native.parent = fenced_native.head;
+    let saved = fence.statement();
+    let writer = read(&restored.join("writer-context"), 40)?;
+    let mut expected_writer = generation.to_be_bytes().to_vec();
+    expected_writer.extend(session);
+    if generation != old.generation.checked_add(1).ok_or(WalletError::Limit)?
+        || session == old.session
+        || old.kind != cec_core::pndr_publication::PUBLISH
+        || saved.kind != FENCE
+        || saved.generation != old.generation
+        || saved.session != old.session
+        || saved.next_session != session
+        || saved.native != fenced_native
+        || writer.as_slice() != expected_writer.as_slice()
     {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -907,14 +935,7 @@ pub(crate) fn p10_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
         stream
             .read_exact(&mut response)
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        if response[..4] != 43u32.to_be_bytes()
-            || &response[4..13] != b"PNDRPUBR\x01"
-            || response[13] != 1
-            || response[14] != 9
-            || response[15..47] != request[384..416]
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        p10_stale_writer_denial(&response)?;
     }
     Ok(Sha256::digest(bytes.as_slice()).into())
 }
@@ -2217,6 +2238,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn p10_stale_writer_requires_only_exact_anonymous_preauthorization_denial() {
+        let mut denied = 43u32.to_be_bytes().to_vec();
+        denied.extend(b"PNDRS09R\x01");
+        denied.extend([0, 1]); // No reflected operation; actual DENIED class.
+        denied.extend([0; 32]); // No reflected query.
+        assert!(p10_stale_writer_denial(&denied).is_ok());
+        // Every byte belongs to the fixed refusal contract. This rejects a
+        // success, another family/class, reflected operation/query and bad size.
+        for at in 0..denied.len() {
+            let mut changed = denied.clone();
+            changed[at] ^= 1;
+            assert!(p10_stale_writer_denial(&changed).is_err(), "byte {at}");
+        }
+        for length in 0..denied.len() {
+            assert!(p10_stale_writer_denial(&denied[..length]).is_err());
+        }
+        let mut extended = denied.clone();
+        extended.push(0);
+        assert!(p10_stale_writer_denial(&extended).is_err());
+        let mut detailed_stale = denied;
+        detailed_stale[4..13].copy_from_slice(b"PNDRPUBR\x01");
+        detailed_stale[13] = 1;
+        detailed_stale[14] = 9;
+        assert!(p10_stale_writer_denial(&detailed_stale).is_err());
     }
 
     #[test]

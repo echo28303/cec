@@ -866,7 +866,11 @@ fn run_selected(stage: &str, input: &Path, output: &Path, p9: bool, p10: bool) -
         )?;
         let value = json!({"status":if stage == "save-stale-writer" {"OLD_WRITER_REQUEST_SAVED"}
             else {"STALE_OLD_WRITER_PUBLICATION_REFUSED"},"request_sha256":hex::encode(digest),
-            "old_wallet_opened":false,"new_financial_intent":false});
+            "old_wallet_opened":false,"new_financial_intent":false,
+            "provider_response_class":if stage == "check-stale-writer" {Some("DENIED")} else {None},
+            "provider_response_family":if stage == "check-stale-writer" {Some("PNDRS09R")} else {None},
+            "providers_checked":if stage == "check-stale-writer" {2} else {0},
+            "publication_body_sent":false});
         save(output, &value)?;
         return Ok(value);
     }
