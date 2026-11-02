@@ -1276,6 +1276,89 @@ fn finish(report: ActorReport) -> OwnerRuntimeReport {
 #[cfg(test)]
 mod archive_codec_settings_tests {
     use super::*;
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    #[ignore = "explicit current restored P10 published configuration; public genesis and imported trust only"]
+    fn p10_published_loader_refuses_open_worker_as_sealer() {
+        let path = PathBuf::from(
+            std::env::var_os("CEC_PNDR_P10_PUBLISHED_CONFIG")
+                .expect("EXPLICIT_P10_PUBLISHED_CONFIG"),
+        );
+        let restored = Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
+        canonical(&path).unwrap();
+        assert!(path.starts_with(restored));
+        let mut config: OwnerRuntimeConfig =
+            serde_json::from_slice(&crate::secret_store::read_private(&path, 1024 * 1024).unwrap())
+                .unwrap();
+        assert_eq!(config.schema, SCHEMA);
+        assert!(matches!(config.open_mode, OpenMode::Published));
+        assert_eq!(config.owner_root, restored);
+        assert_eq!(
+            config.restored_indexed_directory,
+            Some(restored.join("restored/data")),
+        );
+        assert_eq!(
+            config.services.original.path,
+            restored.join("original-inputs/original"),
+        );
+        let ReleaseSettings::Local { authorization, .. } = &config.release else {
+            panic!("P10_LOCAL_AUTHORIZATION_REQUIRED");
+        };
+        let native = Path::new(cec_core::pndr_p10_binding::RUN_ROOT).join("native");
+        assert_eq!(
+            authorization.path,
+            native.join("pndr-local-authorization.json")
+        );
+        assert_eq!(
+            config.engine_genesis.path,
+            native.join("engine-genesis.json")
+        );
+        assert_eq!(config.profile_directory, native.join("profile"));
+        assert!(config.history_helper.path.starts_with(native.join("bin")));
+        let authorization = authorization
+            .private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)
+            .unwrap();
+        let helper = config.history_helper.worker().unwrap();
+        config
+            .engine_genesis
+            .private_bytes(32 * 1024 * 1024)
+            .unwrap();
+        let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory).unwrap();
+        let genesis = ApplicationGenesis::load_dpos_p10_local(
+            &helper.path,
+            &config.engine_genesis.path,
+            id(&config.engine_genesis.sha256_hex).unwrap(),
+            id(&config.expected.config_hex).unwrap(),
+            profile.artifacts(),
+            profile.trust(),
+            &authorization,
+        )
+        .unwrap();
+        assert!(genesis.ledger().descriptor().dpos_reserve_recovery());
+        let context = genesis.ledger().context();
+        assert_eq!(context.network, id(&config.expected.network_hex).unwrap());
+        assert_eq!(context.profile, id(&config.expected.profile_hex).unwrap());
+        assert_eq!(
+            genesis.ledger().genesis_hash(),
+            id(&config.expected.genesis_hex).unwrap(),
+        );
+
+        // This is the real published-loader check, before any wallet open or
+        // service dispatch. It reads only imported original/history trust.
+        assert_eq!(check_selected_runtime_workers(&genesis, &config), Ok(()));
+        assert_ne!(
+            config.seal_worker.path,
+            config.services.envelope_worker.path
+        );
+        config.seal_worker.path = config.services.envelope_worker.path.clone();
+        config.seal_worker.sha256_hex = config.services.envelope_worker.sha256_hex.clone();
+        assert_eq!(
+            check_selected_runtime_workers(&genesis, &config),
+            Err(Error::ArtifactPin),
+        );
+    }
+
     #[test]
     fn incomplete_restore_refuses_regular_dangling_and_unreadable_marker_paths() {
         let root = std::env::temp_dir().join(format!(
