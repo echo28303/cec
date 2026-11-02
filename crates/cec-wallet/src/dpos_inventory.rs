@@ -1,4 +1,4 @@
-//! Owner-scoped commission and delegation DATA, shared by closed live wrappers
+//! Owner-scoped commission and share-exit DATA, shared by closed live wrappers
 //! and source-bound P8 core. This module returns no replay or writer capability.
 use super::*;
 use cec_ledger::{
@@ -62,16 +62,22 @@ impl Domain {
         match self {
             Self::Shares => share,
             Self::Reserve => reserve,
-            Self::MixedCore => share || reserve || delegation(s),
+            Self::MixedCore => share || reserve || share_lifecycle(s),
         }
     }
 }
 /// These public shapes identify the core-only lifecycle; they do not identify a
 /// continuation's private owner. That requires its exact input opening below.
-fn delegation(s: &Statement) -> bool {
+fn share_lifecycle(s: &Statement) -> bool {
+    let Some((_, first)) = s.outputs.first() else {
+        return false;
+    };
+    let role = first.role;
     s.commission_selection.is_none()
         && s.reserve_selection.is_none()
-        && s.outputs.iter().all(|(_, m)| m.role == Role::Delegation)
+        && matches!(role, Role::Delegation | Role::SelfBond)
+        && s.outputs.iter().all(|(_, m)| m.role == role)
+        && s.inputs.iter().all(|m| m.role == role)
         && match s.action {
             Action::Adopt => {
                 s.inputs.is_empty()
@@ -79,10 +85,16 @@ fn delegation(s: &Statement) -> bool {
                     && s.outputs.len() == 1
                     && s.outputs[0].1.class == Class::Active
             }
+            Action::Split => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::Active
+                    && s.outputs.len() == 2
+                    && s.outputs.iter().all(|(_, m)| m.class == Class::Active)
+            }
             Action::RequestExit => {
                 s.inputs.len() == 1
                     && s.nullifiers.len() == 1
-                    && s.inputs[0].role == Role::Delegation
                     && s.inputs[0].class == Class::Active
                     && matches!(s.outputs.len(), 1 | 2)
                     && s.outputs
@@ -92,7 +104,6 @@ fn delegation(s: &Statement) -> bool {
             Action::RealizeExit => {
                 s.inputs.len() == 1
                     && s.nullifiers.len() == 1
-                    && s.inputs[0].role == Role::Delegation
                     && s.inputs[0].class == Class::Reserved
                     && s.outputs.len() == 1
                     && s.outputs[0].1.class == Class::Exit
@@ -100,7 +111,6 @@ fn delegation(s: &Statement) -> bool {
             Action::Settle => {
                 s.inputs.len() == 1
                     && s.nullifiers.len() == 1
-                    && s.inputs[0].role == Role::Delegation
                     && s.inputs[0].class == Class::Exit
                     && s.outputs.len() == 1
                     && s.outputs[0].1.class == Class::Resolved
@@ -108,7 +118,6 @@ fn delegation(s: &Statement) -> bool {
             Action::Redeem => {
                 s.inputs.len() == 1
                     && s.nullifiers.len() == 1
-                    && s.inputs[0].role == Role::Delegation
                     && s.inputs[0].class == Class::Resolved
                     && s.outputs.len() == 1
                     && s.outputs[0].1.class == Class::Mature
@@ -117,9 +126,7 @@ fn delegation(s: &Statement) -> bool {
                 s.inputs.len() == 2
                     && s.nullifiers.len() == 2
                     && s.nullifiers[0] != s.nullifiers[1]
-                    && s.inputs
-                        .iter()
-                        .all(|m| m.role == Role::Delegation && m.class == Class::Mature)
+                    && s.inputs.iter().all(|m| m.class == Class::Mature)
                     && s.inputs[0].pool == s.inputs[1].pool
                     && s.outputs.len() == 1
                     && s.outputs[0].1.class == Class::Mature
@@ -148,14 +155,14 @@ fn common(s: &Statement, state: &State, d: &NetworkDescriptor, domain: Domain) -
     {
         return Err(WalletError::History);
     }
-    if delegation(s) {
+    if share_lifecycle(s) {
         if s.action == Action::Adopt {
             let e = state
                 .entitlement(s.entitlement)
                 .map_err(|_| WalletError::History)?;
             if e.owner != s.genesis_owner
                 || e.pool != pool
-                || e.role != Role::Delegation
+                || e.role != s.outputs[0].1.role
                 || state
                     .initial_metadata(s.entitlement)
                     .map_err(|_| WalletError::History)?
@@ -176,6 +183,14 @@ fn common(s: &Statement, state: &State, d: &NetworkDescriptor, domain: Domain) -
     Ok(pool)
 }
 
+fn split_outputs(s: &Statement) -> Result<()> {
+    let expected = cec_nam::dpos::split_metadata(&s.inputs[0], s.outputs[0].1.units)
+        .map_err(|_| WalletError::History)?;
+    if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
 fn request_outputs(s: &Statement) -> Result<()> {
     let input = &s.inputs[0];
     let pending = &s.outputs.last().ok_or(WalletError::History)?.1;
@@ -260,7 +275,7 @@ fn merge_output(s: &Statement, state: &State) -> Result<()> {
 /// verification below owns the retained witness-to-public-statement boundary.
 fn included(s: &Statement, state: &State, pool: Id, height: u64) -> Result<()> {
     match s.action {
-        Action::Adopt if delegation(s) => {
+        Action::Adopt if share_lifecycle(s) => {
             if !state.source_consumed(s.entitlement) {
                 return Err(WalletError::History);
             }
@@ -316,6 +331,7 @@ fn included(s: &Statement, state: &State, pool: Id, height: u64) -> Result<()> {
                 return Err(WalletError::History);
             }
         }
+        Action::Split => split_outputs(s)?,
         Action::RequestExit => {
             request_outputs(s)?;
             if let Some(r) = state.result(s.nullifiers[0].bytes()) {
@@ -378,7 +394,7 @@ fn included(s: &Statement, state: &State, pool: Id, height: u64) -> Result<()> {
 }
 fn pending(s: &Statement, state: &State, pool: Id) -> Result<()> {
     match s.action {
-        Action::Adopt if delegation(s) => (),
+        Action::Adopt if share_lifecycle(s) => (),
         Action::Adopt => {
             let c = state
                 .commission_credit_through(
@@ -420,6 +436,7 @@ fn pending(s: &Statement, state: &State, pool: Id) -> Result<()> {
                 return Err(WalletError::History);
             }
         }
+        Action::Split => split_outputs(s)?,
         Action::RequestExit => request_outputs(s)?,
         Action::RealizeExit => {
             let r = state
@@ -533,6 +550,8 @@ pub(crate) fn audit_commission_inventory(
     let mut public_spends = BTreeMap::new();
     let mut public_requests = BTreeMap::new();
     let mut exit_held = BTreeMap::<Id, Units>::new();
+    let mut operator_exited = BTreeMap::<Id, Units>::new();
+    let mut delegation_exited = BTreeMap::<Id, Units>::new();
     let mut paid_quanta = BTreeMap::<Id, Units>::new();
     let mut ordinary = BTreeMap::new();
     let mut ordinary_spends = BTreeMap::new();
@@ -637,6 +656,14 @@ pub(crate) fn audit_commission_inventory(
                 let held = exit_held.entry(pool).or_insert(Units::ZERO);
                 *held = held
                     .checked_add(r.metadata.units)
+                    .map_err(|_| WalletError::History)?;
+                let role_exits = match r.metadata.role {
+                    Role::SelfBond => &mut operator_exited,
+                    Role::Delegation => &mut delegation_exited,
+                };
+                let exited = role_exits.entry(pool).or_insert(Units::ZERO);
+                *exited = exited
+                    .checked_add(r.requested_units)
                     .map_err(|_| WalletError::History)?;
             }
         }
@@ -825,7 +852,7 @@ pub(crate) fn audit_commission_inventory(
                     return Err(WalletError::History);
                 }
             }
-            Action::Adopt => (),
+            Action::Adopt | Action::Split => (),
             Action::CaptureReserve => {
                 let r = state
                     .reserve_result(pool, s.entitlement)
@@ -861,7 +888,7 @@ pub(crate) fn audit_commission_inventory(
                     .bytes();
                 let result = state.result(request);
                 summary.results.push(serde_json::json!({
-                    "kind":"DELEGATION_EXIT", "request":hex::encode(request),
+                    "kind":if reserved.metadata.role == Role::SelfBond {"SELF_BOND_EXIT"} else {"DELEGATION_EXIT"}, "request":hex::encode(request),
                     "pool":hex::encode(pool), "requested_height":at.0,
                     "requested_units":reserved.metadata.units.get(),
                     "status":if state.claim_spent(reserved_nf) {"REALIZED"} else if result.is_some() {"EFFECTIVE_PENDING_REALIZATION"} else {"PENDING_EFFECTIVE"},
@@ -878,7 +905,7 @@ pub(crate) fn audit_commission_inventory(
             Action::RealizeExit => (),
             Action::Settle => {
                 summary.results.push(serde_json::json!({
-                    "kind":"DELEGATION_SETTLEMENT", "transaction":hex::encode(c.id),
+                    "kind":if s.inputs[0].role == Role::SelfBond {"SELF_BOND_SETTLEMENT"} else {"DELEGATION_SETTLEMENT"}, "transaction":hex::encode(c.id),
                     "pool":hex::encode(pool), "inclusion_height":at.0,
                     "inclusion_index":at.1, "amount_asset_quanta":s.outputs[0].1.units.get(),
                     "effective_height":s.outputs[0].1.effective_height,
@@ -888,7 +915,12 @@ pub(crate) fn audit_commission_inventory(
             }
             Action::Redeem | Action::Merge => {
                 summary.results.push(serde_json::json!({
-                    "kind":if s.action == Action::Merge {"DELEGATION_CARRY_MERGE"} else {"DELEGATION_REDEMPTION"}, "transaction":hex::encode(c.id),
+                    "kind":match (s.inputs[0].role, s.action) {
+                        (Role::SelfBond, Action::Merge) => "SELF_BOND_CARRY_MERGE",
+                        (Role::SelfBond, _) => "SELF_BOND_REDEMPTION",
+                        (_, Action::Merge) => "DELEGATION_CARRY_MERGE",
+                        _ => "DELEGATION_REDEMPTION",
+                    }, "transaction":hex::encode(c.id),
                     "pool":hex::encode(pool), "inclusion_height":at.0,
                     "inclusion_index":at.1, "payout_native_atoms":s.payout_atoms,
                     "paid_asset_quanta":Units::from_atoms(s.payout_atoms).map_err(|_|WalletError::History)?.get(),
@@ -1047,7 +1079,26 @@ pub(crate) fn audit_commission_inventory(
         let diag = state
             .diagnostics_for(pool)
             .map_err(|_| WalletError::History)?;
-        if units != diag.commission_materialized_units
+        let initial = genesis
+            .staking()
+            .ok_or(WalletError::Network)?
+            .diagnostics_for(pool)
+            .map_err(|_| WalletError::History)?;
+        let exited_operator = operator_exited.get(&pool).copied().unwrap_or(Units::ZERO);
+        let exited_delegation = delegation_exited.get(&pool).copied().unwrap_or(Units::ZERO);
+        if initial
+            .operator_units
+            .checked_add(diag.commission_units)
+            .and_then(|units| units.checked_sub(exited_operator))
+            .map_err(|_| WalletError::History)?
+            != diag.operator_units
+            || exited_operator != diag.effective_operator_exited_units
+            || initial
+                .delegator_units
+                .checked_sub(exited_delegation)
+                .map_err(|_| WalletError::History)?
+                != diag.delegator_units
+            || units != diag.commission_materialized_units
             || pending_q != diag.commission_pending_reserve
             || realized_q != diag.commission_materialized_reserve
             || pending_count > 1
@@ -1075,6 +1126,8 @@ pub(crate) fn audit_commission_inventory(
         }
         summary.pools.push(serde_json::json!({"pool":hex::encode(pool),"owned":owned,"cursor":cursor,
             "claimed_units":units.get(),"minted_units":diag.commission_units.get(),"unmaterialized_units":outstanding.get(),
+            "initial_operator_units":initial.operator_units.get(),"effectively_exited_operator_units":exited_operator.get(),"current_operator_units":diag.operator_units.get(),
+            "initial_delegation_units":initial.delegator_units.get(),"effectively_exited_delegation_units":exited_delegation.get(),"current_delegation_units":diag.delegator_units.get(),
             "pending_asset_quanta":pending_q.get(),"realized_asset_quanta":realized_q.get(),"exit_held_asset_quanta":exit_held.get(&pool).copied().unwrap_or(Units::ZERO).get(),"held_asset_quanta":diag.held_reserve.get(),"paid_asset_quanta":diag.paid_native}));
     }
     summary.claims.sort_by_key(|r| {
@@ -1562,6 +1615,15 @@ mod tests {
         assert!(!Domain::Shares.allows(&request));
         assert!(!Domain::Reserve.allows(&request));
         request_outputs(&request).unwrap();
+        let mut operator_request = request.clone();
+        operator_request.inputs[0].role = Role::SelfBond;
+        operator_request.outputs[0].1.role = Role::SelfBond;
+        assert!(Domain::MixedCore.allows(&operator_request));
+        assert!(!Domain::Shares.allows(&operator_request));
+        assert!(!Domain::Reserve.allows(&operator_request));
+        request_outputs(&operator_request).unwrap();
+        operator_request.outputs[0].1.role = Role::Delegation;
+        assert!(!Domain::MixedCore.allows(&operator_request));
         let mut duplicate = request.clone();
         duplicate.outputs.push((field(9), reserved));
         assert!(request_outputs(&duplicate).is_err());
@@ -1596,6 +1658,10 @@ mod tests {
             input.role = Role::SelfBond;
         }
         operator.outputs[0].1.role = Role::SelfBond;
+        assert!(Domain::MixedCore.allows(&operator));
+        assert!(!Domain::Shares.allows(&operator));
+        assert!(!Domain::Reserve.allows(&operator));
+        operator.inputs[1].role = Role::Delegation;
         assert!(!Domain::MixedCore.allows(&operator));
     }
 
@@ -1624,7 +1690,9 @@ mod tests {
             secret,
         )
         .unwrap();
+        assert!(Domain::MixedCore.allows(&adoption.statement));
         assert!(!Domain::Shares.allows(&adoption.statement));
+        assert!(!Domain::Reserve.allows(&adoption.statement));
         let share = adoption
             .clone()
             .with_commission_selection(CommissionSelection {
@@ -1689,6 +1757,10 @@ mod tests {
         }
         settle.inputs[0].role = Role::SelfBond;
         settle.outputs[0].1.role = Role::SelfBond;
+        assert!(Domain::MixedCore.allows(&settle));
+        assert!(!Domain::Shares.allows(&settle));
+        assert!(!Domain::Reserve.allows(&settle));
+        settle.outputs[0].1.role = Role::Delegation;
         assert!(!Domain::MixedCore.allows(&settle));
     }
 }

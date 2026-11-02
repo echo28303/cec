@@ -721,17 +721,22 @@ impl State {
             return Err(Reject::State);
         }
         for (id, r) in &self.requests {
-            let p = accounts.get(&r.pending.pool).ok_or(Reject::State)?;
             let requested_block = self.blocks.get(&r.requested_height).ok_or(Reject::State)?;
             if *id == [0; 32]
                 || r.statement == [0; 32]
                 || r.pending.class != Class::Reserved
                 || r.pending.reservation != *id
-                || r.pending.role != Role::Delegation
+                || (r.pending.role == Role::SelfBond && !self.config.operator_share_exits())
                 || r.requested_seconds != requested_block.seconds
                 || !self.spent.contains(id)
-                || r.pending.exposures
-                    != vec![cec_nam::dpos::Exposure::new(p.cohort, r.pending.units)]
+                || self.check_cohort(&r.pending).is_err()
+                || r.pending.exposures.first().is_some_and(|e| {
+                    self.pools[&r.pending.pool]
+                        .commission
+                        .credits
+                        .get(&e.history)
+                        .is_some_and(|c| c.applied_height > r.requested_height)
+                })
             {
                 return Err(Reject::State);
             }
@@ -774,7 +779,7 @@ impl State {
                         return Err(Reject::State);
                     }
                     p.pool = pool;
-                    p.delegation = p.delegation.checked_sub(request.pending.units)?;
+                    p.debit_role(request.pending.role, request.pending.units)?;
                     p.held = p.held.checked_add(assets)?;
                 }
                 current = scheduled.powers;
@@ -818,7 +823,7 @@ impl State {
                     return Err(Reject::State);
                 }
                 p.pool = pool;
-                p.delegation = p.delegation.checked_sub(request.pending.units)?;
+                p.debit_role(request.pending.role, request.pending.units)?;
                 p.held = p.held.checked_add(assets)?;
                 assigned.insert(id, *h);
             }
@@ -889,7 +894,7 @@ impl State {
                     let r = &self.requests[id];
                     let p = projected.get_mut(&r.pending.pool).ok_or(Reject::State)?;
                     p.pool = p.pool.exit(r.pending.units)?.0;
-                    p.delegation = p.delegation.checked_sub(r.pending.units)?;
+                    p.debit_role(r.pending.role, r.pending.units)?;
                     assigned.insert(*id, effective);
                 }
                 let incumbents = current.iter().map(|p| p.pool).collect();

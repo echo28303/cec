@@ -357,7 +357,7 @@ impl WalletStore {
         if plans.len() >= MAX_PLANS {
             return Err(WalletError::Limit);
         }
-        // Optional work preserves delegation realization, settlement, redemption
+        // Optional work preserves either role's realization, settlement, redemption
         // and the two-input Merge of the resulting carries,
         // in the same budget as commission Reserve realization. An uncertain capture
         // may produce a positive result; only confirmed EMPTY removes that obligation.

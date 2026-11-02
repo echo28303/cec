@@ -299,10 +299,77 @@ establish recipient intake, PNDR delivery or native finality. Prospective arithm
 is checked against the executed results; actual amounts and check scope are in the
 S06-P4 support report.
 
+## Operator initial and materialized commission SHARE exits (S06-P5)
+
+The source-bound closed core profiles also accept financial-owner continuations
+of authenticated initial SelfBond and already accepted commission SHARE claims.
+The same owner proof, request, scheduler, result, maturity, settlement, redemption,
+note and guarded writer paths apply. Role::SelfBond remains unchanged throughout;
+administration and consensus keys confer no financial authority. A distinct
+delegator's units and private ownership remain independent.
+
+An initial claim retains its authenticated genesis cohort. A commission claim
+retains the immutable identity, exposure history and finite basis of its accepted
+SHARE prefix. Every split conserves basis and every continuation proves membership
+and ownership of its actual predecessor. Neither an unmaterialized minted total,
+a live commission reserve nor BondedReserve is a substitute source. A full claim
+exit consumes only that claim; later rewards and disjoint prefixes remain owned.
+
+Requests reserve the matching role's units once. Pending units remain in the
+effective financial book and earn through H+1; projected snapshot eligibility
+excludes them. At E, the existing deterministic request order uses each immediately
+preceding funded pool quote, reduces that role and total supply, and moves the
+exact floor-valued assets from backing to held. Emitted power remains immutable.
+Canonical execution and replay share one role debit; no parallel balance or exit
+ledger is added. Effective operator exit totals are derived from retained results:
+
+`operator_units = initial_operator_units + cumulative_commission_minted_units
+                  - effectively_exited_operator_units`.
+
+`operator_units + delegation_units = pool_share_supply`.
+
+Minted and claimed-prefix totals remain cumulative after withdrawal. Their
+difference describes never-materialized units, not currently bonded operator
+stake. An exited credit cannot be reissued. Current claims, consumed ancestry,
+held carries and historical paid flow remain distinct inventory quantities.
+
+Minimum eligibility compares exact cross-products before any whole-CEC rounding:
+`backing_quanta * projected_operator_units >= minimum_atoms * Q * projected_supply`.
+Equality is eligible. An otherwise authorized shortfall request schedules removal
+at H+2 without slashing, forced delegator withdrawal or an operator capital lock.
+Inactive uncommitted requests use their own finalized height; emitted commitments
+retain backing until their scheduled reduction (S04-R01). This economic removal
+does not qualify a changed-member financial signer set. H01 remains fixed-member
+DEVELOPMENT; the payout journey retains all four original identities.
+
+Each result retains its own original seven-day maturity, strict evidence deadline,
+exposure and exact immutable result. Current evidence-first checks apply again to
+Settle and Redeem. Observed or unknown evidence blocks new payout here; accepted
+history and existing paid notes are retained. Redemption uses the same one-use
+held debit, historical paid accounting, protected association and ordinary note
+append. The commission-derived note can then fund recipient100, exact owner change
+and fee7 through ordinary monetary composition; component delivery DATA grants no
+PNDR qualification.
+
+MixedCore inventory now includes both roles' initial/commission ancestors,
+successors, notes, spends and change. Encrypted independent imports reopen retained
+public pages with no live-source fallback, preserve uncertain locks and remain
+guarded. Complete refuses a stale private subset hiding a whole withdrawal closure.
+The existing 32-plan, claim/native append, candidate, query, byte and journal bounds
+prepay both roles' RealizeExit/Settle/Redeem chains, same-role carry Merge promises
+and outstanding Reserve realizations. There is no extra operator capacity lane.
+Existing live profiles and owner wrappers retain their earlier action sets.
+
+The joined test is
+`wallet_store::dpos_mixed_tests::exit_tests::merge_tests::operator_tests::genuine_operator_initial_and_commission_exit_note_spend`.
+Its blocks, times, evidence and archive public envelope are COMPONENT DATA. The
+S06-P5 report records actual amounts, proof counts and the precise removal scope.
+
 ## Remaining boundary
 
-S06 remaining groups are target and operator exits, direct
-redelegation and native integration. S07 separately owns positive-evidence
+S06 remaining groups are target-at-processing semantics, unconverted operator
+Reserve/whole-pool lifecycle where needed, direct redelegation, and separately
+authorized native/financial-membership/protection joins. S07 separately owns positive-evidence
 assessment/slashing/holds and native clock/halt security. No automatic successor,
 new deposit/cohort, live cash-out, mixed live recovery, native/PNDR qualification,
 public activation, release or real-fund use follows from the component result.

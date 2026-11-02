@@ -386,7 +386,7 @@ impl State {
         )?;
         let p = self.account_mut(r.pending.pool)?;
         p.pool = pool;
-        p.delegation = p.delegation.checked_sub(r.pending.units)?;
+        p.debit_role(r.pending.role, r.pending.units)?;
         p.held = p.held.checked_add(assets)?;
         let r = self.requests.get_mut(&id).ok_or(Reject::State)?;
         r.effective_height = Some(self.height);
@@ -493,7 +493,7 @@ impl State {
                 let r = &next.requests[id];
                 let p = projected.get_mut(&r.pending.pool).ok_or(Reject::State)?;
                 p.pool = p.pool.exit(r.pending.units)?.0;
-                p.delegation = p.delegation.checked_sub(r.pending.units)?;
+                p.debit_role(r.pending.role, r.pending.units)?;
             }
             let incumbents = next.current.iter().map(|p| p.pool).collect();
             let powers = registry::select_all(&projected, &incumbents, &next.genesis)?;
@@ -562,7 +562,7 @@ impl State {
     ) -> Result<Metadata> {
         if input.class != Class::Exit
             || !self.pools.contains_key(&input.pool)
-            || input.role != Role::Delegation
+            || (input.role == Role::SelfBond && !self.config.operator_share_exits())
         {
             return Err(Reject::Authorization);
         }

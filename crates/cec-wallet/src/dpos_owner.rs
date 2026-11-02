@@ -158,6 +158,22 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
         reserve_display: None,
     })
 }
+/// The admitted live owner profiles retain their earlier action sets. Extending
+/// the closed accountant/inventory never appoints a live SelfBond withdrawal path.
+pub(crate) fn check_live_claim_actions(statement: &dpos::Statement) -> Result<()> {
+    if matches!(
+        statement.action,
+        Action::RequestExit | Action::RealizeExit | Action::Settle | Action::Redeem | Action::Merge
+    ) && statement
+        .inputs
+        .iter()
+        .chain(statement.outputs.iter().map(|(_, metadata)| metadata))
+        .any(|metadata| metadata.role == cec_nam::genesis_partition::Role::SelfBond)
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
 fn check_admitted_history(
     genesis: &cec_abci::genesis::ApplicationGenesis,
     replayed: &cec_ledger::descriptor::NetworkDescriptor,
@@ -775,6 +791,7 @@ impl CurrentWallet {
                 )?
             }
         };
+        check_live_claim_actions(&witness.statement)?;
         if matches!(
             witness.statement.action,
             Action::CaptureReserve | Action::RealizeReserve
@@ -804,6 +821,7 @@ impl CurrentWallet {
     }
     fn dpos_prove(&mut self, id: Id) -> Result<Id> {
         let plan = self.wallet.store.dpos_plan(&id)?;
+        check_live_claim_actions(&plan.public()?)?;
         if let Some(candidate) = self.wallet.store.dpos_candidate(&id)? {
             return Ok(candidate.id);
         }
@@ -840,6 +858,7 @@ impl CurrentWallet {
     }
     fn dpos_checked_candidate(&mut self, id: Id) -> Result<(Id, Vec<u8>)> {
         let plan = self.wallet.store.dpos_plan(&id)?;
+        check_live_claim_actions(&plan.public()?)?;
         let retained = self
             .wallet
             .store
@@ -902,6 +921,7 @@ impl CurrentWallet {
     }
     fn dpos_confirm(&mut self, id: Id) -> Result<Value> {
         let plan = self.wallet.store.dpos_plan(&id)?;
+        check_live_claim_actions(&plan.public()?)?;
         let retained = self
             .wallet
             .store

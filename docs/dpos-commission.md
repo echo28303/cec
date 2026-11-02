@@ -93,8 +93,11 @@ ratios to bound terminal foregone value. Entry rounding contributes less than on
 quantum per conversion at that operation, likewise weighted by later price ratios.
 The rate-division allocation error remains below one unweighted quantum; do not
 confuse that with a promise of below-one-quantum final compounded economic error.
-A uniform loose reserve bound is ceil(MAX/S_operator,0)-1 quanta, where S_operator,0 is the initial retained
-operator self-bond units; supply never falls below that retained amount; actual per-operation bounds are much tighter.
+A uniform loose reserve bound in the original no-operator-exit domain is
+ceil(MAX/S_operator,0)-1 quanta, where S_operator,0 is the initial retained
+operator self-bond units. That initial-supply lower bound does not apply after
+S06-P5's closed-core SelfBond withdrawals; the actual current-supply per-operation
+bound remains valid. Actual per-operation bounds are much tighter.
 Small pools at large prices can have material idle residuals. This is explicitly
 bounded development arithmetic and does not select mainnet precision or claim
 perfect ideal allocation. Every recorded residual remains the financial owner's.

@@ -17,7 +17,7 @@ impl State {
     ) -> Result<Vec<Metadata>> {
         if !input.class.is_shares()
             || !self.pools.contains_key(&input.pool)
-            || input.role != Role::Delegation
+            || (input.role == Role::SelfBond && !self.config.operator_share_exits())
             || units == Units::ZERO
             || units > input.units
             || request == [0; 32]
@@ -34,35 +34,17 @@ impl State {
         pending.class = Class::Reserved;
         pending.reservation = request;
         pending.encode()?;
-        // Current reservation, not stale proof state, limits all competing requests.
-        let reserved = self
-            .requests
-            .values()
-            .filter(|r| r.result.is_none() && r.pending.pool == input.pool)
-            .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.pending.units))?;
-        let p = self.account(input.pool)?;
-        if reserved.checked_add(units)? > p.delegation {
-            return Err(Reject::Bounds);
-        }
-        let (projected, _) = p.pool.exit(reserved.checked_add(units)?)?;
-        // Preserve an eligible operator's exact self-bond guarantee, while a
-        // preexisting inactive candidate's delegation is still allowed to exit.
-        match registry::select(input.pool, p.consensus, p.pool, p.operator, p.minimum) {
-            Ok(_) => {
-                registry::select(input.pool, p.consensus, projected, p.operator, p.minimum)?;
-            }
-            Err(Reject::Authorization) => {}
-            Err(e) => return Err(e),
-        }
+        // Pending exits reserve their actual role without changing the effective
+        // financial book. A self-bond shortfall removes eligibility, not ownership.
         let mut accounts = self.pools.clone();
         for r in self.requests.values().filter(|r| r.result.is_none()) {
             let p = accounts.get_mut(&r.pending.pool).ok_or(Reject::State)?;
             p.pool = p.pool.exit(r.pending.units)?.0;
-            p.delegation = p.delegation.checked_sub(r.pending.units)?;
+            p.debit_role(r.pending.role, r.pending.units)?;
         }
         let p = accounts.get_mut(&input.pool).ok_or(Reject::State)?;
         p.pool = p.pool.exit(units)?.0;
-        p.delegation = p.delegation.checked_sub(units)?;
+        p.debit_role(input.role, units)?;
         registry::select_all(
             &accounts,
             &self.current.iter().map(|p| p.pool).collect(),
@@ -71,14 +53,41 @@ impl State {
         Ok(outputs)
     }
     pub(super) fn check_cohort(&self, m: &Metadata) -> Result<()> {
-        if !self.pools.contains_key(&m.pool)
-            || m.exposures.len() != 1
-            || m.exposures[0].history != self.account(m.pool)?.cohort
-            || m.exposures[0].accounted != Units::ZERO
-            || m.exposures[0].paid != Units::ZERO
-            || m.exposures[0].debt != Units::ZERO
+        let p = self.account(m.pool)?;
+        if m.exposures.len() != 1 {
+            return Err(Reject::Context);
+        }
+        let e = &m.exposures[0];
+        if e.accounted != Units::ZERO
+            || e.paid != Units::ZERO
+            || e.debt != Units::ZERO
+            || ((m.class.is_shares() || m.class == Class::Reserved) && e.basis != m.units)
+        {
+            return Err(Reject::Context);
+        }
+        if e.history == p.cohort {
+            return Ok(());
+        }
+        // Only an accepted SHARE prefix can introduce another history. Proof
+        // membership and the predecessor relation retain its exact private chain;
+        // its finite original basis cannot be inflated or relabelled Delegation.
+        let c = p
+            .commission
+            .credits
+            .get(&e.history)
+            .ok_or(Reject::Context)?;
+        if !self.config.operator_share_exits()
+            || m.role != Role::SelfBond
+            || c.kind != CommissionKind::Shares
+            || c.identity != e.history
+            || c.metadata.pool != m.pool
+            || c.metadata.role != Role::SelfBond
+            || c.metadata.exposures
+                != vec![cec_nam::dpos::Exposure::new(c.identity, c.metadata.units)]
+            || !self.consumed.contains(&c.identity)
+            || e.basis > c.metadata.units
             || ((m.class.is_shares() || m.class == Class::Reserved)
-                && m.exposures[0].basis != m.units)
+                && m.effective_height != c.metadata.effective_height)
         {
             return Err(Reject::Context);
         }
@@ -276,7 +285,7 @@ impl State {
                     let (m, p) = self.merged_metadata(input, &s.inputs[1])?;
                     (vec![m], p)
                 }
-                // No selected history, immediate operator exit, new cohort or arbitrary settlement.
+                // No arbitrary source, new cohort, immediate exit or unsupported settlement.
                 _ => return Err(Reject::Authorization),
             };
             if outputs != expected || s.payout_atoms != payout {

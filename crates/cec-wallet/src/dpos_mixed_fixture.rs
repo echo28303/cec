@@ -614,6 +614,10 @@ impl Core {
     ) {
         self.apply_inner(Some(candidate), true, Some((seconds, nanos)), vec![])
     }
+    /// Exercise a scheduler-owned effective debit, without an owner callback at E.
+    pub fn apply_empty_at_with_stage_interruption(&mut self, seconds: u64, nanos: u32) {
+        self.apply_inner(None, true, Some((seconds, nanos)), vec![])
+    }
     pub fn certified_entries(&self, candidate: Option<&Candidate>) -> Vec<Vec<u8>> {
         candidate
             .map(|c| {
@@ -745,7 +749,11 @@ impl Core {
             .unwrap();
         assert_eq!(expected.state_hash(), pages.state_hash());
         if interrupt {
-            std::fs::write(self.root.join("stage-entry.bin"), &entries[0]).unwrap();
+            std::fs::write(
+                self.root.join("stage-entry.bin"),
+                entries.first().map(Vec::as_slice).unwrap_or_default(),
+            )
+            .unwrap();
             std::fs::write(
                 self.root.join("stage-time.json"),
                 serde_json::to_vec(&(seconds, nanos)).unwrap(),
@@ -1237,8 +1245,13 @@ pub(super) fn stage_child() -> bool {
         evidence: vec![],
     };
     let entry = std::fs::read(root.join("stage-entry.bin")).unwrap();
+    let entries = if entry.is_empty() {
+        vec![]
+    } else {
+        vec![entry]
+    };
     let record = writer
-        .prepare_checkpoint_with_native_context(ctx, &[entry], engine, &native)
+        .prepare_checkpoint_with_native_context(ctx, &entries, engine, &native)
         .unwrap();
     assert!(!record.committed);
     assert_eq!(writer.snapshot().unwrap().state_hash(), ledger.state_hash());

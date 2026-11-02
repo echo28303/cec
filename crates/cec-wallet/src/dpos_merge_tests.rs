@@ -747,3 +747,6 @@ fn genuine_full_delegation_carry_merge_and_exact_note_spend() {
     drop(core);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[path = "dpos_operator_tests.rs"]
+mod operator_tests;

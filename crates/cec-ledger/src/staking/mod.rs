@@ -69,6 +69,12 @@ impl Config {
         self.local_profile == cec_core::pndr_s28_capacity::DposP9Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposP10Local::identity()
     }
+    /// Source-bound component action set; native descriptors keep their old permissions.
+    pub fn operator_share_exits(self) -> bool {
+        self.local_profile == commission_core_profile()
+            || self.local_profile == financial_handover_core_profile()
+            || self.local_profile == reserve_core_profile()
+    }
     fn commission_enabled(self) -> bool {
         self.local_profile == commission_core_profile() || self.financial_handover()
     }
@@ -137,6 +143,23 @@ struct PoolAccount {
     paid_native: u128,
     funded_rewards: u128,
 }
+impl PoolAccount {
+    fn role_units(&self, role: Role) -> Units {
+        match role {
+            Role::SelfBond => self.operator,
+            Role::Delegation => self.delegation,
+        }
+    }
+    /// One role debit for projection, effective execution and durable replay.
+    fn debit_role(&mut self, role: Role, units: Units) -> Result<()> {
+        let current = match role {
+            Role::SelfBond => &mut self.operator,
+            Role::Delegation => &mut self.delegation,
+        };
+        *current = current.checked_sub(units)?;
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Diagnostics {
     pub backing: Units,
@@ -144,6 +167,8 @@ pub struct Diagnostics {
     pub paid_native: u128,
     pub funded_rewards: u128,
     pub operator_units: Units,
+    /// Historical share-unit flow, derived from immutable effective exit results.
+    pub effective_operator_exited_units: Units,
     pub delegator_units: Units,
     pub commission_units: Units,
     pub commission_reserve: Units,
@@ -304,6 +329,14 @@ impl State {
     pub fn pool_for(&self, id: Id) -> Result<Pool> {
         Ok(self.account(id)?.pool)
     }
+    fn effective_operator_exits(&self, id: Id) -> Result<Units> {
+        self.requests
+            .values()
+            .filter(|r| {
+                r.pending.pool == id && r.pending.role == Role::SelfBond && r.result.is_some()
+            })
+            .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.pending.units))
+    }
     fn account(&self, id: Id) -> Result<&PoolAccount> {
         self.pools.get(&id).ok_or(Reject::Authorization)
     }
@@ -375,6 +408,7 @@ impl State {
             paid_native: p.paid_native,
             funded_rewards: p.funded_rewards,
             operator_units: p.operator,
+            effective_operator_exited_units: self.effective_operator_exits(id)?,
             delegator_units: p.delegation,
             commission_units: p.commission.minted,
             commission_reserve: p.commission.reserve,
@@ -406,6 +440,10 @@ impl State {
                 .operator_units
                 .checked_add(p.operator_units)
                 .expect("bounded units");
+            d.effective_operator_exited_units = d
+                .effective_operator_exited_units
+                .checked_add(p.effective_operator_exited_units)
+                .expect("bounded historical operator units");
             d.delegator_units = d
                 .delegator_units
                 .checked_add(p.delegator_units)
@@ -522,12 +560,31 @@ impl State {
             total = total.checked_add(assets).ok_or(Reject::Bounds)?;
             self.validate_commission(*id)?;
             self.validate_reserve(*id)?;
-            let reserved = self
-                .requests
-                .values()
-                .filter(|r| r.result.is_none() && r.pending.pool == *id)
-                .try_fold(Units::ZERO, |u, r| u.checked_add(r.pending.units))?;
-            if reserved > p.delegation {
+            for role in [Role::SelfBond, Role::Delegation] {
+                let reserved = self
+                    .requests
+                    .values()
+                    .filter(|r| {
+                        r.result.is_none() && r.pending.pool == *id && r.pending.role == role
+                    })
+                    .try_fold(Units::ZERO, |u, r| u.checked_add(r.pending.units))?;
+                if reserved > p.role_units(role) {
+                    return Err(Reject::State);
+                }
+            }
+            let initial_operator = self
+                .genesis
+                .partition()
+                .pools()
+                .iter()
+                .find(|g| g.registration.pool == *id)
+                .ok_or(Reject::State)?
+                .self_bond;
+            if Units::from_atoms(u64::try_from(initial_operator).map_err(|_| Reject::Bounds)?)?
+                .checked_add(p.commission.minted)?
+                .checked_sub(self.effective_operator_exits(*id)?)?
+                != p.operator
+            {
                 return Err(Reject::State);
             }
         }

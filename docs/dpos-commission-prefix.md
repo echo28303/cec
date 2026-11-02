@@ -378,6 +378,17 @@ without increasing `held`. In the supported no-exit history:
 - `held = pending_positive_reserve + materialized_reserve` (a decomposition);
 - `materialized_share_units + outstanding_share_units = cumulative_minted_units`.
 
+S06-P5's [closed-core SelfBond withdrawal join](dpos-delegation-exit.md#operator-initial-and-materialized-commission-share-exits-s06-p5)
+extends this inventory to consumed initial/commission share ancestry, effective
+operator exits, held exit claims, ordinary payouts and spends. `materialized_share_units`
+is cumulative claimed-prefix issuance even when descendants have exited; it is
+not current bonded units. Prefix identities and claimed totals never decrease or
+become reissuable. Current operator units equal initial units plus cumulative
+minted commission minus effective operator share exits. Outstanding units remain
+minted minus claimed, and the full asset conservation equation above still holds.
+Held additionally includes unpaid exit assets/carries. Existing P7/P11 live action
+sets and recovery guards are unchanged; BondedReserve withdrawal remains gated.
+
 Rate carry is arithmetic state, not another asset. Import and audit create no
 backing, supply, power, fee, payout, burn or ordinary note and clear no liability.
 Normal archive retention preserves uncertain and included-but-unconfirmed plans

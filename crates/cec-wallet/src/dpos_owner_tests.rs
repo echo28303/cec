@@ -828,3 +828,40 @@ fn genuine_p11_restored_native_view_refuses_private_opening_and_cursor_substitut
         "P11 genuine native-view/private join PASS: original restored successor positive; detached encrypted exact-copy positive; missing/changed opening, missing candidate/source lock, wrong native position/signed inclusion, internally valid C1-only stale source-cursor reset refused against unchanged genuine native C1/C2 credits; no selected generation/protocol effect or new proof/candidate"
     );
 }
+
+#[test]
+fn live_owner_keeps_self_bond_withdrawals_closed_when_core_composes_them() {
+    use cec_nam::dpos::Action;
+    let mut statement = plan_with_role(Role::SelfBond).public().unwrap();
+    // Policy DATA: the common constructor/proof/evaluator checks the complete
+    // shape. This guard preserves the earlier live action set at prepare,
+    // proof, candidate checking/submission and confirmation entry points.
+    crate::dpos_owner::check_live_claim_actions(&statement).unwrap();
+    let active = statement.outputs[0].1.clone();
+    statement.inputs = vec![active];
+    for action in [
+        Action::RequestExit,
+        Action::RealizeExit,
+        Action::Settle,
+        Action::Redeem,
+        Action::Merge,
+    ] {
+        statement.action = action;
+        assert!(matches!(
+            crate::dpos_owner::check_live_claim_actions(&statement),
+            Err(crate::WalletError::Network)
+        ));
+        statement.inputs[0].role = Role::Delegation;
+        assert!(crate::dpos_owner::check_live_claim_actions(&statement).is_err());
+        statement.outputs[0].1.role = Role::Delegation;
+        crate::dpos_owner::check_live_claim_actions(&statement).unwrap();
+        statement.inputs[0].role = Role::SelfBond;
+        statement.outputs[0].1.role = Role::SelfBond;
+    }
+    // Existing initial ownership and split operations do not gain or lose
+    // authority from this withdrawal-only policy guard.
+    for action in [Action::Adopt, Action::Split] {
+        statement.action = action;
+        crate::dpos_owner::check_live_claim_actions(&statement).unwrap();
+    }
+}

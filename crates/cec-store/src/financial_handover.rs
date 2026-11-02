@@ -1710,6 +1710,72 @@ mod p8_capacity_tests {
         );
     }
     #[test]
+    fn s06_p5_operator_and_mixed_role_promises_keep_exact_writer_bounds() {
+        use cec_nam::genesis_partition::Role;
+        // Retained verified-statement/inclusion seams are DATA. The operator
+        // journey supplies genuine proofs, independent journals and acceptance.
+        let per =
+            cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 1 + 4 * 64) + 128;
+        for mixed in [false, true] {
+            let mut rows = projected_exit_statements();
+            for (_, s) in &mut rows {
+                for metadata in s
+                    .inputs
+                    .iter_mut()
+                    .chain(s.outputs.iter_mut().map(|(_, m)| m))
+                {
+                    metadata.role = Role::SelfBond;
+                }
+            }
+            if mixed {
+                // Assign an entire private branch consistently; no cross-role
+                // Merge can discharge either role's independent continuation.
+                rows.truncate(8);
+                for index in [1, 5, 6, 7] {
+                    let s = &mut rows[index].1;
+                    for metadata in s
+                        .inputs
+                        .iter_mut()
+                        .chain(s.outputs.iter_mut().map(|(_, m)| m))
+                    {
+                        metadata.role = Role::Delegation;
+                    }
+                }
+            }
+            let mut applied = BTreeSet::from([rows[0].0, rows[1].0]);
+            for count in 2..=rows.len() {
+                let remaining =
+                    exit_completion_room(&rows[..count], &|tx| applied.contains(tx)).unwrap();
+                assert_eq!(remaining, if mixed { 8 - count } else { 9 - count });
+                let local_slots = P8_LOCAL_COMPLETIONS + remaining;
+                let global_slots = P8_GLOBAL_COMPLETIONS + remaining;
+                let local = cec_core::handover::MAX_LOCAL_PAYMENTS - local_slots;
+                let global = cec_core::handover::MAX_PAYMENTS - global_slots;
+                let bytes = LOCAL_DEPENDENCY_BYTES - local_slots * per;
+                let all_bytes = GLOBAL_DEPENDENCY_BYTES - global_slots * per;
+                assert!(
+                    check_p8_dependency_capacity(
+                        local, global, bytes, all_bytes, per, true, remaining
+                    )
+                    .is_ok()
+                );
+                for (a, d, l, g) in [
+                    (local + 1, global, bytes, all_bytes),
+                    (local, global + 1, bytes, all_bytes),
+                    (local, global, bytes + 1, all_bytes),
+                    (local, global, bytes, all_bytes + 1),
+                ] {
+                    assert!(
+                        check_p8_dependency_capacity(a, d, l, g, per, true, remaining).is_err()
+                    );
+                }
+                if count < rows.len() {
+                    applied.insert(rows[count - 1].0);
+                }
+            }
+        }
+    }
+    #[test]
     fn s06_p4_two_exits_merge_and_pending_reserve_exact_fit_preserve_quotas() {
         // Constructed counters, not accepted exits: two retained RequestExit
         // branches promise six continuations and one two-input carry Merge.

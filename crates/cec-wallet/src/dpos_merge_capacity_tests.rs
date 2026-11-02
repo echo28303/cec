@@ -5,6 +5,15 @@ use cec_nam::note;
 
 #[test]
 fn two_linked_exits_merge_and_uncertain_reserve_use_exact_prepaid_plan_slots() {
+    linked_exits_capacity(Role::Delegation);
+}
+
+#[test]
+fn self_bond_exits_merge_and_uncertain_reserve_use_same_exact_prepaid_plan_slots() {
+    linked_exits_capacity(Role::SelfBond);
+}
+
+fn linked_exits_capacity(role: Role) {
     let root = crate::tests::scratch();
     let context = Context {
         network: [1; 32],
@@ -30,7 +39,7 @@ fn two_linked_exits_merge_and_uncertain_reserve_use_exact_prepaid_plan_slots() {
     let native_root = fixture::field(8);
     let active = dpos::Metadata {
         pool: [9; 32],
-        role: Role::Delegation,
+        role,
         class: dpos::Class::Active,
         units: Units::new(5000).unwrap(),
         effective_height: 1,
@@ -391,6 +400,155 @@ fn two_linked_exits_merge_and_uncertain_reserve_use_exact_prepaid_plan_slots() {
             .all(|nf| known.dpos_claim_locked(&nf.bytes()).unwrap())
     );
     drop(known);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_role_exits_reserve_each_chain_without_cross_role_merge_promise() {
+    // Encrypted capacity DATA with actual retained private witness lineage.
+    // SelfBond and Delegation each owe three continuations, but their carries
+    // cannot merge; the uncertain Reserve realization remains prepaid too.
+    let root = crate::tests::scratch();
+    let context = Context {
+        network: [1; 32],
+        config: [2; 32],
+        genesis: [3; 32],
+        profile: [4; 32],
+    };
+    let mut seed = [0; 32];
+    rand_core::OsRng.fill_bytes(&mut seed);
+    let secret = crate::nam_spending_secret(&seed).unwrap();
+    let metadata = metadata_for_context(&context, seed, 0);
+    let mut store = from_engine(
+        IndexedStore::component_create(
+            &root.join("base"),
+            encode(&metadata).unwrap().to_vec(),
+            [5; 32],
+            context.clone(),
+        )
+        .unwrap(),
+    );
+    let binding = [6; 32];
+    let checkpoint = [7; 32];
+    let native_root = fixture::field(8);
+    let adoption = |source, role| {
+        Witness::adoption(
+            binding,
+            checkpoint,
+            source,
+            secret.field(),
+            dpos::Metadata {
+                pool: [9; 32],
+                role,
+                class: dpos::Class::Active,
+                units: Units::new(17).unwrap(),
+                effective_height: 1,
+                maturity_seconds: 0,
+                reservation: [0; 32],
+                exposures: vec![],
+            },
+            context.config,
+            native_root,
+        )
+        .unwrap()
+    };
+    let plan = |witness: &Witness| PlanData::from_witness(witness, native_root.bytes()).unwrap();
+    let operator = adoption([10; 32], Role::SelfBond);
+    let delegation = adoption([11; 32], Role::Delegation);
+    store.dpos_reserve(&plan(&operator)).unwrap();
+    store.dpos_reserve(&plan(&delegation)).unwrap();
+    let request = |adopted: &Witness| {
+        let input = &adopted.output_claims()[0];
+        let cm = input
+            .commitment(binding, dpos::Artifacts::profile())
+            .unwrap();
+        let tree = cec_nam::proof::NoteTree::new(&[cm]).unwrap();
+        let mut reserved = input.metadata.clone();
+        reserved.class = dpos::Class::Reserved;
+        reserved.reservation = input
+            .nullifier(binding, dpos::Artifacts::profile(), secret.field())
+            .unwrap()
+            .bytes();
+        Witness::continuation(
+            binding,
+            checkpoint,
+            tree.root(),
+            std::slice::from_ref(input),
+            vec![tree.membership(0).unwrap()],
+            secret.field(),
+            vec![reserved],
+            Action::RequestExit,
+            None,
+            context.config,
+            native_root,
+        )
+        .unwrap()
+    };
+    let first = request(&operator);
+    let second = request(&delegation);
+    let second_plan = plan(&second);
+    store.dpos_reserve(&plan(&first)).unwrap();
+    let capture = Witness::reserve_capture(
+        binding,
+        checkpoint,
+        dpos::ReserveSelection {
+            pool: [9; 32],
+            predecessor: 0,
+        },
+        secret.field(),
+        context.config,
+        native_root,
+    )
+    .unwrap();
+    store.dpos_reserve(&plan(&capture)).unwrap();
+    for index in 0..20u64 {
+        let mut source = [12; 32];
+        source[..8].copy_from_slice(&index.to_le_bytes());
+        store
+            .dpos_reserve(&plan(&adoption(source, Role::SelfBond)))
+            .unwrap();
+    }
+    let optional = plan(&adoption([13; 32], Role::Delegation));
+    let mut overflow = from_engine(
+        store
+            .engine
+            .component_changed_snapshot(&root.join("overflow"), context, &[], &[], None)
+            .unwrap(),
+    );
+    overflow.dpos_reserve(&optional).unwrap();
+    let generation = overflow.generation();
+    assert!(matches!(
+        overflow.dpos_reserve(&second_plan),
+        Err(WalletError::Limit)
+    ));
+    assert_eq!(overflow.generation(), generation);
+    assert!(
+        !overflow
+            .dpos_claim_locked(&second.statement.nullifiers[0].bytes())
+            .unwrap()
+    );
+    store.dpos_reserve(&second_plan).unwrap();
+    assert_eq!(store.dpos_plans().unwrap().len() + 3 + 3 + 1, 32);
+    let generation = store.generation();
+    assert!(matches!(
+        store.dpos_reserve(&optional),
+        Err(WalletError::Limit)
+    ));
+    assert_eq!(store.generation(), generation);
+    for request in [&first, &second] {
+        assert!(
+            store
+                .dpos_claim_locked(&request.statement.nullifiers[0].bytes())
+                .unwrap()
+        );
+    }
+    assert!(
+        store
+            .dpos_source_locked(&capture.statement.entitlement)
+            .unwrap()
+    );
+    drop(overflow);
     drop(store);
     fs::remove_dir_all(root).unwrap();
 }
