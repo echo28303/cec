@@ -34,7 +34,7 @@ pub const PRIVATE_DPOS_P6: &str =
 pub const PRIVATE_DPOS_P7: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
 pub const PRIVATE_DPOS_P10: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-03";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 pub const PRIVATE_DPOS_P9: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
@@ -2762,7 +2762,7 @@ mod current_local_policy_tests {
             assert!(inside(&path).is_ok());
             assert!(is_s28_capacity_path(&path));
         }
-        for old_or_future in ["run-01", "run-02", "run-04"] {
+        for old_or_future in ["run-01", "run-02", "run-03", "run-05"] {
             let foreign = root.parent().unwrap().join(old_or_future);
             assert!(!is_dpos_p10_root(&foreign));
             for path in [

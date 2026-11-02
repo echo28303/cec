@@ -16,7 +16,7 @@ import tempfile
 import time
 
 CHECKOUT = Path(__file__).resolve().parents[1]
-ROOT = CHECKOUT / '.local/CEC-DPoS/S05-P10/run-03'
+ROOT = CHECKOUT / '.local/CEC-DPoS/S05-P10/run-04'
 
 
 def module(name, path):
@@ -225,7 +225,7 @@ class Journey(shared.Journey):
         # The user/mount boundary must also deny host-process root aliases.
         aliases = [Path('/proc') / str(pid) / 'root' / str(path).lstrip('/')
                    for pid in (os.getpid(), self.provider.pid) for path in probes.values()]
-        excluded = [ROOT.parent / old for old in ('run-01', 'run-02')]
+        excluded = [ROOT.parent / old for old in ('run-01', 'run-02', 'run-03')]
         script = ("import os,socket,struct,sys\n"
                   "p,u,g=struct.unpack('3i',socket.socket(fileno=int(sys.argv[1])).getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))\n"
                   "assert p>0 and u==os.getuid()\n"
@@ -425,228 +425,13 @@ def execute(args, lab, before, store, build, workers):
                 save(ROOT / 'cleanup-children.json', journey.stop_children())
 
 
-# Only the retained Run03 post-restore state may enter this continuation. These
-# hashes are checked before any service starts; lost-device files are excluded.
-RESTORED_CONTINUATION_BINDINGS = {
-    'preflight.json', 'controller-origin.json', 'runtime.json', 'plan.json',
-    'provider-plan', 'provider-setup-inputs', 'service-origin.json', 'funding-origin',
-    'service-a', 'service-b', 'p/enrollment', 'p/own-receive-enrollment',
-    'p/sa/config', 'p/sb/config', 'p/original-kit-binding',
-    'native/manifest.json', 'native/manifest.sha256', 'native/artifact-build.json',
-    'native/engine-genesis.json', 'native/network-descriptor.json',
-    'native/pndr-local-authorization.json', 'native/normalized-plan.json',
-    'saved-recovery/operator-original-kit', 'saved-recovery/operator-trust.json',
-    'original-kit-digests.json', 'original-owner-offline.json', 'saved-stale-writer-request',
-    'restored/operator/owner-paths.json', 'restored/operator/restore-complete',
-    'restored/operator/writer-context', 'restored/operator/same-pair-fence',
-    'restored/operator/restored/keyring/identity.txt',
-    'restored/operator/restored/keyring/current-head',
-    'restored/operator/restored/keyring/pndr-publication-v1',
-}
-
-
-def retained_capture_operations():
-    """Controller observations only; never supplied to archive restoration."""
-    groups, files = {}, set()
-    for source in sorted(ROOT.glob('owner-*-*-input.json'), key=lambda p: int(p.name.split('-')[1])):
-        target = source.with_name(source.name.replace('-input.json', '-output.json'))
-        request = read(source)
-        command = request.get('command')
-        if not command:
-            continue
-        need(command['op'] in ('capture_reserve', 'prove', 'submit', 'confirm'),
-             'NO_PRELOSS_REALIZATION_COMMAND')
-        need(target.is_file(), 'COMPLETE_RETAINED_CAPTURE_OBSERVATION')
-        value = read(target)
-        need(value['claims'] == [] and all(c['action'] == 11 for c in value['candidates']),
-             'NO_PRELOSS_REALIZATION_OPENING_OR_CANDIDATE')
-        plan_id = value['result'].get('plan') if command['op'] == 'capture_reserve' else command['plan']
-        need(plan_id is not None, 'RETAINED_CAPTURE_PLAN')
-        group = groups.setdefault(plan_id, {})
-        label = 'terminal' if '-terminal-' in source.name else command['op']
-        group.setdefault(label, []).append(value)
-        files.update((str(source.relative_to(ROOT)), str(target.relative_to(ROOT))))
-    operations = []
-    for plan_id, group in groups.items():
-        need(len(group.get('capture_reserve', [])) == len(group.get('prove', []))
-             == len(group.get('submit', [])) == len(group.get('terminal', [])) == 1
-             and len(group.get('confirm', [])) >= 2, 'EXACT_CAPTURE_LIFECYCLE_OBSERVATIONS')
-        candidate = shared.exact_candidate(group['prove'][0], plan_id)
-        confirmed = group['confirm'][0]
-        need(candidate['action'] == 11 and candidate['outputs'] == 0 and candidate['output_commitment'] is None,
-             'RETAINED_ZERO_OUTPUT_CAPTURE')
-        for value in group['submit'] + group['confirm'] + group['terminal']:
-            need(shared.exact_candidate(value, plan_id) == candidate and value['current_protection_verified'] is True,
-                 'EXACT_PROTECTED_RETAINED_CAPTURE_CANDIDATE')
-        need(all(all(value[k] == confirmed[k] for k in ('claims', 'result', 'reserve_results'))
-                 for value in group['confirm']), 'RETAINED_DUPLICATE_CONFIRMATION_AGREES')
-        result = confirmed['result']
-        frozen = result['reserve_result']
-        need(result['action'] == 11 and result['plan'] == plan_id
-             and result['transaction'] == candidate['transaction'] == frozen['transaction']
-             and result['height'] == frozen['applied_height'] and frozen['realized_height'] is None,
-             'RETAINED_NATIVE_PENDING_CAPTURE')
-        terminal = group['terminal'][0]['result']
-        need(terminal['consumed_submit_refused'] is True and terminal['private_generation_unchanged'] is True
-             and terminal['transaction'] == candidate['transaction'], 'RETAINED_CONSUMED_CAPTURE_REFUSAL')
-        operations.append(dict(candidate=candidate, submitted=group['submit'][0]['result'], confirmed=result,
-                               duplicate_confirm_no_credit=True, protected_selection=confirmed['protected_selection'],
-                               terminal_duplicate=terminal))
-    operations.sort(key=lambda operation: operation['confirmed']['height'])
-    positive = [operation for operation in operations if int(operation['confirmed']['reserve_result']['amount']) > 0]
-    need(1 <= len(operations) <= MAX_CAPTURES and len(positive) == 1 and operations[-1] is positive[0]
-         and all(operation['confirmed']['reserve_result']['outcome'] == 'EMPTY' for operation in operations[:-1]),
-         'ONE_POSITIVE_CAPTURE_AFTER_ONLY_SIGNED_EMPTY')
-    return operations, files
-
-
-def continue_restored(args, lab, artifacts):
-    """Continue once after successful Run03 restore and before first realization."""
-    review, correction = read(args.review), read(args.client_correction)
-    before, origin = read(ROOT / 'preflight.json'), read(ROOT / 'controller-origin.json')
-    need(correction['schema'] == 'cec-dpos-s05-p10-client-correction-v1'
-         and correction['focused_checks'] == correction['independent_review'] == 'PASS'
-         and review['client_correction_sha256'] == lab.digest(args.client_correction),
-         'EXACT_REVIEWED_POST_RESTORE_CLIENT_CORRECTION')
-    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=CHECKOUT, text=True).strip()
-    need(review['source_revision'] == correction['source_revision'] == revision
-         and review['controller_sha256'] == lab.digest(Path(__file__))
-         and review['focused_checks'] == review['independent_review'] == 'PASS'
-         and not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=CHECKOUT),
-         'EXACT_COMMITTED_POST_RESTORE_CONTINUATION')
-    subprocess.run(['git', 'merge-base', '--is-ancestor', before['source_revision'], revision], cwd=CHECKOUT, check=True)
-    need(before['source_revision'] == '9cb0e0dd277481e7aa3e3ffa2d836928c2e357e8'
-         and before['artifact_build'] == '60548cd456957e8659ec1d197814996695784f1def2206bab2d38f996211a638'
-         and before['worker_build'] == 'f6a84a1c087900f60b39da860e4deea079d045c3625b300ae9a995bab8abb75a',
-         'EXACT_RUN03_ORIGINAL_SOURCE_AND_BUILDS')
-    changed = set(subprocess.check_output(['git', 'diff', '--name-only', before['source_revision'], revision],
-                                         cwd=CHECKOUT, text=True).splitlines())
-    need(changed <= {'crates/cec-wallet/src/pndr_owner_restore.rs',
-                     'crates/cec-wallet/src/dpos_p7_journey.rs', 'scripts/dpos-p10.py'},
-         'POST_RESTORE_CLIENT_ONLY_CORRECTION_SCOPE')
-    need(before['source_revision'] == correction['original_source_revision']
-         and args.artifact_build == before['artifact_build'] == correction['original_runtime_build']
-         and args.worker_build == before['worker_build'] == correction['original_worker_build']
-         and before['budgets'] == BUDGETS and before['max_capture_commands'] == MAX_CAPTURES
-         and lab.digest(CHECKOUT / 'scripts/dpos-p7.py') == before['shared_journey_sha256']
-         and lab.digest(CHECKOUT / 'scripts/dpos-p9.py') == before['reserve_accounting_sha256'],
-         'ORIGINAL_ROLES_FORECAST_AND_SHARED_CODE')
-    need(origin['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-         and time.monotonic() < origin['monotonic_deadline'] and time.time() < origin['unix_deadline'],
-         'ORIGINAL_CONTROLLER_DEADLINE_NO_RENEWAL')
-    need((ROOT / 'w').stat().st_mode & 0o777 == 0
-         and not (ROOT / 'result.json').exists()
-         and not list((ROOT / 'restore-control').glob('*-restored-command-input.json')),
-         'SUCCESSFUL_RESTORE_BEFORE_FIRST_REALIZATION_ONLY')
-    reports, losses = list(ROOT.glob('*-independently-restored-pending-owner.json')), list(ROOT.glob('*-loss-boundary.json'))
-    need(len(reports) == len(losses) == 1, 'EXACT_RETAINED_RESTORE_AND_LOSS_REPORTS')
-    restored, loss = read(reports[0]), read(losses[0])
-    destination = ROOT / 'restored/operator'
-    need(restored == read(destination / 'owner-paths.json') and restored['status'] == 'ORIGINAL_KIT_RESTORED'
-         and restored['disk_reopened'] is True and restored['writer_generation'] == 2
-         and restored['history_policy'] == 'STRICT_EXACT_RETAINED_TRANSCRIPTS'
-         and (destination / 'restore-complete').read_bytes() == b'CEC-S26-RESTORED-REOPENED\n'
-         and (destination / 'writer-context').stat().st_size == 40
-         and int.from_bytes((destination / 'writer-context').read_bytes()[:8], 'big') == 2
-         and (destination / 'same-pair-fence').is_file(), 'EXACT_COMPLETED_RESTORED_SUCCESSOR')
-    for name, relative in (('indexed_wallet', 'restored/data'), ('keyring', 'restored/keyring'),
-                           ('original_inputs', 'original-inputs'), ('public_pages', 'public-pages'),
-                           ('history_cache', 'history-cache'), ('writer_context', 'writer-context')):
-        need(restored[name] == str(destination / relative) and (destination / relative).exists(),
-             'EXACT_RESTORED_SUCCESSOR_PATHS')
-    operations, observed_files = retained_capture_operations()
-    required = RESTORED_CONTINUATION_BINDINGS | observed_files | {
-        str(reports[0].relative_to(ROOT)), str(losses[0].relative_to(ROOT)),
-    }
-    bindings = correction['retained_bindings']
-    need(required <= set(bindings), 'COMPLETE_POST_RESTORE_BINDING_INVENTORY')
-    for name, digest in bindings.items():
-        relative = Path(name)
-        need(not relative.is_absolute() and '..' not in relative.parts and relative.parts[0] != 'w',
-             'NO_LOST_DEVICE_CONTINUATION_INPUT')
-        path = ROOT / relative
-        need(not path.is_symlink() and path.is_file() and lab.digest(path) == digest,
-             'RETAINED_POST_RESTORE_BINDING_CHANGED')
-    kit_hashes = read(ROOT / 'original-kit-digests.json')
-    need(set(kit_hashes) == {'operator-original-kit', 'operator-trust.json'}
-         and all(lab.digest(ROOT / 'saved-recovery' / name) == digest for name, digest in kit_hashes.items()),
-         'ORIGINAL_KIT_CARD_NEVER_REFRESHED')
-    store = artifacts.Store(create=False)
-    selected_builds = {}
-    for build_id in (before['artifact_build'], before['worker_build']):
-        _, selected = store.select(build_id)
-        selected_builds[build_id] = selected
-        need(selected['provenance']['source_revision'] == before['source_revision']
-             and selected['provenance']['source_dirty'] is False, 'ORIGINAL_SOURCE_BOUND_ROLE_BUILDS')
-    roles = read(ROOT / 'runtime.json')['roles']
-    workers = selected_builds[before['worker_build']]
-    need(set(workers['roles']) == set(shared.ABIS)
-         and all(roles[role]['sha256_hex'] == row['sha256']
-                 and Path(roles[role]['path']) == store.object(row['sha256'])
-                 for role, row in workers['roles'].items()), 'ORIGINAL_FROZEN_WORKERS')
-    run = lab.Run(ROOT / 'native')
-    run.enforce_workload_envelope()
-    need(all(not any(node['processes'].values()) for node in run.status()['nodes']), 'RETAINED_NATIVE_STOPPED')
-    need(roles['wallet']['sha256_hex'] == correction['original_wallet_sha256'] == run.binary_sha256('wallet')
-         and roles['helper']['sha256_hex'] == run.binary_sha256('helper'), 'ORIGINAL_RUNTIME_ROLES_UNCHANGED')
-    wallet = ROOT / 'native/bin' / ('cec-wallet-p10-client-' + correction['wallet_sha256'])
-    need(correction['wallet_path'] == str(wallet) and not wallet.is_symlink()
-         and correction['wallet_sha256'] != correction['original_wallet_sha256']
-         and lab.digest(wallet) == correction['wallet_sha256'] and wallet.stat().st_mode & 0o777 == 0o500,
-         'EXACT_NEW_IMMUTABLE_POST_RESTORE_CLIENT')
-    roles = {**roles, 'wallet': dict(path=str(wallet), sha256_hex=correction['wallet_sha256'])}
-    journey = object.__new__(Journey)
-    journey.lab, journey.run, journey.roles, journey.deadline = lab, run, roles, origin['monotonic_deadline']
-    names = [path.name.split('-')[0] for directory in (ROOT, ROOT / 'captures', ROOT / 'restore-control')
-             for path in directory.iterdir()]
-    journey.serial = max([int(name) for name in names if name.isdecimal()] + [0]) + 100
-    journey.handovers = len(list(ROOT.glob('*-all-four-handover.json')))
-    journey.processes, journey.provider, journey.native_live, journey.lost = [], None, False, True
-    journey.clock_origin, journey.last_control, journey.status_cache = read(ROOT / 'service-origin.json')['unix_seconds'], 0, {}
-    forecasts = list(ROOT.glob('*-prospective-pndr-capacity.json'))
-    need(len(forecasts) == 1, 'ORIGINAL_FORECAST_REQUIRED')
-    journey.forecast = read(forecasts[0])
-    journey.history, journey.working = ROOT / 'history', ROOT / 'handover-history'
-    public = {node['operator_id']: node for node in read(run.path / 'generated-public.json')['validators']}
-    journey.nodes = [{**node, **public[node['operator_id']]} for node in run.manifest['validators']]
-    journey.tokens = {node['operator_id']: (run.path / 'validators' / node['operator_id'] / 'metrics-token').read_text().strip()
-                      for node in journey.nodes}
-    try:
-        journey.clock()
-        journey.record('post-restore-client-continuation', dict(source_revision=revision,
-                       wallet_sha256=correction['wallet_sha256'], original_deadline=origin['unix_deadline'],
-                       original_workers_unchanged=True, restore_repeated=False))
-        journey.provider, _ = journey.spawn('original-providers-post-restore-resume',
-            [roles['provider']['path'], '--local-current', ROOT / 'provider-plan'])
-        journey.wait(lambda: (ROOT / 'p/c.sock').is_socket(), 'RETAINED_PROVIDER_STARTUP', 900)
-        journey.record('post-restore-native-start', run.start())
-        journey.native_live = True
-        journey.wait(lambda: min(journey.health()[1]) >= restored['verified_height'] + 1, 'SAME_NATIVE_RESTART', 300)
-        journey.ready()
-        for operation in operations:
-            statuses = [run.public_request(node['api_address'], dict(operation='get_payment_status',
-                        tx_id_hex=operation['candidate']['transaction']), timeout=30) for node in journey.nodes]
-            need(all(status.get('status') == 'CHECKPOINTED'
-                     and status['checkpoint_height'] == operation['confirmed']['height'] for status in statuses),
-                 'FOUR_NATIVE_RETAINED_CAPTURE_INCLUSIONS')
-            operation['inclusion_heights'] = [status['checkpoint_height'] for status in statuses]
-        capture = next(operation for operation in operations if int(operation['confirmed']['reserve_result']['amount']) > 0)
-        return finish_recovered(journey, run, lab, capture, operations, kit_hashes, loss, restored)
-    finally:
-        try:
-            journey.record('post-restore-owned-native-cleanup', run.stop())
-        finally:
-            journey.record('post-restore-owned-children-cleanup', journey.stop_children())
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('preflight', 'run', 'continue-restored'))
+    parser.add_argument('command', choices=('preflight', 'run'))
     parser.add_argument('--artifact-build', required=True)
     parser.add_argument('--worker-build', required=True)
     parser.add_argument('--engine-guard-candidate', type=Path, required=True)
     parser.add_argument('--review', type=Path)
-    parser.add_argument('--client-correction', type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     os.environ['CEC_LAB_REPOSITORY'] = str(CHECKOUT)
@@ -655,10 +440,6 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     lab = module('p10_lab', CHECKOUT / 'scripts/cec-lab')
     artifacts = module('p10_artifacts', CHECKOUT / 'scripts/cec_artifacts.py')
-    if args.command == 'continue-restored':
-        need(args.review is not None and args.client_correction is not None, 'POST_RESTORE_REVIEW_REQUIRED')
-        print(json.dumps(continue_restored(args, lab, artifacts), sort_keys=True))
-        return
     before, store, build, workers = preflight(args, lab, artifacts)
     if args.command == 'preflight':
         result = before

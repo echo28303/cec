@@ -2851,8 +2851,10 @@ mod startup_pending_tests {
             run.join("q/send"),
             run.join("p/recv"),
             run.join("p/./send"),
+            run.parent().unwrap().join("run-01/p/send"),
             run.parent().unwrap().join("run-02/p/send"),
-            run.parent().unwrap().join("run-04/p/send"),
+            run.parent().unwrap().join("run-03/p/send"),
+            run.parent().unwrap().join("run-05/p/send"),
         ] {
             assert!(!published_successor_restart_work(&wrong));
             assert!(check(&wrong, &saved, &saved, &scope).is_err());

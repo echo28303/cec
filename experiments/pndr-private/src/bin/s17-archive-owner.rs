@@ -27,7 +27,7 @@ const DPOS_P7_ROOT: &str =
 const DPOS_P9_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
 const DPOS_P10_ROOT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-03";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const ROOTS: [&str; 26] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
@@ -782,7 +782,8 @@ mod tests {
         for other in [
             root.parent().unwrap().join("run-01/w/operator/original"),
             root.parent().unwrap().join("run-02/w/operator/original"),
-            root.parent().unwrap().join("run-04/w/operator/original"),
+            root.parent().unwrap().join("run-03/w/operator/original"),
+            root.parent().unwrap().join("run-05/w/operator/original"),
             root.join("w/operator/../original"),
             PathBuf::from(format!("{DPOS_P10_ROOT}-other/w/operator/original")),
         ] {
@@ -868,8 +869,12 @@ mod tests {
                 root.parent().unwrap().join("run-02/w/operator/original"),
             ),
             (
+                "old-run03.request",
+                root.parent().unwrap().join("run-03/w/operator/original"),
+            ),
+            (
                 "foreign-root.request",
-                root.parent().unwrap().join("run-04/w/operator/original"),
+                root.parent().unwrap().join("run-05/w/operator/original"),
             ),
         ] {
             let refused = invoke(name, &encode(TAG, 1, &[&path, &backend]));
