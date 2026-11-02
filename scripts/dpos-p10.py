@@ -450,6 +450,7 @@ def continue_initial_protection(args, lab, artifacts):
          and not list((ROOT / 'p/send').glob('native-*'))
          and not list(ROOT.glob('owner-*-command-input.json')), 'NO_PUBLICATION_OR_FINANCIAL_COMMAND_RESTART')
     run = lab.Run(ROOT / 'native')
+    run.enforce_workload_envelope()
     need(all(not any(n['processes'].values()) for n in run.status()['nodes']),
          'RETAINED_NATIVE_MUST_BE_STOPPED')
     runtime = read(ROOT / 'runtime.json')
