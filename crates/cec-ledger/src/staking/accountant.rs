@@ -70,7 +70,7 @@ impl State {
         )?;
         Ok(outputs)
     }
-    fn check_cohort(&self, m: &Metadata) -> Result<()> {
+    pub(super) fn check_cohort(&self, m: &Metadata) -> Result<()> {
         if !self.pools.contains_key(&m.pool)
             || m.exposures.len() != 1
             || m.exposures[0].history != self.account(m.pool)?.cohort

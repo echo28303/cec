@@ -458,13 +458,30 @@ impl Core {
         }
     }
     pub fn apply(&mut self, candidate: Option<&Candidate>) {
-        self.apply_inner(candidate, false)
+        self.apply_inner(candidate, false, None, vec![])
     }
     pub fn apply_with_stage_interruption(&mut self, candidate: &Candidate) {
-        self.apply_inner(Some(candidate), true)
+        self.apply_inner(Some(candidate), true, None, vec![])
     }
-    fn apply_inner(&mut self, candidate: Option<&Candidate>, interrupt: bool) {
-        let entries = candidate
+    pub fn apply_at(
+        &mut self,
+        candidate: Option<&Candidate>,
+        seconds: u64,
+        nanos: u32,
+        evidence: Vec<cec_ledger::staking::ObservedEvidence>,
+    ) {
+        self.apply_inner(candidate, false, Some((seconds, nanos)), evidence)
+    }
+    pub fn apply_at_with_stage_interruption(
+        &mut self,
+        candidate: &Candidate,
+        seconds: u64,
+        nanos: u32,
+    ) {
+        self.apply_inner(Some(candidate), true, Some((seconds, nanos)), vec![])
+    }
+    pub fn certified_entries(&self, candidate: Option<&Candidate>) -> Vec<Vec<u8>> {
+        candidate
             .map(|c| {
                 let bytes = c.encode().unwrap();
                 self.ledger.verify_payment(&self.crypto, &bytes).unwrap();
@@ -489,15 +506,23 @@ impl Core {
                 .unwrap();
                 vec![entry]
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+    /// Deliberately supplied time/evidence are COMPONENT DATA, not native input verification.
+    pub fn next_input(
+        &self,
+        seconds: u64,
+        nanos: u32,
+        evidence: Vec<cec_ledger::staking::ObservedEvidence>,
+    ) -> (BlockContext, NativeBlockInput) {
         let h = self.ledger.height() + 1;
         let mut engine = [91; 32];
         engine[..8].copy_from_slice(&h.to_le_bytes());
         let ctx = BlockContext {
             height: h,
             time: Some(ConsensusTime {
-                seconds: h as i64,
-                nanos: 37,
+                seconds: seconds as i64,
+                nanos,
             }),
             engine_hash: Some(engine),
         };
@@ -521,8 +546,22 @@ impl Core {
             current: powers(h),
             next: powers(h + 1),
             evidence_hash: [188; 32],
-            evidence: vec![],
+            evidence,
         };
+        (ctx, native)
+    }
+    fn apply_inner(
+        &mut self,
+        candidate: Option<&Candidate>,
+        interrupt: bool,
+        time: Option<(u64, u32)>,
+        evidence: Vec<cec_ledger::staking::ObservedEvidence>,
+    ) {
+        let entries = self.certified_entries(candidate);
+        let h = self.ledger.height() + 1;
+        let (seconds, nanos) = time.unwrap_or((h, 37));
+        let (ctx, native) = self.next_input(seconds, nanos, evidence);
+        let engine = ctx.engine_hash.unwrap();
         if !entries.is_empty() {
             // Both maintained proposal interfaces are ordered transient folds.
             let selected = self
@@ -571,6 +610,11 @@ impl Core {
         assert_eq!(expected.state_hash(), pages.state_hash());
         if interrupt {
             std::fs::write(self.root.join("stage-entry.bin"), &entries[0]).unwrap();
+            std::fs::write(
+                self.root.join("stage-time.json"),
+                serde_json::to_vec(&(seconds, nanos)).unwrap(),
+            )
+            .unwrap();
             drop(self.writers.remove(0));
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "wallet_store::dpos_mixed_tests::exit_tests::genuine_partial_delegation_exit_archive_and_replay", "--ignored", "--nocapture", "--test-threads=1"])
@@ -643,14 +687,16 @@ impl Core {
         }
     }
     pub fn contradictory_stage_refuses(&self) {
-        let (ctx, _, native) = self.journal.last().unwrap();
+        let (ctx, entries, native) = self.journal.last().unwrap();
+        let mut conflicting = native.clone();
+        conflicting.evidence_hash[0] ^= 1;
         let head = self.writers[0].committed_head().unwrap();
         assert!(matches!(
             self.writers[0].prepare_checkpoint_with_native_context(
                 *ctx,
-                &[],
+                entries,
                 ctx.engine_hash.unwrap(),
-                native
+                &conflicting
             ),
             Err(cec_store::StoreError::ReplayMismatch)
         ));
@@ -660,6 +706,31 @@ impl Core {
             self.writers[0].snapshot().unwrap().state_hash(),
             self.ledger.state_hash()
         );
+    }
+    /// Reopen retained public index pages at the exact imported archive descriptor.
+    pub fn reopen_pages(
+        &self,
+        descriptor: &cec_ledger::paged_state::PagedStateDescriptor,
+    ) -> PagedLedger {
+        let pins: [[u8; 32]; 4] =
+            serde_json::from_slice(&std::fs::read(self.root.join("pins.json")).unwrap()).unwrap();
+        let trust = InitializationTrust {
+            genesis: genesis::Trust {
+                artifact: pins[0],
+                proof: pins[1],
+                policy: pins[2],
+            },
+            descriptor: pins[3],
+        };
+        PagedLedger::open_nam(
+            &self.root.join("pages"),
+            &std::fs::read(self.root.join("descriptor.json")).unwrap(),
+            &std::fs::read(self.root.join("genesis.bin")).unwrap(),
+            &trust,
+            self.initial.descriptor().nam_artifacts(),
+            descriptor,
+        )
+        .unwrap()
     }
     pub fn replay_and_reopen(&mut self) {
         let mut replay = self.initial.clone();
@@ -674,28 +745,8 @@ impl Core {
             replay.staking().unwrap().encode().unwrap(),
             self.ledger.staking().unwrap().encode().unwrap()
         );
-        let pins: [[u8; 32]; 4] = match std::fs::read(self.root.join("pins.json")) {
-            Ok(raw) => serde_json::from_slice(&raw).unwrap(),
-            Err(_) => [[0; 32]; 4],
-        };
-        if pins[0] != [0; 32] {
-            let trust = InitializationTrust {
-                genesis: genesis::Trust {
-                    artifact: pins[0],
-                    proof: pins[1],
-                    policy: pins[2],
-                },
-                descriptor: pins[3],
-            };
-            let reopened = PagedLedger::open_nam(
-                &self.root.join("pages"),
-                &std::fs::read(self.root.join("descriptor.json")).unwrap(),
-                &std::fs::read(self.root.join("genesis.bin")).unwrap(),
-                &trust,
-                Arc::new(Artifacts::derive().unwrap()),
-                &self.pages.descriptor(),
-            )
-            .unwrap();
+        if self.root.join("pins.json").is_file() {
+            let reopened = self.reopen_pages(&self.pages.descriptor());
             assert_eq!(reopened.state_hash(), self.ledger.state_hash());
             assert_eq!(
                 reopened.staking().unwrap().encode().unwrap(),
@@ -839,13 +890,15 @@ pub(super) fn stage_child() -> bool {
     let writer = DurableWriter::open_nam_with_limits(config(&root, 0), ledger, limits()).unwrap();
     let ledger = writer.snapshot().unwrap();
     let h = ledger.height() + 1;
+    let (seconds, nanos): (u64, u32) =
+        serde_json::from_slice(&std::fs::read(root.join("stage-time.json")).unwrap()).unwrap();
     let mut engine = [91; 32];
     engine[..8].copy_from_slice(&h.to_le_bytes());
     let ctx = BlockContext {
         height: h,
         time: Some(ConsensusTime {
-            seconds: h as i64,
-            nanos: 37,
+            seconds: seconds as i64,
+            nanos,
         }),
         engine_hash: Some(engine),
     };

@@ -11,7 +11,7 @@ const ADOPT: &[u8] = b"dpos-adopt/";
 pub(crate) const MAX_PLANS: usize = 32;
 pub(crate) const MAX_RESERVE_CAPTURES: usize = 3;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PathData {
     position: u32,
@@ -25,7 +25,7 @@ pub(crate) struct ClaimData {
     pub claim: String,
     pub plan: Id,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlanData {
     pub schema: String,
@@ -345,21 +345,26 @@ impl WalletStore {
     pub(crate) fn dpos_reserve(&mut self, plan: &PlanData) -> Result<()> {
         self.ensure_committed()?;
         self.check_native_writable()?;
-        if self.optional::<PlanData>(&key(PLAN, &plan.id))?.is_some() {
-            return Err(WalletError::RecoveryGuarded);
+        if let Some(retained) = self.optional::<PlanData>(&key(PLAN, &plan.id))? {
+            return if retained == *plan {
+                Ok(())
+            } else {
+                Err(WalletError::RecoveryGuarded)
+            };
         }
         let plans = self.dpos_plans()?;
         let statement = plan.public()?;
         if plans.len() >= MAX_PLANS {
             return Err(WalletError::Limit);
         }
-        // Optional work must preserve BOTH delegation and commission-reserve
-        // realization slots. An uncertain capture may still produce a positive
-        // result; only its confirmed EMPTY record removes that obligation.
+        // Optional work preserves delegation realization AND settlement, in the
+        // same budget as commission Reserve realization. An uncertain capture
+        // may produce a positive result; only confirmed EMPTY removes that obligation.
         // A retained realization already occupies its promised plan slot, even
         // when its outcome is uncertain. Original locks remain unchanged.
         let mut exits = std::collections::BTreeSet::new();
-        let mut exit_realizations = std::collections::BTreeSet::new();
+        let mut exit_realizations = std::collections::BTreeMap::new();
+        let mut settlements = std::collections::BTreeSet::new();
         let mut reserve_realizations = std::collections::BTreeSet::new();
         let mut captures = Vec::new();
         for p in plans.iter().chain(std::iter::once(plan)) {
@@ -369,11 +374,37 @@ impl WalletStore {
                     captures.push((p.id, s));
                 }
                 cec_nam::dpos::Action::RequestExit => {
-                    exits.insert(s.nullifiers.first().ok_or(WalletError::Artifact)?.bytes());
+                    exits.insert((
+                        s.binding,
+                        s.profile,
+                        s.nam_context,
+                        p.outputs.last().ok_or(WalletError::Artifact)?.clone(),
+                    ));
                 }
                 cec_nam::dpos::Action::RealizeExit => {
-                    exit_realizations
-                        .insert(s.inputs.first().ok_or(WalletError::Artifact)?.reservation);
+                    let input = (
+                        s.binding,
+                        s.profile,
+                        s.nam_context,
+                        p.inputs.first().ok_or(WalletError::Artifact)?.clone(),
+                    );
+                    let output = (
+                        s.binding,
+                        s.profile,
+                        s.nam_context,
+                        p.outputs.first().ok_or(WalletError::Artifact)?.clone(),
+                    );
+                    if exit_realizations.insert(input, output).is_some() {
+                        return Err(WalletError::Artifact);
+                    }
+                }
+                cec_nam::dpos::Action::Settle => {
+                    settlements.insert((
+                        s.binding,
+                        s.profile,
+                        s.nam_context,
+                        p.inputs.first().ok_or(WalletError::Artifact)?.clone(),
+                    ));
                 }
                 cec_nam::dpos::Action::RealizeReserve => {
                     reserve_realizations.insert(s.entitlement);
@@ -385,7 +416,15 @@ impl WalletStore {
         if adding_capture && captures.len() > MAX_RESERVE_CAPTURES {
             return Err(WalletError::Limit);
         }
-        let mut future = exits.difference(&exit_realizations).count();
+        // Exact private lineage, rather than a caller-supplied reservation tag,
+        // discharges each promise. Realization itself leaves Settle outstanding.
+        let mut future = 0;
+        for exit in exits {
+            future += match exit_realizations.get(&exit) {
+                None => 2,
+                Some(realized) => usize::from(!settlements.contains(realized)),
+            };
+        }
         let results = self.dpos_results()?;
         for (id, s) in captures {
             if id == plan.id {

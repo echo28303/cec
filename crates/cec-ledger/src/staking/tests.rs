@@ -396,6 +396,10 @@ fn native_funded_order_immutable_result_repeat_and_codec() {
         block(&mut s, h, 4_000_000);
     }
     assert!(s.result(id) == Some(&result));
+    // COMPONENT DATA: this scheduler-only seam marks the separate realization;
+    // the joined wallet/writer test proves that operation with its real proof.
+    assert!(s.closure_metadata(&result.metadata).is_err());
+    s.requests.get_mut(&id).unwrap().realized = true;
     let resolved = s.closure_metadata(&result.metadata).unwrap();
     let (carry, payout) = s.redeemed_metadata(&resolved).unwrap();
     assert_eq!(
@@ -660,6 +664,8 @@ fn authenticated_floor_epoch_origin_and_production_maturity() {
     assert_eq!(s.requests[&id].effective_height, Some(252));
     block(&mut s, 252, 4_000_000);
     let result = s.result(id).unwrap().clone();
+    // COMPONENT DATA: realization is exercised genuinely by the joined path.
+    s.requests.get_mut(&id).unwrap().realized = true;
     assert_eq!(
         result.metadata.maturity_seconds,
         252 + u128::from(UNBONDING_SECONDS)
@@ -693,6 +699,199 @@ fn authenticated_floor_epoch_origin_and_production_maturity() {
     assert!(s.closure_metadata(&result.metadata).is_err());
     s.finish_finalized(4_000_000, 0).unwrap();
     assert!(s.encode().is_ok());
+}
+
+#[test]
+fn s06_p2_closure_preserves_maturity_liability_and_historical_authority() {
+    // COMPONENT DATA: this focused scheduler/codec test uses a synthetic staged
+    // request and realization marker. Genuine ownership, proof, certificates and
+    // once-only writer application are exercised by the joined wallet test.
+    let f = fixture();
+    let mut config = f.state.config;
+    config.trust_seconds = TRUST_SECONDS;
+    config.evidence_seconds = EVIDENCE_SECONDS;
+    config.unbonding_seconds = UNBONDING_SECONDS;
+    let mut s = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    let id = staged(&mut s);
+    for h in 1..=241 {
+        block(&mut s, h, 4_000_000);
+    }
+    s.begin_finalized(242, 242, 37, [22; 32], [99; 32], &[])
+        .unwrap();
+    s.finish_finalized(4_000_000, 0).unwrap();
+    let result = s.result(id).unwrap().clone();
+    assert_eq!(result.effective_nanos, 37);
+    assert_eq!(result.metadata.maturity_seconds, 605043);
+    assert_eq!(result.liability_deadline, 518642);
+    s.requests.get_mut(&id).unwrap().realized = true;
+
+    // A higher height with a frozen canonical clock does not mature the Exit.
+    s.begin_finalized(243, 242, 37, [23; 32], [99; 32], &[])
+        .unwrap();
+    assert!(s.closure_metadata(&result.metadata).is_err());
+    s.finish_finalized(4_000_000, 0).unwrap();
+    s.begin_finalized(
+        244,
+        result.liability_deadline,
+        999_999_999,
+        [24; 32],
+        [99; 32],
+        &[],
+    )
+    .unwrap();
+    assert!(s.closure_metadata(&result.metadata).is_err());
+    s.finish_finalized(4_000_000, 0).unwrap();
+    s.begin_finalized(245, 605042, 999_999_999, [25; 32], [99; 32], &[])
+        .unwrap();
+    assert!(s.closure_metadata(&result.metadata).is_err());
+    s.finish_finalized(4_000_000, 0).unwrap();
+    s.begin_finalized(246, 605043, 0, [26; 32], [99; 32], &[])
+        .unwrap();
+    let held = s.account(result.metadata.pool).unwrap().held;
+    let resolved = s.closure_metadata(&result.metadata).unwrap();
+    let mut expected = result.metadata.clone();
+    expected.class = Class::Resolved;
+    assert!(resolved == expected);
+    assert_eq!(s.account(result.metadata.pool).unwrap().held, held);
+    assert!(
+        s.historical_closure_metadata(&result.metadata, 246)
+            .is_err()
+    );
+    s.finish_finalized(4_000_000, 0).unwrap();
+    assert!(
+        s.historical_closure_metadata(&result.metadata, 246)
+            .unwrap()
+            == resolved
+    );
+    assert!(
+        s.historical_closure_metadata(&result.metadata, 245)
+            .is_err()
+    );
+    assert!(
+        s.historical_closure_metadata(&result.metadata, 247)
+            .is_err()
+    );
+    assert!(s.result(id) == Some(&result));
+
+    let mut unrealized = s.clone();
+    unrealized.requests.get_mut(&id).unwrap().realized = false;
+    assert!(unrealized.closure_metadata(&result.metadata).is_err());
+    for field in 0..3 {
+        // Malformed state/metadata counterexamples, not valid penalty states.
+        // Even an exact stored match must not silently erase nonzero accounting.
+        let mut unsupported = s.clone();
+        let metadata = &mut unsupported
+            .requests
+            .get_mut(&id)
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap()
+            .metadata;
+        let exposure = &mut metadata.exposures[0];
+        match field {
+            0 => exposure.accounted = Units::new(1).unwrap(),
+            1 => exposure.paid = Units::new(1).unwrap(),
+            _ => exposure.debt = Units::new(1).unwrap(),
+        }
+        let metadata = metadata.clone();
+        assert!(unsupported.closure_metadata(&metadata).is_err());
+    }
+    let mut wrong = result.metadata.clone();
+    wrong.maturity_seconds -= 1;
+    assert!(s.closure_metadata(&wrong).is_err());
+    let mut wrong = result.metadata.clone();
+    wrong.units = wrong.units.checked_add(Units::new(1).unwrap()).unwrap();
+    assert!(s.closure_metadata(&wrong).is_err());
+    let mut wrong = result.metadata.clone();
+    wrong.effective_height -= 1;
+    assert!(s.closure_metadata(&wrong).is_err());
+    let mut wrong = result.metadata.clone();
+    wrong.exposures[0].basis = wrong.exposures[0]
+        .basis
+        .checked_add(Units::new(1).unwrap())
+        .unwrap();
+    assert!(s.closure_metadata(&wrong).is_err());
+
+    let bytes = s.encode().unwrap();
+    assert!(
+        s.begin_finalized(248, 605044, 0, [28; 32], [99; 32], &[])
+            .is_err()
+    );
+    assert!(
+        s.begin_finalized(247, 605042, 999_999_999, [27; 32], [99; 32], &[])
+            .is_err()
+    );
+    assert!(
+        s.begin_finalized(247, 605044, 0, [27; 32], [0; 32], &[])
+            .is_err()
+    );
+    assert_eq!(s.encode().unwrap(), bytes);
+    let mut missing = s.clone();
+    missing.blocks.remove(&100);
+    assert!(missing.encode().is_err());
+
+    // Isolated reducer forks are DATA, with no real signer's journal forked.
+    // Known, unknown, unrelated and unclassified observations all block this case.
+    for (index, (validator, kind)) in [
+        (Some(s.account(result.metadata.pool).unwrap().consensus), 1),
+        (Some([198; 32]), 1),
+        (None, 1),
+        (None, 999),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let evidence = ObservedEvidence {
+            identity: [100 + index as u8; 32],
+            validator,
+            offense_height: 242,
+            offense_seconds: 242,
+            offense_nanos: 37,
+            finalized_height: 247,
+            finalized_seconds: 605044,
+            finalized_nanos: 0,
+            kind,
+        };
+        let mut observed = s.clone();
+        observed
+            .begin_finalized(247, 605044, 0, [27; 32], [99; 32], &[evidence])
+            .unwrap();
+        // Evidence is already effective in its containing block, before closure.
+        assert_eq!(observed.evidence_status(), EvidenceStatus::Unresolved);
+        assert!(observed.closure_metadata(&result.metadata).is_err());
+        observed.finish_finalized(4_000_000, 0).unwrap();
+        assert!(
+            observed
+                .historical_closure_metadata(&result.metadata, 247)
+                .is_err()
+        );
+        assert!(
+            observed
+                .historical_closure_metadata(&result.metadata, 246)
+                .unwrap()
+                == resolved
+        );
+        let archived = State::decode(
+            &f.state.genesis,
+            &f.trust,
+            config,
+            &observed.encode().unwrap(),
+        )
+        .unwrap();
+        assert!(archived.closure_metadata(&result.metadata).is_err());
+        assert!(
+            archived
+                .historical_closure_metadata(&result.metadata, 246)
+                .unwrap()
+                == resolved
+        );
+        assert_eq!(archived.observed_evidence().len(), 1);
+        assert!(archived.result(id) == Some(&result));
+    }
+    println!(
+        "S06-P2 scheduler/codec PASS: COMPONENT DATA; original 5/6/7-day clocks, exact ceiling, frozen time, realized-result/zero-liability checks, every observation blocks current closure, later evidence preserves historical inclusion audit"
+    );
 }
 
 fn initialized_ledger() -> (crate::Ledger, Vec<u8>, crate::InitializationTrust) {
@@ -1823,6 +2022,21 @@ fn s06_p1_genuine_partial_request_reserves_completion_and_refuses_overflow() {
     );
     let reserved = request.output_claims().last().unwrap();
     assert_eq!(reserved.metadata.reserved_slots(), 4);
+    // Both subsequent zero-payout appends are already prepaid: changing the
+    // representation consumes one append and releases exactly one terminal slot.
+    // These are metadata-only capacity DATA, not accepted settlement outputs.
+    let mut exit_budget = reserved.metadata.clone();
+    exit_budget.class = Class::Exit;
+    let mut resolved_budget = exit_budget.clone();
+    resolved_budget.class = Class::Resolved;
+    assert_eq!(
+        reserved.metadata.reserved_slots(),
+        1 + exit_budget.reserved_slots()
+    );
+    assert_eq!(
+        exit_budget.reserved_slots(),
+        1 + resolved_budget.reserved_slots()
+    );
     assert_eq!(
         reserved.metadata.exposures,
         input

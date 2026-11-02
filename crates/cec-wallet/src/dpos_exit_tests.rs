@@ -59,7 +59,32 @@ impl pndr_recovery::DposRecoveryView for ArchivedView<'_> {
         self.core.payment(index)
     }
 }
-fn archived_audit(store: &mut WalletStore, core: &mut Core) -> serde_json::Value {
+impl pndr_recovery::DposRecoveryView for cec_ledger::paged_state::PagedLedger {
+    fn note_tree(&mut self) -> Result<(Id, u64)> {
+        Ok((self.root(), self.tree_size()))
+    }
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+        Ok(cec_ledger::paged_state::PagedLedger::staking(self).cloned())
+    }
+    fn accepted_root(&mut self, root: &Id) -> Result<bool> {
+        cec_ledger::state_view::StateView::accepted_root(self, root)
+            .map_err(|_| WalletError::History)
+    }
+    fn applied(&mut self, tx: &Id) -> Result<Option<(u64, u32)>> {
+        cec_ledger::state_view::StateView::applied(self, tx).map_err(|_| WalletError::History)
+    }
+    fn payment_count(&self) -> Result<u64> {
+        Ok(cec_ledger::state_view::StateView::summary(self).applied_count)
+    }
+    fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+        cec_ledger::paged_state::PagedLedger::payment(self, index).map_err(|_| WalletError::History)
+    }
+}
+fn archived_audit(
+    store: &mut WalletStore,
+    core: &mut Core,
+    completion: InventoryCompletion,
+) -> serde_json::Value {
     let objects = store
         .engine
         .joint_head()
@@ -93,15 +118,27 @@ fn archived_audit(store: &mut WalletStore, core: &mut Core) -> serde_json::Value
         core.ledger.staking().unwrap().encode().unwrap()
     );
     let genesis = core.initial.clone();
-    let mut view = ArchivedView { core, state };
+    let mut view = core.reopen_pages(&descriptor);
+    assert_eq!(
+        view.staking().unwrap().encode().unwrap(),
+        state.encode().unwrap()
+    );
     serde_json::to_value(
-        audit_commission_inventory(store, &mut view, &genesis, InventoryCompletion::Complete)
-            .unwrap(),
+        audit_commission_inventory(store, &mut view, &genesis, completion).unwrap(),
     )
     .unwrap()
 }
 fn import(root: &Path, label: &str, store: &mut WalletStore, core: &mut Core) -> WalletStore {
-    let expected = audit(store, core, InventoryCompletion::Complete);
+    import_mode(root, label, store, core, InventoryCompletion::Complete)
+}
+fn import_mode(
+    root: &Path,
+    label: &str,
+    store: &mut WalletStore,
+    core: &mut Core,
+    completion: InventoryCompletion,
+) -> WalletStore {
+    let expected = audit(store, core, completion);
     let archive = root.join(format!("{label}.archive"));
     let selection = store
         .engine
@@ -113,7 +150,7 @@ fn import(root: &Path, label: &str, store: &mut WalletStore, core: &mut Core) ->
             .unwrap(),
     );
     assert!(recovered.check_native_writable().is_err());
-    assert_eq!(archived_audit(&mut recovered, core), expected);
+    assert_eq!(archived_audit(&mut recovered, core, completion), expected);
     assert_eq!(
         serde_json::to_value(recovered.dpos_plans().unwrap()).unwrap(),
         serde_json::to_value(store.dpos_plans().unwrap()).unwrap()
@@ -137,7 +174,7 @@ fn import(root: &Path, label: &str, store: &mut WalletStore, core: &mut Core) ->
         .unwrap(),
     );
     assert!(recovered.check_native_writable().is_err());
-    assert_eq!(archived_audit(&mut recovered, core), expected);
+    assert_eq!(archived_audit(&mut recovered, core, completion), expected);
     recovered
 }
 fn altered_witness(
@@ -252,6 +289,10 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     exit.maturity_seconds = 604801;
     let realized = continuing(reserved, vec![exit], Action::RealizeExit);
     let exit_plan = PlanData::from_witness(&realized, native_root.bytes()).unwrap();
+    let mut resolved = realized.output_claims()[0].metadata.clone();
+    resolved.class = dpos::Class::Resolved;
+    let settlement = continuing(&realized.output_claims()[0], vec![resolved], Action::Settle);
+    let settle_plan = PlanData::from_witness(&settlement, native_root.bytes()).unwrap();
     let capture = Witness::reserve_capture(
         binding,
         checkpoint,
@@ -266,13 +307,13 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     .unwrap();
     let capture_plan = PlanData::from_witness(&capture, native_root.bytes()).unwrap();
     store.dpos_reserve(&capture_plan).unwrap();
-    for i in 0..dpos_owner_store::MAX_PLANS - 5 {
+    for i in 0..dpos_owner_store::MAX_PLANS - 6 {
         let mut source = [11; 32];
         source[..8].copy_from_slice(&(i as u64).to_le_bytes());
         let plan = PlanData::from_witness(&adoption(source), native_root.bytes()).unwrap();
         store.dpos_reserve(&plan).unwrap();
     }
-    assert_eq!(store.dpos_plans().unwrap().len(), 29);
+    assert_eq!(store.dpos_plans().unwrap().len(), 28);
     let optional = PlanData::from_witness(&adoption([12; 32]), native_root.bytes()).unwrap();
     let result = cec_ledger::staking::ReserveResult {
         identity: [13; 32],
@@ -360,6 +401,38 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     assert_eq!(positive.generation(), generation);
     positive.dpos_reserve(&reserve_plan).unwrap();
     positive.dpos_reserve(&exit_plan).unwrap();
+    assert_eq!(positive.dpos_plans().unwrap().len(), 31);
+    assert!(matches!(
+        positive.dpos_reserve(&optional),
+        Err(WalletError::Limit)
+    ));
+    // Same result metadata with alternate private claim randomness cannot
+    // discharge the retained realization's exact Settle promise.
+    let other_realization = continuing(
+        reserved,
+        vec![realized.output_claims()[0].metadata.clone()],
+        Action::RealizeExit,
+    );
+    let other_settlement = continuing(
+        &other_realization.output_claims()[0],
+        vec![settlement.output_claims()[0].metadata.clone()],
+        Action::Settle,
+    );
+    let other_settlement = PlanData::from_witness(&other_settlement, native_root.bytes()).unwrap();
+    assert!(matches!(
+        positive.dpos_reserve(&other_settlement),
+        Err(WalletError::Limit)
+    ));
+    positive.dpos_reserve(&settle_plan).unwrap();
+    let generation = positive.generation();
+    positive.dpos_reserve(&settle_plan).unwrap();
+    assert_eq!(positive.generation(), generation);
+    let mut changed_retry = settle_plan.clone();
+    changed_retry.outputs.clear();
+    assert!(matches!(
+        positive.dpos_reserve(&changed_retry),
+        Err(WalletError::RecoveryGuarded)
+    ));
     assert_eq!(
         positive.dpos_plans().unwrap().len(),
         dpos_owner_store::MAX_PLANS
@@ -374,6 +447,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     completed_empty.dpos_reserve(&optional).unwrap();
     completed_empty.dpos_reserve(&request_plan).unwrap();
     completed_empty.dpos_reserve(&exit_plan).unwrap();
+    completed_empty.dpos_reserve(&settle_plan).unwrap();
     assert_eq!(
         completed_empty.dpos_plans().unwrap().len(),
         dpos_owner_store::MAX_PLANS
@@ -399,11 +473,27 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
 #[test]
 #[ignore = "S06-P1 genuine partial delegation, seven-day result, encrypted archives and guarded Stage child"]
 fn genuine_partial_delegation_exit_archive_and_replay() {
+    delegation_lifecycle(false)
+}
+
+#[test]
+#[ignore = "S06-P2 genuine mature Settle, component time/evidence, encrypted closure and guarded writer"]
+fn genuine_mature_delegation_settlement_archive_and_replay() {
+    delegation_lifecycle(true)
+}
+
+#[path = "dpos_settle_tests.rs"]
+mod settlement_tests;
+
+fn delegation_lifecycle(with_settlement: bool) {
     if fixture::stage_child() {
         return;
     }
     let root = crate::tests::scratch();
-    eprintln!("S06_P1_COMPONENT_SCRATCH {}", root.display());
+    eprintln!(
+        "S06_COMPONENT_SCRATCH settlement={with_settlement} {}",
+        root.display()
+    );
     let mut seed = [0; 32];
     let mut operator_seed = [0; 32];
     rand_core::OsRng.fill_bytes(&mut seed);
@@ -748,9 +838,9 @@ fn genuine_partial_delegation_exit_archive_and_replay() {
     let plan = PlanData::from_witness(&realization, core.ledger.root()).unwrap();
     // Synthetic occupancy DATA only: aliases are not an admissible archive.
     // The next exact plan/opening remains genuine. Optional work cannot take
-    // the final slot promised to this already-confirmed request's realization.
+    // the two slots promised to this request's realization and settlement.
     let mut occupied = Vec::new();
-    for i in 0..dpos_owner_store::MAX_PLANS - store.dpos_plans().unwrap().len() - 1 {
+    for i in 0..dpos_owner_store::MAX_PLANS - store.dpos_plans().unwrap().len() - 2 {
         let mut alias = [97; 32];
         alias[..8].copy_from_slice(&(i as u64).to_le_bytes());
         occupied.push((
@@ -971,19 +1061,24 @@ fn genuine_partial_delegation_exit_archive_and_replay() {
     assert_eq!(core.ledger.fees(), 0);
     assert_eq!(core.ledger.staking().unwrap().funded_fee_atoms(), 0);
     assert_eq!(core.ledger.tree_size(), core.initial.tree_size());
+    if with_settlement {
+        settlement_tests::run(
+            &root, &mut core, &mut store, secret, operator, &active, &exit, &result,
+        );
+    }
     core.conservation();
     core.replay_and_reopen();
     core.contradictory_stage_refuses();
     core.replay_and_reopen();
     assert!(core.writers[0].status().unwrap().signing_halted);
     eprintln!(
-        "S06_P1_PUBLIC_RESULT {}",
+        "S06_DELEGATION_RESULT {}",
         serde_json::json!({
             "request_height":239,"snapshot_height":240,"last_old_reward_height":241,"effective_height":242,"realization_height":245,
             "original_units":original_units.get(),"requested_units":requested.get(),"remaining_units":active.metadata.units.get(),
             "effective_quote_backing":result.quote_backing.get(),"effective_quote_supply":result.quote_supply.get(),"emitted_power":emitted_power,"post_h1_exit_floor":post_h1_exit_floor,"exit_asset_quanta":x,"exit_subquantum_native_carry":x%dpos::Q,
             "effective_seconds":result.effective_seconds,"effective_nanos":result.effective_nanos,"maturity_seconds":result.metadata.maturity_seconds.to_string(),"liability_deadline":result.liability_deadline,
-            "active_value_before_E":active_value(active.metadata.units,before_e).to_string(),"active_value_after_E":active_value(active.metadata.units,after_e).to_string(),"active_value_before_R":active_value(active.metadata.units,before_realize).to_string(),"active_value_after_R":active_value(active.metadata.units,after_realize).to_string(),"held_before_realization":held.get(),"held_after_realization":after_realize.held_reserve.get(),"private_history_rows":4,"current_leaves":2,
+            "active_value_before_E":active_value(active.metadata.units,before_e).to_string(),"active_value_after_E":active_value(active.metadata.units,after_e).to_string(),"active_value_before_R":active_value(active.metadata.units,before_realize).to_string(),"active_value_after_R":active_value(active.metadata.units,after_realize).to_string(),"held_before_realization":held.get(),"held_after_realization":after_realize.held_reserve.get(),"private_history_rows":store.dpos_claims().unwrap().len(),"current_leaves":2,"includes_settlement":with_settlement,"final_height":core.ledger.height(),
             "genuine_claim_proofs":core.proof_count,"accounting":core.public_accounting(),"stage_child_exit":73,"writer_reopens":4,"replay":true,
         })
     );

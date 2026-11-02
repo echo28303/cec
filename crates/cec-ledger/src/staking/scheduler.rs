@@ -531,34 +531,62 @@ impl State {
         Ok(effects)
     }
     pub fn closure_metadata(&self, input: &Metadata) -> Result<Metadata> {
+        self.closure_metadata_at(
+            input,
+            self.height,
+            self.seconds,
+            self.evidence_status() == EvidenceStatus::Complete,
+        )
+    }
+    /// Audit an already included settlement against its retained canonical block.
+    /// This does not grant current settlement or future redemption authority.
+    /// The caller separately establishes the claim's actual inclusion and lineage.
+    pub fn historical_closure_metadata(&self, input: &Metadata, height: u64) -> Result<Metadata> {
+        if self.in_progress.is_some() && height == self.height {
+            return Err(Reject::Context);
+        }
+        let block = self.blocks.get(&height).ok_or(Reject::Context)?;
+        self.closure_metadata_at(
+            input,
+            height,
+            block.seconds,
+            !self.evidence.iter().any(|e| e.finalized_height <= height),
+        )
+    }
+    fn closure_metadata_at(
+        &self,
+        input: &Metadata,
+        height: u64,
+        seconds: u64,
+        no_observed_evidence: bool,
+    ) -> Result<Metadata> {
         if input.class != Class::Exit
             || !self.pools.contains_key(&input.pool)
             || input.role != Role::Delegation
         {
             return Err(Reject::Authorization);
         }
+        // The maintained no-penalty case must already have zero liabilities.
+        // In particular, settlement never clears unsupported nonzero debt.
+        self.check_cohort(input)?;
         let result = self
             .requests
             .values()
+            .filter(|r| r.realized)
             .filter_map(|r| r.result.as_ref())
             .find(|r| r.metadata == *input)
             .ok_or(Reject::Context)?;
         // Every block from initialized height to the present was ingested contiguously.
         // All liable offenses ended before E; the E-based deadline is conservative.
-        if self.height < result.effective_height
-            || u128::from(self.seconds) < input.maturity_seconds
-            || self.seconds <= result.liability_deadline
-            || self.evidence_status() != EvidenceStatus::Complete
+        if height < result.effective_height
+            || u128::from(seconds) < input.maturity_seconds
+            || seconds <= result.liability_deadline
+            || !no_observed_evidence
         {
             return Err(Reject::Authorization);
         }
         let mut output = input.clone();
         output.class = Class::Resolved;
-        for e in &mut output.exposures {
-            e.accounted = Units::ZERO;
-            e.paid = Units::ZERO;
-            e.debt = Units::ZERO;
-        }
         output.encode()?;
         Ok(output)
     }

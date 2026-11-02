@@ -930,6 +930,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                         cec_nam::dpos::Action::Adopt
                                             | cec_nam::dpos::Action::RequestExit
                                             | cec_nam::dpos::Action::RealizeExit
+                                            | cec_nam::dpos::Action::Settle
                                     )))
                         {
                             // Descriptor admission and the staking profile both

@@ -97,6 +97,14 @@ fn delegation(s: &Statement) -> bool {
                     && s.outputs.len() == 1
                     && s.outputs[0].1.class == Class::Exit
             }
+            Action::Settle => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].role == Role::Delegation
+                    && s.inputs[0].class == Class::Exit
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::Resolved
+            }
             _ => false,
         }
 }
@@ -171,6 +179,25 @@ fn request_outputs(s: &Statement) -> Result<()> {
     last.class = Class::Reserved;
     last.reservation = s.nullifiers[0].bytes();
     if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+/// Retention owns the immutable proposed representation, not current readiness.
+/// A prepared Settle remains locked and archivable if new evidence later blocks
+/// inclusion. Accepted history separately checks the inclusion-time authority.
+fn settlement_output(s: &Statement) -> Result<()> {
+    let input = &s.inputs[0];
+    if input
+        .exposures
+        .iter()
+        .any(|e| e.accounted != Units::ZERO || e.paid != Units::ZERO || e.debt != Units::ZERO)
+    {
+        return Err(WalletError::History);
+    }
+    let mut expected = input.clone();
+    expected.class = Class::Resolved;
+    if s.outputs[0].1 != expected {
         return Err(WalletError::History);
     }
     Ok(())
@@ -264,6 +291,16 @@ fn included(s: &Statement, state: &State, pool: Id, height: u64) -> Result<()> {
                 return Err(WalletError::History);
             }
         }
+        Action::Settle => {
+            settlement_output(s)?;
+            if state
+                .historical_closure_metadata(&s.inputs[0], height)
+                .map_err(|_| WalletError::History)?
+                != s.outputs[0].1
+            {
+                return Err(WalletError::History);
+            }
+        }
         _ => return Err(WalletError::History),
     }
     if s.nullifiers.iter().any(|nf| !state.claim_spent(nf.bytes())) {
@@ -329,6 +366,7 @@ fn pending(s: &Statement, state: &State, pool: Id) -> Result<()> {
                 return Err(WalletError::History);
             }
         }
+        Action::Settle => settlement_output(s)?,
         _ => return Err(WalletError::History),
     }
     if (s.action.owner_association() && state.source_consumed(s.entitlement))
@@ -365,6 +403,7 @@ fn opening_summary(
         "claim":hex::encode(cm.bytes()),"opening_sha256":hex::encode(Sha256::digest(opening.encode().map_err(|_| WalletError::Artifact)?)),
         "owner_nullifier_sha256":hex::encode(Sha256::digest(nf.bytes())),"owner":hex::encode(opening.owner().bytes()),
         "pool":hex::encode(metadata.pool),"units":metadata.units.get(),"class":metadata.class as u8,
+        "role":metadata.role as u8,"maturity_seconds":metadata.maturity_seconds,
         "dimension":if matches!(metadata.class, Class::Active | Class::Reserved) {"SHARE_UNITS"} else {"ASSET_QUANTA"},
         "origin_height":metadata.effective_height,"source":hex::encode(source),"origin":hex::encode(opening.origin()),
         "metadata_sha256":hex::encode(Sha256::digest(metadata.encode().map_err(|_| WalletError::Artifact)?)),
@@ -475,7 +514,7 @@ pub(crate) fn audit_commission_inventory(
     }
     // A realization represents an existing effective request. It contributes no
     // additional held assets and must preserve that request's exact Reserved input.
-    for (s, _) in public.values() {
+    for (s, at) in public.values() {
         if s.action == Action::RealizeExit
             && public_requests
                 .get(&s.inputs[0].reservation)
@@ -485,6 +524,17 @@ pub(crate) fn audit_commission_inventory(
                         .last()
                         .is_none_or(|(_, m)| *m != s.inputs[0])
                 })
+        {
+            return Err(WalletError::History);
+        }
+        // A currently realized result alone does not prove it was realized
+        // before this historical Settle. Read its actual public predecessor.
+        if s.action == Action::Settle
+            && !public.values().any(|(prior, prior_at)| {
+                prior.action == Action::RealizeExit
+                    && prior_at < at
+                    && prior.outputs[0].1 == s.inputs[0]
+            })
         {
             return Err(WalletError::History);
         }
@@ -658,6 +708,16 @@ pub(crate) fn audit_commission_inventory(
                 }));
             }
             Action::RealizeExit => (),
+            Action::Settle => {
+                summary.results.push(serde_json::json!({
+                    "kind":"DELEGATION_SETTLEMENT", "transaction":hex::encode(c.id),
+                    "pool":hex::encode(pool), "inclusion_height":at.0,
+                    "inclusion_index":at.1, "amount_asset_quanta":s.outputs[0].1.units.get(),
+                    "effective_height":s.outputs[0].1.effective_height,
+                    "maturity_seconds":s.outputs[0].1.maturity_seconds,
+                    "status":"RESOLVED_HELD"
+                }));
+            }
             _ => return Err(WalletError::History),
         }
         for (output, opening) in witness.output_claims().iter().enumerate() {
@@ -901,5 +961,40 @@ mod tests {
         assert!(Domain::MixedCore.allows(&delegation));
         assert!(!Domain::Shares.allows(&delegation));
         assert!(!Domain::Reserve.allows(&delegation));
+
+        // Shape and immutable-output DATA only; actual owner/proof/economic
+        // acceptance is exercised through the common joined lifecycle.
+        let mut exit = delegation.outputs[0].1.clone();
+        exit.class = Class::Exit;
+        exit.maturity_seconds = 604801;
+        exit.exposures = vec![cec_nam::dpos::Exposure::new([8; 32], exit.units)];
+        let mut resolved = exit.clone();
+        resolved.class = Class::Resolved;
+        let mut settle = delegation.clone();
+        settle.action = Action::Settle;
+        settle.inputs = vec![exit];
+        settle.nullifiers = vec![secret];
+        settle.outputs = vec![(secret, resolved)];
+        assert!(Domain::MixedCore.allows(&settle));
+        assert!(!Domain::Shares.allows(&settle));
+        assert!(!Domain::Reserve.allows(&settle));
+        settlement_output(&settle).unwrap();
+        let mut changed = settle.clone();
+        changed.outputs[0].1.maturity_seconds += 1;
+        assert!(settlement_output(&changed).is_err());
+        for field in 0..3 {
+            let mut liability = settle.clone();
+            let exposure = &mut liability.inputs[0].exposures[0];
+            match field {
+                0 => exposure.accounted = Units::new(1).unwrap(),
+                1 => exposure.paid = Units::new(1).unwrap(),
+                _ => exposure.debt = Units::new(1).unwrap(),
+            }
+            liability.outputs[0].1.exposures = liability.inputs[0].exposures.clone();
+            assert!(settlement_output(&liability).is_err());
+        }
+        settle.inputs[0].role = Role::SelfBond;
+        settle.outputs[0].1.role = Role::SelfBond;
+        assert!(!Domain::MixedCore.allows(&settle));
     }
 }
