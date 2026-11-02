@@ -894,6 +894,130 @@ fn s06_p2_closure_preserves_maturity_liability_and_historical_authority() {
     );
 }
 
+#[test]
+fn s06_p3_redemption_rechecks_exact_result_and_preserves_historical_audit() {
+    // COMPONENT DATA: staged request/realization only. Accepted Settle membership,
+    // genuine Redeem proof, payout append and debit are joined in the wallet test.
+    let f = fixture();
+    let mut state = f.state.clone();
+    let id = staged(&mut state);
+    for height in 1..=250 {
+        block(&mut state, height, 4_000_000);
+    }
+    state.requests.get_mut(&id).unwrap().realized = true;
+    let exit = state.result(id).unwrap().metadata.clone();
+    let resolved = state.closure_metadata(&exit).unwrap();
+    let expected = state.redeemed_metadata(&resolved).unwrap();
+    assert_eq!(expected.0.class, Class::Mature);
+    assert!(expected.0.role == Role::Delegation);
+    assert_eq!(expected.0.pool, resolved.pool);
+    assert_eq!(
+        Units::from_atoms(expected.1)
+            .unwrap()
+            .checked_add(expected.0.units)
+            .unwrap(),
+        resolved.units
+    );
+    assert!(expected.0.units.get() < Q);
+    assert!(state.historical_redeemed_metadata(&resolved, 250).unwrap() == expected);
+    assert!(state.historical_redeemed_metadata(&resolved, 248).is_err());
+    assert!(state.historical_redeemed_metadata(&resolved, 251).is_err());
+    for field in 0..7 {
+        let mut changed = resolved.clone();
+        match field {
+            0 => changed.units = changed.units.checked_add(Units::new(1).unwrap()).unwrap(),
+            1 => changed.maturity_seconds -= 1,
+            2 => changed.effective_height -= 1,
+            3 => changed.exposures[0].basis = Units::new(1).unwrap(),
+            4 => changed.reservation = [75; 32],
+            5 => changed.role = Role::SelfBond,
+            _ => changed.pool = [76; 32],
+        }
+        assert!(state.redeemed_metadata(&changed).is_err());
+        assert!(state.historical_redeemed_metadata(&changed, 250).is_err());
+    }
+    for field in 0..3 {
+        // Even a matching retained result cannot clear unsupported liabilities.
+        let mut unsupported = state.clone();
+        let metadata = &mut unsupported
+            .requests
+            .get_mut(&id)
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap()
+            .metadata;
+        match field {
+            0 => metadata.exposures[0].accounted = Units::new(1).unwrap(),
+            1 => metadata.exposures[0].paid = Units::new(1).unwrap(),
+            _ => metadata.exposures[0].debt = Units::new(1).unwrap(),
+        }
+        let mut matching = metadata.clone();
+        matching.class = Class::Resolved;
+        assert!(unsupported.redeemed_metadata(&matching).is_err());
+        assert!(
+            unsupported
+                .historical_redeemed_metadata(&matching, 250)
+                .is_err()
+        );
+    }
+    let mut missing = state.clone();
+    missing.requests.clear();
+    assert!(missing.redeemed_metadata(&resolved).is_err());
+    let mut unrealized = state.clone();
+    unrealized.requests.get_mut(&id).unwrap().realized = false;
+    assert!(unrealized.redeemed_metadata(&resolved).is_err());
+    let mut wrong_cohort = resolved.clone();
+    wrong_cohort.exposures[0].history = [77; 32];
+    assert!(state.redeemed_metadata(&wrong_cohort).is_err());
+
+    let observation = ObservedEvidence {
+        identity: [91; 32],
+        validator: None,
+        offense_height: 240,
+        offense_seconds: 240,
+        offense_nanos: 0,
+        finalized_height: 251,
+        finalized_seconds: 251,
+        finalized_nanos: 0,
+        kind: 99,
+    };
+    state
+        .begin_finalized(251, 251, 0, [24; 32], [99; 32], &[observation])
+        .unwrap();
+    assert!(state.redeemed_metadata(&resolved).is_err());
+    assert!(state.historical_redeemed_metadata(&resolved, 251).is_err());
+    state.finish_finalized(4_000_000, 0).unwrap();
+    assert!(state.historical_redeemed_metadata(&resolved, 251).is_err());
+    assert!(state.historical_redeemed_metadata(&resolved, 250).unwrap() == expected);
+    let archived = State::decode(
+        &f.state.genesis,
+        &f.trust,
+        state.config(),
+        &state.encode().unwrap(),
+    )
+    .unwrap();
+    assert!(archived.redeemed_metadata(&resolved).is_err());
+    assert!(
+        archived
+            .historical_redeemed_metadata(&resolved, 250)
+            .unwrap()
+            == expected
+    );
+
+    // Symbolic divmod/codec boundaries, not invented accepted balances or notes.
+    for quanta in [0, 1, Q - 1, Q, Q + 1] {
+        let units = Units::new(quanta).unwrap();
+        let (atoms, carry) = units.atoms_and_carry();
+        assert_eq!(atoms * Q + carry.get(), quanta);
+        assert!(carry.get() < Q);
+        assert_eq!(atoms > 0, quanta >= Q);
+        let mut metadata = expected.0.clone();
+        metadata.units = carry;
+        assert!(Metadata::decode(&metadata.encode().unwrap()).unwrap() == metadata);
+    }
+}
+
 fn initialized_ledger() -> (crate::Ledger, Vec<u8>, crate::InitializationTrust) {
     initialized_ledger_from(fixture())
 }

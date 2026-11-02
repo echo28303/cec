@@ -5595,7 +5595,7 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
                         (op.tx, op.sequence, op.bytes)
                     } else {
                         let receipt: ReceiptRecord = decode(&record)?;
-                        if receipt.candidate_scope[0] == receipt.candidate_scope[1] {
+                        if !valid_scope(&receipt.candidate_scope) {
                             return Err(WalletError::Artifact);
                         }
                         (receipt.tx, receipt.sequence, receipt.bytes)

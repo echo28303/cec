@@ -40,6 +40,7 @@ pub(super) struct Core {
     initial_backing: BTreeMap<[u8; 32], dpos::Units>,
     root: std::path::PathBuf,
     journal: Vec<(BlockContext, Vec<Vec<u8>>, NativeBlockInput)>,
+    pub state_hashes: BTreeMap<u64, [u8; 32]>,
 }
 
 pub(super) fn field(n: u64) -> FieldBytes {
@@ -387,6 +388,7 @@ impl Core {
             initial_backing,
             root: root.to_path_buf(),
             journal: vec![],
+            state_hashes: BTreeMap::new(),
         }
     }
     pub fn share(&self, pool: [u8; 32], secret: FieldBytes) -> Witness {
@@ -575,7 +577,9 @@ impl Core {
                 .unwrap();
             for preview in [&selected, &processed] {
                 assert!(!preview.native_authenticated());
-                assert!(preview.staking().unwrap().encode().is_err());
+                if matches!(candidate.unwrap().body.kind, Kind::DposClaim { .. }) {
+                    assert!(preview.staking().unwrap().encode().is_err());
+                }
                 assert!(self.ledger.clone().activate(preview).is_err());
             }
             assert!(
@@ -661,6 +665,12 @@ impl Core {
                 self.ledger.state_hash()
             );
         }
+        self.state_hashes.insert(h, self.ledger.state_hash());
+        std::fs::write(
+            self.root.join("component-state-hashes.json"),
+            serde_json::to_vec(&self.state_hashes).unwrap(),
+        )
+        .unwrap();
         self.journal.push((ctx, entries, native));
         self.conservation();
     }
@@ -708,6 +718,9 @@ impl Core {
         );
     }
     /// Reopen retained public index pages at the exact imported archive descriptor.
+    pub fn state_hashes_path(&self) -> std::path::PathBuf {
+        self.root.join("component-state-hashes.json")
+    }
     pub fn reopen_pages(
         &self,
         descriptor: &cec_ledger::paged_state::PagedStateDescriptor,
@@ -819,7 +832,6 @@ impl Core {
                 actual,
                 u128::from(self.initial_backing[&pool].get()) + d.funded_rewards
             );
-            assert_eq!(d.paid_native, 0);
             assets += actual;
         }
         assert_eq!(
@@ -830,11 +842,29 @@ impl Core {
                 .sum::<u128>()
                 + (s.funded_subsidy_atoms() + s.funded_fee_atoms()) * u128::from(dpos::Q)
         );
-        assert_eq!(self.ledger.root(), self.initial.root());
     }
 }
 
 impl crate::wallet_store::pndr_recovery::DposRecoveryView for Core {
+    fn commitment(&mut self, position: u64) -> crate::Result<[u8; 32]> {
+        self.ledger
+            .commitments()
+            .get(position as usize)
+            .copied()
+            .ok_or(crate::WalletError::History)
+    }
+    fn spend(&mut self, nf: &[u8; 32]) -> crate::Result<Option<[u8; 32]>> {
+        Ok(self.ledger.spends().get(nf).copied())
+    }
+    fn state_hash_at(&mut self, height: u64) -> crate::Result<[u8; 32]> {
+        if height == 0 {
+            return Ok(self.initial.state_hash());
+        }
+        self.state_hashes
+            .get(&height)
+            .copied()
+            .ok_or(crate::WalletError::History)
+    }
     fn note_tree(&mut self) -> crate::Result<([u8; 32], u64)> {
         Ok((self.ledger.root(), self.ledger.tree_size()))
     }

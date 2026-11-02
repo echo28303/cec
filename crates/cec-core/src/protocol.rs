@@ -324,6 +324,11 @@ impl LocalState {
     pub fn checkpoint_spends(&self) -> &OrdMap<Id, Id> {
         &self.checkpoint_spends
     }
+    /// Exact local Reserve intent; Publish/learned certificates do not create
+    /// a local native-leaf signing obligation.
+    pub fn has_reservation(&self, tx: &Id) -> bool {
+        self.reserved.contains(tx)
+    }
     pub fn reserve_count(&self) -> u64 {
         self.reserve_count
     }
@@ -500,7 +505,8 @@ impl LocalState {
     pub fn reserve(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
         self.reserve_inner(payment, false)
     }
-    /// Complete a previously prepaid, ledger-authenticated entitlement obligation.
+    /// Complete a previously prepaid, ledger-authenticated entitlement or exact
+    /// one-claim continuation obligation (at most one ordinary payout leaf).
     /// The durable caller must verify the genuine operation, current ownership,
     /// exact source and prepaid completion status before selecting this path.
     /// This bypasses only optional admission after the last handover; readiness,
@@ -603,7 +609,7 @@ impl LocalState {
     pub fn publish(&mut self, payment: &PaymentFacts, rc: &VerifiedCertificate) -> Result<Outcome> {
         self.publish_inner(payment, rc, false)
     }
-    /// Publish the exact prepaid entitlement completion authenticated by the
+    /// Publish the exact prepaid entitlement/claim completion authenticated by the
     /// durable caller, with the same verification contract as reserve_completion.
     pub fn publish_completion(
         &mut self,

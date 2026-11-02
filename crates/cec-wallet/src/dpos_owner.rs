@@ -287,6 +287,87 @@ pub(crate) fn continuation_witness(
     ))
 }
 
+/// Associate only the proof-derived payout with its actual accepted public note.
+/// Shared by owner confirmation and closed component checks; grants no replay,
+/// import, delivery, or live writer authority.
+pub(crate) fn confirmed_payout_note(
+    view: &mut impl crate::wallet_store::pndr_recovery::DposRecoveryView,
+    secret: FieldBytes,
+    network: Id,
+    genesis: Id,
+    witness: &Witness,
+    verified: &cec_nam::proof::VerifiedOperation,
+    inclusion: (u64, u32),
+) -> Result<Option<(NamNoteData, ImportAssociation)>> {
+    if verified
+        .dpos_claim()
+        .is_none_or(|c| c.statement() != &witness.statement)
+        || view.applied(&verified.identity())? != Some(inclusion)
+    {
+        return Err(WalletError::History);
+    }
+    let Some(opening) = witness.payout_opening() else {
+        return Ok(None);
+    };
+    let tx = verified.identity();
+    let mut found = None;
+    for index in 0..view.payment_count()? {
+        let row = view.payment(index)?;
+        if row.tx == tx {
+            if found.is_some() {
+                return Err(WalletError::History);
+            }
+            found = Some(row);
+        }
+    }
+    let row = found.ok_or(WalletError::History)?;
+    let cm = opening.commitment().map_err(|_| WalletError::Note)?.bytes();
+    let position = row.first_position;
+    if row.height != inclusion.0
+        || row.index != inclusion.1
+        || row.payment != verified.bytes()
+        || row.output_positions != vec![position]
+        || verified
+            .body()
+            .outputs
+            .iter()
+            .map(|c| c.bytes())
+            .collect::<Vec<_>>()
+            != vec![cm]
+        || opening.asset != note::NATIVE
+        || opening.amount != witness.statement.payout_atoms
+        || view.commitment(position)? != cm
+    {
+        return Err(WalletError::History);
+    }
+    let nf = opening
+        .nullifier(secret.field())
+        .map_err(|_| WalletError::Note)?
+        .bytes();
+    let note = NamNoteData {
+        origin: tx,
+        output_index: 0,
+        nullifier: nf,
+        commitment: cm,
+        opening: opening.encode().map_err(|_| WalletError::Note)?.to_vec(),
+        internal: true,
+        position,
+    };
+    let association = ImportAssociation {
+        network,
+        genesis,
+        profile: verified.body().context.proof,
+        tid: tx,
+        output_index: 0,
+        commitment: cm,
+        nullifier: nf,
+        position,
+        accepted_height: inclusion.0,
+        accepted_state: view.state_hash_at(inclusion.0)?,
+    };
+    Ok(Some((note, association)))
+}
+
 impl CurrentWallet {
     fn dpos_gate(&mut self) -> Result<()> {
         let descriptor = self.genesis.ledger().descriptor();
@@ -891,60 +972,22 @@ impl CurrentWallet {
         } else {
             None
         };
-        let note = if let Some(opening) = witness.payout_opening() {
-            let mut found = None;
-            for index in 0..self.view.payment_count() {
-                let row = self.view.payment(index).map_err(|_| WalletError::History)?;
-                if row.tx == retained.id {
-                    found = Some(row);
-                    break;
-                }
-            }
-            let row = found.ok_or(WalletError::History)?;
-            let position = row.first_position;
-            if row.height != inclusion.0
-                || row.index != inclusion.1
-                || row.payment != bytes
-                || self
-                    .view
-                    .commitment(position)
-                    .map_err(|_| WalletError::History)?
-                    != opening.commitment().map_err(|_| WalletError::Note)?.bytes()
-            {
-                return Err(WalletError::History);
-            }
-            let nf = opening
-                .nullifier(self.wallet.nam_secret()?.field())
-                .map_err(|_| WalletError::Note)?
-                .bytes();
-            let note = NamNoteData {
-                origin: retained.id,
-                output_index: 0,
-                nullifier: nf,
-                commitment: opening.commitment().map_err(|_| WalletError::Note)?.bytes(),
-                opening: opening.encode().map_err(|_| WalletError::Note)?.to_vec(),
-                internal: true,
-                position,
-            };
-            let association = ImportAssociation {
-                network: self.view.context().network,
-                genesis: self.view.genesis_hash(),
-                profile: self.view.context().profile,
-                tid: retained.id,
-                output_index: 0,
-                commitment: note.commitment,
-                nullifier: nf,
-                position,
-                accepted_height: inclusion.0,
-                accepted_state: self
-                    .view
-                    .state_hash_at(inclusion.0)
-                    .map_err(|_| WalletError::History)?,
-            };
-            Some((note, association))
-        } else {
-            None
-        };
+        let network = self.view.context().network;
+        let note = confirmed_payout_note(
+            &mut self.view,
+            self.wallet.nam_secret()?,
+            network,
+            self.wallet
+                .store
+                .metadata()?
+                .binding
+                .as_ref()
+                .ok_or(WalletError::Network)?
+                .genesis,
+            &witness,
+            &verified,
+            inclusion,
+        )?;
         self.wallet.store.dpos_confirm_rows(
             &plan,
             retained.id,

@@ -5,6 +5,7 @@ use cec_nam::{
     genesis_partition::Role,
     note::FieldBytes,
 };
+use pndr_recovery::DposRecoveryView;
 
 fn active_value(units: Units, d: cec_ledger::staking::Diagnostics) -> u128 {
     u128::from(units.get()) * u128::from(d.backing.get())
@@ -40,6 +41,16 @@ struct ArchivedView<'a> {
     state: cec_ledger::staking::State,
 }
 impl pndr_recovery::DposRecoveryView for ArchivedView<'_> {
+    fn commitment(&mut self, p: u64) -> Result<Id> {
+        self.core.commitment(p)
+    }
+    fn spend(&mut self, nf: &Id) -> Result<Option<Id>> {
+        self.core.spend(nf)
+    }
+    fn state_hash_at(&mut self, h: u64) -> Result<Id> {
+        self.core.state_hash_at(h)
+    }
+
     fn note_tree(&mut self) -> Result<(Id, u64)> {
         self.core.note_tree()
     }
@@ -59,7 +70,58 @@ impl pndr_recovery::DposRecoveryView for ArchivedView<'_> {
         self.core.payment(index)
     }
 }
+struct ReopenedView {
+    pages: cec_ledger::paged_state::PagedLedger,
+    hashes: std::collections::BTreeMap<u64, Id>,
+}
+impl pndr_recovery::DposRecoveryView for ReopenedView {
+    fn note_tree(&mut self) -> Result<(Id, u64)> {
+        Ok((self.pages.root(), self.pages.tree_size()))
+    }
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+        Ok(self.pages.staking().cloned())
+    }
+    fn accepted_root(&mut self, root: &Id) -> Result<bool> {
+        self.pages.accepted_root(root)
+    }
+    fn applied(&mut self, tx: &Id) -> Result<Option<(u64, u32)>> {
+        self.pages.applied(tx)
+    }
+    fn payment_count(&self) -> Result<u64> {
+        self.pages.payment_count()
+    }
+    fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+        pndr_recovery::DposRecoveryView::payment(&mut self.pages, index)
+    }
+    fn commitment(&mut self, position: u64) -> Result<Id> {
+        pndr_recovery::DposRecoveryView::commitment(&mut self.pages, position)
+    }
+    fn spend(&mut self, nf: &Id) -> Result<Option<Id>> {
+        pndr_recovery::DposRecoveryView::spend(&mut self.pages, nf)
+    }
+    fn state_hash_at(&mut self, height: u64) -> Result<Id> {
+        self.hashes
+            .get(&height)
+            .copied()
+            .ok_or(WalletError::History)
+    }
+}
 impl pndr_recovery::DposRecoveryView for cec_ledger::paged_state::PagedLedger {
+    fn commitment(&mut self, position: u64) -> Result<Id> {
+        cec_ledger::paged_state::PagedLedger::commitment(self, position)
+            .map_err(|_| WalletError::History)
+    }
+    fn spend(&mut self, nf: &Id) -> Result<Option<Id>> {
+        cec_ledger::state_view::StateView::spend(self, nf).map_err(|_| WalletError::History)
+    }
+    fn state_hash_at(&mut self, height: u64) -> Result<Id> {
+        if height == self.height() {
+            Ok(self.state_hash())
+        } else {
+            Err(WalletError::History)
+        }
+    }
+
     fn note_tree(&mut self) -> Result<(Id, u64)> {
         Ok((self.root(), self.tree_size()))
     }
@@ -118,9 +180,11 @@ fn archived_audit(
         core.ledger.staking().unwrap().encode().unwrap()
     );
     let genesis = core.initial.clone();
-    let mut view = core.reopen_pages(&descriptor);
+    let pages = core.reopen_pages(&descriptor);
+    let hashes = serde_json::from_slice(&fs::read(core.state_hashes_path()).unwrap()).unwrap();
+    let mut view = ReopenedView { pages, hashes };
     assert_eq!(
-        view.staking().unwrap().encode().unwrap(),
+        view.staking().unwrap().unwrap().encode().unwrap(),
         state.encode().unwrap()
     );
     serde_json::to_value(
@@ -293,6 +357,49 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     resolved.class = dpos::Class::Resolved;
     let settlement = continuing(&realized.output_claims()[0], vec![resolved], Action::Settle);
     let settle_plan = PlanData::from_witness(&settlement, native_root.bytes()).unwrap();
+    let mut mature = settlement.output_claims()[0].metadata.clone();
+    mature.class = dpos::Class::Mature;
+    mature.maturity_seconds = 0;
+    mature.exposures.clear();
+    let redemption = continuing(
+        &settlement.output_claims()[0],
+        vec![mature.clone()],
+        Action::Redeem,
+    );
+    let redeem_plan = PlanData::from_witness(&redemption, native_root.bytes()).unwrap();
+    // Syntactic resource DATA only; the genuine joined path proves positive
+    // payout. Sub-atom redemption does not request an ordinary append.
+    assert_eq!(redemption.statement.payout_atoms, 0);
+    assert!(redemption.payout_opening().is_none());
+    let zero_context = cec_nam::operation::Context {
+        bootstrap: c.network,
+        genesis: c.genesis,
+        proof: c.profile,
+        policy: c.config,
+    };
+    let mut zero_statement = redemption.statement.clone();
+    zero_statement.nam_context = zero_context.identity();
+    let zero_candidate = Candidate {
+        body: cec_nam::operation::Body {
+            context: zero_context,
+            root: native_root,
+            nullifiers: zero_statement.nullifiers.clone(),
+            outputs: vec![],
+            fee: 0,
+            kind: cec_nam::operation::Kind::DposClaim {
+                statement: zero_statement.encode().unwrap(),
+            },
+        },
+        proof: vec![1],
+        signature: None,
+    };
+    assert_eq!(
+        cec_nam::fees::candidate_resources(&zero_candidate)
+            .unwrap()
+            .output_appends,
+        0
+    );
+
     let capture = Witness::reserve_capture(
         binding,
         checkpoint,
@@ -307,13 +414,13 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     .unwrap();
     let capture_plan = PlanData::from_witness(&capture, native_root.bytes()).unwrap();
     store.dpos_reserve(&capture_plan).unwrap();
-    for i in 0..dpos_owner_store::MAX_PLANS - 6 {
+    for i in 0..dpos_owner_store::MAX_PLANS - 7 {
         let mut source = [11; 32];
         source[..8].copy_from_slice(&(i as u64).to_le_bytes());
         let plan = PlanData::from_witness(&adoption(source), native_root.bytes()).unwrap();
         store.dpos_reserve(&plan).unwrap();
     }
-    assert_eq!(store.dpos_plans().unwrap().len(), 28);
+    assert_eq!(store.dpos_plans().unwrap().len(), 27);
     let optional = PlanData::from_witness(&adoption([12; 32]), native_root.bytes()).unwrap();
     let result = cec_ledger::staking::ReserveResult {
         identity: [13; 32],
@@ -401,7 +508,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     assert_eq!(positive.generation(), generation);
     positive.dpos_reserve(&reserve_plan).unwrap();
     positive.dpos_reserve(&exit_plan).unwrap();
-    assert_eq!(positive.dpos_plans().unwrap().len(), 31);
+    assert_eq!(positive.dpos_plans().unwrap().len(), 30);
     assert!(matches!(
         positive.dpos_reserve(&optional),
         Err(WalletError::Limit)
@@ -427,6 +534,20 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     let generation = positive.generation();
     positive.dpos_reserve(&settle_plan).unwrap();
     assert_eq!(positive.generation(), generation);
+    let other_redeem = continuing(
+        &other_settlement.witness(secret).unwrap().output_claims()[0],
+        vec![mature],
+        Action::Redeem,
+    );
+    let other_redeem = PlanData::from_witness(&other_redeem, native_root.bytes()).unwrap();
+    assert!(matches!(
+        positive.dpos_reserve(&other_redeem),
+        Err(WalletError::Limit)
+    ));
+    positive.dpos_reserve(&redeem_plan).unwrap();
+    let generation = positive.generation();
+    positive.dpos_reserve(&redeem_plan).unwrap();
+    assert_eq!(positive.generation(), generation);
     let mut changed_retry = settle_plan.clone();
     changed_retry.outputs.clear();
     assert!(matches!(
@@ -448,6 +569,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     completed_empty.dpos_reserve(&request_plan).unwrap();
     completed_empty.dpos_reserve(&exit_plan).unwrap();
     completed_empty.dpos_reserve(&settle_plan).unwrap();
+    completed_empty.dpos_reserve(&redeem_plan).unwrap();
     assert_eq!(
         completed_empty.dpos_plans().unwrap().len(),
         dpos_owner_store::MAX_PLANS
@@ -473,19 +595,28 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
 #[test]
 #[ignore = "S06-P1 genuine partial delegation, seven-day result, encrypted archives and guarded Stage child"]
 fn genuine_partial_delegation_exit_archive_and_replay() {
-    delegation_lifecycle(false)
+    delegation_lifecycle(false, false)
 }
 
 #[test]
 #[ignore = "S06-P2 genuine mature Settle, component time/evidence, encrypted closure and guarded writer"]
 fn genuine_mature_delegation_settlement_archive_and_replay() {
-    delegation_lifecycle(true)
+    delegation_lifecycle(true, false)
 }
+
+#[test]
+#[ignore = "S06-P3 genuine redeem, exact payout spend, encrypted archives and writer interruption"]
+fn genuine_delegation_redemption_and_exact_note_spend() {
+    delegation_lifecycle(true, true)
+}
+
+#[path = "dpos_redeem_tests.rs"]
+mod redemption_tests;
 
 #[path = "dpos_settle_tests.rs"]
 mod settlement_tests;
 
-fn delegation_lifecycle(with_settlement: bool) {
+fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
     if fixture::stage_child() {
         return;
     }
@@ -838,9 +969,9 @@ fn delegation_lifecycle(with_settlement: bool) {
     let plan = PlanData::from_witness(&realization, core.ledger.root()).unwrap();
     // Synthetic occupancy DATA only: aliases are not an admissible archive.
     // The next exact plan/opening remains genuine. Optional work cannot take
-    // the two slots promised to this request's realization and settlement.
+    // the three slots promised to realization, settlement and redemption.
     let mut occupied = Vec::new();
-    for i in 0..dpos_owner_store::MAX_PLANS - store.dpos_plans().unwrap().len() - 2 {
+    for i in 0..dpos_owner_store::MAX_PLANS - store.dpos_plans().unwrap().len() - 3 {
         let mut alias = [97; 32];
         alias[..8].copy_from_slice(&(i as u64).to_le_bytes());
         occupied.push((
@@ -1063,7 +1194,15 @@ fn delegation_lifecycle(with_settlement: bool) {
     assert_eq!(core.ledger.tree_size(), core.initial.tree_size());
     if with_settlement {
         settlement_tests::run(
-            &root, &mut core, &mut store, secret, operator, &active, &exit, &result,
+            &root,
+            &mut core,
+            &mut store,
+            secret,
+            operator,
+            &active,
+            &exit,
+            &result,
+            with_redemption,
         );
     }
     core.conservation();

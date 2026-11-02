@@ -463,7 +463,14 @@ impl NetworkDescriptor {
             let claim =
                 cec_nam::dpos::Statement::decode(statement).map_err(LedgerError::Staking)?;
             if self.staking.is_some_and(|c| c.reserve_capture())
-                && claim.action.owner_association()
+                && (claim.action.owner_association()
+                    || matches!(
+                        claim.action,
+                        cec_nam::dpos::Action::RequestExit
+                            | cec_nam::dpos::Action::RealizeExit
+                            | cec_nam::dpos::Action::Settle
+                            | cec_nam::dpos::Action::Redeem
+                    ))
                 && candidate.encode().map_err(LedgerError::Nam)?.len() > P8_OWNER_CANDIDATE_BYTES
             {
                 return Err(LedgerError::ResourceLimit);

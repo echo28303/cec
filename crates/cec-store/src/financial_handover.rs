@@ -140,6 +140,148 @@ fn continuation_intent(
     Ok(value)
 }
 impl State {
+    /// These bytes were proof-checked before retention/import. Re-decoding the
+    /// public statement does not grant monetary or signing authorization.
+    fn exit_statements(&self) -> Result<Vec<(Id, cec_nam::dpos::Statement)>, StoreError> {
+        self.financial
+            .dependencies
+            .iter()
+            .filter_map(|(tx, dependency)| {
+                match cec_nam::operation::Candidate::decode(&dependency.payment) {
+                    Ok(candidate) => match candidate.body.kind {
+                        cec_nam::operation::Kind::DposClaim { statement } => Some(
+                            cec_nam::dpos::Statement::decode(&statement)
+                                .map(|s| (*tx, s))
+                                .map_err(|_| StoreError::Integrity),
+                        ),
+                        _ => None,
+                    },
+                    // This helper is selected only in the NAM P8 domain. Missing
+                    // or truncated dependency bytes cannot erase an obligation.
+                    Err(_) => Some(Err(StoreError::Integrity)),
+                }
+            })
+            .collect()
+    }
+    /// Every retained request prepays three future facts on every signer. Each
+    /// distinct retained continuation nullifier can discharge only one promise.
+    /// Exact metadata, accepted producer and membership proof own the public
+    /// linkage; the wallet additionally retains the exact private predecessor.
+    fn exit_completion_room(&self) -> Result<usize, StoreError> {
+        use cec_nam::dpos::Action;
+        let statements = self.exit_statements()?;
+        let mut requests = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        let mut remaining = 0usize;
+        for (_, request) in &statements {
+            if request.action != Action::RequestExit
+                || !requests.insert(request.nullifiers[0].bytes())
+            {
+                continue;
+            }
+            remaining = remaining.checked_add(3).ok_or(StoreError::Limit)?;
+            let mut predecessor = request;
+            for action in [Action::RealizeExit, Action::Settle, Action::Redeem] {
+                let Some((_, successor)) = statements.iter().find(|(_, s)| {
+                    s.action == action
+                        && s.inputs.len() == 1
+                        && predecessor
+                            .outputs
+                            .last()
+                            .is_some_and(|(_, m)| *m == s.inputs[0])
+                        && !used.contains(&s.nullifiers[0].bytes())
+                        && self.exit_predecessor_retained(s, &statements)
+                }) else {
+                    break;
+                };
+                used.insert(successor.nullifiers[0].bytes());
+                remaining -= 1;
+                predecessor = successor;
+            }
+        }
+        Ok(remaining)
+    }
+    fn exit_predecessor_retained(
+        &self,
+        statement: &cec_nam::dpos::Statement,
+        statements: &[(Id, cec_nam::dpos::Statement)],
+    ) -> bool {
+        use cec_nam::dpos::Action;
+        let action = match statement.action {
+            Action::RealizeExit => Action::RequestExit,
+            Action::Settle => Action::RealizeExit,
+            Action::Redeem => Action::Settle,
+            _ => return false,
+        };
+        statement.inputs.len() == 1
+            && statements.iter().any(|(tx, prior)| {
+                prior.action == action
+                    && self.ledger.applied().contains_key(tx)
+                    && prior
+                        .outputs
+                        .iter()
+                        .any(|(_, metadata)| *metadata == statement.inputs[0])
+            })
+    }
+    /// Reuse authenticated claim append reservations for native leaf signing
+    /// room, including exact retained but not yet included exit candidates.
+    /// Redeem trades one reserved slot for its one actual native output.
+    fn check_exit_note_headroom(&self) -> Result<(), StoreError> {
+        use cec_nam::dpos::Action;
+        let Some(staking) = self.ledger.staking() else {
+            return Ok(());
+        };
+        let mut reserved = staking.native_completion_reserve() as i64;
+        let mut increases = BTreeMap::<Id, i64>::new();
+        let mut traded = BTreeSet::new();
+        for (tx, s) in self.exit_statements()? {
+            if self.ledger.applied().contains_key(&tx)
+                || s.nullifiers.len() != 1
+                || staking.claim_spent(s.nullifiers[0].bytes())
+            {
+                continue;
+            }
+            let nf = s.nullifiers[0].bytes();
+            let delta = s
+                .outputs
+                .iter()
+                .map(|(_, m)| i64::from(m.reserved_slots()))
+                .sum::<i64>()
+                - s.inputs
+                    .iter()
+                    .map(|m| i64::from(m.reserved_slots()))
+                    .sum::<i64>();
+            if s.action == Action::RequestExit && delta > 0 {
+                increases
+                    .entry(nf)
+                    .and_modify(|old| *old = (*old).max(delta))
+                    .or_insert(delta);
+            }
+            // Zero-output continuations and merely learned facts release no
+            // signing room. Only an exact locally obligated one-note Redeem
+            // trades a current unspent reservation, at most once per input.
+            if s.action == Action::Redeem
+                && s.payout_atoms > 0
+                && delta == -1
+                && self.local.has_reservation(&tx)
+                && staking.check(&s).is_ok()
+                && traded.insert(nf)
+            {
+                reserved -= 1;
+            }
+        }
+        reserved += increases.values().sum::<i64>();
+        let reserved = u64::try_from(reserved).map_err(|_| StoreError::Integrity)?;
+        if self
+            .local
+            .obligated_leaves()
+            .checked_add(reserved)
+            .is_none_or(|n| n > self.local.budget())
+        {
+            return Err(StoreError::Busy);
+        }
+        Ok(())
+    }
     /// Classification only after genuine operation verification. Realizations
     /// consume an existing exact result; final credits occupy at most one
     /// SHARE and one live Reserve lane per pool. Monetary application remains
@@ -156,6 +298,16 @@ impl State {
             return Ok(false);
         };
         let s = checked.statement();
+        if matches!(
+            s.action,
+            cec_nam::dpos::Action::RealizeExit
+                | cec_nam::dpos::Action::Settle
+                | cec_nam::dpos::Action::Redeem
+        ) {
+            return Ok(self.exit_predecessor_retained(s, &self.exit_statements()?)
+                && (self.ledger.applied().contains_key(payment.tx_id())
+                    || staking.check(s).is_ok()));
+        }
         if s.action == cec_nam::dpos::Action::RealizeReserve {
             return Ok(
                 self.ledger.applied().contains_key(payment.tx_id()) || staking.check(s).is_ok()
@@ -779,10 +931,24 @@ impl Inner {
             .staking()
             .is_some_and(|s| s.config().reserve_capture())
         {
-            if next.financial.new_optional {
+            let exit_remaining = next.exit_completion_room()?;
+            next.check_exit_note_headroom()?;
+            if next.financial.new_optional || exit_remaining > 0 {
                 next.local.check_financial_completion_headroom(
-                    P8_LOCAL_COMPLETIONS,
-                    P8_GLOBAL_COMPLETIONS,
+                    exit_remaining
+                        .checked_add(if next.financial.new_optional {
+                            P8_LOCAL_COMPLETIONS
+                        } else {
+                            0
+                        })
+                        .ok_or(StoreError::Limit)?,
+                    exit_remaining
+                        .checked_add(if next.financial.new_optional {
+                            P8_GLOBAL_COMPLETIONS
+                        } else {
+                            0
+                        })
+                        .ok_or(StoreError::Limit)?,
                 )?;
             }
             let dependency = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES
@@ -799,6 +965,7 @@ impl Inner {
                 global,
                 dependency,
                 next.financial.new_optional,
+                exit_remaining,
             )?;
         }
         let _ = event;
@@ -1223,9 +1390,14 @@ fn check_p8_dependency_capacity(
     global: usize,
     per: usize,
     optional: bool,
+    exit_remaining: usize,
 ) -> Result<(), StoreError> {
-    let local_slots = if optional { P8_LOCAL_COMPLETIONS } else { 0 };
-    let global_slots = if optional { P8_GLOBAL_COMPLETIONS } else { 0 };
+    let local_slots = exit_remaining
+        .checked_add(if optional { P8_LOCAL_COMPLETIONS } else { 0 })
+        .ok_or(StoreError::Busy)?;
+    let global_slots = exit_remaining
+        .checked_add(if optional { P8_GLOBAL_COMPLETIONS } else { 0 })
+        .ok_or(StoreError::Busy)?;
     if authored
         .checked_add(local_slots)
         .is_none_or(|n| n > cec_core::handover::MAX_LOCAL_PAYMENTS)
@@ -1249,6 +1421,59 @@ fn check_p8_dependency_capacity(
 mod p8_capacity_tests {
     use super::*;
     #[test]
+    fn s06_p3_exit_and_pending_reserve_share_unchanged_completion_capacity() {
+        // Constructed admission counters: one RequestExit promises all three
+        // continuations in addition to P8's existing Reserve/final-credit lanes.
+        // Both count and candidate+three-certificate byte limits reserve them.
+        let per =
+            cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 1 + 4 * 64) + 128;
+        let exit = 3;
+        let local = LOCAL_DEPENDENCY_BYTES - (P8_LOCAL_COMPLETIONS + exit) * per;
+        let global = GLOBAL_DEPENDENCY_BYTES - (P8_GLOBAL_COMPLETIONS + exit) * per;
+        assert!(check_p8_dependency_capacity(49, 205, local, global, per, true, exit).is_ok());
+        for (authored, deps, bytes, all_bytes) in [
+            (50, 205, local, global),
+            (49, 206, local, global),
+            (49, 205, local + 1, global),
+            (49, 205, local, global + 1),
+        ] {
+            assert!(
+                check_p8_dependency_capacity(authored, deps, bytes, all_bytes, per, true, exit)
+                    .is_err()
+            );
+        }
+        // A pending Reserve realization consumes its already prepaid P8 lane;
+        // it must still leave all three exit facts and bytes available.
+        assert!(
+            check_p8_dependency_capacity(
+                61,
+                253,
+                LOCAL_DEPENDENCY_BYTES - exit * per,
+                GLOBAL_DEPENDENCY_BYTES - exit * per,
+                per,
+                false,
+                exit
+            )
+            .is_ok()
+        );
+        assert!(check_p8_dependency_capacity(62, 253, 0, 0, per, false, exit).is_err());
+        // Retaining one exact continuation trades one promise for one actual
+        // fact, never an optional allocation or a raised domain limit.
+        assert!(
+            check_p8_dependency_capacity(
+                62,
+                254,
+                LOCAL_DEPENDENCY_BYTES - 2 * per,
+                GLOBAL_DEPENDENCY_BYTES - 2 * per,
+                per,
+                false,
+                2
+            )
+            .is_ok()
+        );
+        assert!(check_p8_dependency_capacity(0, 0, 0, 0, per, true, usize::MAX).is_err());
+    }
+    #[test]
     fn p8_dependency_completion_envelope_preserves_counts_bytes_and_prepaid_room() {
         // Constructed boundary counters only; joined integration supplies the
         // actual genuine candidate/owner classifier and durable completion.
@@ -1256,7 +1481,7 @@ mod p8_capacity_tests {
             cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 1 + 4 * 64) + 128;
         let local = LOCAL_DEPENDENCY_BYTES - P8_LOCAL_COMPLETIONS * per;
         let global = GLOBAL_DEPENDENCY_BYTES - P8_GLOBAL_COMPLETIONS * per;
-        assert!(check_p8_dependency_capacity(52, 208, local, global, per, true).is_ok());
+        assert!(check_p8_dependency_capacity(52, 208, local, global, per, true, 0).is_ok());
         for (a, d, l, g) in [
             (53, 208, local, global),
             (52, 209, local, global),
@@ -1264,7 +1489,7 @@ mod p8_capacity_tests {
             (52, 208, local, global + 1),
         ] {
             assert!(matches!(
-                check_p8_dependency_capacity(a, d, l, g, per, true),
+                check_p8_dependency_capacity(a, d, l, g, per, true, 0),
                 Err(StoreError::Busy)
             ));
         }
@@ -1275,7 +1500,8 @@ mod p8_capacity_tests {
                 LOCAL_DEPENDENCY_BYTES,
                 GLOBAL_DEPENDENCY_BYTES,
                 per,
-                false
+                false,
+                0
             )
             .is_ok()
         );
@@ -1286,7 +1512,8 @@ mod p8_capacity_tests {
                 LOCAL_DEPENDENCY_BYTES,
                 GLOBAL_DEPENDENCY_BYTES,
                 per,
-                false
+                false,
+                0
             )
             .is_err()
         );
@@ -1297,7 +1524,8 @@ mod p8_capacity_tests {
                 LOCAL_DEPENDENCY_BYTES + 1,
                 GLOBAL_DEPENDENCY_BYTES,
                 per,
-                false
+                false,
+                0
             )
             .is_err()
         );

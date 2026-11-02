@@ -202,6 +202,10 @@ impl Validated {
                         claim.statement().action,
                         cec_nam::dpos::Action::CaptureReserve
                             | cec_nam::dpos::Action::RealizeReserve
+                            | cec_nam::dpos::Action::RequestExit
+                            | cec_nam::dpos::Action::RealizeExit
+                            | cec_nam::dpos::Action::Settle
+                            | cec_nam::dpos::Action::Redeem
                     )
                 {
                     // The proof establishes association. Before admitting a

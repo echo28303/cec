@@ -455,6 +455,12 @@ impl State {
         }
         Ok(())
     }
+    /// Conservative common-note headroom reuses prepaid claim appends. Every
+    /// future payout (including deferred carry merge) consumes at least one of
+    /// these claim appends. No duplicate mutable reservation is introduced.
+    pub fn native_completion_reserve(&self) -> usize {
+        self.reserved_slots as usize + self.reserve_record_slots()
+    }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
         if self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()

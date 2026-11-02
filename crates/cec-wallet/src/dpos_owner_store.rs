@@ -357,14 +357,15 @@ impl WalletStore {
         if plans.len() >= MAX_PLANS {
             return Err(WalletError::Limit);
         }
-        // Optional work preserves delegation realization AND settlement, in the
-        // same budget as commission Reserve realization. An uncertain capture
+        // Optional work preserves delegation realization, settlement AND redemption,
+        // in the same budget as commission Reserve realization. An uncertain capture
         // may produce a positive result; only confirmed EMPTY removes that obligation.
         // A retained realization already occupies its promised plan slot, even
         // when its outcome is uncertain. Original locks remain unchanged.
         let mut exits = std::collections::BTreeSet::new();
         let mut exit_realizations = std::collections::BTreeMap::new();
-        let mut settlements = std::collections::BTreeSet::new();
+        let mut settlements = std::collections::BTreeMap::new();
+        let mut redemptions = std::collections::BTreeSet::new();
         let mut reserve_realizations = std::collections::BTreeSet::new();
         let mut captures = Vec::new();
         for p in plans.iter().chain(std::iter::once(plan)) {
@@ -399,7 +400,24 @@ impl WalletStore {
                     }
                 }
                 cec_nam::dpos::Action::Settle => {
-                    settlements.insert((
+                    let input = (
+                        s.binding,
+                        s.profile,
+                        s.nam_context,
+                        p.inputs.first().ok_or(WalletError::Artifact)?.clone(),
+                    );
+                    let output = (
+                        s.binding,
+                        s.profile,
+                        s.nam_context,
+                        p.outputs.first().ok_or(WalletError::Artifact)?.clone(),
+                    );
+                    if settlements.insert(input, output).is_some() {
+                        return Err(WalletError::Artifact);
+                    }
+                }
+                cec_nam::dpos::Action::Redeem => {
+                    redemptions.insert((
                         s.binding,
                         s.profile,
                         s.nam_context,
@@ -417,12 +435,16 @@ impl WalletStore {
             return Err(WalletError::Limit);
         }
         // Exact private lineage, rather than a caller-supplied reservation tag,
-        // discharges each promise. Realization itself leaves Settle outstanding.
+        // discharges each promise. Each retained plan occupies its own slot;
+        // realization leaves Settle and Redeem outstanding, settlement leaves Redeem.
         let mut future = 0;
         for exit in exits {
             future += match exit_realizations.get(&exit) {
-                None => 2,
-                Some(realized) => usize::from(!settlements.contains(realized)),
+                None => 3,
+                Some(realized) => match settlements.get(realized) {
+                    None => 2,
+                    Some(resolved) => usize::from(!redemptions.contains(resolved)),
+                },
             };
         }
         let results = self.dpos_results()?;
@@ -547,26 +569,84 @@ impl WalletStore {
         note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
         result: Option<&ResultData>,
     ) -> Result<()> {
+        if self.dpos_plan(&plan.id)? != *plan {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let status = self.dpos_status(&plan.id)?;
         if status.tx != Some(tx) {
             return Err(WalletError::RecoveryGuarded);
         }
-        if let Some(old) = status.confirmed {
-            return if old == inclusion
-                && result.is_none_or(|r| self.dpos_result(&r.identity).ok().as_ref() == Some(r))
-            {
-                Ok(())
-            } else {
-                Err(WalletError::History)
-            };
-        }
-        let statement = plan.public()?;
+        // Reconstruct the exact private witness even for an idempotent retry:
+        // the old status alone cannot establish retained payout/carry ownership.
+        let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
+        let witness = plan.witness(secret)?;
+        let statement = &witness.statement;
         if (statement.action == cec_nam::dpos::Action::CaptureReserve) != result.is_some()
             || result.is_some_and(|r| {
                 r.plan != plan.id || r.transaction != tx || (r.applied_height, r.index) != inclusion
             })
         {
             return Err(WalletError::History);
+        }
+        match (witness.payout_opening(), note) {
+            (Some(opening), Some((note, association))) => {
+                let nf = opening
+                    .nullifier(secret.field())
+                    .map_err(|_| WalletError::Note)?
+                    .bytes();
+                let metadata = self.metadata()?;
+                if note.origin != tx
+                    || note.output_index != 0
+                    || !note.internal
+                    || note.nullifier != nf
+                    || note.opening()? != *opening
+                    || association.network != metadata.network
+                    || association.genesis
+                        != metadata
+                            .binding
+                            .as_ref()
+                            .ok_or(WalletError::Network)?
+                            .genesis
+                    || association.profile != metadata.profile
+                    || association.tid != tx
+                    || association.output_index != 0
+                    || association.commitment != note.commitment
+                    || association.nullifier != nf
+                    || association.position != note.position
+                    || association.accepted_height != inclusion.0
+                {
+                    return Err(WalletError::Note);
+                }
+            }
+            (None, None) => (),
+            _ => return Err(WalletError::Note),
+        }
+        if let Some(old) = status.confirmed {
+            if old != inclusion {
+                return Err(WalletError::History);
+            }
+            if let Some(result) = result
+                && self.dpos_result(&result.identity)? != *result
+            {
+                return Err(WalletError::History);
+            }
+            for ((cm, _), claim) in statement.outputs.iter().zip(&plan.outputs) {
+                let row = self.dpos_claim(&cm.bytes())?;
+                if row.binding != statement.binding
+                    || row.profile != statement.profile
+                    || row.claim != *claim
+                    || row.plan != plan.id
+                {
+                    return Err(WalletError::History);
+                }
+            }
+            if let Some((note, association)) = note
+                && (self.nam_note(&note.nullifier)?.as_ref() != Some(note)
+                    || self.pndr_association(&note.nullifier)?.as_ref() != Some(association))
+            {
+                return Err(WalletError::Note);
+            }
+            return Ok(());
         }
         let mut batch = self.batch();
         if let Some(result) = result {

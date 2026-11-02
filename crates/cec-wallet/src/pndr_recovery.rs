@@ -849,6 +849,9 @@ fn audit_joint_financial_history(
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) trait DposRecoveryView {
     fn note_tree(&mut self) -> Result<(Id, u64)>;
+    fn commitment(&mut self, position: u64) -> Result<Id>;
+    fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>>;
+    fn state_hash_at(&mut self, height: u64) -> Result<Id>;
     fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>>;
     fn accepted_root(&mut self, root: &Id) -> Result<bool>;
     fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>>;
@@ -860,6 +863,15 @@ impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
     fn note_tree(&mut self) -> Result<(Id, u64)> {
         cec_abci::incremental::GuardedRecoveryReplay::note_tree(self)
             .map_err(|_| WalletError::History)
+    }
+    fn commitment(&mut self, position: u64) -> Result<Id> {
+        self.commitment(position).map_err(|_| WalletError::History)
+    }
+    fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>> {
+        self.spend(nullifier).map_err(|_| WalletError::History)
+    }
+    fn state_hash_at(&mut self, height: u64) -> Result<Id> {
+        self.state_hash_at(height).map_err(|_| WalletError::History)
     }
     fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
         self.staking().map_err(|_| WalletError::History)
@@ -881,6 +893,15 @@ impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
 impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
     fn note_tree(&mut self) -> Result<(Id, u64)> {
         Ok((self.root(), self.tree_size()))
+    }
+    fn commitment(&mut self, position: u64) -> Result<Id> {
+        self.commitment(position).map_err(|_| WalletError::History)
+    }
+    fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>> {
+        self.spend(nullifier).map_err(|_| WalletError::History)
+    }
+    fn state_hash_at(&mut self, height: u64) -> Result<Id> {
+        self.state_hash_at(height).map_err(|_| WalletError::History)
     }
     fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
         self.staking().map_err(|_| WalletError::History)

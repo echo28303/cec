@@ -101,18 +101,39 @@ impl State {
             .ok_or(Reject::Authorization)
     }
     pub fn redeemed_metadata(&self, input: &Metadata) -> Result<(Metadata, u64)> {
-        if !self.pools.contains_key(&input.pool)
-            || input.class != Class::Resolved
-            || input.role != Role::Delegation
-            || u128::from(self.seconds) < input.maturity_seconds
-            || self.evidence_status() != EvidenceStatus::Complete
-        {
+        let exit = Self::redemption_exit(input)?;
+        // Resolved is not a readiness waiver. Recheck the immutable realized
+        // result, original maturity/deadline, current cohort and zero liability
+        // under current evidence before accepting any payout. The checked claim
+        // additionally proves membership of the accepted Settle output.
+        if self.closure_metadata(&exit)? != *input {
+            return Err(Reject::Context);
+        }
+        Self::redemption_output(input)
+    }
+    /// Audit an already included redemption at its retained canonical block.
+    /// The caller must independently establish accepted Settle/Redeem lineage,
+    /// proof, native output and inclusion; this grants no current payout permit.
+    pub fn historical_redeemed_metadata(
+        &self,
+        input: &Metadata,
+        height: u64,
+    ) -> Result<(Metadata, u64)> {
+        let exit = Self::redemption_exit(input)?;
+        if self.historical_closure_metadata(&exit, height)? != *input {
+            return Err(Reject::Context);
+        }
+        Self::redemption_output(input)
+    }
+    fn redemption_exit(input: &Metadata) -> Result<Metadata> {
+        if input.class != Class::Resolved {
             return Err(Reject::Authorization);
         }
-        self.check_cohort(input)?;
-        if input.exposures.iter().any(|e| e.debt != Units::ZERO) {
-            return Err(Reject::Authorization);
-        }
+        let mut exit = input.clone();
+        exit.class = Class::Exit;
+        Ok(exit)
+    }
+    fn redemption_output(input: &Metadata) -> Result<(Metadata, u64)> {
         let (atoms, carry) = input.units.atoms_and_carry();
         Ok((
             Metadata {

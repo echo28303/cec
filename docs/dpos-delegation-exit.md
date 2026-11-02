@@ -1,8 +1,8 @@
 # Delegation exit and settlement: maintained core and archive contract
 
-S06-P1/P2 join the existing owner, claim, accountant, scheduler and encrypted archive
-paths from an already adopted Delegation Active claim through Resolved, without
-payout. They reuse the source-bound
+S06-P1/P2/P3 join the existing owner, claim, accountant, scheduler and encrypted
+archive paths from an adopted Delegation Active claim through Resolved, same-owner
+native payout plus Mature carry, and one ordinary spend. They reuse the source-bound
 P8 core descriptor with network admission disabled. Public hashes, times and native
 vectors in the component checks are synthetic DATA. No native replay capability,
 new live permit, writable archive restoration or production activation is created.
@@ -28,7 +28,8 @@ cannot release them or authorize a replacement.
 The shared inventory audit selects its supported actions from the authenticated
 descriptor. P10/P11 live wrappers keep their narrow commission policies. Only the
 closed P8 core domain also accepts Delegation Adopt, RequestExit, RealizeExit and
-the S06-P2 no-observed-evidence Settle case.
+the no-observed-evidence Settle and Redeem cases, payout notes and ordinary
+Transfer/change provenance. Live wrappers retain zero ordinary-money inventories.
 It verifies retained candidate proofs and joins every private input encoding to
 its accepted producer output and public nullifier successor. Consumed ancestors
 remain `CONSUMED_HISTORY`, with the exact successor, and contribute no current
@@ -135,9 +136,9 @@ DEVELOPMENT handover still gates changed financial authority while consensus and
 rewards progress. No weighted recovery availability claim is made.
 
 Existing claim-slot reservations prepay partial outputs and future terminal work.
-The wallet's existing 32-plan limit holds two future slots for every planned
-RequestExit until its exact RealizeExit is retained, then one until its exact
-Settle is retained. Exact encoded private predecessor/successor lineage, bound to
+The wallet's existing 32-plan limit holds three future slots for every planned
+RequestExit until its exact RealizeExit is retained, then two until its exact
+Settle is retained and one until its exact Redeem is retained. Exact encoded private predecessor/successor lineage, bound to
 network/proof/context, discharges only the corresponding promise; uncertainty
 does not release it. An exact plan retry adds no row or reservation. The same
 prospective count includes each uncertain or confirmed-positive Reserve capture
@@ -161,12 +162,85 @@ are not evidence. The capacity check labels its occupancy counter synthetic and
 uses real adoption/request proofs. Scope and executed results are recorded in the
 S06-P1 and S06-P2 support reports at their actual scopes.
 
+## Redemption and actual ordinary spend
+
+Redeem converts the same owner's accepted Delegation Resolved claim using
+`atoms, carry = divmod(asset_quanta, 4096)`. Current execution rechecks the exact
+realized immutable ExitResult, original effective maturity and strict liability
+deadline, current cohort, already-zero liabilities and no retained observations.
+Accepted claim membership proves the Resolved input; only Settle produces that
+class. Historical inventory additionally joins its exact earlier accepted Settle.
+The containing block's observations are ingested before operations. Earlier
+settlement, a prepared proof, greater height or a wallet clock cannot waive a
+new observation. Missing/truncated retained context fails closed.
+
+One common prepared transition consumes the staking nullifier, debits
+`atoms*4096` from that pool's held assets, increments `paid_native` by that same
+**asset-quanta** amount, appends the one native payout commitment if atoms is
+positive, and appends the same owner's Mature carry. Zero atoms append no ordinary
+note and incur no phantom append. Carry stays held, even when it is below one
+native atom. Redemption has no issuance, burn or dust sweep. Ordinary one-block
+subsidy remains separate. Competing claim randomness has the same staking
+nullifier and is excluded by the original financial signing journals.
+
+The shared `confirmed_payout_note` owner helper associates the retained witness's
+opening with exact proof bytes, actual accepted inclusion, output position,
+commitment and accepted state. Its normal encrypted confirmation batch stores
+both carry and note association; exact retry rechecks those durable rows. A
+Stage interruption reopens the original financial writer and retries the same
+candidate. An encrypted confirmation interruption likewise reopens the original
+wallet without resetting private signing or lock history.
+
+The ordinary Transfer consumes that exact payout opening and ordinary nullifier
+using the current accepted common-note-tree path. In the selected genuine fixture,
+`2333762862885 = 569766323*4096 + 3877`; the payout is spent as recipient100,
+owner change569766216 and fee7. The delegator has no liquid genesis CEC. Normal
+intent/locks, outbox, proof, financial certificates, common evaluator, writer and
+change completion are reused. Delivery fields in this component adapter are
+explicit syntactic DATA; no protected delivery, recipient intake, native replay
+capability or live release is established. The ordinary nullifier and staking
+claim nullifier are distinct. Fee7 is allocated once by the existing effective
+power and S05-R01 accountant, followed by normal commissions.
+
+The closed core inventory explains every common-note append and public operation,
+then joins payout and change openings to their actual notes, associations,
+positions, ordinary spend and retained operation history. Current Active/Mature
+rights and current change are distinct from consumed Resolved ancestors and the
+spent payout. Foreign recipient commitments are common public outputs; this owner
+need not copy a foreign private opening. Unknown/orphaned rows and stale snapshots
+missing payout, carry, ancestor, accepted spend or change refuse. Imports reopen
+actual archived descriptors and public payment/index pages. Per-height accepted
+hashes used by component audits are retained component DATA, not a native block
+history backup. Imported destinations stay guarded; P10/P11 live scopes do not
+expand.
+
+Historical redemption uses its actual retained inclusion-time result, time and
+evidence. A later observation blocks new redemption without erasing an earlier
+valid note or archive. There is no clawback, evidence exception list or new S07
+clearance policy. Pool conservation includes historical paid flow:
+`backing + live reserve + held + paid_quanta = initial pool + funded rewards`.
+Whole-system current supply counts current liquid outputs, locked assets, backing,
+reserve and held; it excludes the historical paid flow already represented by
+those outputs. Spent payout and consumed claims are history, not extra assets.
+
+This join removes the closed component audit's obsolete unchanged-note-root and
+zero-money assumptions, while sharing existing proof, ordinary inventory and
+confirmation primitives. No new monetary subsystem, schema migration, proof family
+or quota is needed. Resource accounting includes the native payout append, proof,
+bytes, common queries and writer journal. The existing 16KiB prepaid candidate
+bound also covers RequestExit and all three continuations. Both common application
+and financial signing preserve native note headroom from the existing claim
+reservations; exact retained pending metadata deltas trade a Redeem reservation
+for its actual output. Writer count/byte admission adds the three exit promises
+to the existing Reserve/final-credit envelope without increasing its quotas. RequestExit preserves exact RealizeExit,
+Settle and Redeem plan room together with pending Reserve realizations and existing
+carry-merge headroom. Merge is deferred; finite completion reservation does not
+claim unlimited wallet lifetime.
+
 ## Remaining boundary
 
-Stop at Resolved, before Redeem, payout, cash-out, operator/target withdrawal,
-deposits, new cohorts, redelegation, penalty changes and native/live recovery.
-The next separately authorized outcome is the held-debit/ordinary-note redemption
-join with current liability checks, payout/native-note conservation and finite
-redemption admission. General slashing and evidence/hold/halt policy remain S07;
-native evidence authority and payout readiness must be established for their
-actual scope. No successor is automatic.
+S06 remaining groups are full/target and operator exits, carry Merge, direct
+redelegation and native integration. S07 separately owns positive-evidence
+assessment/slashing/holds and native clock/halt security. No automatic successor,
+new deposit/cohort, live cash-out, mixed live recovery, native/PNDR qualification,
+public activation, release or real-fund use follows from the component result.

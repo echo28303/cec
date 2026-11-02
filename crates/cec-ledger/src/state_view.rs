@@ -931,6 +931,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                             | cec_nam::dpos::Action::RequestExit
                                             | cec_nam::dpos::Action::RealizeExit
                                             | cec_nam::dpos::Action::Settle
+                                            | cec_nam::dpos::Action::Redeem
                                     )))
                         {
                             // Descriptor admission and the staking profile both
@@ -1167,6 +1168,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 ],
             );
             holding.amount = 0;
+        }
+        if let Some(staking) = &effects.staking {
+            crate::ensure_capacity_with_reserve(
+                capacity_size,
+                0,
+                staking.native_completion_reserve(),
+            )?;
         }
         let history = hash("HISTORY", &[&base.history, &height.to_le_bytes(), &ids])?;
         Ok(Evaluation {

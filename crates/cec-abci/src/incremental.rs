@@ -1541,6 +1541,17 @@ impl GuardedRecoveryReplay {
             .map_err(|_| ReplayError::ProtectedState)?;
         Ok(commitment)
     }
+    /// Read a native-note spend under the unchanged exact-history lease.
+    pub fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let spend = self.completed.spend(nullifier)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(spend)
+    }
     pub fn accepted_root(&mut self, root: &Id) -> Result<bool, ReplayError> {
         self.lease
             .check_current()

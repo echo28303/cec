@@ -25,6 +25,7 @@ pub(super) fn run(
     active: &dpos::Claim,
     exit: &dpos::Claim,
     result: &ExitResult,
+    with_redemption: bool,
 ) {
     let crypto = cec_crypto::NativeCrypto::new();
     let genesis = core.initial.clone();
@@ -453,6 +454,12 @@ pub(super) fn run(
     }
     let imported = import(root, "resolved-closure", store, core);
     drop(imported);
+    if with_redemption {
+        super::redemption_tests::run(
+            root, core, store, secret, operator, active, &resolved, result,
+        );
+        return;
+    }
     // A later observation blocks current readiness, while accepted history and its
     // opening remain valid. This is no payout waiver or native completeness claim.
     let later = observation(core, result, maturity + 1);

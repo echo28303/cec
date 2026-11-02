@@ -53,9 +53,12 @@ impl LocalState {
     ) -> Result<()> {
         if prepaid_completion
             && (!self.handover_enabled
-                || !matches!(payment.authority, Some(AuthorityClaim::Entitlement { .. }))
-                || !payment.nullifiers.is_empty()
-                || payment.output_count != 0)
+                || !((matches!(payment.authority, Some(AuthorityClaim::Entitlement { .. }))
+                    && payment.nullifiers.is_empty()
+                    && payment.output_count == 0)
+                    || (payment.authority.is_none()
+                        && payment.nullifiers.len() == 1
+                        && payment.output_count <= 1)))
         {
             return Err(Error::InvalidState);
         }
@@ -534,6 +537,53 @@ mod completion_capacity_tests {
             .unwrap()
             .verify(&context, roster)
             .unwrap()
+    }
+    #[test]
+    fn s06_p3_prepaid_claim_nullifier_keeps_certificate_exclusion_and_leaf_budget() {
+        let (mut state, context, keys, roster) = fixture();
+        state.handover_count = handover::MAX_TRANSITIONS;
+        let mut payment = facts(800);
+        payment.authority = None;
+        payment.nullifiers = vec![[80; 32]];
+        payment.output_count = 1;
+        let before = state.obligated_leaves;
+        assert_eq!(state.reserve(&payment), Err(Error::CapacityExhausted));
+        assert_eq!(state.reserve_completion(&payment), Ok(Outcome::NewIntent));
+        assert_eq!(state.obligated_leaves, before + 1);
+        assert_eq!(
+            state.reserve_completion(&payment),
+            Ok(Outcome::ExistingIntent)
+        );
+        assert_eq!(state.obligated_leaves, before + 1);
+        let rc = reserve_certificate(context, &keys, &roster, &payment);
+        assert!(state.has_reservation(&payment.tx));
+        let mut publish_only = fixture().0;
+        let leaf_before = publish_only.obligated_leaves();
+        publish_only.publish_completion(&payment, &rc).unwrap();
+        assert!(!publish_only.has_reservation(&payment.tx));
+        assert_eq!(publish_only.obligated_leaves(), leaf_before);
+        assert_eq!(
+            state.publish_completion(&payment, &rc),
+            Ok(Outcome::NewIntent)
+        );
+        let mut conflict = payment.clone();
+        conflict.tx = [81; 32];
+        assert_eq!(
+            state.reserve_completion(&conflict),
+            Err(Error::CertifiedConflict)
+        );
+        let mut bad = payment.clone();
+        bad.output_count = 2;
+        assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
+        bad = payment.clone();
+        bad.nullifiers.push([82; 32]);
+        assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
+        let mut exhausted = fixture().0;
+        exhausted.budget = 0;
+        assert_eq!(
+            exhausted.reserve_completion(&payment),
+            Err(Error::CapacityExhausted)
+        );
     }
     #[test]
     fn prepaid_completion_after_eighth_transition_keeps_conflicts_readiness_and_local_cap() {
