@@ -518,3 +518,313 @@ fn genuine_reserve_wallet_pending_result_reentry_and_exact_realization() {
         "P9 wallet component PASS: 2 genuine proofs; synthetic result17; actual no-output snapshot publication audit/full archive dependency walk; missing candidate refuses; pending HeadDurable reentry; exact source/candidate/protection generation; one nonspendable claim; disposable tamper refusals; native/provider qualification NOT_RUN"
     );
 }
+
+/// Fresh encrypted owner and a genuine SHARE proof. The prefix/native position
+/// is synthetic component DATA; actual four-signer inclusion is the P11 journey.
+/// Public genesis/helper bytes are reused, never an old owner or signing state.
+#[test]
+#[ignore = "P11 genuine SHARE archive/private boundary; primary supplies public genesis/helper"]
+fn genuine_share_wallet_archive_opening_cursor_and_reentry() {
+    use crate::{
+        pndr_import_history::{HistoryPaths, create_fresh, reopen},
+        wallet_store::dpos_owner_store::{ClaimData, financial_source},
+    };
+    use cec_nam::{
+        dpos::CommissionSelection,
+        operation::{Body, Candidate, Kind},
+    };
+    use rand_core::RngCore;
+    use std::{fs, path::PathBuf};
+    let native =
+        PathBuf::from(std::env::var_os("CEC_DPOS_P11_COMPONENT_NATIVE").expect("PUBLIC_NATIVE"));
+    let helper =
+        PathBuf::from(std::env::var_os("CEC_DPOS_P11_COMPONENT_HELPER").expect("PUBLIC_HELPER"));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(native.join("manifest.json")).unwrap()).unwrap();
+    let profile = cec_abci::cli::NamProfileFiles::load(&native.join("profile")).unwrap();
+    let genesis = cec_abci::genesis::ApplicationGenesis::load_nam(
+        &helper,
+        &native.join("engine-genesis.json"),
+        cec_api::id(manifest["engine_genesis_sha256"].as_str().unwrap()).unwrap(),
+        cec_api::id(manifest["config_hash_hex"].as_str().unwrap()).unwrap(),
+        profile.artifacts(),
+        profile.trust(),
+    )
+    .unwrap();
+    let root = crate::tests::scratch();
+    let wallet_dir = root.join("wallet");
+    let keyring = root.join("keyring");
+    let blocks = root.join("empty-history");
+    let pages = root.join("public-pages");
+    crate::secret_store::create_private_dir(&blocks).unwrap();
+    crate::secret_store::create_private_dir(&pages).unwrap();
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::OsRng.fill_bytes(seed.as_mut());
+    let secret = crate::nam_spending_secret(&seed).unwrap();
+    let engine = native.join("engine-genesis.json");
+    let paths = HistoryPaths {
+        helper: &helper,
+        engine_genesis: &engine,
+        blocks: &blocks,
+        pages: &pages,
+    };
+    let (mut wallet, view) =
+        create_fresh(&wallet_dir, &keyring, seed, &genesis, &paths, 0).unwrap();
+    let metadata = Metadata {
+        pool: [71; 32],
+        role: Role::SelfBond,
+        class: Class::Active,
+        units: Units::new(17).unwrap(),
+        effective_height: 1,
+        maturity_seconds: 0,
+        reservation: [0; 32],
+        exposures: vec![cec_nam::dpos::Exposure::new(
+            [72; 32],
+            Units::new(17).unwrap(),
+        )],
+    };
+    let witness = Witness::adoption(
+        [73; 32],
+        [74; 32],
+        [72; 32],
+        secret.field(),
+        metadata.clone(),
+        genesis.ledger().descriptor().nam_context().identity(),
+        FieldBytes::new(view.root()).unwrap(),
+    )
+    .unwrap()
+    .with_commission_selection(CommissionSelection {
+        predecessor: 0,
+        through_height: 12,
+    })
+    .unwrap();
+    let plan = PlanData::from_witness(&witness, view.root()).unwrap();
+    let source = financial_source(&witness.statement).unwrap().unwrap();
+    wallet.store.dpos_reserve(&plan).unwrap();
+    // Different cutoffs/randomness for the same predecessor share one lock.
+    for through_height in [12, 13] {
+        let competing = Witness::adoption(
+            [73; 32],
+            [74; 32],
+            [72; 32],
+            secret.field(),
+            metadata.clone(),
+            genesis.ledger().descriptor().nam_context().identity(),
+            FieldBytes::new(view.root()).unwrap(),
+        )
+        .unwrap()
+        .with_commission_selection(CommissionSelection {
+            predecessor: 0,
+            through_height,
+        })
+        .unwrap();
+        let competing = PlanData::from_witness(&competing, view.root()).unwrap();
+        assert_eq!(
+            financial_source(&competing.public().unwrap()).unwrap(),
+            Some(source)
+        );
+        assert!(wallet.store.dpos_reserve(&competing).is_err());
+    }
+    let artifacts = Artifacts::shared().unwrap();
+    let evidence = artifacts.prove(&plan.witness(secret).unwrap()).unwrap();
+    artifacts.verify(&evidence).unwrap();
+    let mut invalid = evidence.clone();
+    invalid.statement.outputs[0].1.units = Units::new(18).unwrap();
+    assert!(artifacts.verify(&invalid).is_err());
+    let candidate = Candidate {
+        body: Body {
+            context: genesis.ledger().descriptor().nam_context().clone(),
+            root: FieldBytes::new(view.root()).unwrap(),
+            nullifiers: vec![],
+            outputs: vec![],
+            fee: 0,
+            kind: Kind::DposClaim {
+                statement: evidence.statement.encode().unwrap(),
+            },
+        },
+        proof: evidence.proof.clone(),
+        signature: None,
+    };
+    wallet
+        .store
+        .dpos_retain_candidate(&plan, &candidate)
+        .unwrap();
+    let tx = candidate.identity().unwrap();
+    let retained = wallet.store.dpos_candidate(&plan.id).unwrap().unwrap();
+    let key = |prefix: &[u8], id: &[u8; 32]| [prefix, id.as_slice()].concat();
+    let candidate_key = key(b"p/dpos-candidate/", &plan.id);
+    let source_key = crate::indexed_store::CurrentIndexKey::new(&key(b"dpos-adopt/", &source))
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let status_key = crate::indexed_store::CurrentIndexKey::new(&key(b"dpos-status/", &plan.id))
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let head = wallet.store.joint_head().unwrap();
+    let context = head.expected_context().clone();
+    let identity = head.wallet_identity().unwrap();
+    let expected_pending = vec![
+        (
+            key(b"p/dpos-plan/", &plan.id),
+            serde_json::to_value(&plan).unwrap(),
+        ),
+        (
+            candidate_key.clone(),
+            serde_json::to_value(&retained).unwrap(),
+        ),
+        (source_key.clone(), serde_json::to_value(plan.id).unwrap()),
+    ];
+    // A protected genuine proof precedes inclusion and ClaimData installation.
+    wallet
+        .store
+        .prepare_export()
+        .unwrap()
+        .dpos_fixture_publication_audit(&context, identity, &expected_pending, &candidate_key)
+        .unwrap();
+    wallet
+        .store
+        .dpos_confirm_rows(&plan, tx, (13, 0), None, None)
+        .unwrap();
+    let generation = wallet.store.generation();
+    let commitment = evidence.statement.outputs[0].0.bytes();
+    let claim_key = key(b"p/dpos-claim/", &commitment);
+    let claim = wallet.store.dpos_claim(&commitment).unwrap();
+    let mut expected = expected_pending;
+    expected.push((claim_key.clone(), serde_json::to_value(&claim).unwrap()));
+    let alternative = Witness::adoption(
+        [73; 32],
+        [74; 32],
+        [72; 32],
+        secret.field(),
+        metadata.clone(),
+        genesis.ledger().descriptor().nam_context().identity(),
+        FieldBytes::new(view.root()).unwrap(),
+    )
+    .unwrap()
+    .with_commission_selection(CommissionSelection {
+        predecessor: 0,
+        through_height: 12,
+    })
+    .unwrap();
+    let other = PlanData::from_witness(&alternative, view.root()).unwrap();
+    let changed_opening = ClaimData {
+        claim: other.outputs[0].clone(),
+        ..claim.clone()
+    };
+    let mut cross_pool_metadata = metadata;
+    cross_pool_metadata.pool = [75; 32];
+    let other_pool = Witness::adoption(
+        [73; 32],
+        [74; 32],
+        [72; 32],
+        secret.field(),
+        cross_pool_metadata,
+        genesis.ledger().descriptor().nam_context().identity(),
+        FieldBytes::new(view.root()).unwrap(),
+    )
+    .unwrap()
+    .with_commission_selection(CommissionSelection {
+        predecessor: 0,
+        through_height: 12,
+    })
+    .unwrap();
+    let other_pool = PlanData::from_witness(&other_pool, view.root()).unwrap();
+    let changed_pool = ClaimData {
+        claim: other_pool.outputs[0].clone(),
+        ..claim.clone()
+    };
+    let mut reset_cursor = plan.clone();
+    let mut statement = reset_cursor.public().unwrap();
+    statement.commission_selection.as_mut().unwrap().predecessor = 1;
+    reset_cursor.statement = cec_api::encode(&statement.encode().unwrap());
+    let altered = vec![
+        (
+            claim_key.clone(),
+            serde_json::to_value(&changed_opening).unwrap(),
+        ),
+        (
+            claim_key.clone(),
+            serde_json::to_value(&changed_pool).unwrap(),
+        ),
+        (
+            key(b"p/dpos-plan/", &plan.id),
+            serde_json::to_value(&reset_cursor).unwrap(),
+        ),
+        (
+            source_key.clone(),
+            serde_json::to_value([76u8; 32]).unwrap(),
+        ),
+    ];
+    for missing in [&claim_key, &candidate_key, &source_key, &status_key] {
+        wallet
+            .store
+            .prepare_export()
+            .unwrap()
+            .dpos_share_fixture_publication_audit(&context, identity, &expected, missing, &altered)
+            .unwrap();
+    }
+    wallet.store.audit_p10_empty_ordinary_rows().unwrap();
+    assert!(
+        wallet
+            .store
+            .audit_p11_zero_ordinary_state(&genesis, view.root(), view.tree_size())
+            .is_err()
+    );
+    wallet
+        .store
+        .dpos_confirm_rows(&plan, tx, (13, 0), None, None)
+        .unwrap();
+    assert_eq!(wallet.store.generation(), generation);
+    drop(view);
+    drop(wallet);
+    let (mut wallet, _) = reopen(&wallet_dir, &keyring, &genesis, &pages).unwrap();
+    wallet.store.audit_dpos_owner().unwrap();
+    assert_eq!(wallet.store.generation(), generation);
+    assert_eq!(wallet.store.dpos_claims().unwrap().len(), 1);
+    assert!(wallet.store.dpos_source_locked(&source).unwrap());
+    assert!(wallet.store.dpos_candidate(&plan.id).unwrap().unwrap() == retained);
+    assert!(wallet.store.dpos_claim(&commitment).unwrap().claim == claim.claim);
+    drop(wallet);
+    fs::remove_dir_all(root).unwrap();
+    eprintln!(
+        "P11 SHARE component PASS: 1 genuine proof; altered proof refuses; real encrypted archive stream and full private dependency audit; protected pending plan and confirmed opening; missing claim/candidate/source/status, changed opening/cross-pool/cursor/source refuse; competing cutoff lock; duplicate Confirm and normal reopen; synthetic inclusion only, native/provider qualification NOT_RUN"
+    );
+}
+
+#[test]
+#[ignore = "P11 final restored successor only; genuine current native view, detached encrypted negative copies"]
+fn genuine_p11_restored_native_view_refuses_private_opening_and_cursor_substitution() {
+    use std::path::PathBuf;
+    let config = PathBuf::from(
+        std::env::var_os("CEC_DPOS_P11_NATIVE_OWNER_CONFIG").expect("EXACT_RESTORED_P11_CONFIG"),
+    );
+    let restored = std::path::Path::new(cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT);
+    assert!(config.starts_with(restored));
+    assert_eq!(std::fs::canonicalize(&config).unwrap(), config);
+    let (mut owner, services) = crate::dpos_i5_native::open_with_services(&config).unwrap();
+    assert!(owner.genesis.ledger().descriptor().dpos_share_recovery());
+    let selected = owner.view.selection_hash();
+    let generation = owner.wallet.store.generation();
+    let summary = crate::wallet_store::pndr_recovery::audit_p11_share_recovery_summary(
+        &mut owner.wallet.store,
+        &mut owner.view,
+        &owner.genesis,
+    )
+    .unwrap();
+    assert_eq!(summary["claims"].as_array().unwrap().len(), 2);
+    owner
+        .wallet
+        .store
+        .prepare_export()
+        .unwrap()
+        .dpos_share_native_fixture_audit(&mut owner.view, &owner.genesis)
+        .unwrap();
+    assert_eq!(owner.wallet.store.generation(), generation);
+    assert_eq!(owner.view.selection_hash(), selected);
+    drop(owner);
+    drop(services);
+    eprintln!(
+        "P11 genuine native-view/private join PASS: original restored successor positive; detached encrypted exact-copy positive; missing/changed opening, missing candidate/source lock, wrong native position/signed inclusion, internally valid C1-only stale source-cursor reset refused against unchanged genuine native C1/C2 credits; no selected generation/protocol effect or new proof/candidate"
+    );
+}

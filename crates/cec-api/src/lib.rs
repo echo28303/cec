@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub mod checkpoints;
 pub mod dpos_p10;
+pub mod dpos_p11;
 pub mod dpos_p5;
 pub mod dpos_p6;
 pub mod dpos_p7;
@@ -171,6 +172,9 @@ pub enum Request {
     DposP9Control {
         action: dpos_p9::Action,
     },
+    DposP11Control {
+        action: dpos_p11::Action,
+    },
     DposP10Control {
         action: dpos_p10::Action,
     },
@@ -229,6 +233,7 @@ impl Request {
             Self::DposP6Control { .. } => "dpos_p6_control",
             Self::DposP7Control { .. } => "dpos_p7_control",
             Self::DposP9Control { .. } => "dpos_p9_control",
+            Self::DposP11Control { .. } => "dpos_p11_control",
             Self::DposP10Control { .. } => "dpos_p10_control",
             Self::GetNetwork => "get_network",
             Self::SubmitPayment { .. } => "submit_payment",
@@ -288,6 +293,9 @@ enum StrictRequest {
     },
     DposP9Control {
         action: dpos_p9::Action,
+    },
+    DposP11Control {
+        action: dpos_p11::Action,
     },
     DposP10Control {
         action: dpos_p10::Action,
@@ -354,6 +362,7 @@ impl<'de> Deserialize<'de> for Request {
             StrictRequest::DposP6Control { action } => Self::DposP6Control { action },
             StrictRequest::DposP7Control { action } => Self::DposP7Control { action },
             StrictRequest::DposP9Control { action } => Self::DposP9Control { action },
+            StrictRequest::DposP11Control { action } => Self::DposP11Control { action },
             StrictRequest::DposP10Control { action } => Self::DposP10Control { action },
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },

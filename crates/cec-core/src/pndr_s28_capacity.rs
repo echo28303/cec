@@ -250,6 +250,21 @@ impl DposP10Local {
     }
 }
 
+/// Existing commission SHARE opening recovery, then disjoint prefix continuation.
+/// Reuses the fixed-four P7 monetary and completion envelope; no public authority.
+pub struct DposP11Local;
+impl DposP11Local {
+    pub const MEMBERS: usize = DposP7Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP7Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P11-LOCAL-ORIGINAL-KIT-SHARE-RECOVERY-v1\0");
+        hash.update(DposP7Local::identity());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;

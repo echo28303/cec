@@ -154,8 +154,8 @@ pub(super) fn capacity(work: &Path) -> w::Capacity {
     }
 }
 pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
-    if l::current_local_root(work).is_some_and(|root| l::is_dpos_p10_root(&root)) {
-        // P10 permits only the maintained original-pair factor rebind and
+    if l::current_local_root(work).is_some_and(|root| l::is_dpos_same_pair_recovery_root(&root)) {
+        // P10/P11 permit only the maintained original-pair factor rebind and
         // takeover. Provider replacement/renewal controls remain closed.
         return !matches!(operation, 40..=43);
     }
@@ -526,8 +526,8 @@ fn i5_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
     }))
 }
 
-fn p10_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
-    if !l::is_dpos_p10_root(root) {
+fn recovery_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
+    if !l::is_dpos_same_pair_recovery_root(root) {
         return Ok(None);
     }
     let inputs = root.join("restored/operator/original-inputs");
@@ -681,7 +681,7 @@ impl Plan {
             l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
         }
         if owners.len() == 1
-            && let Some(imported) = p10_imported_owner(&root, &owners[0])?
+            && let Some(imported) = recovery_imported_owner(&root, &owners[0])?
         {
             owners[0] = imported;
             l::need(raw == l::read(&root.join("provider-setup-plan"), 16384)?.as_slice())?;
@@ -714,14 +714,13 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
     }
-    let p10 =
-        l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_dpos_p10_root(&root));
-    let root = Path::new(if p10 {
-        l::PRIVATE_DPOS_P10
-    } else {
-        l::PRIVATE_DPOS_I5
-    });
-    let label = if p10 { "p" } else { "r" };
+    let recovery_root = l::current_local_root(&driver.sender.work)
+        .filter(|root| l::is_dpos_same_pair_recovery_root(root));
+    let same_pair_restore = recovery_root.is_some();
+    let root = recovery_root
+        .as_deref()
+        .unwrap_or(Path::new(l::PRIVATE_DPOS_I5));
+    let label = if same_pair_restore { "p" } else { "r" };
     l::need(
         driver.replacement.is_none()
             && driver.sender.work == root.join(label).join("send")
@@ -730,8 +729,8 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     )?;
     let raw = l::read(&root.join("provider-setup-plan"), 16384)?;
     let plan = Plan::parse(&raw)?;
-    let owner = &plan.owners[if p10 { 0 } else { 2 }];
-    let inputs = root.join(if p10 {
+    let owner = &plan.owners[if same_pair_restore { 0 } else { 2 }];
+    let inputs = root.join(if same_pair_restore {
         "restored/operator/original-inputs"
     } else {
         "recovery/r/original-inputs"
@@ -2889,14 +2888,19 @@ mod tests {
                 assert!(!original_operation_allowed(&work, op));
             }
         }
-        let p10 = Path::new(l::PRIVATE_DPOS_P10);
-        let work = p10.join("p/send");
-        assert_eq!(capacity(&work), w::Capacity::DposI5LocalV1);
-        for op in [1, 2, 3, 4, 32, 33, 34, 35, 36, 37, 44, 45, 46] {
-            assert!(original_operation_allowed(&work, op));
-        }
-        for op in [40, 41, 42, 43] {
-            assert!(!original_operation_allowed(&work, op));
+        for root in [l::PRIVATE_DPOS_P10, l::PRIVATE_DPOS_P11] {
+            let root = Path::new(root);
+            let work = root.join("p/send");
+            assert_eq!(capacity(&work), w::Capacity::DposI5LocalV1);
+            assert!(j5(&work) && !j6(&work));
+            assert!(upload_only(&work, &root.join("p/recv")));
+            assert!(!upload_only(&work, &root.join("q/recv")));
+            for op in [1, 2, 3, 4, 32, 33, 34, 35, 36, 37, 44, 45, 46] {
+                assert!(original_operation_allowed(&work, op));
+            }
+            for op in [40, 41, 42, 43] {
+                assert!(!original_operation_allowed(&work, op));
+            }
         }
         assert!(!l::is_s28_path(&i5.parent().unwrap().join("run-02/p/send")));
         assert!(j5(&base().join("p/send")) && j5(&base().join("q/send")));

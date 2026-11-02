@@ -1431,7 +1431,7 @@ impl PndrOwnerServices {
             return Err(WalletError::Network);
         }
         if self.genesis.ledger().descriptor().dpos_reserve_recovery() {
-            if let Some(restored) = p10_same_pair_restore_layout(
+            if let Some(restored) = recovery_same_pair_restore_layout(
                 &self.config.original,
                 &self.config.endpoint_root,
                 &self.config.writer_context,
@@ -1606,7 +1606,10 @@ impl PndrOwnerServices {
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
-        if !p7 && !p9 && !p10 && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
+        let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
+        let recovery = p10 || p11;
+        if !p7 && !p9 && !recovery && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1"
+        {
             return Ok(false);
         }
         if !cfg!(feature = "pndr-local-network-candidate")
@@ -1620,7 +1623,9 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if p10 {
+        let binding = if p11 {
+            cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if p10 {
             cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
         } else if p9 {
             cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1630,7 +1635,9 @@ impl PndrOwnerServices {
             cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
         }
         .map_err(|_| WalletError::Network)?;
-        let run_root = if p10 {
+        let run_root = if p11 {
+            cec_core::pndr_p11_binding::RUN_ROOT
+        } else if p10 {
             cec_core::pndr_p10_binding::RUN_ROOT
         } else if p9 {
             cec_core::pndr_p9_binding::RUN_ROOT
@@ -1644,8 +1651,13 @@ impl PndrOwnerServices {
             .iter()
             .find(|owner| owner.endpoint_root == self.config.endpoint_root)
             .ok_or(WalletError::Network)?;
-        if p10 && self.config.current_local_plan.is_none() {
-            let restored = p10_same_pair_restore_layout(
+        if recovery && self.config.current_local_plan.is_none() {
+            let layout = if p11 {
+                p11_same_pair_restore_layout
+            } else {
+                p10_same_pair_restore_layout
+            };
+            let restored = layout(
                 &self.config.original,
                 &self.config.endpoint_root,
                 &self.config.writer_context,
@@ -1665,13 +1677,14 @@ impl PndrOwnerServices {
             {
                 return Err(WalletError::Network);
             }
-            let saved = crate::pndr_owner_restore::P10HistorySourceV1::decode(
-                &read(
-                    &restored.join("original-inputs/history-trust"),
-                    crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
-                )?,
-                &original.0,
-            )?;
+            let saved = crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)?
+                .history(
+                    &read(
+                        &restored.join("original-inputs/history-trust"),
+                        crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+                    )?,
+                    &original.0,
+                )?;
             if self.config.history_helper.path != saved.history_helper_path
                 || hex::encode(self.config.history_helper.sha256) != saved.history_helper_sha256_hex
             {
@@ -1699,7 +1712,7 @@ impl PndrOwnerServices {
             // is reopened, and this service selection grants no financial proof.
             return self.current_local_capacity();
         }
-        if p9 || p10 {
+        if p9 || recovery {
             let receive = read(&selected.owner_root.join("receive-key.cipher"), 65536)?;
             let route = <Id>::from(Sha256::digest(receive.as_slice()));
             if !original_operator_self_route(
@@ -2023,7 +2036,7 @@ impl PndrOwnerServices {
 
     fn current_nam_own_receive(&self) -> Result<bool> {
         if self.check_selected_original_services()? {
-            if let Some(restored) = p10_same_pair_restore_layout(
+            if let Some(restored) = recovery_same_pair_restore_layout(
                 &self.config.original,
                 &self.config.endpoint_root,
                 &self.config.writer_context,
@@ -2116,8 +2129,8 @@ impl PndrOwnerServices {
             && self.config.replacement_bootstrap.is_none()
         {
             let descriptor = self.genesis.ledger().descriptor();
-            let p10 = descriptor.dpos_reserve_recovery();
-            if !p10 {
+            let recovery = descriptor.dpos_reserve_recovery() || descriptor.dpos_share_recovery();
+            if !recovery {
                 self.check_dpos_i5_profile()?;
             }
             let restored = i5_same_pair_restore_layout(
@@ -2127,8 +2140,8 @@ impl PndrOwnerServices {
                 &self.config.owner_root,
             )
             .or_else(|| {
-                if p10 {
-                    p10_same_pair_restore_layout(
+                if recovery {
+                    recovery_same_pair_restore_layout(
                         &self.config.original,
                         &self.config.endpoint_root,
                         &self.config.writer_context,
@@ -5616,11 +5629,50 @@ pub(crate) fn p10_same_pair_restore_layout(
     writer: &Path,
     owner_root: &Path,
 ) -> Option<PathBuf> {
-    let restored = Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
-    (original == restored.join("original-inputs/original")
-        && endpoint == Path::new(cec_core::pndr_p10_binding::RUN_ROOT).join("p")
-        && writer == restored.join("writer-context")
-        && (owner_root == restored || owner_root == restored.join("owner")))
+    selected_recovery_layout(
+        crate::pndr_owner_restore::RecoveryProfile::ReserveP10,
+        original,
+        endpoint,
+        writer,
+        owner_root,
+    )
+}
+pub(crate) fn p11_same_pair_restore_layout(
+    original: &Path,
+    endpoint: &Path,
+    writer: &Path,
+    owner_root: &Path,
+) -> Option<PathBuf> {
+    selected_recovery_layout(
+        crate::pndr_owner_restore::RecoveryProfile::ShareP11,
+        original,
+        endpoint,
+        writer,
+        owner_root,
+    )
+}
+pub(crate) fn recovery_same_pair_restore_layout(
+    original: &Path,
+    endpoint: &Path,
+    writer: &Path,
+    owner_root: &Path,
+) -> Option<PathBuf> {
+    p10_same_pair_restore_layout(original, endpoint, writer, owner_root)
+        .or_else(|| p11_same_pair_restore_layout(original, endpoint, writer, owner_root))
+}
+fn selected_recovery_layout(
+    profile: crate::pndr_owner_restore::RecoveryProfile,
+    original: &Path,
+    endpoint: &Path,
+    writer: &Path,
+    owner_root: &Path,
+) -> Option<PathBuf> {
+    let restored = profile.restored_root();
+    (original.as_os_str() == restored.join("original-inputs/original").as_os_str()
+        && endpoint.as_os_str() == profile.run_root().join("p").as_os_str()
+        && writer.as_os_str() == restored.join("writer-context").as_os_str()
+        && (owner_root.as_os_str() == restored.as_os_str()
+            || owner_root.as_os_str() == restored.join("owner").as_os_str()))
     .then(|| restored.to_path_buf())
 }
 
@@ -5655,6 +5707,64 @@ fn i5_fenced_writer_epoch(previous: u64, next_session: Id, writer: &[u8]) -> Res
 #[cfg(test)]
 mod i5_same_pair_restore_tests {
     use super::*;
+    #[test]
+    fn p11_restored_layout_requires_exact_share_original_successor_and_endpoint() {
+        let run = Path::new(cec_core::pndr_p11_binding::RUN_ROOT);
+        let restored = Path::new(cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT);
+        let original = restored.join("original-inputs/original");
+        let endpoint = run.join("p");
+        let writer = restored.join("writer-context");
+        assert_eq!(
+            p11_same_pair_restore_layout(&original, &endpoint, &writer, restored),
+            Some(restored.to_path_buf())
+        );
+        assert!(p10_same_pair_restore_layout(&original, &endpoint, &writer, restored).is_none());
+        assert_eq!(
+            p11_same_pair_restore_layout(&original, &endpoint, &writer, &restored.join("owner")),
+            Some(restored.to_path_buf())
+        );
+        for (o, e, w, r) in [
+            (
+                run.join("w/operator/original"),
+                endpoint.clone(),
+                writer.clone(),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                run.join("q"),
+                writer.clone(),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                endpoint.clone(),
+                restored.join("./writer-context"),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                endpoint.clone(),
+                restored.join("../writer-context"),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                endpoint.clone(),
+                writer.clone(),
+                run.join("w/operator"),
+            ),
+            (
+                original.clone(),
+                endpoint.clone(),
+                writer.clone(),
+                PathBuf::from(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT),
+            ),
+        ] {
+            assert!(p11_same_pair_restore_layout(&o, &e, &w, &r).is_none());
+        }
+    }
+
     #[test]
     fn p10_restored_layout_does_not_reopen_original_or_accept_other_destination() {
         let run = Path::new(cec_core::pndr_p10_binding::RUN_ROOT);

@@ -2665,6 +2665,14 @@ mod startup_pending_tests {
     #[test]
     fn p10_startup_rehydrates_only_authenticated_published_successor_without_minting() -> Result<()>
     {
+        check_original_pair_published_restart(l::PRIVATE_DPOS_P10)
+    }
+    #[test]
+    fn p11_startup_rehydrates_only_authenticated_published_successor_without_minting() -> Result<()>
+    {
+        check_original_pair_published_restart(l::PRIVATE_DPOS_P11)
+    }
+    fn check_original_pair_published_restart(selected_root: &str) -> Result<()> {
         let metrics = Metrics::default();
         let enrollments = [bare_writer_enrollment(0)?, bare_writer_enrollment(1)?];
         let (mut pair, initial) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
@@ -2690,7 +2698,7 @@ mod startup_pending_tests {
         published.native.head = [51; 32];
         published.native.command_kind = 2;
         let current = signed_statement(&pair, published.clone(), 10, false)?;
-        let work = Path::new(l::PRIVATE_DPOS_P10).join("p/send");
+        let work = Path::new(selected_root).join("p/send");
         let frame = |entries: &[&v::Transaction]| -> Result<Vec<u8>> {
             let mut out =
                 discovery_response_prefix(pair.capacity, &current.encode()?, entries.len())?;
@@ -2760,6 +2768,34 @@ mod startup_pending_tests {
         // receives no issuer seed, provider mutator or key-generation capability.
         assert!(published_successor_restart_work(&work));
         let installed = check(&work, &saved, &saved, &scope)?;
+        // Cold reopening must retain this writer for another publication, not
+        // require a second FENCE or a fresh grant. Discovery authenticates the
+        // complete prefix; this checks the exact startup gate at its newer tip.
+        let mut later = published.clone();
+        later.request = [52; 32];
+        later.native.parent = published.native.head;
+        later.native.head = [53; 32];
+        let later = signed_statement(&pair, later, 20, false)?;
+        let mut later_history = discovery_response_prefix(pair.capacity, &later.encode()?, 3)?;
+        for entry in [&fence, &current, &later] {
+            l::blob(&mut later_history, &entry.encode()?)?;
+        }
+        let later_proof = check_i5_published_writer_context(
+            &work,
+            &pair,
+            &later,
+            &later,
+            &later.statement.native,
+            &fence,
+            &later_history,
+        )?;
+        assert!(later_proof.statement() == proof.statement());
+        let later_scope = i5_bare_writer_scope(&pair, &later_proof)?;
+        assert_eq!(scope, later_scope);
+        let reopened = check(&work, &saved, &saved, &later_scope)?;
+        for domain in 0..2 {
+            assert_eq!(installed[domain].bytes(), reopened[domain].bytes());
+        }
         // The same authenticated successor remains valid at the retained I5
         // service path, without opening any historical fixture or private key.
         let i5_work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
@@ -2846,16 +2882,16 @@ mod startup_pending_tests {
         swapped.swap(0, 1);
         assert!(check(&work, &swapped, &swapped, &scope).is_err());
         assert!(check(&work, &saved, &saved, b"missing authenticated scope").is_err());
-        let run = Path::new(l::PRIVATE_DPOS_P10);
-        for wrong in [
-            run.join("q/send"),
-            run.join("p/recv"),
-            run.join("p/./send"),
-            run.parent().unwrap().join("run-01/p/send"),
-            run.parent().unwrap().join("run-02/p/send"),
-            run.parent().unwrap().join("run-03/p/send"),
-            run.parent().unwrap().join("run-05/p/send"),
-        ] {
+        let run = Path::new(selected_root);
+        for wrong in [run.join("q/send"), run.join("p/recv"), run.join("p/./send")]
+            .into_iter()
+            .chain(
+                ["run-00", "run-01", "run-02", "run-03", "run-04", "run-05"]
+                    .into_iter()
+                    .map(|name| run.parent().unwrap().join(name).join("p/send"))
+                    .filter(|path| path != &work),
+            )
+        {
             assert!(!published_successor_restart_work(&wrong));
             assert!(check(&wrong, &saved, &saved, &scope).is_err());
             assert!(
@@ -5054,6 +5090,7 @@ fn published_successor_restart_work(work: &Path) -> bool {
     [
         Path::new(l::PRIVATE_DPOS_I5).join("r/send"),
         Path::new(l::PRIVATE_DPOS_P10).join("p/send"),
+        Path::new(l::PRIVATE_DPOS_P11).join("p/send"),
     ]
     .iter()
     .any(|selected| work.as_os_str() == selected.as_os_str())

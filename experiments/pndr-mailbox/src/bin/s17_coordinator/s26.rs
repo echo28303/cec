@@ -381,11 +381,11 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     }
     l::need(l::read(&original, 160)?.as_slice() == driver.sender.pair.original)?;
     let root = driver.sender.work.parent().ok_or(Error::Denied)?;
-    let p10 =
-        l::current_local_root(&driver.sender.work).is_some_and(|run| l::is_dpos_p10_root(&run));
+    let recovery_root = l::current_local_root(&driver.sender.work)
+        .filter(|run| l::is_dpos_same_pair_recovery_root(run));
     l::need(
-        root == if p10 {
-            Path::new(l::PRIVATE_DPOS_P10).join("p")
+        root == if let Some(recovery_root) = recovery_root {
+            recovery_root.join("p")
         } else {
             Path::new(if imported.is_some() {
                 l::PRIVATE_DPOS_I5

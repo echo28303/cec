@@ -37,10 +37,12 @@ pub fn assemble(
     let p7 = root == Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
     let p9 = root == Path::new(cec_core::pndr_p9_binding::RUN_ROOT);
     let p10 = root == Path::new(cec_core::pndr_p10_binding::RUN_ROOT);
+    let p11 = root == Path::new(cec_core::pndr_p11_binding::RUN_ROOT);
     if (!p6
         && !p7
         && !p9
         && !p10
+        && !p11
         && root
             != Path::new(
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01",
@@ -63,10 +65,12 @@ pub fn assemble(
         .as_str()
         .ok_or("P5_ASSEMBLY_OPERATION")?;
     // P6 and P7 relay handover data only. Its payments use normal owner submission.
-    if p6 || p7 || p9 || p10 {
+    if p6 || p7 || p9 || p10 || p11 {
         if !matches!(operation, "manifest" | "completion") || {
             let genesis = load_genesis(run)?;
-            !(if p10 {
+            !(if p11 {
+                genesis.ledger().descriptor().dpos_share_recovery()
+            } else if p10 {
                 genesis.ledger().descriptor().dpos_reserve_recovery()
             } else if p9 {
                 genesis.ledger().descriptor().dpos_reserve_capture()

@@ -88,7 +88,7 @@ class P10Plumbing(unittest.TestCase):
         hashes={name:hashlib.sha256(name.encode()).hexdigest() for name in lab.PROFILE_FILES}
         identity={'schema':'cec-lab-profile-identity-v1','profile_name':lab.ACTIVE_PROFILE_NAME,
             'profile_id_hex':'11'*32,'artifact_sha256':hashes,'driver_sha256':lab.digest(Path(lab.__file__)),
-            **{f'dpos_{name}_local_profile_hex':f'{i:02x}'*32 for i,name in enumerate(('i5','p3','p5','p6','p7','p9','p10'),2)}}
+            **{f'dpos_{name}_local_profile_hex':f'{i:02x}'*32 for i,name in enumerate(('i5','p3','p5','p6','p7','p9','p10','p11'),2)}}
         lab.validate_profile_identity(identity,hashes)
         for invalid in (None,True,'ab'*31,'GG'*32):
             bad=copy.deepcopy(identity);bad['dpos_p10_local_profile_hex']=invalid

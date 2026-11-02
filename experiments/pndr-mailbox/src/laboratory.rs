@@ -35,6 +35,8 @@ pub const PRIVATE_DPOS_P7: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
 pub const PRIVATE_DPOS_P10: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
+pub const PRIVATE_DPOS_P11: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
 pub const PRIVATE_DPOS_P9: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
@@ -61,8 +63,16 @@ pub fn is_dpos_p9_root(path: &Path) -> bool {
 pub fn is_dpos_p10_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(PRIVATE_DPOS_P10).as_os_str()
 }
+pub fn is_dpos_p11_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(PRIVATE_DPOS_P11).as_os_str()
+}
+/// Routing only: both profiles independently authenticate the original pair,
+/// kit/enrollment and signed writer ancestry before recovery authority opens.
+pub fn is_dpos_same_pair_recovery_root(path: &Path) -> bool {
+    is_dpos_p10_root(path) || is_dpos_p11_root(path)
+}
 pub fn is_dpos_original_operator_root(path: &Path) -> bool {
-    is_dpos_p7_root(path) || is_dpos_p9_root(path) || is_dpos_p10_root(path)
+    is_dpos_p7_root(path) || is_dpos_p9_root(path) || is_dpos_same_pair_recovery_root(path)
 }
 /// Existing finite 4096 DATA envelope. Original authority is checked separately.
 pub fn uses_dpos_local_capacity(path: &Path) -> bool {
@@ -108,17 +118,19 @@ fn is_dpos_p9_path(path: &Path) -> bool {
                 .all(|part| !matches!(part, "" | "." | ".."))
     })
 }
-fn is_dpos_p10_path(path: &Path) -> bool {
-    path.to_str().is_some_and(|text| {
-        (text == PRIVATE_DPOS_P10
-            || text
-                .strip_prefix(PRIVATE_DPOS_P10)
-                .is_some_and(|tail| tail.starts_with('/')))
-            && text
-                .split('/')
-                .skip(1)
-                .all(|part| !matches!(part, "" | "." | ".."))
-    })
+fn is_dpos_recovery_path(path: &Path, root: &Path) -> bool {
+    path.to_str()
+        .zip(root.to_str())
+        .is_some_and(|(text, root)| {
+            (text == root
+                || text
+                    .strip_prefix(root)
+                    .is_some_and(|tail| tail.starts_with('/')))
+                && text
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !matches!(part, "" | "." | ".."))
+        })
 }
 fn is_dpos_i5_path(path: &Path) -> bool {
     path.to_str().is_some_and(|text| {
@@ -180,6 +192,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(PRIVATE_DPOS_P7),
         PathBuf::from(PRIVATE_DPOS_P9),
         PathBuf::from(PRIVATE_DPOS_P10),
+        PathBuf::from(PRIVATE_DPOS_P11),
         PathBuf::from(PRIVATE_S29),
         PathBuf::from(PRIVATE_S29_SECOND),
         PathBuf::from(PRIVATE_S30),
@@ -192,7 +205,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
             && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
             && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
             && (!is_dpos_p9_root(root) || is_dpos_p9_path(path))
-            && (!is_dpos_p10_root(root) || is_dpos_p10_path(path))
+            && (!is_dpos_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
     })
 }
 pub fn is_s28_capacity_path(path: &Path) -> bool {
@@ -207,6 +220,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(PRIVATE_DPOS_P7),
             PathBuf::from(PRIVATE_DPOS_P9),
             PathBuf::from(PRIVATE_DPOS_P10),
+            PathBuf::from(PRIVATE_DPOS_P11),
             parent.join("run-03"),
             parent.join("run-04"),
             parent.join("capacity-recovery-01/offline"),
@@ -225,7 +239,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
                 && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
                 && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
                 && (!is_dpos_p9_root(root) || is_dpos_p9_path(path))
-                && (!is_dpos_p10_root(root) || is_dpos_p10_path(path))
+                && (!is_dpos_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
         })
         && path.components().all(|part| {
             matches!(
@@ -2777,8 +2791,52 @@ mod current_local_policy_tests {
     }
 
     #[test]
+    fn p11_storage_scope_selects_exact_original_and_restored_namespaces() {
+        let root = Path::new(PRIVATE_DPOS_P11);
+        assert!(is_dpos_p11_root(root));
+        assert!(is_dpos_same_pair_recovery_root(root));
+        for tail in [
+            "p/send",
+            "p/recv",
+            "p/sa",
+            "restored/operator/original-inputs",
+            "archive-work",
+            "clock",
+        ] {
+            let path = root.join(tail);
+            assert_eq!(current_local_root(&path).as_deref(), Some(root));
+            assert!(inside(&path).is_ok());
+            assert!(is_s28_capacity_path(&path));
+        }
+        for foreign_run in ["run-00", "run-02", "run-03", "run-04"] {
+            let other = root.parent().unwrap().join(foreign_run);
+            assert!(!is_dpos_p11_root(&other));
+            for tail in ["p/send", "restored/operator/original-inputs"] {
+                let path = other.join(tail);
+                assert!(current_local_root(&path).is_none());
+                assert!(!is_s28_capacity_path(&path));
+                assert!(inside(&path).is_err());
+            }
+        }
+        for text in [
+            format!("{PRIVATE_DPOS_P11}-extra/p/send"),
+            format!("{PRIVATE_DPOS_P11}/p/./send"),
+            format!("{PRIVATE_DPOS_P11}/p/../p/send"),
+            format!("{PRIVATE_DPOS_P11}//p/send"),
+        ] {
+            assert!(current_local_root(Path::new(&text)).is_none());
+            assert!(inside(Path::new(&text)).is_err());
+        }
+    }
+
+    #[test]
     fn original_operator_storage_scope_selects_existing_capacity_without_old_authority_roots() {
-        for selected_root in [PRIVATE_DPOS_P7, PRIVATE_DPOS_P9, PRIVATE_DPOS_P10] {
+        for selected_root in [
+            PRIVATE_DPOS_P7,
+            PRIVATE_DPOS_P9,
+            PRIVATE_DPOS_P10,
+            PRIVATE_DPOS_P11,
+        ] {
             let root = Path::new(selected_root);
             assert!(is_dpos_original_operator_root(root));
             assert!(!is_dpos_i5_root(root));

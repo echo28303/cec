@@ -63,6 +63,7 @@ impl Config {
     }
     pub fn native_commission_shares(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP7Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::DposP11Local::identity()
     }
     pub fn native_reserve_capture(self) -> bool {
         self.local_profile == cec_core::pndr_s28_capacity::DposP9Local::identity()
@@ -156,6 +157,14 @@ pub struct Diagnostics {
     pub evidence: EvidenceStatus,
 }
 impl State {
+    /// Authenticated membership queries for private-owner recovery auditing.
+    pub fn claim_spent(&self, nullifier: Id) -> bool {
+        self.spent.contains(&nullifier)
+    }
+    pub fn source_consumed(&self, source: Id) -> bool {
+        self.consumed.contains(&source)
+    }
+
     pub fn initialize(genesis: &Genesis, trust: &Trust, config: Config) -> Result<Self> {
         config.validate()?;
         let authenticated =

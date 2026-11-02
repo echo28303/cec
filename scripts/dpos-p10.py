@@ -115,11 +115,11 @@ class Journey(shared.Journey):
         if self.clock_origin is None:
             return super().clock()
         now = int(time.time())
-        prior_clock = int.from_bytes((ROOT / 'clock').read_bytes(), 'big')
+        prior_clock = int.from_bytes((self.root / 'clock').read_bytes(), 'big')
         need(self.clock_origin <= prior_clock <= now < self.clock_origin + self.budgets['funded_seconds'] - 1,
              'REAL_ORIGINAL_FUNDED_CLOCK')
         # Keep one inode visible in the restore mount while advancing actual UTC.
-        with (ROOT / 'clock').open('r+b', buffering=0) as stream:
+        with (self.root / 'clock').open('r+b', buffering=0) as stream:
             need(os.pwrite(stream.fileno(), now.to_bytes(8, 'big'), 0) == 8, 'COMPLETE_PROVIDER_CLOCK')
             os.fsync(stream.fileno())
         if self.provider is not None:
@@ -128,27 +128,28 @@ class Journey(shared.Journey):
     def sandbox(self, argv, stale_request=False):
         args = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                 '--unshare-user', '--die-with-parent', '--tmpfs', '/tmp',
-                '--perms', '0700', '--tmpfs', str(ROOT.parent),
-                '--perms', '0700', '--dir', str(ROOT),
-                '--perms', '0700', '--dir', str(ROOT / 'native'),
-                '--perms', '0700', '--dir', str(ROOT / 'native/bin'),
-                '--perms', '0700', '--dir', str(ROOT / 'saved-recovery')]
+                '--perms', '0700', '--tmpfs', str(self.isolation_root()),
+                '--perms', '0700', '--dir', str(self.root.parent),
+                '--perms', '0700', '--dir', str(self.root),
+                '--perms', '0700', '--dir', str(self.root / 'native'),
+                '--perms', '0700', '--dir', str(self.root / 'native/bin'),
+                '--perms', '0700', '--dir', str(self.root / 'saved-recovery')]
         for name in ('manifest.json', 'engine-genesis.json', 'pndr-local-authorization.json', 'profile'):
-            path = ROOT / 'native' / name
+            path = self.root / 'native' / name
             args += ['--ro-bind', str(path), str(path)]
         for role in ('wallet', 'helper'):
             path = Path(self.roles[role]['path'])
-            need(path.parent == ROOT / 'native/bin', 'EXACT_ALLOWED_NATIVE_TOOL')
+            need(path.parent == self.root / 'native/bin', 'EXACT_ALLOWED_NATIVE_TOOL')
             args += ['--ro-bind', str(path), str(path)]
         for name in ('runtime.json', 'saved-recovery/operator-original-kit',
                      'saved-recovery/operator-trust.json', 'clock', 'original-owner-offline.json'):
-            path = ROOT / name
+            path = self.root / name
             args += ['--ro-bind', str(path), str(path)]
         for name in ('p', 'restored', 'recovery', 'restore-control'):
-            path = ROOT / name
+            path = self.root / name
             args += ['--bind', str(path), str(path)]
         if stale_request:
-            path = ROOT / 'saved-stale-writer-request'
+            path = self.root / 'saved-stale-writer-request'
             args += ['--ro-bind', str(path), str(path)]
         return args + list(map(str, argv))
 
@@ -165,24 +166,36 @@ class Journey(shared.Journey):
                 height, _ = self.prefix()
             request = dict(height=height, command=command)
         self.serial += 1
-        (ROOT / 'restore-control').mkdir(mode=0o700, exist_ok=True)
-        source = ROOT / f'restore-control/{self.serial}-{stage}-input.json'
-        target = ROOT / f'restore-control/{self.serial}-{stage}-output.json'
+        (self.root / 'restore-control').mkdir(mode=0o700, exist_ok=True)
+        source = self.root / f'restore-control/{self.serial}-{stage}-input.json'
+        target = self.root / f'restore-control/{self.serial}-{stage}-output.json'
         save(source, request)
-        argv = [self.roles['wallet']['path'], 'dpos-p10-journey', stage, source, target]
+        argv = [self.roles['wallet']['path'], f'dpos-{self.profile}-journey', stage, source, target]
         if self.lost:
             argv = self.sandbox(argv, stale_request=stage == 'check-stale-writer')
         self.call(stage, argv, self.budgets['restore_seconds'] if stage.startswith('restore')
                   else self.budgets['phase_seconds'])
         return read(target)
 
-    def lose_device(self, pending):
+    def isolation_root(self):
+        return self.root.parent
+
+    def excluded_fixtures(self):
+        return [self.root.parent / old for old in ('run-01', 'run-02', 'run-03')]
+
+    def check_pre_loss_state(self, pending):
         need(pending['claims'] == [] and all(c['action'] == 11 for c in pending['candidates']),
              'NO_PRELOSS_REALIZATION_OPENING_OR_PROOF')
+
+    def loss_probes(self):
+        return {}
+
+    def lose_device(self, pending):
+        self.check_pre_loss_state(pending)
         for name in ('restored', 'recovery', 'restore-control'):
-            (ROOT / name).mkdir(mode=0o700, exist_ok=True)
-        need(not (ROOT / 'restored/operator').exists(), 'ABSENT_RESTORE_DESTINATION')
-        lost = [ROOT / name for name in ('w', 'history', 'handover-history')]
+            (self.root / name).mkdir(mode=0o700, exist_ok=True)
+        need(not (self.root / 'restored/operator').exists(), 'ABSENT_RESTORE_DESTINATION')
+        lost = [self.root / name for name in ('w', 'history', 'handover-history')]
         # Original owner tools are one-shot processes. No live owned worker may
         # retain an open lost-device file at the cut, including provider workers.
         handles = []
@@ -206,14 +219,14 @@ class Journey(shared.Journey):
             sample = next((p for p in directory.rglob('*') if p.is_file()), None)
             need(sample is not None, 'REAL_LOST_DEVICE_DATA')
             return sample
-        probes = dict(database=representative(ROOT / 'w/operator/wallet/indexed-objects-v2'),
-                      keyring=representative(ROOT / 'w/operator/keyring'),
-                      backend=ROOT / 'w/operator/recovery-backend',
-                      private_history_cache=representative(ROOT / 'history'),
-                      controller_artifact=ROOT / 'original-kit-digests.json')
+        probes = dict(database=representative(self.root / 'w/operator/wallet/indexed-objects-v2'),
+                      keyring=representative(self.root / 'w/operator/keyring'),
+                      backend=self.root / 'w/operator/recovery-backend',
+                      private_history_cache=representative(self.root / 'history'),
+                      controller_artifact=self.root / 'original-kit-digests.json', **self.loss_probes())
         need(all(p.is_file() for p in probes.values()), 'REPRESENTATIVE_PRIVATE_FILES_EXIST')
-        (ROOT / 'w').chmod(0)
-        save(ROOT / 'original-owner-offline.json', dict(schema='cec-dpos-s05-p10-original-offline-v1'))
+        (self.root / 'w').chmod(0)
+        save(self.root / 'original-owner-offline.json', dict(schema=f'cec-dpos-s05-{self.profile}-original-offline-v1'))
         self.lost = True
         for role in ('database', 'keyring', 'backend'):
             try:
@@ -225,7 +238,7 @@ class Journey(shared.Journey):
         # The user/mount boundary must also deny host-process root aliases.
         aliases = [Path('/proc') / str(pid) / 'root' / str(path).lstrip('/')
                    for pid in (os.getpid(), self.provider.pid) for path in probes.values()]
-        excluded = [ROOT.parent / old for old in ('run-01', 'run-02', 'run-03')]
+        excluded = self.excluded_fixtures()
         script = ("import os,socket,struct,sys\n"
                   "p,u,g=struct.unpack('3i',socket.socket(fileno=int(sys.argv[1])).getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))\n"
                   "assert p>0 and u==os.getuid()\n"

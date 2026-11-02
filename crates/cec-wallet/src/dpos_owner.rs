@@ -176,6 +176,7 @@ fn check_admitted_history(
                 | "cec-network-dpos-s05-p7-local-v1"
                 | "cec-network-dpos-s05-p9-local-v1"
                 | "cec-network-dpos-s05-p10-local-v1"
+                | "cec-network-dpos-s05-p11-local-v1"
         )
     ) || !admitted.dpos_enabled()
         || !admitted.network_admission_allowed()
@@ -198,13 +199,17 @@ impl CurrentWallet {
                 "cec-network-dpos-s05-p7-local-v1"
                     | "cec-network-dpos-s05-p9-local-v1"
                     | "cec-network-dpos-s05-p10-local-v1"
+                    | "cec-network-dpos-s05-p11-local-v1"
             )
         ) {
             let permit = descriptor
                 .local_pndr_authorization()
                 .ok_or(WalletError::Network)?;
             let p10 = raw["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
-            let binding = if p10 {
+            let p11 = raw["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
+            let binding = if p11 {
+                cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
+            } else if p10 {
                 cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
             } else if raw["schema_version"] == "cec-network-dpos-s05-p9-local-v1" {
                 cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
@@ -216,12 +221,12 @@ impl CurrentWallet {
             if owner.owner_key != self.wallet.nam_owner()?.bytes() {
                 return Err(WalletError::Network);
             }
-            let wallet_root = if p10
-                && self
-                    .config
-                    .wallet_dir
-                    .starts_with(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT)
-            {
+            let restored = if p11 {
+                cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT
+            } else {
+                cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT
+            };
+            let wallet_root = if (p10 || p11) && self.config.wallet_dir.starts_with(restored) {
                 let head = self.wallet.store.joint_head()?;
                 let authority = head
                     .publication_authority()
@@ -234,7 +239,7 @@ impl CurrentWallet {
                 if authority.generation() == 0 {
                     return Err(WalletError::RecoveryGuarded);
                 }
-                std::path::PathBuf::from(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT)
+                std::path::PathBuf::from(restored)
             } else {
                 owner.owner_root.clone()
             };

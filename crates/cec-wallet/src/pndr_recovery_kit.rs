@@ -847,6 +847,7 @@ fn semantic_check(
         serde_json::from_slice(history_bytes).map_err(|_| WalletError::Artifact)?;
     if history_schema["schema"] == crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA
         || history_schema["schema"] == crate::pndr_owner_restore::P10_HISTORY_SOURCE_SCHEMA
+        || history_schema["schema"] == crate::pndr_owner_restore::P11_HISTORY_SOURCE_SCHEMA
     {
         crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
     } else {

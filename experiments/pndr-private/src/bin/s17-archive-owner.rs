@@ -28,7 +28,9 @@ const DPOS_P9_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
 const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
-const ROOTS: [&str; 26] = [
+const DPOS_P11_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
+const ROOTS: [&str; 27] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -44,6 +46,7 @@ const ROOTS: [&str; 26] = [
     DPOS_P7_ROOT,
     DPOS_P9_ROOT,
     DPOS_P10_ROOT,
+    DPOS_P11_ROOT,
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
@@ -102,6 +105,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         DPOS_P7_ROOT,
         DPOS_P9_ROOT,
         DPOS_P10_ROOT,
+        DPOS_P11_ROOT,
         S28_THIRD_ROOT,
         S28_FOURTH_ROOT,
         S28_OFFLINE_ROOT,
@@ -351,7 +355,8 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
                 || original_path.starts_with(DPOS_P9_ROOT)
-                || original_path.starts_with(DPOS_P10_ROOT)),
+                || original_path.starts_with(DPOS_P10_ROOT)
+                || original_path.starts_with(DPOS_P11_ROOT)),
             Error::Context,
         )?;
     }
@@ -798,6 +803,228 @@ mod tests {
         }
     }
 
+    #[test]
+    fn p11_archive_scope_preserves_same_root_and_codec_boundaries() {
+        let root = Path::new(DPOS_P11_ROOT);
+        let original = root.join("w/operator/original");
+        let imported = root.join("restored/operator/original-inputs/original");
+        let provider = root.join("p/enrollment");
+        for source in [&original, &imported] {
+            assert!(inside(source).is_ok());
+            assert!(s28_scope(&[source, &provider]).is_ok());
+        }
+        for other in [
+            root.parent().unwrap().join("run-02/w/operator/original"),
+            root.parent().unwrap().join("run-03/w/operator/original"),
+            root.join("w/operator/../original"),
+            PathBuf::from(format!("{DPOS_P11_ROOT}-other/w/operator/original")),
+        ] {
+            assert!(inside(&other).is_err());
+            assert!(s28_scope(&[&other]).is_err());
+        }
+        assert!(s28_scope(&[&original, &Path::new(DPOS_P10_ROOT).join("p/enrollment")]).is_err());
+        for tag in [S28_LOCAL_TAG, DPOS_I5_TAG] {
+            let mut request = tag.to_vec();
+            request.push(1);
+            assert!(matches!(run(&request), Err(Error::Permission)));
+        }
+    }
+
+    /// An actual hash-pinned executable sees only synthetic private backend data
+    /// under the exact P11 paths. The mount overlay leaves the real prospective
+    /// restore destination absent, and hides every retained native fixture.
+    #[test]
+    #[ignore = "requires CEC_P11_ARCHIVE_WORKER, CEC_P11_ARCHIVE_WORKER_SHA256 and bubblewrap"]
+    fn p11_frozen_binary_accepts_original_and_imported_namespaces_and_refuses_substitution() {
+        use sha2::{Digest, Sha256};
+        use std::{os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_P11_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected = std::env::var("CEC_P11_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        assert!(worker.is_absolute() && worker.canonicalize().unwrap() == worker);
+        assert!(!worker.starts_with(Path::new(DPOS_P11_ROOT).parent().unwrap().parent().unwrap()));
+        let metadata = fs::symlink_metadata(&worker).unwrap();
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(metadata.mode() & 0o7777, 0o500);
+        assert_eq!(expected.len(), 64);
+        assert!(
+            expected
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        let check_worker = || {
+            assert_eq!(
+                Sha256::digest(fs::read(&worker).unwrap())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+                expected
+            )
+        };
+        check_worker();
+        let owned = std::env::temp_dir().join(format!(
+            "cec-p11-frozen-archive-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&owned).unwrap();
+        assert!(fs::read_dir(&owned).unwrap().next().is_none());
+        let shadow = owned.join("run");
+        fs::DirBuilder::new().mode(0o700).create(&shadow).unwrap();
+        let write_private = |path: &Path, bytes: &[u8]| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+        };
+        write_private(
+            &owned.join("P11-ARCHIVE-PREFLIGHT"),
+            b"disposable synthetic backend only\n",
+        );
+        for path in [
+            "w",
+            "w/operator",
+            "restored",
+            "restored/operator",
+            "restored/operator/original-inputs",
+        ] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(shadow.join(path))
+                .unwrap();
+        }
+        let root = Path::new(DPOS_P11_ROOT);
+        let encode = |tag: &[u8], role: u8, paths: &[&Path]| {
+            let mut raw = tag.to_vec();
+            raw.push(role);
+            for path in paths {
+                let bytes = path.to_str().unwrap().as_bytes();
+                raw.extend((bytes.len() as u32).to_be_bytes());
+                raw.extend(bytes);
+            }
+            raw
+        };
+        let invoke = |name: &str, raw: &[u8]| {
+            write_private(&shadow.join(name), raw);
+            check_worker();
+            let output = Command::new("bwrap")
+                .args([
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--unshare-user",
+                    "--die-with-parent",
+                    "--tmpfs",
+                ])
+                .arg(root.parent().unwrap().parent().unwrap())
+                .arg("--dir")
+                .arg(root.parent().unwrap())
+                .arg("--dir")
+                .arg(root)
+                .arg("--bind")
+                .arg(&shadow)
+                .arg(root)
+                .arg(&worker)
+                .arg(root.join(name))
+                .output()
+                .expect("ISOLATED_FROZEN_WORKER");
+            check_worker();
+            output
+        };
+        let context = [1u8; 160];
+        for (name, relative) in [
+            ("original", "w/operator"),
+            ("imported", "restored/operator/original-inputs"),
+        ] {
+            let source = root.join(relative).join("original");
+            let backend = root.join(relative).join("software-backend");
+            let host_source = shadow.join(relative).join("original");
+            write_private(&host_source, &context);
+            let enrolled = invoke(
+                &format!("{name}-enroll.request"),
+                &encode(TAG, 1, &[&source, &backend]),
+            );
+            assert!(enrolled.status.success(), "ACTUAL_NAMESPACE_ENROLL_REFUSED");
+            assert_eq!(enrolled.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=1\n");
+            let host_backend = shadow.join(relative).join("software-backend");
+            // The host inspects synthetic bytes; no lost-device authority exists.
+            let expected_enrollment = enrollment(&context).unwrap();
+            SoftwareBackend::read_owner_private(
+                &host_backend,
+                &expected_enrollment,
+                Route::Recovery,
+            )
+            .expect("GENUINE_BACKEND");
+            let before = fs::read(&host_backend).unwrap();
+            let public = root.join(relative).join("recovery-public");
+            let opened = invoke(
+                &format!("{name}-open.request"),
+                &encode(TAG, 6, &[&source, &backend, &public]),
+            );
+            assert!(
+                opened.status.success(),
+                "ACTUAL_NAMESPACE_BACKEND_OPEN_REFUSED"
+            );
+            assert_eq!(opened.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=6\n");
+            assert!(
+                !fs::read(shadow.join(relative).join("recovery-public"))
+                    .unwrap()
+                    .is_empty()
+            );
+            let wrong_source = root.join(relative).join("wrong-original");
+            let mut wrong = context;
+            wrong[0] ^= 1;
+            write_private(&shadow.join(relative).join("wrong-original"), &wrong);
+            let refused = invoke(
+                &format!("{name}-owner.request"),
+                &encode(TAG, 6, &[&wrong_source, &backend, &public]),
+            );
+            assert_eq!(refused.status.code(), Some(10));
+            assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
+            let role = invoke(
+                &format!("{name}-role.request"),
+                &encode(DPOS_I5_TAG, 1, &[&source, &backend]),
+            );
+            assert_eq!(role.status.code(), Some(10));
+            assert_eq!(role.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=7\n");
+            let codec = invoke(
+                &format!("{name}-codec.request"),
+                &encode(S28_LOCAL_TAG, 4, &[&source, &backend]),
+            );
+            assert_eq!(codec.status.code(), Some(10));
+            assert_eq!(codec.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
+            for (other, suffix) in [("run-02", ""), ("run-03", ""), ("run-01", "-other")] {
+                let foreign = root
+                    .parent()
+                    .unwrap()
+                    .join(format!("{other}{suffix}/w/operator/original"));
+                let refused = invoke(
+                    &format!("{name}-{other}{suffix}.request"),
+                    &encode(TAG, 1, &[&foreign, &backend]),
+                );
+                assert_eq!(refused.status.code(), Some(10));
+                assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+            }
+            assert_eq!(
+                fs::read(&host_backend).unwrap(),
+                before,
+                "BACKEND_BYTES_CHANGED"
+            );
+        }
+    }
+
     /// Run against the exact frozen worker before provider enrollment. The
     /// controller creates the selected mode700 run root first; this test owns
     /// only a disposable child and never opens the financial wallet or providers.
@@ -929,6 +1156,7 @@ mod tests {
             DPOS_P7_ROOT,
             DPOS_P9_ROOT,
             DPOS_P10_ROOT,
+            DPOS_P11_ROOT,
             S28_THIRD_ROOT,
             S28_FOURTH_ROOT,
             S28_OFFLINE_ROOT,

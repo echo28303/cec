@@ -821,12 +821,19 @@ fn audit_joint_financial_history(
     audit_joint_dpos_history(store, replay, genesis)?;
     history_stage(71);
     #[cfg(feature = "pndr-local-network-candidate")]
-    if genesis.ledger().descriptor().dpos_reserve_recovery() {
+    if genesis.ledger().descriptor().dpos_reserve_recovery()
+        || genesis.ledger().descriptor().dpos_share_recovery()
+    {
         history_stage(72);
         let (root, size) = replay.note_tree().map_err(|_| WalletError::History)?;
         history_stage(73);
-        audit_p10_native_positions(store, replay, genesis)?;
-        store.audit_p10_zero_ordinary_state(genesis, root, size)?;
+        audit_transfer_free_dpos_native_positions(store, replay, genesis)?;
+        if genesis.ledger().descriptor().dpos_share_recovery() {
+            audit_p11_share_state(store, replay, genesis, false)?;
+            store.audit_p11_zero_ordinary_state(genesis, root, size)?;
+        } else {
+            store.audit_p10_zero_ordinary_state(genesis, root, size)?;
+        }
         history_stage(74);
     }
     Ok(())
@@ -882,28 +889,28 @@ impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
 /// The native scan stores inclusion positions for every C01 candidate too.
 /// These are authenticated positions, not ordinary notes or payment intents.
 #[cfg(feature = "pndr-local-network-candidate")]
-fn check_p10_native_position(
+fn check_transfer_free_dpos_native_position(
     replay: &mut impl DposRecoveryView,
     key: &[u8],
     position: &PaymentPositionData,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<()> {
     let native = replay.payment(position.global_index)?;
-    check_p10_native_position_row(key, position, &native, genesis)?;
+    check_transfer_free_dpos_native_position_row(key, position, &native, genesis)?;
     if replay.applied(&native.tx)? != Some((native.height, native.index)) {
         return Err(WalletError::History);
     }
     Ok(())
 }
 #[cfg(feature = "pndr-local-network-candidate")]
-fn check_p10_native_position_row(
+fn check_transfer_free_dpos_native_position_row(
     key: &[u8],
     position: &PaymentPositionData,
     native: &cec_ledger::paged_state::PublicPaymentRow,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
-    if !descriptor.dpos_reserve_recovery()
+    if !(descriptor.dpos_reserve_recovery() || descriptor.dpos_share_recovery())
         || current_key(b"public-payment/", &native.tx)?.as_bytes() != key
         || (position.height, position.index, position.first_position)
             != (native.height, native.index, native.first_position)
@@ -930,10 +937,19 @@ fn check_p10_native_position_row(
     };
     let statement =
         cec_nam::dpos::Statement::decode(statement).map_err(|_| WalletError::Artifact)?;
-    if !matches!(
-        statement.action,
-        cec_nam::dpos::Action::CaptureReserve | cec_nam::dpos::Action::RealizeReserve
-    ) || statement.payout_atoms != 0
+    let allowed = if descriptor.dpos_share_recovery() {
+        statement.action == cec_nam::dpos::Action::Adopt
+            && statement.commission_selection.is_some()
+            && statement.reserve_selection.is_none()
+            && statement.outputs.len() == 1
+    } else {
+        matches!(
+            statement.action,
+            cec_nam::dpos::Action::CaptureReserve | cec_nam::dpos::Action::RealizeReserve
+        )
+    };
+    if !allowed
+        || statement.payout_atoms != 0
         || statement.payout_commitment.is_some()
         || statement.nam_context != descriptor.nam_context().identity()
     {
@@ -942,12 +958,14 @@ fn check_p10_native_position_row(
     Ok(())
 }
 #[cfg(feature = "pndr-local-network-candidate")]
-fn audit_p10_native_positions(
+fn audit_transfer_free_dpos_native_positions(
     store: &mut WalletStore,
     replay: &mut impl DposRecoveryView,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<()> {
-    if !genesis.ledger().descriptor().dpos_reserve_recovery() {
+    if !(genesis.ledger().descriptor().dpos_reserve_recovery()
+        || genesis.ledger().descriptor().dpos_share_recovery())
+    {
         return Err(WalletError::Network);
     }
     let count = replay.payment_count()?;
@@ -969,7 +987,7 @@ fn audit_p10_native_positions(
             if position.global_index >= count || !covered.insert(position.global_index) {
                 return Err(WalletError::History);
             }
-            check_p10_native_position(replay, &key, &position, genesis)?;
+            check_transfer_free_dpos_native_position(replay, &key, &position, genesis)?;
         }
         cursor = page.next;
         if cursor.is_none() {
@@ -1198,6 +1216,41 @@ impl WalletStore {
             .ok_or(WalletError::Network)?;
         let binding = cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
             .map_err(|_| WalletError::Network)?;
+        if self.dpos_results()?.iter().filter(|r| r.amount > 0).count() != 1 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.audit_transfer_free_owner_binding(genesis, &binding)
+    }
+
+    pub(crate) fn audit_p11_zero_ordinary_state(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        ordinary_root: Id,
+        ordinary_size: u64,
+    ) -> Result<()> {
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_share_recovery()
+            || !descriptor.network_admission_allowed()
+            || ordinary_root != genesis.ledger().root()
+            || ordinary_size != genesis.ledger().tree_size()
+            || !self.dpos_results()?.is_empty()
+        {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        self.audit_transfer_free_owner_binding(genesis, &binding)
+    }
+
+    fn audit_transfer_free_owner_binding(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        binding: &cec_core::pndr_p6_binding::Binding,
+    ) -> Result<()> {
+        let descriptor = genesis.ledger().descriptor();
         let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
         let owner = cec_nam::note::owner(secret.field())
             .map(cec_nam::note::FieldBytes::from_field)
@@ -1217,7 +1270,6 @@ impl WalletStore {
                 .liquid_allocations()
                 .iter()
                 .any(|a| a.owner == owner)
-            || self.dpos_results()?.iter().filter(|r| r.amount > 0).count() != 1
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1243,10 +1295,257 @@ pub(crate) fn audit_p10_reserve_recovery(
     }
     store.check_joint_selection(view.selection_hash())?;
     audit_joint_dpos_history(store, view, genesis)?;
-    audit_p10_native_positions(store, view, genesis)?;
+    audit_transfer_free_dpos_native_positions(store, view, genesis)?;
     store.audit_p10_zero_ordinary_state(genesis, view.root(), view.tree_size())?;
     store.check_joint_selection(view.selection_hash())
 }
+/// The P11 audit is selected by original admitted trust, never by recovered
+/// rows. This summary exposes public claim facts and one-way private digests;
+/// it cannot supply an opening or a claim selector to restoration.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn audit_p11_share_recovery_summary(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<serde_json::Value> {
+    if !genesis.ledger().descriptor().dpos_share_recovery()
+        || view.network_descriptor().bytes() != genesis.ledger().descriptor().bytes()
+        || view.context() != genesis.ledger().context()
+        || view.genesis_hash() != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    store.check_joint_selection(view.selection_hash())?;
+    audit_joint_dpos_history(store, view, genesis)?;
+    audit_transfer_free_dpos_native_positions(store, view, genesis)?;
+    let summary = audit_p11_share_state(store, view, genesis, true)?;
+    store.audit_p11_zero_ordinary_state(genesis, view.root(), view.tree_size())?;
+    store.check_joint_selection(view.selection_hash())?;
+    Ok(summary)
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn audit_p11_share_recovery(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    audit_p11_share_recovery_summary(store, view, genesis).map(|_| ())
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn audit_p11_share_state(
+    store: &mut WalletStore,
+    view: &mut impl DposRecoveryView,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    require_complete: bool,
+) -> Result<serde_json::Value> {
+    use cec_ledger::staking::CommissionKind;
+    use cec_nam::dpos::{Action, Class, Units};
+    let descriptor = genesis.ledger().descriptor();
+    if !descriptor.dpos_share_recovery() {
+        return Err(WalletError::Network);
+    }
+    store.audit_dpos_owner()?;
+    let state = view.staking()?.ok_or(WalletError::Network)?;
+    let secret = crate::nam_spending_secret(&*store.seed_copy()?)?;
+    let owner = cec_nam::note::owner(secret.field())
+        .map(cec_nam::note::FieldBytes::from_field)
+        .map_err(|_| WalletError::Crypto)?;
+    let plans = store.dpos_plans()?;
+    let claims = store.dpos_claims()?;
+    // Normal archive protection also contains the next pending plan. The
+    // restore boundary separately requires the already confirmed C1/C2 state.
+    if plans.len() > 2
+        || claims.len() > plans.len()
+        || (require_complete && (claims.is_empty() || claims.len() != plans.len()))
+        || !store.dpos_results()?.is_empty()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut seen_claims = std::collections::BTreeSet::new();
+    let mut seen_credits = std::collections::BTreeSet::new();
+    let mut summary = Vec::new();
+    let mut pending = 0usize;
+    let mut included = 0usize;
+    for plan in plans {
+        let witness = plan.witness(secret)?;
+        let statement = &witness.statement;
+        let selection = statement.commission_selection.ok_or(WalletError::History)?;
+        let status = store.dpos_status(&plan.id)?;
+        if statement.action != Action::Adopt
+            || statement.outputs.len() != 1
+            || !statement.nullifiers.is_empty()
+            || !statement.inputs.is_empty()
+            || statement.reserve_selection.is_some()
+            || statement.payout_atoms != 0
+            || statement.payout_commitment.is_some()
+            || statement.genesis_owner != owner
+            || statement.binding != state.binding()
+            || statement.profile != cec_nam::dpos::Artifacts::profile()
+            || statement.nam_context != descriptor.nam_context().identity()
+        {
+            return Err(WalletError::History);
+        }
+        let (commitment, metadata) = &statement.outputs[0];
+        let candidate = store.dpos_candidate(&plan.id)?;
+        let actual_inclusion = match candidate.as_ref() {
+            Some(candidate) => view.applied(&candidate.id)?,
+            None => None,
+        };
+        if require_complete && status.confirmed.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if actual_inclusion.is_none() {
+            pending += 1;
+            if require_complete || pending > 1 {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let next = state
+                .commission_credit_through(metadata.pool, selection.through_height)
+                .map_err(|_| WalletError::History)?;
+            if next.identity != statement.entitlement
+                || next.selection() != selection
+                || next.metadata != *metadata
+                || state
+                    .financial_owner(metadata.pool)
+                    .map_err(|_| WalletError::History)?
+                    != owner
+                || state.source_consumed(statement.entitlement)
+            {
+                return Err(WalletError::History);
+            }
+            continue;
+        }
+        included += 1;
+        let inclusion = actual_inclusion.ok_or(WalletError::History)?;
+        let candidate = candidate.ok_or(WalletError::Artifact)?;
+        if status.tx != Some(candidate.id) || status.confirmed.is_some_and(|at| at != inclusion) {
+            return Err(WalletError::History);
+        }
+        let credit = state
+            .commission_credits(metadata.pool)
+            .map_err(|_| WalletError::History)?
+            .get(&statement.entitlement)
+            .ok_or(WalletError::History)?;
+        let source = crate::wallet_store::dpos_owner_store::financial_source(statement)?
+            .ok_or(WalletError::History)?;
+        if credit.kind != CommissionKind::Shares
+            || credit.after_reward
+            || credit.selection() != selection
+            || credit.metadata != *metadata
+            || credit.applied_height != inclusion.0
+            || metadata.class != Class::Active
+            || metadata.units == Units::ZERO
+            || state
+                .financial_owner(metadata.pool)
+                .map_err(|_| WalletError::History)?
+                != owner
+            || !state.source_consumed(statement.entitlement)
+            || !state.commitments().contains(commitment)
+            || !seen_claims.insert(commitment.bytes())
+            || !seen_credits.insert((metadata.pool, credit.identity))
+        {
+            return Err(WalletError::History);
+        }
+        // Inclusion may precede local Confirm during ordinary settlement. The
+        // retained plan already owns the exact private opening; Confirm merely
+        // installs its ClaimData reference. Recovery itself requires confirmed
+        // rows and can never use this transient state to synthesize a lost C1.
+        let opening = witness
+            .output_claims()
+            .first()
+            .ok_or(WalletError::Artifact)?;
+        let nullifier = opening
+            .nullifier(statement.binding, statement.profile, secret.field())
+            .map_err(|_| WalletError::Crypto)?;
+        if opening
+            .commitment(statement.binding, statement.profile)
+            .map_err(|_| WalletError::Crypto)?
+            != *commitment
+            || opening.owner() != owner
+            || opening.metadata != *metadata
+            || opening.origin() != credit.identity
+            || state.claim_spent(nullifier.bytes())
+        {
+            return Err(WalletError::History);
+        }
+        if status.confirmed.is_some() {
+            let row = store.dpos_claim(&commitment.bytes())?;
+            if row.plan != plan.id
+                || row.binding != statement.binding
+                || row.profile != statement.profile
+                || row.claim != plan.outputs[0]
+            {
+                return Err(WalletError::History);
+            }
+        }
+        summary.push(serde_json::json!({
+            "claim":hex::encode(commitment.bytes()),
+            "opening_sha256":hex::encode(Sha256::digest(opening.encode().map_err(|_| WalletError::Artifact)?)),
+            "owner_nullifier_sha256":hex::encode(Sha256::digest(nullifier.bytes())),
+            "owner":hex::encode(owner.bytes()),"pool":hex::encode(metadata.pool),"units":metadata.units.get(),
+            "origin_height":metadata.effective_height,"source":hex::encode(source),
+            "origin":hex::encode(opening.origin()),"metadata_sha256":hex::encode(Sha256::digest(metadata.encode().map_err(|_| WalletError::Artifact)?)),
+            "predecessor":selection.predecessor,"through_height":selection.through_height,
+            "inclusion_height":inclusion.0,"inclusion_index":inclusion.1,"unspent":true,
+            "plan":hex::encode(plan.id),"transaction":hex::encode(candidate.id)
+        }));
+    }
+    if state.commitments().len() != included || view.payment_count()? != included as u64 {
+        return Err(WalletError::History);
+    }
+    let mut pools = Vec::new();
+    for pool in state.pool_ids() {
+        let credits = state
+            .commission_credits(pool)
+            .map_err(|_| WalletError::History)?;
+        let mut cursor = state.config().initial_height - 1;
+        let mut claimed = Units::ZERO;
+        let mut ordered = credits.values().collect::<Vec<_>>();
+        ordered.sort_by_key(|credit| credit.through_height);
+        for credit in ordered {
+            if credit.kind != CommissionKind::Shares
+                || credit.from_height != cursor + 1
+                || !seen_credits.contains(&(pool, credit.identity))
+            {
+                return Err(WalletError::History);
+            }
+            cursor = credit.through_height;
+            claimed = claimed
+                .checked_add(credit.metadata.units)
+                .map_err(|_| WalletError::History)?;
+        }
+        let diagnostics = state
+            .diagnostics_for(pool)
+            .map_err(|_| WalletError::History)?;
+        if claimed != diagnostics.commission_materialized_units
+            || diagnostics.commission_materialized_reserve != Units::ZERO
+            || diagnostics.commission_pending_reserve != Units::ZERO
+            || diagnostics.paid_native != 0
+        {
+            return Err(WalletError::History);
+        }
+        pools.push(serde_json::json!({"pool":hex::encode(pool),"cursor":cursor,
+            "claimed_units":claimed.get(),"minted_units":diagnostics.commission_units.get()}));
+    }
+    summary.sort_by_key(|row| row["through_height"].as_u64());
+    Ok(serde_json::json!({"claims":summary,"pools":pools}))
+}
+
+/// Test-only detached encrypted DATA audit against a genuine selected native
+/// view. Its synthetic private selector is intentionally never writer authority.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn audit_p11_share_native_projection(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    audit_joint_dpos_history(store, view, genesis)?;
+    audit_transfer_free_dpos_native_positions(store, view, genesis)?;
+    audit_p11_share_state(store, view, genesis, true)?;
+    store.audit_p11_zero_ordinary_state(genesis, view.root(), view.tree_size())
+}
+
 /// Actual recovered store remains private to the recovery coordinator. DATA
 /// audits do not expose a writer, selected view or a public replay capability.
 pub(crate) struct GuardedJointRecovery {
@@ -3570,6 +3869,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_p7_binding::RUN_ROOT,
         cec_core::pndr_p9_binding::RUN_ROOT,
         cec_core::pndr_p10_binding::RUN_ROOT,
+        cec_core::pndr_p11_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -3596,6 +3896,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
+            || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -3618,6 +3919,7 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
     if run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
+        || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
     {
         &["p"]
     } else if recovering {
@@ -3883,6 +4185,7 @@ mod dpos_i5_archive_scope_tests {
             cec_core::pndr_p7_binding::RUN_ROOT,
             cec_core::pndr_p9_binding::RUN_ROOT,
             cec_core::pndr_p10_binding::RUN_ROOT,
+            cec_core::pndr_p11_binding::RUN_ROOT,
         ] {
             let root = Path::new(selected_root);
             for child in [
@@ -4239,24 +4542,47 @@ mod dpos_i5_archive_scope_tests {
                 );
                 let (key, raw) = &page.rows[0];
                 let position: PaymentPositionData = decode(raw).unwrap();
-                check_p10_native_position(&mut bound.replay, key, &position, &genesis).unwrap();
+                check_transfer_free_dpos_native_position(
+                    &mut bound.replay,
+                    key,
+                    &position,
+                    &genesis,
+                )
+                .unwrap();
                 let mut changed = position.clone();
                 changed.first_position = changed.first_position.checked_add(1).unwrap();
                 assert!(
-                    check_p10_native_position(&mut bound.replay, key, &changed, &genesis).is_err(),
+                    check_transfer_free_dpos_native_position(
+                        &mut bound.replay,
+                        key,
+                        &changed,
+                        &genesis
+                    )
+                    .is_err(),
                     "P10_DIAGNOSTIC_CHANGED_POSITION_REFUSES"
                 );
                 changed = position.clone();
                 changed.global_index = bound.replay.payment_count().unwrap();
                 assert!(
-                    check_p10_native_position(&mut bound.replay, key, &changed, &genesis).is_err(),
+                    check_transfer_free_dpos_native_position(
+                        &mut bound.replay,
+                        key,
+                        &changed,
+                        &genesis
+                    )
+                    .is_err(),
                     "P10_DIAGNOSTIC_ORPHAN_POSITION_REFUSES"
                 );
                 let mut wrong_key = key.clone();
                 *wrong_key.last_mut().unwrap() ^= 1;
                 assert!(
-                    check_p10_native_position(&mut bound.replay, &wrong_key, &position, &genesis)
-                        .is_err(),
+                    check_transfer_free_dpos_native_position(
+                        &mut bound.replay,
+                        &wrong_key,
+                        &position,
+                        &genesis
+                    )
+                    .is_err(),
                     "P10_DIAGNOSTIC_WRONG_TX_KEY_REFUSES"
                 );
                 let mut native = bound.replay.payment(position.global_index).unwrap();
@@ -4271,7 +4597,7 @@ mod dpos_i5_archive_scope_tests {
                 native.tx = wrong_action.identity().unwrap();
                 let wrong_key = current_key(b"public-payment/", &native.tx).unwrap();
                 assert!(
-                    check_p10_native_position_row(
+                    check_transfer_free_dpos_native_position_row(
                         wrong_key.as_bytes(),
                         &position,
                         &native,

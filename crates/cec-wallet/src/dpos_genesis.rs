@@ -538,6 +538,8 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         || output.starts_with(p3::P9_ROOT)
         || input.starts_with(p3::P10_ROOT)
         || output.starts_with(p3::P10_ROOT)
+        || input.starts_with(p3::P11_ROOT)
+        || output.starts_with(p3::P11_ROOT)
     {
         return p3::run(stage, input, output);
     }
@@ -565,6 +567,10 @@ mod p3 {
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
     pub(super) const P9_ROOT: &str = cec_core::pndr_p9_binding::RUN_ROOT;
     pub(super) const P10_ROOT: &str = cec_core::pndr_p10_binding::RUN_ROOT;
+    pub(super) const P11_ROOT: &str = cec_core::pndr_p11_binding::RUN_ROOT;
+    fn p11(root: &Path) -> bool {
+        root == Path::new(P11_ROOT)
+    }
     fn p10(root: &Path) -> bool {
         root == Path::new(P10_ROOT)
     }
@@ -572,7 +578,7 @@ mod p3 {
         root == Path::new(P9_ROOT)
     }
     fn commission_owner(root: &Path) -> bool {
-        p7(root) || p9(root) || p10(root)
+        p7(root) || p9(root) || p10(root) || p11(root)
     }
     fn p7(root: &Path) -> bool {
         root == Path::new(P7_ROOT)
@@ -586,7 +592,9 @@ mod p3 {
     fn schema(root: &Path, suffix: &str) -> String {
         format!(
             "cec-dpos-s05-{}-{suffix}-v1",
-            if p10(root) {
+            if p11(root) {
+                "p11"
+            } else if p10(root) {
                 "p10"
             } else if p9(root) {
                 "p9"
@@ -662,7 +670,9 @@ mod p3 {
         )?;
         need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
         let mut h = Sha256::new();
-        h.update(if p10(root) {
+        h.update(if p11(root) {
+            b"CEC-DPOS-S05-P11-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if p10(root) {
             b"CEC-DPOS-S05-P10-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if p9(root) {
             b"CEC-DPOS-S05-P9-FRESH-GENESIS-KEY-v1\0"
@@ -754,6 +764,7 @@ mod p3 {
         let is_p7 = prepared.schema == "cec-dpos-s05-p7-genesis-prepared-v1";
         let is_p9 = prepared.schema == "cec-dpos-s05-p9-genesis-prepared-v1";
         let is_p10 = prepared.schema == "cec-dpos-s05-p10-genesis-prepared-v1";
+        let is_p11 = prepared.schema == "cec-dpos-s05-p11-genesis-prepared-v1";
         let expected_bonds = if is_p9 || is_p10 { P9_BONDS } else { BONDS };
         let expected_rates = if is_p9 || is_p10 { P9_RATES } else { RATES };
         need(
@@ -762,7 +773,8 @@ mod p3 {
                 || is_p6
                 || is_p7
                 || is_p9
-                || is_p10)
+                || is_p10
+                || is_p11)
                 && prepared.registrations.len() == DposP3Local::MEMBERS
                 && prepared.protocol_minimum > 0
                 && prepared.protocol_minimum
@@ -790,7 +802,9 @@ mod p3 {
                         && registration.maximum_commission == expected_rates[i]
                         && registration.self_bond_minimum == prepared.protocol_minimum
                         && registration.metadata
-                            == if is_p10 {
+                            == if is_p11 {
+                                "CEC DPoS S05 P11 isolated development"
+                            } else if is_p10 {
                                 "CEC DPoS S05 P10 isolated development"
                             } else if is_p9 {
                                 "CEC DPoS S05 P9 isolated development"
@@ -823,7 +837,9 @@ mod p3 {
             config: gp::Config {
                 network,
                 campaign: cec_nam::digest(
-                    if is_p10 {
+                    if is_p11 {
+                        b"CEC/DPoS/S05-P11/campaign".as_slice()
+                    } else if is_p10 {
                         b"CEC/DPoS/S05-P10/campaign".as_slice()
                     } else if is_p9 {
                         b"CEC/DPoS/S05-P9/campaign"
@@ -839,7 +855,9 @@ mod p3 {
                     &[&network],
                 ),
                 rules: cec_nam::digest(
-                    if is_p10 {
+                    if is_p11 {
+                        b"CEC/DPoS/S05-P11/rules".as_slice()
+                    } else if is_p10 {
                         b"CEC/DPoS/S05-P10/rules".as_slice()
                     } else if is_p9 {
                         b"CEC/DPoS/S05-P9/rules"
@@ -855,7 +873,9 @@ mod p3 {
                     &[&network],
                 ),
                 cutoff_policy: cec_nam::digest(
-                    if is_p10 {
+                    if is_p11 {
+                        b"CEC/DPoS/S05-P11/cutoff".as_slice()
+                    } else if is_p10 {
                         b"CEC/DPoS/S05-P10/cutoff".as_slice()
                     } else if is_p9 {
                         b"CEC/DPoS/S05-P9/cutoff"
@@ -884,7 +904,7 @@ mod p3 {
                         gp::AllocationClass::PublicRecipient,
                         gp::AllocationClass::PublicRecipient,
                     ];
-                    if is_p6 || is_p7 || is_p9 || is_p10 {
+                    if is_p6 || is_p7 || is_p9 || is_p10 || is_p11 {
                         classes.push(gp::AllocationClass::PublicRecipient);
                     } else if is_p5 {
                         classes.extend([gp::AllocationClass::PublicRecipient; 4]);
@@ -986,7 +1006,9 @@ mod p3 {
             "DPOS_P3_REQUEST_SCOPE",
         )?;
         let plan = &request["plan"];
-        let selected = &plan[if p10(root) {
+        let selected = &plan[if p11(root) {
+            "dpos_p11"
+        } else if p10(root) {
             "dpos_p10"
         } else if p9(root) {
             "dpos_p9"
@@ -1007,7 +1029,9 @@ mod p3 {
                 && plan["dpos_i5"].is_null()
                 && selected["local_profile_hex"].as_str()
                     == Some(
-                        hex::encode(if p10(root) {
+                        hex::encode(if p11(root) {
+                            cec_core::pndr_s28_capacity::DposP11Local::identity()
+                        } else if p10(root) {
                             cec_core::pndr_s28_capacity::DposP10Local::identity()
                         } else if p9(root) {
                             cec_core::pndr_s28_capacity::DposP9Local::identity()
@@ -1170,7 +1194,9 @@ mod p3 {
                 commission: rates(root)[i],
                 maximum_commission: rates(root)[i],
                 self_bond_minimum: minimum,
-                metadata: if p10(root) {
+                metadata: if p11(root) {
+                    "CEC DPoS S05 P11 isolated development"
+                } else if p10(root) {
                     "CEC DPoS S05 P10 isolated development"
                 } else if p9(root) {
                     "CEC DPoS S05 P9 isolated development"
@@ -1421,7 +1447,9 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(P10_ROOT) || output.starts_with(P10_ROOT) {
+            if input.starts_with(P11_ROOT) || output.starts_with(P11_ROOT) {
+                P11_ROOT
+            } else if input.starts_with(P10_ROOT) || output.starts_with(P10_ROOT) {
                 P10_ROOT
             } else if input.starts_with(P9_ROOT) || output.starts_with(P9_ROOT) {
                 P9_ROOT
@@ -1614,6 +1642,61 @@ mod p3 {
                 schema(Path::new(P10_ROOT), "identity"),
                 "cec-dpos-s05-p10-identity-v1"
             );
+        }
+
+        #[test]
+        fn p11_share_recovery_uses_fresh_authority_and_zero_liquid_owner() {
+            let owner = |n: u8| {
+                let mut bytes = [0; 32];
+                bytes[0] = n;
+                FieldBytes::new(bytes).unwrap()
+            };
+            let pools = [owner(1), owner(2), owner(3), owner(4)];
+            let root = Path::new(P11_ROOT);
+            let allocations = allocation_plan(root, &pools, owner(5), Some(owner(6))).unwrap();
+            let instructions = owner_instructions(root);
+            assert_eq!(bonds(root), BONDS);
+            assert_eq!(rates(root), RATES);
+            assert_eq!(
+                allocations.iter().map(|row| row.amount).sum::<u64>(),
+                200_000_000_000_000
+            );
+            let original = instructions.iter().find(|row| row.1 == "operator").unwrap();
+            assert_eq!((original.0, original.2, original.3), (5, 1, BONDS[1]));
+            assert!(original.4 == gp::Role::SelfBond);
+            assert_eq!(
+                allocations
+                    .iter()
+                    .filter(|row| row.owner == owner(6))
+                    .map(|row| row.amount)
+                    .sum::<u64>(),
+                original.3
+            );
+            let bonded = instructions.iter().map(|row| row.3).sum::<u64>();
+            let locked = 45_000_000_000_000u64;
+            let liquid = allocations.iter().map(|row| row.amount).sum::<u64>() - bonded - locked;
+            assert_eq!(
+                (liquid, bonded, locked),
+                (151_000_000_000_000, 4_000_000_000_000, 45_000_000_000_000)
+            );
+            assert_eq!(allocations[5].amount - original.3, 0);
+            assert_eq!(schema(root, "identity"), "cec-dpos-s05-p11-identity-v1");
+            let mut value = prepared();
+            value.schema = "cec-dpos-s05-p7-genesis-prepared-v1".into();
+            for row in &mut value.registrations {
+                row.metadata = "CEC DPoS S05 P7 isolated development".into();
+            }
+            let prior = genesis_plan(&value, [1; 32]).unwrap();
+            value.schema = "cec-dpos-s05-p11-genesis-prepared-v1".into();
+            assert!(genesis_plan(&value, [1; 32]).is_err());
+            for row in &mut value.registrations {
+                row.metadata = "CEC DPoS S05 P11 isolated development".into();
+            }
+            let next = genesis_plan(&value, [1; 32]).unwrap();
+            assert_ne!(prior.config.campaign, next.config.campaign);
+            assert_ne!(prior.config.rules, next.config.rules);
+            assert_ne!(prior.config.cutoff_policy, next.config.cutoff_policy);
+            assert!(next.config.classes == prior.config.classes);
         }
 
         #[test]

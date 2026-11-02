@@ -284,3 +284,53 @@ state establish the final accounting; actual H01 transitions and stopped tips ar
 reported separately. This bounded unavailable-device case does not establish
 cash-out, provider loss/replacement, arbitrary offline recovery, full S05 or
 mainnet qualification.
+
+### S05-P11: recover an existing commission SHARE opening
+
+The separate `cec-network-dpos-s05-p11-local-v1` descriptor and exact P11 local
+permit reuse P7 completed-prefix SHARE adoption and P10 original-kit, history,
+same-pair FENCE and successor publication. The permit binds one financial owner,
+four full native mappings, immutable worker roles and the exact original and
+prospective restored namespaces. Its chain action set is zero-fee, zero-payout
+commission SHARE Adopt. Reserve operations and ordinary-money actions remain
+closed. No economic, weighted-recovery or public-admission policy changes.
+
+The original kit and independently retained public card precede C1 preparation.
+After its genuine proof, protected release, authenticated inclusion and
+confirmation, both original archives must contain the complete C1 opening,
+plan/candidate/source lock, consumed prefix and exact post-confirm native history.
+The kit is recovery authority; it is neither renewed nor treated as a snapshot of
+later claims. Device loss hides the original wallet, keyring, backend and private
+history. Restore receives no claim selector, amount, latest root or controller
+history. It imports authenticated provider archives and the original public trust,
+verifies exact raw history and discovers the original C1 rather than generating a
+replacement opening.
+
+The SHARE recovery audit joins the complete private inventory to native inclusion,
+claim membership, unspentness and per-pool commission credit/cursor. It recomputes
+the opening commitment and owner-derived nullifier, verifies owner, pool, units,
+metadata, origin and source, and rejects missing, changed or orphaned rows. The
+transfer-free guard still checks no liquid genesis allocation to the financial
+owner, unchanged ordinary-note root/count and empty ordinary-money domains.
+Native inclusion-position rows are verified zero-ordinary-output records; their
+private staking claim is not an ordinary native note. Ordinary archive publication
+also permits an authenticated pending next SHARE plan, while completed restore
+requires the supported confirmed C1 (or confirmed C1/C2 after continuation).
+
+Only after the recovered C1 and cursor h1 pass that audit may the restored owner
+select a completed h2 > h1. C2 contains exactly M(h2)-M(h1), retains the normal
+common financial source exclusion, and uses protected owner release. Reconfirmation
+and a consumed retry cannot duplicate a claim. A normal successor reopen retains
+both openings. Their units remain fixed while their asset value follows current
+authenticated backing and supply; restoration or materialization creates no new
+backing, issuance, self-bond, voting power, fee, payout or spendable note.
+
+The bounded local journey is `scripts/dpos-p11.py`; it composes the existing P7
+accountant and P10 recovery/loss boundary rather than maintaining another wallet or
+ledger. Frozen-worker preflight covers exact namespaces/ABIs, original publication,
+genuine same-pair FENCE, successor publication and cold provider reopening under
+the original signed grants. Four native histories independently authenticate the
+common F with F+1. Actual epoch transitions require the unchanged H01 process;
+the journey does not deliberately wait for another epoch. This scope does not
+qualify redemption, provider replacement, validator recovery, arbitrary mixed
+staking-state restoration or mainnet availability.

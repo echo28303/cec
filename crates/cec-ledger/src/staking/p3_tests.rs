@@ -744,13 +744,22 @@ fn p6_permit_binds_native_context_members_owners_and_worker_abi() {
 }
 
 #[test]
-fn p7_is_distinct_share_only_and_preserves_closed_profiles() {
-    use cec_core::pndr_s28_capacity::DposP7Local;
+fn p7_p11_are_distinct_share_only_and_preserve_closed_profiles() {
+    check_share_only_profile(
+        "cec-network-dpos-s05-p7-local-v1",
+        cec_core::pndr_s28_capacity::DposP7Local::identity(),
+    );
+    check_share_only_profile(
+        "cec-network-dpos-s05-p11-local-v1",
+        cec_core::pndr_s28_capacity::DposP11Local::identity(),
+    );
+}
+fn check_share_only_profile(schema: &str, profile: Id) {
     use cec_nam::operation::{Body, Candidate, Kind};
     let f = fixture_p3();
     let mut value = descriptor_value(f);
-    value["schema_version"] = json!("cec-network-dpos-s05-p7-local-v1");
-    value["staking"]["local_profile_hex"] = json!(hex::encode(DposP7Local::identity()));
+    value["schema_version"] = json!(schema);
+    value["staking"]["local_profile_hex"] = json!(hex::encode(profile));
     let bytes = cec_core::cj::encode(&value).unwrap();
     let ledger = crate::Ledger::initialize_nam(
         &crate::NativeCrypto::new(),
@@ -774,7 +783,7 @@ fn p7_is_distinct_share_only_and_preserves_closed_profiles() {
         DposP5Local::identity(),
         DposP6Local::identity(),
     ] {
-        assert_ne!(identity, DposP7Local::identity());
+        assert_ne!(identity, profile);
     }
     // This test exercises the structural local-class gate, before proof or
     // economic verification. Construct canonical selected-share data directly;
@@ -1418,13 +1427,19 @@ fn p9_profile_reserves_all_pool_completion_and_closes_other_actions() {
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
-fn ledger_p10() -> crate::Ledger {
+fn ledger_recovery(p11: bool) -> crate::Ledger {
     let f = fixture_p3();
     let mut value = descriptor_value(f);
-    value["schema_version"] = json!("cec-network-dpos-s05-p10-local-v1");
-    value["staking"]["local_profile_hex"] = json!(hex::encode(
+    value["schema_version"] = json!(if p11 {
+        "cec-network-dpos-s05-p11-local-v1"
+    } else {
+        "cec-network-dpos-s05-p10-local-v1"
+    });
+    value["staking"]["local_profile_hex"] = json!(hex::encode(if p11 {
+        cec_core::pndr_s28_capacity::DposP11Local::identity()
+    } else {
         cec_core::pndr_s28_capacity::DposP10Local::identity()
-    ));
+    }));
     let bytes = cec_core::cj::encode(&value).unwrap();
     crate::Ledger::initialize_nam(
         &crate::NativeCrypto::new(),
@@ -1440,10 +1455,36 @@ fn ledger_p10() -> crate::Ledger {
 }
 #[cfg(feature = "pndr-local-network-candidate")]
 #[test]
-fn p10_permit_binds_native_context_members_owners_and_worker_abi() {
+fn p10_p11_permits_bind_native_context_members_owners_and_worker_abi() {
+    check_recovery_permit(false);
+    check_recovery_permit(true);
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+fn check_recovery_permit(p11: bool) {
     use cec_core::pndr_p10_binding::{ROLES, RUN_ROOT, abi};
-    let mut ledger = ledger_p10();
-    let root = std::path::Path::new(RUN_ROOT);
+    let authorize = if p11 {
+        crate::Ledger::authorize_dpos_p11_local
+            as fn(&mut crate::Ledger, &[u8], Id) -> crate::Result<()>
+    } else {
+        crate::Ledger::authorize_dpos_p10_local
+    };
+    let verify = if p11 {
+        cec_core::pndr_p11_binding::verify
+    } else {
+        cec_core::pndr_p10_binding::verify
+    };
+    let run_root = if p11 {
+        cec_core::pndr_p11_binding::RUN_ROOT
+    } else {
+        RUN_ROOT
+    };
+    let restored_root = if p11 {
+        cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT
+    } else {
+        cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT
+    };
+    let mut ledger = ledger_recovery(p11);
+    let root = std::path::Path::new(run_root);
     let owners = [("o", "operator", "p")]
         .into_iter()
         .enumerate()
@@ -1455,17 +1496,23 @@ fn p10_permit_binds_native_context_members_owners_and_worker_abi() {
         })
         .collect::<Vec<_>>();
     let workers = ROLES.into_iter().enumerate().map(|(i, role)| (role.to_owned(), json!({
-        "path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role),
-    }))).collect::<serde_json::Map<_,_>>();
+    "path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role),
+}))).collect::<serde_json::Map<_,_>>();
     let mut permit = manifest(&ledger);
-    permit["schema_version"] = json!("cec-dpos-s05-p10-local-network-authorization-v1");
-    permit["local_profile_hex"] = json!(hex::encode(
+    permit["schema_version"] = json!(if p11 {
+        "cec-dpos-s05-p11-local-network-authorization-v1"
+    } else {
+        "cec-dpos-s05-p10-local-network-authorization-v1"
+    });
+    permit["local_profile_hex"] = json!(hex::encode(if p11 {
+        cec_core::pndr_s28_capacity::DposP11Local::identity()
+    } else {
         cec_core::pndr_s28_capacity::DposP10Local::identity()
-    ));
+    }));
     permit["native_artifacts"] = json!({"engine_sha256_hex":hex::encode([6;32]), "guard_sha256_hex":hex::encode([7;32]), "observer_sha256_hex":hex::encode([8;32])});
-    permit["pndr_binding"] = json!({"capacity_id_hex":hex::encode(DposI5Local::identity()),"owners":owners,"workers":workers,"restored_owner_root":cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT});
+    permit["pndr_binding"] = json!({"capacity_id_hex":hex::encode(DposI5Local::identity()),"owners":owners,"workers":workers,"restored_owner_root":restored_root});
     // Keep the setup fixture aligned with the independently maintained owner contract.
-    assert!(cec_core::pndr_p10_binding::verify(&permit["pndr_binding"]).is_ok());
+    assert!(verify(&permit["pndr_binding"]).is_ok());
     for field in [
         "network_id_hex",
         "config_hash_hex",
@@ -1479,10 +1526,12 @@ fn p10_permit_binds_native_context_members_owners_and_worker_abi() {
         let mut wrong = permit.clone();
         wrong[field] = json!(hex::encode([0; 32]));
         assert!(
-            ledger
-                .clone()
-                .authorize_dpos_p10_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
-                .is_err(),
+            authorize(
+                &mut ledger.clone(),
+                &cec_core::cj::encode(&wrong).unwrap(),
+                [3; 32]
+            )
+            .is_err(),
             "{field}"
         );
     }
@@ -1519,9 +1568,11 @@ fn p10_permit_binds_native_context_members_owners_and_worker_abi() {
         ),
         (
             "/pndr_binding/capacity_id_hex",
-            json!(hex::encode(
+            json!(hex::encode(if p11 {
+                cec_core::pndr_s28_capacity::DposP11Local::identity()
+            } else {
                 cec_core::pndr_s28_capacity::DposP10Local::identity()
-            )),
+            })),
         ),
         (
             "/pndr_binding/owners/0/owner_root",
@@ -1535,14 +1586,16 @@ fn p10_permit_binds_native_context_members_owners_and_worker_abi() {
         let mut wrong = permit.clone();
         *wrong.pointer_mut(pointer).unwrap() = value;
         assert!(
-            ledger
-                .clone()
-                .authorize_dpos_p10_local(&cec_core::cj::encode(&wrong).unwrap(), [3; 32])
-                .is_err(),
+            authorize(
+                &mut ledger.clone(),
+                &cec_core::cj::encode(&wrong).unwrap(),
+                [3; 32]
+            )
+            .is_err(),
             "{pointer}"
         );
     }
-    // A valid P10 permit still cannot authorize an earlier profile loader.
+    // Valid recovery permits cannot authorize another profile loader.
     assert!(
         ledger
             .clone()
@@ -1552,28 +1605,46 @@ fn p10_permit_binds_native_context_members_owners_and_worker_abi() {
     for schema in [
         "cec-dpos-i5-local-network-authorization-v1",
         "cec-dpos-s05-p9-local-network-authorization-v1",
+        "cec-dpos-s05-p7-local-network-authorization-v1",
+        if p11 {
+            "cec-dpos-s05-p10-local-network-authorization-v1"
+        } else {
+            "cec-dpos-s05-p11-local-network-authorization-v1"
+        },
     ] {
         let mut old = permit.clone();
         old["schema_version"] = json!(schema);
         assert!(
-            ledger
-                .clone()
-                .authorize_dpos_p10_local(&cec_core::cj::encode(&old).unwrap(), [3; 32])
-                .is_err()
+            authorize(
+                &mut ledger.clone(),
+                &cec_core::cj::encode(&old).unwrap(),
+                [3; 32]
+            )
+            .is_err()
         );
     }
     let mut relocated = permit.clone();
     relocated["pndr_binding"]["restored_owner_root"] = json!(root.join("w/operator"));
     assert!(
+        authorize(
+            &mut ledger.clone(),
+            &cec_core::cj::encode(&relocated).unwrap(),
+            [3; 32]
+        )
+        .is_err()
+    );
+    authorize(
+        &mut ledger,
+        &cec_core::cj::encode(&permit).unwrap(),
+        [3; 32],
+    )
+    .unwrap();
+    assert!(ledger.descriptor().network_admission_allowed());
+    assert!(
         ledger
-            .clone()
-            .authorize_dpos_p10_local(&cec_core::cj::encode(&relocated).unwrap(), [3; 32])
+            .authorize_dpos_p7_local(&cec_core::cj::encode(&permit).unwrap(), [3; 32])
             .is_err()
     );
-    ledger
-        .authorize_dpos_p10_local(&cec_core::cj::encode(&permit).unwrap(), [3; 32])
-        .unwrap();
-    assert!(ledger.descriptor().network_admission_allowed());
     assert!(
         ledger
             .authorize_dpos_p5_local(&cec_core::cj::encode(&permit).unwrap(), [3; 32])

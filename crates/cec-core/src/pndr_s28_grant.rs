@@ -15,6 +15,9 @@ const P9_ROOT: &str =
 const P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 
+const P11_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
+
 type Id = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -744,7 +747,10 @@ pub fn verify_local_endpoint_files(
     let p10 = root
         .parent()
         .is_some_and(|parent| parent.as_os_str() == std::path::Path::new(P10_ROOT).as_os_str());
-    need((i5 || p6 || p7 || p9 || p10) == (expected_capacity == DposI5Local::identity()))?;
+    let p11 = root
+        .parent()
+        .is_some_and(|parent| parent.as_os_str() == std::path::Path::new(P11_ROOT).as_os_str());
+    need((i5 || p6 || p7 || p9 || p10 || p11) == (expected_capacity == DposI5Local::identity()))?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
     let mut current = R::new(&enrollment);
     current.tag(b"PNDRS17EN\x01")?;
@@ -770,6 +776,10 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     let p10 = std::path::Path::new(P10_ROOT).join("p");
     if endpoint.as_os_str() == p10.join("c.sock").as_os_str() {
         return Ok(p10);
+    }
+    let p11 = std::path::Path::new(P11_ROOT).join("p");
+    if endpoint.as_os_str() == p11.join("c.sock").as_os_str() {
+        return Ok(p11);
     }
     for run in ["run-01", "check-b-absent-02", "check-r2-01"] {
         for role in ["q", "r"] {
@@ -1091,6 +1101,15 @@ mod tests {
             }
         }
         let s30 = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30");
+        let p11 = std::path::Path::new(P11_ROOT).join("p");
+        assert_eq!(s28_endpoint_root(&p11.join("c.sock")).unwrap(), p11);
+        for wrong in [
+            p11.join("s.sock"),
+            p11.join("./c.sock"),
+            std::path::Path::new(P11_ROOT).join("restored/operator/c.sock"),
+        ] {
+            assert!(s28_endpoint_root(&wrong).is_err());
+        }
         for run in ["run-01", "check-b-absent-02", "check-r2-01"] {
             for role in ["p", "q", "r"] {
                 let root = s30.join(run).join(role);

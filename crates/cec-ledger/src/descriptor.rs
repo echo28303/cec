@@ -112,7 +112,9 @@ impl NetworkDescriptor {
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
         let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
-        let commission_share = v["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
+        let share_recovery = v["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
+        let commission_share =
+            share_recovery || v["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let reserve_recovery = v["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
         let reserve_capture =
             reserve_recovery || v["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
@@ -182,6 +184,8 @@ impl NetworkDescriptor {
                         crate::staking::financial_handover_core_profile()
                     } else if core_commission {
                         crate::staking::commission_core_profile()
+                    } else if share_recovery {
+                        cec_core::pndr_s28_capacity::DposP11Local::identity()
                     } else if reserve_recovery {
                         cec_core::pndr_s28_capacity::DposP10Local::identity()
                     } else if reserve_capture {
@@ -427,8 +431,12 @@ impl NetworkDescriptor {
         })
     }
     pub fn dpos_commission_share(&self) -> bool {
+        self.staking.is_some_and(|c| c.native_commission_shares())
+    }
+    /// Exact existing-SHARE recovery admission, distinct from P7 and Reserve.
+    pub fn dpos_share_recovery(&self) -> bool {
         self.staking.is_some_and(|c| {
-            c.local_profile == cec_core::pndr_s28_capacity::DposP7Local::identity()
+            c.local_profile == cec_core::pndr_s28_capacity::DposP11Local::identity()
         })
     }
     /// Exact original-kit recovery admission, distinct from the P9 money class.

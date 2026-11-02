@@ -6207,7 +6207,7 @@ pub(crate) mod tests {
     ) -> (PathBuf, IndexedStore) {
         let (directory, mut store) = ciphertext_snapshot_fixture(metadata, wallet, context);
         rows.sort_by(|a, b| a.0.cmp(&b.0));
-        assert!(!rows.is_empty() && rows.len() <= FANOUT);
+        assert!(!rows.is_empty() && rows.len() <= 8192);
         assert!(rows.windows(2).all(|pair| pair[0].0 != pair[1].0));
         let mut leaf_rows = Vec::new();
         for (key, value) in rows {
@@ -6219,18 +6219,29 @@ pub(crate) mod tests {
                 .unwrap();
             leaf_rows.push(Row { key, record });
         }
-        let min = leaf_rows.first().unwrap().key.clone();
-        let max = leaf_rows.last().unwrap().key.clone();
-        let count = leaf_rows.len() as u64;
-        let hash = store
-            .write_object(Object::Leaf { rows: leaf_rows })
-            .unwrap();
-        let root = Reference {
-            hash,
-            min,
-            max,
-            count,
-        };
+        let mut level = leaf_rows
+            .chunks(FANOUT)
+            .map(|rows| {
+                store
+                    .write_page(Object::Leaf {
+                        rows: rows.to_vec(),
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        while level.len() > 1 {
+            level = level
+                .chunks(FANOUT)
+                .map(|children| {
+                    store
+                        .write_page(Object::Branch {
+                            children: children.to_vec(),
+                        })
+                        .unwrap()
+                })
+                .collect();
+        }
+        let root = level.pop().unwrap();
         store.anchor.manifest = store
             .write_object(Object::Manifest {
                 generation: 0,
@@ -6848,6 +6859,38 @@ impl FrozenExport {
         expected: &[(Vec<u8>, serde_json::Value)],
         missing_candidate: &[u8],
     ) -> Result<()> {
+        self.dpos_fixture_publication_audit_selected(
+            context,
+            wallet,
+            expected,
+            missing_candidate,
+            false,
+            &[],
+        )
+    }
+    #[cfg(all(feature = "pndr-recovery-candidate", feature = "pndr-send-candidate"))]
+    pub(crate) fn dpos_share_fixture_publication_audit(
+        self,
+        context: &JointContext,
+        wallet: Hash,
+        expected: &[(Vec<u8>, serde_json::Value)],
+        missing: &[u8],
+        altered: &[(Vec<u8>, serde_json::Value)],
+    ) -> Result<()> {
+        self.dpos_fixture_publication_audit_selected(
+            context, wallet, expected, missing, true, altered,
+        )
+    }
+    #[cfg(all(feature = "pndr-recovery-candidate", feature = "pndr-send-candidate"))]
+    fn dpos_fixture_publication_audit_selected(
+        self,
+        context: &JointContext,
+        wallet: Hash,
+        expected: &[(Vec<u8>, serde_json::Value)],
+        missing_candidate: &[u8],
+        shares: bool,
+        altered: &[(Vec<u8>, serde_json::Value)],
+    ) -> Result<()> {
         let mut reader = crate::wallet_store::WalletStore::audit_publication_candidate(
             self.reader,
             context,
@@ -6860,6 +6903,59 @@ impl FrozenExport {
         if closure.archive_bytes == 0 || closure.seen_files == 0 {
             return Err(WalletError::Artifact);
         }
+        if shares {
+            let directory =
+                std::env::temp_dir().join(format!("cec-p11-share-archive-{}", random_name()?));
+            make_dir(&directory)?;
+            let archive = directory.join("materialized-share.age-archive");
+            let head = reader
+                .export_snapshot
+                .as_ref()
+                .ok_or(WalletError::Artifact)?
+                .selected_head
+                .clone();
+            reader.export(&archive)?;
+            let census = runtime_fixture_archive_census(
+                &archive,
+                &reader.keyring,
+                context.clone(),
+                wallet,
+                &head,
+            )?;
+            for (key, expected_value) in expected {
+                let (_, raw) = census
+                    .rows
+                    .iter()
+                    .find(|(row, _)| row == key)
+                    .ok_or(WalletError::Artifact)?;
+                let actual: serde_json::Value =
+                    serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+                if actual
+                    != serde_json::json!({"schema":crate::wallet_store::DOMAIN,"data":expected_value})
+                {
+                    return Err(WalletError::Artifact);
+                }
+            }
+            // The complete archive parser also rejects a real truncated stream.
+            let truncated = directory.join("truncated.age-archive");
+            let mut bytes = fs::read(&archive).map_err(|_| WalletError::Io)?;
+            bytes.pop().ok_or(WalletError::Artifact)?;
+            fs::write(&truncated, bytes).map_err(|_| WalletError::Io)?;
+            fs::set_permissions(&truncated, fs::Permissions::from_mode(0o600))
+                .map_err(|_| WalletError::Io)?;
+            if runtime_fixture_archive_census(
+                &truncated,
+                &reader.keyring,
+                context.clone(),
+                wallet,
+                &head,
+            )
+            .is_ok()
+            {
+                return Err(WalletError::Artifact);
+            }
+            fs::remove_dir_all(directory).map_err(|_| WalletError::Io)?;
+        }
         for (key, value) in expected {
             let raw = reader.read(key)?.ok_or(WalletError::Artifact)?;
             let actual: serde_json::Value =
@@ -6868,10 +6964,11 @@ impl FrozenExport {
                 return Err(WalletError::Artifact);
             }
         }
-        if !reader
+        if reader
             .prefix(b"p/dpos-claim/", None, 1, MAX_PAGE_BYTES)?
             .rows
             .is_empty()
+            == shares
         {
             return Err(WalletError::Artifact);
         }
@@ -6925,6 +7022,35 @@ impl FrozenExport {
         if !owner_refused {
             return Err(WalletError::Artifact);
         }
+        for (altered_key, altered_value) in altered {
+            let mut changed = rows.clone();
+            let (_, value) = changed
+                .iter_mut()
+                .find(|(key, _)| key == altered_key)
+                .ok_or(WalletError::Artifact)?;
+            let replacement = serde_json::to_vec(&serde_json::json!({
+                "schema":crate::wallet_store::DOMAIN,"data":altered_value,
+            }))
+            .map_err(|_| WalletError::Artifact)?;
+            if *value == replacement {
+                return Err(WalletError::Artifact);
+            }
+            *value = replacement;
+            let (changed_dir, changed) = tests::workflow_audit_snapshot(
+                metadata.clone(),
+                wallet,
+                context_digest(context)?,
+                changed,
+            );
+            let refused = crate::wallet_store::WalletStore::audit_publication_candidate(
+                changed, context, wallet,
+            )
+            .is_err();
+            fs::remove_dir_all(changed_dir).map_err(|_| WalletError::Io)?;
+            if !refused {
+                return Err(WalletError::Artifact);
+            }
+        }
         let sparse = rows
             .into_iter()
             .filter(|(key, _)| key != missing_candidate)
@@ -6937,6 +7063,218 @@ impl FrozenExport {
         fs::remove_dir_all(sparse_dir).map_err(|_| WalletError::Io)?;
         if !refused {
             return Err(WalletError::Artifact);
+        }
+        Ok(())
+    }
+    /// Copy only encrypted detached DATA. The live selected store/head and
+    /// genuine observer stay unchanged; a fabricated copy selector grants no
+    /// writer or replay authority. Native semantics are checked by the same
+    /// production audit helpers after a positive exact-copy case.
+    #[cfg(all(
+        feature = "pndr-local-network-candidate",
+        feature = "pndr-recovery-candidate"
+    ))]
+    pub(crate) fn dpos_share_native_fixture_audit(
+        mut self,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<()> {
+        let head = view.selection_hash();
+        if head != self.selection_hash {
+            return Err(WalletError::History);
+        }
+        let context = genesis.ledger().context();
+        let joint = JointContext {
+            network: context.network,
+            config: context.config,
+            genesis: genesis.ledger().genesis_hash(),
+            profile: context.profile,
+        };
+        let wallet = self.reader.anchor.wallet;
+        let metadata = self.reader.metadata()?.to_vec();
+        let mut rows = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = self.reader.page(cursor.as_ref(), MAX_PAGE_ROWS)?;
+            rows.extend(
+                page.rows
+                    .into_iter()
+                    .map(|(key, value)| (key, value.to_vec())),
+            );
+            cursor = page.next;
+            if rows.len() > 8192 {
+                return Err(WalletError::Limit);
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let claim_prefix = b"p/dpos-claim/";
+        let source_prefix = crate::indexed_store::CurrentIndexKey::new(b"dpos-adopt/")?;
+        let position_prefix = crate::indexed_store::CurrentIndexKey::new(b"public-payment/")?;
+        let status_prefix = crate::indexed_store::CurrentIndexKey::new(b"dpos-status/")?;
+        let claim_key = rows
+            .iter()
+            .find(|(key, _)| key.starts_with(claim_prefix))
+            .ok_or(WalletError::Artifact)?
+            .0
+            .clone();
+        let candidate_key = rows
+            .iter()
+            .find(|(key, _)| key.starts_with(b"p/dpos-candidate/"))
+            .ok_or(WalletError::Artifact)?
+            .0
+            .clone();
+        let source_key = rows
+            .iter()
+            .find(|(key, _)| key.starts_with(source_prefix.as_bytes()))
+            .ok_or(WalletError::Artifact)?
+            .0
+            .clone();
+        let position_key = rows
+            .iter()
+            .find(|(key, _)| key.starts_with(position_prefix.as_bytes()))
+            .ok_or(WalletError::Artifact)?
+            .0
+            .clone();
+        let status_key = rows
+            .iter()
+            .find(|(key, _)| key.starts_with(status_prefix.as_bytes()))
+            .ok_or(WalletError::Artifact)?
+            .0
+            .clone();
+        let other_opening: serde_json::Value = serde_json::from_slice(
+            &rows
+                .iter()
+                .find(|(key, _)| key.starts_with(claim_prefix) && key != &claim_key)
+                .ok_or(WalletError::Artifact)?
+                .1,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        let mut cases = Vec::new();
+        for (label, removed) in [
+            ("missing-opening", claim_key.clone()),
+            ("missing-candidate", candidate_key),
+            ("missing-source-lock", source_key),
+        ] {
+            cases.push((
+                label,
+                rows.iter()
+                    .filter(|(key, _)| key != &removed)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        let mut changed_opening = rows.clone();
+        let (_, raw) = changed_opening
+            .iter_mut()
+            .find(|(key, _)| key == &claim_key)
+            .ok_or(WalletError::Artifact)?;
+        let mut row: serde_json::Value =
+            serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        row["data"]["claim"] = other_opening["data"]["claim"].clone();
+        *raw = serde_json::to_vec(&row).map_err(|_| WalletError::Artifact)?;
+        cases.push(("changed-opening", changed_opening));
+        for (label, key, field) in [
+            ("wrong-native-position", position_key, "index"),
+            ("wrong-signed-inclusion", status_key, "confirmed"),
+        ] {
+            let mut altered = rows.clone();
+            let (_, raw) = altered
+                .iter_mut()
+                .find(|(row, _)| row == &key)
+                .ok_or(WalletError::Artifact)?;
+            let mut value: serde_json::Value =
+                serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+            if field == "confirmed" {
+                value["data"][field][0] = serde_json::json!(
+                    value["data"][field][0]
+                        .as_u64()
+                        .ok_or(WalletError::Artifact)?
+                        + 1
+                );
+            } else {
+                value["data"][field] = serde_json::json!(
+                    value["data"][field].as_u64().ok_or(WalletError::Artifact)? + 1
+                );
+            }
+            *raw = serde_json::to_vec(&value).map_err(|_| WalletError::Artifact)?;
+            cases.push((label, altered));
+        }
+        // Roll back only C2's private lineage, retaining an internally valid
+        // nonempty C1 inventory/cursor. The native accountant still consumes
+        // C2, so a restored stale cursor cannot authorize another prefix.
+        let mut plans = rows
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"p/dpos-plan/"))
+            .map(|(_, raw)| {
+                let value: serde_json::Value =
+                    serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+                let plan: crate::wallet_store::dpos_owner_store::PlanData =
+                    serde_json::from_value(value["data"].clone())
+                        .map_err(|_| WalletError::Artifact)?;
+                let through = plan
+                    .public()?
+                    .commission_selection
+                    .ok_or(WalletError::Artifact)?
+                    .through_height;
+                Ok((through, plan))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        plans.sort_by_key(|(through, _)| *through);
+        if plans.len() != 2 {
+            return Err(WalletError::Artifact);
+        }
+        let (_, latest) = plans.pop().ok_or(WalletError::Artifact)?;
+        let statement = latest.public()?;
+        let mut removed = vec![
+            [b"p/dpos-plan/".as_slice(), latest.id.as_slice()].concat(),
+            [b"p/dpos-candidate/".as_slice(), latest.id.as_slice()].concat(),
+            CurrentIndexKey::new(&[b"dpos-status/".as_slice(), latest.id.as_slice()].concat())?
+                .as_bytes()
+                .to_vec(),
+        ];
+        for (cm, _) in &statement.outputs {
+            removed.push([b"p/dpos-claim/".as_slice(), cm.bytes().as_slice()].concat());
+        }
+        let source = crate::wallet_store::dpos_owner_store::financial_source(&statement)?
+            .ok_or(WalletError::Artifact)?;
+        removed.push(
+            CurrentIndexKey::new(&[b"dpos-adopt/".as_slice(), source.as_slice()].concat())?
+                .as_bytes()
+                .to_vec(),
+        );
+        let reset = rows
+            .iter()
+            .filter(|(key, _)| !removed.contains(key))
+            .cloned()
+            .collect::<Vec<_>>();
+        cases.push(("native-consumed-cursor-reset", reset));
+        for (label, copy) in std::iter::once(("positive-exact-copy", rows)).chain(cases) {
+            let (directory, reader) = tests::workflow_audit_snapshot(
+                metadata.clone(),
+                wallet,
+                context_digest(&joint)?,
+                copy,
+            );
+            let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+            if label == "native-consumed-cursor-reset" {
+                data.audit_dpos_owner()?;
+                if data.dpos_claims()?.len() != 1 || data.dpos_plans()?.len() != 1 {
+                    return Err(WalletError::Artifact);
+                }
+            }
+            let result = crate::wallet_store::pndr_recovery::audit_p11_share_native_projection(
+                &mut data, view, genesis,
+            );
+            drop(data);
+            fs::remove_dir_all(directory).map_err(|_| WalletError::Io)?;
+            if (label == "positive-exact-copy") != result.is_ok() {
+                return Err(WalletError::Artifact);
+            }
+        }
+        if view.selection_hash() != head {
+            return Err(WalletError::History);
         }
         Ok(())
     }

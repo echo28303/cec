@@ -445,6 +445,7 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
             || a == "dpos-p7-journey"
             || a == "dpos-p9-journey"
             || a == "dpos-p10-journey"
+            || a == "dpos-p11-journey"
     }) {
         if args.len() != 4
             || !Path::new(&args[2]).is_absolute()
@@ -452,7 +453,9 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
         {
             return Err(CliError::Command);
         }
-        let run = if args[0] == "dpos-p10-journey" {
+        let run = if args[0] == "dpos-p11-journey" {
+            crate::dpos_p7_journey::run_p11
+        } else if args[0] == "dpos-p10-journey" {
             crate::dpos_p7_journey::run_p10
         } else if args[0] == "dpos-p9-journey" {
             crate::dpos_p7_journey::run_p9
@@ -467,6 +470,7 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
                 if args[0] == "dpos-p7-journey"
                     || args[0] == "dpos-p9-journey"
                     || args[0] == "dpos-p10-journey"
+                    || args[0] == "dpos-p11-journey"
                 {
                     eprintln!("DPOS_{code}");
                 }

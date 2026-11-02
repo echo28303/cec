@@ -1307,7 +1307,9 @@ fn checked_committed_replay(
 fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     if capacity == w::Capacity::DposI5LocalV1 {
         return work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
-            || work.as_os_str() == Path::new(l::PRIVATE_DPOS_P10).join("p/send").as_os_str();
+            || [l::PRIVATE_DPOS_P10, l::PRIVATE_DPOS_P11]
+                .into_iter()
+                .any(|root| work.as_os_str() == Path::new(root).join("p/send").as_os_str());
     }
     s26::j6(work)
         || (capacity == w::Capacity::S28LocalV1
@@ -1327,7 +1329,7 @@ fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
 }
 
 /// A complete authenticated FENCE authorizes exactly its declared successor.
-/// Only S26, current S30, or the exact I5/P10 restored service uses this parent;
+/// Only S26, current S30, or the exact I5/P10/P11 restored service uses this parent;
 /// other retained paths keep their original signed-FENCE refusal behavior.
 pub(super) fn s26_successor_fence_matches(
     work: &Path,
@@ -1615,13 +1617,20 @@ mod successor_tests {
 
     #[test]
     fn authenticated_p10_successor_requires_exact_original_pair_epoch_grants_and_head() {
+        check_original_pair_successor(l::PRIVATE_DPOS_P10);
+    }
+    #[test]
+    fn authenticated_p11_successor_requires_exact_original_pair_epoch_grants_and_head() {
+        check_original_pair_successor(l::PRIVATE_DPOS_P11);
+    }
+    fn check_original_pair_successor(selected_root: &str) {
         // Genuine publication authentication: all five original-pair records
         // are signed and verified before the path/epoch predicate is exercised.
         let (pair, statement, raw) = signed_fence_for_capacity(w::Capacity::DposI5LocalV1);
         let proof =
             w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
                 .unwrap();
-        let run = Path::new(l::PRIVATE_DPOS_P10);
+        let run = Path::new(selected_root);
         let work = run.join("p/send");
         let parent = statement.native.head;
         let writers = [
@@ -1660,13 +1669,12 @@ mod successor_tests {
                 writers
             ));
         }
-        for foreign in [
-            run.parent().unwrap().join("run-01/p/send"),
-            run.parent().unwrap().join("run-02/p/send"),
-            run.parent().unwrap().join("run-03/p/send"),
-            run.parent().unwrap().join("run-05/p/send"),
-            PathBuf::from(format!("{}-other/p/send", run.display())),
-        ] {
+        for foreign in ["run-00", "run-01", "run-02", "run-03", "run-04", "run-05"]
+            .into_iter()
+            .map(|name| run.parent().unwrap().join(name).join("p/send"))
+            .filter(|path| path != &work)
+            .chain([PathBuf::from(format!("{}-other/p/send", run.display()))])
+        {
             assert!(!s26_successor_fence_matches(
                 &foreign, &proof, parent, writers
             ));
@@ -2727,7 +2735,7 @@ mod tests {
         require_retained_native_requests(&dir, 1)
     }
 
-    fn fixture_publication(
+    pub(super) fn fixture_publication(
         c: &Coordinator,
         dir: &Path,
         native: w::NativeBinding,
@@ -3080,3 +3088,7 @@ mod j6_completion_scope_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "publication_p11_tests.rs"]
+mod p11_frozen_tests;

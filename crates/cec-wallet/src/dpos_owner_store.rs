@@ -507,11 +507,46 @@ impl WalletStore {
     }
     pub(crate) fn audit_dpos_owner(&mut self) -> Result<()> {
         let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
-        for plan in self.dpos_plans()? {
+        let plans = self.dpos_plans()?;
+        let mut inventory: std::collections::BTreeMap<
+            Vec<u8>,
+            std::collections::BTreeSet<Vec<u8>>,
+        > = [PLAN, CLAIM, CANDIDATE, RESULT]
+            .into_iter()
+            .map(|prefix| (prefix.to_vec(), Default::default()))
+            .collect();
+        for prefix in [STATUS, LOCK, ADOPT] {
+            inventory.insert(
+                CurrentIndexKey::new(prefix)?.as_bytes().to_vec(),
+                Default::default(),
+            );
+        }
+        let mut expect = |prefix: &[u8], id: &Id, current: bool| -> Result<()> {
+            let (prefix, row) = if current {
+                (
+                    CurrentIndexKey::new(prefix)?.as_bytes().to_vec(),
+                    current_key(prefix, id)?.as_bytes().to_vec(),
+                )
+            } else {
+                (prefix.to_vec(), key(prefix, id))
+            };
+            if !inventory
+                .get_mut(&prefix)
+                .ok_or(WalletError::Artifact)?
+                .insert(row)
+            {
+                return Err(WalletError::Artifact);
+            }
+            Ok(())
+        };
+        for plan in plans {
+            expect(PLAN, &plan.id, false)?;
+            expect(STATUS, &plan.id, true)?;
             let witness = plan.witness(secret)?;
             let s = &witness.statement;
             let status = self.dpos_status(&plan.id)?;
             for nf in &s.nullifiers {
+                expect(LOCK, &nf.bytes(), true)?;
                 let lock: Id = self
                     .optional(current_key(LOCK, &nf.bytes())?.as_bytes())?
                     .ok_or(WalletError::Artifact)?;
@@ -520,6 +555,7 @@ impl WalletStore {
                 }
             }
             if let Some(source) = financial_source(s)? {
+                expect(ADOPT, &source, true)?;
                 let owner: Id = self
                     .optional(current_key(ADOPT, &source)?.as_bytes())?
                     .ok_or(WalletError::Artifact)?;
@@ -528,6 +564,7 @@ impl WalletStore {
                 }
             }
             if let Some(candidate) = self.dpos_candidate(&plan.id)? {
+                expect(CANDIDATE, &plan.id, false)?;
                 let c = cec_nam::operation::Candidate::decode(&decode_bytes(
                     &candidate.bytes,
                     cec_nam::operation::MAX_CANDIDATE,
@@ -575,6 +612,7 @@ impl WalletStore {
                     }
                 }
                 for (cm, _) in &s.outputs {
+                    expect(CLAIM, &cm.bytes(), false)?;
                     let row = self.dpos_claim(&cm.bytes())?;
                     if row.plan != plan.id
                         || row
@@ -589,6 +627,7 @@ impl WalletStore {
             }
         }
         for row in self.dpos_results()? {
+            expect(RESULT, &row.identity, false)?;
             let plan = self.dpos_plan(&row.plan)?;
             let s = plan.public()?;
             let status = self.dpos_status(&row.plan)?;
@@ -628,6 +667,27 @@ impl WalletStore {
                     claim.commitment(row.binding, row.profile).ok() == Some(*cm)
                         && claim.metadata == *m
                 })
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
+        drop(expect);
+        // Enumerate owning namespaces as well as following references: an orphan
+        // candidate/status/claim/source cannot disappear behind a missing plan.
+        for (prefix, expected) in inventory {
+            let page = self.engine.prefix(
+                &prefix,
+                None,
+                MAX_PLANS * 2 + 1,
+                indexed_store::MAX_PAGE_BYTES,
+            )?;
+            if page.next.is_some()
+                || page
+                    .rows
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    != expected
             {
                 return Err(WalletError::Artifact);
             }

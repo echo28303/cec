@@ -291,7 +291,21 @@ impl CecApplication {
         engine_genesis: &Path,
         engine_rpc: &str,
     ) -> Result<Self, cec_store::StoreError> {
-        if !genesis.ledger().descriptor().dpos_commission_share() {
+        if !genesis.ledger().descriptor().dpos_commission_share()
+            || genesis.ledger().descriptor().dpos_share_recovery()
+        {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
+    /// P11 recovers existing SHARE claims and continues disjoint prefixes under its exact permit.
+    pub fn new_dpos_p11(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_share_recovery() {
             return Err(cec_store::StoreError::Configuration);
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
@@ -369,7 +383,8 @@ impl CecApplication {
                 && profile != cec_core::pndr_s28_capacity::DposP6Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP7Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP9Local::identity()
-                && profile != cec_core::pndr_s28_capacity::DposP10Local::identity())
+                && profile != cec_core::pndr_s28_capacity::DposP10Local::identity()
+                && profile != cec_core::pndr_s28_capacity::DposP11Local::identity())
                 || native_source.is_none()
             {
                 return Err(cec_store::StoreError::Configuration);

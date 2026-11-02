@@ -356,10 +356,25 @@ impl PinnedArchiveWorker {
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
         imported_guarded_archive_context(original, pair, current.statement(), archive_codec)?;
-        let p10 = Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
-        if private_root == p10.join("archive-work") && quarantine == p10.join("restored") {
-            if backend != p10.join("original-inputs/software-backend")
-                || !crate::pndr_owner_restore::p10_imported_guarded_resume(p10)?
+        let recovery = [
+            cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT,
+            cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT,
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|root| {
+            private_root == root.join("archive-work") && quarantine == root.join("restored")
+        });
+        if let Some(recovery) = recovery {
+            if backend != recovery.join("original-inputs/software-backend")
+                || !match crate::pndr_owner_restore::RecoveryProfile::from_destination(recovery)? {
+                    crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
+                        crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?
+                    }
+                    crate::pndr_owner_restore::RecoveryProfile::ShareP11 => {
+                        crate::pndr_owner_restore::p11_imported_guarded_resume(recovery)?
+                    }
+                }
             {
                 return Err(WalletError::Permissions);
             }

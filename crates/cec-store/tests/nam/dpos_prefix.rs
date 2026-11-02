@@ -682,10 +682,72 @@ fn genuine_finalized_prefix_exclusion_and_durable_replay() {
         c1.selection().source(state.binding(), pool),
         c2.selection().source(state.binding(), pool)
     );
+    // P11 continuation uses a NEW consumed predecessor, not only the initial
+    // c0 lane tested above. Both completed cutoffs are genuine owner claims;
+    // different selection/output/proof bytes must still share its exclusion.
+    let c2_overlap = state.commission_credit_through(pool, 242).unwrap();
+    assert_eq!(c2.selection().predecessor, c1.through_height);
+    assert_eq!(c2_overlap.selection().predecessor, c1.through_height);
+    assert_eq!(c2_overlap.from_height, c2.from_height);
+    assert!(c2_overlap.metadata.units > Units::ZERO);
+    assert!(c2_overlap.metadata.units < c2.metadata.units);
     let proof2 = artifacts.prove(&adoption(&memory, &c2, 88)).unwrap();
-    artifacts.verify(&proof2).unwrap();
-    state.check(&proof2.statement).unwrap();
+    let proof2_overlap = artifacts
+        .prove(&adoption(&memory, &c2_overlap, 88))
+        .unwrap();
+    for proof in [&proof2, &proof2_overlap] {
+        artifacts.verify(proof).unwrap();
+        state.check(&proof.statement).unwrap();
+    }
+    assert_ne!(proof2.proof, proof2_overlap.proof);
+    assert!(proof2.statement.outputs[0].0 != proof2_overlap.statement.outputs[0].0);
     let two = candidate(&memory, &proof2);
+    let two_alternate = candidate(&memory, &proof2_overlap);
+    let two_tx = Candidate::decode(&two).unwrap().identity().unwrap();
+    let two_alternate_tx = Candidate::decode(&two_alternate)
+        .unwrap()
+        .identity()
+        .unwrap();
+    assert_ne!(two_tx, two_alternate_tx);
+    let new_lane = AuthorityClaim::Entitlement {
+        identity: c2.selection().source(state.binding(), pool),
+    };
+    assert_ne!(new_lane, lane);
+    for bytes in [&two, &two_alternate] {
+        let checked = memory.verify_payment(&crypto, bytes).unwrap();
+        assert_eq!(cec_ledger::authority_claim(&checked), Some(new_lane));
+    }
+    let new_votes = writers
+        .iter()
+        .map(|writer| vote(writer.reserve(&two).unwrap()))
+        .collect::<Vec<_>>();
+    let current_roster = memory.cec_roster_at(244).unwrap();
+    let new_rc = certificate(&memory, &current_roster, Phase::Reserve, &new_votes);
+    assert_eq!(new_rc.tx_id(), two_tx);
+    // Reopening retains the current predecessor's durable lane and exact vote.
+    drop(writers.remove(0));
+    writers.insert(
+        0,
+        DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), limits())
+            .unwrap(),
+    );
+    for (writer, original_vote) in writers.iter().zip(&new_votes) {
+        assert_eq!(vote(writer.reserve(&two).unwrap()), *original_vote);
+        assert!(writer.reserve(&two_alternate).is_err());
+        assert!(writer.reserve(&alternate).is_err());
+    }
+    assert!(
+        Certificate::collect(
+            &memory.context(),
+            &current_roster,
+            Phase::Reserve,
+            two_alternate_tx,
+            &[],
+        )
+        .is_err()
+    );
+    // Normal certification reuses those exact durable reservations; no second
+    // candidate/source or synthetic financial signature settles the continuation.
     let entry2 = certified_entry(&writers, &two, None);
     let empty = memory
         .prepare_with_native_context(&crypto, context(244), &[], &native(&memory, 244))
@@ -709,6 +771,10 @@ fn genuine_finalized_prefix_exclusion_and_durable_replay() {
         materialized
     );
     assert_eq!(state.commission_credits(pool).unwrap().len(), 2);
+    assert!(state.check(&proof2_overlap.statement).is_err());
+    for writer in &writers {
+        assert!(writer.reserve(&two_alternate).is_err());
+    }
     assert_eq!(
         state.commission_credits(pool).unwrap()[&c2.identity].applied_height,
         244
@@ -1022,7 +1088,7 @@ fn genuine_finalized_prefix_exclusion_and_durable_replay() {
         state.maximum_encoded_bytes().unwrap()
     );
     println!(
-        "P7 core joined PASS: 2 genuine setup-owner proofs + 6 prefix/refusal claim proofs + {} terminal claim proofs; overlapping-cutoff lane, foreign/inflated/same-owner-crosspool refusals, unchanged C1 h1 -> H240/E242/k243, H01 imported exclusion, C2 h243/k244, real Stage exit73/reopen/retry/conflict, 4 stores/memory/pages/replay; native/PNDR not exercised by this test",
+        "P7 core joined PASS: 2 genuine setup-owner proofs + 7 prefix/refusal claim proofs + {} terminal claim proofs; initial and new-predecessor overlapping-cutoff lanes (all-four durable refusal/reopen/idempotent vote at h1), foreign/inflated/same-owner-crosspool refusals, unchanged C1 h1 -> H240/E242/k243, H01 imported exclusion, C2 h243/k244, real Stage exit73/reopen/retry/conflict, 4 stores/memory/pages/replay; native/PNDR not exercised by this test",
         final_credits.len()
     );
 }

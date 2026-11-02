@@ -342,9 +342,15 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		t.Fatal("complete P7 context refused", err)
 	}
 	request.Schema = "cec-dpos-s05-p7-genesis-pop-v1"
-	if slice == "p9" || slice == "p10" {
+	if slice == "p9" || slice == "p10" || slice == "p11" {
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
-			t.Fatal("P7 possession opened P9")
+			t.Fatal("P7 possession opened later profile")
+		}
+	}
+	if slice == "p11" {
+		request.Schema = "cec-dpos-s05-p10-genesis-pop-v1"
+		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+			t.Fatal("P10 possession opened P11")
 		}
 	}
 	request.Schema = "cec-dpos-s05-p5-genesis-pop-v1"
@@ -390,4 +396,8 @@ func TestDposP9FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.
 
 func TestDposP10FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
 	testDposLaterFrozenDescriptor(t, "p10", dposP10Profile)
+}
+
+func TestDposP11FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	testDposLaterFrozenDescriptor(t, "p11", dposP11Profile)
 }
