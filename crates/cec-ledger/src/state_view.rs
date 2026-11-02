@@ -932,6 +932,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                             | cec_nam::dpos::Action::RealizeExit
                                             | cec_nam::dpos::Action::Settle
                                             | cec_nam::dpos::Action::Redeem
+                                            | cec_nam::dpos::Action::Merge
                                     )))
                         {
                             // Descriptor admission and the staking profile both

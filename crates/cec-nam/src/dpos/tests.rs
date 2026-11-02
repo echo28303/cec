@@ -184,6 +184,136 @@ fn self_native_note_and_private_owner_constraints() {
 }
 
 #[test]
+fn merge_two_private_inputs_memberships_and_self_payout_constraints() {
+    use super::proof::Relation;
+    use crate::operation::{Body, Context, Kind};
+    let secret = Fp::from(7);
+    let binding = [3; 32];
+    let context = Context {
+        bootstrap: [10; 32],
+        genesis: [11; 32],
+        proof: [12; 32],
+        policy: [13; 32],
+    };
+    let mut inputs = vec![
+        Claim::new(secret, [4; 32], metadata(Class::Mature, 3000)).unwrap(),
+        Claim::new(secret, [5; 32], metadata(Class::Mature, 2000)).unwrap(),
+    ];
+    inputs.sort_by_key(|claim| {
+        claim
+            .nullifier(binding, Artifacts::profile(), secret)
+            .unwrap()
+            .bytes()
+    });
+    let commitments = inputs
+        .iter()
+        .map(|claim| claim.commitment(binding, Artifacts::profile()).unwrap())
+        .collect::<Vec<_>>();
+    let tree = NoteTree::new(&commitments).unwrap();
+    let payout = Opening::new(note::NATIVE, 1, inputs[0].owner()).unwrap();
+    let witness = Witness::continuation(
+        binding,
+        [8; 32],
+        tree.root(),
+        &inputs,
+        vec![tree.membership(0).unwrap(), tree.membership(1).unwrap()],
+        secret,
+        vec![metadata(Class::Mature, 904)],
+        Action::Merge,
+        Some(payout),
+        context.identity(),
+        FieldBytes::from_field(Fp::from(9)),
+    )
+    .unwrap();
+    assert_ne!(inputs[0].origin(), inputs[1].origin());
+    assert_eq!(witness.output_claims()[0].origin(), inputs[0].origin());
+    let circuit = Relation::<2, 1>::new(&witness).unwrap();
+    assert!(
+        MockProver::run(15, &circuit, vec![circuit.public.clone()])
+            .unwrap()
+            .verify()
+            .is_ok()
+    );
+    let refuses = |bad: &Relation<2, 1>| match MockProver::run(15, bad, vec![bad.public.clone()]) {
+        Ok(prover) => assert!(prover.verify().is_err()),
+        Err(_) => (),
+    };
+    // Bypass constructor checks to exercise arbitrary malicious advice at the
+    // real two-input relation, including the second branch independently.
+    let mut wrong_second_owner = circuit.clone();
+    wrong_second_owner.witness.inputs[1].owner =
+        FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
+    refuses(&wrong_second_owner);
+    let mut wrong_second_secret = circuit.clone();
+    wrong_second_secret.public[12] = note::hash([
+        Fp::from(super::claim::NF_TAG),
+        Fp::from(8),
+        commitments[1].field(),
+    ]);
+    refuses(&wrong_second_secret);
+    let mut wrong_second_path = circuit.clone();
+    wrong_second_path.witness.memberships[1] = witness.memberships[0].clone();
+    refuses(&wrong_second_path);
+    let mut missing_second_path = circuit.clone();
+    missing_second_path.witness.memberships.pop();
+    assert!(Relation::<2, 1>::new(&missing_second_path.witness).is_err());
+    refuses(&missing_second_path);
+    let mut wrong_beneficiary = circuit.clone();
+    let mut substituted = witness.payout_opening().unwrap().clone();
+    substituted.owner = FieldBytes::from_field(note::owner(Fp::from(8)).unwrap());
+    let payout_index = wrong_beneficiary.public.len() - 9;
+    wrong_beneficiary.public[payout_index] = substituted.commitment().unwrap().field();
+    refuses(&wrong_beneficiary);
+    let mut wrong_amount = circuit.clone();
+    wrong_amount.public[7] = Fp::from(2);
+    refuses(&wrong_amount);
+
+    // Duplicate inputs fail the claim constructor/codec. Reversed distinct
+    // inputs are representable claim DATA, but fail the operation's ascending
+    // nullifier grammar; neither refusal is presented as a proof attack.
+    assert!(
+        Witness::continuation(
+            binding,
+            [8; 32],
+            tree.root(),
+            &[inputs[0].clone(), inputs[0].clone()],
+            vec![tree.membership(0).unwrap(), tree.membership(0).unwrap()],
+            secret,
+            vec![metadata(Class::Mature, 904)],
+            Action::Merge,
+            witness.payout_opening().cloned(),
+            context.identity(),
+            witness.statement.native_root,
+        )
+        .is_err()
+    );
+    let mut duplicate = witness.statement.clone();
+    duplicate.nullifiers[1] = duplicate.nullifiers[0];
+    assert!(duplicate.encode().is_err());
+    let statement = &witness.statement;
+    let body = Body {
+        context,
+        root: statement.native_root,
+        nullifiers: statement.nullifiers.clone(),
+        outputs: statement.payout_commitment.into_iter().collect(),
+        fee: 0,
+        kind: Kind::DposClaim {
+            statement: statement.encode().unwrap(),
+        },
+    };
+    body.validate().unwrap();
+    let mut swapped = statement.clone();
+    swapped.inputs.swap(0, 1);
+    swapped.nullifiers.swap(0, 1);
+    let mut reversed = body;
+    reversed.nullifiers = swapped.nullifiers.clone();
+    reversed.kind = Kind::DposClaim {
+        statement: swapped.encode().unwrap(),
+    };
+    assert!(reversed.validate().is_err());
+}
+
+#[test]
 #[ignore = "genuine maintained K12/K14/K15 setup and claim proofs; primary owns bounded execution"]
 fn genuine_adoption_self_redemption_and_public_substitution_refusal() {
     let artifacts = Artifacts::derive().unwrap();

@@ -5,6 +5,15 @@ use cec_ledger::{page_store, paged_state::PagedStateDescriptor};
 use serde_json::json;
 
 const COMPONENT_HEAD: &str = "component-private-data.json";
+const COMPONENT_PUBLIC_CLOSURE_CAP: usize = 48 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct ComponentPublicBlock {
+    scope: String,
+    height: u64,
+    kind: u8,
+    public_closure: serde_json::Value,
+}
 
 // Match the maintained archive DATA codecs' field order. The production
 // decoder roundtrips these bytes canonically; JSON map ordering is insufficient.
@@ -235,7 +244,31 @@ impl IndexedStore {
         destination: &Path,
         public: &PagedStateDescriptor,
     ) -> Result<pndr_native::Selection> {
+        self.component_export_inner(destination, public, None)
+    }
+
+    pub(crate) fn component_export_with_public_closure(
+        &mut self,
+        destination: &Path,
+        public: &PagedStateDescriptor,
+        closure: &[u8],
+    ) -> Result<pndr_native::Selection> {
+        if closure.is_empty() || closure.len() > COMPONENT_PUBLIC_CLOSURE_CAP {
+            return Err(WalletError::Limit);
+        }
+        self.component_export_inner(destination, public, Some(closure))
+    }
+
+    fn component_export_inner(
+        &mut self,
+        destination: &Path,
+        public: &PagedStateDescriptor,
+        closure: Option<&[u8]>,
+    ) -> Result<pndr_native::Selection> {
         self.component_check_current()?;
+        if closure.is_some() && public.height() == 0 {
+            return Err(WalletError::History);
+        }
         let context = self
             .component_data
             .as_ref()
@@ -273,10 +306,26 @@ impl IndexedStore {
                 cec_abci::recovery_history::Kind::Block,
                 cec_abci::recovery_history::Kind::Commit,
             ] {
-                let bytes = serde_json::to_vec(
-                    &json!({"scope":"COMPONENT_PUBLIC_INPUTS","height":height,"kind":kind as u8}),
-                )
+                let bytes = if height == public.height()
+                    && kind == cec_abci::recovery_history::Kind::Block
+                    && let Some(closure) = closure
+                {
+                    serde_json::to_vec(&ComponentPublicBlock {
+                        scope: "COMPONENT_PUBLIC_INPUTS".into(),
+                        height,
+                        kind: kind as u8,
+                        public_closure: serde_json::from_slice(closure)
+                            .map_err(|_| WalletError::Artifact)?,
+                    })
+                } else {
+                    serde_json::to_vec(
+                        &json!({"scope":"COMPONENT_PUBLIC_INPUTS","height":height,"kind":kind as u8}),
+                    )
+                }
                 .map_err(|_| WalletError::Artifact)?;
+                if bytes.len() as u64 > kind.limit() {
+                    return Err(WalletError::Limit);
+                }
                 let sha256 = digest(&bytes);
                 self.component_publish_data(sha256, &bytes)?;
                 objects.push(cec_abci::recovery_history::Object {
@@ -441,6 +490,39 @@ impl IndexedStore {
                     .to_vec(),
             ),
         })
+    }
+
+    /// Read only the imported selection's retained COMPONENT DATA. No fixture
+    /// directory or live public store can supply missing archive dependencies.
+    pub(crate) fn component_retained_public_closure(&self) -> Result<Vec<u8>> {
+        let metadata = self
+            .joint_head()?
+            .selected_backup_objects()
+            .map_err(joint_error)?;
+        let (id, bytes) = metadata.get(3).ok_or(WalletError::History)?;
+        if digest(bytes) != *id {
+            return Err(WalletError::History);
+        }
+        let history = cec_abci::recovery_history::Manifest::decode(bytes)
+            .map_err(|_| WalletError::Artifact)?;
+        let block = history
+            .objects
+            .iter()
+            .rev()
+            .find(|object| object.kind == cec_abci::recovery_history::Kind::Block)
+            .ok_or(WalletError::History)?;
+        let bytes = read_private(&self.path(block.sha256), COMPONENT_PUBLIC_CLOSURE_CAP)?;
+        block.verify(&bytes).map_err(|_| WalletError::History)?;
+        let envelope: ComponentPublicBlock =
+            serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+        if envelope.scope != "COMPONENT_PUBLIC_INPUTS"
+            || envelope.height != history.height
+            || block.height != history.height
+            || envelope.kind != cec_abci::recovery_history::Kind::Block as u8
+        {
+            return Err(WalletError::History);
+        }
+        serde_json::to_vec(&envelope.public_closure).map_err(|_| WalletError::Artifact)
     }
 
     fn component_publish_data(&self, id: Hash, bytes: &[u8]) -> Result<()> {

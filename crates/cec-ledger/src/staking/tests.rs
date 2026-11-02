@@ -2060,6 +2060,52 @@ fn s05_p7_prefix_selection_is_bounded_and_live_cursor_checked() {
 mod reserve_tests;
 
 #[test]
+fn s06_p4_mature_merge_arithmetic_keeps_successor_headroom() {
+    let f = fixture();
+    let state = &f.state;
+    let mut a = state.initial_metadata(f.delegator).unwrap();
+    a.class = Class::Mature;
+    a.maturity_seconds = 0;
+    a.reservation = [0; 32];
+    a.exposures.clear();
+    a.effective_height = 3;
+    let mut b = a.clone();
+    b.effective_height = 7;
+    // Metadata/accountant boundary DATA. The joined component trace supplies
+    // real redemption lineage, proof, both nullifiers, held debit and payout.
+    for (left, right, atoms, carry) in [
+        (0, 0, 0, 0),
+        (1, Q - 2, 0, Q - 1),
+        (1, Q - 1, 1, 0),
+        (Q - 1, Q - 1, 1, Q - 2),
+    ] {
+        a.units = Units::new(left).unwrap();
+        b.units = Units::new(right).unwrap();
+        let (successor, payout) = state.merged_metadata(&a, &b).unwrap();
+        assert_eq!(payout, atoms);
+        assert_eq!(successor.units.get(), carry);
+        assert_eq!(successor.effective_height, 7);
+        assert_eq!(left + right, payout * Q + successor.units.get());
+        // Both inputs release only their own reservations. Appending the
+        // successor consumes one, and its future carry slot remains reserved.
+        assert_eq!(a.reserved_slots() + b.reserved_slots(), 2);
+        assert_eq!(successor.reserved_slots(), 1);
+        assert_eq!(1 + successor.reserved_slots(), 2);
+    }
+    for variant in 0..4 {
+        let mut invalid = b.clone();
+        match variant {
+            0 => invalid.pool = [99; 32],
+            1 => invalid.role = Role::SelfBond,
+            2 => invalid.class = Class::Resolved,
+            3 => invalid.units = Units::new(Q).unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(state.merged_metadata(&a, &invalid).is_err());
+    }
+}
+
+#[test]
 fn s06_p1_genuine_partial_request_reserves_completion_and_refuses_overflow() {
     let f = fixture();
     let mut state = f.state.clone();

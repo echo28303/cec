@@ -25,7 +25,139 @@ use cec_store::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use libp2p_identity::Keypair;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::Path,
+    sync::Arc,
+};
+
+const PUBLIC_RAW_CAP: usize = 32 * 1024 * 1024;
+const PUBLIC_JSON_CAP: usize = 48 * 1024 * 1024;
+const PUBLIC_FILE_CAP: usize = 20_000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComponentPublicClosure {
+    version: u8,
+    descriptor: String,
+    genesis: String,
+    pins: [[u8; 32]; 4],
+    head: String,
+    state_hashes: BTreeMap<u64, [u8; 32]>,
+    files: BTreeMap<String, String>,
+}
+
+fn public_page_name(relative: &str) -> bool {
+    let parts = relative.split('/').collect::<Vec<_>>();
+    let hash = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    };
+    match parts.as_slice() {
+        ["orchard", file] => file.strip_suffix(".tree").is_some_and(hash),
+        [namespace, "objects", file] => {
+            cec_ledger::paged_state::PagedStateDescriptor::index_names().contains(namespace)
+                && hash(file)
+        }
+        _ => false,
+    }
+}
+
+fn public_page_directory(relative: &str) -> bool {
+    let parts = relative.split('/').collect::<Vec<_>>();
+    match parts.as_slice() {
+        ["orchard"] => true,
+        [namespace] | [namespace, "objects"] => {
+            cec_ledger::paged_state::PagedStateDescriptor::index_names().contains(namespace)
+        }
+        _ => false,
+    }
+}
+
+fn read_public_file(path: &Path) -> crate::Result<Vec<u8>> {
+    use crate::WalletError;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x20000 | 0x800)
+        .open(path)
+        .map_err(|_| WalletError::Io)?;
+    let metadata = file.metadata().map_err(|_| WalletError::Io)?;
+    if !metadata.is_file() || metadata.len() > PUBLIC_RAW_CAP as u64 {
+        return Err(WalletError::Limit);
+    }
+    let mut bytes = Vec::new();
+    file.take(PUBLIC_RAW_CAP as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| WalletError::Io)?;
+    if bytes.len() > PUBLIC_RAW_CAP {
+        return Err(WalletError::Limit);
+    }
+    Ok(bytes)
+}
+
+fn collect_public_pages(root: &Path) -> crate::Result<BTreeMap<String, Vec<u8>>> {
+    use crate::WalletError;
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = BTreeMap::new();
+    let mut total = 0usize;
+    while let Some(directory) = pending.pop() {
+        if !std::fs::symlink_metadata(&directory)
+            .map_err(|_| WalletError::Io)?
+            .file_type()
+            .is_dir()
+        {
+            return Err(WalletError::Artifact);
+        }
+        for entry in std::fs::read_dir(&directory).map_err(|_| WalletError::Io)? {
+            let entry = entry.map_err(|_| WalletError::Io)?;
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| WalletError::Artifact)?
+                .to_str()
+                .ok_or(WalletError::Artifact)?;
+            let kind = entry.file_type().map_err(|_| WalletError::Io)?;
+            if kind.is_dir() && public_page_directory(relative) {
+                pending.push(path);
+            } else if kind.is_file() && public_page_name(relative) {
+                let bytes = read_public_file(&path)?;
+                total = total.checked_add(bytes.len()).ok_or(WalletError::Limit)?;
+                if total > PUBLIC_RAW_CAP || files.len() >= PUBLIC_FILE_CAP {
+                    return Err(WalletError::Limit);
+                }
+                files.insert(relative.to_owned(), bytes);
+            } else if kind.is_file() && {
+                // PageStore publication remnants are unselected scratch, not
+                // content-addressed dependencies. Preserve them at the source.
+                let parts = relative.split('/').collect::<Vec<_>>();
+                match parts.as_slice() {
+                    [namespace, "objects", name]
+                        if cec_ledger::paged_state::PagedStateDescriptor::index_names()
+                            .contains(namespace) =>
+                    {
+                        name.strip_prefix(".publication-").is_some_and(|suffix| {
+                            let numbers = suffix.split('-').collect::<Vec<_>>();
+                            numbers.len() == 3
+                                && numbers
+                                    .iter()
+                                    .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                        })
+                    }
+                    _ => false,
+                }
+            } {
+                continue;
+            } else {
+                return Err(WalletError::Artifact);
+            }
+        }
+    }
+    Ok(files)
+}
 
 pub(super) struct Core {
     pub ledger: Ledger,
@@ -666,11 +798,6 @@ impl Core {
             );
         }
         self.state_hashes.insert(h, self.ledger.state_hash());
-        std::fs::write(
-            self.root.join("component-state-hashes.json"),
-            serde_json::to_vec(&self.state_hashes).unwrap(),
-        )
-        .unwrap();
         self.journal.push((ctx, entries, native));
         self.conservation();
     }
@@ -717,10 +844,166 @@ impl Core {
             self.ledger.state_hash()
         );
     }
-    /// Reopen retained public index pages at the exact imported archive descriptor.
-    pub fn state_hashes_path(&self) -> std::path::PathBuf {
-        self.root.join("component-state-hashes.json")
+    /// Retain public COMPONENT DATA only. Signers, wallets and native histories
+    /// are outside this bounded page/initialization dependency closure.
+    pub fn archive_public_closure(&self) -> Vec<u8> {
+        let files = collect_public_pages(&self.root.join("pages")).unwrap();
+        let descriptor = read_public_file(&self.root.join("descriptor.json")).unwrap();
+        let genesis = read_public_file(&self.root.join("genesis.bin")).unwrap();
+        let pins = serde_json::from_slice(&read_public_file(&self.root.join("pins.json")).unwrap())
+            .unwrap();
+        let head = self.pages.descriptor().encode().unwrap();
+        assert!(
+            files.values().map(Vec::len).sum::<usize>()
+                + descriptor.len()
+                + genesis.len()
+                + head.len()
+                <= PUBLIC_RAW_CAP
+        );
+        let bytes = serde_json::to_vec(&ComponentPublicClosure {
+            version: 1,
+            descriptor: cec_api::encode(&descriptor),
+            genesis: cec_api::encode(&genesis),
+            pins,
+            head: cec_api::encode(&head),
+            state_hashes: self.state_hashes.clone(),
+            files: files
+                .into_iter()
+                .map(|(path, bytes)| (path, cec_api::encode(&bytes)))
+                .collect(),
+        })
+        .unwrap();
+        assert!(bytes.len() <= PUBLIC_JSON_CAP);
+        bytes
     }
+
+    /// Reopen exclusively from the imported archive's selected public objects.
+    /// An existing extraction must still be byte complete; never heal a missing
+    /// dependency from this fixture or silently re-extract it on later reopen.
+    pub fn reopen_archived_public(
+        &self,
+        store: &crate::indexed_store::IndexedStore,
+    ) -> crate::Result<(PagedLedger, BTreeMap<u64, [u8; 32]>)> {
+        use crate::WalletError;
+        let bytes = store.component_retained_public_closure()?;
+        if bytes.len() > PUBLIC_JSON_CAP {
+            return Err(WalletError::Limit);
+        }
+        let closure: ComponentPublicClosure =
+            serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+        if closure.version != 1 || closure.files.len() > PUBLIC_FILE_CAP {
+            return Err(WalletError::Artifact);
+        }
+        let decode =
+            |value: &str| cec_api::decode(value, PUBLIC_RAW_CAP).map_err(|_| WalletError::Artifact);
+        let descriptor = decode(&closure.descriptor)?;
+        let genesis = decode(&closure.genesis)?;
+        let head_bytes = decode(&closure.head)?;
+        let initial = self.initial.descriptor();
+        let initial_genesis = initial.nam_genesis();
+        let expected_pins = [
+            initial_genesis.artifact_identity(),
+            initial_genesis.context().proof,
+            initial_genesis.context().policy,
+            cec_ledger::descriptor_digest(initial.bytes()),
+        ];
+        if descriptor != initial.bytes()
+            || genesis != initial_genesis.bytes()
+            || closure.pins != expected_pins
+        {
+            return Err(WalletError::Network);
+        }
+        let metadata = store
+            .joint_head()?
+            .selected_backup_objects()
+            .map_err(|_| WalletError::Artifact)?;
+        if metadata
+            .get(2)
+            .is_none_or(|(_, bytes)| *bytes != head_bytes)
+        {
+            return Err(WalletError::History);
+        }
+        let head = cec_ledger::paged_state::PagedStateDescriptor::decode(&head_bytes)
+            .map_err(|_| WalletError::Artifact)?;
+        if head.context() != self.initial.context()
+            || head.genesis() != self.initial.genesis_hash()
+            || closure.state_hashes.len() as u64 != head.height()
+            || closure.state_hashes.keys().copied().ne(1..=head.height())
+            || closure.state_hashes.get(&head.height()) != Some(&head.state_hash())
+        {
+            return Err(WalletError::History);
+        }
+        let mut files = BTreeMap::new();
+        let mut total = descriptor.len() + genesis.len() + head_bytes.len();
+        for (name, encoded) in closure.files {
+            if !public_page_name(&name) {
+                return Err(WalletError::Artifact);
+            }
+            let bytes = decode(&encoded)?;
+            total = total.checked_add(bytes.len()).ok_or(WalletError::Limit)?;
+            if total > PUBLIC_RAW_CAP {
+                return Err(WalletError::Limit);
+            }
+            files.insert(name, bytes);
+        }
+        let directory = store
+            .joint_head()?
+            .objects_directory()
+            .parent()
+            .ok_or(WalletError::Artifact)?
+            .join("component-public-pages");
+        if directory.exists() || std::fs::symlink_metadata(&directory).is_ok() {
+            if collect_public_pages(&directory)? != files {
+                return Err(WalletError::History);
+            }
+        } else {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .map_err(|_| WalletError::Io)?;
+            for namespace in cec_ledger::paged_state::PagedStateDescriptor::index_names() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(directory.join(namespace).join("objects"))
+                    .map_err(|_| WalletError::Io)?;
+            }
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(directory.join("orchard"))
+                .map_err(|_| WalletError::Io)?;
+            for (name, bytes) in files {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o444)
+                    .custom_flags(0x20000)
+                    .open(directory.join(name))
+                    .map_err(|_| WalletError::Io)?;
+                file.write_all(&bytes).map_err(|_| WalletError::Io)?;
+                file.sync_all().map_err(|_| WalletError::Io)?;
+            }
+        }
+        let trust = InitializationTrust {
+            genesis: genesis::Trust {
+                artifact: closure.pins[0],
+                proof: closure.pins[1],
+                policy: closure.pins[2],
+            },
+            descriptor: closure.pins[3],
+        };
+        let pages = PagedLedger::open_nam(
+            &directory,
+            &descriptor,
+            &genesis,
+            &trust,
+            initial.nam_artifacts(),
+            &head,
+        )
+        .map_err(|_| WalletError::History)?;
+        Ok((pages, closure.state_hashes))
+    }
+
     pub fn reopen_pages(
         &self,
         descriptor: &cec_ledger::paged_state::PagedStateDescriptor,

@@ -1,4 +1,4 @@
-//! S06-P3 exact redeemed-note spend. Block and delivery inputs are COMPONENT DATA.
+//! Redeemed-note spends for S06-P3/P4. Block and delivery inputs are COMPONENT DATA.
 //! No native replay, contact authentication, protection or release authority is made here.
 use super::*;
 use cec_crypto::{NativeCrypto, pndr_nd1 as nd1};
@@ -21,6 +21,28 @@ pub(super) struct SpendSummary {
     pub fee_atoms: u64,
     pub seconds: u64,
     pub genuine_proofs: usize,
+}
+
+/// Exact one-atom spend: no owner output is constructed or imported.
+pub(super) struct ExactSpendSummary {
+    pub tx: Id,
+    pub payout_nullifier: Id,
+    pub recipient_commitment: Id,
+    pub recipient_atoms: u64,
+    pub fee_atoms: u64,
+    pub seconds: u64,
+    pub genuine_proofs: usize,
+}
+
+struct SharedSpendSummary {
+    tx: Id,
+    payout_nullifier: Id,
+    change: Option<NamNoteData>,
+    recipient_commitment: Id,
+    recipient_atoms: u64,
+    fee_atoms: u64,
+    seconds: u64,
+    genuine_proofs: usize,
 }
 
 // Deliberately syntactic delivery DATA for the private retained-output codec.
@@ -80,7 +102,50 @@ pub(super) fn run(
     secret: FieldBytes,
     payout: &NamNoteData,
 ) -> SpendSummary {
+    let result = run_shared(root, core, store, secret, payout, false);
+    SpendSummary {
+        tx: result.tx,
+        payout_nullifier: result.payout_nullifier,
+        change: result.change.unwrap(),
+        recipient_commitment: result.recipient_commitment,
+        recipient_atoms: result.recipient_atoms,
+        fee_atoms: result.fee_atoms,
+        seconds: result.seconds,
+        genuine_proofs: result.genuine_proofs,
+    }
+}
+
+pub(super) fn run_exact(
+    root: &Path,
+    core: &mut Core,
+    store: &mut WalletStore,
+    secret: FieldBytes,
+    payout: &NamNoteData,
+) -> ExactSpendSummary {
+    assert_eq!(payout.opening().unwrap().amount, 1);
+    let result = run_shared(root, core, store, secret, payout, true);
+    assert!(result.change.is_none());
+    ExactSpendSummary {
+        tx: result.tx,
+        payout_nullifier: result.payout_nullifier,
+        recipient_commitment: result.recipient_commitment,
+        recipient_atoms: result.recipient_atoms,
+        fee_atoms: result.fee_atoms,
+        seconds: result.seconds,
+        genuine_proofs: result.genuine_proofs,
+    }
+}
+
+fn run_shared(
+    root: &Path,
+    core: &mut Core,
+    store: &mut WalletStore,
+    secret: FieldBytes,
+    payout: &NamNoteData,
+    exact: bool,
+) -> SharedSpendSummary {
     assert!(root.is_dir());
+    let (recipient_atoms, fee_atoms) = if exact { (1, 0) } else { (100, 7) };
     let crypto = NativeCrypto::new();
     let opening = payout.opening().unwrap();
     let owner = FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap());
@@ -100,7 +165,15 @@ pub(super) fn run(
     assert_eq!(payout_association.tid, payout.origin);
     assert_eq!(payout_association.position, payout.position);
     assert_eq!(payout_association.commitment, payout.commitment);
-    assert!(core.ledger.applied().contains_key(&payout.origin));
+    assert_eq!(payout_association.output_index, payout.output_index);
+    assert_eq!(payout_association.nullifier, payout.nullifier);
+    assert_eq!(payout_association.network, core.ledger.context().network);
+    assert_eq!(payout_association.genesis, core.ledger.genesis_hash());
+    assert_eq!(payout_association.profile, core.ledger.context().profile);
+    assert_eq!(
+        payout_association.accepted_height,
+        core.ledger.applied().get(&payout.origin).unwrap().0
+    );
 
     let commitments = core
         .ledger
@@ -130,15 +203,31 @@ pub(super) fn run(
     .unwrap()
     .checked_add(1)
     .unwrap();
-    let change_amount = opening.amount.checked_sub(107).filter(|n| *n > 0).unwrap();
+    let change_amount = opening
+        .amount
+        .checked_sub(recipient_atoms + fee_atoms)
+        .unwrap();
+    if exact {
+        assert_eq!(opening.amount, 1);
+        assert_eq!(change_amount, 0);
+    } else {
+        assert!(change_amount > 0);
+    }
     let recipient_owner =
         FieldBytes::from_field(cec_nam::note::owner(fixture::field(609).field()).unwrap());
     assert!(recipient_owner != owner);
-    let outputs = [
-        Opening::new(NATIVE, 100, recipient_owner).unwrap(),
-        Opening::new(NATIVE, change_amount, owner).unwrap(),
-    ];
-    assert_eq!(outputs[0].amount + outputs[1].amount + 7, opening.amount);
+    let make_outputs = || {
+        let mut outputs = vec![Opening::new(NATIVE, recipient_atoms, recipient_owner).unwrap()];
+        if change_amount > 0 {
+            outputs.push(Opening::new(NATIVE, change_amount, owner).unwrap());
+        }
+        outputs
+    };
+    let outputs = make_outputs();
+    assert_eq!(
+        outputs.iter().map(|output| output.amount).sum::<u64>() + fee_atoms,
+        opening.amount
+    );
     let mut command = [0; 32];
     rand_core::OsRng.fill_bytes(&mut command);
     let recipient_key = vec![21; 1216];
@@ -150,7 +239,7 @@ pub(super) fn run(
         local_command: [61; 16],
         legs: vec![SendLegData {
             asset: NATIVE,
-            amount: 100,
+            amount: recipient_atoms,
             recipient: RecipientData {
                 policy: component_policy(recipient_owner.bytes()),
                 context: component_context(core, 1).encode().to_vec(),
@@ -168,9 +257,17 @@ pub(super) fn run(
         change_context: component_context(core, 2).encode().to_vec(),
         sender_key: sender_key.clone(),
         sender_recovery_key: sender_recovery.clone(),
-        changes: vec![(NATIVE, change_amount)],
-        memo: b"S06-P3 COMPONENT DELIVERY DATA: no PNDR qualification".to_vec(),
-        fee: 7,
+        changes: if change_amount > 0 {
+            vec![(NATIVE, change_amount)]
+        } else {
+            vec![]
+        },
+        memo: if exact {
+            b"S06-P4 COMPONENT DELIVERY DATA: no PNDR qualification".to_vec()
+        } else {
+            b"S06-P3 COMPONENT DELIVERY DATA: no PNDR qualification".to_vec()
+        },
+        fee: fee_atoms,
         checked_at: seconds,
         sender_until: seconds + 3600,
         sender_directory: [75; 32],
@@ -198,7 +295,11 @@ pub(super) fn run(
             siblings: membership.siblings.iter().map(|s| s.bytes()).collect(),
         }],
         selection_hash: cec_nam::digest(
-            b"S06-P3 component selection DATA",
+            if exact {
+                b"S06-P4 component selection DATA"
+            } else {
+                b"S06-P3 component selection DATA"
+            },
             &[&core.ledger.state_hash()],
         ),
     };
@@ -231,19 +332,39 @@ pub(super) fn run(
                     SpendWitness::new(opening.clone(), secret.field(), membership.clone()).unwrap(),
                 ],
                 outputs,
-                7,
+                fee_atoms,
             )
             .unwrap()
     };
     let bytes = build(&outputs);
     let candidate = Candidate::decode(&bytes).unwrap();
+    assert!(matches!(
+        &candidate.body.kind,
+        cec_nam::operation::Kind::Transfer
+    ));
+    assert_eq!(candidate.body.fee, fee_atoms);
+    assert_eq!(
+        candidate
+            .body
+            .outputs
+            .iter()
+            .map(|cm| cm.bytes())
+            .collect::<Vec<_>>(),
+        outputs
+            .iter()
+            .map(|output| output.commitment().unwrap().bytes())
+            .collect::<Vec<_>>()
+    );
     core.ledger.verify_payment(&crypto, &bytes).unwrap();
-    let alternate_outputs = [
-        Opening::new(NATIVE, 100, recipient_owner).unwrap(),
-        Opening::new(NATIVE, change_amount, owner).unwrap(),
-    ];
+    let alternate_outputs = make_outputs();
     let alternate_bytes = build(&alternate_outputs);
     let alternate = Candidate::decode(&alternate_bytes).unwrap();
+    assert!(matches!(
+        &alternate.body.kind,
+        cec_nam::operation::Kind::Transfer
+    ));
+    assert_eq!(alternate.body.fee, fee_atoms);
+    assert_eq!(alternate.body.outputs.len(), outputs.len());
     core.ledger
         .verify_payment(&crypto, &alternate_bytes)
         .unwrap();
@@ -263,26 +384,26 @@ pub(super) fn run(
         command,
         tx,
         bytes,
-        outputs: vec![
-            retained_output(
-                candidate.body.context.identity(),
-                tx,
-                0,
-                &outputs[0],
-                &recipient_key,
-                &recipient_recovery,
-                1,
-            ),
-            retained_output(
-                candidate.body.context.identity(),
-                tx,
-                1,
-                &outputs[1],
-                &sender_key,
-                &sender_recovery,
-                2,
-            ),
-        ],
+        outputs: outputs
+            .iter()
+            .enumerate()
+            .map(|(index, opening)| {
+                let (key, recovery, role) = if index == 0 {
+                    (&recipient_key, &recipient_recovery, 1)
+                } else {
+                    (&sender_key, &sender_recovery, 2)
+                };
+                retained_output(
+                    candidate.body.context.identity(),
+                    tx,
+                    u16::try_from(index).unwrap(),
+                    opening,
+                    key,
+                    recovery,
+                    role,
+                )
+            })
+            .collect(),
         exposure: ExposurePresumption::PotentialExternalExposure,
     };
     store
@@ -335,7 +456,7 @@ pub(super) fn run(
             .validate_retained_payment(&crypto, &alternate_bytes)
             .is_err()
     );
-    assert_eq!(core.ledger.tree_size(), size_before + 2);
+    assert_eq!(core.ledger.tree_size(), size_before + outputs.len() as u64);
     for (i, output) in outputs.iter().enumerate() {
         assert_eq!(
             core.ledger.commitments()[(size_before as usize) + i],
@@ -344,8 +465,8 @@ pub(super) fn run(
     }
     let state = core.ledger.staking().unwrap();
     let funding = state.funding_record(inclusion.0).unwrap();
-    assert_eq!(funding.fee_atoms, 7);
-    assert_eq!(state.funded_fee_atoms(), fee_before + 7);
+    assert_eq!(funding.fee_atoms, fee_atoms);
+    assert_eq!(state.funded_fee_atoms(), fee_before + u128::from(fee_atoms));
     assert_eq!(
         core.ledger.issued(),
         issued_before + u128::from(funding.reward_atoms)
@@ -356,7 +477,7 @@ pub(super) fn run(
             .values()
             .map(|a| u128::from(a.allocation_atoms))
             .sum::<u128>(),
-        u128::from(funding.reward_atoms) + 7
+        u128::from(funding.reward_atoms) + u128::from(fee_atoms)
     );
     let assets = |d: cec_ledger::staking::Diagnostics| {
         u128::from(d.backing.get())
@@ -375,44 +496,54 @@ pub(super) fn run(
         assert_eq!(after.held_reserve, before.held_reserve);
     }
     public_positions(store, core);
-    let change = NamNoteData {
+    let change = outputs.get(1).map(|output| NamNoteData {
         origin: tx,
         output_index: 1,
-        nullifier: outputs[1].nullifier(secret.field()).unwrap().bytes(),
-        commitment: outputs[1].commitment().unwrap().bytes(),
-        opening: outputs[1].encode().unwrap().to_vec(),
+        nullifier: output.nullifier(secret.field()).unwrap().bytes(),
+        commitment: output.commitment().unwrap().bytes(),
+        opening: output.encode().unwrap().to_vec(),
         internal: true,
         position: size_before + 1,
-    };
+    });
     let c = core.ledger.context();
-    let association = pndr_import::ImportAssociation {
-        network: c.network,
-        genesis: core.ledger.genesis_hash(),
-        profile: c.profile,
-        tid: tx,
-        output_index: 1,
-        commitment: change.commitment,
-        nullifier: change.nullifier,
-        position: change.position,
-        accepted_height: inclusion.0,
-        accepted_state: core.ledger.state_hash(),
-    };
+    let imports = change
+        .as_ref()
+        .map(|change| {
+            let association = pndr_import::ImportAssociation {
+                network: c.network,
+                genesis: core.ledger.genesis_hash(),
+                profile: c.profile,
+                tid: tx,
+                output_index: 1,
+                commitment: change.commitment,
+                nullifier: change.nullifier,
+                position: change.position,
+                accepted_height: inclusion.0,
+                accepted_state: core.ledger.state_hash(),
+            };
+            (change.clone(), association)
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    assert_eq!(imports.len(), usize::from(change_amount > 0));
     store
-        .pndr_complete_nam_imports(tx, &[payout.nullifier], &[(change.clone(), association)])
+        .pndr_complete_nam_imports(tx, &[payout.nullifier], &imports)
         .unwrap();
     assert!(store.state_data(&tx).unwrap().unwrap().state == CurrentState::Checkpointed);
     assert!(store.lock_data(&payout.nullifier).unwrap().is_none());
     assert!(store.nam_note(&payout.nullifier).unwrap().as_ref() == Some(payout));
-    assert!(store.nam_note(&change.nullifier).unwrap().as_ref() == Some(&change));
-    assert!(!core.ledger.spends().contains_key(&change.nullifier));
+    if let Some(change) = &change {
+        assert!(store.nam_note(&change.nullifier).unwrap().as_ref() == Some(change));
+        assert!(!core.ledger.spends().contains_key(&change.nullifier));
+    }
     assert!(store.pndr_outbox(&command).unwrap().is_some());
-    SpendSummary {
+    SharedSpendSummary {
         tx,
         payout_nullifier: payout.nullifier,
         change,
         recipient_commitment: outputs[0].commitment().unwrap().bytes(),
-        recipient_atoms: 100,
-        fee_atoms: 7,
+        recipient_atoms,
+        fee_atoms,
         seconds,
         genuine_proofs: 2,
     }

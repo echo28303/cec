@@ -113,6 +113,17 @@ fn delegation(s: &Statement) -> bool {
                     && s.outputs.len() == 1
                     && s.outputs[0].1.class == Class::Mature
             }
+            Action::Merge => {
+                s.inputs.len() == 2
+                    && s.nullifiers.len() == 2
+                    && s.nullifiers[0] != s.nullifiers[1]
+                    && s.inputs
+                        .iter()
+                        .all(|m| m.role == Role::Delegation && m.class == Class::Mature)
+                    && s.inputs[0].pool == s.inputs[1].pool
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::Mature
+            }
             _ => false,
         }
 }
@@ -132,7 +143,8 @@ fn common(s: &Statement, state: &State, d: &NetworkDescriptor, domain: Domain) -
         || s.binding != state.binding()
         || s.profile != Artifacts::profile()
         || s.nam_context != d.nam_context().identity()
-        || (s.action != Action::Redeem && (s.payout_atoms != 0 || s.payout_commitment.is_some()))
+        || (!matches!(s.action, Action::Redeem | Action::Merge)
+            && (s.payout_atoms != 0 || s.payout_commitment.is_some()))
     {
         return Err(WalletError::History);
     }
@@ -221,6 +233,21 @@ fn redemption_output(s: &Statement) -> Result<()> {
     expected.reservation = [0; 32];
     expected.exposures.clear();
     if s.outputs[0].1 != expected
+        || s.payout_atoms != atoms
+        || s.payout_commitment.is_some() != (atoms != 0)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+/// Mature carries have no new maturity or evidence clearance. The accountant
+/// owns their exact same-pool/role conversion for both retention and accepted
+/// history; each input's earlier redemption is audited through its own lineage.
+fn merge_output(s: &Statement, state: &State) -> Result<()> {
+    let (metadata, atoms) = state
+        .merged_metadata(&s.inputs[0], &s.inputs[1])
+        .map_err(|_| WalletError::History)?;
+    if s.outputs[0].1 != metadata
         || s.payout_atoms != atoms
         || s.payout_commitment.is_some() != (atoms != 0)
     {
@@ -336,6 +363,7 @@ fn included(s: &Statement, state: &State, pool: Id, height: u64) -> Result<()> {
                 return Err(WalletError::History);
             }
         }
+        Action::Merge => merge_output(s, state)?,
         _ => return Err(WalletError::History),
     }
     if s.nullifiers.iter().any(|nf| !state.claim_spent(nf.bytes())) {
@@ -403,6 +431,7 @@ fn pending(s: &Statement, state: &State, pool: Id) -> Result<()> {
         }
         Action::Settle => settlement_output(s)?,
         Action::Redeem => redemption_output(s)?,
+        Action::Merge => merge_output(s, state)?,
         _ => return Err(WalletError::History),
     }
     if (s.action.owner_association() && state.source_consumed(s.entitlement))
@@ -443,7 +472,8 @@ fn opening_summary(
         "dimension":if matches!(metadata.class, Class::Active | Class::Reserved) {"SHARE_UNITS"} else {"ASSET_QUANTA"},
         "origin_height":metadata.effective_height,"source":hex::encode(source),"origin":hex::encode(opening.origin()),
         "metadata_sha256":hex::encode(Sha256::digest(metadata.encode().map_err(|_| WalletError::Artifact)?)),
-        "predecessor":s.commission_selection.map(|v|v.predecessor),"through_height":s.commission_selection.map(|v|v.through_height)
+        "predecessor":s.commission_selection.map(|v|v.predecessor),"through_height":s.commission_selection.map(|v|v.through_height),
+        "consumed_claim_nullifiers":s.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>()
     }))
 }
 
@@ -587,7 +617,7 @@ pub(crate) fn audit_commission_inventory(
             return Err(WalletError::History);
         }
         included(&s, &state, pool, row.height)?;
-        if s.action == Action::Redeem {
+        if matches!(s.action, Action::Redeem | Action::Merge) {
             let paid = paid_quanta.entry(pool).or_insert(Units::ZERO);
             *paid = paid
                 .checked_add(Units::from_atoms(s.payout_atoms).map_err(|_| WalletError::History)?)
@@ -856,13 +886,14 @@ pub(crate) fn audit_commission_inventory(
                     "status":"RESOLVED_HELD"
                 }));
             }
-            Action::Redeem => {
+            Action::Redeem | Action::Merge => {
                 summary.results.push(serde_json::json!({
-                    "kind":"DELEGATION_REDEMPTION", "transaction":hex::encode(c.id),
+                    "kind":if s.action == Action::Merge {"DELEGATION_CARRY_MERGE"} else {"DELEGATION_REDEMPTION"}, "transaction":hex::encode(c.id),
                     "pool":hex::encode(pool), "inclusion_height":at.0,
                     "inclusion_index":at.1, "payout_native_atoms":s.payout_atoms,
                     "paid_asset_quanta":Units::from_atoms(s.payout_atoms).map_err(|_|WalletError::History)?.get(),
                     "carry_asset_quanta":s.outputs[0].1.units.get(),
+                    "consumed_claim_nullifiers":s.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
                     "status":if status.confirmed.is_some() {"CONFIRMED"} else {"INCLUDED_UNCONFIRMED"}
                 }));
             }
@@ -1487,6 +1518,86 @@ mod tests {
         genesis_partition::Role,
         note::FieldBytes,
     };
+
+    #[test]
+    fn closed_core_full_request_and_merge_keep_live_policies_closed() {
+        // Shape/partition DATA only. The joined lifecycle owns genuine proofs,
+        // authenticated accounting and both retained private predecessor joins.
+        let field = |value| {
+            let mut bytes = [0; 32];
+            bytes[0] = value;
+            FieldBytes::new(bytes).unwrap()
+        };
+        let secret = field(7);
+        let active = Metadata {
+            pool: [1; 32],
+            role: Role::Delegation,
+            class: Class::Active,
+            units: Units::new(17).unwrap(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            exposures: vec![],
+        };
+        let mut request = Witness::adoption(
+            [2; 32],
+            [3; 32],
+            [4; 32],
+            secret.field(),
+            active.clone(),
+            [5; 32],
+            secret,
+        )
+        .unwrap()
+        .statement
+        .clone();
+        request.action = Action::RequestExit;
+        request.inputs = vec![active.clone()];
+        request.nullifiers = vec![secret];
+        let mut reserved = active;
+        reserved.class = Class::Reserved;
+        reserved.reservation = secret.bytes();
+        request.outputs = vec![(field(8), reserved.clone())];
+        assert!(Domain::MixedCore.allows(&request));
+        assert!(!Domain::Shares.allows(&request));
+        assert!(!Domain::Reserve.allows(&request));
+        request_outputs(&request).unwrap();
+        let mut duplicate = request.clone();
+        duplicate.outputs.push((field(9), reserved));
+        assert!(request_outputs(&duplicate).is_err());
+
+        let mut mature = request.inputs[0].clone();
+        mature.class = Class::Mature;
+        mature.units = Units::new(3000).unwrap();
+        let mut merge = request;
+        merge.action = Action::Merge;
+        merge.inputs = vec![mature.clone(), mature.clone()];
+        merge.nullifiers = vec![secret, field(8)];
+        mature.units = Units::new(1904).unwrap();
+        merge.outputs = vec![(field(9), mature)];
+        merge.payout_atoms = 1;
+        merge.payout_commitment = Some(field(10));
+        assert!(Domain::MixedCore.allows(&merge));
+        assert!(!Domain::Shares.allows(&merge));
+        assert!(!Domain::Reserve.allows(&merge));
+        let mut duplicate = merge.clone();
+        duplicate.nullifiers[1] = duplicate.nullifiers[0];
+        assert!(!Domain::MixedCore.allows(&duplicate));
+        let mut foreign_pool = merge.clone();
+        foreign_pool.inputs[1].pool = [11; 32];
+        assert!(!Domain::MixedCore.allows(&foreign_pool));
+        for class in [Class::Active, Class::Reserved, Class::Exit, Class::Resolved] {
+            let mut non_mature = merge.clone();
+            non_mature.inputs[1].class = class;
+            assert!(!Domain::MixedCore.allows(&non_mature));
+        }
+        let mut operator = merge;
+        for input in &mut operator.inputs {
+            input.role = Role::SelfBond;
+        }
+        operator.outputs[0].1.role = Role::SelfBond;
+        assert!(!Domain::MixedCore.allows(&operator));
+    }
 
     #[test]
     fn narrow_policy_does_not_follow_the_inventory_shape() {

@@ -1,8 +1,9 @@
 # Delegation exit and settlement: maintained core and archive contract
 
-S06-P1/P2/P3 join the existing owner, claim, accountant, scheduler and encrypted
+S06-P1/P2/P3/P4 join the existing owner, claim, accountant, scheduler and encrypted
 archive paths from an adopted Delegation Active claim through Resolved, same-owner
-native payout plus Mature carry, and one ordinary spend. They reuse the source-bound
+native payout plus Mature carry, complete exit of the remaining delegation,
+two-input Mature carry Merge and an exact ordinary spend. They reuse the source-bound
 P8 core descriptor with network admission disabled. Public hashes, times and native
 vectors in the component checks are synthetic DATA. No native replay capability,
 new live permit, writable archive restoration or production activation is created.
@@ -25,10 +26,18 @@ Plans, proofs, candidate bytes and locks are retained in the ordinary encrypted
 wallet. An uncertain request keeps its exact candidate and locks; elapsed time
 cannot release them or authorize a replacement.
 
+A full RequestExit consumes all units of that owner's remaining Active claim.
+It produces one Reserved output and no zero-unit Active claim. The same scheduler
+and accountant retain a separate immutable result, original maturity and liability
+deadline for each request. Existing operator eligibility and nonempty roster
+checks still apply; full delegation exit does not withdraw operator assets or
+erase the earlier held carry.
+
 The shared inventory audit selects its supported actions from the authenticated
 descriptor. P10/P11 live wrappers keep their narrow commission policies. Only the
-closed P8 core domain also accepts Delegation Adopt, RequestExit, RealizeExit and
-the no-observed-evidence Settle and Redeem cases, payout notes and ordinary
+closed P8 core domain also accepts Delegation Adopt, RequestExit, RealizeExit,
+the no-observed-evidence Settle and Redeem cases, same-pool/role Mature Merge,
+payout notes and ordinary
 Transfer/change provenance. Live wrappers retain zero ordinary-money inventories.
 It verifies retained candidate proofs and joins every private input encoding to
 its accepted producer output and public nullifier successor. Consumed ancestors
@@ -234,12 +243,65 @@ reservations; exact retained pending metadata deltas trade a Redeem reservation
 for its actual output. Writer count/byte admission adds the three exit promises
 to the existing Reserve/final-credit envelope without increasing its quotas. RequestExit preserves exact RealizeExit,
 Settle and Redeem plan room together with pending Reserve realizations and existing
-carry-merge headroom. Merge is deferred; finite completion reservation does not
+carry-merge headroom. Finite completion reservation does not
 claim unlimited wallet lifetime.
+
+## Complete delegation and two-input carry Merge
+
+The two real redemptions retain separate same-owner Mature carries `a,b < 4096`.
+The shared composer sorts their distinct action-independent nullifiers and proves
+both private ownerships and actual accepted memberships with the existing two-input
+relation. Matching pool, role and Mature metadata remain accountant requirements.
+Mature has no active exposure or running maturity timer. Merge grants no evidence
+clearance and does not restart either exit's seven-day wait.
+
+The common atomic transition consumes both inputs, appends one Mature successor
+and computes `atoms,remainder = divmod(a+b,4096)`. A positive payout debits exactly
+`atoms*4096` held quanta, increases historical `paid_native` by those same quanta
+and appends one same-owner ordinary native note. Zero payout has no native append;
+a zero Mature successor keeps the existing canonical shape. Both consumed private
+branches remain in the archive, including the one-output full request. The
+successor's first-origin convention cannot replace the second ancestry branch.
+
+The closed core inventory uses the shared payout association and ordinary spend
+audit for Redeem and Merge. Retain preserves an uncertain Merge and both encrypted
+locks; Complete refuses missing branches, successor, note association or accepted
+spend, including a coherent stale view hiding the whole Merge/spend closure.
+Actual imports reopen retained canonical descriptor and public pages and remain
+guarded. P10/P11 and public/default/mixed live recovery scopes stay closed.
+The component adapter retains bounded public page objects, initialization inputs
+and per-height hashes in an existing synthetic public-source frame. Reopened
+audits read that imported frame and its extracted immutable pages. Missing pages
+refuse even while the original fixture remains available. Unselected PageStore
+publication scratch is preserved at the source and excluded from this closure;
+the obsolete live hash-file audit path is removed. This remains component DATA,
+with unchanged production archive grammar and guard.
+
+For two linked exits, prospective wallet and writer reservations include the six
+exit continuations and one Merge alongside pending Reserve obligations. Only exact
+retained lineage discharges its own promise. Each additional request carry reserves
+one future Merge in its bounded pool/role group; public counting is conservative
+across hidden owners. Both Mature inputs release their own append reservations,
+and the successor retains one slot for future carry work. Local native signing
+room trades only an exact unspent payout with a real local Reserve intent;
+learned or Publish-only certificates release none. The existing 16KiB candidate,
+32-plan, 64-local/256-global, byte and journal bounds remain unchanged. Proposal
+folds including Merge cannot encode, stage or activate finalized money.
+
+The S06-P4 joined component test is
+`wallet_store::dpos_mixed_tests::exit_tests::merge_tests::genuine_full_delegation_carry_merge_and_exact_note_spend`.
+It uses a fresh partial exit followed by the full remaining position, separate
+original maturity checks, two actual redemptions, a real Merge Stage interruption
+and original writer reopen/retry, actual encrypted archives and complete replay.
+The exact Merge-created one-atom note is the only input of recipient1/change0/fee0;
+there is no zero-valued ordinary change output. Component delivery DATA does not
+establish recipient intake, PNDR delivery or native finality. Prospective arithmetic
+is checked against the executed results; actual amounts and check scope are in the
+S06-P4 support report.
 
 ## Remaining boundary
 
-S06 remaining groups are full/target and operator exits, carry Merge, direct
+S06 remaining groups are target and operator exits, direct
 redelegation and native integration. S07 separately owns positive-evidence
 assessment/slashing/holds and native clock/halt security. No automatic successor,
 new deposit/cohort, live cash-out, mixed live recovery, native/PNDR qualification,

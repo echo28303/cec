@@ -470,6 +470,7 @@ impl NetworkDescriptor {
                             | cec_nam::dpos::Action::RealizeExit
                             | cec_nam::dpos::Action::Settle
                             | cec_nam::dpos::Action::Redeem
+                            | cec_nam::dpos::Action::Merge
                     ))
                 && candidate.encode().map_err(LedgerError::Nam)?.len() > P8_OWNER_CANDIDATE_BYTES
             {

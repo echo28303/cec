@@ -357,7 +357,8 @@ impl WalletStore {
         if plans.len() >= MAX_PLANS {
             return Err(WalletError::Limit);
         }
-        // Optional work preserves delegation realization, settlement AND redemption,
+        // Optional work preserves delegation realization, settlement, redemption
+        // and the two-input Merge of the resulting carries,
         // in the same budget as commission Reserve realization. An uncertain capture
         // may produce a positive result; only confirmed EMPTY removes that obligation.
         // A retained realization already occupies its promised plan slot, even
@@ -365,7 +366,9 @@ impl WalletStore {
         let mut exits = std::collections::BTreeSet::new();
         let mut exit_realizations = std::collections::BTreeMap::new();
         let mut settlements = std::collections::BTreeMap::new();
-        let mut redemptions = std::collections::BTreeSet::new();
+        let mut redemptions = std::collections::BTreeMap::new();
+        let mut merges = Vec::new();
+        let mut carry_counts = std::collections::BTreeMap::new();
         let mut reserve_realizations = std::collections::BTreeSet::new();
         let mut captures = Vec::new();
         for p in plans.iter().chain(std::iter::once(plan)) {
@@ -375,6 +378,16 @@ impl WalletStore {
                     captures.push((p.id, s));
                 }
                 cec_nam::dpos::Action::RequestExit => {
+                    let pending = &s.outputs.last().ok_or(WalletError::Artifact)?.1;
+                    *carry_counts
+                        .entry((
+                            s.binding,
+                            s.profile,
+                            s.nam_context,
+                            pending.pool,
+                            pending.role as u8,
+                        ))
+                        .or_insert(0usize) += 1;
                     exits.insert((
                         s.binding,
                         s.profile,
@@ -417,12 +430,24 @@ impl WalletStore {
                     }
                 }
                 cec_nam::dpos::Action::Redeem => {
-                    redemptions.insert((
+                    let input = (
                         s.binding,
                         s.profile,
                         s.nam_context,
                         p.inputs.first().ok_or(WalletError::Artifact)?.clone(),
-                    ));
+                    );
+                    let output = (
+                        s.binding,
+                        s.profile,
+                        s.nam_context,
+                        p.outputs.first().ok_or(WalletError::Artifact)?.clone(),
+                    );
+                    if redemptions.insert(input, output).is_some() {
+                        return Err(WalletError::Artifact);
+                    }
+                }
+                cec_nam::dpos::Action::Merge => {
+                    merges.push((p, s));
                 }
                 cec_nam::dpos::Action::RealizeReserve => {
                     reserve_realizations.insert(s.entitlement);
@@ -438,15 +463,71 @@ impl WalletStore {
         // discharges each promise. Each retained plan occupies its own slot;
         // realization leaves Settle and Redeem outstanding, settlement leaves Redeem.
         let mut future = 0;
+        let mut mature = std::collections::BTreeSet::new();
         for exit in exits {
             future += match exit_realizations.get(&exit) {
                 None => 3,
                 Some(realized) => match settlements.get(realized) {
                     None => 2,
-                    Some(resolved) => usize::from(!redemptions.contains(resolved)),
+                    Some(resolved) => match redemptions.get(resolved) {
+                        None => 1,
+                        Some(carry) => {
+                            mature.insert(carry.clone());
+                            0
+                        }
+                    },
                 },
             };
         }
+        // Retained randomized private claims identify BOTH branches exactly.
+        // A plan consumes one prepaid slot even while its result is uncertain;
+        // its original two locks remain installed by the same encrypted batch.
+        let mut consumed_merges = std::collections::BTreeSet::new();
+        loop {
+            let mut progress = false;
+            for (p, s) in &merges {
+                if consumed_merges.contains(&p.id) || p.inputs.len() != 2 {
+                    continue;
+                }
+                let inputs = p
+                    .inputs
+                    .iter()
+                    .map(|claim| (s.binding, s.profile, s.nam_context, claim.clone()))
+                    .collect::<Vec<_>>();
+                if inputs[0] == inputs[1] || inputs.iter().any(|input| !mature.contains(input)) {
+                    continue;
+                }
+                for input in inputs {
+                    mature.remove(&input);
+                }
+                mature.insert((
+                    s.binding,
+                    s.profile,
+                    s.nam_context,
+                    p.outputs.first().ok_or(WalletError::Artifact)?.clone(),
+                ));
+                let first = &s.inputs[0];
+                let count = carry_counts
+                    .get_mut(&(
+                        s.binding,
+                        s.profile,
+                        s.nam_context,
+                        first.pool,
+                        first.role as u8,
+                    ))
+                    .ok_or(WalletError::Artifact)?;
+                *count = count.checked_sub(1).ok_or(WalletError::Artifact)?;
+                consumed_merges.insert(p.id);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        future += carry_counts
+            .values()
+            .map(|count| count.saturating_sub(1))
+            .sum::<usize>();
         let results = self.dpos_results()?;
         for (id, s) in captures {
             if id == plan.id {

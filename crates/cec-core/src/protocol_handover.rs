@@ -57,7 +57,7 @@ impl LocalState {
                     && payment.nullifiers.is_empty()
                     && payment.output_count == 0)
                     || (payment.authority.is_none()
-                        && payment.nullifiers.len() == 1
+                        && (1..=2).contains(&payment.nullifiers.len())
                         && payment.output_count <= 1)))
         {
             return Err(Error::InvalidState);
@@ -576,12 +576,59 @@ mod completion_capacity_tests {
         bad.output_count = 2;
         assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
         bad = payment.clone();
-        bad.nullifiers.push([82; 32]);
+        bad.nullifiers.extend([[82; 32], [83; 32]]);
         assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
         let mut exhausted = fixture().0;
         exhausted.budget = 0;
         assert_eq!(
             exhausted.reserve_completion(&payment),
+            Err(Error::CapacityExhausted)
+        );
+    }
+    #[test]
+    fn s06_p4_prepaid_merge_excludes_both_inputs_and_keeps_one_native_obligation() {
+        let (mut state, context, keys, roster) = fixture();
+        state.handover_count = handover::MAX_TRANSITIONS;
+        let mut merge = facts(810);
+        merge.authority = None;
+        merge.nullifiers = vec![[90; 32], [91; 32]];
+        merge.output_count = 1;
+        assert_eq!(state.reserve(&merge), Err(Error::CapacityExhausted));
+        assert_eq!(state.reserve_completion(&merge), Ok(Outcome::NewIntent));
+        assert_eq!(state.obligated_leaves(), 1);
+        assert_eq!(
+            state.reserve_completion(&merge),
+            Ok(Outcome::ExistingIntent)
+        );
+        assert_eq!(state.obligated_leaves(), 1);
+        for (index, input) in merge.nullifiers.iter().enumerate() {
+            let mut conflict = merge.clone();
+            conflict.tx = [100 + index as u8; 32];
+            conflict.nullifiers = vec![*input];
+            assert_eq!(
+                state.reserve_completion(&conflict),
+                Err(Error::ReservationConflict)
+            );
+        }
+        let rc = reserve_certificate(context, &keys, &roster, &merge);
+        state.publish_completion(&merge, &rc).unwrap();
+        for (index, input) in merge.nullifiers.iter().enumerate() {
+            let mut conflict = merge.clone();
+            conflict.tx = [110 + index as u8; 32];
+            conflict.nullifiers = vec![*input];
+            assert_eq!(
+                state.reserve_completion(&conflict),
+                Err(Error::CertifiedConflict)
+            );
+        }
+        let mut publish_only = fixture().0;
+        publish_only.publish_completion(&merge, &rc).unwrap();
+        assert!(!publish_only.has_reservation(&merge.tx));
+        assert_eq!(publish_only.obligated_leaves(), 0);
+        let mut insufficient = fixture().0;
+        insufficient.budget = 0;
+        assert_eq!(
+            insufficient.reserve_completion(&merge),
             Err(Error::CapacityExhausted)
         );
     }

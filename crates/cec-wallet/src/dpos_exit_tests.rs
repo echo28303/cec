@@ -180,8 +180,13 @@ fn archived_audit(
         core.ledger.staking().unwrap().encode().unwrap()
     );
     let genesis = core.initial.clone();
-    let pages = core.reopen_pages(&descriptor);
-    let hashes = serde_json::from_slice(&fs::read(core.state_hashes_path()).unwrap()).unwrap();
+    // Reopen exclusively from the imported archive's retained public DATA.
+    // The live fixture's pages/hash files are not an archive dependency.
+    let (pages, hashes) = core.reopen_archived_public(&store.engine).unwrap();
+    assert_eq!(
+        pages.descriptor().encode().unwrap(),
+        descriptor.encode().unwrap()
+    );
     let mut view = ReopenedView { pages, hashes };
     assert_eq!(
         view.staking().unwrap().unwrap().encode().unwrap(),
@@ -204,9 +209,10 @@ fn import_mode(
 ) -> WalletStore {
     let expected = audit(store, core, completion);
     let archive = root.join(format!("{label}.archive"));
+    let closure = core.archive_public_closure();
     let selection = store
         .engine
-        .component_export(&archive, &core.pages.descriptor())
+        .component_export_with_public_closure(&archive, &core.pages.descriptor(), &closure)
         .unwrap();
     let destination = root.join(format!("{label}-import"));
     let mut recovered = from_engine(
@@ -612,6 +618,12 @@ fn genuine_delegation_redemption_and_exact_note_spend() {
 
 #[path = "dpos_redeem_tests.rs"]
 mod redemption_tests;
+
+#[path = "dpos_merge_tests.rs"]
+mod merge_tests;
+
+#[path = "dpos_merge_capacity_tests.rs"]
+mod merge_capacity_tests;
 
 #[path = "dpos_settle_tests.rs"]
 mod settlement_tests;
