@@ -13,7 +13,7 @@ const P9_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
 
 const P10_ROOT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-02";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-03";
 
 type Id = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -958,7 +958,8 @@ mod tests {
         }
         for other in [
             run.parent().unwrap().join("run-01"),
-            run.parent().unwrap().join("run-03"),
+            run.parent().unwrap().join("run-02"),
+            run.parent().unwrap().join("run-04"),
             std::path::PathBuf::from(format!("{P10_ROOT}-other")),
         ] {
             assert!(s28_endpoint_root(&other.join("p/c.sock")).is_err());

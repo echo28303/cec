@@ -1662,7 +1662,8 @@ mod successor_tests {
         }
         for foreign in [
             run.parent().unwrap().join("run-01/p/send"),
-            run.parent().unwrap().join("run-03/p/send"),
+            run.parent().unwrap().join("run-02/p/send"),
+            run.parent().unwrap().join("run-04/p/send"),
             PathBuf::from(format!("{}-other/p/send", run.display())),
         ] {
             assert!(!s26_successor_fence_matches(

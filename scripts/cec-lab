@@ -2560,7 +2560,7 @@ def p9_run_path(path):
 
 
 def p10_run_path(path):
-    return Path(path) == ROOT / ".local/CEC-DPoS/S05-P10/run-02/native"
+    return Path(path) == ROOT / ".local/CEC-DPoS/S05-P10/run-03/native"
 
 
 def _current_local_topology(plan):

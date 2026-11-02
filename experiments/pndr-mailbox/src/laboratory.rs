@@ -34,7 +34,7 @@ pub const PRIVATE_DPOS_P6: &str =
 pub const PRIVATE_DPOS_P7: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
 pub const PRIVATE_DPOS_P10: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-02";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-03";
 pub const PRIVATE_DPOS_P9: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P9/run-01";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
@@ -2750,6 +2750,32 @@ mod current_local_policy_tests {
             assert!(inside(&path).is_err());
         }
     }
+    #[test]
+    fn p10_storage_scope_selects_only_current_run_without_retained_or_future_roots() {
+        let root = Path::new(PRIVATE_DPOS_P10);
+        assert!(is_dpos_p10_root(root));
+        for path in [
+            root.join("p/send"),
+            root.join("restored/operator/original-inputs"),
+        ] {
+            assert_eq!(current_local_root(&path).as_deref(), Some(root));
+            assert!(inside(&path).is_ok());
+            assert!(is_s28_capacity_path(&path));
+        }
+        for old_or_future in ["run-01", "run-02", "run-04"] {
+            let foreign = root.parent().unwrap().join(old_or_future);
+            assert!(!is_dpos_p10_root(&foreign));
+            for path in [
+                foreign.join("p/send"),
+                foreign.join("restored/operator/original-inputs"),
+            ] {
+                assert!(current_local_root(&path).is_none());
+                assert!(!is_s28_capacity_path(&path));
+                assert!(inside(&path).is_err());
+            }
+        }
+    }
+
     #[test]
     fn original_operator_storage_scope_selects_existing_capacity_without_old_authority_roots() {
         for selected_root in [PRIVATE_DPOS_P7, PRIVATE_DPOS_P9, PRIVATE_DPOS_P10] {
