@@ -2760,7 +2760,21 @@ mod startup_pending_tests {
         // receives no issuer seed, provider mutator or key-generation capability.
         assert!(published_successor_restart_work(&work));
         let installed = check(&work, &saved, &saved, &scope)?;
+        // The same authenticated successor remains valid at the retained I5
+        // service path, without opening any historical fixture or private key.
+        let i5_work = Path::new(l::PRIVATE_DPOS_I5).join("r/send");
+        let _ = check_i5_published_writer_context(
+            &i5_work,
+            &pair,
+            &current,
+            &current,
+            &published.native,
+            &fence,
+            &history,
+        )?;
+        let i5_installed = check(&i5_work, &saved, &saved, &scope)?;
         for domain in 0..2 {
+            assert_eq!(i5_installed[domain].bytes(), installed[domain].bytes());
             assert_eq!(original[domain].fields().generation, 1);
             assert_eq!(installed[domain].fields().generation, 2);
             assert!(installed[domain].bytes() == saved[domain]);
