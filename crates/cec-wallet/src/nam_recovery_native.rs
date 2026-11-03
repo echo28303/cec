@@ -710,21 +710,69 @@ impl Run {
             "RECOVERY_PREFLIGHT_O_REQUEST",
         )?
         .ok_or("RECOVERY_PREFLIGHT_O_RETAINED_REQUEST_REQUIRED")?;
-        need(
-            request.command == native
-                && request.local_command == command
-                && !ck(
-                    owner.wallet.pndr_owner_proof_dispatched(native),
-                    "RECOVERY_PREFLIGHT_O_DISPATCH",
-                )?
-                && ck(
-                    owner.wallet.store.pndr_outbox(&native),
-                    "RECOVERY_PREFLIGHT_O_OUTBOX",
-                )?
-                .is_none(),
-            "RECOVERY_PREFLIGHT_O_UNDISPATCHED_ORIGINAL_ONLY",
+        let intent = ck(
+            owner.wallet.store.intent_data(&native),
+            "RECOVERY_PREFLIGHT_O_INTENT",
         )?;
+        let workflow_matches = operation.command == command;
+        let request_native_matches = request.command == native && intent.id == native;
+        // Ordinary sends retain a separate internal send ID. The outer API
+        // approval is joined through WorkflowOperation.native_command.
+        let internal_send_id_nonzero = request.local_command != [0; 16];
+        let request_intent_matches = ck(
+            request.matches_intent(&intent),
+            "RECOVERY_PREFLIGHT_O_INTENT_BINDING",
+        )?;
+        let prepared = matches!(
+            ck(
+                owner.wallet.store.intent_state(&native),
+                "RECOVERY_PREFLIGHT_O_INTENT_STATE"
+            )?,
+            Some(crate::wallet_store::IntentState::Prepared)
+        ) && intent.original.is_none();
+        let dispatched = ck(
+            owner.wallet.pndr_owner_proof_dispatched(native),
+            "RECOVERY_PREFLIGHT_O_DISPATCH",
+        )?;
+        let outbox_exists = ck(
+            owner.wallet.store.pndr_outbox(&native),
+            "RECOVERY_PREFLIGHT_O_OUTBOX",
+        )?
+        .is_some();
+        let prerequisites = json!({"workflow_outer_command_matches":workflow_matches,"request_native_command_matches":request_native_matches,
+            "internal_send_id_nonzero":internal_send_id_nonzero,"internal_send_id_equals_outer_approval":request.local_command==command,
+            "request_matches_intent":request_intent_matches,"original_intent_prepared":prepared,"proof_dispatched":dispatched,"signed_outbox_exists":outbox_exists});
+        let marker = (0..64)
+            .map(|n| self.root.join(format!("recovery-preflight-o-{n}.json")))
+            .find(|path| !path.exists())
+            .ok_or("RECOVERY_PREFLIGHT_O_CAPTURE_BOUND")?;
         let before = self.financial_observation(&mut owner, native)?;
+        let rejection = if !workflow_matches {
+            Some("RECOVERY_PREFLIGHT_O_WORKFLOW_ID")
+        } else if !request_native_matches {
+            Some("RECOVERY_PREFLIGHT_O_NATIVE_ID")
+        } else if !internal_send_id_nonzero {
+            Some("RECOVERY_PREFLIGHT_O_INTERNAL_SEND_ID")
+        } else if !request_intent_matches {
+            Some("RECOVERY_PREFLIGHT_O_REQUEST_INTENT")
+        } else if !prepared {
+            Some("RECOVERY_PREFLIGHT_O_PREPARED_INTENT_REQUIRED")
+        } else if dispatched {
+            Some("RECOVERY_PREFLIGHT_O_ALREADY_DISPATCHED")
+        } else if outbox_exists {
+            Some("RECOVERY_PREFLIGHT_O_SIGNED_OUTBOX_PRESENT")
+        } else {
+            None
+        };
+        if let Some(class) = rejection {
+            save(
+                &marker,
+                &json!({"status":"FAIL","preflight_called":false,"error_class":class,"prerequisites":prerequisites,"before":before,
+                "retained_operation_sha256":pin(&self.root.join("recovery-operation-o.json"))?.sha256_hex,"history_target":target,
+                "actor_started":false,"begin_confirmed_called":false,"authorization_created":false,"financial_proof_or_signature_dispatched":false,"release_called":false}),
+            )?;
+            return Err(class.into());
+        }
         let result = services.preflight_full_workflow(
             &mut owner.wallet,
             native,
@@ -744,15 +792,11 @@ impl Run {
             ),
             Err(error) => ("FAIL", format!("{error:?}"), Value::Null),
         };
-        let marker = (0..64)
-            .map(|n| self.root.join(format!("recovery-preflight-o-{n}.json")))
-            .find(|path| !path.exists())
-            .ok_or("RECOVERY_PREFLIGHT_O_CAPTURE_BOUND")?;
         save(
             &marker,
             &json!({"status":if status=="PASS" && unchanged {"PASS"} else {"FAIL"},"preflight_status":status,
             "error_class":if status=="PASS" && !unchanged {"FinancialStateChanged".to_owned()} else {class},"retained_operation_sha256":pin(&self.root.join("recovery-operation-o.json"))?.sha256_hex,
-            "history_target":target,"financial_state_unchanged":unchanged,"before":before,"after":after.as_ref().ok(),"preflight":projection,
+            "history_target":target,"preflight_called":true,"prerequisites":prerequisites,"financial_state_unchanged":unchanged,"before":before,"after":after.as_ref().ok(),"preflight":projection,
             "actor_started":false,"begin_confirmed_called":false,"authorization_created":false,"financial_proof_or_signature_dispatched":false,"release_called":false}),
         )?;
         if let Err(error) = result {
