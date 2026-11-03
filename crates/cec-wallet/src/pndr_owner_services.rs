@@ -4316,7 +4316,11 @@ impl PndrOwnerServices {
                 .config
                 .recipients
                 .get(&route)
-                .ok_or(WalletError::RecoveryGuarded)?;
+                .ok_or(WalletError::RecoveryGuarded)
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_CONFIG class={_error:?}");
+                })?;
             let configured = read(&config.enrollment, 16384)?;
             let enrolled = if let Some(selected) = nam_selection {
                 Zeroizing::new(
@@ -4326,21 +4330,40 @@ impl PndrOwnerServices {
                         &selected.original_enrollment,
                         route,
                         selected.original_recipient_locator,
-                    )?
+                    )
+                    .inspect_err(|_error| {
+                        #[cfg(test)]
+                        eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_ORIGINAL_JOIN class={_error:?}");
+                    })?
                     .to_vec(),
                 )
             } else {
                 configured
             };
-            let (route_pair, refs, sender_refs) =
-                guarded(protection::enrollment_context(&enrolled))?;
-            let (_, _, base_sender) = guarded(protection::enrollment_context(&enrollment))?;
+            let (route_pair, refs, sender_refs) = guarded(
+                protection::enrollment_context(&enrolled).inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!(
+                        "PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_CONTEXT class={_error:?}"
+                    );
+                }),
+            )?;
+            let (_, _, base_sender) = guarded(
+                protection::enrollment_context(&enrollment).inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!(
+                        "PNDR_PROTECTION_PREPARE_FAILED stage=SENDER_CONTEXT class={_error:?}"
+                    );
+                }),
+            )?;
             if route_pair != pair
                 || sender_refs != base_sender
                 || refs.directory != leg.recipient.directory
                 || refs.arrangement != leg.recipient.arrangement
                 || refs.policy != leg.recipient.receiving_policy
             {
+                #[cfg(test)]
+                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ROUTE_REFS class=RecoveryGuarded");
                 return Err(WalletError::RecoveryGuarded);
             }
             let key = read(&config.key_cipher, 65536)?;
@@ -4439,7 +4462,14 @@ impl PndrOwnerServices {
                 .collect::<Result<Vec<_>>>()?,
             nodes,
         };
-        guarded(obligation.identity_for_capacity(pair.capacity))?;
+        guarded(
+            obligation
+                .identity_for_capacity(pair.capacity)
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=OBLIGATION class={_error:?}");
+                }),
+        )?;
         // Route zero explicitly selects the sender scope in the coordinator;
         // it never denotes a recipient, note, mailbox or enrollment obligation.
         if enrollments.is_empty() {
@@ -4466,15 +4496,33 @@ impl PndrOwnerServices {
                 upload: Zeroizing::new(upload),
             });
         }
-        let source = guarded(protection::SocketProtectionSource::enrolled_routes(
-            endpoint,
-            &enrollments,
-            obligation,
-            archive.clone(),
-            self.config.clock.clone(),
-            self.config.required_until,
-        ))?;
-        snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+        let source = guarded(
+            protection::SocketProtectionSource::enrolled_routes(
+                endpoint,
+                &enrollments,
+                obligation,
+                archive.clone(),
+                self.config.clock.clone(),
+                self.config.required_until,
+            )
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ENROLLED_ROUTES class={_error:?}");
+            }),
+        )?;
+        snapshot
+            .check(
+                ProtectionSnapshot::capture(wallet, command).inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!(
+                        "PNDR_PROTECTION_PREPARE_FAILED stage=SNAPSHOT_CAPTURE class={_error:?}"
+                    );
+                })?,
+            )
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=SNAPSHOT_EQUAL class={_error:?}");
+            })?;
         Ok(ProtectionJob::Upload {
             snapshot,
             uploads,
