@@ -1698,11 +1698,25 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         } else if let Some(recipient) = &recipient {
             if driver.active_route.is_some() {
                 preflight::at(Stage::WorkflowRecipientOutputs(domain), || {
-                    preflight::fresh_recipient_with_history(
-                        recipient,
-                        p::hash(&receive, &driver.sender.m),
-                        recipient_key,
-                    )
+                    let digest = p::hash(&receive, &driver.sender.m);
+                    if run == Path::new(l::PRIVATE_NAM_S09) {
+                        // Earlier setup may retain several physical receipts
+                        // for this one key. Authenticate every alias and its
+                        // current protection/GET before the logical readiness
+                        // check; projection below still counts the raw catalog.
+                        let service = &driver.recipient.services[domain];
+                        let key = s26::canonical_key_receipt(
+                            &service.endpoint,
+                            &service.catalog,
+                            recipient,
+                            digest,
+                            || driver.sender.now(),
+                            &driver.recipient.m,
+                        )?;
+                        l::need(key.fields().length == recipient_key)
+                    } else {
+                        preflight::fresh_recipient_with_history(recipient, digest, recipient_key)
+                    }
                 })?;
             } else {
                 preflight::at(Stage::WorkflowRecipientOutputs(domain), || {
