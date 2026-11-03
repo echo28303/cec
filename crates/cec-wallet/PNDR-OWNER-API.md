@@ -181,6 +181,12 @@ activity exposes one authorized owned leg, with no sibling private material or
 invented sender/request identity. Outgoing activity retains the sender's complete
 approved list; shared finality does not assert remote retrieval.
 
+Rediscovery still verifies the native association and current eligibility.
+Revisiting an identical completed import does not itself advance the private
+head, generation or reconciliation cursor, including when its authenticated
+spend evidence is already retained. A new spend still commits; conflicting
+retained spend evidence refuses.
+
 The client keeps delivery-association DATA; encrypted wallet state remains the
 payment authority. Reopen the same client state and load the retained request
 with `load`/`load_retained_file`, then use `query_original` or the same

@@ -10,10 +10,12 @@ addresses, private note/reference pairs and old wallet state are unsupported.
 The maintained setup/protection/archive records support ordinary mixed payments.
 S09 has demonstrated current NAM original-kit recovery of CEC and two token assets
 with one original provider copy unavailable, an authenticated successor FENCE,
-required delivery import and restored-wallet disk reopen. Recovered onward spend
-and final accounting reconciliation are still pending. This local result does not
-establish public admission, physical provider independence or recovery across an
-expired original directory roster.
+required delivery import and restored-wallet disk reopen. The recovered notes
+funded an onward mixed payment whose exact command, proof and frames survived
+publication uncertainty. Final owner views, accounting and independent signed
+replay agree. This bounded local result does not establish public admission,
+physical provider independence or recovery across an expired original directory
+roster.
 
 ## Before the user flow
 
@@ -112,3 +114,8 @@ initialization pins/current proof material, private wallet/keyring directories, 
 pins, history source/pins, codec, release selection and owner socket. Call `OwnerRuntimeHandle::start` or `start_file` with an explicit `OpenMode`; startup authenticates the selected state and starts the existing sole actor. These are configuration DATA, never a replacement authority or a second financial database.
 
 After restore, construct configuration from `OwnerRestoreReport` paths, using `restored_indexed_directory`, restored keyring, successor writer context, public pages and history cache, plus the original trusted context and service pins. Pin actual authenticated enrollment files; a per-recipient receive workspace is not an enrollment file. Current NAM keeps the exact original default recipient association pinned and joins it to the authenticated selected sender only for the original bootstrap's bound locator. Use `OpenMode::Published` for the publication-aware restored state. The runtime still checks the selected native head and writer; inserting report paths in configuration does not grant a lease. The operator must preserve private materialized inputs and required remote/history service availability. `OwnerRestoreReport` does not itself start the actor or produce a ready-to-spend assertion.
+
+Later ordinary NAM advancement retrieves public suffix data from the original
+kit's history endpoint into the bound restored cache under the existing phase
+deadline. Retained transcripts remain exact; the normal native verifier must
+authenticate the requested prefix before inclusion, change or lock reconciliation.
