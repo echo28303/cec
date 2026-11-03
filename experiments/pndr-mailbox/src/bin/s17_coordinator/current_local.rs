@@ -432,7 +432,7 @@ pub(super) fn checked_reservation_admission_time(
                 65536,
             )?
             .as_slice()
-                == request,
+                == request.as_slice(),
         )?;
         let response = l::read(
             &dir.join(format!("readmission-response-{domain}-{ordinal:02}")),
