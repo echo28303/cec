@@ -377,7 +377,12 @@ impl WalletStore {
                 if spent.nullifier != note.nullifier {
                     return Err(WalletError::Note);
                 }
-                batch.retained(key(b"p/nam-note-spent/", &note.nullifier), &spent)?;
+                let row = key(b"p/nam-note-spent/", &note.nullifier);
+                match self.optional::<OwnedSpendData>(&row)? {
+                    Some(old) if old == spent => (),
+                    Some(_) => return Err(WalletError::Artifact),
+                    None => batch.retained(row, &spent)?,
+                }
             }
         } else if state.disposition == ImportDisposition::Imported {
             // Cursor-only revisit of an already selected import whose old
@@ -391,7 +396,7 @@ impl WalletStore {
             }
         }
         // Native ownership, note identity and association were revalidated
-        // above. An identical unspent import needs no new private head or remote
+        // above. An identical import needs no new private head or remote
         // publication. Revisiting a completed prefix or a fully imported set
         // must not move its cursor. A new/unfinished delivery still needs cursor
         // advancement; changed spent/history data still commit.
@@ -732,5 +737,178 @@ impl WalletStore {
             self.commit(batch)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod spent_import_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_spent_import_keeps_encrypted_head_progress_and_spend_evidence() {
+        // Reuse the current encrypted component writer and maintained metadata
+        // fixture. Native authentication happens upstream; this regression owns
+        // only the selected import batch and durable no-op/refusal boundary.
+        let (directory, source, context, wallet) =
+            pndr_workflow_store::tests::recovery_audit_snapshot(true);
+        let metadata = source.metadata.clone();
+        drop(source);
+        let data = directory.join("spent-import");
+        let engine = IndexedStore::component_create(
+            &data,
+            encode(&metadata).unwrap().to_vec(),
+            wallet,
+            context,
+        )
+        .unwrap();
+        let mut store = WalletStore {
+            engine,
+            metadata,
+            committed_metadata: None,
+            committed_generation: 0,
+            final_operation_failure: None,
+            intent_reservation_failure: None,
+        };
+        let secret = crate::nam_spending_secret(&store.metadata.seed).unwrap();
+        let owner =
+            cec_nam::note::FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap());
+        let mut imports = Vec::new();
+        let mut batch = store.batch();
+        let progress = ImportProgress {
+            delivered: 2,
+            reconciled: 2,
+            completed: 2,
+            cursor: vec![2],
+        };
+        batch
+            .current(CurrentIndexKey::new(PROGRESS).unwrap(), &progress)
+            .unwrap();
+        for sequence in 1..=2 {
+            let opening = cec_nam::note::Opening::new([9; 32], sequence, owner).unwrap();
+            let note = NamNoteData {
+                origin: [50 + sequence as u8; 32],
+                output_index: 0,
+                nullifier: opening.nullifier(secret.field()).unwrap().bytes(),
+                commitment: opening.commitment().unwrap().bytes(),
+                opening: opening.encode().unwrap().to_vec(),
+                internal: false,
+                position: sequence,
+            };
+            let association = ImportAssociation {
+                network: store.metadata.network,
+                genesis: store.metadata.binding.as_ref().unwrap().genesis,
+                profile: store.metadata.profile,
+                tid: note.origin,
+                output_index: 0,
+                commitment: note.commitment,
+                nullifier: note.nullifier,
+                position: note.position,
+                accepted_height: 5,
+                accepted_state: [70; 32],
+            };
+            let state = DeliveryState {
+                disposition: ImportDisposition::Imported,
+                next_payment: sequence,
+                nullifier: Some(note.nullifier),
+            };
+            batch
+                .retained(key(b"p/nam-note/", &note.nullifier), &note)
+                .unwrap();
+            batch
+                .retained(
+                    key(b"p/nam-note-association/", &note.nullifier),
+                    &association,
+                )
+                .unwrap();
+            batch.current(state_key(sequence).unwrap(), &state).unwrap();
+            let spent = OwnedSpendData {
+                nullifier: note.nullifier,
+                spending_tx: [80; 32],
+                height: 6,
+                state_hash: [90; 32],
+            };
+            imports.push((sequence, state, note, association, spent));
+        }
+        store.commit(batch).unwrap();
+        // A newly authenticated native spend must still become durable.
+        for (sequence, state, note, association, spent) in &imports {
+            let generation = store.generation();
+            store
+                .pndr_publish_import(
+                    *sequence,
+                    state.clone(),
+                    Some(note.clone()),
+                    Some(association.clone()),
+                    Some(spent.clone()),
+                )
+                .unwrap();
+            assert_eq!(store.generation(), generation + 1);
+            assert!(
+                store
+                    .pndr_spent_association(&note.nullifier)
+                    .unwrap()
+                    .as_ref()
+                    == Some(spent)
+            );
+        }
+        let generation = store.generation();
+        let head = std::fs::read(data.join("keyring/component-private-data.json")).unwrap();
+        let progress = encode(&store.pndr_progress().unwrap()).unwrap();
+        let count = store.engine.count();
+        // Earlier and later completed sequences expose cursor oscillation; the
+        // second whole pass matches ordinary duplicate discovery of spent notes.
+        for _ in 0..2 {
+            for (sequence, state, note, association, spent) in &imports {
+                store
+                    .pndr_publish_import(
+                        *sequence,
+                        state.clone(),
+                        Some(note.clone()),
+                        Some(association.clone()),
+                        Some(spent.clone()),
+                    )
+                    .unwrap();
+            }
+        }
+        for (sequence, state, note, association, spent) in &imports {
+            for field in 0..4 {
+                let mut wrong = spent.clone();
+                match field {
+                    0 => wrong.nullifier[0] ^= 1,
+                    1 => wrong.spending_tx[0] ^= 1,
+                    2 => wrong.height += 1,
+                    _ => wrong.state_hash[0] ^= 1,
+                }
+                assert!(matches!(
+                    store.pndr_publish_import(
+                        *sequence,
+                        state.clone(),
+                        Some(note.clone()),
+                        Some(association.clone()),
+                        Some(wrong)
+                    ),
+                    Err(WalletError::Note | WalletError::Artifact)
+                ));
+            }
+            assert!(
+                store
+                    .pndr_spent_association(&note.nullifier)
+                    .unwrap()
+                    .as_ref()
+                    == Some(spent)
+            );
+        }
+        assert_eq!(store.generation(), generation);
+        assert_eq!(store.engine.count(), count);
+        assert_eq!(
+            std::fs::read(data.join("keyring/component-private-data.json")).unwrap(),
+            head
+        );
+        assert_eq!(
+            encode(&store.pndr_progress().unwrap()).unwrap().as_slice(),
+            progress.as_slice()
+        );
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
