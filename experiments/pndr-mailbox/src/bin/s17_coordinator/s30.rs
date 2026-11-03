@@ -2763,9 +2763,82 @@ fn omit_critical_dependency(raw: &[u8], ns: &Namespace, run: &Path) -> Result<Ve
     Ok(out)
 }
 
-/// Complete peer associations are retained while both original actors exist.
-/// A later survivor can then carry the genuine absent actor's receipt aliases
-/// without asking the sender, its factors or its local working directories.
+fn nam_selected_peer_retention(work: &Path, namespace: &str, loss_plan: bool) -> bool {
+    loss_plan && work == Path::new(l::PRIVATE_NAM_S09).join("p/send") && namespace == "q/r"
+}
+fn checked_peer_retention_slots(
+    ns: &Namespace,
+    retained: &aw::AnchorProof,
+    current: &aw::AnchorProof,
+    time: u64,
+) -> Result<[usize; 2]> {
+    let floor = anchor(ns, retained, time)?;
+    let live = anchor(ns, current, time)?;
+    l::need(
+        ns.name == "q/r"
+            && floor.arrangement_generation() == 1
+            && live.arrangement_generation() == 1
+            && floor.arrangement_identity() == live.arrangement_identity()
+            && floor.pair() == live.pair()
+            && floor.original() == &ns.enrollment.original
+            && live.original() == &ns.enrollment.original,
+    )?;
+    for (domain, position) in floor.floors().iter().enumerate() {
+        l::need(live.covers_position(
+            floor.arrangement_identity(),
+            floor.arrangement_generation(),
+            domain as u8,
+            position.revision,
+            position.cut,
+        ))?;
+    }
+    let slots = selected_slots(ns, current, time)?;
+    l::need(slots == [1, 2])?;
+    Ok(slots)
+}
+fn peer_retention_slots(driver: &Driver, ns: &Namespace, run: &Path) -> Result<[usize; 2]> {
+    // This existing plan is created only by the managed copy-0 loss launch,
+    // after pre-loss K/I/M. It selects unavailable transports, not authority.
+    // Once present, missing or stale signed selection refuses without ever
+    // inspecting or connecting to the failed original copy.
+    let loss = run.join("recovery-provider-arrangement-0-plan");
+    if !nam_selected_peer_retention(&driver.sender.work, &ns.name, true)
+        || !loss.try_exists().map_err(|_| Error::StorageUnavailable)?
+    {
+        return Ok([0, 1]);
+    }
+    let original_pair = wire(wire(aw::Arrangement::genesis(&ns.enrollment))?.pair(&ns.enrollment))?;
+    l::need(driver.recipient.pair == original_pair)?;
+    let raw = l::read(&loss, 4096)?;
+    let mut r = l::Cursor::new(&raw);
+    r.tag(PLAN)?;
+    l::need(
+        r.byte()? == 3
+            && r.path()? == run
+            && r.path()? == run.join("clock")
+            && r.path()? == run.join("q/original-replacement-bootstrap")
+            && r.byte()? == 0,
+    )?;
+    r.end()?;
+    let time = driver.sender.now()?;
+    let retained = wire(aw::AnchorProof::parse(&l::read(
+        &run.join("recovery/q/selected-q-r"),
+        aw::MAX_PROOF_BYTES,
+    )?))?;
+    let directory = current_directory(ns, time)?;
+    let retained = proof_with_directory(ns, &retained, &directory, time)?;
+    let mut stage = EnrollmentStage {
+        phase: "PEER_RETENTION",
+        scope: 1,
+        slot: 4,
+    };
+    let current = discovered_at(ns, Some(0), time, &mut stage)?;
+    l::need(current.directory == directory)?;
+    checked_peer_retention_slots(ns, &retained, &current, time)
+}
+/// Preserve complete peer associations on the authenticated current pair.
+/// Before loss, both original actors supply these aliases; the exact NAM
+/// healthy-owner continuation follows Bob's already-completed replacement.
 pub(super) fn retain_live_associations(driver: &Driver) -> Result<()> {
     let Some(run) = l::current_local_root(&driver.sender.work) else {
         return Ok(());
@@ -2778,6 +2851,7 @@ pub(super) fn retain_live_associations(driver: &Driver) -> Result<()> {
         return Ok(());
     }
     let boot = parse_bootstrap(&l::read(&path, BOOT_LIMIT)?, driver.sender.now()?)?;
+    l::need(boot.nam == nam_root(&run))?;
     // Complete terminal DATA must survive the original decision coordinator.
     // Deliver its authentic settlement while the original sender is present;
     // this neither fabricates a decision nor takes a new financial action.
@@ -2817,9 +2891,11 @@ pub(super) fn retain_live_associations(driver: &Driver) -> Result<()> {
         if !relevant {
             continue;
         }
-        let a = catalog(&ns.services[0])?;
-        let b = catalog(&ns.services[1])?;
-        let peers = clients(ns, true);
+        let slots = peer_retention_slots(driver, ns, &run)?;
+        let a = catalog(&ns.services[slots[0]])?;
+        let b = catalog(&ns.services[slots[1]])?;
+        let all_peers = clients(ns, true);
+        let peers = [&all_peers[slots[0]], &all_peers[slots[1]]];
         let mut contents = std::collections::BTreeSet::new();
         let mut retained = std::collections::BTreeSet::new();
         let mut pairs = Vec::new();
@@ -2864,8 +2940,8 @@ pub(super) fn retain_live_associations(driver: &Driver) -> Result<()> {
                 .iter()
                 .map(|pair| pair[1])
                 .collect::<Vec<_>>();
-            let left_bytes = fetch_live_batch(&ns.services[0], &left)?;
-            let right_bytes = fetch_live_batch(&ns.services[1], &right)?;
+            let left_bytes = fetch_live_batch(&ns.services[slots[0]], &left)?;
+            let right_bytes = fetch_live_batch(&ns.services[slots[1]], &right)?;
             l::need(left_bytes == right_bytes)?;
             first = end;
         }
@@ -3467,6 +3543,66 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod nam_scope_tests {
     use super::*;
+    #[test]
+    fn nam_peer_retention_routing_keeps_preloss_and_other_scopes_original() {
+        let run = Path::new(l::PRIVATE_NAM_S09);
+        assert!(!nam_selected_peer_retention(
+            &run.join("p/send"),
+            "q/r",
+            false
+        ));
+        assert!(nam_selected_peer_retention(
+            &run.join("p/send"),
+            "q/r",
+            true
+        ));
+        for (work, namespace) in [
+            (run.join("q/send"), "q/r"),
+            (run.join("recovery/q/send"), "q/r"),
+            (run.join("p/send"), "p/r"),
+            (run.join("p/send"), "q/s"),
+            (Path::new(l::PRIVATE_DPOS_P10).join("p/send"), "q/r"),
+        ] {
+            assert!(!nam_selected_peer_retention(&work, namespace, true));
+        }
+    }
+    #[test]
+    #[ignore = "read-only verification of the retained NAM S09 original and selected public proof"]
+    fn nam_retained_peer_selection_proof_rechecks_scope_epoch_and_context() -> Result<()> {
+        let run = Path::new(l::PRIVATE_NAM_S09);
+        let time = now(&run.join("clock"))?;
+        let boot = parse_bootstrap(
+            &l::read(&run.join("q/original-replacement-bootstrap"), BOOT_LIMIT)?,
+            time,
+        )?;
+        l::need(boot.nam)?;
+        let ns = &boot.namespaces[1];
+        let selected = wire(aw::AnchorProof::parse(&l::read(
+            &run.join("recovery/q/selected-q-r"),
+            aw::MAX_PROOF_BYTES,
+        )?))?;
+        assert_eq!(
+            checked_peer_retention_slots(ns, &selected, &selected, time)?,
+            [1, 2]
+        );
+        let other_scope = wire(aw::AnchorProof::parse(&l::read(
+            &run.join("recovery/q/selected-q-s"),
+            aw::MAX_PROOF_BYTES,
+        )?))?;
+        assert!(checked_peer_retention_slots(ns, &selected, &other_scope, time).is_err());
+        let mut original_epoch = selected.clone();
+        original_epoch.epochs.truncate(1);
+        original_epoch.epochs[0].transition = None;
+        assert_eq!(
+            anchor(ns, &original_epoch, time)?.arrangement_generation(),
+            0
+        );
+        assert!(checked_peer_retention_slots(ns, &selected, &original_epoch, time).is_err());
+        let mut wrong_context = selected.clone();
+        wrong_context.enrollment.original[159] ^= 1;
+        assert!(checked_peer_retention_slots(ns, &selected, &wrong_context, time).is_err());
+        Ok(())
+    }
     #[test]
     fn nam_replacement_scope_excludes_alice_writer_and_wrong_roots() {
         assert!(nam_root(Path::new(l::PRIVATE_NAM_S09)));
