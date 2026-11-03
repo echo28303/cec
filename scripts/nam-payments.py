@@ -1557,7 +1557,7 @@ class Journey:
             need(path.is_relative_to(MAIN/'.local/artifact-store/objects/sha256'),
                  'RESTORE_IMMUTABLE_ROLE_OBJECT_REQUIRED')
             mount(path)
-        for name in ('runtime.json', 'recovery-kit-check.json', 'clock',
+        for name in ('runtime.json', 'clock',
                      'saved-recovery/bob-original-kit', 'saved-recovery/bob-original-card.json',
                      'native/manifest.json', 'native/engine-genesis.json',
                      'native/pndr-local-authorization.json', 'native/profile'):
@@ -1663,9 +1663,12 @@ class Journey:
         # No old wallet process is relaunched. The mount boundary additionally
         # denies controller/provider process-root aliases despite host permissions.
         probes = [ROOT/'w/q', ROOT/'history', ROOT/'history-service',
-                  ROOT/'q/sa', ROOT/'q/ra', ROOT/'result.json', ROOT/'initial-2-snapshot.json']
+                  ROOT/'q/sa', ROOT/'q/ra', ROOT/'result.json', ROOT/'initial-2-snapshot.json',
+                  ROOT/'recovery-kit-check.json']
         for name in ('w/q', 'q/sa', 'q/ra'):
             need((ROOT/name).is_dir(), 'ACTUAL_UNAVAILABLE_DEVICE_OR_PROVIDER_DATA_REQUIRED')
+        need((ROOT/'recovery-kit-check.json').is_file()
+             and (ROOT/'initial-2-snapshot.json').is_file(), 'ACTUAL_RETAINED_ORACLE_DENIAL_REQUIRED')
         aliases = [Path('/proc')/str(pid)/'root'/str(path).lstrip('/')
                    for pid in (os.getpid(), self.provider.pid) for path in probes]
         script = (

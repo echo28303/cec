@@ -802,6 +802,63 @@ fn proof_with_directory(
     anchor(ns, &proof, time)?;
     Ok(proof)
 }
+/// Healthy Alice starts while providers already own their databases. Reuse
+/// her originally enrolled signed delivery scopes; never reopen a live Store.
+pub(super) fn original_nam_own_receive(driver: &Driver) -> Result<RecipientDelivery> {
+    let run = Path::new(l::PRIVATE_NAM_S09);
+    let root = run.join("p");
+    l::need(driver.sender.work == root.join("send"))?;
+    let boot = parse_bootstrap(
+        &l::read(&run.join("q/original-replacement-bootstrap"), BOOT_LIMIT)?,
+        driver.sender.now()?,
+    )?;
+    l::need(boot.nam)?;
+    let ns = boot
+        .namespaces
+        .iter()
+        .find(|ns| ns.name == "p/r")
+        .ok_or(Error::MissingObject)?;
+    let pair = wire(wire(aw::Arrangement::genesis(&ns.enrollment))?.pair(&ns.enrollment))?;
+    l::need(
+        pair.original == driver.sender.pair.original
+            && pair
+                .domains
+                .iter()
+                .zip(&driver.sender.pair.domains)
+                .all(|(receiving, sender)| {
+                    receiving.service == sender.service && receiving.key == sender.key
+                }),
+    )?;
+    let mut original = b"PNDRS17EN\x01".to_vec();
+    l::blob(&mut original, &checked(driver.sender.pair.encode())?)?;
+    l::blob(&mut original, &checked(pair.encode())?)?;
+    for domain in 0..2 {
+        enrollment(
+            &mut original,
+            &ns.services[domain].catalog,
+            ns.domains[domain],
+        )?;
+        enrollment(
+            &mut original,
+            &driver.sender.services[domain].catalog,
+            driver.domains[domain],
+        )?;
+    }
+    // The original own-receive enrollment was retained before protection and K.
+    // Matching it prevents a bootstrap path from appointing a different route.
+    l::need(l::read(&root.join("own-receive-enrollment"), 16384)?.as_slice() == original)?;
+    RecipientDelivery::from_recovery(
+        pair,
+        [
+            delivery_service(&ns.services[0])?,
+            delivery_service(&ns.services[1])?,
+        ],
+        root.join("own-recv"),
+        driver.sender.clock.clone(),
+        true,
+    )
+}
+
 pub(super) fn install_original_admission(driver: &mut Driver) -> Result<()> {
     let run = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     if !is_root(&run) {

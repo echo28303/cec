@@ -232,7 +232,11 @@ class ControllerChecks(unittest.TestCase):
             listener = socket.socket(socket.AF_UNIX)
             listener.bind(str(root/'recovery/q/c.sock'))
             left, right = socket.socketpair()
-            alias = Path('/proc')/str(os.getpid())/'root'/str(secret).lstrip('/')
+            oracles = [root/'recovery-kit-check.json', root/'initial-2-snapshot.json', root/'result.json']
+            for path in oracles:
+                path.write_bytes(b'private acceptance oracle')
+            aliases = [Path('/proc')/str(os.getpid())/'root'/str(path).lstrip('/')
+                       for path in [secret, *oracles]]
             script = ('import os,socket,struct,sys\n'
                       'pid,uid,gid=struct.unpack("3i",socket.socket(fileno=0).getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))\n'
                       'assert pid>0 and uid==os.getuid()\n'
@@ -245,9 +249,11 @@ class ControllerChecks(unittest.TestCase):
             try:
                 with patch.object(controller, 'MAIN', main), patch.object(controller, 'ROOT', root):
                     argv = journey.recovery_restore_sandbox([sys.executable, '-c', script,
-                        root/'saved-recovery/bob-original-kit', root/'provider-plan', secret, root/'history/oracle', alias])
+                        root/'saved-recovery/bob-original-kit', root/'provider-plan', secret, root/'history/oracle',
+                        *oracles, *aliases])
                     result = subprocess.run(argv, stdin=right, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertTrue(all(path.read_bytes() == b'private acceptance oracle' for path in oracles))
             finally:
                 left.close()
                 right.close()

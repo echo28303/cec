@@ -2225,7 +2225,9 @@ fn run_healthy_nam_owner(raw: &[u8]) -> Result<()> {
         s19::load_original_bytes(&kit, &root, backend, clock, &worker, worker_hash, true)?;
     l::need(l::read(&original, 160)?.as_slice() == driver.sender.pair.original)?;
     driver.sender.original = original;
-    let own = own_recipient(&driver)?;
+    let own = startup("HEALTHY_OWNER_RECEIVE_SCOPES", || {
+        s30::original_nam_own_receive(&driver)
+    })?;
     let own_route = RecipientDelivery::from_recovery(
         own.pair.clone(),
         [own.services[0].clone(), own.services[1].clone()],

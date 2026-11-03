@@ -287,16 +287,6 @@ impl Run {
                 .is_file(),
             "ORIGINAL_REPLACEMENT_BEFORE_KIT",
         )?;
-        for (src, dst) in [
-            ("original-kit", "bob-original-kit"),
-            ("recovery-card.json", "bob-original-card.json"),
-        ] {
-            let bytes = read(&original.join(src), 16 * 1024 * 1024)?;
-            ck(
-                setup::write_new(&saved.join(dst), &bytes),
-                "RETAIN_ORIGINAL_RECOVERY_INPUT",
-            )?;
-        }
         let public = self.root.join("public-contacts");
         new_dir(&public)?;
         for name in NAMES {
@@ -309,6 +299,18 @@ impl Run {
                     "RETAIN_PUBLIC_RECEIVING_ROUTE",
                 )?;
             }
+        }
+        // Finish original-device reads before saved-kit presence switches all
+        // ordinary Bob routing to the guarded replacement destination.
+        for (src, dst) in [
+            ("recovery-card.json", "bob-original-card.json"),
+            ("original-kit", "bob-original-kit"),
+        ] {
+            let bytes = read(&original.join(src), 16 * 1024 * 1024)?;
+            ck(
+                setup::write_new(&saved.join(dst), &bytes),
+                "RETAIN_ORIGINAL_RECOVERY_INPUT",
+            )?;
         }
         let archive = self.role("archive")?;
         let checked = ck(
@@ -532,7 +534,7 @@ impl Run {
     }
     fn recovery_submit(&self, stage: &str, continuation: bool, cut: bool, target: u64) -> Check {
         need(
-            self.root.join("recovery-kit-check.json").is_file(),
+            self.root.join("saved-recovery/bob-original-kit").is_file(),
             "RECOVERY_KIT_PRECEDES_OPERATION",
         )?;
         let (sender, supply, legs, fee, _) = self.recovery_request(stage)?;
@@ -1263,7 +1265,7 @@ impl Run {
             }
             "recovery-save-stale-header" => {
                 need(
-                    !self.root.join("recovery-kit-check.json").exists(),
+                    !self.root.join("saved-recovery/bob-original-kit").exists(),
                     "RECOVERY_STALE_HEADER_PRELOSS_ONLY",
                 )?;
                 new_dir(&self.root.join("saved-recovery"))?;

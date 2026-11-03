@@ -547,7 +547,10 @@ impl Run {
         )
     }
     fn owner(&self, n: usize) -> PathBuf {
-        if self.recovery_journey() && n == 1 && self.root.join("recovery-kit-check.json").exists() {
+        if self.recovery_journey()
+            && n == 1
+            && self.root.join("saved-recovery/bob-original-kit").exists()
+        {
             self.root.join("restored/bob")
         } else {
             self.root.join("w").join(NAMES[n])
@@ -647,7 +650,8 @@ impl Run {
         )
     }
     fn card(&self, n: usize, change: bool) -> Check<(String, Vec<u8>)> {
-        let root = if self.recovery_journey() && self.root.join("recovery-kit-check.json").exists()
+        let root = if self.recovery_journey()
+            && self.root.join("saved-recovery/bob-original-kit").exists()
         {
             self.root.join("public-contacts").join(NAMES[n])
         } else {
@@ -672,12 +676,13 @@ impl Run {
             if recipient == n {
                 continue;
             }
-            let key_root =
-                if self.recovery_journey() && self.root.join("recovery-kit-check.json").exists() {
-                    self.root.join("public-contacts").join(NAMES[recipient])
-                } else {
-                    self.owner(recipient)
-                };
+            let key_root = if self.recovery_journey()
+                && self.root.join("saved-recovery/bob-original-kit").exists()
+            {
+                self.root.join("public-contacts").join(NAMES[recipient])
+            } else {
+                self.owner(recipient)
+            };
             let key = key_root.join("receive-key.cipher");
             let locator = hex::encode(Sha256::digest(read(&key, 65536)?));
             recipients.insert(locator.clone(), json!({"enrollment":pin(&endpoint.join("routes").join(&locator).join("enrollment"))?,"key_cipher":pin(&key)?}));
@@ -817,7 +822,10 @@ impl Run {
         }
     }
     pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
-        if self.recovery_journey() && n == 1 && self.root.join("recovery-kit-check.json").exists() {
+        if self.recovery_journey()
+            && n == 1
+            && self.root.join("saved-recovery/bob-original-kit").exists()
+        {
             return self.recovery_config(target, change);
         }
         let owner = self.owner(n);
@@ -925,7 +933,7 @@ impl Run {
         let root = self.owner(n);
         let keyring = if self.recovery_journey()
             && n == 1
-            && self.root.join("recovery-kit-check.json").exists()
+            && self.root.join("saved-recovery/bob-original-kit").exists()
         {
             root.join("restored/keyring")
         } else {
@@ -936,7 +944,7 @@ impl Run {
             .map_err(|_| "WALLET_IDENTITY")?;
         let indexed = if self.recovery_journey()
             && n == 1
-            && self.root.join("recovery-kit-check.json").exists()
+            && self.root.join("saved-recovery/bob-original-kit").exists()
         {
             root.join("restored/data")
         } else {
@@ -1038,7 +1046,7 @@ impl Run {
         )?;
         let clients = if self.recovery_journey()
             && n == 1
-            && self.root.join("recovery-kit-check.json").exists()
+            && self.root.join("saved-recovery/bob-original-kit").exists()
         {
             self.owner(n).join("owner/client")
         } else {
