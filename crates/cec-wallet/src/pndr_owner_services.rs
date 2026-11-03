@@ -1939,8 +1939,15 @@ impl PndrOwnerServices {
         let original = services.original()?;
         let own_receiving = read(&services.config.receive_enrollment, 16384)?;
         let (own_sender, _, _) = guarded(protection::enrollment_context(&own_receiving))?;
-        let (outgoing_sender, _, _) =
-            guarded(protection::enrollment_context(&services.enrollment()?))?;
+        let outgoing = if services.nam_restored_source()?.is_some() {
+            services
+                .selection()?
+                .ok_or(WalletError::RecoveryGuarded)?
+                .original_enrollment
+        } else {
+            services.enrollment()?.to_vec()
+        };
+        let (outgoing_sender, _, _) = guarded(protection::enrollment_context(&outgoing))?;
         let mut own = pndr_recovery::Decoder::new(&own_receiving);
         if own.take(10)? != b"PNDRS17EN\x01" {
             return Err(WalletError::Artifact);
@@ -2034,7 +2041,112 @@ impl PndrOwnerServices {
             .transpose()
     }
 
+    fn nam_restored_source(&self) -> Result<Option<crate::pndr_owner_restore::NamHistorySourceV1>> {
+        let Some(restored) = nam_restore_layout(
+            &self.config.original,
+            &self.config.endpoint_root,
+            &self.config.writer_context,
+            &self.config.owner_root,
+        ) else {
+            return Ok(None);
+        };
+        if !cfg!(feature = "pndr-local-network-candidate")
+            || self.config.archive_codec != ArchiveCodec::S28LocalV1
+            || self.config.current_local_plan.is_some()
+            || self.config.directory_floor.is_some()
+            || self.genesis.ledger().descriptor().dpos_enabled()
+        {
+            return Err(WalletError::Network);
+        }
+        let inputs = restored.join("original-inputs");
+        if self.config.recovery_backend != inputs.join("software-backend")
+            || self.config.receive_enrollment != inputs.join("enrollment")
+            || self.config.sender_key_cipher != inputs.join("change-key-cipher")
+            || self.config.replacement_bootstrap.as_ref()
+                != Some(&inputs.join("replacement-bootstrap"))
+            || ![
+                ("receive-discovery", "receive-key-cipher"),
+                ("change-discovery", "change-key-cipher"),
+            ]
+            .iter()
+            .any(|(d, k)| {
+                self.config.discovery_original == inputs.join(d)
+                    && self.config.discovery_key_cipher == inputs.join(k)
+            })
+        {
+            return Err(WalletError::Network);
+        }
+        let original = self.original()?;
+        let saved = crate::pndr_owner_restore::NamHistorySourceV1::decode(
+            &read(
+                &inputs.join("history-trust"),
+                crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+            )?,
+            &original.0,
+        )?;
+        let trust = saved.history.initialization_trust()?;
+        let descriptor = self.genesis.ledger().descriptor();
+        let context = self.genesis.ledger().context();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        if original.0[..128]
+            != [
+                context.network,
+                context.config,
+                context.profile,
+                self.genesis.ledger().genesis_hash(),
+            ]
+            .concat()
+            || trust.genesis.artifact != descriptor.nam_genesis().artifact_identity()
+            || trust.genesis.proof != descriptor.profile_id()
+            || trust.genesis.policy != descriptor.nam_context().policy
+            || trust.descriptor != cec_ledger::descriptor_digest(descriptor.bytes())
+            || saved.history.source.engine_genesis_sha256_hex
+                != hex::encode(self.genesis.engine_sha256())
+            || saved.history.authorization()?
+                != cec_core::cj::encode(permit.manifest()).map_err(|_| WalletError::Artifact)?
+            || saved.history_helper_path != self.config.history_helper.path
+            || saved.history_helper_sha256_hex != hex::encode(self.config.history_helper.sha256)
+        {
+            return Err(WalletError::Network);
+        }
+        let binding =
+            cec_core::pndr_nam_binding::verify(&saved.binding).map_err(|_| WalletError::Network)?;
+        for (role, selected) in [
+            ("archive", &self.config.archive_worker),
+            ("verifier", &self.config.archive_verifier),
+            ("envelope", &self.config.envelope_worker),
+            ("provider", &self.config.provider_worker),
+        ] {
+            let expected = &binding.workers[role];
+            if selected.path != expected.path || selected.sha256 != expected.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
+        if let Some(selected) = &self.config.current_discovery_worker {
+            let expected = &binding.workers["current_discovery"];
+            if selected.path != expected.path || selected.sha256 != expected.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
+        let enrollment = read(&inputs.join("enrollment"), 16384)?;
+        let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+        crate::pndr_owner_replacement::check_original(
+            &read(
+                &inputs.join("replacement-bootstrap"),
+                crate::pndr_owner_replacement::MAX_BOOTSTRAP,
+            )?,
+            &pair,
+            self.config.required_until,
+        )?;
+        Ok(Some(saved))
+    }
+
     fn current_nam_own_receive(&self) -> Result<bool> {
+        if self.nam_restored_source()?.is_some() {
+            return self.current_local_capacity();
+        }
         if self.check_selected_original_services()? {
             if let Some(restored) = recovery_same_pair_restore_layout(
                 &self.config.original,
@@ -2063,6 +2175,7 @@ impl PndrOwnerServices {
         };
         let root = plan.path.parent().ok_or(WalletError::Network)?;
         let nam = [
+            cec_core::pndr_nam_binding::RUN_ROOT,
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
             "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
             "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -2106,6 +2219,30 @@ impl PndrOwnerServices {
     }
 
     fn current_local_capacity(&self) -> Result<bool> {
+        if self.nam_restored_source()?.is_some() {
+            let selected = self.selection()?.ok_or(WalletError::RecoveryGuarded)?;
+            if selected.anchor.arrangement_generation() == 0
+                || selected.anchor.original() != &self.original()?.0
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let pair = selected.anchor.pair();
+            let restored = Path::new(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT);
+            let fence = crate::pndr_owner_restore::committed(
+                &read(&restored.join("same-pair-fence"), pair.capacity.max_body())?,
+                pair,
+            )?;
+            let f = fence.statement();
+            if f.kind != cec_core::pndr_publication::FENCE || f.native.head != f.native.parent {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let writer = read(&self.config.writer_context, 40)?;
+            i5_fenced_writer_epoch(f.generation, f.next_session, &writer)?;
+            pndr_recovery::verify_s28_endpoint_authority(
+                &self.config.endpoint_root.join("c.sock"),
+            )?;
+            return Ok(true);
+        }
         if self.config.current_local_plan.is_some() && self.check_selected_original_services()? {
             let plan = self
                 .config
@@ -2337,7 +2474,8 @@ impl PndrOwnerServices {
                 }
             };
             let nam = [
-                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
+                cec_core::pndr_nam_binding::RUN_ROOT,
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
             ]
@@ -5623,6 +5761,24 @@ mod dpos_i5_capacity_tests {
     }
 }
 
+pub(crate) fn nam_restore_layout(
+    original: &Path,
+    endpoint: &Path,
+    writer: &Path,
+    owner_root: &Path,
+) -> Option<PathBuf> {
+    let restored = Path::new(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT);
+    (original.as_os_str() == restored.join("original-inputs/original").as_os_str()
+        && endpoint.as_os_str()
+            == Path::new(cec_core::pndr_nam_binding::RUN_ROOT)
+                .join("recovery/q")
+                .as_os_str()
+        && writer.as_os_str() == restored.join("writer-context").as_os_str()
+        && (owner_root.as_os_str() == restored.as_os_str()
+            || owner_root.as_os_str() == restored.join("owner").as_os_str()))
+    .then(|| restored.to_path_buf())
+}
+
 pub(crate) fn p10_same_pair_restore_layout(
     original: &Path,
     endpoint: &Path,
@@ -5707,6 +5863,56 @@ fn i5_fenced_writer_epoch(previous: u64, next_session: Id, writer: &[u8]) -> Res
 #[cfg(test)]
 mod i5_same_pair_restore_tests {
     use super::*;
+    #[test]
+    fn nam_restored_layout_requires_original_factors_and_exact_replacement_endpoint() {
+        let root = Path::new(cec_core::pndr_nam_binding::RUN_ROOT);
+        let restored = Path::new(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT);
+        let original = restored.join("original-inputs/original");
+        let endpoint = root.join("recovery/q");
+        let writer = restored.join("writer-context");
+        assert_eq!(
+            nam_restore_layout(&original, &endpoint, &writer, restored),
+            Some(restored.to_path_buf())
+        );
+        assert!(
+            nam_restore_layout(&original, &endpoint, &writer, &restored.join("owner")).is_some()
+        );
+        for (o, e, w, r) in [
+            (
+                root.join("w/q/original"),
+                endpoint.clone(),
+                writer.clone(),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                root.join("q"),
+                writer.clone(),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                root.join("recovery/p"),
+                writer.clone(),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                endpoint.clone(),
+                root.join("q/writer-context"),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                endpoint.clone(),
+                writer.clone(),
+                root.join("w/q"),
+            ),
+        ] {
+            assert!(nam_restore_layout(&o, &e, &w, &r).is_none());
+        }
+    }
+
     #[test]
     fn p11_restored_layout_requires_exact_share_original_successor_and_endpoint() {
         let run = Path::new(cec_core::pndr_p11_binding::RUN_ROOT);

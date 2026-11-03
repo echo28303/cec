@@ -23,6 +23,7 @@ pub(crate) const MAX_BOOTSTRAP: usize = 262_144;
 const BOOTSTRAP: &[u8] = b"PNDRS30BOOT\x01";
 const DISCOVERY: &[u8] = b"PNDRS30DISC\x01";
 const NAMES: [&[u8]; 5] = [b"q/s", b"p/r", b"q/r", b"r/s", b"p/s"];
+const NAM_NAMES: [&[u8]; 4] = [b"q/s", b"q/r", b"p/r", b"p/s"];
 pub(crate) const DIRECTORY_FLOOR: &str = "pndr-replacement-directory-floor";
 const FLOOR_TAG: &[u8] = b"PNDRS30DF\x01";
 const MAX_FLOOR: usize = 32 + 64 + 5 * (4 + 4096);
@@ -56,7 +57,7 @@ fn floor_lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 fn floor_packet(original: &[u8], directories: &[Vec<u8>]) -> Result<Vec<u8>> {
-    if directories.len() != 5 {
+    if !matches!(directories.len(), 4 | 5) {
         return Err(WalletError::Artifact);
     }
     let mut out = FLOOR_TAG.to_vec();
@@ -70,7 +71,7 @@ fn floor_packet(original: &[u8], directories: &[Vec<u8>]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-fn floor_directories<'a>(original: &[u8], raw: &'a [u8]) -> Result<[&'a [u8]; 5]> {
+fn floor_directories<'a>(original: &[u8], raw: &'a [u8]) -> Result<Vec<&'a [u8]>> {
     if raw.len() > MAX_FLOOR {
         return Err(WalletError::Limit);
     }
@@ -79,11 +80,14 @@ fn floor_directories<'a>(original: &[u8], raw: &'a [u8]) -> Result<[&'a [u8]; 5]
         return Err(WalletError::Network);
     }
     let mut directories = Vec::new();
-    for _ in NAMES {
+    while r.at < raw.len() && directories.len() < 5 {
         directories.push(r.blob(4096)?);
     }
     r.end()?;
-    directories.try_into().map_err(|_| WalletError::Artifact)
+    if !matches!(directories.len(), 4 | 5) {
+        return Err(WalletError::Artifact);
+    }
+    Ok(directories)
 }
 fn roster(raw: &[u8]) -> Result<cec_core::pndr_directory::Roster> {
     checked(cec_core::pndr_directory::Roster::parse(
@@ -141,13 +145,16 @@ pub(crate) fn initialize_directory_floor(bootstrap_path: &Path, path: &Path) -> 
     }
     crate::pndr_owner_restore::write(path, &floor_packet(&original, &directories)?)
 }
-pub(crate) fn directory_generations(bootstrap_path: &Path, path: &Path) -> Result<[u64; 5]> {
+pub(crate) fn directory_generations(bootstrap_path: &Path, path: &Path) -> Result<Vec<u64>> {
     let original = crate::secret_store::read_private(bootstrap_path, MAX_BOOTSTRAP)?;
     let b = bootstrap(&original)?;
     let _lock = floor_lock(path)?;
     let raw = crate::secret_store::read_private(path, MAX_FLOOR)?;
     let directories = floor_directories(&original, &raw)?;
-    let mut generations = [0; 5];
+    if directories.len() != b.scopes.len() {
+        return Err(WalletError::Artifact);
+    }
+    let mut generations = vec![0; b.scopes.len()];
     for (index, scope) in b.scopes.iter().enumerate() {
         generations[index] =
             retained_trust(&scope.enrollment, scope.directory, directories[index])?
@@ -236,24 +243,38 @@ struct Scope<'a> {
 }
 struct Bootstrap<'a> {
     primary: usize,
-    scopes: [Scope<'a>; 5],
+    scopes: Vec<Scope<'a>>,
+    nam: bool,
 }
 fn bootstrap(raw: &[u8]) -> Result<Bootstrap<'_>> {
     if raw.len() > MAX_BOOTSTRAP {
         return Err(WalletError::Limit);
     }
     let mut r = Reader { raw, at: 0 };
-    if r.take(BOOTSTRAP.len())? != BOOTSTRAP {
+    let tag = r.take(BOOTSTRAP.len())?;
+    let nam = tag == b"PNDRS30BOOT\x02";
+    if tag != BOOTSTRAP && !nam {
         return Err(WalletError::Artifact);
     }
+    let names: &[&[u8]] = if nam { &NAM_NAMES } else { &NAMES };
     let primary = checked(Enrollment::parse(r.blob(4096)?))?;
+    if nam && primary.capacity != cec_core::pndr_publication::Capacity::S28LocalV1 {
+        return Err(WalletError::Network);
+    }
     // Exact original home-service credentials, authenticated by the kit.
     r.blob(16_384)?;
-    if r.take(1)? != [5] {
+    if nam {
+        let receive: [u8; 32] = r.array()?;
+        let change: [u8; 32] = r.array()?;
+        if receive == [0; 32] || change == [0; 32] || receive == change {
+            return Err(WalletError::Network);
+        }
+    }
+    if r.take(1)? != [names.len() as u8] {
         return Err(WalletError::Artifact);
     }
     let mut scopes = Vec::new();
-    for name in NAMES {
+    for &name in names {
         if r.blob(32)? != name {
             return Err(WalletError::Artifact);
         }
@@ -334,17 +355,19 @@ fn bootstrap(raw: &[u8]) -> Result<Bootstrap<'_>> {
         });
     }
     r.end()?;
-    let primary_index = [0, 3]
-        .into_iter()
+    let primary_index = (if nam { &[0][..] } else { &[0, 3][..] })
+        .iter()
+        .copied()
         .find(|i| scopes[*i].enrollment == primary)
         .ok_or(WalletError::Network)?;
-    let incoming = if primary_index == 0 { 1 } else { 2 };
+    let incoming = if nam || primary_index == 0 { 1 } else { 2 };
     if scopes[incoming].enrollment.original != primary.original {
         return Err(WalletError::Network);
     }
     Ok(Bootstrap {
         primary: primary_index,
-        scopes: scopes.try_into().map_err(|_| WalletError::Artifact)?,
+        scopes,
+        nam,
     })
 }
 
@@ -437,20 +460,27 @@ fn decode_selection_floor(
     let retained = floor
         .map(|bytes| floor_directories(original_bootstrap, bytes))
         .transpose()?;
+    if retained
+        .as_ref()
+        .is_some_and(|directories| directories.len() != b.scopes.len())
+    {
+        return Err(WalletError::Artifact);
+    }
     let mut r = Reader { raw, at: 0 };
-    if r.take(DISCOVERY.len())? != DISCOVERY {
+    if r.take(DISCOVERY.len())? != if b.nam { b"PNDRS30DISC\x02" } else { DISCOVERY } {
         return Err(WalletError::Artifact);
     }
     let primary_proof = r
         .blob(cec_core::pndr_arrangement::MAX_PROOF_BYTES)?
         .to_vec();
     let enrollment = r.blob(16_384)?.to_vec();
-    if r.take(1)? != [4] {
+    if r.take(1)? != [(b.scopes.len() - 1) as u8] {
         return Err(WalletError::Artifact);
     }
-    let mut proofs: [Vec<u8>; 5] = std::array::from_fn(|_| Vec::new());
+    let mut proofs: Vec<Vec<u8>> = vec![Vec::new(); b.scopes.len()];
     proofs[b.primary] = primary_proof.clone();
-    for (i, name) in NAMES.iter().enumerate().filter(|(i, _)| *i != b.primary) {
+    let names: &[&[u8]] = if b.nam { &NAM_NAMES } else { &NAMES };
+    for (i, name) in names.iter().enumerate().filter(|(i, _)| *i != b.primary) {
         if r.blob(32)? != *name {
             return Err(WalletError::Artifact);
         }
@@ -512,11 +542,17 @@ fn decode_selection_floor(
     }
     // Two different service identities are checked by Pair. All closure scopes
     // must use the same independently enrolled selected physical provider pair.
-    for anchor in &anchors[1..] {
+    for (index, anchor) in anchors.iter().enumerate().skip(1) {
+        let reference = if b.nam && index >= 2 { 2 } else { 0 };
         for domain in 0..2 {
-            if anchor.pair().domains[domain].service != anchors[0].pair().domains[domain].service {
+            if anchor.pair().domains[domain].service
+                != anchors[reference].pair().domains[domain].service
+            {
                 return Err(WalletError::Network);
             }
+        }
+        if b.nam && index >= 2 && anchor.arrangement_generation() != 0 {
+            return Err(WalletError::Network);
         }
     }
     let original_sender = checked(

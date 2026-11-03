@@ -36,7 +36,10 @@ Private input/output paths must meet the module's ownership, no-symlink and mode
 
 The retained kit-stage markers bind the protection context, not a particular export path or ciphertext. If the user exports an additional file after an earlier successful check, `ReadyToReceive` remains valid for the completed enrollment and original checked copy. Check **each new copy** explicitly before relying on its custody; readiness does not attest every exported file or guarantee future availability.
 
-Before the first export, an adapter may call `set_first_kit_history_source` to select a different loopback carrier for the same exact public-history prefix and engine genesis. Bring that source online first. The API requires `SaveRecoveryKit`, no saved-kit markers or replacement binding, an absent export destination and the unchanged original setup context. It retains the old descriptor/context, writes an additive `history-trust-first-kit` descriptor and updates only the setup context. Pass the returned path to `protect_wallet`; an older handle cannot export after this change. Once a kit has been exported, this API refuses.
+Select and start the original authenticated history route before protection and
+the first kit export. The kit fixes that route and the required software roles;
+a later controller hint cannot replace them. The unused predecessor history-only
+route-switch API has been removed.
 
 ## Retained factors and restore inputs
 

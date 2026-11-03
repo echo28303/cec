@@ -27,6 +27,7 @@ pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_NAM_S07: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 pub const PRIVATE_NAM_S08: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 pub const PRIVATE_NAM_S08_SECOND: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
+pub const PRIVATE_NAM_S09: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
 pub const PRIVATE_DPOS_I5: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 pub const PRIVATE_DPOS_P6: &str =
@@ -46,9 +47,14 @@ pub const PRIVATE_S29_SECOND: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
 
 pub fn is_current_nam_root(path: &Path) -> bool {
-    [PRIVATE_NAM_S07, PRIVATE_NAM_S08, PRIVATE_NAM_S08_SECOND]
-        .into_iter()
-        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+    [
+        PRIVATE_NAM_S07,
+        PRIVATE_NAM_S08,
+        PRIVATE_NAM_S08_SECOND,
+        PRIVATE_NAM_S09,
+    ]
+    .into_iter()
+    .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 
 pub fn is_dpos_p6_root(path: &Path) -> bool {
@@ -187,6 +193,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(PRIVATE_NAM_S07),
         PathBuf::from(PRIVATE_NAM_S08),
         PathBuf::from(PRIVATE_NAM_S08_SECOND),
+        PathBuf::from(PRIVATE_NAM_S09),
         PathBuf::from(PRIVATE_DPOS_I5),
         PathBuf::from(PRIVATE_DPOS_P6),
         PathBuf::from(PRIVATE_DPOS_P7),
@@ -215,6 +222,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(PRIVATE_NAM_S07),
             PathBuf::from(PRIVATE_NAM_S08),
             PathBuf::from(PRIVATE_NAM_S08_SECOND),
+            PathBuf::from(PRIVATE_NAM_S09),
             PathBuf::from(PRIVATE_DPOS_I5),
             PathBuf::from(PRIVATE_DPOS_P6),
             PathBuf::from(PRIVATE_DPOS_P7),
@@ -2892,7 +2900,12 @@ mod current_local_policy_tests {
 
     #[test]
     fn current_nam_exact_roots_select_capacity_and_eight_delivery_objects() {
-        for root in [PRIVATE_NAM_S07, PRIVATE_NAM_S08, PRIVATE_NAM_S08_SECOND] {
+        for root in [
+            PRIVATE_NAM_S07,
+            PRIVATE_NAM_S08,
+            PRIVATE_NAM_S08_SECOND,
+            PRIVATE_NAM_S09,
+        ] {
             let root = Path::new(root);
             let provider = root.join("p/ra");
             assert!(is_current_nam_root(root));

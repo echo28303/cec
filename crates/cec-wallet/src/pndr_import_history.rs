@@ -195,6 +195,29 @@ pub(crate) fn create_fresh_local_network(
     create_fresh_inner(wallet_dir, keyring_dir, seed, genesis, paths, end_height)
 }
 
+/// The same fresh initializer under the caller's existing absolute deadline.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn create_fresh_local_network_until(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    seed: Zeroizing<[u8; 32]>,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    create_fresh_inner_with_control(
+        wallet_dir,
+        keyring_dir,
+        seed,
+        genesis,
+        paths,
+        end_height,
+        Some((cancel, deadline)),
+    )
+}
+
 /// Test-only adapter using the same current genesis discovery and public-effects
 /// staging as fresh owner enrollment. No selected-head check is substituted.
 #[cfg(all(
@@ -230,6 +253,26 @@ fn create_fresh_inner(
     genesis: &ApplicationGenesis,
     paths: &HistoryPaths<'_>,
     end_height: u64,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    create_fresh_inner_with_control(
+        wallet_dir,
+        keyring_dir,
+        seed,
+        genesis,
+        paths,
+        end_height,
+        None,
+    )
+}
+
+fn create_fresh_inner_with_control(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    seed: Zeroizing<[u8; 32]>,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+    control: Option<(Arc<AtomicBool>, Instant)>,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
     require_nam_import()?;
     if end_height > i64::MAX as u64 {
@@ -281,15 +324,28 @@ fn create_fresh_inner(
     .map_err(|_| WalletError::JournalRollback)?;
     // Only this factory creates the completion; no raw Ledger, booleans or
     // deserialized root data can replace it at the selected-head boundary.
-    let mut completed = incremental::bootstrap(
-        genesis,
-        &head,
-        paths.pages,
-        paths.helper,
-        paths.engine_genesis,
-        paths.blocks,
-        end_height,
-    )
+    let mut completed = match control {
+        Some((cancel, deadline)) => incremental::bootstrap_with_cancel(
+            genesis,
+            &head,
+            paths.pages,
+            paths.helper,
+            paths.engine_genesis,
+            paths.blocks,
+            end_height,
+            cancel,
+            deadline,
+        ),
+        None => incremental::bootstrap(
+            genesis,
+            &head,
+            paths.pages,
+            paths.helper,
+            paths.engine_genesis,
+            paths.blocks,
+            end_height,
+        ),
+    }
     .map_err(|_| WalletError::History)?;
     let engine = IndexedStore::stage_joint_fresh(&indexed, head)?;
     let mut store = WalletStore::stage_fresh(engine, *seed, genesis, [0; 11])?;

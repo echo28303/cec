@@ -13,9 +13,16 @@ fn imported_guarded_archive_context(
     current: &Statement,
     codec: cec_abci::pndr_transport::ArchiveCodec,
 ) -> Result<()> {
-    if pair.capacity != Capacity::DposI5LocalV1
-        || codec != cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
-        || current.kind != PUBLISH
+    if !matches!(
+        (pair.capacity, codec),
+        (
+            Capacity::DposI5LocalV1,
+            cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+        ) | (
+            Capacity::S28LocalV1,
+            cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
+        )
+    ) || current.kind != PUBLISH
     {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -356,6 +363,28 @@ impl PinnedArchiveWorker {
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
         imported_guarded_archive_context(original, pair, current.statement(), archive_codec)?;
+        if pair.capacity == Capacity::S28LocalV1 {
+            let destination = Path::new(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT);
+            if private_root != destination.join("archive-work")
+                || quarantine != destination.join("restored")
+                || backend != destination.join("original-inputs/software-backend")
+                || !crate::pndr_owner_restore::nam_imported_guarded_resume(destination)?
+            {
+                return Err(WalletError::Permissions);
+            }
+            return self.recover_discovered_sender_archive_mode(
+                original,
+                backend,
+                pair,
+                current,
+                committed_history,
+                providers,
+                private_root,
+                quarantine,
+                true,
+                archive_codec,
+            );
+        }
         let recovery = [
             cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT,

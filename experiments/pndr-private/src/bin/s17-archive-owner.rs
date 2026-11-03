@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 const NAM_S07_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03";
 const NAM_S08_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 const NAM_S08_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
+const NAM_S09_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
 const DPOS_I5_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 const DPOS_P6_ROOT: &str =
@@ -30,7 +31,7 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 27] = [
+const ROOTS: [&str; 28] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -41,6 +42,7 @@ const ROOTS: [&str; 27] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
+    NAM_S09_ROOT,
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
@@ -100,6 +102,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         NAM_S07_ROOT,
         NAM_S08_ROOT,
         NAM_S08_SECOND_ROOT,
+        NAM_S09_ROOT,
         DPOS_I5_ROOT,
         DPOS_P6_ROOT,
         DPOS_P7_ROOT,
@@ -1151,6 +1154,7 @@ mod tests {
             NAM_S07_ROOT,
             NAM_S08_ROOT,
             NAM_S08_SECOND_ROOT,
+            NAM_S09_ROOT,
             DPOS_I5_ROOT,
             DPOS_P6_ROOT,
             DPOS_P7_ROOT,
@@ -1222,6 +1226,29 @@ mod tests {
             assert!(matches!(run(&raw), Err(Error::Permission)));
         }
     }
+    #[test]
+    fn current_nam_recovery_archive_scope_keeps_original_and_successor_in_one_run() {
+        let selected = Path::new(NAM_S09_ROOT);
+        let original = selected.join("w/q/original");
+        let materialized = selected.join("restored/bob/original-inputs/enrollment");
+        let output = selected.join("restored/bob/archive.cipher");
+        assert!(s28_scope(&[&original, &materialized, &output]).is_ok());
+        assert!(j4_scope(&[&materialized]).is_err());
+        for foreign in [
+            selected.parent().unwrap().join("run-02/original"),
+            selected.join("restored/../original"),
+            Path::new(NAM_S08_SECOND_ROOT).join("w/q/original"),
+            Path::new(DPOS_P11_ROOT).join("restored/operator/original"),
+        ] {
+            assert!(s28_scope(&[&materialized, &foreign]).is_err());
+        }
+        for role in [0, 1, 6, 7, 8, 9, 255] {
+            let mut request = S28_LOCAL_TAG.to_vec();
+            request.push(role);
+            assert!(matches!(run(&request), Err(Error::Permission)));
+        }
+    }
+
     #[test]
     fn current_nam_archive_scope_admits_only_original_s07_run() {
         let selected = Path::new(NAM_S07_ROOT);

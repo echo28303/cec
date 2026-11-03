@@ -226,7 +226,8 @@ pub(super) fn j5(work: &Path) -> bool {
         if l::is_current_local_owner_root(&root) {
             return ["p/send", "q/send", "r/send"]
                 .iter()
-                .any(|name| work == root.join(name));
+                .any(|name| work == root.join(name))
+                || (root == Path::new(l::PRIVATE_NAM_S09) && work == root.join("recovery/q/send"));
         }
         ["p/send", "q/send"].iter().any(|name| {
             work == root.join(name)
@@ -710,6 +711,20 @@ impl Plan {
     }
 }
 
+pub(super) fn nam_replacement_key_digests(root: &Path) -> Result<[p::Id; 2]> {
+    l::need(root == Path::new(l::PRIVATE_NAM_S09))?;
+    let plan = Plan::parse(&l::read(&root.join("provider-setup-plan"), 16384)?)?;
+    Ok([
+        p::hash(
+            &l::read(&plan.owners[0].receive, 65536)?,
+            &Metrics::default(),
+        ),
+        p::hash(
+            &l::read(&plan.owners[1].change, 65536)?,
+            &Metrics::default(),
+        ),
+    ])
+}
 pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>> {
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
@@ -971,7 +986,7 @@ fn provider(raw: &[u8]) -> Result<()> {
             && clock == root.join("clock")
             && domain < 2,
     )?;
-    let names: Vec<&str> = if l::is_dpos_original_operator_root(&root) {
+    let mut names: Vec<&str> = if l::is_dpos_original_operator_root(&root) {
         if domain == 0 {
             vec!["p/sa", "p/ra"]
         } else {
@@ -988,6 +1003,15 @@ fn provider(raw: &[u8]) -> Result<()> {
     } else {
         vec!["p/sb", "p/rb", "q/sb", "q/rb", "r/sb"]
     };
+    if root == Path::new(l::PRIVATE_NAM_S09)
+        && root.join("q/original-replacement-bootstrap").exists()
+    {
+        names.extend(if domain == 0 {
+            ["q/sc", "q/rc", "p/rc", "p/sc"]
+        } else {
+            ["q/sd", "q/rd", "p/rd", "p/sd"]
+        });
+    }
     let mut nodes = Vec::new();
     for name in names {
         let path = r.path()?;
@@ -1408,8 +1432,36 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     })?;
     let (receive, change, selected_origin) = preflight::at(Stage::WorkflowOwnerKeyBinding, || {
         Ok(if driver.replacement.is_some() {
-            let (receive, change, origin) =
-                s30::workflow_keys(driver, completed.as_ref().map(|digests| &digests[0][0]))?;
+            let (receive, change, origin) = s30::workflow_keys(
+                driver,
+                completed.as_ref().and_then(|digests| digests[0].first()),
+            )?;
+            (receive, change, Some(origin))
+        } else if run == Path::new(l::PRIVATE_NAM_S09) {
+            let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
+            let change = l::read(&owner.join("original-change-key-cipher"), 65536)?.to_vec();
+            l::need(driver.route_sender_key == Some(p::hash(&change, &driver.sender.m)))?;
+            let receive = if sender_only {
+                Vec::new()
+            } else {
+                let route = driver.active_route.ok_or(Error::Denied)?;
+                let key = l::read(
+                    &owner
+                        .join("routes")
+                        .join(hex_id(&route))
+                        .join("original-receive-key-cipher"),
+                    65536,
+                )?
+                .to_vec();
+                l::need(p::hash(&key, &driver.sender.m) == route)?;
+                key
+            };
+            let origin = u64::from_be_bytes(
+                l::read(&run.join("funding-origin"), 8)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            );
             (receive, change, Some(origin))
         } else {
             let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
@@ -1428,6 +1480,8 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                         })
                     })
                     .ok_or(Error::Denied)?
+            } else if run == Path::new(l::PRIVATE_NAM_S09) && owner == 1 {
+                0
             } else {
                 owner + 1
             };
@@ -1527,12 +1581,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         };
         if driver.replacement.is_some() {
             preflight::at(Stage::WorkflowRetainedStages(domain), || {
-                s30::checked_stages(
-                    driver,
-                    &sender,
-                    recipient.as_ref().ok_or(Error::Denied)?,
-                    until,
-                )
+                s30::checked_stages(driver, &sender, recipient.as_ref(), until)
             })?;
         } else {
             preflight::at(Stage::WorkflowRetainedStages(domain), || {
@@ -1727,7 +1776,7 @@ pub(super) fn own_receive_evidence(driver: &Driver, body: &[u8]) -> Result<Vec<u
             endpoint: &own.services[domain].endpoint,
             catalog: &own.services[domain].catalog,
             metrics: &own.m,
-            domain: driver.declared_domain(domain),
+            domain: driver.declared_catalog_domain(domain, &own.services[domain].catalog),
             upload: s19::discovered_upload(
                 &prefix,
                 own.services[domain].catalog.pin(),
@@ -2112,7 +2161,70 @@ fn run_original_operator(raw: &[u8], plan: &Plan) -> Result<()> {
     outcome.and(listener.close()).and(providers.finish())
 }
 
+// Keep Alice's ordinary writer and own receive route usable while only Bob's
+// original copy is unavailable. Providers are externally owned by the S30
+// daemon; this mode opens no failed provider or lost owner material.
+fn run_healthy_nam_owner(raw: &[u8]) -> Result<()> {
+    let mut input = l::Cursor::new(raw);
+    input.tag(TAG)?;
+    l::need(input.byte()? == 3)?;
+    let run = input.path()?;
+    let clock = input.path()?;
+    let worker = PathBuf::from(std::str::from_utf8(input.blob(1000)?).map_err(|_| Error::Invalid)?);
+    let worker_hash = input.array()?;
+    let original = input.path()?;
+    let backend = input.path()?;
+    input.end()?;
+    l::need(
+        run == Path::new(l::PRIVATE_NAM_S09)
+            && clock == run.join("clock")
+            && original.starts_with(run.join("w"))
+            && backend.starts_with(run.join("w")),
+    )?;
+    let root = run.join("p");
+    let kit = l::read(&root.join("original-recovery-kit"), 16384)?;
+    let mut driver =
+        s19::load_original_bytes(&kit, &root, backend, clock, &worker, worker_hash, true)?;
+    l::need(l::read(&original, 160)?.as_slice() == driver.sender.pair.original)?;
+    driver.sender.original = original;
+    let own = own_recipient(&driver)?;
+    let own_route = RecipientDelivery::from_recovery(
+        own.pair.clone(),
+        [own.services[0].clone(), own.services[1].clone()],
+        root.join("recv"),
+        driver.sender.clock.clone(),
+        true,
+    )?;
+    driver.own_receive = Some(own);
+    let peer = std::mem::replace(&mut driver.recipient, own_route);
+    s30::install_original_admission(&mut driver)?;
+    s26::restore_current_startup_inventory(&mut driver)?;
+    driver.recipient = peer;
+    multi_routes::initialize_healthy_owner(&mut driver)?;
+    let listener = s26::listener(&root)?;
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+    }
+    let result = (|| {
+        while !STOP.load(Ordering::SeqCst) {
+            s18::serve_request(
+                listener.listener.as_ref().ok_or(Error::IntegrityFailure)?,
+                &mut driver,
+                true,
+                false,
+            )?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })();
+    result.and(listener.close())
+}
+
 fn run_at(raw: &[u8]) -> Result<()> {
+    if raw.get(TAG.len()) == Some(&3) {
+        return startup("HEALTHY_OWNER", || run_healthy_nam_owner(raw));
+    }
     if raw.get(TAG.len()) == Some(&2) {
         return startup("PROVIDER_CHILD", || provider(raw));
     }
@@ -2262,14 +2374,18 @@ fn run_at(raw: &[u8]) -> Result<()> {
             plan.worker_hash,
             [
                 originals[1].clone(),
-                if s30::is_root(&plan.root) {
+                if plan.root == Path::new(l::PRIVATE_NAM_S09) {
+                    originals[0].clone()
+                } else if s30::is_root(&plan.root) {
                     originals[1].clone()
                 } else {
                     originals[2].clone()
                 },
             ],
             domain(4, 1, false)?,
-            if nam {
+            if plan.root == Path::new(l::PRIVATE_NAM_S09) {
+                l::reopen_s28_domain(&roots[2], &plan.clock)?
+            } else if nam {
                 domain(10, 2, true)?
             } else if s30::is_root(&plan.root) {
                 l::reopen_s28_domain(&roots[2], &plan.clock)?
@@ -2277,7 +2393,9 @@ fn run_at(raw: &[u8]) -> Result<()> {
                 domain(6, 2, true)?
             },
             domain(5, 1, false)?,
-            if nam {
+            if plan.root == Path::new(l::PRIVATE_NAM_S09) {
+                l::reopen_s28_domain(&roots[3], &plan.clock)?
+            } else if nam {
                 domain(11, 2, true)?
             } else if s30::is_root(&plan.root) {
                 l::reopen_s28_domain(&roots[3], &plan.clock)?
@@ -2287,7 +2405,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
             domains,
         )
     })?;
-    if s30::is_root(&plan.root) {
+    if s30::is_root(&plan.root) && !nam {
         domain(6, 2, true)?;
         domain(7, 2, true)?;
     }
@@ -2393,11 +2511,30 @@ fn run_at(raw: &[u8]) -> Result<()> {
     }
     let mut scopes = Vec::new();
     for driver in [&a, &b, &c] {
+        if let Some(own) = &driver.own_receive {
+            for service in &own.services {
+                scopes.push((service.endpoint.clone(), service.catalog.clone()));
+            }
+        }
         for service in &driver.sender.services {
             scopes.push((service.endpoint.clone(), service.catalog.clone()));
         }
         for service in &driver.recipient.services {
             scopes.push((service.endpoint.clone(), service.catalog.clone()));
+        }
+    }
+    if plan.root == Path::new(l::PRIVATE_NAM_S09)
+        && plan.root.join("q/original-replacement-bootstrap").exists()
+    {
+        for name in [
+            "q/sc", "q/sd", "q/rc", "q/rd", "p/rc", "p/rd", "p/sc", "p/sd",
+        ] {
+            let path = plan.root.join(name);
+            scopes.push((
+                path.join("m.sock"),
+                l::reopen_s28_domain(&path, &plan.clock)?.catalog,
+            ));
+            roots.push(path);
         }
     }
     let mut providers = startup("PROVIDER_START", || {
@@ -2424,7 +2561,11 @@ fn run_at(raw: &[u8]) -> Result<()> {
     )?;
     if nam {
         for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
-            let target = (index + 1) % 3;
+            let target = if plan.root == Path::new(l::PRIVATE_NAM_S09) && index == 1 {
+                0
+            } else {
+                (index + 1) % 3
+            };
             startup(["KEY_P", "KEY_Q", "KEY_R"][index], || {
                 s26::protect_keys(
                     driver,
@@ -2848,6 +2989,36 @@ mod tests {
         assert!(workflow_header(&mut l::Cursor::new(&fresh), &fresh, capacity, true).is_err());
     }
     #[test]
+    fn nam_s09_original_and_successor_routes_keep_existing_limits() {
+        let root = Path::new(l::PRIVATE_NAM_S09);
+        assert_eq!(capacity(root), w::Capacity::S28LocalV1);
+        assert_eq!(stream_limit(root), w::S28Local::SEALED_ARCHIVE_BYTES as u32);
+        assert_eq!(
+            publication_limit(root),
+            w::S28Local::MAX_PUBLICATIONS as u64
+        );
+        assert!(j5(&root.join("recovery/q/send")));
+        assert!(!j6(&root.join("recovery/q/send")));
+        assert!(upload_only(
+            &root.join("recovery/q/send"),
+            &root.join("recovery/q/recv")
+        ));
+        let route = root
+            .join("recovery/q/routes")
+            .join("ab".repeat(32))
+            .join("recv");
+        assert!(multi_routes::route_work(
+            &root.join("recovery/q/send"),
+            &route,
+            root
+        ));
+        assert!(!multi_routes::route_work(
+            &root.join("recovery/p/send"),
+            &route,
+            root
+        ));
+    }
+    #[test]
     fn current_graph_selects_only_its_exact_roles_and_codecs() {
         let i5 = Path::new(l::PRIVATE_DPOS_I5);
         assert_eq!(capacity(i5), w::Capacity::DposI5LocalV1);
@@ -2880,6 +3051,7 @@ mod tests {
             assert_eq!(capacity(p7), w::Capacity::DposI5LocalV1);
             let work = p7.join("p/send");
             assert!(j5(&work) && !j6(&work));
+            assert!(!j5(&p7.join("recovery/q/send")));
             assert!(upload_only(&work, &p7.join("p/recv")));
             for op in [1, 2, 3, 4, 32, 34, 35, 37, 44, 45, 46] {
                 assert!(original_operation_allowed(&work, op));

@@ -168,6 +168,23 @@ is no separate later reference. Import deduplicates the monetary note and
 requires authenticated current history and eligibility before usable credit.
 See [the owner API](../crates/cec-wallet/PNDR-OWNER-API.md).
 
+Current NAM original kits use `cec-pndr-original-nam-history-source-v1` around
+the complete current history trust. It binds the ordinary NAM development
+permit, original initialization/genesis/material, exact helper and worker roles,
+S28 service capacity, original owner namespaces and the separate restored Bob
+destination. A raw history endpoint or a path alone is insufficient. The
+predecessor history-only kit reader and unused route-switch API are removed;
+retained old kits require their matched historical software.
+
+NAM's original-rooted replacement uses `PNDRS30BOOT`/`PNDRS30DISC` version 2
+with four exact scopes. Bob's sender and incoming scopes can migrate to the
+survivor/replacement pair; Alice's receive and sender dependencies remain under
+their original selection and writer. DPoS's version-1 five-scope contract stays
+separate. Guarded import retains every current NAM opening, supply intent,
+authority reservation, outbox/frame and signing marker and joins them to the
+exact native replay. An imported archive grants no writer. An incomplete restore
+retains its authentic FENCE and guard until the same destination finishes.
+
 ## Unsupported inputs and coordinated cutover
 
 Old JSON checkpoint responses/clients, JSON/pre-NAM payment rows including

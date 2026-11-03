@@ -487,7 +487,11 @@ pub(super) fn domain(
     seed: &[u8; 32],
     delivery: bool,
 ) -> Result<l::Original> {
-    let s30 = l::current_local_root(root).is_some_and(|run| super::s30::is_root(&run));
+    // NAM retains its existing eight-object receiving grant. Its replacement
+    // namespaces are separately funded before loss; enabling original-rooted
+    // migration must not silently change the original receiving profile.
+    let s30 = l::current_local_root(root)
+        .is_some_and(|run| super::s30::is_root(&run) && run != Path::new(l::PRIVATE_NAM_S09));
     if root.try_exists().map_err(|_| Error::StorageUnavailable)? {
         // Never reprovision a partially written or uncertain namespace.
         let original = if l::is_s28_path(root) {

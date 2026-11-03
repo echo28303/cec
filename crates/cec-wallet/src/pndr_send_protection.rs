@@ -257,6 +257,7 @@ impl CheckedProtection {
     pub(crate) fn verify(
         obligation: Obligation,
         pair: Pair,
+        recipient_pair: &Pair,
         providers: [ProviderEvidence; 2],
         now: u64,
         required_until: u64,
@@ -303,8 +304,7 @@ impl CheckedProtection {
         let recipient_scope = recipient_scopes.first().copied();
         let mut expected_scopes = recipient_scopes;
         expected_scopes.insert(Scope::Sender);
-        let mut domains = BTreeSet::new();
-        let mut services = BTreeSet::new();
+        check_scope_domains(&pair, recipient_pair, &providers)?;
         let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
         coverage.extend(identity);
         for (i, p) in providers.iter().enumerate() {
@@ -312,23 +312,10 @@ impl CheckedProtection {
                 return Err(Error::Incomplete);
             }
             let mut scopes = BTreeSet::new();
-            let mut provider_service = None;
-            let mut provider_domain = None;
             for s in &p.scopes {
                 if !scopes.insert(s.scope) {
                     return Err(Error::Incomplete);
                 }
-                let e = &s.enrollment;
-                if (e.service != pair.domains[i].service || e.key != pair.domains[i].key)
-                    || e.failure_domain == [0; 32]
-                    || provider_domain.is_some_and(|v| v != e.failure_domain)
-                {
-                    return Err(Error::Domain);
-                }
-                if s.scope == Scope::Sender {
-                    provider_service = Some(e.service);
-                }
-                provider_domain = Some(e.failure_domain);
                 verify_scope(s, &obligation, now, required_until, pair.capacity).inspect_err(|_error| {
                     #[cfg(test)] eprintln!("PNDR_PROTECTION_FAILURE stage=STRICT_SCOPE domain_index={i} scope_index={} class={_error:?}",usize::from(s.scope==Scope::Sender));
                 })?;
@@ -339,11 +326,6 @@ impl CheckedProtection {
             }
             if scopes != expected_scopes {
                 return Err(Error::Incomplete);
-            }
-            if !domains.insert(provider_domain.ok_or(Error::Domain)?)
-                || !services.insert(provider_service.ok_or(Error::Domain)?)
-            {
-                return Err(Error::Domain);
             }
         }
         let mut references = BTreeMap::from([(Scope::Sender, contact_references[1])]);
@@ -419,6 +401,65 @@ fn verify_signature(key: Id, prefix: &[u8], kind: u8, body: &[u8], signature: &[
     cec_core::pndr_send_protection::verify_service_signature(key, prefix, kind, body, signature)
         .map_err(|_| Error::Receipt)
 }
+fn independent_scope_pairs(sender: &Pair, recipient: &Pair) -> Result<bool> {
+    if sender.capacity != Capacity::S28LocalV1 {
+        return Ok(false);
+    }
+    if recipient.capacity != sender.capacity || sender.original[..128] != recipient.original[..128]
+    {
+        return Err(Error::Domain);
+    }
+    // Pair's canonical parser authenticates two different service keys/IDs.
+    sender.encode().map_err(|_| Error::Domain)?;
+    recipient.encode().map_err(|_| Error::Domain)?;
+    Ok(true)
+}
+fn check_scope_domains(
+    sender: &Pair,
+    recipient: &Pair,
+    providers: &[ProviderEvidence; 2],
+) -> Result<()> {
+    let independent = independent_scope_pairs(sender, recipient)?;
+    let mut by_scope = BTreeMap::<Scope, (BTreeSet<Id>, BTreeSet<Id>, BTreeSet<Id>)>::new();
+    for (domain, provider) in providers.iter().enumerate() {
+        let mut local = BTreeSet::new();
+        let mut shared_domain = None;
+        for scope in &provider.scopes {
+            if !local.insert(scope.scope) {
+                return Err(Error::Incomplete);
+            }
+            let selected = if independent && matches!(scope.scope, Scope::Recipient(_)) {
+                recipient
+            } else {
+                sender
+            };
+            let e = &scope.enrollment;
+            if e.service != selected.domains[domain].service
+                || e.key != selected.domains[domain].key
+                || e.failure_domain == [0; 32]
+                || (!independent && shared_domain.is_some_and(|d| d != e.failure_domain))
+                || (independent && e.network.as_slice() != &sender.original[..32])
+            {
+                return Err(Error::Domain);
+            }
+            shared_domain = Some(e.failure_domain);
+            let (services, keys, failures) = by_scope.entry(scope.scope).or_default();
+            if !services.insert(e.service)
+                || !keys.insert(e.key)
+                || !failures.insert(e.failure_domain)
+            {
+                return Err(Error::Domain);
+            }
+        }
+    }
+    if by_scope.values().any(|(services, keys, failures)| {
+        services.len() != 2 || keys.len() != 2 || failures.len() != 2
+    }) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
 fn verify_scope(
     s: &ScopeEvidence,
     o: &Obligation,
@@ -661,6 +702,7 @@ struct RecipientProtectionSource {
     endpoint: std::path::PathBuf,
     route: Id,
     pair: Pair,
+    recipient_pair: Pair,
     enrollments: Vec<CatalogEnrollment>,
     obligation: Obligation,
     archive: crate::wallet_store::pndr_recovery::CheckedSenderArchive,
@@ -686,7 +728,7 @@ impl RecipientProtectionSource {
         };
         r.tag(b"PNDRS17EN\x01")?;
         let pair = Pair::parse_any(r.blob(4096)?).map_err(|_| Error::Domain)?;
-        Pair::parse_any(r.blob(4096)?).map_err(|_| Error::Domain)?;
+        let recipient_pair = Pair::parse_any(r.blob(4096)?).map_err(|_| Error::Domain)?;
         let mut enrollments = Vec::new();
         for _ in 0..4 {
             enrollments.push(r.enrollment()?);
@@ -696,6 +738,7 @@ impl RecipientProtectionSource {
             endpoint,
             route,
             pair,
+            recipient_pair,
             enrollments,
             obligation,
             archive,
@@ -787,6 +830,7 @@ impl ProtectionSource for RecipientProtectionSource {
         let checked = CheckedProtection::verify(
             self.obligation.clone(),
             self.pair.clone(),
+            &self.recipient_pair,
             providers,
             {
                 let raw = crate::secret_store::read_private(&self.clock, 8)
@@ -1617,13 +1661,21 @@ pub(crate) fn enrollment_context(
         contexts.push(r.enrollment()?)
     }
     r.end()?;
+    let independent = independent_scope_pairs(&sender, &recipient)?;
     for domain in 0..2 {
         for scope in 0..2 {
             let e = &contexts[domain * 2 + scope];
-            if e.service != sender.domains[domain].service
-                || e.key != sender.domains[domain].key
-                || e.service != recipient.domains[domain].service
-                || e.key != recipient.domains[domain].key
+            let selected = if independent && scope == 0 {
+                &recipient
+            } else {
+                &sender
+            };
+            if e.service != selected.domains[domain].service
+                || e.key != selected.domains[domain].key
+                || (!independent
+                    && (e.service != recipient.domains[domain].service
+                        || e.key != recipient.domains[domain].key))
+                || (independent && e.network.as_slice() != &sender.original[..32])
             {
                 return Err(Error::Domain);
             }
@@ -1713,7 +1765,7 @@ pub(crate) fn check_enrollment_protection_at(
     };
     r.tag(b"PNDRS17EN\x01")?;
     r.blob(4096)?;
-    r.blob(4096)?;
+    let recipient_pair = Pair::parse_any(r.blob(4096)?).map_err(|_| Error::Domain)?;
     let mut contexts = Vec::new();
     for _ in 0..4 {
         contexts.push(r.enrollment()?);
@@ -1727,19 +1779,12 @@ pub(crate) fn check_enrollment_protection_at(
     }
     let raw = coordinator_request_for_capacity(endpoint, op, &challenges.concat(), pair.capacity)?;
     let providers = decode_evidence(&raw, &pair, &contexts, &challenges)?;
-    let mut domains = BTreeSet::new();
+    check_scope_domains(&pair, &recipient_pair, &providers)?;
     for provider in &providers {
         if provider.scopes.len() != 2 {
             return Err(Error::Incomplete);
         }
-        let domain = provider.scopes[0].enrollment.failure_domain;
-        if domain == [0; 32] || !domains.insert(domain) {
-            return Err(Error::Domain);
-        }
         for scope in &provider.scopes {
-            if scope.enrollment.failure_domain != domain {
-                return Err(Error::Domain);
-            }
             let required = if scope.scope == Scope::Recipient([0; 32]) {
                 receive_key
             } else {
@@ -1999,7 +2044,9 @@ mod evidence_wire_tests {
             nodes,
         };
         let empty_id = empty.identity_for_capacity(Capacity::S28LocalV1).unwrap();
-        let i5_empty_id = empty.identity_for_capacity(Capacity::DposI5LocalV1).unwrap();
+        let i5_empty_id = empty
+            .identity_for_capacity(Capacity::DposI5LocalV1)
+            .unwrap();
         assert_ne!(empty_id, i5_empty_id);
         let mut one = empty.clone();
         one.nodes.push(Dependency {
@@ -2138,14 +2185,16 @@ mod evidence_wire_tests {
             outputs: vec![],
             nodes: vec![],
         };
-        assert!(verify_scope(
-            &decoded[0].scopes[0],
-            &obligation,
-            120,
-            160,
-            Capacity::DposI5LocalV1,
-        )
-        .is_err());
+        assert!(
+            verify_scope(
+                &decoded[0].scopes[0],
+                &obligation,
+                120,
+                160,
+                Capacity::DposI5LocalV1,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2169,6 +2218,214 @@ mod evidence_wire_tests {
                 coordinator_timeout(op, Capacity::S28LocalV1)
             );
         }
+    }
+
+    #[test]
+    fn s28_independent_scope_pairs_keep_genuine_complete_signed_protection() {
+        use ed25519_dalek::{Signer, SigningKey};
+        fn signature(key: &SigningKey, prefix: &[u8], kind: u8, body: &[u8]) -> Vec<u8> {
+            let mut message = prefix.to_vec();
+            message.push(kind);
+            message.extend((body.len() as u32).to_be_bytes());
+            message.extend(body);
+            key.sign(&message).to_bytes().to_vec()
+        }
+        fn fixture(capacity: Capacity) -> (Pair, Pair, [ProviderEvidence; 2], Obligation, Vec<u8>) {
+            let (raw, mut sender, enrollments, challenges) =
+                packet_for_capacity(1501, capacity, [1, 1]);
+            let mut providers = decode_evidence(&raw, &sender, &enrollments, &challenges).unwrap();
+            sender.original[..32].fill(11);
+            let keys = [41, 42, 43].map(|seed| SigningKey::from_bytes(&[seed; 32]));
+            let domains = [0, 1, 2].map(|i| Domain {
+                service: [i as u8 + 1; 32],
+                key: keys[i].verifying_key().to_bytes(),
+                enrollment: [i as u8 + 10; 32],
+            });
+            sender.domains = [domains[1].clone(), domains[2].clone()];
+            let mut recipient = sender.clone();
+            recipient.original[128..].fill(12);
+            recipient.domains = [domains[0].clone(), domains[1].clone()];
+            let mut nodes = Vec::new();
+            for (domain, provider) in providers.iter_mut().enumerate() {
+                for (scope_index, scope) in provider.scopes.iter_mut().enumerate() {
+                    let physical = if scope_index == 0 { domain } else { domain + 1 };
+                    let selected = if scope_index == 0 {
+                        &recipient
+                    } else {
+                        &sender
+                    };
+                    scope.enrollment.network = [11; 32];
+                    scope.enrollment.service = selected.domains[domain].service;
+                    scope.enrollment.key = selected.domains[domain].key;
+                    scope.enrollment.failure_domain = [physical as u8 + 21; 32];
+                    let payload = if scope_index == 0 {
+                        b"incoming-key".as_slice()
+                    } else {
+                        b"sender-key".as_slice()
+                    };
+                    let (association, bytes) = &mut scope.objects[0];
+                    *bytes = payload.to_vec();
+                    association[32..36].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                    association[36..68].copy_from_slice(&hash(payload));
+                    let e = &scope.enrollment;
+                    let mut body = scope.sets[0].expected_body[..381].to_vec();
+                    for (at, value) in [
+                        (11, e.network),
+                        (43, e.service),
+                        (75, e.namespace),
+                        (107, e.account),
+                        (139, e.policy),
+                    ] {
+                        body[at..at + 32].copy_from_slice(&value);
+                    }
+                    body[380] = 1;
+                    body.extend(*association);
+                    let mut receipt = body.clone();
+                    receipt.extend(signature(
+                        &keys[physical],
+                        b"CEC-PNDR-S10-AUTH\x01",
+                        3,
+                        &body,
+                    ));
+                    scope.sets = vec![SetReadback {
+                        expected_body: body,
+                        receipt,
+                    }];
+                    let mut anchor = b"CEC-PNDR-S11-EMPTY\x01".to_vec();
+                    for value in [e.network, e.service, e.namespace, e.catalog, e.config] {
+                        anchor.extend(value);
+                    }
+                    let mut event = b"PNDRS11E\x01".to_vec();
+                    event.extend(1u64.to_be_bytes());
+                    event.extend(hash(&anchor));
+                    event.push(3);
+                    event.extend((scope.sets[0].receipt.len() as u32).to_be_bytes());
+                    event.extend(&scope.sets[0].receipt);
+                    let mut entry = b"CEC-PNDR-S11-ENTRY\x01".to_vec();
+                    entry.extend((event.len() as u32).to_be_bytes());
+                    entry.extend(&event);
+                    let mut head = b"PNDRS11H\x01".to_vec();
+                    for value in [
+                        e.network,
+                        e.service,
+                        e.namespace,
+                        e.catalog,
+                        e.config,
+                        scope.challenge,
+                    ] {
+                        head.extend(value);
+                    }
+                    head.extend(1u64.to_be_bytes());
+                    head.extend(hash(&entry));
+                    head.extend([1, 1]);
+                    head.extend(signature(
+                        &keys[physical],
+                        b"CEC-PNDR-S11-AUTH\x01",
+                        2,
+                        &head,
+                    ));
+                    scope.head = head;
+                    scope.events = vec![event];
+                    if domain == 0 {
+                        nodes.push(Dependency {
+                            scope: scope.scope,
+                            role: Role::RecoveryKey,
+                            digest: hash(payload),
+                            length: payload.len() as u32,
+                            generation: 1,
+                            ancestors: vec![],
+                        });
+                    }
+                }
+            }
+            fn blob(out: &mut Vec<u8>, bytes: &[u8]) {
+                out.extend((bytes.len() as u32).to_be_bytes());
+                out.extend(bytes);
+            }
+            let mut enrollment = b"PNDRS17EN\x01".to_vec();
+            blob(&mut enrollment, &sender.encode().unwrap());
+            blob(&mut enrollment, &recipient.encode().unwrap());
+            for provider in &providers {
+                for scope in &provider.scopes {
+                    let e = &scope.enrollment;
+                    for value in [
+                        e.network,
+                        e.service,
+                        e.key,
+                        e.failure_domain,
+                        e.namespace,
+                        e.account,
+                        e.policy,
+                        e.catalog,
+                        e.config,
+                    ] {
+                        enrollment.extend(value);
+                    }
+                    enrollment.extend(e.max_events.to_be_bytes());
+                }
+            }
+            (
+                sender,
+                recipient,
+                providers,
+                Obligation {
+                    command: [1; 32],
+                    candidate: [2; 32],
+                    local_state: [3; 32],
+                    outputs: vec![],
+                    nodes,
+                },
+                enrollment,
+            )
+        }
+        fn verify(
+            sender: &Pair,
+            recipient: &Pair,
+            providers: &[ProviderEvidence; 2],
+            obligation: &Obligation,
+        ) -> Result<()> {
+            check_scope_domains(sender, recipient, providers)?;
+            for provider in providers {
+                for scope in &provider.scopes {
+                    verify_scope(scope, obligation, 120, 160, sender.capacity)?;
+                }
+            }
+            Ok(())
+        }
+        let (sender, recipient, providers, obligation, enrollment) = fixture(Capacity::S28LocalV1);
+        assert!(enrollment_context(&enrollment).is_ok());
+        assert!(verify(&sender, &recipient, &providers, &obligation).is_ok());
+        for case in 0..7 {
+            let (sender, mut recipient, mut providers, obligation, _) =
+                fixture(Capacity::S28LocalV1);
+            match case {
+                0 => {
+                    providers[0].scopes[0].enrollment.key =
+                        SigningKey::from_bytes(&[99; 32]).verifying_key().to_bytes()
+                }
+                1 => {
+                    providers[1].scopes.remove(0);
+                }
+                2 => {
+                    providers[1].scopes[0].enrollment.failure_domain =
+                        providers[0].scopes[0].enrollment.failure_domain
+                }
+                3 => {
+                    *providers[0].scopes[0].sets[0].receipt.last_mut().unwrap() ^= 1;
+                }
+                4 => providers[0].scopes[0].objects.clear(),
+                5 => providers[0].scopes[0].enrollment.network = [88; 32],
+                _ => recipient.original[32] ^= 1,
+            }
+            assert!(
+                verify(&sender, &recipient, &providers, &obligation).is_err(),
+                "case {case}"
+            );
+        }
+        let (sender, recipient, providers, obligation, enrollment) =
+            fixture(Capacity::DposI5LocalV1);
+        assert!(enrollment_context(&enrollment).is_err());
+        assert!(verify(&sender, &recipient, &providers, &obligation).is_err());
     }
 
     #[test]
@@ -2221,8 +2478,7 @@ mod evidence_wire_tests {
             scope.events = vec![event];
         }
         fn fixture(capacity: Capacity) -> (ScopeEvidence, Obligation) {
-            let (raw, pair, enrollments, challenges) =
-                packet_for_capacity(1501, capacity, [4, 1]);
+            let (raw, pair, enrollments, challenges) = packet_for_capacity(1501, capacity, [4, 1]);
             let mut providers = decode_evidence(&raw, &pair, &enrollments, &challenges).unwrap();
             let mut scope = providers[0].scopes.remove(0);
             let payloads = [b"key".as_slice(), b"key", b"note", b"note"];
@@ -2345,8 +2601,16 @@ mod evidence_wire_tests {
             (Capacity::Legacy, 55, false),
             (Capacity::S18LabV1, 160, true),
             (Capacity::S18LabV1, 161, false),
-            (Capacity::S28LocalV1, 2500, true),
-            (Capacity::S28LocalV1, 2501, false),
+            (
+                Capacity::S28LocalV1,
+                Capacity::S28LocalV1.max_members(),
+                true,
+            ),
+            (
+                Capacity::S28LocalV1,
+                Capacity::S28LocalV1.max_members() + 1,
+                false,
+            ),
         ] {
             let (raw, pair, enrollments, challenges) =
                 packet_for_capacity(1501, capacity, [3, count]);

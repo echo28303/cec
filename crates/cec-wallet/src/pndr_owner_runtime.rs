@@ -505,6 +505,62 @@ pub(crate) fn check_selected_runtime_workers(
     let descriptor = genesis.ledger().descriptor();
     let value: serde_json::Value =
         serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
+    if let Some(restored) = crate::pndr_owner_services::nam_restore_layout(
+        &config.services.original.path,
+        &config.services.endpoint_root,
+        &config.services.writer_context.path,
+        &config.owner_root,
+    ) {
+        if descriptor.dpos_enabled()
+            || !matches!(
+                config.services.archive_codec,
+                ArchiveCodecSettings::S28LocalV1
+            )
+            || config.services.current_local_plan.is_some()
+            || config.restored_indexed_directory.as_ref() != Some(&restored.join("restored/data"))
+            || config.keyring_directory != restored.join("restored/keyring")
+            || config.history_blocks != restored.join("history-cache")
+            || !["public-pages", "public-pages-resume-01"]
+                .iter()
+                .any(|name| config.public_pages.as_os_str() == restored.join(name).as_os_str())
+        {
+            return Err(Error::Configuration);
+        }
+        let original: [u8; 160] = config
+            .services
+            .original
+            .private_bytes(160)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Configuration)?;
+        let history = crate::pndr_owner_restore::NamHistorySourceV1::decode(
+            &crate::pndr_owner_restore::read(
+                &restored.join("original-inputs/history-trust"),
+                crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+            )
+            .map_err(|_| Error::Configuration)?,
+            &original,
+        )
+        .map_err(|_| Error::Configuration)?;
+        if config.history_helper.path != history.history_helper_path
+            || config.history_helper.sha256_hex != history.history_helper_sha256_hex
+        {
+            return Err(Error::ArtifactPin);
+        }
+        let binding = cec_core::pndr_nam_binding::verify(&history.binding)
+            .map_err(|_| Error::Configuration)?;
+        for (role, selected) in [
+            ("seal", &config.seal_worker),
+            ("contact", &config.contact_history_worker),
+        ] {
+            let expected = &binding.workers[role];
+            if selected.path != expected.path || selected.sha256_hex != hex::encode(expected.sha256)
+            {
+                return Err(Error::ArtifactPin);
+            }
+        }
+        return Ok(());
+    }
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
     let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
     let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
@@ -995,26 +1051,38 @@ impl OwnerRuntimeHandle {
                 .map_err(|_| Error::ArtifactPin)?,
         };
         let service = config.services;
-        let restored_receive = matches!(service.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
-            && service.current_local_plan.is_none()
-            && service.replacement_bootstrap.is_none()
-            && (crate::pndr_owner_services::i5_same_pair_restore_layout(
-                &service.original.path,
-                &service.endpoint_root,
-                &service.writer_context.path,
-                &config.owner_root,
-            )
-            .or_else(|| {
-                crate::pndr_owner_services::recovery_same_pair_restore_layout(
+        let nam_restored_receive =
+            matches!(service.archive_codec, ArchiveCodecSettings::S28LocalV1)
+                && crate::pndr_owner_services::nam_restore_layout(
                     &service.original.path,
                     &service.endpoint_root,
                     &service.writer_context.path,
                     &config.owner_root,
                 )
-            }))
-            .is_some_and(|restored| {
-                service.receive_enrollment.path == restored.join("original-inputs/enrollment")
-            });
+                .is_some_and(|restored| {
+                    service.receive_enrollment.path == restored.join("original-inputs/enrollment")
+                });
+        let restored_receive = nam_restored_receive
+            || matches!(service.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
+                && service.current_local_plan.is_none()
+                && service.replacement_bootstrap.is_none()
+                && (crate::pndr_owner_services::i5_same_pair_restore_layout(
+                    &service.original.path,
+                    &service.endpoint_root,
+                    &service.writer_context.path,
+                    &config.owner_root,
+                )
+                .or_else(|| {
+                    crate::pndr_owner_services::recovery_same_pair_restore_layout(
+                        &service.original.path,
+                        &service.endpoint_root,
+                        &service.writer_context.path,
+                        &config.owner_root,
+                    )
+                }))
+                .is_some_and(|restored| {
+                    service.receive_enrollment.path == restored.join("original-inputs/enrollment")
+                });
         if service.enrollment.path != service.endpoint_root.join("enrollment")
             || (!restored_receive
                 && service.receive_enrollment.path

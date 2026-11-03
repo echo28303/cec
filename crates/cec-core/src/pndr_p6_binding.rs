@@ -126,9 +126,18 @@ pub(crate) fn verify_for(
     run_root: &str,
     selection: &[(&str, &str, &str)],
 ) -> Result<Binding> {
+    verify_for_capacity(value, run_root, selection, DposI5Local::identity())
+}
+
+pub(crate) fn verify_for_capacity(
+    value: &Value,
+    run_root: &str,
+    selection: &[(&str, &str, &str)],
+    expected_capacity: Id,
+) -> Result<Binding> {
     fields(value, &["capacity_id_hex", "owners", "workers"])?;
     let capacity = id(&value["capacity_id_hex"])?;
-    need(capacity == DposI5Local::identity())?;
+    need(capacity == expected_capacity)?;
     let values = value["owners"].as_array().ok_or(Error::Malformed)?;
     need(values.len() == selection.len())?;
     let mut owners = Vec::new();

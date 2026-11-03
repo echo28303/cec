@@ -17,12 +17,11 @@ pub(super) struct AggregateRegistration {
 }
 
 fn enabled(driver: &Driver) -> bool {
-    driver.replacement.is_none()
-        && l::current_local_root(&driver.sender.work)
-            .is_some_and(|root| {
-                l::is_current_local_owner_root(&root)
-                    && driver.sender.pair.capacity == current_local::capacity(&root)
-            })
+    (driver.replacement.is_none() || s30::is_nam_replacement(driver))
+        && l::current_local_root(&driver.sender.work).is_some_and(|root| {
+            l::is_current_local_owner_root(&root)
+                && driver.sender.pair.capacity == current_local::capacity(&root)
+        })
         && driver.sender.pair.capacity.is_extended_local()
 }
 fn empty() -> Upload {
@@ -36,7 +35,9 @@ pub(super) fn route_work(sender: &Path, recipient: &Path, root: &Path) -> bool {
     let Some(owner) = sender.parent() else {
         return false;
     };
-    if !["p", "q", "r"].iter().any(|name| owner == root.join(name)) || sender != owner.join("send")
+    if !["p", "q", "r"].iter().any(|name| owner == root.join(name))
+        && !(root == Path::new(l::PRIVATE_NAM_S09) && owner == root.join("recovery/q"))
+        || sender != owner.join("send")
     {
         return false;
     }
@@ -65,7 +66,11 @@ pub(super) fn initialize(
     mut drivers: [&mut Driver; 3],
 ) -> Result<()> {
     l::need(l::is_current_local_owner_root(root))?;
-    l::need(drivers.iter().all(|driver| driver.sender.pair.capacity == current_local::capacity(root)))?;
+    l::need(
+        drivers
+            .iter()
+            .all(|driver| driver.sender.pair.capacity == current_local::capacity(root)),
+    )?;
     let peers = drivers
         .each_ref()
         .map(|driver| {
@@ -81,13 +86,25 @@ pub(super) fn initialize(
         let owner = driver.sender.work.parent().ok_or(Error::Denied)?.to_owned();
         let route_root = owner.join("routes");
         s26::directory(&route_root)?;
-        driver.route_sender_key =
-            Some(p::hash(&l::read(&changes[index], 65536)?, &driver.sender.m));
+        let change = l::read(&changes[index], 65536)?;
+        driver.route_sender_key = Some(p::hash(&change, &driver.sender.m));
+        if root == Path::new(l::PRIVATE_NAM_S09) {
+            stable_private_file(&owner.join("original-change-key-cipher"), &change)?;
+        }
         for (peer, (pair, services)) in peers.iter().enumerate() {
             let key = l::read(&receives[peer], 65536)?;
             let locator = p::hash(&key, &driver.sender.m);
             let route_root = route_root.join(hex_id(&locator));
             s26::directory(&route_root)?;
+            if root == Path::new(l::PRIVATE_NAM_S09) {
+                stable_private_file(&route_root.join("original-receive-key-cipher"), &key)?;
+                if pair.original == driver.recipient.pair.original {
+                    stable_private_file(&owner.join("original-peer-key-cipher"), &key)?;
+                }
+                if peer == index {
+                    stable_private_file(&owner.join("original-own-key-cipher"), &key)?;
+                }
+            }
             let work = route_root.join("recv");
             s26::directory(&work)?;
             let recipient = RecipientDelivery::from_recovery(
@@ -127,6 +144,81 @@ pub(super) fn initialize(
             )?;
         }
     }
+    Ok(())
+}
+
+pub(super) fn initialize_healthy_owner(driver: &mut Driver) -> Result<()> {
+    let owner = driver.sender.work.parent().ok_or(Error::Denied)?.to_owned();
+    l::need(owner == Path::new(l::PRIVATE_NAM_S09).join("p"))?;
+    let change = l::read(&owner.join("original-change-key-cipher"), 65536)?;
+    driver.route_sender_key = Some(p::hash(&change, &driver.sender.m));
+    for own in [false, true] {
+        let source = if own {
+            driver.own_receive.as_ref().ok_or(Error::Denied)?
+        } else {
+            &driver.recipient
+        };
+        let key = l::read(
+            &owner.join(if own {
+                "original-own-key-cipher"
+            } else {
+                "original-peer-key-cipher"
+            }),
+            65536,
+        )?;
+        let locator = p::hash(&key, &driver.sender.m);
+        let route = owner.join("routes").join(hex_id(&locator));
+        l::need(
+            l::read(&route.join("original-receive-key-cipher"), 65536)?.as_slice()
+                == key.as_slice(),
+        )?;
+        let recipient = RecipientDelivery::from_recovery(
+            source.pair.clone(),
+            [source.services[0].clone(), source.services[1].clone()],
+            route.join("recv"),
+            driver.sender.clock.clone(),
+            true,
+        )?;
+        driver.routes.insert(
+            locator,
+            RecipientRoute {
+                recipient,
+                uploads: BTreeMap::new(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// A successor installs only the already selected outgoing receive route.
+/// The change key is original-factor material, never an expected-answer input.
+pub(super) fn initialize_replacement(driver: &mut Driver) -> Result<()> {
+    let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
+    l::need(owner == Path::new(l::PRIVATE_NAM_S09).join("recovery/q"))?;
+    let (receive, change) = s30::replacement_route_keys(driver)?;
+    let locator = p::hash(&receive, &driver.sender.m);
+    driver.route_sender_key = Some(p::hash(&change, &driver.sender.m));
+    let route_root = owner.join("routes").join(hex_id(&locator));
+    s26::directory(&owner.join("routes"))?;
+    s26::directory(&route_root)?;
+    s26::directory(&route_root.join("recv"))?;
+    let recipient = RecipientDelivery::from_recovery(
+        driver.recipient.pair.clone(),
+        [
+            driver.recipient.services[0].clone(),
+            driver.recipient.services[1].clone(),
+        ],
+        route_root.join("recv"),
+        driver.sender.clock.clone(),
+        true,
+    )?;
+    driver.routes.insert(
+        locator,
+        RecipientRoute {
+            recipient,
+            uploads: BTreeMap::new(),
+        },
+    );
     Ok(())
 }
 
@@ -341,7 +433,10 @@ fn with_sender<T>(
     };
     driver.active_route = Some([0; 32]);
     driver.delivery_command = command;
-    let result = action(driver, catalogs);
+    let result = action(driver, catalogs).and_then(|value| {
+        s30::retain_live_associations(driver)?;
+        Ok(value)
+    });
     driver.native_upload = previous_native;
     driver.active_route = None;
     driver.delivery_command = None;
@@ -436,7 +531,10 @@ fn with_route<T>(
         };
         driver.active_route = Some(route_id);
         driver.delivery_command = command;
-        let result = action(driver);
+        let result = action(driver).and_then(|value| {
+            s30::retain_live_associations(driver)?;
+            Ok(value)
+        });
         // Supported route actions upload delivery data, read evidence or check
         // funding; none publishes native state. Retain the original global set.
         driver.native_upload = previous_native;

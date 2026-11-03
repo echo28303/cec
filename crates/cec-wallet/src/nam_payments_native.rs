@@ -3,7 +3,8 @@
 use crate::{
     pndr_api::{self as api, Command, Response},
     pndr_owner_runtime::{
-        NativeReadyHook, OwnerRuntimeConfig, OwnerRuntimeHandle, PinnedFile, ServiceSettings,
+        NativeReadyHook, NativeResponseHook, OwnerRuntimeConfig, OwnerRuntimeHandle, PinnedFile,
+        ServiceSettings,
     },
     pndr_owner_services::{OwnerServiceConfig, PndrOwnerServices},
     pndr_owner_setup::{self as setup, CreateWallet, SetupEnvironment, SetupState},
@@ -156,13 +157,16 @@ fn supply_root(root: &Path) -> bool {
         .into_iter()
         .any(|selected| root == Path::new(selected))
 }
+#[path = "nam_recovery_native.rs"]
+mod recovery;
+const RECOVERY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
 const NAMES: [&str; 3] = ["p", "q", "r"];
 fn selected_root() -> Check<PathBuf> {
     let root = std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(ROOT));
     need(
-        [ROOT, SUPPLY_ROOT, FRESH_SUPPLY_ROOT]
+        [ROOT, SUPPLY_ROOT, FRESH_SUPPLY_ROOT, RECOVERY_ROOT]
             .into_iter()
             .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
         "EXPLICIT_CANONICAL_NAM_ROOT_REQUIRED",
@@ -458,7 +462,7 @@ pub(super) struct Run {
 }
 impl Run {
     fn supply_journey(&self) -> bool {
-        supply_root(&self.root)
+        supply_root(&self.root) || self.recovery_journey()
     }
     fn load() -> Check<Self> {
         let root = selected_root()?;
@@ -540,7 +544,11 @@ impl Run {
         )
     }
     fn owner(&self, n: usize) -> PathBuf {
-        self.root.join("w").join(NAMES[n])
+        if self.recovery_journey() && n == 1 && self.root.join("recovery-kit-check.json").exists() {
+            self.root.join("restored/bob")
+        } else {
+            self.root.join("w").join(NAMES[n])
+        }
     }
     fn endpoint(&self, n: usize) -> PathBuf {
         self.root.join(NAMES[n])
@@ -635,8 +643,14 @@ impl Run {
         )
     }
     fn card(&self, n: usize, change: bool) -> Check<(String, Vec<u8>)> {
+        let root = if self.recovery_journey() && self.root.join("recovery-kit-check.json").exists()
+        {
+            self.root.join("public-contacts").join(NAMES[n])
+        } else {
+            self.owner(n)
+        };
         let raw = read(
-            &self.owner(n).join(if change {
+            &root.join(if change {
                 "change-bundle"
             } else {
                 "receive-bundle"
@@ -654,7 +668,13 @@ impl Run {
             if recipient == n {
                 continue;
             }
-            let key = self.owner(recipient).join("receive-key.cipher");
+            let key_root =
+                if self.recovery_journey() && self.root.join("recovery-kit-check.json").exists() {
+                    self.root.join("public-contacts").join(NAMES[recipient])
+                } else {
+                    self.owner(recipient)
+                };
+            let key = key_root.join("receive-key.cipher");
             let locator = hex::encode(Sha256::digest(read(&key, 65536)?));
             recipients.insert(locator.clone(), json!({"enrollment":pin(&endpoint.join("routes").join(&locator).join("enrollment"))?,"key_cipher":pin(&key)?}));
         }
@@ -687,6 +707,10 @@ impl Run {
         Ok(settings)
     }
     fn protect(&self) -> Check {
+        need(
+            self.recovery_journey(),
+            "RETAINED_S07_S08_NEW_KIT_EXPORT_UNSUPPORTED",
+        )?;
         let helper = self.input_helper();
         let history = self.root.join("history");
         let archive = self.role("archive")?;
@@ -715,7 +739,17 @@ impl Run {
                 )?,
             };
             let history_trust = owner.join("history-trust");
-            save(&history_trust, &source)?;
+            {
+                let mut source = source;
+                source.address = ck(
+                    self.input["history_address"]
+                        .as_str()
+                        .ok_or("RECOVERY_ORIGINAL_HISTORY_ROUTE")?
+                        .parse(),
+                    "RECOVERY_ORIGINAL_HISTORY_ROUTE",
+                )?;
+                self.recovery_history_trust(&history_trust, source)?;
+            }
             let settings: ServiceSettings = ck(
                 serde_json::from_value(self.settings_value(n, false, true)?),
                 "SETUP_SETTINGS",
@@ -725,6 +759,15 @@ impl Run {
                 "PROTECT_WALLET",
             )?;
             let kit_path = owner.join("original-kit");
+            if self.recovery_journey()
+                && !self.root.join("recovery-save-kit-authorized.json").exists()
+            {
+                need(
+                    protected.status().state == SetupState::SaveRecoveryKit,
+                    "RECOVERY_KIT_DEFERRED_UNTIL_ORIGINAL_REPLACEMENT",
+                )?;
+                continue;
+            }
             match protected.status().state {
                 SetupState::SaveRecoveryKit => {
                     need(!kit_path.exists(), "ORIGINAL_KIT_EXPORT_ALREADY_EXISTS")?;
@@ -750,24 +793,36 @@ impl Run {
                 &json!({"original":hex::encode(card.original),"receive_root":hex::encode(card.receive_root),"change_root":hex::encode(card.change_root),"required_until":card.required_until,"transport":"off"}),
             )?;
         }
-        save(
-            &self.root.join("setup-result.json"),
-            &json!({"status":"PASS","owners":3,"actual_two_copy_protection":true,"saved_kit_checked":true}),
-        )
+        if self.recovery_journey() && !self.root.join("recovery-save-kit-authorized.json").exists()
+        {
+            save(
+                &self.root.join("recovery-protection-ready.json"),
+                &json!({"status":"PASS","owners":3,"receiving_protection":true,"kit_exported":false}),
+            )
+        } else {
+            save(
+                &self.root.join("setup-result.json"),
+                &json!({"status":"PASS","owners":3,"actual_two_copy_protection":true,"saved_kit_checked":true}),
+            )
+        }
     }
     pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
+        if self.recovery_journey() && n == 1 && self.root.join("recovery-kit-check.json").exists() {
+            return self.recovery_config(target, change);
+        }
         let owner = self.owner(n);
         let c = self.genesis.ledger().context();
-        let proof_timeout_seconds = if self.root == Path::new(FRESH_SUPPLY_ROOT) {
-            need(
-                self.input["proof_timeout_seconds"].as_u64() == Some(1800)
-                    && self.input["native_ready_parent_seconds"].as_u64() == Some(7200),
-                "FRESH_PROSPECTIVE_PROOF_TIMEOUT_REQUIRED",
-            )?;
-            1800
-        } else {
-            180
-        };
+        let proof_timeout_seconds =
+            if self.root == Path::new(FRESH_SUPPLY_ROOT) || self.recovery_journey() {
+                need(
+                    self.input["proof_timeout_seconds"].as_u64() == Some(1800)
+                        && self.input["native_ready_parent_seconds"].as_u64() == Some(7200),
+                    "FRESH_PROSPECTIVE_PROOF_TIMEOUT_REQUIRED",
+                )?;
+                1800
+            } else {
+                180
+            };
         Ok(
             json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),"socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
@@ -787,9 +842,9 @@ impl Run {
                 OwnerServiceConfig {
                     current_local_plan: s.current_local_plan,
                     receive_enrollment: s.receive_enrollment.path,
-                    replacement_bootstrap: None,
+                    replacement_bootstrap: s.replacement_bootstrap.map(|p| p.path),
                     archive_codec: s.archive_codec.into(),
-                    owner_root: self.root.clone(),
+                    owner_root: PathBuf::from(config["owner_root"].as_str().ok_or("OWNER_ROOT")?),
                     original: s.original.path,
                     recovery_backend: s.recovery_backend.path,
                     endpoint_root: s.endpoint_root,
@@ -853,14 +908,32 @@ impl Run {
             .transpose()
     }
     pub(super) fn published(&self, n: usize, config: &Value) -> Check<Owner> {
+        self.published_until(n, config, None)
+    }
+    fn published_until(&self, n: usize, config: &Value, parent: Option<Instant>) -> Check<Owner> {
         let services = self.services(config)?;
         let root = self.owner(n);
-        let identity: Id = read(&root.join("keyring/llwr-wallet-id"), 32)?
+        let keyring = if self.recovery_journey()
+            && n == 1
+            && self.root.join("recovery-kit-check.json").exists()
+        {
+            root.join("restored/keyring")
+        } else {
+            root.join("keyring")
+        };
+        let identity: Id = read(&keyring.join("llwr-wallet-id"), 32)?
             .try_into()
             .map_err(|_| "WALLET_IDENTITY")?;
-        let indexed = root.join("wallet/indexed-objects-v2");
+        let indexed = if self.recovery_journey()
+            && n == 1
+            && self.root.join("recovery-kit-check.json").exists()
+        {
+            root.join("restored/data")
+        } else {
+            root.join("wallet/indexed-objects-v2")
+        };
         let (wallet, view) = ck(
-            services.reopen_published(&indexed, &root.join("keyring"), identity, None),
+            services.reopen_published(&indexed, &keyring, identity, parent),
             "PUBLISHED_HEAD",
         )?;
         Ok(Owner { wallet, view, root })
@@ -893,6 +966,7 @@ impl Run {
             deadline,
             native_ready,
             None,
+            None,
             action,
         )
     }
@@ -905,6 +979,7 @@ impl Run {
         deadline: Option<Instant>,
         native_ready: Option<NativeReadyHook>,
         recovery: Option<OwnerProofRecoveryRequest>,
+        native_response: Option<NativeResponseHook>,
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
         // A failed backend drops its release target before this thread can
@@ -920,6 +995,10 @@ impl Run {
         )?;
         let actor = ck(
             if let Some(auditor) = self.supplemental_verifier()? {
+                need(
+                    native_response.is_none(),
+                    "RESPONSE_OBSERVER_REQUIRES_CURRENT_WORKERS",
+                )?;
                 OwnerRuntimeHandle::start_fixture_with_supplemental_auditor(
                     config,
                     deadline,
@@ -931,7 +1010,10 @@ impl Run {
                 match (deadline, native_ready, recovery) {
                     (Some(deadline), Some(ready), None) => {
                         OwnerRuntimeHandle::start_until_with_native_ready(
-                            config, deadline, ready, None,
+                            config,
+                            deadline,
+                            ready,
+                            native_response,
                         )
                     }
                     (Some(deadline), None, None) => {
@@ -944,7 +1026,14 @@ impl Run {
             .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=START class={error}")),
             "ACTOR_START",
         )?;
-        let clients = self.owner(n).join("client");
+        let clients = if self.recovery_journey()
+            && n == 1
+            && self.root.join("recovery-kit-check.json").exists()
+        {
+            self.owner(n).join("owner/client")
+        } else {
+            self.owner(n).join("client")
+        };
         let result = (|| {
             new_dir(&clients)?;
             let client = ck(
@@ -1951,7 +2040,11 @@ impl Run {
             "unchanged_from_authenticated_genesis":&registry==self.genesis.ledger().registry(),"native":{"precision":native.precision,
             "genesis_issued":native.genesis_issued.to_string(),"future_issued":native.future_issued.to_string(),
             "burned":native.burned.to_string(),"eligible_rewards":native.eligible_rewards.to_string()},"tokens":tokens});
-        let genesis_preservation = if label == "final-0" {
+        let genesis_preservation = if label == "final-0"
+            || self.recovery_journey()
+                && label.starts_with("recovery-alice-")
+                && self.root.join("recovery-operation-o.json").exists()
+        {
             let seed = zeroize::Zeroizing::new(read(&self.root.join("reserve-seed"), 32)?);
             let seed: &[u8; 32] = seed
                 .as_slice()
@@ -2023,7 +2116,7 @@ impl Run {
         )
     }
     fn initial(&self) -> Check {
-        if self.supply_journey() {
+        if supply_root(&self.root) {
             let registry = self.genesis.ledger().registry();
             need(
                 !registry.tokens().contains_key(&[3; 32])
@@ -3910,7 +4003,7 @@ impl Run {
         } else {
             None
         };
-        self.actor_until_with_recovery(sender,target,true,&label,deadline,ready,recovery,|client,actor| {
+        self.actor_until_with_recovery(sender,target,true,&label,deadline,ready,recovery,None,|client,actor| {
             let (command, retained) = if path.exists() {
                 let previous: Value = ck(serde_json::from_slice(&read(&path,65536)?),"SUPPLY_RETAINED_OPERATION")?;
                 let retained = ck(client.load(previous["local_request_id"].as_str().ok_or("SUPPLY_LOCAL_REQUEST")?),"SUPPLY_RETAINED_CLIENT")?;
@@ -4663,6 +4756,8 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
     let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
     let maximum_parent_ns = if std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
         == Some(std::ffi::OsStr::new(FRESH_SUPPLY_ROOT))
+        || std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
+            == Some(std::ffi::OsStr::new(RECOVERY_ROOT))
     {
         7_200_000_000_000
     } else {
@@ -4813,6 +4908,12 @@ fn supply_authority_seed(root: &Path, role: &str) -> Check<zeroize::Zeroizing<Id
 
 fn identities() -> Check {
     let root = selected_root()?;
+    if root == Path::new(RECOVERY_ROOT) {
+        save(
+            &root.join("recovery-capacity-preflight.json"),
+            &recovery::fixture_preflight(&root)?,
+        )?;
+    }
     if supply_root(&root) {
         save(
             &root.join("supply-preflight.json"),
@@ -4849,7 +4950,7 @@ fn identities() -> Check {
         )?)),
     );
     save(&root.join("owners.json"), &owners)?;
-    if supply_root(&root) {
+    if supply_root(&root) || root == Path::new(RECOVERY_ROOT) {
         let mut authorities = serde_json::Map::new();
         for role in ["admission", "issuer_k0", "issuer_k1"] {
             let seed = supply_authority_seed(&root, role)?;
@@ -4909,6 +5010,9 @@ fn native_two_payment_phase() {
             .unwrap_or_else(|_| "1".into())
             .parse::<u64>()
             .map_err(|_| "HEIGHT")?;
+        if phase.starts_with("recovery-") {
+            return run.recovery_phase(&phase, target);
+        }
         match phase.as_str() {
             "create" => run.create(),
             "supply-provision" => run.supply_provision(),

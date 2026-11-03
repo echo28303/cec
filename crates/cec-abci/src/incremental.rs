@@ -1509,6 +1509,18 @@ impl GuardedRecoveryReplay {
             .map_err(|_| ReplayError::ProtectedState)?;
         Ok(tree)
     }
+    /// Current supply and issuer state authenticated by the complete replay.
+    /// This is DATA under the original recovery lease, never issuer authority.
+    pub fn nam_registry(&self) -> Result<cec_nam::registry::Registry, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let registry = self.completed.ledger.registry()?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(registry)
+    }
     /// Recovered staking DATA is read only under the same exact-history lease.
     /// It grants neither a writer nor monetary application authority.
     pub fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>, ReplayError> {

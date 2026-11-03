@@ -1982,6 +1982,13 @@ impl Driver {
     fn declared_domain(&self, domain: usize) -> p::Id {
         self.domains[if self.same_failure_domain { 0 } else { domain }]
     }
+    fn declared_catalog_domain(&self, domain: usize, catalog: &c::Enrollment) -> p::Id {
+        if self.same_failure_domain {
+            self.domains[0]
+        } else {
+            s30::catalog_domain(self, catalog).unwrap_or(self.domains[domain])
+        }
+    }
     fn original_enrollment(&self) -> Result<Vec<u8>> {
         let mut out = b"PNDRS17EN\x01".to_vec();
         l::blob(&mut out, &checked(self.sender.pair.encode())?)?;
@@ -1990,12 +1997,12 @@ impl Driver {
             enrollment(
                 &mut out,
                 &self.recipient.services[domain].catalog,
-                self.declared_domain(domain),
+                self.declared_catalog_domain(domain, &self.recipient.services[domain].catalog),
             )?;
             enrollment(
                 &mut out,
                 &self.sender.services[domain].catalog,
-                self.declared_domain(domain),
+                self.declared_catalog_domain(domain, &self.sender.services[domain].catalog),
             )?;
         }
         Ok(out)
@@ -2915,7 +2922,7 @@ impl Driver {
                 endpoint,
                 catalog,
                 metrics,
-                domain: self.declared_domain(domain),
+                domain: self.declared_catalog_domain(domain, catalog),
                 upload,
             }
         }))
@@ -3281,7 +3288,10 @@ impl Driver {
         result
     }
     fn handle_inner(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
-        if self.replacement.is_some() && matches!(op, 32 | 33 | 36 | 40..=43) {
+        if self.replacement.is_some()
+            && (matches!(op, 32 | 33 | 36 | 40..=43)
+                || (op == 44 && body.is_empty() && s30::is_nam_replacement(self)))
+        {
             return s30::handle(self, op, body);
         }
         if let Some(pending) = self.startup_pending.as_ref() {

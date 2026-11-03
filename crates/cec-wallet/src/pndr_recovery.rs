@@ -571,7 +571,8 @@ fn audit_joint_deliveries(store: &mut WalletStore) -> Result<()> {
                 || a.network != m.network
                 || a.profile != m.profile
                 || a.genesis != binding.genesis
-                || usize::from(a.output_index) >= cec_nam::note::OUTPUTS
+                || (a.tid != binding.genesis
+                    && usize::from(a.output_index) >= cec_nam::note::OUTPUTS)
                 || note.origin != a.tid
                 || note.output_index != a.output_index
                 || note.commitment != a.commitment
@@ -702,16 +703,14 @@ fn audit_joint_financial_history(
     replay: &mut cec_abci::incremental::GuardedRecoveryReplay,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<()> {
-    let native = genesis.ledger().context();
-    let context = cec_crypto::PaymentContext {
-        network_id: native.network,
-        config_hash: native.config,
-        profile_id: native.profile,
-        fee: genesis.ledger().descriptor().fee(),
-    };
-    let crypto = genesis.crypto();
-    let profile = genesis.ledger().descriptor().payment_profile();
-    let genesis_hash = genesis.ledger().genesis_hash();
+    let descriptor = genesis.ledger().descriptor();
+    let registry = replay.nam_registry().map_err(|_| WalletError::History)?;
+    if registry.context() != descriptor.nam_context() {
+        return Err(WalletError::Network);
+    }
+    let verifier =
+        cec_nam::proof::Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
+            .map_err(|_| WalletError::Artifact)?;
     for kind in [HistoryKind::Operations, HistoryKind::Receipts] {
         let mut cursor = None;
         loop {
@@ -737,81 +736,82 @@ fn audit_joint_financial_history(
                 let mut bytes = Zeroizing::new(Vec::new());
                 store.stream_blob(&blob, &mut *bytes)?;
                 let raw = if matches!(kind, HistoryKind::Receipts) {
-                    // The independently verified genesis selects the receipt
-                    // format, just as it selects the payment verifier below.
-                    let descriptor = genesis.ledger().descriptor();
-                    let receipt_profile = descriptor.receipt_profile();
-                    let max_payment =
-                        if receipt_profile == cec_core::certificate::ReceiptProfile::Legacy {
-                            descriptor.payment_bytes()
-                        } else {
-                            descriptor.limits().max_transaction_bytes
-                        };
-                    let receipt = cec_core::certificate::Receipt::decode_selected(
+                    cec_core::certificate::Receipt::decode_selected(
                         &bytes,
-                        &native,
+                        &genesis.ledger().context(),
                         descriptor.roster(),
-                        max_payment,
-                        receipt_profile,
+                        descriptor.limits().max_transaction_bytes,
+                        descriptor.receipt_profile(),
                     )
-                    .map_err(|_| WalletError::Receipt)?;
-                    receipt.payment
+                    .map_err(|_| WalletError::Receipt)?
+                    .payment
+                    .to_vec()
                 } else {
-                    bytes.as_slice()
+                    bytes.to_vec()
                 };
-                // Select the parser from the independently checked genesis,
-                // never from the recovered bytes. PNDR's ciphertext-free S14
-                // bytes deliberately have no legacy Orchard interpretation.
-                let root = crypto
-                    .selected_anchor_hint(raw, &context, &genesis_hash, profile)
+                let candidate = cec_nam::operation::Candidate::decode(&raw)
                     .map_err(|_| WalletError::Artifact)?;
-                if !replay
-                    .accepted_root(&root)
-                    .map_err(|_| WalletError::History)?
-                {
-                    return Err(WalletError::History);
-                }
-                let payment = crypto
-                    .verify_checked_payment(raw, &context, &genesis_hash, &[root], profile)
-                    .map_err(|_| WalletError::Crypto)?;
-                if payment.tx_id() != &tx || payment.nullifiers() != &scope {
-                    return Err(WalletError::Artifact);
-                }
-                if !matches!(kind, HistoryKind::Receipts)
-                    && (payment.kind() == cec_crypto::PaymentKind::Recovery) != original.is_some()
+                if candidate.body.context != *descriptor.nam_context()
+                    || candidate.identity().map_err(|_| WalletError::Artifact)? != tx
+                    || candidate
+                        .body
+                        .nullifiers
+                        .iter()
+                        .map(|n| n.bytes())
+                        .collect::<Vec<_>>()
+                        != scope
+                    || original.is_some()
                 {
                     return Err(WalletError::Artifact);
+                }
+                let applied = replay.applied(&tx).map_err(|_| WalletError::History)?;
+                if let Some(at) = applied {
+                    // Native replay authenticated historical issuer keys/nonces.
+                    // Rechecking an old mint against today's rotated key is wrong.
+                    let row = recovered_payment(replay, &tx)?;
+                    if (row.height, row.index) != at
+                        || row.payment != raw
+                        || row.nullifiers != scope
+                    {
+                        return Err(WalletError::History);
+                    }
+                } else {
+                    // A retained uncertain candidate remains locked. Its proof
+                    // and current authority are checked without applying it.
+                    registry
+                        .check(&candidate)
+                        .map_err(|_| WalletError::Crypto)?;
+                    if candidate.body.kind.needs_proof() {
+                        if !replay
+                            .accepted_root(&candidate.body.root.bytes())
+                            .map_err(|_| WalletError::History)?
+                        {
+                            return Err(WalletError::History);
+                        }
+                        verifier.verify(&raw).map_err(|_| WalletError::Crypto)?;
+                    }
                 }
                 for nf in &owned {
-                    if !payment.nullifiers().contains(nf) || store.note_data(nf)?.is_none() {
+                    #[cfg(feature = "pndr-note-import-candidate")]
+                    let missing_note = store.nam_note(nf)?.is_none();
+                    #[cfg(not(feature = "pndr-note-import-candidate"))]
+                    let missing_note = true;
+                    if !scope.contains(nf) || missing_note {
                         return Err(WalletError::Note);
                     }
                     if store.state_data(&tx)?.is_some_and(|state| {
                         matches!(state.state, CurrentState::Pending | CurrentState::Final)
-                    }) {
-                        let lock = store.lock_data(nf)?.ok_or(WalletError::RecoveryGuarded)?;
-                        if lock.original != original.unwrap_or(tx) {
-                            return Err(WalletError::RecoveryGuarded);
-                        }
-                    }
-                }
-                if let Some(parent) = original {
-                    let parent = store.operation(&parent)?.ok_or(WalletError::Artifact)?;
-                    if parent.original.is_some()
-                        || owned
-                            .iter()
-                            .any(|nf| !parent.owned_real_inputs.contains(nf))
+                    }) && store
+                        .lock_data(nf)?
+                        .is_none_or(|lock| lock.original != tx || lock.current_child.is_some())
                     {
-                        return Err(WalletError::Artifact);
+                        return Err(WalletError::RecoveryGuarded);
                     }
                 }
                 if store
                     .state_data(&tx)?
                     .is_some_and(|state| state.state == CurrentState::Checkpointed)
-                    && replay
-                        .applied(&tx)
-                        .map_err(|_| WalletError::History)?
-                        .is_none()
+                    && applied.is_none()
                 {
                     return Err(WalletError::History);
                 }
@@ -826,14 +826,12 @@ fn audit_joint_financial_history(
     audit_joint_dpos_history(store, replay, genesis)?;
     history_stage(71);
     #[cfg(feature = "pndr-local-network-candidate")]
-    if genesis.ledger().descriptor().dpos_reserve_recovery()
-        || genesis.ledger().descriptor().dpos_share_recovery()
-    {
+    if descriptor.dpos_reserve_recovery() || descriptor.dpos_share_recovery() {
         history_stage(72);
         let (root, size) = replay.note_tree().map_err(|_| WalletError::History)?;
         history_stage(73);
         audit_transfer_free_dpos_native_positions(store, replay, genesis)?;
-        if genesis.ledger().descriptor().dpos_share_recovery() {
+        if descriptor.dpos_share_recovery() {
             audit_p11_share_state(store, replay, genesis, false)?;
             store.audit_p11_zero_ordinary_state(genesis, root, size)?;
         } else {
@@ -842,6 +840,191 @@ fn audit_joint_financial_history(
         history_stage(74);
     }
     Ok(())
+}
+
+fn recovered_payment(
+    replay: &mut cec_abci::incremental::GuardedRecoveryReplay,
+    tx: &Id,
+) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+    for index in 0..replay.payment_count().map_err(|_| WalletError::History)? {
+        let row = replay.payment(index).map_err(|_| WalletError::History)?;
+        if row.tx == *tx {
+            return Ok(row);
+        }
+    }
+    Err(WalletError::History)
+}
+
+#[cfg(feature = "pndr-note-import-candidate")]
+fn audit_joint_nam_notes(
+    store: &mut WalletStore,
+    replay: &mut cec_abci::incremental::GuardedRecoveryReplay,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        let notes = store.nam_notes(after, 32)?;
+        for note in &notes {
+            if replay
+                .commitment(note.position)
+                .map_err(|_| WalletError::Note)?
+                != note.commitment
+            {
+                return Err(WalletError::Note);
+            }
+            let association = store
+                .pndr_association(&note.nullifier)?
+                .ok_or(WalletError::Note)?;
+            let state = if note.origin == genesis.ledger().genesis_hash() {
+                let position = usize::try_from(note.position).map_err(|_| WalletError::Note)?;
+                if genesis
+                    .ledger()
+                    .descriptor()
+                    .nam_genesis()
+                    .opening(position)
+                    .map_err(|_| WalletError::Note)?
+                    .encode()
+                    .map_err(|_| WalletError::Note)?
+                    .as_slice()
+                    != note.opening
+                    || usize::from(note.output_index) != position
+                    || note.internal
+                    || association.accepted_height != 0
+                {
+                    return Err(WalletError::Note);
+                }
+                genesis.ledger().state_hash()
+            } else {
+                let row = recovered_payment(replay, &note.origin)?;
+                validate_nam_note_inclusion(
+                    note,
+                    &association,
+                    &row,
+                    genesis.ledger().descriptor().nam_context(),
+                )?;
+                replay
+                    .state_hash_at(row.height)
+                    .map_err(|_| WalletError::History)?
+            };
+            if association.accepted_state != state {
+                return Err(WalletError::History);
+            }
+        }
+        if notes.len() < 32 {
+            break;
+        }
+        after = notes.last().map(|note| note.nullifier);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pndr-note-import-candidate")]
+fn validate_nam_note_inclusion(
+    note: &NamNoteData,
+    association: &crate::wallet_store::pndr_import::ImportAssociation,
+    row: &cec_ledger::paged_state::PublicPaymentRow,
+    context: &cec_nam::operation::Context,
+) -> Result<()> {
+    let candidate =
+        cec_nam::operation::Candidate::decode(&row.payment).map_err(|_| WalletError::Artifact)?;
+    let index = usize::from(note.output_index);
+    if candidate.body.context != *context
+        || row.tx != note.origin
+        || candidate.identity().map_err(|_| WalletError::Artifact)? != row.tx
+        || candidate.body.outputs.get(index).map(|cm| cm.bytes()) != Some(note.commitment)
+        || row.output_positions.get(index) != Some(&note.position)
+        || association.accepted_height != row.height
+    {
+        return Err(WalletError::Note);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "pndr-note-import-candidate"))]
+mod nam_inclusion_tests {
+    use super::*;
+
+    #[test]
+    fn recovered_nam_note_requires_exact_output_position_origin_and_context() {
+        use cec_nam::{
+            note::{FieldBytes, Opening},
+            operation::{Body, Candidate, Context, Kind},
+        };
+        let context = Context {
+            bootstrap: [4; 32],
+            genesis: [5; 32],
+            proof: [6; 32],
+            policy: [7; 32],
+        };
+        let secret = FieldBytes::new([2; 32]).unwrap();
+        let opening = Opening::new(
+            [9; 32],
+            123,
+            FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap()),
+        )
+        .unwrap();
+        let cm = opening.commitment().unwrap();
+        // Framed source DATA only: the enclosing genuine replay supplies proof
+        // validity. This regression checks the private/native association join.
+        let candidate = Candidate {
+            body: Body {
+                context: context.clone(),
+                root: FieldBytes::new([1; 32]).unwrap(),
+                nullifiers: vec![FieldBytes::new([3; 32]).unwrap()],
+                outputs: vec![cm],
+                fee: 0,
+                kind: Kind::Transfer,
+            },
+            proof: vec![1],
+            signature: None,
+        };
+        let tx = candidate.identity().unwrap();
+        let note = NamNoteData {
+            origin: tx,
+            output_index: 0,
+            nullifier: opening.nullifier(secret.field()).unwrap().bytes(),
+            commitment: cm.bytes(),
+            opening: opening.encode().unwrap().to_vec(),
+            internal: false,
+            position: 42,
+        };
+        let association = crate::wallet_store::pndr_import::ImportAssociation {
+            network: [10; 32],
+            genesis: [11; 32],
+            profile: context.proof,
+            tid: tx,
+            output_index: 0,
+            commitment: note.commitment,
+            nullifier: note.nullifier,
+            position: 42,
+            accepted_height: 8,
+            accepted_state: [12; 32],
+        };
+        let mut row = cec_ledger::paged_state::PublicPaymentRow {
+            height: 8,
+            index: 0,
+            first_position: 42,
+            tx,
+            nullifiers: vec![[3; 32]],
+            output_positions: vec![42],
+            payment: candidate.encode().unwrap(),
+        };
+        validate_nam_note_inclusion(&note, &association, &row, &context).unwrap();
+        row.output_positions[0] = 43;
+        assert!(validate_nam_note_inclusion(&note, &association, &row, &context).is_err());
+        row.output_positions[0] = 42;
+        row.tx[0] ^= 1;
+        assert!(validate_nam_note_inclusion(&note, &association, &row, &context).is_err());
+        row.tx = tx;
+        let mut changed = context;
+        changed.policy[0] ^= 1;
+        assert!(validate_nam_note_inclusion(&note, &association, &row, &changed).is_err());
+        let mut changed = association;
+        changed.accepted_height += 1;
+        assert!(
+            validate_nam_note_inclusion(&note, &changed, &row, &candidate.body.context).is_err()
+        );
+    }
 }
 
 // The same audit reads only two existing authenticated replay types. Neither
@@ -1729,29 +1912,8 @@ impl GuardedJointRecovery {
             }
         }
         history_stage(50);
-        let mut cursor = None;
-        loop {
-            let page = self.store.engine.prefix(
-                CurrentIndexKey::new(b"note/")?.as_bytes(),
-                cursor.as_ref(),
-                32,
-                crate::indexed_store::MAX_PAGE_BYTES,
-            )?;
-            for (_, raw) in page.rows {
-                let note: NoteData = decode(&raw)?;
-                if let Some(position) = note.position {
-                    if replay.commitment(position).map_err(|_| WalletError::Note)?
-                        != note.commitment
-                    {
-                        return Err(WalletError::Note.into());
-                    }
-                }
-            }
-            cursor = page.next;
-            if cursor.is_none() {
-                break;
-            }
-        }
+        #[cfg(feature = "pndr-note-import-candidate")]
+        audit_joint_nam_notes(&mut self.store, &mut replay, genesis)?;
         history_stage(60);
         replay
             .check_current(self.store.joint_head()?)
@@ -2404,6 +2566,408 @@ pub(crate) fn diagnose_existing_joint_archive(
     drop(recovered);
     Ok(())
 }
+/// Pre-enrollment execution of the selected frozen archive validator. The
+/// caller supplies a fresh zero-owned-inventory source initialized by the normal
+/// NAM factory from genuine signed history, never a recovery donor wallet.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn frozen_nam_archive_preflight(
+    source: &mut WalletStore,
+    verifier: &Path,
+    root: &Path,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> Result<serde_json::Value> {
+    use std::{
+        io::{Read, Write},
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        process::{Command, Stdio},
+    };
+    fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| WalletError::Io)?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| WalletError::Io)
+    }
+    fn run(
+        verifier: &Path,
+        root: &Path,
+        request: &[u8],
+        cancel: &std::sync::atomic::AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<(bool, Vec<u8>, Vec<u8>)> {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root)
+            .map_err(|_| WalletError::Io)?;
+        write(&root.join("request"), request)?;
+        write(&root.join("stdout"), &[])?;
+        write(&root.join("stderr"), &[])?;
+        let mut child = Command::new(verifier)
+            .arg("--private-root")
+            .arg(root)
+            .stdin(Stdio::from(
+                File::open(root.join("request")).map_err(|_| WalletError::Io)?,
+            ))
+            .stdout(Stdio::from(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(root.join("stdout"))
+                    .map_err(|_| WalletError::Io)?,
+            ))
+            .stderr(Stdio::from(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(root.join("stderr"))
+                    .map_err(|_| WalletError::Io)?,
+            ))
+            .spawn()
+            .map_err(|_| WalletError::Io)?;
+        let status = loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                || std::time::Instant::now() >= deadline
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WalletError::History);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WalletError::Io);
+                }
+            }
+        };
+        Ok((
+            status.success(),
+            crate::secret_store::read_private(&root.join("stdout"), 32768)?,
+            crate::secret_store::read_private(&root.join("stderr"), 4096)?,
+        ))
+    }
+    fn u32(input: &mut std::io::Cursor<&[u8]>) -> Result<usize> {
+        let mut raw = [0; 4];
+        input
+            .read_exact(&mut raw)
+            .map_err(|_| WalletError::Artifact)?;
+        Ok(u32::from_le_bytes(raw) as usize)
+    }
+    fn skip(input: &mut std::io::Cursor<&[u8]>, length: usize) -> Result<()> {
+        let end = input
+            .position()
+            .checked_add(length as u64)
+            .ok_or(WalletError::Limit)?;
+        if end > input.get_ref().len() as u64 {
+            return Err(WalletError::Artifact);
+        }
+        input.set_position(end);
+        Ok(())
+    }
+    if !source.nam_notes(None, 1)?.is_empty() || source.metadata()?.operation_count != 0 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let before = selected_financial_data(source)?;
+    let original = joint_enrollment(source)?;
+    let archive_path = root.join("archive");
+    let descriptor = export_joint(source, &original, &archive_path)?.encode()?;
+    let archive = Zeroizing::new(crate::secret_store::read_private(
+        &archive_path,
+        crate::pndr_archive_verifier::ARCHIVE_CAP as usize,
+    )?);
+    let selection = pndr_native::capture_joint(&mut source.engine)?;
+    let head = source.joint_head()?;
+    let private = head.private_selection().map_err(|_| WalletError::History)?;
+    let public = head
+        .public_record_hash()
+        .map_err(|_| WalletError::History)?;
+    let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+    command.extend([0; 32]);
+    command.extend(private.manifest_cipher_sha);
+    command.extend(public);
+    command.push(3);
+    let mut binding = cec_core::pndr_publication::NativeBinding {
+        parent: [0; 32],
+        head: head.selection_hash().map_err(|_| WalletError::History)?,
+        private_manifest: private.manifest_cipher_sha,
+        public_record: public,
+        command: Sha256::digest(command).into(),
+        command_kind: 3,
+        archive_digest: Sha256::digest(&*archive).into(),
+        archive_length: archive.len() as u64,
+    };
+    let private = serde_json::to_vec(&private).map_err(|_| WalletError::Artifact)?;
+    let request = crate::pndr_archive_verifier::fixture_request(
+        &original.0,
+        &binding,
+        &selection.head,
+        &private,
+        &selection.identity,
+        &archive,
+    )?;
+    let (success, output, error) = run(
+        verifier,
+        &root.join("positive"),
+        &request,
+        &cancel,
+        deadline,
+    )?;
+    let mut expected = b"PNDR-NATIVE-ARCHIVE-VERIFIED-v1\n".to_vec();
+    expected.extend(original.0);
+    expected.extend(binding.encode());
+    expected.extend((descriptor.len() as u32).to_be_bytes());
+    expected.extend_from_slice(&descriptor);
+    if !success || output != expected || !error.is_empty() {
+        return Err(WalletError::Artifact);
+    }
+
+    // Preserve the complete framing and rebind the outer archive identity. A
+    // substituted exact source must fail inside the protected source closure.
+    let mut input = std::io::Cursor::new(archive.as_slice());
+    let tag = b"CEC-WALLET-JOINT-EXPORT-v3\n";
+    if !archive.starts_with(tag) {
+        return Err(WalletError::Artifact);
+    }
+    skip(&mut input, tag.len())?;
+    let length = u32(&mut input)?;
+    skip(&mut input, length)?;
+    if u32(&mut input)? != cec_abci::joint_head::ArchiveMetadataLayout::FRAMES {
+        return Err(WalletError::Artifact);
+    }
+    for _ in 0..cec_abci::joint_head::ArchiveMetadataLayout::FRAMES {
+        skip(&mut input, 32)?;
+        let length = u32(&mut input)?;
+        skip(&mut input, length)?;
+    }
+    let tag = b"CEC-PUBLIC-HISTORY-FRAMES-v1\n";
+    let mut actual = vec![0; tag.len()];
+    input
+        .read_exact(&mut actual)
+        .map_err(|_| WalletError::Artifact)?;
+    if actual != tag || u32(&mut input)? == 0 {
+        return Err(WalletError::Artifact);
+    }
+    let mut frame = [0; 49];
+    input
+        .read_exact(&mut frame)
+        .map_err(|_| WalletError::Artifact)?;
+    let object =
+        cec_abci::recovery_history::Object::decode(&frame).map_err(|_| WalletError::Artifact)?;
+    if object.kind != cec_abci::recovery_history::Kind::Block {
+        return Err(WalletError::Artifact);
+    }
+    let at = usize::try_from(input.position()).map_err(|_| WalletError::Limit)?;
+    let end = at
+        .checked_add(usize::try_from(object.length).map_err(|_| WalletError::Limit)?)
+        .ok_or(WalletError::Limit)?;
+    let body = archive.get(at..end).ok_or(WalletError::Artifact)?;
+    let _: serde_json::Value = serde_json::from_slice(body).map_err(|_| WalletError::Artifact)?;
+    let mut altered = Zeroizing::new(archive.to_vec());
+    if let Some(position) = body.iter().position(|byte| *byte == b' ' || *byte == b'\n') {
+        altered[at + position] = if body[position] == b' ' { b'\n' } else { b' ' };
+    } else {
+        // Compact input has no interchangeable whitespace; change one key
+        // character while retaining valid JSON, complete framing and lengths.
+        let position = body
+            .iter()
+            .position(u8::is_ascii_alphabetic)
+            .ok_or(WalletError::Artifact)?;
+        altered[at + position] = if body[position] == b'a' { b'b' } else { b'a' };
+    }
+    let _: serde_json::Value =
+        serde_json::from_slice(&altered[at..end]).map_err(|_| WalletError::Artifact)?;
+    binding.archive_digest = Sha256::digest(&*altered).into();
+    let request = crate::pndr_archive_verifier::fixture_request(
+        &original.0,
+        &binding,
+        &selection.head,
+        &private,
+        &selection.identity,
+        &altered,
+    )?;
+    let (success, output, error) = run(
+        verifier,
+        &root.join("wrong-exact-source"),
+        &request,
+        &cancel,
+        deadline,
+    )?;
+    if success || !output.is_empty() || error != b"PNDR_NATIVE_ARCHIVE_VERIFY_ARCHIVE\n" {
+        return Err(WalletError::Artifact);
+    }
+    if selected_financial_data(source)? != before {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(
+        serde_json::json!({"scope":"frozen-native-archive-pre-enrollment", "status":"PASS",
+        "actual_frozen_worker_accepted_current_nam_archive":true,
+        "fully_framed_substituted_public_source_refused":true,
+        "refusal":"PNDR_NATIVE_ARCHIVE_VERIFY_ARCHIVE", "source_unchanged":true,
+        "provider_enrollment":false, "monetary_proofs":0, "writer_activated_from_copy":false}),
+    )
+}
+
+/// Actual pending native owner DATA roundtrip for the maintained S09 adapter.
+/// The copy is audited against its own protected exact public sources and is
+/// deliberately never granted publication authority or a successor writer.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn audit_pending_nam_archive(
+    source: &mut WalletStore,
+    original: &Original,
+    native_command: &Id,
+    local_command: &[u8; 16],
+    root: &Path,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    native_helper: &Path,
+    engine_genesis: &Path,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> Result<serde_json::Value> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let operation = source
+        .pndr_workflow_operation(local_command)?
+        .ok_or(WalletError::Artifact)?;
+    if operation.native_command != *native_command
+        || !source.pndr_workflow_proof_dispatched(native_command)?
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let outbox = source
+        .pndr_outbox(native_command)?
+        .ok_or(WalletError::Artifact)?;
+    let request = source
+        .pndr_send_request(native_command)?
+        .ok_or(WalletError::Artifact)?;
+    let frames = source
+        .pndr_frames(native_command)?
+        .ok_or(WalletError::Artifact)?;
+    if frames.len() != outbox.outputs.len() || request.command != *native_command {
+        return Err(WalletError::Artifact);
+    }
+    let before = selected_financial_data(source)?;
+    let retained = source.pndr_send_local_state(native_command)?;
+    let archive = root.join("archive");
+    let descriptor = export_joint(source, original, &archive)?.encode()?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("descriptor"))
+        .map_err(|_| WalletError::Io)?;
+    file.write_all(&descriptor)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| WalletError::Io)?;
+    let mut guarded = import_joint(original, &descriptor, &archive, &root.join("guarded"), None)?;
+    if selected_financial_data(&mut guarded.store)? != before
+        || guarded.store.pndr_send_local_state(native_command)? != retained
+        || !guarded
+            .store
+            .pndr_workflow_proof_dispatched(native_command)?
+        || guarded
+            .store
+            .pndr_workflow_operation(local_command)?
+            .is_none_or(|row| row.native_command != *native_command)
+        || !matches!(
+            guarded.store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        )
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    // The ordinary source cache is intentionally not an input. verify_history
+    // reconstructs the protected raw-source closure imported in this archive.
+    let mut verified = guarded.verify_history(
+        genesis,
+        &root.join("public"),
+        native_helper,
+        engine_genesis,
+        &root.join("no-external-history"),
+        cancel,
+        deadline,
+    )?;
+    let height = verified.height();
+    let data = verified.guarded_data()?;
+    if selected_financial_data(data)? != before
+        || data.pndr_send_local_state(native_command)? != retained
+        || !matches!(
+            data.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        )
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    if selected_financial_data(source)? != before {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(serde_json::json!({
+        "scope":"actual-pending-native-guarded-archive", "status":"PASS", "height":height,
+        "exact_all_private_rows":true, "exact_command_approval_candidate_proof_frames_locks_counters":true,
+        "retained_workflow_proof_dispatch":true, "exact_archive_public_source_replay":true,
+        "guarded_writer_refused":true, "ordinary_source_unchanged":true,
+        "archive_sha256":hex::encode(pndr_native::archive_digest(&archive)?.0),
+        "private_rows_sha256":hex::encode(before.rows),
+        "metadata_sha256":hex::encode(before.metadata),
+    }))
+}
+
+/// Reopen the same stale-private archive after its exact candidate settles.
+/// Authenticated later spends do not supply writer authority to this copy.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn audit_settled_pending_nam_archive(
+    original: &Original,
+    native_command: &Id,
+    root: &Path,
+    current: &mut cec_abci::incremental::VerifiedIncremental,
+) -> Result<serde_json::Value> {
+    let descriptor = crate::secret_store::read_private(&root.join("descriptor"), DESCRIPTOR_CAP)?;
+    let mut guarded = reopen_guarded_joint(
+        original,
+        &descriptor,
+        &root.join("archive"),
+        &root.join("guarded"),
+    )?;
+    let outbox = guarded
+        .store
+        .pndr_outbox(native_command)?
+        .ok_or(WalletError::Artifact)?;
+    let intent = guarded.store.intent_data(native_command)?;
+    if current
+        .applied(&outbox.tx)
+        .map_err(|_| WalletError::History)?
+        .is_none()
+        || intent.inputs.is_empty()
+    {
+        return Err(WalletError::History);
+    }
+    for nf in &intent.inputs {
+        if current.spend(nf).map_err(|_| WalletError::History)? != Some(outbox.tx)
+            || guarded
+                .store
+                .lock_data(nf)?
+                .is_none_or(|lock| lock.original != outbox.tx || lock.current_child.is_some())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
+    if !matches!(
+        guarded.store.check_native_writable(),
+        Err(WalletError::PersistenceUncertain)
+    ) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(
+        serde_json::json!({"scope":"same-stale-private-archive-after-native-spend", "status":"PASS",
+        "height":current.height(), "all_original_inputs_authentically_spent_by_exact_candidate":true,
+        "original_private_locks_retained":true, "guarded_writer_refused":true,
+        "no_credit_or_writer_created":true}),
+    )
+}
+
 /// S13's fresh guarded import binds the authenticated movement's exact native
 /// effect before native reconstruction. Neither the selected service arrangement
 /// nor this successful import supplies genuine public-history completion or a

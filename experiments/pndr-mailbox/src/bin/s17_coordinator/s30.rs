@@ -8,11 +8,20 @@ use pndr_mailbox::{migration as m, migration::wire as aw, migration_client as mc
 
 const PLAN: &[u8] = b"PNDRS30PLAN\x01";
 const BOOT: &[u8] = b"PNDRS30BOOT\x01";
+const NAM_BOOT: &[u8] = b"PNDRS30BOOT\x02";
+const NAM_NAMES: [&str; 4] = ["q/s", "q/r", "p/r", "p/s"];
+fn nam_migratable(name: &str) -> bool {
+    matches!(name, "q/s" | "q/r")
+}
+fn nam_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(l::PRIVATE_NAM_S09).as_os_str()
+}
 const NAMES: [&str; 5] = ["q/s", "p/r", "q/r", "r/s", "p/s"];
 const BOOT_LIMIT: usize = 256 * 1024;
 pub(super) fn is_root(path: &Path) -> bool {
     [
         l::PRIVATE_S30,
+        l::PRIVATE_NAM_S09,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
     ]
@@ -30,6 +39,8 @@ struct Namespace {
     configs: [Vec<u8>; 4],
 }
 struct Bootstrap {
+    nam: bool,
+    route_keys: Option<[p::Id; 2]>,
     primary: usize,
     home: Zeroizing<Vec<u8>>,
     namespaces: Vec<Namespace>,
@@ -71,12 +82,17 @@ fn pair_for_slot(e: &aw::Enrollment, slot: usize) -> w::Pair {
     }
 }
 fn encode_bootstrap(boot: &Bootstrap) -> Result<Zeroizing<Vec<u8>>> {
-    let mut out = Zeroizing::new(BOOT.to_vec());
+    let mut out = Zeroizing::new(if boot.nam { NAM_BOOT } else { BOOT }.to_vec());
     l::blob(
         &mut out,
         &wire(boot.namespaces[boot.primary].enrollment.encode())?,
     )?;
     l::blob(&mut out, &boot.home)?;
+    if boot.nam {
+        for key in boot.route_keys.ok_or(Error::Denied)? {
+            out.extend(key);
+        }
+    }
     out.push(boot.namespaces.len() as u8);
     for ns in &boot.namespaces {
         l::blob(&mut out, ns.name.as_bytes())?;
@@ -86,7 +102,8 @@ fn encode_bootstrap(boot: &Bootstrap) -> Result<Zeroizing<Vec<u8>>> {
             out.extend(ns.domains[slot]);
             let mut scope = Zeroizing::new(Vec::new());
             let mut service = service_copy(&ns.services[slot]);
-            if ns.name == "p/s"
+            if (boot.nam && !nam_migratable(&ns.name))
+                || ns.name == "p/s"
                 || (matches!(ns.name.as_str(), "q/s" | "r/s")
                     && ns.enrollment != boot.namespaces[boot.primary].enrollment)
             {
@@ -94,7 +111,13 @@ fn encode_bootstrap(boot: &Bootstrap) -> Result<Zeroizing<Vec<u8>>> {
             }
             s19::save_sender(&mut scope, &service)?;
             l::blob(&mut out, &scope)?;
-            l::blob(&mut out, &ns.credentials[slot].encode()?)?;
+            if boot.nam && !nam_migratable(&ns.name) {
+                // Retained dependencies grant discovery only: Bob cannot migrate
+                // Alice's archive or acquire her financial writer.
+                l::blob(&mut out, ns.credentials[slot].discovery.bytes())?;
+            } else {
+                l::blob(&mut out, &ns.credentials[slot].encode()?)?;
+            }
             if ns.enrollment == boot.namespaces[boot.primary].enrollment {
                 l::blob(&mut out, &ns.configs[slot])?;
             } else if ns.configs[slot].starts_with(b"PNDRS30BF1") {
@@ -122,12 +145,20 @@ fn parse_bootstrap_historical(raw: &[u8]) -> Result<Bootstrap> {
 }
 fn parse_bootstrap_at(raw: &[u8], now: Option<u64>) -> Result<Bootstrap> {
     let mut r = l::Cursor::new(raw);
-    r.tag(BOOT)?;
+    let nam = raw.starts_with(NAM_BOOT);
+    r.tag(if nam { NAM_BOOT } else { BOOT })?;
     let primary = wire(aw::Enrollment::parse(r.blob(4096)?))?;
     let home = Zeroizing::new(r.blob(16384)?.to_vec());
-    l::need(r.byte()? == NAMES.len() as u8)?;
+    let route_keys = if nam {
+        Some([r.array()?, r.array()?])
+    } else {
+        None
+    };
+    l::need(route_keys.is_none_or(|keys| keys.iter().all(|key| *key != [0; 32])))?;
+    let names: &[&str] = if nam { &NAM_NAMES } else { &NAMES };
+    l::need(r.byte()? == names.len() as u8)?;
     let mut namespaces = Vec::new();
-    for name in NAMES {
+    for &name in names {
         l::need(r.blob(16)? == name.as_bytes())?;
         let enrollment = wire(aw::Enrollment::parse(r.blob(4096)?))?;
         l::need(
@@ -155,7 +186,10 @@ fn parse_bootstrap_at(raw: &[u8], now: Option<u64>) -> Result<Bootstrap> {
                 &pair_for_slot(&enrollment, slot),
                 0,
                 &Metrics::default(),
-                if name == "p/s" || (matches!(name, "q/s" | "r/s") && enrollment != primary) {
+                if (nam && !nam_migratable(name))
+                    || name == "p/s"
+                    || (matches!(name, "q/s" | "r/s") && enrollment != primary)
+                {
                     j::READ
                 } else {
                     j::RECOVERY
@@ -167,7 +201,23 @@ fn parse_bootstrap_at(raw: &[u8], now: Option<u64>) -> Result<Bootstrap> {
                     && service.enrollment.identity(&Metrics::default())
                         == enrollment.domains[slot].enrollment,
             )?;
-            let credential = m::MigrationCredentials::parse(r.blob(2048)?, service.catalog.pin())?;
+            let credential = if nam && !nam_migratable(name) {
+                let discovery = m::Capability13::parse(r.blob(2048)?, service.catalog.pin())?;
+                l::need(
+                    discovery.right() == m::DISCOVERY
+                        && discovery.enrollment() == wire(enrollment.identity())?
+                        && discovery.namespace() == enrollment.namespaces[slot],
+                )?;
+                m::MigrationCredentials {
+                    enrollment: wire(enrollment.identity())?,
+                    slot: slot as u8,
+                    namespace: enrollment.namespaces[slot],
+                    maintenance: discovery.clone(),
+                    discovery,
+                }
+            } else {
+                m::MigrationCredentials::parse(r.blob(2048)?, service.catalog.pin())?
+            };
             l::need(
                 credential.slot as usize == slot
                     && credential.enrollment == wire(enrollment.identity())?
@@ -197,8 +247,35 @@ fn parse_bootstrap_at(raw: &[u8], now: Option<u64>) -> Result<Bootstrap> {
         .iter()
         .position(|ns| ns.enrollment == primary)
         .ok_or(Error::Denied)?;
-    l::need(matches!(primary, 0 | 3))?;
+    l::need(if nam {
+        primary == 0
+    } else {
+        matches!(primary, 0 | 3)
+    })?;
+    if nam {
+        l::need(
+            namespaces[0].enrollment.original == namespaces[1].enrollment.original
+                && namespaces[2].enrollment.original == namespaces[3].enrollment.original
+                && namespaces[0].enrollment.original != namespaces[2].enrollment.original,
+        )?;
+        let mut kit = l::Cursor::new(&home);
+        kit.tag(b"PNDRS19SK\x01")?;
+        for index in [0, 2] {
+            let pair = checked(w::Pair::parse_for_capacity(
+                kit.blob(4096)?,
+                w::Capacity::S28LocalV1,
+            ))?;
+            l::need(
+                pair == wire(
+                    wire(aw::Arrangement::genesis(&namespaces[index].enrollment))?
+                        .pair(&namespaces[index].enrollment),
+                )?,
+            )?;
+        }
+    }
     Ok(Bootstrap {
+        nam,
+        route_keys,
         primary,
         home,
         namespaces,
@@ -335,7 +412,15 @@ fn enroll_at(root_path: &Path, clock: &Path, stage: &mut EnrollmentStage) -> Res
     root(root_path)?;
     l::need(clock == root_path.join("clock"))?;
     let home = l::read(&root_path.join("q/original-recovery-kit"), 16384)?;
-    let onward = l::read(&root_path.join("r/original-recovery-kit"), 16384)?;
+    let nam = nam_root(root_path);
+    let onward = l::read(
+        &root_path.join(if nam {
+            "p/original-recovery-kit"
+        } else {
+            "r/original-recovery-kit"
+        }),
+        16384,
+    )?;
     let parse_pair = |raw: &[u8]| -> Result<w::Pair> {
         let mut r = l::Cursor::new(raw);
         r.tag(b"PNDRS19SK\x01")?;
@@ -361,7 +446,8 @@ fn enroll_at(root_path: &Path, clock: &Path, stage: &mut EnrollmentStage) -> Res
         l::need(first.statement.kind == w::PUBLISH)?;
         first.statement.native.clone()
     };
-    let r_original = l::reopen_s28_domain(&root_path.join("r/sa"), clock)?;
+    let r_original =
+        l::reopen_s28_domain(&root_path.join(if nam { "p/sa" } else { "r/sa" }), clock)?;
     let r_native = {
         let store = Store::open_with_clock(
             &r_original.root,
@@ -411,10 +497,17 @@ fn enroll_at(root_path: &Path, clock: &Path, stage: &mut EnrollmentStage) -> Res
         *s26::retained_random(&root_path.join("domain-d"))?,
     ];
     let mut namespaces = Vec::new();
-    for (index, name) in NAMES.into_iter().enumerate() {
+    let names: &[&str] = if nam { &NAM_NAMES } else { &NAMES };
+    for (index, &name) in names.iter().enumerate() {
         stage.scope = index;
         stage.phase = "PROVISION_NAMESPACE";
-        let old_pair = if index < 2 {
+        let old_pair = if nam {
+            if nam_migratable(name) {
+                &q_pair
+            } else {
+                &p_pair
+            }
+        } else if index < 2 {
             &q_pair
         } else if index < 4 {
             &r_pair
@@ -435,9 +528,9 @@ fn enroll_at(root_path: &Path, clock: &Path, stage: &mut EnrollmentStage) -> Res
                     old_pair.original[..32]
                         .try_into()
                         .map_err(|_| Error::Invalid)?,
-                    if index < 2 {
+                    if nam_migratable(name) || (!nam && index < 2) {
                         q_original.enrollment.lane.writer_session
-                    } else if index < 4 {
+                    } else if !nam && index < 4 {
                         r_original.enrollment.lane.writer_session
                     } else {
                         p_original.enrollment.lane.writer_session
@@ -463,9 +556,9 @@ fn enroll_at(root_path: &Path, clock: &Path, stage: &mut EnrollmentStage) -> Res
             namespaces: std::array::from_fn(|slot| *originals[slot].catalog.namespace()),
             initial_slots: [0, 1],
             retention_until: until,
-            initial_native: if index < 2 {
+            initial_native: if nam_migratable(name) || (!nam && index < 2) {
                 q_native.clone()
-            } else if index < 4 {
+            } else if !nam && index < 4 {
                 r_native.clone()
             } else {
                 p_native.clone()
@@ -634,6 +727,12 @@ fn enroll_at(root_path: &Path, clock: &Path, stage: &mut EnrollmentStage) -> Res
         });
     }
     let mut bootstrap = Bootstrap {
+        nam,
+        route_keys: if nam {
+            Some(current_local::nam_replacement_key_digests(root_path)?)
+        } else {
+            None
+        },
         primary: 0,
         home,
         namespaces,
@@ -644,6 +743,9 @@ fn enroll_at(root_path: &Path, clock: &Path, stage: &mut EnrollmentStage) -> Res
     let raw = encode_bootstrap(&bootstrap)?;
     parse_bootstrap(&raw, time)?;
     stable_bootstrap(&root_path.join("q/original-replacement-bootstrap"), &raw)?;
+    if nam {
+        return Ok(());
+    }
     bootstrap.primary = 3;
     bootstrap.home = onward;
     let raw = encode_bootstrap(&bootstrap)?;
@@ -710,6 +812,9 @@ pub(super) fn install_original_admission(driver: &mut Driver) -> Result<()> {
         return Ok(());
     }
     let boot = parse_bootstrap(&l::read(&path, BOOT_LIMIT)?, driver.sender.now()?)?;
+    if boot.nam && driver.sender.work == run.join("r/send") {
+        return Ok(());
+    }
     let scope = |pair: &w::Pair, namespaces: [p::Id; 2]| -> Result<&Namespace> {
         let mut selected = None;
         for ns in &boot.namespaces {
@@ -1470,7 +1575,7 @@ fn enrollment_bytes(
 }
 fn home_enrollment_bytes(boot: &Bootstrap) -> Result<Vec<u8>> {
     let sender = &boot.namespaces[boot.primary];
-    let recipient = &boot.namespaces[if boot.primary == 0 { 1 } else { 2 }];
+    let recipient = &boot.namespaces[if boot.primary == 0 && !boot.nam { 1 } else { 2 }];
     let mut raw = b"PNDRS17EN\x01".to_vec();
     for ns in [sender, recipient] {
         let pair = wire(wire(aw::Arrangement::genesis(&ns.enrollment))?.pair(&ns.enrollment))?;
@@ -1531,6 +1636,33 @@ fn workflow_key_receipt<'a>(
     l::need(matches.next().is_none())?;
     Ok(receipt)
 }
+pub(super) fn catalog_domain(driver: &Driver, catalog: &c::Enrollment) -> Option<p::Id> {
+    let context = driver.replacement.as_ref()?;
+    if !context.bootstrap.nam {
+        return None;
+    }
+    context.bootstrap.namespaces.iter().find_map(|ns| {
+        ns.services.iter().enumerate().find_map(|(slot, service)| {
+            same_catalog_scope_for_domain(&service.catalog, catalog).then_some(ns.domains[slot])
+        })
+    })
+}
+fn same_catalog_scope_for_domain(a: &c::Enrollment, b: &c::Enrollment) -> bool {
+    a.namespace() == b.namespace()
+        && a.pin().service() == b.pin().service()
+        && a.pin().public_key() == b.pin().public_key()
+}
+pub(super) fn is_nam_replacement(driver: &Driver) -> bool {
+    driver
+        .replacement
+        .as_ref()
+        .is_some_and(|context| context.bootstrap.nam)
+        && driver.sender.work == Path::new(l::PRIVATE_NAM_S09).join("recovery/q/send")
+}
+pub(super) fn replacement_route_keys(driver: &Driver) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (receive, change, _) = workflow_keys(driver, None)?;
+    Ok((receive, change))
+}
 pub(super) fn workflow_keys(
     driver: &Driver,
     completed_key: Option<&p::Id>,
@@ -1541,8 +1673,19 @@ pub(super) fn workflow_keys(
     let receive_prefix = catalog(&receive_ns.services[receive_slots[0]])?;
     // Delivery keys remain opaque ciphertext. A fresh recipient has exactly
     // one authenticated object; a completed triplet supplies its exact digest.
-    let receipt = workflow_key_receipt(receive_prefix.objects(), completed_key)?;
-    let receive = fetch(&receive_ns.services[receive_slots[0]], receipt)?;
+    let enrolled_key = context.bootstrap.route_keys.map(|keys| keys[0]);
+    if let (Some(expected), Some(actual)) = (enrolled_key.as_ref(), completed_key) {
+        l::need(expected == actual)?;
+    }
+    let receipt = workflow_key_receipt(
+        receive_prefix.objects(),
+        enrolled_key.as_ref().or(completed_key),
+    )?;
+    let receive = if is_nam_replacement(driver) && driver.active_route == Some([0; 32]) {
+        Vec::new()
+    } else {
+        fetch(&receive_ns.services[receive_slots[0]], receipt)?
+    };
     let change = l::read(
         &driver
             .sender
@@ -1553,17 +1696,20 @@ pub(super) fn workflow_keys(
         65536,
     )?
     .to_vec();
+    if let Some(keys) = context.bootstrap.route_keys {
+        l::need(p::hash(&change, &driver.sender.m) == keys[1])?;
+    }
     let origin = funding_policy(driver, false, 0)?.origin()?;
     Ok((receive, change, origin))
 }
 pub(super) fn checked_stages(
     driver: &Driver,
     sender: &c::VerifiedCatalogPrefix,
-    recipient: &c::VerifiedCatalogPrefix,
+    recipient: Option<&c::VerifiedCatalogPrefix>,
     until: u64,
 ) -> Result<()> {
     let now = driver.sender.now()?;
-    for prefix in [sender, recipient] {
+    for prefix in std::iter::once(sender).chain(recipient) {
         for receipt in prefix.objects() {
             let association = a::Association::from_receipt(receipt);
             l::need(prefix.retained_sets().iter().any(|set| {
@@ -1576,15 +1722,24 @@ pub(super) fn checked_stages(
     Ok(())
 }
 fn selected_response(context: &Context) -> Result<Vec<u8>> {
-    let mut out = b"PNDRS30DISC\x01".to_vec();
+    let mut out = if context.bootstrap.nam {
+        b"PNDRS30DISC\x02"
+    } else {
+        b"PNDRS30DISC\x01"
+    }
+    .to_vec();
     l::blob(
         &mut out,
         &wire(context.proofs[context.bootstrap.primary].encode())?,
     )?;
     l::blob(&mut out, &context.selected_enrollment)?;
-    out.push((NAMES.len() - 1) as u8);
-    for index in (0..NAMES.len()).filter(|i| *i != context.bootstrap.primary) {
-        l::blob(&mut out, NAMES[index].as_bytes())?;
+    out.push((context.bootstrap.namespaces.len() - 1) as u8);
+    for index in (0..context.bootstrap.namespaces.len()).filter(|i| *i != context.bootstrap.primary)
+    {
+        l::blob(
+            &mut out,
+            context.bootstrap.namespaces[index].name.as_bytes(),
+        )?;
         l::blob(&mut out, &wire(context.proofs[index].encode())?)?;
     }
     Ok(out)
@@ -1705,6 +1860,59 @@ fn native_material(
     time: u64,
 ) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
     let verified = anchor(ns, proof, time)?;
+    if verified.arrangement_generation() == 0 {
+        let history = s13::proof_history(&ns.enrollment, proof)?;
+        let pair = verified.pair();
+        let catalogs = [catalog(&ns.services[0])?, catalog(&ns.services[1])?];
+        let mut maps: ObjectMaps = std::array::from_fn(|_| std::collections::BTreeMap::new());
+        let mut statements = Vec::new();
+        for source in &history {
+            l::need(source.pair == *pair)?;
+            let committed = certificate(pair, &source.transaction)?;
+            statements.push((
+                committed.records()[4].fields().revision,
+                committed.statement().clone(),
+            ));
+            for domain in 0..2 {
+                for association in &source.transaction.statement.closure[domain].members {
+                    if maps[domain].contains_key(association) {
+                        continue;
+                    }
+                    let receipt = catalogs[domain]
+                        .objects()
+                        .iter()
+                        .find(|receipt| {
+                            encode_association(&a::Association::from_receipt(receipt))
+                                == *association
+                        })
+                        .ok_or(Error::MissingObject)?;
+                    let bytes = fetch(&ns.services[domain], receipt)?;
+                    verify_historical_member_bytes(association, &bytes)?;
+                    maps[domain].insert(*association, bytes);
+                }
+            }
+        }
+        let current = history
+            .iter()
+            .rev()
+            .find(|source| {
+                source.native_committed
+                    && source.transaction.statement.native == *verified.native_binding()
+            })
+            .ok_or(Error::MissingObject)?;
+        return s26::native_inventory(
+            &ns.services[0]
+                .endpoint
+                .parent()
+                .and_then(Path::parent)
+                .ok_or(Error::Denied)?
+                .join("send"),
+            pair,
+            &current.transaction.statement,
+            &statements,
+            &maps,
+        );
+    }
     if verified.arrangement_generation() == 1 {
         return old_discovery(ns, proof, time).map(|(_, copies, serial)| (copies, serial));
     }
@@ -1950,6 +2158,76 @@ fn old_discovery(
     }
     Ok((out, copies, serial))
 }
+fn selected_discovery(driver: &Driver) -> Result<Vec<u8>> {
+    l::need(is_nam_replacement(driver))?;
+    let context = driver.replacement.as_ref().ok_or(Error::Denied)?;
+    let ns = &context.bootstrap.namespaces[context.bootstrap.primary];
+    let slots = selected_slots(
+        ns,
+        &context.proofs[context.bootstrap.primary],
+        driver.sender.now()?,
+    )?;
+    let mut stage = EnrollmentStage {
+        phase: "SELECTED_HISTORY",
+        scope: 0,
+        slot: 4,
+    };
+    let proof = discovered_at(
+        ns,
+        Some(if slots.contains(&0) { 1 } else { 0 }),
+        driver.sender.now()?,
+        &mut stage,
+    )?;
+    l::need(selected_pair(ns, &proof, driver.sender.now()?)? == driver.sender.pair)?;
+    let current = driver.sender.current()?;
+    certificate(&driver.sender.pair, &current)?;
+    let history = s13::proof_history(&ns.enrollment, &proof)?;
+    let transactions = history
+        .into_iter()
+        .filter(|source| source.pair == driver.sender.pair)
+        .map(|source| source.transaction)
+        .collect::<Vec<_>>();
+    l::need(transactions.last().ok_or(Error::MissingObject)?.encode()? == current.encode()?)?;
+    let mut maps: ObjectMaps = std::array::from_fn(|_| std::collections::BTreeMap::new());
+    for domain in 0..2 {
+        let prefix = driver.sender.catalog(domain)?;
+        for transaction in &transactions {
+            certificate(&driver.sender.pair, transaction)?;
+            for member in &transaction.statement.closure[domain].members {
+                if maps[domain].contains_key(member) {
+                    continue;
+                }
+                let receipt = prefix
+                    .objects()
+                    .iter()
+                    .find(|receipt| {
+                        encode_association(&a::Association::from_receipt(receipt)) == *member
+                    })
+                    .ok_or(Error::MissingObject)?;
+                let bytes = fetch(&driver.sender.services[domain], receipt)?;
+                verify_historical_member_bytes(member, &bytes)?;
+                maps[domain].insert(*member, bytes);
+            }
+        }
+    }
+    let mut out = s19::discovery_response_prefix(
+        driver.sender.pair.capacity,
+        &current.encode()?,
+        transactions.len(),
+    )?;
+    for transaction in transactions {
+        l::blob(&mut out, &transaction.encode()?)?;
+    }
+    for map in maps {
+        out.extend((map.len() as u16).to_be_bytes());
+        for (member, bytes) in map {
+            out.extend(member);
+            l::blob(&mut out, &bytes)?;
+        }
+    }
+    Ok(out)
+}
+
 fn delivery_service(service: &Service) -> Result<delivery::DeliveryService> {
     let put = service.puts.first().ok_or(Error::Denied)?.clone();
     let stage = service
@@ -2178,6 +2456,10 @@ fn retain_writer_context(driver: &Driver, committed: &w::Committed) -> Result<()
 }
 pub(super) fn handle(driver: &mut Driver, op: u8, body: &[u8]) -> Result<Vec<u8>> {
     match op {
+        44 if is_nam_replacement(driver) => {
+            l::need(body.is_empty())?;
+            selected_discovery(driver)
+        }
         36 => {
             let mut r = l::Cursor::new(body);
             let original = r.path()?;
@@ -2403,16 +2685,24 @@ pub(super) fn retain_live_associations(driver: &Driver) -> Result<()> {
             .is_empty(),
     )?;
     for ns in &boot.namespaces {
+        // Alice keeps both original copies and her own live credentials.
+        // Bob's original bootstrap deliberately grants no maintenance right
+        // over those healthy namespaces; only Bob's lost-copy scopes need
+        // cross-copy aliases for replacement.
+        if boot.nam && !nam_migratable(&ns.name) {
+            continue;
+        }
         let relevant = driver
             .sender
             .services
             .iter()
             .any(|s| s.enrollment.namespace == ns.enrollment.namespaces[0])
-            || driver
-                .recipient
-                .services
-                .iter()
-                .any(|s| *s.catalog.namespace() == ns.enrollment.namespaces[0]);
+            || (driver.active_route != Some([0; 32])
+                && driver
+                    .recipient
+                    .services
+                    .iter()
+                    .any(|s| *s.catalog.namespace() == ns.enrollment.namespaces[0]));
         if !relevant {
             continue;
         }
@@ -2557,12 +2847,13 @@ impl Drop for Providers {
 }
 fn serve_providers(root_path: &Path, clock: &Path, bootstrap: &Path, absent: u8) -> Result<()> {
     root(root_path)?;
-    l::need(absent < 2)?;
+    l::need(absent < 2 || (nam_root(root_path) && absent == 2))?;
     let boot = parse_bootstrap_historical(&l::read(bootstrap, BOOT_LIMIT)?)?;
+    l::need(boot.nam == nam_root(root_path))?;
     let mut nodes = Vec::new();
     for ns in &boot.namespaces {
         for slot in 0..4 {
-            if slot == absent as usize {
+            if absent < 2 && slot == absent as usize && (!boot.nam || nam_migratable(&ns.name)) {
                 continue;
             }
             let path = ns.services[slot].endpoint.parent().ok_or(Error::Denied)?;
@@ -2639,7 +2930,11 @@ fn recover_at(
     s26::directory(&root_path.join("recovery"))?;
     l::need(
         work == root_path.join(if reuse_providers {
-            "recovery/r"
+            if nam_root(&root_path) {
+                "recovery/q"
+            } else {
+                "recovery/r"
+            }
         } else {
             "recovery/q"
         }),
@@ -2659,10 +2954,11 @@ fn recover_at(
         parse_bootstrap(&bootstrap_bytes, now(&clock)?)?
     };
     l::need(
-        boot.primary == if reuse_providers { 3 } else { 0 }
+        boot.primary == if reuse_providers && !boot.nam { 3 } else { 0 }
             && l::read(&original, 160)?.as_slice()
                 == boot.namespaces[boot.primary].enrollment.original,
     )?;
+    l::need(boot.nam == nam_root(&root_path))?;
     stage.phase = "START_PROVIDERS";
     let mut providers = if reuse_providers {
         None
@@ -2685,7 +2981,10 @@ fn recover_at(
             ns.services
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != if second { 0 } else { 1 - survivor as usize })
+                .filter(|(i, _)| {
+                    (boot.nam && !nam_migratable(&ns.name))
+                        || *i != if second { 0 } else { 1 - survivor as usize }
+                })
                 .all(|(_, s)| UnixStream::connect(&s.endpoint).is_ok())
         }) {
             break;
@@ -2725,7 +3024,13 @@ fn recover_at(
             )?;
             proofs.push(selected);
         } else {
-            proofs.push(migrate(ns, survivor, &work, now(&clock)?, stage)?);
+            proofs.push(if boot.nam && !nam_migratable(&ns.name) {
+                let proof = discovered_at(ns, None, now(&clock)?, stage)?;
+                l::need(anchor(ns, &proof, now(&clock)?)?.arrangement_generation() == 0)?;
+                proof
+            } else {
+                migrate(ns, survivor, &work, now(&clock)?, stage)?
+            });
         }
     }
     stage.scope = NAMES.len();
@@ -2836,11 +3141,31 @@ fn recover_at(
     driver.publication_serial = serial;
     stage.phase = "UPLOAD_INVENTORY";
     upload_inventory(&mut driver)?;
+    if boot.nam {
+        let own = &boot.namespaces[1];
+        let slots = selected_slots(own, &proofs[1], time)?;
+        let pair = selected_pair(own, &proofs[1], time)?;
+        s26::directory(&state_work.join("own-recv"))?;
+        let delivery = RecipientDelivery::from_recovery(
+            pair,
+            [
+                delivery_service(&own.services[slots[0]])?,
+                delivery_service(&own.services[slots[1]])?,
+            ],
+            state_work.join("own-recv"),
+            clock.clone(),
+            true,
+        )?;
+        driver.own_receive = Some(delivery);
+    }
     driver.replacement = Some(Context {
         bootstrap: boot,
         proofs,
         selected_enrollment,
     });
+    if is_nam_replacement(&driver) {
+        multi_routes::initialize_replacement(&mut driver)?;
+    }
     stage.phase = "REOPEN_FENCE";
     let committed_path = driver.sender.work.join("fence/committed");
     if committed_path.exists() {
@@ -2941,13 +3266,18 @@ fn discovery_worker(r: &mut l::Cursor<'_>) -> Result<()> {
     };
     let selected = coordinator(&endpoint, 42)?;
     let mut r = l::Cursor::new(&selected);
-    r.tag(b"PNDRS30DISC\x01")?;
-    let mut proofs: Vec<Option<aw::AnchorProof>> = (0..NAMES.len()).map(|_| None).collect();
+    r.tag(if boot.nam {
+        b"PNDRS30DISC\x02"
+    } else {
+        b"PNDRS30DISC\x01"
+    })?;
+    let mut proofs: Vec<Option<aw::AnchorProof>> =
+        (0..boot.namespaces.len()).map(|_| None).collect();
     proofs[boot.primary] = Some(wire(aw::AnchorProof::parse(r.blob(aw::MAX_PROOF_BYTES)?))?);
     let enrollment = r.blob(16384)?.to_vec();
-    l::need(r.byte()? as usize == NAMES.len() - 1)?;
-    for index in (0..NAMES.len()).filter(|i| *i != boot.primary) {
-        l::need(r.blob(32)? == NAMES[index].as_bytes())?;
+    l::need(r.byte()? as usize == boot.namespaces.len() - 1)?;
+    for index in (0..boot.namespaces.len()).filter(|i| *i != boot.primary) {
+        l::need(r.blob(32)? == boot.namespaces[index].name.as_bytes())?;
         proofs[index] = Some(wire(aw::AnchorProof::parse(r.blob(aw::MAX_PROOF_BYTES)?))?);
     }
     r.end()?;
@@ -3008,6 +3338,47 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         8 => recover(&mut r, true, true),
         9 => admit_bookkeeping(&mut r),
         10 => renew_directory(&mut r),
+        11 => {
+            let mut check = l::Cursor::new(raw);
+            check.tag(PLAN)?;
+            check.byte()?;
+            l::need(nam_root(&check.path()?))?;
+            recover(&mut r, true, false)
+        }
         _ => Err(Error::Denied),
+    }
+}
+
+#[cfg(test)]
+mod nam_scope_tests {
+    use super::*;
+    #[test]
+    fn nam_replacement_scope_excludes_alice_writer_and_wrong_roots() {
+        assert!(nam_root(Path::new(l::PRIVATE_NAM_S09)));
+        for root in [
+            l::PRIVATE_NAM_S07,
+            l::PRIVATE_NAM_S08,
+            l::PRIVATE_DPOS_P10,
+            l::PRIVATE_DPOS_P11,
+        ] {
+            assert!(!nam_root(Path::new(root)));
+        }
+        assert_eq!(NAM_NAMES, ["q/s", "q/r", "p/r", "p/s"]);
+        for name in ["q/s", "q/r"] {
+            assert!(nam_migratable(name));
+        }
+        for name in ["p/s", "p/r", "r/s", "q/sa", "q/s/nested", "q/../p/s"] {
+            assert!(!nam_migratable(name));
+        }
+    }
+    #[test]
+    fn nam_bootstrap_refuses_legacy_shape_and_truncated_key_binding() {
+        let mut truncated = NAM_BOOT.to_vec();
+        // Header-only or a v1 envelope cannot invent the mandatory v2 key
+        // bindings or four originally enrolled signed scopes.
+        assert!(parse_bootstrap_historical(&truncated).is_err());
+        truncated.extend([0; 128]);
+        assert!(parse_bootstrap_historical(&truncated).is_err());
+        assert!(parse_bootstrap_historical(b"PNDRS30BOOT\x03").is_err());
     }
 }

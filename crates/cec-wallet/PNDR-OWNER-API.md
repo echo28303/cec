@@ -27,6 +27,14 @@ internal change and outgoing routes have separate purposes. Payment commands do
 not accept provider configuration or keys. Removed scalar recipient configuration
 and predecessor schemas refuse without conversion.
 
+For current S28 NAM protection, each sender and recipient scope retains its own
+authenticated provider pair. Replacement of the sender's pair does not migrate
+the recipient's financial archive or writer. The gate requires both exact copies
+and distinct signed service keys/failure domains for each scope, with the same
+current network, configuration, profile and genesis. Receipt, readback, retention,
+coverage and sender ESCAPE checks remain required. DPoS profiles retain their
+existing common-pair restriction.
+
 The internal [`OwnerHandoff`](src/pndr_owner_handoff.rs) composition consumes an
 already owned wallet and verified view before a service-pair transition. It
 retains the same selected financial state, outbox, proof, frames and locks;

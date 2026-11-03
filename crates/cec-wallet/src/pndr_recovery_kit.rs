@@ -843,31 +843,9 @@ fn semantic_check(
         return Err(WalletError::Network);
     }
     let history_bytes = file(checked, KitFileRole::HistoryTrust)?;
-    let history_schema: serde_json::Value =
-        serde_json::from_slice(history_bytes).map_err(|_| WalletError::Artifact)?;
-    if history_schema["schema"] == crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA
-        || history_schema["schema"] == crate::pndr_owner_restore::P10_HISTORY_SOURCE_SCHEMA
-        || history_schema["schema"] == crate::pndr_owner_restore::P11_HISTORY_SOURCE_SCHEMA
-    {
-        crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
-    } else {
-        // Retained v1 kit inspection is not authority for current I5 restore;
-        // restore_mode requires complete original v2 pins before any FENCE.
-        let history: crate::pndr_owner_restore::OriginalHistorySource =
-            serde_json::from_slice(file(checked, KitFileRole::HistoryTrust)?)
-                .map_err(|_| WalletError::Artifact)?;
-        if history.schema != crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA
-            || !history.address.ip().is_loopback()
-            || history.address.port() == 0
-            || history.engine_genesis_sha256_hex.len() != 64
-            || history
-                .engine_genesis_sha256_hex
-                .bytes()
-                .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
-        {
-            return Err(WalletError::Artifact);
-        }
-    }
+    // Current recovery requires original initialization and role trust. Old
+    // endpoint-only kits have no authority to supply the missing bindings.
+    crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
     service_recovery_structure(
         file(checked, KitFileRole::ServiceRecovery)?,
         &sender,

@@ -544,6 +544,7 @@ impl WalletStore {
     // particular, outbox/operation/frame helpers still validate their nested
     // bindings; only repeated live provider observations are removed.
     fn audit_pndr_send_rows(&mut self) -> Result<()> {
+        self.audit_nam_authorities()?;
         let mut cursor = None;
         loop {
             let page =
@@ -769,6 +770,98 @@ mod audit_tests {
     }
 
     #[test]
+    fn recovered_supply_workflow_requires_nonce_claim_and_proof_dispatch_history() {
+        let (directory, mut source, context, wallet) =
+            pndr_workflow_store::tests::recovery_audit_snapshot(true);
+        let metadata = source.engine.metadata().unwrap().to_vec();
+        source.audit_pndr_workflow_data(&context, wallet).unwrap();
+        let mut rows = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = source.engine.page(cursor.as_ref(), 32).unwrap();
+            rows.extend(page.rows.into_iter().map(|(key, raw)| (key, raw.to_vec())));
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        drop(source);
+        for prefix in [
+            b"p/nam-authority-sequence/".to_vec(),
+            CurrentIndexKey::new(b"s25-proof-dispatch/")
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+        ] {
+            let mut changed = rows.clone();
+            let before = changed.len();
+            changed.retain(|(key, _)| !key.starts_with(&prefix));
+            assert!(changed.len() < before);
+            let (fixture, engine) = indexed_store::tests::workflow_audit_snapshot(
+                metadata.clone(),
+                wallet,
+                Sha256::digest(serde_json::to_vec(&context).unwrap()).into(),
+                changed,
+            );
+            let mut restored = pndr_recovery::retained_projection_store(engine).unwrap();
+            assert!(restored.audit_pndr_workflow_data(&context, wallet).is_err());
+            drop(restored);
+            std::fs::remove_dir_all(fixture).unwrap();
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovered_supply_approval_keeps_nonce_signer_and_authority_secret() {
+        let (metadata, context, wallet, mut rows, command, _) = signed_rotation_data();
+        let row = NamAuthorityData {
+            purpose: crate::NamAuthorityPurpose::Issuer,
+            public: SigningKey::from_bytes(&[44; 32]).verifying_key().to_bytes(),
+            secret: [44; 32],
+        };
+        rows.push((
+            authority_key(row.purpose, &row.public),
+            encode(&row).unwrap().to_vec(),
+        ));
+        audit_rows(&metadata, &context, wallet, rows.clone()).unwrap();
+
+        let mut changed = rows.clone();
+        let (_, raw) = changed
+            .iter_mut()
+            .find(|(key, _)| key.starts_with(b"p/nam-authority/"))
+            .unwrap();
+        let mut authority: NamAuthorityData = decode(raw).unwrap();
+        authority.secret[0] ^= 1;
+        *raw = encode(&authority).unwrap().to_vec();
+        assert!(matches!(
+            audit_rows(&metadata, &context, wallet, changed),
+            Err(WalletError::RecoveryGuarded)
+        ));
+
+        // Complete current framing with a changed nonce must fail the retained
+        // candidate join even when its generic intent commitment is rebound.
+        let mut changed = rows;
+        let (_, raw) = changed
+            .iter_mut()
+            .find(|(row, _)| *row == key(REQUEST, &command))
+            .unwrap();
+        let mut request: SendRequestData = decode(raw).unwrap();
+        request.supply.as_mut().unwrap().nonce += 1;
+        *raw = encode(&request).unwrap().to_vec();
+        let (_, raw) = changed
+            .iter_mut()
+            .find(|(row, _)| *row == key(b"p/intent/", &command))
+            .unwrap();
+        let mut intent: IntentData = decode(raw).unwrap();
+        intent.receiver = request.intent_commitment().unwrap().to_vec();
+        *raw = encode(&intent).unwrap().to_vec();
+        assert!(matches!(
+            audit_rows(&metadata, &context, wallet, changed),
+            Err(WalletError::Artifact)
+        ));
+    }
+
+    #[test]
     fn immutable_send_audit_preserves_signed_and_all_command_validation() {
         let (metadata, context, wallet, rows, command, old_command) = signed_rotation_data();
         audit_rows(&metadata, &context, wallet, rows.clone()).unwrap();
@@ -945,6 +1038,36 @@ fn authority_key(purpose: crate::NamAuthorityPurpose, public: &Id) -> Vec<u8> {
     key(&prefix, public)
 }
 impl WalletStore {
+    // Imported authority DATA retains its exact purpose and key association.
+    // Absence stays unsupported; this audit never manufactures a capability.
+    fn audit_nam_authorities(&mut self) -> Result<()> {
+        let mut cursor = None;
+        let mut keys = std::collections::BTreeSet::new();
+        loop {
+            let page = self.engine.prefix(
+                b"p/nam-authority/",
+                cursor.as_ref(),
+                32,
+                indexed_store::MAX_PAGE_BYTES,
+            )?;
+            for (key, raw) in page.rows {
+                let row: NamAuthorityData = decode(&raw)?;
+                if key != authority_key(row.purpose, &row.public)
+                    || ed25519_dalek::SigningKey::from_bytes(&row.secret)
+                        .verifying_key()
+                        .to_bytes()
+                        != row.public
+                    || !keys.insert(row.public)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(());
+            }
+        }
+    }
     pub(crate) fn nam_authority_state_present(&mut self) -> Result<bool> {
         self.ensure_committed()?;
         for prefix in [
