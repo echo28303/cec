@@ -45,15 +45,58 @@ class ControllerChecks(unittest.TestCase):
             capture.stop()
 
     def test_ready_handoff_still_requires_actual_go(self):
-        script = ('import os,socket; s=socket.socket(fileno=int(os.environ["CEC_NAM_NATIVE_READY_FD"])); '
+        script = ('import os,socket; assert "CEC_NAM_NATIVE_READY_LAUNCHER" not in os.environ; '
+                  's=socket.socket(fileno=int(os.environ["CEC_NAM_NATIVE_READY_FD"])); '
                   's.sendall(b"R"); assert s.recv(1)==b"G"')
         with tempfile.TemporaryDirectory() as temporary:
             capture = controller.Capture(Path(temporary)/'captures')
             callbacks = []
-            folder = capture.call('ready', [sys.executable, '-c', script], timeout=5,
+            folder = capture.call('ready', [sys.executable, '-c', script],
+                                  env={**os.environ, 'CEC_NAM_NATIVE_READY_LAUNCHER': 'bwrap'}, timeout=5,
                                   native_ready=lambda deadline: callbacks.append(deadline))
             self.assertEqual(len(callbacks), 1)
             self.assertFalse(controller.read(folder/'wait.json')['completed_without_native_ready'])
+            capture.stop()
+
+    def test_real_bwrap_ready_channel_binds_controller_and_exact_launcher_hop(self):
+        script = (
+            'import os,socket,struct,sys\n'
+            'channel=socket.socket(fileno=int(os.environ["CEC_NAM_NATIVE_READY_FD"]))\n'
+            'assert channel.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)==socket.SOCK_STREAM\n'
+            'peer,uid,gid=struct.unpack("3i",channel.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))\n'
+            'claim=os.environ.get("CEC_NAM_NATIVE_READY_CONTROLLER_PID")\n'
+            'if sys.argv[1]=="wrong": claim=str(int(claim)+1)\n'
+            'if sys.argv[1]=="missing": claim=None\n'
+            'assert uid==os.geteuid() and claim is not None and int(claim)==peer\n'
+            'assert os.environ.get("CEC_NAM_NATIVE_READY_LAUNCHER")=="bwrap"\n'
+            'channel.settimeout(5); preface=b""\n'
+            'while len(preface)<12: preface+=channel.recv(12-len(preface))\n'
+            'parent=os.getppid()\n'
+            'assert parent!=peer and preface[:8]==b"S09BWRP1" and int.from_bytes(preface[8:],"big")==parent\n'
+            'status=dict(line.split(":",1) for line in open(f"/proc/{parent}/status") if ":" in line)\n'
+            'assert int(status["PPid"])==peer and int(status["Uid"].split()[1])==uid\n'
+            'channel.sendall(b"R"); assert channel.recv(1)==b"G"\n')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'w/q').mkdir(parents=True)
+            capture = controller.Capture(root/'captures')
+            with patch.object(controller, 'ROOT', root), patch.object(controller, 'RECOVERY_ROOT', root):
+                for mode in ('correct', 'wrong', 'missing'):
+                    with self.subTest(mode=mode):
+                        callbacks = []
+                        argv = controller.recovery_owner_sandbox([sys.executable, '-c', script, mode])
+                        options = {'env': {**os.environ, 'CEC_NAM_NATIVE_READY_CONTROLLER_PID': '1'},
+                                   'timeout': 5, 'native_ready': lambda deadline: callbacks.append(deadline)}
+                        if mode == 'correct':
+                            try:
+                                capture.call(mode, argv, **options)
+                            except RuntimeError:
+                                self.fail((root/'captures'/mode/'stderr').read_text())
+                            self.assertEqual(len(callbacks), 1)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, 'NATIVE_READY'):
+                                capture.call(mode, argv, **options)
+                            self.assertEqual(callbacks, [])
             capture.stop()
 
     def test_original_controller_pin_is_validated_once_and_source_mismatch_refuses(self):

@@ -4718,6 +4718,78 @@ fn native_ready_fd_cloexec(fd: i32) -> Check {
     )
 }
 
+// Bubblewrap retains one monitor between the socketpair creator and this owner.
+// The authenticated controller attests its actual Popen PID on the same channel;
+// kernel parent/UID metadata must independently match that single S09 hop.
+fn native_ready_owned_supervisor(
+    peer_pid: libc::pid_t,
+    peer_uid: libc::uid_t,
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Check<bool> {
+    let declared = std::env::var("CEC_NAM_NATIVE_READY_CONTROLLER_PID")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<libc::pid_t>()
+                .map_err(|_| "NATIVE_READY_CONTROLLER_PID".to_owned())
+        })
+        .transpose()?;
+    if declared.is_some_and(|pid| pid <= 1 || pid != peer_pid) {
+        return Ok(false);
+    }
+    let parent = unsafe { libc::getppid() };
+    let launcher = std::env::var_os("CEC_NAM_NATIVE_READY_LAUNCHER");
+    if peer_pid == parent {
+        return Ok(launcher.is_none());
+    }
+    if declared != Some(peer_pid)
+        || peer_uid != unsafe { libc::geteuid() }
+        || std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
+            != Some(std::ffi::OsStr::new(RECOVERY_ROOT))
+        || launcher.as_deref() != Some(std::ffi::OsStr::new("bwrap"))
+        || parent <= 1
+    {
+        return Ok(false);
+    }
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or("NATIVE_READY_PARENT_EXPIRED")?;
+    ck(
+        stream.set_read_timeout(Some(left)),
+        "NATIVE_READY_LAUNCHER_TIMEOUT",
+    )?;
+    let mut attested = [0u8; 12];
+    ck(
+        stream.read_exact(&mut attested),
+        "NATIVE_READY_LAUNCHER_PREFACE",
+    )?;
+    if &attested[..8] != b"S09BWRP1"
+        || u32::from_be_bytes(
+            attested[8..]
+                .try_into()
+                .map_err(|_| "NATIVE_READY_LAUNCHER_PID")?,
+        ) != parent as u32
+    {
+        return Ok(false);
+    }
+    let status = ck(
+        std::fs::read_to_string(format!("/proc/{parent}/status")),
+        "NATIVE_READY_LAUNCHER_STATUS",
+    )?;
+    let actual_parent = status.lines().find_map(|line| {
+        line.strip_prefix("PPid:")
+            .and_then(|value| value.trim().parse::<libc::pid_t>().ok())
+    });
+    let effective_uid = status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")
+            .and_then(|value| value.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<libc::uid_t>().ok())
+    });
+    Ok(actual_parent == Some(peer_pid) && effective_uid == Some(peer_uid))
+}
+
 fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
     let fd = std::env::var("CEC_NAM_NATIVE_READY_FD").ok();
     let end = std::env::var("CEC_NAM_NATIVE_READY_DEADLINE_NS").ok();
@@ -4757,12 +4829,11 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
                     &mut peer_size,
                 )
             } == 0
-            && peer.uid == unsafe { libc::geteuid() }
-            && peer.pid == unsafe { libc::getppid() },
+            && peer.uid == unsafe { libc::geteuid() },
         "NATIVE_READY_OWNED_SOCKETPAIR",
     )?;
     native_ready_fd_cloexec(fd)?;
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
     let start = Instant::now();
     let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
     need(
@@ -4787,6 +4858,10 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         .ok_or("NATIVE_READY_PARENT_EXPIRED")?;
     let deadline =
         start + Duration::from_nanos(u64::try_from(remaining).map_err(|_| "NATIVE_READY_PARENT")?);
+    need(
+        native_ready_owned_supervisor(peer.pid, peer.uid, &mut stream, deadline)?,
+        "NATIVE_READY_OWNED_SUPERVISOR",
+    )?;
     let channel = Arc::new(Mutex::new((stream, false)));
     let ready: NativeReadyHook = Arc::new(move || {
         let mut state = channel.lock().map_err(|_| cec_api::Code::Unavailable)?;

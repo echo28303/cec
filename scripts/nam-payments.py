@@ -236,7 +236,7 @@ def stopped_owned_handles(run):
 
 def recovery_owner_sandbox(argv):
     """Keep the old Bob device absent from every post-K owner process."""
-    args = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
+    args = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
             '--unshare-user', '--die-with-parent', '--tmpfs', '/tmp',
             '--bind', str(ROOT), str(ROOT), '--perms', '0700', '--tmpfs', str(ROOT/'w/q')]
     if (ROOT/'recovery-provider-loss.json').exists():
@@ -327,12 +327,18 @@ class Capture:
             deadline_ns = time.monotonic_ns()+min(timeout, parent_seconds)*1_000_000_000 if native_ready else None
         deadline = deadline_ns/1_000_000_000 if deadline_ns is not None else None
         launch_env = dict(os.environ if env is None else env)
-        for name in ['CEC_NAM_NATIVE_READY_FD', 'CEC_NAM_NATIVE_READY_DEADLINE_NS']:
+        for name in ['CEC_NAM_NATIVE_READY_FD', 'CEC_NAM_NATIVE_READY_DEADLINE_NS',
+                     'CEC_NAM_NATIVE_READY_CONTROLLER_PID', 'CEC_NAM_NATIVE_READY_LAUNCHER']:
             launch_env.pop(name, None)
+        s09_bwrap = False
         if native_ready:
             parent, child = socket.socketpair()
             launch_env['CEC_NAM_NATIVE_READY_FD'] = str(child.fileno())
             launch_env['CEC_NAM_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
+            launch_env['CEC_NAM_NATIVE_READY_CONTROLLER_PID'] = str(os.getpid())
+            s09_bwrap = ROOT == RECOVERY_ROOT and str(argv[0]) == '/usr/bin/bwrap'
+            if s09_bwrap:
+                launch_env['CEC_NAM_NATIVE_READY_LAUNCHER'] = 'bwrap'
         try:
             process, folder = self.spawn(label, argv, launch_env,
                                          () if child is None else (child.fileno(),),
@@ -347,6 +353,13 @@ class Capture:
         ready_terminal = False
         try:
             if parent is not None:
+                if s09_bwrap:
+                    need(0 < process.pid < 2**32, 'OWNED_BWRAP_LAUNCHER_PID_REQUIRED')
+                    parent.settimeout(max(.001, deadline-time.monotonic()))
+                    try:
+                        parent.sendall(b'S09BWRP1'+process.pid.to_bytes(4, 'big'))
+                    except (BrokenPipeError, ConnectionResetError):
+                        raise RuntimeError('NATIVE_READY_HANDOFF_REFUSED') from None
                 while True:
                     if process.poll() is not None:
                         need(completed_without_ready and process.returncode == 0, 'NATIVE_READY_OWNER_TERMINATED')
@@ -359,6 +372,8 @@ class Capture:
                         ready = parent.recv(1)
                     except socket.timeout:
                         continue
+                    except ConnectionResetError:
+                        ready = b''
                     if ready == b'':
                         # Let the failed owner finish its closed diagnostic and
                         # actor report before cleanup sends a signal. EOF still
@@ -1533,7 +1548,7 @@ class Journey:
 
     def recovery_restore_sandbox(self, argv, bootstrap=False):
         """Expose original inputs and service sockets; all private caches stay out."""
-        args = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
+        args = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                 '--unshare-user', '--die-with-parent', '--tmpfs', '/tmp',
                 '--perms', '0700', '--tmpfs', str(MAIN/'.local')]
         directories = set()
