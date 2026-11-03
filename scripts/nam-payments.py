@@ -1759,8 +1759,10 @@ class Journey:
 
     def start_recovery_history(self, through):
         """Serve original public bytes independently of the lost private device."""
+        # A retained completed stage may need an older prefix. Keep the already
+        # authenticated live source monotone; it can serve that prefix too.
         if (self.history_server is not None and self.history_server.poll() is None
-                and getattr(self, 'history_through', None) == through):
+                and getattr(self, 'history_through', 0) >= through):
             return
         private_dir(ROOT/'history-service')
         corpus = ROOT/'history-service'/f'prefix-{through}'
