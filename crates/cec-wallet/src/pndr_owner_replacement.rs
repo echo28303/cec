@@ -3,6 +3,7 @@
 //! complete migration ancestry, native replay and real owner FENCE agree.
 use crate::{Result, WalletError, pndr_send_protection as protection};
 use cec_core::{
+    Id,
     pndr_arrangement::{AnchorProof, Arrangement, Enrollment, NativeAnchor},
     pndr_directory::DirectoryTrust,
     pndr_publication::Pair,
@@ -245,6 +246,7 @@ struct Bootstrap<'a> {
     primary: usize,
     scopes: Vec<Scope<'a>>,
     nam: bool,
+    original_recipient_locator: Option<Id>,
 }
 fn bootstrap(raw: &[u8]) -> Result<Bootstrap<'_>> {
     if raw.len() > MAX_BOOTSTRAP {
@@ -263,13 +265,16 @@ fn bootstrap(raw: &[u8]) -> Result<Bootstrap<'_>> {
     }
     // Exact original home-service credentials, authenticated by the kit.
     r.blob(16_384)?;
-    if nam {
+    let original_recipient_locator = if nam {
         let receive: [u8; 32] = r.array()?;
         let change: [u8; 32] = r.array()?;
         if receive == [0; 32] || change == [0; 32] || receive == change {
             return Err(WalletError::Network);
         }
-    }
+        Some(receive)
+    } else {
+        None
+    };
     if r.take(1)? != [names.len() as u8] {
         return Err(WalletError::Artifact);
     }
@@ -368,6 +373,7 @@ fn bootstrap(raw: &[u8]) -> Result<Bootstrap<'_>> {
         primary: primary_index,
         scopes,
         nam,
+        original_recipient_locator,
     })
 }
 
@@ -436,6 +442,8 @@ pub(crate) struct SelectedArrangement {
     pub enrollment: Vec<u8>,
     /// Original outgoing contact references remain tied to the saved grants.
     pub original_enrollment: Vec<u8>,
+    /// NAM's default outgoing key digest, fixed by the original kit bootstrap.
+    pub original_recipient_locator: Option<Id>,
     pub proof: Vec<u8>,
 }
 
@@ -569,6 +577,7 @@ fn decode_selection_floor(
                 anchor: anchors.remove(b.primary),
                 enrollment,
                 original_enrollment,
+                original_recipient_locator: b.original_recipient_locator,
                 proof: primary_proof,
             },
             objects,

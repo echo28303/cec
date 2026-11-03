@@ -70,6 +70,33 @@ fn local_codec_capacity(codec: ArchiveCodec) -> Option<Capacity> {
     }
 }
 
+/// Join only the original default NAM recipient association to its already
+/// authenticated selected sender. The caller must authenticate the selection
+/// against the original bootstrap and independently check the key ciphertext.
+fn nam_selected_route_enrollment<'a>(
+    configured: &[u8],
+    selected: &'a [u8],
+    original: &[u8],
+    route: Id,
+    original_locator: Option<Id>,
+) -> Result<&'a [u8]> {
+    if route == [0; 32] || original_locator != Some(route) || configured != original {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let (original_sender, original_recipient, _) =
+        guarded(protection::enrollment_context(original))?;
+    let (selected_sender, selected_recipient, _) =
+        guarded(protection::enrollment_context(selected))?;
+    if original_sender.capacity != Capacity::S28LocalV1
+        || selected_sender.capacity != Capacity::S28LocalV1
+        || original_sender.original != selected_sender.original
+        || original_recipient != selected_recipient
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(selected)
+}
+
 /// An immutable executable role. The descriptor is held through execution.
 #[derive(Clone)]
 pub(crate) struct WorkerPin {
@@ -2926,7 +2953,16 @@ impl PndrOwnerServices {
         let stage = admission.stage();
         let completion = admission.binding();
         let current_local = self.current_local_capacity()?;
-        let enrollment = self.enrollment()?;
+        let selection = self.selection()?;
+        let enrollment = match &selection {
+            Some(selected) => Zeroizing::new(selected.enrollment.clone()),
+            None => self.original_enrollment()?,
+        };
+        let nam_selection = if self.nam_restored_source()?.is_some() {
+            Some(selection.as_ref().ok_or(WalletError::RecoveryGuarded)?)
+        } else {
+            None
+        };
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         let expanded = pair.capacity.is_extended_local();
         let dpos_diagnostic = pair.capacity == Capacity::DposI5LocalV1;
@@ -2973,10 +3009,24 @@ impl PndrOwnerServices {
         let route_enrollment = if sender_only {
             enrollment.clone()
         } else {
-            read(
+            let configured = read(
                 &setting.ok_or(WalletError::RecoveryGuarded)?.enrollment,
                 16384,
-            )?
+            )?;
+            if let Some(selected) = nam_selection {
+                Zeroizing::new(
+                    nam_selected_route_enrollment(
+                        &configured,
+                        &enrollment,
+                        &selected.original_enrollment,
+                        route,
+                        selected.original_recipient_locator,
+                    )?
+                    .to_vec(),
+                )
+            } else {
+                configured
+            }
         };
         let (route_pair, refs, route_sender) =
             guarded(protection::enrollment_context(&route_enrollment))?;
@@ -4153,7 +4203,16 @@ impl PndrOwnerServices {
         #[cfg(test)]
         eprintln!("PNDR_PROTECTION_PREPARE inventory");
         let snapshot = ProtectionSnapshot::capture(wallet, command)?;
-        let enrollment = self.enrollment()?;
+        let selection = self.selection()?;
+        let enrollment = match &selection {
+            Some(selected) => Zeroizing::new(selected.enrollment.clone()),
+            None => self.original_enrollment()?,
+        };
+        let nam_selection = if self.nam_restored_source()?.is_some() {
+            Some(selection.as_ref().ok_or(WalletError::RecoveryGuarded)?)
+        } else {
+            None
+        };
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         if pair.original != self.original()?.0 {
             return Err(WalletError::RecoveryGuarded);
@@ -4258,7 +4317,21 @@ impl PndrOwnerServices {
                 .recipients
                 .get(&route)
                 .ok_or(WalletError::RecoveryGuarded)?;
-            let enrolled = read(&config.enrollment, 16384)?;
+            let configured = read(&config.enrollment, 16384)?;
+            let enrolled = if let Some(selected) = nam_selection {
+                Zeroizing::new(
+                    nam_selected_route_enrollment(
+                        &configured,
+                        &enrollment,
+                        &selected.original_enrollment,
+                        route,
+                        selected.original_recipient_locator,
+                    )?
+                    .to_vec(),
+                )
+            } else {
+                configured
+            };
             let (route_pair, refs, sender_refs) =
                 guarded(protection::enrollment_context(&enrolled))?;
             let (_, _, base_sender) = guarded(protection::enrollment_context(&enrollment))?;
@@ -5863,6 +5936,117 @@ fn i5_fenced_writer_epoch(previous: u64, next_session: Id, writer: &[u8]) -> Res
 #[cfg(test)]
 mod i5_same_pair_restore_tests {
     use super::*;
+    #[test]
+    fn nam_default_route_joins_original_recipient_to_selected_sender_only() {
+        use cec_core::pndr_publication::{Domain, Pair};
+        use ed25519_dalek::SigningKey;
+        fn enrollment(sender: &Pair, recipient: &Pair) -> Vec<u8> {
+            let mut raw = b"PNDRS17EN\x01".to_vec();
+            for pair in [sender, recipient] {
+                let bytes = pair.encode().unwrap();
+                raw.extend((bytes.len() as u32).to_be_bytes());
+                raw.extend(bytes);
+            }
+            for domain in 0..2 {
+                for (scope, pair) in [(0, recipient), (1, sender)] {
+                    for field in [
+                        pair.original[..32].try_into().unwrap(),
+                        pair.domains[domain].service,
+                        pair.domains[domain].key,
+                        [domain as u8 + 21; 32],
+                        [scope + 41; 32],
+                        [scope + 51; 32],
+                        [scope + 61; 32],
+                        [scope + 71; 32],
+                        [scope + 81; 32],
+                    ] {
+                        raw.extend(field);
+                    }
+                    raw.extend(1024u64.to_be_bytes());
+                }
+            }
+            raw
+        }
+        let domains = [1, 2, 3].map(|seed| Domain {
+            service: [seed; 32],
+            key: SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes(),
+            enrollment: [seed + 10; 32],
+        });
+        let original_sender = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [31; 160],
+            domains: [domains[0].clone(), domains[1].clone()],
+        };
+        let mut recipient = original_sender.clone();
+        recipient.original[128..].fill(32);
+        let mut selected_sender = original_sender.clone();
+        selected_sender.domains = [domains[1].clone(), domains[2].clone()];
+        let original = enrollment(&original_sender, &recipient);
+        let selected = enrollment(&selected_sender, &recipient);
+        let key = b"original Alice recovery-key ciphertext";
+        let route: Id = Sha256::digest(key).into();
+        let join = |configured: &[u8], current: &[u8], locator: Option<Id>, route| {
+            nam_selected_route_enrollment(configured, current, &original, route, locator)
+                .map(|raw| raw.to_vec())
+        };
+        assert_eq!(
+            join(&original, &selected, Some(route), route).unwrap(),
+            selected
+        );
+        // Neither an arbitrary configured peer nor a selected enrollment may
+        // replace the exact original default association in runtime config.
+        assert!(join(&selected, &selected, Some(route), route).is_err());
+        assert!(join(&original, &selected, None, route).is_err());
+        assert!(join(&original, &selected, Some([9; 32]), route).is_err());
+        assert!(join(&original, &selected, Some(route), [9; 32]).is_err());
+        assert!(join(&original, &selected, Some([0; 32]), [0; 32]).is_err());
+        let mut changed = selected.clone();
+        let first_recipient = 10
+            + 4
+            + selected_sender.encode().unwrap().len()
+            + 4
+            + recipient.encode().unwrap().len();
+        changed[first_recipient + 9 * 32 + 7] ^= 1;
+        assert!(join(&original, &changed, Some(route), route).is_err());
+        for offset in [0, 32, 64, 96, 128] {
+            let mut foreign = selected_sender.clone();
+            foreign.original[offset] ^= 1;
+            assert!(
+                join(
+                    &original,
+                    &enrollment(&foreign, &recipient),
+                    Some(route),
+                    route
+                )
+                .is_err()
+            );
+        }
+        let mut wrong_recipient = recipient.clone();
+        wrong_recipient.original[128] ^= 1;
+        assert!(
+            join(
+                &original,
+                &enrollment(&selected_sender, &wrong_recipient),
+                Some(route),
+                route,
+            )
+            .is_err()
+        );
+        for capacity in [
+            Capacity::DposI5LocalV1,
+            Capacity::S18LabV1,
+            Capacity::Legacy,
+        ] {
+            let mut sender = selected_sender.clone();
+            let mut peer = recipient.clone();
+            sender.capacity = capacity;
+            peer.capacity = capacity;
+            assert!(join(&original, &enrollment(&sender, &peer), Some(route), route).is_err());
+        }
+    }
+
     #[test]
     fn nam_restored_layout_requires_original_factors_and_exact_replacement_endpoint() {
         let root = Path::new(cec_core::pndr_nam_binding::RUN_ROOT);
