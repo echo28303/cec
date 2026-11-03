@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub(in super::super) enum Stage {
     RoutedCapacity,
+    RoutedNativeInventory,
     WorkflowHeader,
     WorkflowBudget,
     WorkflowOwnerKeyBinding,

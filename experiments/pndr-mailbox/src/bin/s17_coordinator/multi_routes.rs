@@ -413,7 +413,9 @@ fn with_sender<T>(
     command: Option<p::Id>,
     action: impl FnOnce(&mut Driver, Option<[c::VerifiedCatalogPrefix; 2]>) -> Result<T>,
 ) -> Result<T> {
-    let native = routed_native_uploads(driver)?;
+    let native = preflight::at(preflight::Stage::RoutedNativeInventory, || {
+        routed_native_uploads(driver)
+    })?;
     let mut selected = None;
     let mut catalogs = None;
     if let Some(command) = command {
@@ -543,7 +545,9 @@ fn with_route<T>(
         }
         // Keep restored native associations out of the command upload journal:
         // its stable protection-batch IDs must not depend on history length.
-        let routed_native = routed_native_uploads(driver)?;
+        let routed_native = preflight::at(preflight::Stage::RoutedNativeInventory, || {
+            routed_native_uploads(driver)
+        })?;
         std::mem::swap(&mut driver.recipient, &mut route.recipient);
         let previous_native = std::mem::replace(&mut driver.native_upload, routed_native);
         let previous = if command.is_some() {

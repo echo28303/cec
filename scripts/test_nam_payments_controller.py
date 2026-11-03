@@ -59,6 +59,20 @@ class ControllerChecks(unittest.TestCase):
             self.assertFalse(controller.read(folder/'wait.json')['completed_without_native_ready'])
             capture.stop()
 
+    def test_preflight_only_requires_completed_resume_before_any_startup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            journey = controller.Journey.__new__(controller.Journey)
+            journey.runtime = {'journey': 'recovery'}
+            journey.run = SimpleNamespace(start=lambda: self.fail('diagnostic started native'))
+            journey.start_providers = lambda: self.fail('incomplete diagnostic started providers')
+            with patch.object(controller, 'ROOT', root), patch.object(controller, 'RECOVERY_ROOT', root):
+                with self.assertRaisesRegex(RuntimeError, 'PREFLIGHT_REQUIRES_EXPLICIT_RESUME'):
+                    journey.execute_recovery(preflight_only=True)
+                with self.assertRaisesRegex(RuntimeError, 'PREFLIGHT_REQUIRES_COMPLETED_PRE_O_SETUP'):
+                    journey.execute_recovery(resume=True, preflight_only=True)
+            self.assertEqual(list(root.iterdir()), [])
+
     def recovery_receipt_fixture(self, root):
         tx = 'ab'*32
         receipt = b'original canonical receipt bytes'

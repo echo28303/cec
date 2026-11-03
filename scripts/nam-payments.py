@@ -1955,9 +1955,32 @@ class Journey:
              'COMPLETE_ORIGINAL_RECOVERY_SIGNED_PREFIX_REQUIRED')
         return through
 
-    def execute_recovery(self, resume=False):
+    def execute_recovery(self, resume=False, preflight_only=False):
         need(ROOT == RECOVERY_ROOT and self.runtime.get('journey') == 'recovery',
              'EXACT_RECOVERY_JOURNEY')
+        diagnostic_deadline = None
+        if preflight_only:
+            need(resume, 'RECOVERY_PREFLIGHT_REQUIRES_EXPLICIT_RESUME')
+            required = ('recovery-kit-check.json', 'recovery-provider-loss.json',
+                        'recovery-captured-i.json', 'recovery-captured-m.json',
+                        'restored/bob/restore-complete', 'restored/bob/owner-paths.json',
+                        'recovery/inputs-ready.json', 'recovery-operation-o.json')
+            need(all((ROOT/name).is_file() for name in required)
+                 and not (ROOT/'recovery-captured-o.json').exists(),
+                 'RECOVERY_PREFLIGHT_REQUIRES_COMPLETED_PRE_O_SETUP')
+            source = ROOT/'captures/recovery-cut-o/native-ready-parent.json'
+            info = source.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 4096,
+                 'ORIGINAL_O_PARENT_REQUIRED')
+            original = read(source)
+            diagnostic_deadline = original.get('deadline_monotonic_ns')
+            need(original.get('schema') == 'cec-nam-native-ready-parent-v1'
+                 and original.get('boot_id') == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                 and original.get('label') == original.get('capture') == 'recovery-cut-o'
+                 and original.get('captures_directory') == str((ROOT/'captures').resolve())
+                 and type(diagnostic_deadline) is int and time.monotonic_ns() < diagnostic_deadline,
+                 'ORIGINAL_O_PARENT_EXPIRED_OR_CHANGED')
         if resume:
             stopped_owned_handles(self.run)
         else:
@@ -1967,6 +1990,7 @@ class Journey:
             ordinal += 1
         outcome_path = ROOT/f'execution-outcome-{ordinal}.json'
         native_running, complete, error, cleanup = False, False, None, []
+        diagnostic_success = False
         attempt = 0
         while (ROOT/f'recovery-controller-parent-{attempt}.json').exists():
             attempt += 1
@@ -1976,13 +2000,15 @@ class Journey:
                   'explicit_action': 'resume' if resume else 'run',
                   'original_runtime_sha256': sha(ROOT/'runtime.json'),
                   'native_manifest_sha256': sha(self.native_directory/'manifest.json'),
-                  'deadline_monotonic_ns': time.monotonic_ns()+read(ROOT/'forecast.json')['controller_seconds']*1_000_000_000}
+                  'deadline_monotonic_ns': diagnostic_deadline if preflight_only else
+                      time.monotonic_ns()+read(ROOT/'forecast.json')['controller_seconds']*1_000_000_000}
         save(parent_path, parent)
         self.recovery_deadline_ns = parent['deadline_monotonic_ns']
         self.capture.deadline_ns = self.recovery_deadline_ns
         env = {**os.environ, 'CEC_LAB_REPOSITORY': str(C), 'RAYON_NUM_THREADS': '4'}
         def start(label, deadline=None):
             nonlocal native_running
+            need(not preflight_only, 'RECOVERY_PREFLIGHT_FORBIDS_NATIVE_START')
             native_running = True  # failed partial startup is still owned
             bound = min(self.recovery_deadline_ns, time.monotonic_ns()+read(ROOT/'forecast.json')['native_start_seconds']*1_000_000_000)
             if deadline is not None:
@@ -1994,6 +2020,7 @@ class Journey:
             native_running = False
         def step(name, marker, height=1, **options):
             if not (ROOT/marker).exists():
+                need(not preflight_only, 'RECOVERY_PREFLIGHT_REQUIRES_COMPLETED_STEP_'+name)
                 phase(self.capture, self.roles, name, height, self.current_discovery_selection, **options)
                 need((ROOT/marker).is_file(), 'RECOVERY_PHASE_TERMINAL_MARKER_REQUIRED_'+name)
         try:
@@ -2064,6 +2091,11 @@ class Journey:
             self.recovery_restore()
             step('recovery-stale-writer-check', 'restored/recovery-stale-writer-refusal.json')
             step('recovery-bob-observe', f'recovery-bob-{previous}-snapshot.json', previous)
+            if preflight_only:
+                phase(self.capture, self.roles, 'recovery-preflight-o', previous,
+                      self.current_discovery_selection, native_ready_deadline_ns=diagnostic_deadline)
+                diagnostic_success = True
+                return
             final = self.recovery_retained_height('o')
             if final is not None:
                 self.start_recovery_history(final)
@@ -2131,6 +2163,8 @@ class Journey:
                 cleanup.append(str(problem))
             save(outcome_path, {'success': complete and not cleanup and not native_running
                                            and self.clock_error is None and clock_stopped,
+                 'mode': 'recovery-preflight-only' if preflight_only else 'financial',
+                 'diagnostic_success': diagnostic_success,
                  'work_success': complete, 'primary_error': error, 'native_stopped': not native_running,
                  'owned_stop': stopped, 'cleanup_errors': cleanup,
                  'observer_parent': str(parent_path),
@@ -2249,6 +2283,8 @@ def main():
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--phase', help='explicit retained phase; send refuses a retained operation')
     parser.add_argument('--height', type=int, default=1)
+    parser.add_argument('--recovery-preflight-only', action='store_true',
+                        help='resume only: inspect exact pending O preflight under its original parent; no native start or financial command')
     parser.add_argument('--owner-authorized-mint-c-recovery', action='store_true',
                         help='one explicitly owner-authorized recovery of the exact retained Mint-C command')
     parser.add_argument('--owner-recovery-artifact-correction', type=Path,
@@ -2263,6 +2299,8 @@ def main():
     need(args.root in (MIXED_ROOT, *SUPPLY_ROOTS, RECOVERY_ROOT) and args.root.is_absolute()
          and not args.root.is_symlink(), 'EXPLICIT_CANONICAL_NAM_FIXTURE_ROOT_REQUIRED')
     ROOT = args.root
+    need(not args.recovery_preflight_only or (ROOT == RECOVERY_ROOT and args.action == 'resume'),
+         'RECOVERY_PREFLIGHT_REQUIRES_EXACT_RESUME')
     need(args.owner_build is None or args.action in ('resume', 'phase'),
          'OWNER_REPAIR_REQUIRES_EXPLICIT_RETAINED_CONTINUATION')
     need(args.pre_enrollment_build is None or args.action in ('resume', 'phase'),
@@ -2292,7 +2330,7 @@ def main():
     elif args.action in ('run', 'resume'):
         journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build, current_discovery_build=args.current_discovery_build, controller_build=args.controller_build, recovery_attempt=recovery_attempt, archive_verifier_build=args.archive_verifier_build, owner_recovery_artifact_correction=args.owner_recovery_artifact_correction)
         if ROOT == RECOVERY_ROOT:
-            journey.execute_recovery(resume=args.action == 'resume')
+            journey.execute_recovery(resume=args.action == 'resume', preflight_only=args.recovery_preflight_only)
         elif ROOT in SUPPLY_ROOTS:
             journey.execute_supply(resume=args.action == 'resume')
         else:

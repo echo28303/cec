@@ -668,6 +668,98 @@ impl Run {
         }
         Ok(())
     }
+    fn recovery_preflight_o(&self, target: u64) -> Check {
+        need(target == 6, "RECOVERY_PREFLIGHT_O_RETAINED_HISTORY")?;
+        let original = self.recovery_record("recovery-operation-o.json")?;
+        let (_, supply, legs, fee, _) = self.recovery_request("o")?;
+        need(
+            original["supply"] == ck(serde_json::to_value(supply), "RECOVERY_PREFLIGHT_O_SUPPLY")?
+                && original["legs"] == ck(serde_json::to_value(legs), "RECOVERY_PREFLIGHT_O_LEGS")?
+                && original["fee"] == fee,
+            "RECOVERY_PREFLIGHT_O_ORIGINAL_AUTHORIZATION",
+        )?;
+        let command: [u8; 16] = ck(
+            ck(
+                hex::decode(
+                    original["command"]
+                        .as_str()
+                        .ok_or("RECOVERY_PREFLIGHT_O_COMMAND")?,
+                ),
+                "RECOVERY_PREFLIGHT_O_COMMAND_HEX",
+            )?
+            .try_into(),
+            "RECOVERY_PREFLIGHT_O_COMMAND_LENGTH",
+        )?;
+        let deadline = self.recovery_phase_deadline()?;
+        let _request_deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
+        let config = self.config(1, target, true)?;
+        let services = self.services(&config)?;
+        let mut owner = self.published_until(1, &config, Some(deadline))?;
+        need(
+            owner.view.height() == target,
+            "RECOVERY_PREFLIGHT_O_CURRENT_HEIGHT",
+        )?;
+        let operation = ck(
+            owner.wallet.store.pndr_workflow_operation(&command),
+            "RECOVERY_PREFLIGHT_O_WORKFLOW",
+        )?
+        .ok_or("RECOVERY_PREFLIGHT_O_RETAINED_WORKFLOW_REQUIRED")?;
+        let native = operation.native_command;
+        let request = ck(
+            owner.wallet.store.pndr_send_request(&native),
+            "RECOVERY_PREFLIGHT_O_REQUEST",
+        )?
+        .ok_or("RECOVERY_PREFLIGHT_O_RETAINED_REQUEST_REQUIRED")?;
+        need(
+            request.command == native
+                && request.local_command == command
+                && !ck(
+                    owner.wallet.pndr_owner_proof_dispatched(native),
+                    "RECOVERY_PREFLIGHT_O_DISPATCH",
+                )?
+                && ck(
+                    owner.wallet.store.pndr_outbox(&native),
+                    "RECOVERY_PREFLIGHT_O_OUTBOX",
+                )?
+                .is_none(),
+            "RECOVERY_PREFLIGHT_O_UNDISPATCHED_ORIGINAL_ONLY",
+        )?;
+        let before = self.financial_observation(&mut owner, native)?;
+        let result = services.preflight_full_workflow(
+            &mut owner.wallet,
+            native,
+            services.send_publication_bound(),
+        );
+        let after = self.financial_observation(&mut owner, native);
+        let unchanged = after.as_ref().is_ok_and(|value| value == &before);
+        let (status, class, projection) = match &result {
+            Ok(value) => (
+                "PASS",
+                "none".to_owned(),
+                json!({"native_publications_observed":value.native_publications_observed,
+                "native_publications_planned":value.native_publications_planned,"recipient_members":value.recipient_members,
+                "recipient_bytes":value.recipient_bytes,"completion_reserve":value.completion_reserve,
+                "service_credit_authorization_verified":value.service_credit_authorization_verified,
+                "admitted_head":value.admitted_head.map(hex::encode),"admission_commitment":value.admission_commitment.map(hex::encode)}),
+            ),
+            Err(error) => ("FAIL", format!("{error:?}"), Value::Null),
+        };
+        let marker = (0..64)
+            .map(|n| self.root.join(format!("recovery-preflight-o-{n}.json")))
+            .find(|path| !path.exists())
+            .ok_or("RECOVERY_PREFLIGHT_O_CAPTURE_BOUND")?;
+        save(
+            &marker,
+            &json!({"status":if status=="PASS" && unchanged {"PASS"} else {"FAIL"},"preflight_status":status,
+            "error_class":if status=="PASS" && !unchanged {"FinancialStateChanged".to_owned()} else {class},"retained_operation_sha256":pin(&self.root.join("recovery-operation-o.json"))?.sha256_hex,
+            "history_target":target,"financial_state_unchanged":unchanged,"before":before,"after":after.as_ref().ok(),"preflight":projection,
+            "actor_started":false,"begin_confirmed_called":false,"authorization_created":false,"financial_proof_or_signature_dispatched":false,"release_called":false}),
+        )?;
+        if let Err(error) = result {
+            return Err(format!("RECOVERY_PREFLIGHT_O_{error:?}"));
+        }
+        need(unchanged, "RECOVERY_PREFLIGHT_O_FINANCIAL_STATE_CHANGED")
+    }
     fn recovery_capture(
         &self,
         stage: &str,
@@ -1402,6 +1494,7 @@ impl Run {
                     "successor_bytes_retained":true,"resume_authenticates_same_fence":true}),
                 )
             }
+            "recovery-preflight-o" => self.recovery_preflight_o(target),
             "recovery-submit-i" => self.recovery_submit("i", false, false, target),
             "recovery-submit-m" => self.recovery_submit("m", false, false, target),
             "recovery-continue-i" => self.recovery_submit("i", true, false, target),
