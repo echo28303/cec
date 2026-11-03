@@ -214,7 +214,7 @@ impl RecipientDelivery {
             );
             let expiry = now.checked_add(40).ok_or(Error::Invalid)?;
             let digest = p::hash(bytes, &self.m);
-            let fields = a::TicketFields {
+            let mut fields = a::TicketFields {
                 namespace: *s.catalog.namespace(),
                 account: *s.catalog.account(),
                 policy: *s.catalog.policy(),
@@ -228,17 +228,46 @@ impl RecipientDelivery {
                 expires: expiry,
             };
             let ticket_path = dir.join(format!("ticket-{i}-{ordinal:02}"));
-            let ticket_raw = if l::is_s28_path(&self.work) && ticket_path.exists() {
-                l::read(&ticket_path, a::TICKET_LEN)?.to_vec()
+            let response_path = dir.join(format!("ticket-response-{i}-{ordinal:02}"));
+            let admitted = if ticket_path.exists() || response_path.exists() {
+                current_local::retained_admission_time(&self.work, dir, i, ordinal, now)?
             } else {
-                self.ten(
+                current_local::checked_reservation_admission_time(
+                    &self.work,
+                    dir,
                     i,
-                    1,
+                    ordinal,
                     &s.stage,
-                    q,
-                    &a::reserve_body(q, fields.length, digest, expiry),
+                    &fields,
+                    &s.endpoint,
+                    s.catalog.pin(),
+                    self.now()?,
+                    self.admission.is_some(),
+                    &self.m,
                 )?
             };
+            fields.admitted_at = admitted;
+            fields.expires = admitted.checked_add(40).ok_or(Error::Invalid)?;
+            let ticket_raw =
+                if l::is_s28_path(&self.work) && (ticket_path.exists() || response_path.exists()) {
+                    l::read(
+                        if ticket_path.exists() {
+                            &ticket_path
+                        } else {
+                            &response_path
+                        },
+                        a::TICKET_LEN,
+                    )?
+                    .to_vec()
+                } else {
+                    self.ten(
+                        i,
+                        1,
+                        &s.stage,
+                        q,
+                        &a::reserve_body(q, fields.length, digest, fields.expires),
+                    )?
+                };
             let ticket = if l::is_s28_path(&self.work) {
                 Self::stable(
                     &dir.join(format!("ticket-response-{i}-{ordinal:02}")),

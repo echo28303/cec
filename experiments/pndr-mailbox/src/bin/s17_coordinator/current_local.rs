@@ -313,11 +313,34 @@ pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
     })
 }
 fn readmission_path(work: &Path, dir: &Path, domain: usize, ordinal: usize) -> Option<PathBuf> {
-    (work == Path::new(l::PRIVATE_S30).join("p/send")
+    if work == Path::new(l::PRIVATE_S30).join("p/send")
         && dir == work.join("native-2")
         && domain == 0
-        && ordinal == 0)
-        .then(|| dir.join("readmission-0-00"))
+        && ordinal == 0
+    {
+        return Some(dir.join("readmission-0-00"));
+    }
+    let run = Path::new(l::PRIVATE_NAM_S09);
+    let owner = work.parent()?.parent()?.parent()?;
+    let hex = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.len() == 64
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+    };
+    (domain < 2
+        && (1..=7).contains(&ordinal)
+        && [run.join("p"), run.join("recovery/q")]
+            .iter()
+            .any(|allowed| owner == allowed)
+        && multi_routes::route_work(&owner.join("send"), work, run)
+        && dir.parent() == Some(work.join("admitted-delivery").as_path())
+        && hex(dir))
+    .then(|| dir.join(format!("readmission-{domain}-{ordinal:02}")))
 }
 pub(in super::super) fn retained_admission_time(
     work: &Path,
@@ -348,19 +371,44 @@ pub(in super::super) fn reservation_admission_time(
     stage: &a::Permission,
     planned: &a::TicketFields,
 ) -> Result<u64> {
-    let Some(path) = readmission_path(&coordinator.work, dir, domain, ordinal) else {
+    if readmission_path(&coordinator.work, dir, domain, ordinal).is_none() {
+        return Ok(planned.admitted_at);
+    }
+    checked_reservation_admission_time(
+        &coordinator.work,
+        dir,
+        domain,
+        ordinal,
+        stage,
+        planned,
+        &coordinator.services[domain].endpoint,
+        &coordinator.services[domain].enrollment.pin,
+        coordinator.now()?,
+        coordinator.s13.is_some(),
+        &coordinator.m,
+    )
+}
+pub(super) fn checked_reservation_admission_time(
+    work: &Path,
+    dir: &Path,
+    domain: usize,
+    ordinal: usize,
+    stage: &a::Permission,
+    planned: &a::TicketFields,
+    endpoint: &Path,
+    pin: &p::Pin,
+    now: u64,
+    admitted: bool,
+    metrics: &Metrics,
+) -> Result<u64> {
+    let Some(path) = readmission_path(work, dir, domain, ordinal) else {
         return Ok(planned.admitted_at);
     };
-    let retained =
-        retained_admission_time(&coordinator.work, dir, domain, ordinal, planned.admitted_at)?;
-    if retained != planned.admitted_at {
-        return Ok(retained);
-    }
-    let now = coordinator.now()?;
-    if now < planned.expires {
+    let retained = retained_admission_time(work, dir, domain, ordinal, planned.admitted_at)?;
+    if retained == planned.admitted_at && now < planned.expires {
         return Ok(planned.admitted_at);
     }
-    l::need(coordinator.s13.is_some())?;
+    l::need(admitted)?;
     // A raw request under ACTIVE cannot create a new reservation. An existing
     // exact V row is returned before that barrier, so only Stale demonstrates
     // that this original request was not admitted. Keep that original evidence.
@@ -375,27 +423,48 @@ pub(in super::super) fn reservation_admission_time(
             planned.expires,
         ),
     )?;
-    coordinator.stable(&dir.join("readmission-request-0-00"), &request)?;
-    let response = l::exchange(&coordinator.services[domain].endpoint, &request, 65536)?;
-    coordinator.stable(&dir.join("readmission-response-0-00"), &response)?;
+    if retained != planned.admitted_at {
+        // A timestamp alone is not the retained absence check. Reopen both
+        // exact original records; never renew an expired readmission again.
+        l::need(
+            l::read(
+                &dir.join(format!("readmission-request-{domain}-{ordinal:02}")),
+                65536,
+            )?
+            .as_slice()
+                == request,
+        )?;
+        let response = l::read(
+            &dir.join(format!("readmission-response-{domain}-{ordinal:02}")),
+            65536,
+        )?;
+        l::need(matches!(
+            a::response_body(&response, 1, &planned.request),
+            Err(Error::Stale)
+        ))?;
+        return Ok(retained);
+    }
+    stable_private_file(
+        &dir.join(format!("readmission-request-{domain}-{ordinal:02}")),
+        &request,
+    )?;
+    let response = l::exchange(endpoint, &request, 65536)?;
+    stable_private_file(
+        &dir.join(format!("readmission-response-{domain}-{ordinal:02}")),
+        &response,
+    )?;
     match a::response_body(&response, 1, &planned.request) {
         Err(Error::Stale) => (),
         Err(error) => return Err(error),
         Ok(ticket) => {
-            a::Ticket::verify_retained_request_timing(
-                ticket,
-                &coordinator.services[domain].enrollment.pin,
-                planned,
-                now,
-                &coordinator.m,
-            )?;
+            a::Ticket::verify_retained_request_timing(ticket, pin, planned, now, metrics)?;
             return Err(Error::Stale);
         }
     }
     // The new term is prospective and single-use; the original timestamp,
     // grant, request, object and digest remain intact. The Store atomically
     // rejects a changed expiry if any prior V row appeared before this call.
-    coordinator.stable(&path, &now.to_be_bytes())?;
+    stable_private_file(&path, &now.to_be_bytes())?;
     Ok(now)
 }
 struct Owner {
@@ -2780,6 +2849,49 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nam_delivery_readmission_is_only_exact_original_or_restored_owner_data_slot() {
+        let root = Path::new(l::PRIVATE_NAM_S09);
+        for name in ["p", "recovery/q"] {
+            let work = root
+                .join(name)
+                .join("routes")
+                .join("ab".repeat(32))
+                .join("recv");
+            let dir = work.join("admitted-delivery").join("cd".repeat(32));
+            for domain in 0..2 {
+                assert_eq!(
+                    readmission_path(&work, &dir, domain, 1),
+                    Some(dir.join(format!("readmission-{domain}-01")))
+                );
+            }
+            assert!(readmission_path(&work, &dir, 0, 0).is_none());
+            assert!(readmission_path(&work, &dir, 2, 1).is_none());
+            assert!(readmission_path(&work, &dir, 0, 8).is_none());
+            assert!(
+                readmission_path(&work, &work.join("admitted-delivery/arbitrary"), 0, 1).is_none()
+            );
+            assert!(
+                readmission_path(&work, &root.join("other").join("cd".repeat(32)), 0, 1).is_none()
+            );
+        }
+        for root in [l::PRIVATE_NAM_S07, l::PRIVATE_DPOS_P10, l::PRIVATE_NAM_S09] {
+            for owner in ["q", "r", "recovery/p"] {
+                let work = Path::new(root)
+                    .join(owner)
+                    .join("routes")
+                    .join("ab".repeat(32))
+                    .join("recv");
+                let dir = work.join("admitted-delivery").join("cd".repeat(32));
+                assert!(readmission_path(&work, &dir, 0, 1).is_none());
+            }
+        }
+        let old = Path::new(l::PRIVATE_S30).join("p/send");
+        assert_eq!(
+            readmission_path(&old, &old.join("native-2"), 0, 0),
+            Some(old.join("native-2/readmission-0-00"))
+        );
+    }
     #[test]
     fn nam_standby_provider_restart_preserves_each_immutable_child_request() -> Result<()> {
         let root = Path::new(l::PRIVATE_NAM_S09);
