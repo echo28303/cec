@@ -2239,6 +2239,9 @@ fn run_healthy_nam_owner(raw: &[u8]) -> Result<()> {
     let peer = std::mem::replace(&mut driver.recipient, own_route);
     s30::install_original_admission(&mut driver)?;
     s26::restore_current_startup_inventory(&mut driver)?;
+    startup("HEALTHY_OWNER_ORIGINAL_WRITER", || {
+        driver.restore_healthy_nam_original_writer()
+    })?;
     driver.recipient = peer;
     multi_routes::initialize_healthy_owner(&mut driver)?;
     let listener = s26::listener(&root)?;

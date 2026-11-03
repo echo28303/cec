@@ -774,6 +774,58 @@ impl Driver {
         Ok(Some(result))
     }
 
+    /// Reopen healthy Alice's existing original writer after full startup
+    /// history authentication. Original kits intentionally carry no writer.
+    pub(super) fn restore_healthy_nam_original_writer(&mut self) -> Result<()> {
+        let root = Path::new(l::PRIVATE_NAM_S09).join("p");
+        l::need(self.sender.work == root.join("send") && self.publication_serial > 0)?;
+        let current = self.sender.current()?;
+        certificate(&self.sender.pair, &current)?;
+        let statement = &current.statement;
+        l::need(statement.kind == w::PUBLISH)?;
+        let mut context = statement.generation.to_be_bytes().to_vec();
+        context.extend(statement.session);
+        l::need(l::read(&root.join("writer-context"), 40)?.as_slice() == context)?;
+        let dir = self
+            .sender
+            .work
+            .join(format!("native-{}", self.publication_serial));
+        let retained = v::Transaction::parse(
+            &l::read(&dir.join("committed"), self.sender.pair.capacity.max_body())?,
+            &self.sender.pair,
+        )?;
+        certificate(&self.sender.pair, &retained)?;
+        l::need(retained.encode()? == current.encode()?)?;
+        for domain in 0..2 {
+            let service = &self.sender.services[domain];
+            let lane = &service.enrollment.lane;
+            l::need(
+                statement.generation == lane.writer_generation
+                    && statement.session == lane.writer_session,
+            )?;
+            // Missing private delegation/history refuses; public replay never
+            // recreates a writer, FENCE or a grant for this healthy owner.
+            let saved = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+            let writer = j::Capability12::parse(&saved, &service.enrollment.pin, &self.sender.m)?;
+            l::need(
+                *writer.fields()
+                    == cap_fields(
+                        &service.enrollment,
+                        j::WRITER,
+                        lane.writer_generation,
+                        lane.writer_session,
+                        lane.writer_grant,
+                    ),
+            )?;
+        }
+        self.retain_native_writer(&dir)?;
+        // Service currentness remains live at this boundary; installing saved
+        // capabilities cannot conceal a concurrent change to the signed head.
+        let after = self.sender.current()?;
+        certificate(&self.sender.pair, &after)?;
+        l::need(after.encode()? == current.encode()?)
+    }
+
     pub(super) fn retain_native_writer(&mut self, dir: &Path) -> Result<()> {
         let mut writers = Vec::new();
         for domain in 0..2 {
