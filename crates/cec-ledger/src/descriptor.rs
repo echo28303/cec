@@ -299,9 +299,37 @@ impl NetworkDescriptor {
                 .iter()
                 .map(|m| m.comet_public_key)
                 .collect::<BTreeSet<_>>();
-            if registered != configured
-                || registered.len() != genesis.partition().pools().len()
-                || ((reward_only || core_handover || core_reserve || native_financial)
+            let selected = genesis
+                .partition()
+                .pools()
+                .iter()
+                .filter(|p| p.selected)
+                .map(|p| p.registration.consensus)
+                .collect::<BTreeSet<_>>();
+            // The source-bound Reserve CORE may retain funded paused accounts.
+            // Financial authority is the authenticated selected set, joined by
+            // consensus key rather than registry position. Native/live profiles
+            // retain their original all-registered-equals-four restriction.
+            if registered.len() != genesis.partition().pools().len()
+                // Preserve consensus/financial key separation across every
+                // registration, including accounts absent from the roster.
+                || members.iter().any(|m| registered.contains(&m.cec_public_key))
+                || (if core_reserve {
+                    selected != configured
+                        || members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+                        || genesis.partition().pools().iter().any(|p| {
+                            p.power == 0
+                                || p.registration.retired
+                                || if p.selected {
+                                    p.registration.paused
+                                } else {
+                                    !p.registration.paused || p.self_bond == 0
+                                }
+                        })
+                } else {
+                    registered != configured
+                })
+                || ((reward_only || core_handover || native_financial)
                     && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                         || genesis.partition().pools().iter().any(|p| {
                             !p.selected

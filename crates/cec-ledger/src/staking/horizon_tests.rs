@@ -52,6 +52,172 @@ fn request(mode: RequestMode, pending: Metadata, height: u64) -> Request {
         realized: false,
     }
 }
+
+#[test]
+fn s06_p8_empty_book_preserves_both_owners_completion_and_clock_debt() {
+    let f = super::p8_tests::fixture_p8();
+    let mut s = f.state.clone();
+    let pool = s
+        .genesis
+        .partition()
+        .pools()
+        .iter()
+        .find(|p| p.registration.paused)
+        .unwrap()
+        .registration
+        .pool;
+    let initial = s.account(pool).unwrap().pool.backing;
+    let mut exits = Vec::new();
+    // RESOURCE DATA: stage the two genuine entitlement metadata rows through
+    // the accountant/resource seams, without claiming proof or monetary
+    // acceptance. The guarded wallet journey supplies genuine authorization.
+    for (index, role) in [Role::Delegation, Role::SelfBond].into_iter().enumerate() {
+        let entitlement = s
+            .genesis
+            .partition()
+            .entitlements()
+            .iter()
+            .find(|e| e.pool == pool && e.role == role)
+            .unwrap()
+            .identity;
+        let active = s.initial_metadata(entitlement).unwrap();
+        let id = [180 + index as u8; 32];
+        let pending = s
+            .requested_metadata(&active, active.units, id)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let transition = statement(&s, Action::RequestExit, vec![active], vec![pending.clone()]);
+        let height = s.height + 1;
+        s.begin_finalized(height, height, 0, [30 + index as u8; 32], [99; 32], &[])
+            .unwrap();
+        s.requests
+            .insert(id, request(RequestMode::Fixed, pending.clone(), height));
+        s.requests.get_mut(&id).unwrap().requested_seconds = s.seconds;
+        s.spent.insert(id);
+        s.settle_request(id).unwrap();
+        trade(&mut s, &transition);
+        s.finish_finalized(0, 0).unwrap();
+        let exit = s.realized_metadata(&pending).unwrap();
+        exits.push((id, pending.clone(), exit.clone()));
+        if index == 0 {
+            let transition = statement(&s, Action::RealizeExit, vec![pending], vec![exit]);
+            s.begin_finalized(2, 2, 0, [33; 32], [99; 32], &[]).unwrap();
+            trade(&mut s, &transition);
+            s.requests.get_mut(&id).unwrap().realized = true;
+            s.finish_finalized(0, 0).unwrap();
+        }
+    }
+    assert_eq!(s.height, 3);
+    assert_eq!(s.account(pool).unwrap().pool.backing, Units::ZERO);
+    assert_eq!(s.account(pool).unwrap().pool.supply, Units::ZERO);
+    assert_eq!(s.account(pool).unwrap().held, initial);
+    assert_eq!(s.pool_ids().len(), 5);
+    assert_eq!(s.current().len(), 4);
+    assert_eq!(s.completion_steps, 5);
+    assert_eq!(s.account(pool).unwrap().completion_carries, [1, 1]);
+    assert_eq!(s.completion_block_reserve().unwrap(), 7);
+    let older_maturity = u64::try_from(exits[0].2.maturity_seconds).unwrap();
+    let final_maturity = u64::try_from(exits[1].2.maturity_seconds).unwrap();
+    assert!(older_maturity < final_maturity);
+
+    // Synthetic finite-tail occupancy, not a 4096-block campaign or a forged
+    // monetary replay. Empty shares/power cannot release either owner's debt.
+    let terminal = s.config.initial_height + MAX_BLOCKS as u64 - 1;
+    s.height = terminal - 7;
+    assert!(s.check_completion_horizon(0).is_ok());
+    assert!(s.check_completion_horizon(1).is_err());
+    let mut unrelated = s.clone();
+    unrelated
+        .begin_finalized(s.height + 1, 4, 0, [34; 32], [99; 32], &[])
+        .unwrap();
+    assert_eq!(unrelated.finish_finalized(0, 0), Err(Reject::Bounds));
+    assert!(s.closure_metadata(&exits[0].2).is_err());
+
+    let transition = statement(
+        &s,
+        Action::RealizeExit,
+        vec![exits[1].1.clone()],
+        vec![exits[1].2.clone()],
+    );
+    s.begin_finalized(s.height + 1, 4, 0, [35; 32], [99; 32], &[])
+        .unwrap();
+    trade(&mut s, &transition);
+    s.requests.get_mut(&exits[1].0).unwrap().realized = true;
+    s.finish_finalized(0, 0).unwrap();
+    assert_eq!(s.completion_block_reserve().unwrap(), 6);
+
+    let mut resolved = Vec::new();
+    for (index, maturity) in [older_maturity, final_maturity].into_iter().enumerate() {
+        assert!(s.check_completion_horizon_at(s.height + 1, 0).is_err());
+        assert!(
+            s.check_completion_horizon_at_time(s.height + 1, maturity, 0, 0)
+                .is_ok()
+        );
+        s.begin_finalized(
+            s.height + 1,
+            maturity,
+            0,
+            [36 + index as u8; 32],
+            [99; 32],
+            &[],
+        )
+        .unwrap();
+        s.finish_finalized(0, 0).unwrap();
+        let output = s.closure_metadata(&exits[index].2).unwrap();
+        if index == 0 {
+            assert!(s.closure_metadata(&exits[1].2).is_err());
+        }
+        let transition = statement(
+            &s,
+            Action::Settle,
+            vec![exits[index].2.clone()],
+            vec![output.clone()],
+        );
+        s.begin_finalized(
+            s.height + 1,
+            maturity,
+            0,
+            [38 + index as u8; 32],
+            [99; 32],
+            &[],
+        )
+        .unwrap();
+        trade(&mut s, &transition);
+        s.finish_finalized(0, 0).unwrap();
+        resolved.push(output);
+    }
+    assert_eq!(s.completion_block_reserve().unwrap(), 2);
+    for (index, input) in resolved.into_iter().enumerate() {
+        let (carry, atoms) = s.redeemed_metadata(&input).unwrap();
+        assert_eq!(carry.units, Units::ZERO);
+        let transition = statement(&s, Action::Redeem, vec![input], vec![carry]);
+        s.begin_finalized(
+            s.height + 1,
+            final_maturity,
+            0,
+            [40 + index as u8; 32],
+            [99; 32],
+            &[],
+        )
+        .unwrap();
+        trade(&mut s, &transition);
+        let account = s.account_mut(pool).unwrap();
+        let paid = Units::from_atoms(atoms).unwrap();
+        account.held = account.held.checked_sub(paid).unwrap();
+        account.paid_native += u128::from(paid.get());
+        s.finish_finalized(0, 0).unwrap();
+    }
+    assert_eq!(s.height, terminal);
+    assert_eq!(s.completion_block_reserve().unwrap(), 0);
+    assert_eq!(s.account(pool).unwrap().held, Units::ZERO);
+    assert_eq!(
+        s.account(pool).unwrap().paid_native,
+        u128::from(initial.get())
+    );
+    assert_eq!(s.requests.len(), 2);
+    assert_eq!(s.pool_ids().len(), 5);
+}
 #[test]
 fn s06_p7_horizon_reserve_exact_fit_and_merge_resource_frontier() {
     let (mut s, _) = super::reserve_tests::reserve_fixture();
@@ -357,5 +523,5 @@ fn s06_p7_horizon_counter_codec_bounds_and_current_format() {
     let mut bad = s;
     bad.account_mut(pool).unwrap().completion_carries[0] = MAX_CLAIMS as u32 + 1;
     assert!(bad.encode().is_err());
-    assert!(codec::capacity_bytes(32, 32).unwrap() <= MAX_STATE_BYTES);
+    assert!(codec::capacity_bytes(32, 32, 32).unwrap() <= MAX_STATE_BYTES);
 }

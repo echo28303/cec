@@ -55,6 +55,9 @@ fn build_fixture_sized(rate: u32, small: bool) -> Fixture {
     build_fixture_count(rate, small, 1)
 }
 fn build_fixture_count(rate: u32, small: bool, count: usize) -> Fixture {
+    build_fixture_count_mode(rate, small, count, false)
+}
+fn build_fixture_count_mode(rate: u32, small: bool, count: usize, inactive_core: bool) -> Fixture {
     let proof = nam_artifacts().identity();
     let policy = resource_policy().id().unwrap();
     let network = [43; 32];
@@ -191,7 +194,7 @@ fn build_fixture_count(rate: u32, small: bool, count: usize) -> Fixture {
                         amount: if count == 1 {
                             amount
                         } else {
-                            if count == 5 && i == 3 {
+                            if count == 5 && i == 3 && !inactive_core {
                                 1
                             } else {
                                 (3 + i) as u64
@@ -265,7 +268,9 @@ fn build_fixture_count(rate: u32, small: bool, count: usize) -> Fixture {
         trust_seconds: 5,
         evidence_seconds: 6,
         unbonding_seconds: 7,
-        local_profile: if rate == 0 && count == 1 {
+        local_profile: if inactive_core {
+            reserve_core_profile()
+        } else if rate == 0 && count == 1 {
             cec_core::pndr_s28_capacity::DposI5Local::identity()
         } else {
             commission_core_profile()
@@ -1828,10 +1833,10 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
     {
         assert_eq!(s.diagnostics_for(id).unwrap().funded_rewards, 0);
     }
-    let lifetime_bound = codec::capacity_bytes(32, 32).unwrap();
+    let lifetime_bound = codec::capacity_bytes(32, 32, 32).unwrap();
     assert_eq!(lifetime_bound, 16_288_024);
     assert!(lifetime_bound <= MAX_STATE_BYTES);
-    assert!(codec::capacity_bytes(0, 0).is_err());
+    assert!(codec::capacity_bytes(0, 0, 0).is_err());
     let id = s.pool_ids()[1];
     for field in [0, 1] {
         let mut bad = s.clone();
@@ -2622,3 +2627,6 @@ mod target_tests;
 
 #[path = "horizon_tests.rs"]
 mod horizon_tests;
+
+#[path = "p8_tests.rs"]
+mod p8_tests;

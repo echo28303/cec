@@ -224,7 +224,14 @@ impl State {
                 .and_then(|n| n.checked_add(pools.len() * 16))
                 .is_none_or(|n| n > MAX_CLAIMS)
             || ((config.reward_only() || config.financial_handover())
+                && !config.reserve_withdrawal()
                 && pools.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS)
+            || (config.reserve_withdrawal()
+                && (pools.iter().filter(|p| p.selected).count()
+                    != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+                    || pools.iter().any(|p| {
+                        !p.selected && (!p.registration.paused || p.self_bond == 0 || p.power == 0)
+                    })))
             || (!config.reward_only() && !config.commission_enabled() && pools.len() != 1)
         {
             return Err(Reject::Bounds);
@@ -237,7 +244,15 @@ impl State {
                 &codec::config_bytes(config),
             ],
         );
-        codec::capacity_bytes(pools.len(), genesis.partition().entitlements().len())?;
+        codec::capacity_bytes(
+            pools.len(),
+            genesis.partition().entitlements().len(),
+            if config.reserve_withdrawal() {
+                cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+            } else {
+                pools.len().min(32)
+            },
+        )?;
         let mut accounts = BTreeMap::new();
         for p in pools {
             let r = &p.registration;
@@ -503,7 +518,11 @@ impl State {
         registry::validate(powers)?;
         let pools = self.genesis.partition().pools();
         if powers.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
-            || pools.len() != powers.len()
+            || (if self.config.reserve_withdrawal() {
+                pools.iter().filter(|p| p.selected).count() != powers.len()
+            } else {
+                pools.len() != powers.len()
+            })
             || powers.iter().any(|power| {
                 !pools.iter().any(|p| {
                     p.registration.pool == power.pool
@@ -564,7 +583,7 @@ impl State {
                 }
             }
         }
-        if self.config.native_financial() {
+        if self.config.native_financial() || self.config.reserve_withdrawal() {
             self.validate_fixed_members(&self.current)?;
             for powers in self.history.values() {
                 self.validate_fixed_members(powers)?;

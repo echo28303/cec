@@ -17,11 +17,20 @@ pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Reserve capture records cost 277 bytes each and consume separate history
 /// slots; C + captures <= MAX_CLAIMS, so the same 624-per-shared-slot bound
 /// covers mixed Reserve histories too, without raising the byte/count caps.
-pub(super) fn capacity_bytes(pool_count: usize, entitlements: usize) -> Result<usize> {
-    if pool_count == 0 || pool_count > MAX_CLAIMS || entitlements > MAX_CLAIMS {
+pub(super) fn capacity_bytes(
+    pool_count: usize,
+    entitlements: usize,
+    members: usize,
+) -> Result<usize> {
+    if pool_count == 0
+        || pool_count > MAX_CLAIMS
+        || entitlements > MAX_CLAIMS
+        || members == 0
+        || members > 32
+        || members > pool_count
+    {
         return Err(Reject::Bounds);
     }
-    let members = pool_count.min(32);
     let terms = [
         1024usize, // All scalar fields, framing and count prefixes.
         pool_count.checked_mul(240).ok_or(Reject::Bounds)?,
@@ -111,6 +120,11 @@ impl State {
         capacity_bytes(
             self.pools.len(),
             self.genesis.partition().entitlements().len(),
+            if self.config.reserve_withdrawal() {
+                cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+            } else {
+                self.pools.len().min(32)
+            },
         )
     }
     pub fn encode(&self) -> Result<Vec<u8>> {

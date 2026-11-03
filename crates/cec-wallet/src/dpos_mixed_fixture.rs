@@ -201,13 +201,16 @@ fn certificate(l: &Ledger, r: &Roster, phase: Phase, votes: &[Vote]) -> Certific
 
 impl Core {
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
-        Self::new_mode(root, own, foreign, false, false)
+        Self::new_mode(root, own, foreign, false, false, false)
     }
     pub fn new_delegation(root: &Path, own: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, own, operator, true, false)
+        Self::new_mode(root, own, operator, true, false, false)
     }
     pub fn new_reserve(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true)
+        Self::new_mode(root, delegator, operator, true, true, false)
+    }
+    pub fn new_inactive(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
+        Self::new_mode(root, delegator, operator, true, true, true)
     }
     fn new_mode(
         root: &Path,
@@ -215,6 +218,7 @@ impl Core {
         foreign: FieldBytes,
         delegation: bool,
         reserve: bool,
+        inactive: bool,
     ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
@@ -258,8 +262,16 @@ impl Core {
         };
         let registry = supply::encode_registry(&native, &[]).unwrap();
         // Exact self-bond allocations leave neither financial owner an ordinary note.
-        let own_amount = if reserve { 2 } else { 1_200_000_000 };
-        let foreign_amount = if reserve {
+        let own_amount = if inactive {
+            300
+        } else if reserve {
+            2
+        } else {
+            1_200_000_000
+        };
+        let foreign_amount = if inactive {
+            100
+        } else if reserve {
             4
         } else if delegation {
             400_000_000
@@ -336,7 +348,7 @@ impl Core {
                 policy.id().unwrap(),
             )
             .unwrap();
-        let mut order = (0..4u8)
+        let mut order = (0..if inactive { 5u8 } else { 4u8 })
             .map(|i| {
                 let mut admin_seed = [111 + i; 32];
                 let mut consensus_seed = [121 + i; 32];
@@ -355,16 +367,19 @@ impl Core {
             .collect::<Vec<_>>();
         order.sort_by_key(|(pool, _, _)| *pool);
         for (rank, (_, operator, consensus)) in order.into_iter().enumerate() {
+            let paused = inactive && rank == 1;
             let rate = if reserve && rank == 1 {
                 333_333
             } else {
-                [0, 250_000, 500_000, 1_000_000][rank]
+                [0, 250_000, 500_000, 1_000_000][rank % 4]
             };
             let registration = gp::Registration {
                 pool: gp::stable_pool_id([9; 32], operator.verifying_key().to_bytes()),
                 operator: operator.verifying_key().to_bytes(),
                 consensus: consensus.verifying_key().to_bytes(),
-                financial_owner: owner(if delegation || rank == 2 {
+                financial_owner: owner(if inactive && !paused {
+                    field(44)
+                } else if delegation || rank == 2 {
                     foreign
                 } else {
                     own
@@ -375,7 +390,7 @@ impl Core {
                 self_bond_minimum: 1,
                 metadata: "Core component pool".into(),
                 sequence: 0,
-                paused: false,
+                paused,
                 retired: false,
             };
             plan.registrations.push(gp::SignedRegistration {
@@ -411,7 +426,12 @@ impl Core {
             )
             .unwrap();
         let owners = gp::OwnerArtifacts::derive().unwrap();
-        for (ordinal, secret) in [(0, own), (1, foreign)] {
+        let funding = if inactive {
+            vec![(0, own), (1, foreign), (2, field(44))]
+        } else {
+            vec![(0, own), (1, foreign)]
+        };
+        for (ordinal, secret) in funding {
             let instruction = gp::Instruction {
                 allocation: gp::AllocationKey {
                     asset: NATIVE,
@@ -430,7 +450,9 @@ impl Core {
                         .filter(|r| r.registration.financial_owner == owner(secret))
                         .map(|r| gp::Leg {
                             pool: r.registration.pool,
-                            amount: if reserve {
+                            amount: if inactive && r.registration.paused {
+                                foreign_amount
+                            } else if reserve {
                                 1
                             } else if !delegation && r.registration.pool == own_pool {
                                 1_000_000_000
@@ -473,7 +495,7 @@ impl Core {
             policy: policy.id().unwrap(),
         };
         let g = Genesis::authenticate(&bytes, &trust).unwrap();
-        let roster = g.partition().pools().iter().zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
+        let roster = g.partition().pools().iter().filter(|p| p.selected).zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
         let descriptor = cj::encode(&serde_json::json!({
             "schema_version":"cec-network-dpos-s05-p8-core-v1", "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},

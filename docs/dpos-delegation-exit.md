@@ -511,3 +511,56 @@ An ordinary payment acquires its own completion reservation when its exact
 candidate is retained. Its private nullifier is not publicly linked to the payout
 commitment to retire an invented promise for all future recipient/change spending.
 The joined monetary case separately spends only the exact Reserve payout.
+
+## Initially inactive pool: independent final-share exit (S06-P8)
+
+The source-bound Reserve CORE descriptor can retain bounded funded, signed-paused
+registrations in addition to its exactly four selected financial members. The
+roster joins selected consensus keys explicitly; registration order never maps an
+inactive account to a financial writer. Current and retained authority snapshots
+keep those same four selected pool/key identities. Existing native/live profiles
+still require their original registration/roster counts and permissions. The
+additional accounts use the existing claim, state-byte and lifetime caps; account
+inventory and authority size are counted separately in the encoded-state envelope.
+
+A paused registration with no effective or emitted future power uses the existing
+inactive request-finality rule. The delegator and operator independently authorize
+full exits of their own claims. When the last owner exits all remaining units S
+against backing B, the existing `floor(B*S/S)` conversion moves exactly B into held
+and derives backing=0 and supply=0. Older exit assets already in held, commission
+Reserve and other owners' rights are excluded. No new Closed flag, forced pool-wide
+withdrawal, disposal authority, registration deletion or cohort reset is needed.
+The pool remains readable with its sources, claims, results, liability history and
+completion obligations intact. Empty backing does not grant payout clearance.
+
+Each owner's immutable result starts its own maturity/deadline at that owner's
+actual finalized request. Both owners can realize, Settle and Redeem after the
+share book becomes empty, subject to current maturity, evidence and liability
+checks. Held debits only the paid native atoms. A canonical zero Mature carry is
+retained without creating a zero-valued ordinary note. Paid historical flow and
+consumed claim ancestors remain separate from current stock. Accepted inclusion
+can still be audited after later evidence makes current settlement refuse.
+
+The genuine joined check uses five authenticated registrations/four original
+writers, distinct D/O financial owners without liquid genesis funding, and a
+paused book with D300/O100 atoms. D first leaves 300 held; O's last-share exit
+moves only the remaining 100. Independent original-maturity payouts debit each
+owner's amount. D's original encrypted wallet reopens and spends only that exact
+post-closure note as recipient1 + D change299 + fee0; O's payout stays separate.
+Stage interruption/exact retry covers both final-share closure and the older
+payout. Common replay, original writer reopens and independently imported public
+page closures preserve both histories. Missing archive dependencies or later
+private successors refuse; imports remain guarded.
+
+P7 completion-block and readiness-clock admission continues alongside private
+plan/claim, native-note, byte and journal reservations. Resource-only exact-tail
+checks cover both owners together; zero shares or power cancels no promise.
+Block, time, evidence and delivery inputs remain COMPONENT DATA. This establishes
+completion for a pool already paused at genesis, not live membership removal,
+active commission cleanup, deposit/reopening, a new cohort or whole-network
+termination. Direct redelegation and native/membership/protection joins remain
+separate work. The next direct-redelegation boundary is one same-owner source
+claim and one funded eligible destination, with an atomic move preserving both
+exposures, seven-day source liability, anti-chaining and effective power/rewards.
+Specify that joined contract before implementation; a liquid exit/redeposit is
+not a direct-redelegation substitute.

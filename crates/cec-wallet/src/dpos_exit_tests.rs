@@ -1257,3 +1257,6 @@ fn delegation_lifecycle(with_settlement: bool, with_redemption: bool) {
 
 #[path = "dpos_reserve_exit_tests.rs"]
 mod reserve_exit;
+
+#[path = "dpos_pool_closure_tests.rs"]
+mod pool_closure;

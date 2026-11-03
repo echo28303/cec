@@ -31,7 +31,7 @@ fn commit_at(
     confirm(core, store, &plan, &candidate);
     (plan, candidate)
 }
-fn refuse_private(
+pub(super) fn refuse_private(
     root: &Path,
     label: &str,
     core: &mut Core,
@@ -58,7 +58,7 @@ fn refuse_private(
         "{label}"
     );
 }
-fn first_file(directory: &Path) -> Option<std::path::PathBuf> {
+pub(super) fn first_file(directory: &Path) -> Option<std::path::PathBuf> {
     for entry in fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
@@ -87,7 +87,12 @@ fn observed(core: &Core, result: &ExitResult, seconds: u64) -> ObservedEvidence 
 }
 /// A prepared genuine proof is insufficient if its containing block has evidence.
 /// Reducer-only alternate history never forks a financial signer journal.
-fn evidence_refuses(core: &mut Core, candidate: &Candidate, result: &ExitResult, seconds: u64) {
+pub(super) fn evidence_refuses(
+    core: &mut Core,
+    candidate: &Candidate,
+    result: &ExitResult,
+    seconds: u64,
+) {
     let crypto = cec_crypto::NativeCrypto::new();
     let entries = core.certified_entries(Some(candidate));
     let (ctx, native) = core.next_input(seconds, 0, vec![]);
