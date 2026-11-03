@@ -444,7 +444,12 @@ impl Run {
                 .join(NAMES[n])
                 .join("receive-key.cipher");
             let locator = pin(&key)?.sha256_hex;
-            recipients.insert(locator.clone(),json!({"enrollment":pin(&endpoint.join("routes").join(locator).join("enrollment"))?,"key_cipher":pin(&key)?}));
+            // S30's single original-authorized outgoing namespace is carried
+            // by the endpoint enrollment; its per-key route stores recv/ only.
+            recipients.insert(
+                locator,
+                json!({"enrollment":pin(&endpoint.join("enrollment"))?,"key_cipher":pin(&key)?}),
+            );
         }
         let trust = self.recovery_trust()?;
         let c = self.genesis.ledger().context();
