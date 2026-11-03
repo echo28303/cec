@@ -1216,17 +1216,16 @@ impl Run {
             "recovery-provision" => {
                 let mut owner = self.published(0, &self.config(0, target, false)?)?;
                 let seed = supply_authority_seed(&self.root, "issuer_k0")?;
-                let key = ck(
-                    owner
-                        .wallet
-                        .provision_nam_authority(crate::NamAuthorityPurpose::Issuer, *seed),
-                    "RECOVERY_PROVISION_ISSUER",
-                )?;
+                let expected_key = ed25519_dalek::SigningKey::from_bytes(&seed)
+                    .verifying_key()
+                    .to_bytes();
                 let keys = self.supply_keys()?;
                 need(
-                    hex::encode(key) == keys["issuer_k0"],
+                    hex::encode(expected_key) == keys["issuer_k0"],
                     "RECOVERY_SELECTED_ISSUER",
                 )?;
+                // Authenticate the issuer before a private publication advances
+                // the wallet head and invalidates this view's existing lease.
                 let registry = ck(owner.view.nam_registry(), "RECOVERY_CURRENT_ISSUER")?;
                 need(
                     registry
@@ -1234,9 +1233,16 @@ impl Run {
                         .get(&hash(
                             self.input["token_b_hex"].as_str().ok_or("RECOVERY_B")?,
                         )?)
-                        .is_some_and(|t| t.issuer == key),
+                        .is_some_and(|t| t.issuer == expected_key),
                     "RECOVERY_GENESIS_B_ISSUER_MATCH",
                 )?;
+                let key = ck(
+                    owner
+                        .wallet
+                        .provision_nam_authority(crate::NamAuthorityPurpose::Issuer, *seed),
+                    "RECOVERY_PROVISION_ISSUER",
+                )?;
+                need(key == expected_key, "RECOVERY_PROVISION_EXACT_SAME_ISSUER")?;
                 save(
                     &self.root.join("recovery-provisioned.json"),
                     &json!({"status":"PASS","issuer":hex::encode(key),"ordinary_holder_authorities":0}),
