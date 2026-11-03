@@ -1756,6 +1756,9 @@ class Journey:
 
     def start_recovery_history(self, through):
         """Serve original public bytes independently of the lost private device."""
+        if (self.history_server is not None and self.history_server.poll() is None
+                and getattr(self, 'history_through', None) == through):
+            return
         private_dir(ROOT/'history-service')
         corpus = ROOT/'history-service'/f'prefix-{through}'
         private_dir(corpus)
@@ -1796,6 +1799,7 @@ class Journey:
                    and checkpoint.block == (corpus/f'block-{through}.json').read_bytes()
                    and checkpoint.commit == (corpus/f'commit-{through}.json').read_bytes(),
                    'ORIGINAL_HISTORY_ENDPOINT_READY', seconds=60)
+        self.history_through = through
 
     def lifecycle(self, label, operation, deadline_ns=None):
         """Use this startup's validated Run while retaining each current-state result."""
@@ -1839,6 +1843,41 @@ class Journey:
              'same_validated_run': True})
         return result
 
+    def recovery_recorded_surfaces(self, stage, rows):
+        """Retain original typed bytes; status availability is not a finality proof."""
+        tx = read(ROOT/f'recovery-submitted-{stage}.json')['transaction']
+        heights = {row.get('checkpoint_height') for row in rows}
+        need(len(rows) == 4 and all(row.get('status') == 'CHECKPOINTED'
+             and row.get('tx_id_hex') == tx for row in rows)
+             and len(heights) == 1 and all(type(height) is int and height > 0 for height in heights),
+             'EXACT_RETAINED_RECOVERY_RECEIPT_CONTEXT')
+        receipts = [row.get('receipt_b64') for row in rows]
+        need(all(type(value) is str and value for value in receipts)
+             and len(set(receipts)) == 1, 'EXACT_COMMON_RETAINED_RECOVERY_RECEIPT_REQUIRED')
+        receipt = base64.b64decode(receipts[0], validate=True)
+        need(receipt and base64.b64encode(receipt).decode() == receipts[0],
+             'CANONICAL_RETAINED_RECOVERY_RECEIPT_REQUIRED')
+        # The complete canonical receipt already came from the original four
+        # observations. Do not request a later rendering or synthesize a quorum.
+        exact(ROOT/'surfaces'/f'recovery-receipt-{stage}.json', encoded({
+              'artifact_b64': receipts[0], 'kind': 'receipt', 'tx_id_hex': tx}))
+        for kind in ('payment', 'reservation_certificate', 'receipt'):
+            path = ROOT/'surfaces'/f'recovery-{kind}-{stage}.json'
+            need(path.is_file(), 'SETTLED_CAPTURE_REQUIRES_RECEIPT_ONLY_ARTIFACT_CONTINUATION')
+            response = read(path)
+            need(response.get('tx_id_hex') == tx and response.get('kind') == kind,
+                 'EXACT_RETAINED_RECOVERY_ARTIFACT_CONTEXT')
+            raw = base64.b64decode(response['artifact_b64'], validate=True)
+            need(raw and base64.b64encode(raw).decode() == response['artifact_b64'],
+                 'CANONICAL_RETAINED_RECOVERY_ARTIFACT_REQUIRED')
+            exact(ROOT/'surfaces'/f'recovery-{kind}-{stage}.bin', raw)
+
+    def recovery_capture_marker(self, stage, through):
+        tx = read(ROOT/f'recovery-submitted-{stage}.json')['transaction']
+        exact(ROOT/f'recovery-captured-{stage}.json', encoded({
+              'height': through, 'transaction': tx,
+              'publish_vote_export': 'NOT_CAPTURED_CURRENT_API_AUTHORITY'}))
+
     def recovery_settlement(self, stage):
         """Capture only the original submitted transaction; never authorize a retry."""
         submitted = read(ROOT/f'recovery-submitted-{stage}.json')
@@ -1860,21 +1899,28 @@ class Journey:
         self.until(lambda: min(self.api(index, 'get_health')['height'] for index in range(4)),
                    lambda height: height >= through, 'RECOVERY_FOLLOW_ON_HEADER', seconds=240)
         self.history(through)
-        for kind in ['payment', 'reservation_certificate', 'publish_vote', 'receipt']:
+        for kind in ('payment', 'reservation_certificate'):
             path = ROOT/'surfaces'/f'recovery-{kind}-{stage}.json'
             response = read(path) if path.exists() else self.api(0, 'get_artifact', tx_id_hex=tx, kind=kind)
             exact(path, encoded(response))
             exact(ROOT/'surfaces'/f'recovery-{kind}-{stage}.bin',
                   base64.b64decode(response['artifact_b64'], validate=True))
+        self.recovery_recorded_surfaces(stage, rows)
         self.start_recovery_history(through)
-        exact(ROOT/f'recovery-captured-{stage}.json', encoded({'height': through, 'transaction': tx}))
+        self.recovery_capture_marker(stage, through)
         return through
 
     def recovery_retained_height(self, stage):
         """A complete captured route can resume receipt work without another start."""
         captured = ROOT/f'recovery-captured-{stage}.json'
         if captured.exists():
-            through = read(captured)['height']
+            retained = read(captured)
+            through = retained['height']
+            rows = read(ROOT/f'recovery-{stage}-node-observations.json')
+            need(retained['transaction'] == read(ROOT/f'recovery-submitted-{stage}.json')['transaction']
+                 and all(row.get('checkpoint_height') == through-1 for row in rows),
+                 'EXACT_RETAINED_RECOVERY_CAPTURE_CONTEXT')
+            self.recovery_recorded_surfaces(stage, rows)
         else:
             hints = ROOT/f'recovery-{stage}-node-observations.json'
             submitted = ROOT/f'recovery-submitted-{stage}.json'
@@ -1886,17 +1932,14 @@ class Journey:
                  and all(row.get('status') == 'CHECKPOINTED' for row in rows),
                  'EXACT_RETAINED_RECOVERY_INCLUSION_HINT')
             through = next(iter(heights))+1
-            if not all((ROOT/'history'/f'{kind}-{height}.json').is_file()
-                       for height in range(1, through+1) for kind in ('block', 'commit', 'replay')):
-                return None
-            if not all((ROOT/'surfaces'/f'recovery-{kind}-{stage}.{suffix}').is_file()
-                       for kind in ('payment', 'reservation_certificate', 'publish_vote', 'receipt')
-                       for suffix in ('json', 'bin')):
-                return None
-            # These are availability hints only. The ordinary inspector and
-            # independent final replay authenticate the retained native prefix.
-            self.start_recovery_history(through)
-            exact(captured, encoded({'height': through, 'transaction': read(submitted)['transaction']}))
+            need(all((ROOT/'history'/f'{kind}-{height}.json').is_file()
+                     for height in range(1, through+1) for kind in ('block', 'commit', 'replay')),
+                 'SETTLED_CAPTURE_REQUIRES_RECEIPT_ONLY_HISTORY_CONTINUATION')
+            # Original receipt materialization performs no RPC, owner command,
+            # native restart, proof or publication. Later ordinary inspection and
+            # full signed replay authenticate the retained native prefix.
+            self.recovery_recorded_surfaces(stage, rows)
+            self.recovery_capture_marker(stage, through)
         need(type(through) is int and 0 < through <= read(ROOT/'forecast.json')['max_native_height']
              and all((ROOT/'history'/f'{kind}-{height}.json').is_file()
                      for height in range(1, through+1) for kind in ('block', 'commit', 'replay')),
@@ -1989,7 +2032,9 @@ class Journey:
             previous = 1
             for stage in ('i', 'm'):
                 through = self.recovery_retained_height(stage)
-                if through is None:
+                if through is not None:
+                    self.start_recovery_history(through)
+                else:
                     def ready(deadline):
                         need(time.monotonic() < deadline, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
                         start(f'recovery-native-start-{stage}', deadline)
@@ -2011,7 +2056,9 @@ class Journey:
             step('recovery-stale-writer-check', 'restored/recovery-stale-writer-refusal.json')
             step('recovery-bob-observe', f'recovery-bob-{previous}-snapshot.json', previous)
             final = self.recovery_retained_height('o')
-            if final is None:
+            if final is not None:
+                self.start_recovery_history(final)
+            else:
                 def ready(deadline):
                     need(time.monotonic() < deadline, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
                     if not native_running:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Focused supervisor checks; no financial worker or native network is launched."""
 import importlib.util
+import base64
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,66 @@ class ControllerChecks(unittest.TestCase):
             self.assertEqual(len(callbacks), 1)
             self.assertFalse(controller.read(folder/'wait.json')['completed_without_native_ready'])
             capture.stop()
+
+    def recovery_receipt_fixture(self, root):
+        tx = 'ab'*32
+        receipt = b'original canonical receipt bytes'
+        controller.save(root/'recovery-submitted-i.json', {'transaction': tx, 'command': 'original-command'})
+        controller.save(root/'recovery-operation-i.json', {'command': 'original-command', 'proof': 'original'})
+        controller.save(root/'forecast.json', {'max_native_height': 48})
+        rows = [{'status': 'CHECKPOINTED', 'checkpoint_height': 3, 'tx_id_hex': tx,
+                 'receipt_b64': base64.b64encode(receipt).decode()} for _ in range(4)]
+        controller.save(root/'recovery-i-node-observations.json', rows)
+        (root/'history').mkdir()
+        (root/'surfaces').mkdir()
+        for height in range(1, 5):
+            for kind in ('block', 'commit', 'replay'):
+                (root/'history'/f'{kind}-{height}.json').write_bytes(b'exact original public source')
+        for kind in ('payment', 'reservation_certificate'):
+            raw = ('original '+kind).encode()
+            controller.save(root/'surfaces'/f'recovery-{kind}-i.json', {
+                'tx_id_hex': tx, 'kind': kind, 'artifact_b64': base64.b64encode(raw).decode()})
+            (root/'surfaces'/f'recovery-{kind}-i.bin').write_bytes(raw)
+        journey = controller.Journey.__new__(controller.Journey)
+        journey.api = lambda *args, **kwargs: self.fail('settled receipt continuation made an RPC')
+        journey.start_recovery_history = lambda *args: self.fail('settled receipt continuation started a service')
+        return journey, receipt, rows
+
+    def test_settled_capture_resumes_from_exact_receipt_without_financial_phase(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            journey, receipt, _ = self.recovery_receipt_fixture(root)
+            original = {path: path.read_bytes() for path in root.rglob('*') if path.is_file()}
+            with patch.object(controller, 'ROOT', root):
+                self.assertEqual(journey.recovery_retained_height('i'), 4)
+                self.assertEqual(journey.recovery_retained_height('i'), 4)
+            self.assertTrue(all(path.read_bytes() == raw for path, raw in original.items()))
+            self.assertEqual((root/'surfaces/recovery-receipt-i.bin').read_bytes(), receipt)
+            self.assertEqual(controller.read(root/'recovery-captured-i.json')['publish_vote_export'],
+                             'NOT_CAPTURED_CURRENT_API_AUTHORITY')
+            self.assertFalse((root/'surfaces/recovery-publish_vote-i.bin').exists())
+
+    def test_settled_capture_missing_prefix_never_selects_financial_retry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            journey, _, _ = self.recovery_receipt_fixture(root)
+            (root/'history/commit-4.json').unlink()
+            with patch.object(controller, 'ROOT', root):
+                with self.assertRaisesRegex(RuntimeError, 'RECEIPT_ONLY_HISTORY_CONTINUATION'):
+                    journey.recovery_retained_height('i')
+            self.assertFalse((root/'recovery-captured-i.json').exists())
+
+    def test_settled_receipt_disagreement_refuses_without_capture_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            journey, _, rows = self.recovery_receipt_fixture(root)
+            rows[-1]['receipt_b64'] = base64.b64encode(b'different receipt bytes').decode()
+            # Mutating this isolated unsigned fixture models a source disagreement.
+            (root/'recovery-i-node-observations.json').write_bytes(controller.encoded(rows))
+            with patch.object(controller, 'ROOT', root):
+                with self.assertRaisesRegex(RuntimeError, 'COMMON_RETAINED_RECOVERY_RECEIPT_REQUIRED'):
+                    journey.recovery_retained_height('i')
+            self.assertFalse((root/'recovery-captured-i.json').exists())
 
     def test_coordinator_readiness_frames_denied_probe_without_empty_connections(self):
         script = (
