@@ -2792,6 +2792,33 @@ fn s30_existing_original_publication_survives_enrollment_and_reopen() -> Result<
     }
     for slot in 0..2 {
         stores[slot].migration_activate(&credentials[slot].maintenance, &proof)?;
+        // The read-only current-writer probe uses the same genuine S28
+        // credential after enrollment, without changing signed authority.
+        let query = random()?;
+        let request = v::request_for_capacity(
+            v::CURRENT_WRITER_AUTHORITY,
+            &originals[slot].credentials.writer,
+            query,
+            &[],
+            capacity,
+        )?;
+        let header = v::Header::parse_for_capacity(
+            request.len() - 4,
+            &request[4..4 + v::HEADER],
+            &stores[slot].pin(),
+            &metrics,
+            capacity,
+        )?;
+        let before = stores[slot]
+            .migration_accounting(&credentials[slot].discovery)?
+            .encode();
+        assert!(stores[slot].handle_publication(&header, &[])?.is_empty());
+        assert_eq!(
+            stores[slot]
+                .migration_accounting(&credentials[slot].discovery)?
+                .encode(),
+            before
+        );
         assert!(
             stores[slot]
                 .publication_current(&originals[slot].credentials.read)?

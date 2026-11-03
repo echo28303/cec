@@ -1493,6 +1493,85 @@ fn laboratory_schedule_counts_expired_sets_and_strict_profile_boundaries() -> R 
 }
 
 #[test]
+fn current_writer_authority_probe_is_bodyless_and_preserves_publication_state() -> R {
+    use std::sync::atomic::AtomicBool;
+    let mut f = Fixture::new("u")?;
+    f.bootstrap()?;
+    let fence = f.statement(w::FENCE)?;
+    let fenced = f.commit(&fence)?;
+    let writer = f
+        .s(0)?
+        .publication_writer(&f.d[0].credentials.recovery, &fenced)?;
+    for domain in &mut f.d {
+        drop(domain.store.take());
+    }
+    let node = mailbox::Node::open_with_clock(&f.d[0].root, f.m.clone(), f.clock.clone())?;
+    let store = node.test_store();
+    let endpoint = f.d[0].root.join("m.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| -> R {
+        let stopped = stop.clone();
+        let service = scope.spawn(move || node.serve(stopped));
+        let result = (|| -> R {
+            let before = store.test_publication_oracle()?;
+            let current = store
+                .publication_current(&f.d[0].credentials.read)?
+                .encode()?;
+            let allocations = f.m.snapshot()[mailbox::metric::BODY_ALLOCS];
+            for cap in [
+                &writer,
+                &f.d[0].credentials.writer, // genuine previous epoch
+                &f.d[0].credentials.read,   // wrong right
+                &f.d[1].credentials.writer, // genuine other service/context
+            ] {
+                let query = random()?;
+                let request = v::request(v::CURRENT_WRITER_AUTHORITY, cap, query, &[])?;
+                need(request.len() == 420)?;
+                let response = mailbox::laboratory::exchange(&endpoint, &request, 47)?;
+                if cap.bytes() == writer.bytes() {
+                    need(
+                        v::response_body(&response, v::CURRENT_WRITER_AUTHORITY, &query)?
+                            .is_empty(),
+                    )?;
+                } else {
+                    need(
+                        response.as_slice()
+                            == p::response(0, &[0; 32], Err(Error::Denied)).as_slice(),
+                    )?;
+                }
+            }
+            // A body-bearing authority request is refused before allocation.
+            let mut invalid = v::request(v::CURRENT_WRITER_AUTHORITY, &writer, random()?, &[])?;
+            invalid[..4].copy_from_slice(&417u32.to_be_bytes());
+            invalid[416..420].copy_from_slice(&1u32.to_be_bytes());
+            let response = mailbox::laboratory::exchange(&endpoint, &invalid, 47)?;
+            need(response.as_slice() == p::response(0, &[0; 32], Err(Error::Denied)).as_slice())?;
+            need(
+                v::request_for_capacity(
+                    v::CURRENT_WRITER_AUTHORITY,
+                    &writer,
+                    random()?,
+                    &[],
+                    w::Capacity::DposI5LocalV1,
+                )
+                .is_err(),
+            )?;
+            need(f.m.snapshot()[mailbox::metric::BODY_ALLOCS] == allocations)?;
+            need(store.test_publication_oracle()? == before)?;
+            need(
+                store
+                    .publication_current(&f.d[0].credentials.read)?
+                    .encode()?
+                    == current,
+            )
+        })();
+        stop.store(true, Ordering::SeqCst);
+        service.join().map_err(|_| Error::StorageUnavailable)??;
+        result
+    })
+}
+
+#[test]
 fn node_dispatch_classifies_authenticated_old_writer_before_body_allocation() -> R {
     use std::sync::atomic::AtomicBool;
     let mut f = Fixture::new("n")?;

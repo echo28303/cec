@@ -32,6 +32,9 @@ pub const RETAIN_TERMINAL: u8 = 10;
 pub const ESCAPE: u8 = 11;
 pub const GET_ESCAPE: u8 = 12;
 pub const GET_ESCAPE_FOR: u8 = 13;
+/// Read-only current WRITER check, without historical DATA authorization.
+/// Success is an observation at this store point, never a mutation permit.
+pub const CURRENT_WRITER_AUTHORITY: u8 = 14;
 pub const HEADER: usize = 416;
 pub const MAX_BODY: usize = 32768;
 pub const MAX_WIRE: usize = wire::S28Local::MAX_BODY_BYTES + HEADER + 4;
@@ -875,6 +878,17 @@ impl Store {
             return Err(Error::IntegrityFailure);
         }
         Ok(())
+    }
+    pub(crate) fn publication_writer_authority(&self, cap: &Capability12) -> Result<()> {
+        if self.publication_capacity()? == Capacity::DposI5LocalV1 {
+            return Err(Error::Denied);
+        }
+        // Use the same current authorization as new publication mutations;
+        // historical signed credentials must not take the DATA retry path.
+        self.publication_auth(cap, &[j::WRITER])?;
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.publication_auth(cap, &[j::WRITER])?;
+        self.publication_check_writer(cap)
     }
     /// Owner-local, once, before the first P3 mutation. Only ZERO may bootstrap;
     /// a genuine complete first PUBLISH must establish native authority.
@@ -2754,13 +2768,15 @@ impl Header {
     ) -> Result<Self> {
         if raw.len() != HEADER
             || &raw[..9] != b"PNDRPUBQ\x01"
-            || !(PREPARE..=GET_ESCAPE_FOR).contains(&raw[9])
+            || !(PREPARE..=CURRENT_WRITER_AUTHORITY).contains(&raw[9])
+            || (raw[9] == CURRENT_WRITER_AUTHORITY && capacity == Capacity::DposI5LocalV1)
         {
             return Err(Error::Invalid);
         }
         let length =
             u32::from_be_bytes(raw[412..416].try_into().map_err(|_| Error::Invalid)?) as usize;
         if length > capacity.max_body()
+            || (raw[9] == CURRENT_WRITER_AUTHORITY && length != 0)
             || HEADER.checked_add(length) != Some(declared)
             || declared + 4 > MAX_WIRE
         {
@@ -2786,7 +2802,9 @@ pub fn request_for_capacity(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if !(PREPARE..=GET_ESCAPE_FOR).contains(&op)
+    if !(PREPARE..=CURRENT_WRITER_AUTHORITY).contains(&op)
+        || (op == CURRENT_WRITER_AUTHORITY
+            && (!body.is_empty() || capacity == Capacity::DposI5LocalV1))
         || body.len() > capacity.max_body()
         || HEADER
             .checked_add(body.len())
@@ -2870,6 +2888,13 @@ impl Store {
     pub fn handle_publication(&self, h: &Header, body: &[u8]) -> Result<Vec<u8>> {
         if body.len() != h.length || body.len() > self.publication_capacity()?.max_body() {
             return Err(Error::Invalid);
+        }
+        if h.op == CURRENT_WRITER_AUTHORITY {
+            if !body.is_empty() {
+                return Err(Error::Invalid);
+            }
+            self.publication_writer_authority(&h.capability)?;
+            return Ok(Vec::new());
         }
         self.authorize_publication_header(&h.capability)?;
         let pair = self.publication_request_pair(h.op, body)?;

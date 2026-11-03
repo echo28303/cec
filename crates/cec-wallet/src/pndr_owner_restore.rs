@@ -1084,7 +1084,7 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
         .as_slice()
         .try_into()
         .map_err(|_| WalletError::Artifact)?;
-    let _source = NamHistorySourceV1::decode(
+    let source = NamHistorySourceV1::decode(
         &read(&inputs.join("history-trust"), MAX_HISTORY_SOURCE_BYTES)?,
         &original,
     )?;
@@ -1107,7 +1107,7 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     if selected.anchor.arrangement_generation() != 1 || selected.anchor.original() != &original {
         return Err(WalletError::RecoveryGuarded);
     }
-    let current_pair = selected.anchor.pair();
+    let current_pair = selected.anchor.pair().clone();
     let discovered = decode_discovery(
         &guarded(protection::coordinator_request_for_capacity(
             &coordinator,
@@ -1115,11 +1115,11 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
             &[],
             pair.capacity,
         ))?,
-        current_pair,
+        &current_pair,
     )?;
     let fence = committed(
         &read(&restored.join("same-pair-fence"), pair.capacity.max_body())?,
-        current_pair,
+        &current_pair,
     )?;
     let writer = read(&restored.join("writer-context"), 40)?;
     let generation = u64::from_be_bytes(
@@ -1135,12 +1135,40 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
         .try_into()
         .map_err(|_| WalletError::Artifact)?;
     check_nam_fenced_resume(
-        current_pair,
+        &current_pair,
         &discovered.current,
         &fence,
         &discovered.history,
         generation,
         session,
+    )?;
+    // Current journal certificates do not replace a fresh independently
+    // authenticated two-provider challenge at this observation boundary.
+    let binding =
+        cec_core::pndr_nam_binding::verify(&source.binding).map_err(|_| WalletError::Network)?;
+    let verifier = &binding.workers["verifier"];
+    let mut entropy = [0u8; 32];
+    {
+        use rand_core::RngCore;
+        rand_core::OsRng
+            .try_fill_bytes(&mut entropy)
+            .map_err(|_| WalletError::Crypto)?;
+    }
+    let authority = publication_authority(
+        &coordinator,
+        cec_abci::pndr_transport::ArchiveCodec::S28LocalV1,
+        &WorkerPin {
+            path: verifier.path.clone(),
+            sha256: verifier.sha256,
+        },
+        current_pair.clone(),
+        &discovered.current,
+        &restored.join(format!("stale-writer-observer-{}", hex::encode(entropy))),
+        Some(selected.anchor),
+    )?;
+    restore_stage(
+        "STALE_WRITER_CURRENT_BEFORE",
+        guarded(authority.verify_existing(discovered.current.statement().native.head)),
     )?;
     let bytes = read(path, 2 * 1024 * 1024)?;
     let artifact: P10StaleWriterRequest =
@@ -1209,15 +1237,68 @@ pub(crate) fn nam_check_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
     stream
         .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|_| WalletError::Io)?;
+    let mut query = b"CEC-NAM-CURRENT-WRITER-AUTH-PROBE-v1\0".to_vec();
+    query.extend(entropy);
+    query.extend(guarded(fence.statement().identity())?);
+    query.extend(discovered.current.statement().native.head);
+    query.extend(generation.to_be_bytes());
+    query.extend(session);
+    query.extend(Sha256::digest(cap));
+    query.push(domain as u8);
+    let probe = nam_current_writer_auth_header(&request, Sha256::digest(query).into())?;
+    stream.write_all(&probe).map_err(|_| WalletError::Io)?;
     stream
-        .write_all(&request[..420])
+        .shutdown(std::net::Shutdown::Write)
         .map_err(|_| WalletError::Io)?;
     let mut response = [0u8; 47];
     stream
         .read_exact(&mut response)
         .map_err(|_| WalletError::RecoveryGuarded)?;
-    p10_stale_writer_denial(&response)?;
+    restore_stage(
+        "STALE_WRITER_AUTHORIZATION_DENIAL",
+        p10_stale_writer_denial(&response),
+    )?;
+    let mut trailing = [0u8; 1];
+    if stream
+        .read(&mut trailing)
+        .map_err(|_| WalletError::RecoveryGuarded)?
+        != 0
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    restore_stage(
+        "STALE_WRITER_CURRENT_AFTER",
+        guarded(authority.verify_existing(discovered.current.statement().native.head)),
+    )?;
     Ok(Sha256::digest(bytes.as_slice()).into())
+}
+
+/// Derive a read-only current-authority probe from the genuine saved request.
+/// The signed WRITER is unchanged. No old publication body is sent, and the
+/// existing historical publication/retrieval operations retain their behavior.
+fn nam_current_writer_auth_header(saved: &[u8], query: [u8; 32]) -> Result<Vec<u8>> {
+    const CURRENT_WRITER_AUTHORITY: u8 = 14;
+    if saved.len() < 420
+        || saved[4..13] != *b"PNDRPUBQ\x01"
+        || saved[13] != 1
+        || query == [0; 32]
+        || u32::from_be_bytes(saved[..4].try_into().map_err(|_| WalletError::Artifact)?) as usize
+            != saved.len() - 4
+        || u32::from_be_bytes(
+            saved[416..420]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        ) as usize
+            != saved.len() - 420
+    {
+        return Err(WalletError::Artifact);
+    }
+    let mut probe = saved[..420].to_vec();
+    probe[..4].copy_from_slice(&416u32.to_be_bytes());
+    probe[13] = CURRENT_WRITER_AUTHORITY;
+    probe[384..416].copy_from_slice(&query);
+    probe[416..420].copy_from_slice(&0u32.to_be_bytes());
+    Ok(probe)
 }
 
 fn p10_stale_writer_denial(response: &[u8]) -> Result<()> {
@@ -2949,6 +3030,25 @@ mod tests {
                 assert_eq!(&frame[4..13], b"PNDRPUBQ\x01");
                 assert_eq!(frame[13], 1);
                 assert_eq!(&frame[14..384], &cap);
+                if capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+                    let probe = nam_current_writer_auth_header(&frame, [91; 32])?;
+                    assert_eq!(probe.len(), 420);
+                    assert_eq!(&probe[..4], &416u32.to_be_bytes());
+                    assert_eq!(probe[13], 14);
+                    assert_eq!(&probe[14..384], &cap);
+                    assert_eq!(&probe[384..416], &[91; 32]);
+                    assert_eq!(&probe[416..420], &0u32.to_be_bytes());
+                    assert!(nam_current_writer_auth_header(&frame, [0; 32]).is_err());
+                    let mut bad = frame.clone();
+                    bad[416] ^= 1;
+                    assert!(nam_current_writer_auth_header(&bad, [91; 32]).is_err());
+                    let mut accepted = 43u32.to_be_bytes().to_vec();
+                    accepted.extend(b"PNDRPUBR\x01");
+                    accepted.extend([14, 0]);
+                    accepted.extend([91; 32]);
+                    assert!(p10_stale_writer_denial(&accepted).is_err());
+                }
+
                 assert_eq!(
                     u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
                     frame.len() - 4

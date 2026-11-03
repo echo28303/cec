@@ -732,6 +732,14 @@ impl Node {
                                     &metrics,
                                     store.publication_capacity()?,
                                 )?;
+                                if h.op == publication::CURRENT_WRITER_AUTHORITY {
+                                    // Header parsing requires length zero. Keep
+                                    // refusals anonymous, before body allocation,
+                                    // and bypass historical DATA authorization.
+                                    store.publication_writer_authority(&h.capability)?;
+                                    return Ok(publication::response(op, &query, Ok(Vec::new()))
+                                        .to_vec());
+                                }
                                 store.authorize_publication_header(&h.capability)?;
                                 authorized = true;
                                 metrics.add(metric::BODY_LIVE, h.length as u64);
