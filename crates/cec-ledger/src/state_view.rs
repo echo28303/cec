@@ -916,7 +916,46 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         }
                         deferred_commission.push(claim.clone());
                     } else {
-                        staking.apply_checked(claim).map_err(LedgerError::Staking)?;
+                        if !native_authenticated
+                            && (claim.statement().commission_selection.is_some()
+                                || claim.statement().reserve_selection.is_some()
+                                || claim.statement().action
+                                    == cec_nam::dpos::Action::RealizeReserve
+                                || matches!(
+                                    claim.statement().action,
+                                    cec_nam::dpos::Action::RequestTarget
+                                        | cec_nam::dpos::Action::RequestMove
+                                        | cec_nam::dpos::Action::RealizeMove
+                                        | cec_nam::dpos::Action::RealizeTarget
+                                )
+                                || (!self.descriptor.network_admission_allowed()
+                                    && self.descriptor.staking_config().is_some_and(|c| {
+                                        c.local_profile == crate::staking::reserve_core_profile()
+                                    })
+                                    && matches!(
+                                        claim.statement().action,
+                                        cec_nam::dpos::Action::Adopt
+                                            | cec_nam::dpos::Action::RequestExit
+                                            | cec_nam::dpos::Action::RequestReserve
+                                            | cec_nam::dpos::Action::RealizeExit
+                                            | cec_nam::dpos::Action::Settle
+                                            | cec_nam::dpos::Action::Redeem
+                                            | cec_nam::dpos::Action::Merge
+                                    )))
+                        {
+                            // Descriptor admission and the staking profile both
+                            // retain their class gates. This ordered proposal
+                            // fold cannot create durable/native financial state.
+                            staking
+                                .begin_commission_proposal(height)
+                                .map_err(LedgerError::Staking)?;
+                        }
+                        staking
+                            .apply_checked_at_operation(
+                                claim,
+                                i.try_into().map_err(|_| LedgerError::Arithmetic)?,
+                            )
+                            .map_err(LedgerError::Staking)?;
                     }
                 }
 
@@ -1143,6 +1182,36 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 ],
             );
             holding.amount = 0;
+        }
+        // Proposal previews must preserve the same finite continuation suffix
+        // as finalized execution, including empty and ordinary-only proposals.
+        // This read-only resource check creates no timestamp or exit result.
+        if !native_authenticated {
+            let inherited = if effects.staking.is_none() {
+                self.view.staking()
+            } else {
+                None
+            };
+            if let Some(staking) = effects.staking.as_ref().or(inherited.as_ref()) {
+                if let Some(time) = self.block_context.time {
+                    let seconds =
+                        u64::try_from(time.seconds).map_err(|_| LedgerError::Arithmetic)?;
+                    staking
+                        .check_completion_horizon_at_time(height, seconds, time.nanos, 0)
+                        .map_err(LedgerError::Staking)?;
+                } else {
+                    staking
+                        .check_completion_horizon_at(height, 0)
+                        .map_err(LedgerError::Staking)?;
+                }
+            }
+        }
+        if let Some(staking) = &effects.staking {
+            crate::ensure_capacity_with_reserve(
+                capacity_size,
+                0,
+                staking.native_completion_reserve(),
+            )?;
         }
         let history = hash("HISTORY", &[&base.history, &height.to_le_bytes(), &ids])?;
         Ok(Evaluation {

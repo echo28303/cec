@@ -110,19 +110,31 @@ fn path(value: &Value) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn verify(value: &Value) -> Result<Binding> {
+    verify_for(
+        value,
+        RUN_ROOT,
+        &[
+            ("s", "sender", "p"),
+            ("r", "recipient", "q"),
+            ("q", "onward", "r"),
+        ],
+    )
+}
+/// Shared canonical grammar, with each caller supplying its closed original-owner selection.
+pub(crate) fn verify_for(
+    value: &Value,
+    run_root: &str,
+    selection: &[(&str, &str, &str)],
+) -> Result<Binding> {
     fields(value, &["capacity_id_hex", "owners", "workers"])?;
     let capacity = id(&value["capacity_id_hex"])?;
     need(capacity == DposI5Local::identity())?;
     let values = value["owners"].as_array().ok_or(Error::Malformed)?;
-    need(values.len() == 3)?;
+    need(values.len() == selection.len())?;
     let mut owners = Vec::new();
     let mut keys = BTreeSet::new();
-    let root = Path::new(RUN_ROOT);
-    for (value, (label, private, endpoint)) in values.iter().zip([
-        ("s", "sender", "p"),
-        ("r", "recipient", "q"),
-        ("q", "onward", "r"),
-    ]) {
+    let root = Path::new(run_root);
+    for (value, &(label, private, endpoint)) in values.iter().zip(selection) {
         fields(
             value,
             &["owner", "owner_key_hex", "owner_root", "endpoint_root"],

@@ -381,13 +381,19 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     }
     l::need(l::read(&original, 160)?.as_slice() == driver.sender.pair.original)?;
     let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+    let recovery_root = l::current_local_root(&driver.sender.work)
+        .filter(|run| l::is_dpos_same_pair_recovery_root(run));
     l::need(
-        root == Path::new(if imported.is_some() {
-            l::PRIVATE_DPOS_I5
+        root == if let Some(recovery_root) = recovery_root {
+            recovery_root.join("p")
         } else {
-            l::PRIVATE_S26
-        })
-        .join(if imported.is_some() { "r" } else { "q" }),
+            Path::new(if imported.is_some() {
+                l::PRIVATE_DPOS_I5
+            } else {
+                l::PRIVATE_S26
+            })
+            .join(if imported.is_some() { "r" } else { "q" })
+        },
     )?;
     let pin = l::read(&root.join("archive-worker-pin"), 2048)?;
     let mut pin = l::Cursor::new(&pin);

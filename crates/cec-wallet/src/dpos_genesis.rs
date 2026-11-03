@@ -1,4 +1,4 @@
-//! Fresh isolated I5, P3, P5 and P6 genesis composition. Existing owner identities/proofs and
+//! Fresh isolated I5 and fixed-four DPoS genesis composition. Existing owner identities/proofs and
 //! the current authenticated initializer retain all monetary authority.
 use crate::pndr_owner_setup as setup;
 use cec_nam::{
@@ -532,6 +532,14 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         || output.starts_with(p3::P5_ROOT)
         || input.starts_with(p3::P6_ROOT)
         || output.starts_with(p3::P6_ROOT)
+        || input.starts_with(p3::P7_ROOT)
+        || output.starts_with(p3::P7_ROOT)
+        || input.starts_with(p3::P9_ROOT)
+        || output.starts_with(p3::P9_ROOT)
+        || input.starts_with(p3::P10_ROOT)
+        || output.starts_with(p3::P10_ROOT)
+        || input.starts_with(p3::P11_ROOT)
+        || output.starts_with(p3::P11_ROOT)
     {
         return p3::run(stage, input, output);
     }
@@ -555,6 +563,26 @@ mod p3 {
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P5/run-01";
     pub(super) const P6_ROOT: &str =
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P6/run-01";
+    pub(super) const P7_ROOT: &str =
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P7/run-01";
+    pub(super) const P9_ROOT: &str = cec_core::pndr_p9_binding::RUN_ROOT;
+    pub(super) const P10_ROOT: &str = cec_core::pndr_p10_binding::RUN_ROOT;
+    pub(super) const P11_ROOT: &str = cec_core::pndr_p11_binding::RUN_ROOT;
+    fn p11(root: &Path) -> bool {
+        root == Path::new(P11_ROOT)
+    }
+    fn p10(root: &Path) -> bool {
+        root == Path::new(P10_ROOT)
+    }
+    fn p9(root: &Path) -> bool {
+        root == Path::new(P9_ROOT)
+    }
+    fn commission_owner(root: &Path) -> bool {
+        p7(root) || p9(root) || p10(root) || p11(root)
+    }
+    fn p7(root: &Path) -> bool {
+        root == Path::new(P7_ROOT)
+    }
     fn p6(root: &Path) -> bool {
         root == Path::new(P6_ROOT)
     }
@@ -564,7 +592,15 @@ mod p3 {
     fn schema(root: &Path, suffix: &str) -> String {
         format!(
             "cec-dpos-s05-{}-{suffix}-v1",
-            if p6(root) {
+            if p11(root) {
+                "p11"
+            } else if p10(root) {
+                "p10"
+            } else if p9(root) {
+                "p9"
+            } else if p7(root) {
+                "p7"
+            } else if p6(root) {
                 "p6"
             } else if p5(root) {
                 "p5"
@@ -581,6 +617,24 @@ mod p3 {
         400_000_000_000,
     ];
     const RATES: [u32; 4] = [0, 250_000, 500_000, 1_000_000];
+    // Prospective synthetic fixture inputs, not production parameter advice.
+    // The funded accountant preflight exercises these before native enrollment.
+    const P9_BONDS: [u64; 4] = [4_000_000, 3_000_000, 2_000_000, 1_000_000];
+    const P9_RATES: [u32; 4] = [0, 333_333, 500_000, 1_000_000];
+    fn bonds(root: &Path) -> [u64; 4] {
+        if p9(root) || p10(root) {
+            P9_BONDS
+        } else {
+            BONDS
+        }
+    }
+    fn rates(root: &Path) -> [u32; 4] {
+        if p9(root) || p10(root) {
+            P9_RATES
+        } else {
+            RATES
+        }
+    }
     const ORDINALS: [u32; 4] = [0, 2, 3, 4];
 
     #[derive(Serialize, Deserialize)]
@@ -616,7 +670,15 @@ mod p3 {
         )?;
         need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
         let mut h = Sha256::new();
-        h.update(if p6(root) {
+        h.update(if p11(root) {
+            b"CEC-DPOS-S05-P11-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if p10(root) {
+            b"CEC-DPOS-S05-P10-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if p9(root) {
+            b"CEC-DPOS-S05-P9-FRESH-GENESIS-KEY-v1\0"
+        } else if p7(root) {
+            b"CEC-DPOS-S05-P7-FRESH-GENESIS-KEY-v1\0"
+        } else if p6(root) {
             b"CEC-DPOS-S05-P6-FRESH-GENESIS-KEY-v1\0"
         } else if p5(root) {
             b"CEC-DPOS-S05-P5-FRESH-GENESIS-KEY-v1\0"
@@ -652,6 +714,22 @@ mod p3 {
                 )?),
             );
         }
+        // The financial commission owner is an original independent wallet.
+        if commission_owner(root) {
+            let path = root.join("w/operator");
+            directory(&path)?;
+            need(
+                !path.join("setup-command").exists(),
+                "DPOS_P7_PRE_ENROLLMENT_ONLY",
+            )?;
+            owners.insert(
+                "operator",
+                hex::encode(ck(
+                    setup::prepare_wallet_identity(&path),
+                    "DPOS_P7_OWNER_IDENTITY",
+                )?),
+            );
+        }
         // The payment sender and recipients are independent of the funded pool owners.
         if p6(root) {
             for name in ["sender", "recipient", "onward"] {
@@ -683,11 +761,28 @@ mod p3 {
         )?;
         let is_p5 = prepared.schema == "cec-dpos-s05-p5-genesis-prepared-v1";
         let is_p6 = prepared.schema == "cec-dpos-s05-p6-genesis-prepared-v1";
+        let is_p7 = prepared.schema == "cec-dpos-s05-p7-genesis-prepared-v1";
+        let is_p9 = prepared.schema == "cec-dpos-s05-p9-genesis-prepared-v1";
+        let is_p10 = prepared.schema == "cec-dpos-s05-p10-genesis-prepared-v1";
+        let is_p11 = prepared.schema == "cec-dpos-s05-p11-genesis-prepared-v1";
+        let expected_bonds = if is_p9 || is_p10 { P9_BONDS } else { BONDS };
+        let expected_rates = if is_p9 || is_p10 { P9_RATES } else { RATES };
         need(
-            (prepared.schema == "cec-dpos-s05-p3-genesis-prepared-v1" || is_p5 || is_p6)
+            (prepared.schema == "cec-dpos-s05-p3-genesis-prepared-v1"
+                || is_p5
+                || is_p6
+                || is_p7
+                || is_p9
+                || is_p10
+                || is_p11)
                 && prepared.registrations.len() == DposP3Local::MEMBERS
                 && prepared.protocol_minimum > 0
-                && prepared.protocol_minimum <= if is_p5 { 40_000_000_000 } else { BONDS[3] }
+                && prepared.protocol_minimum
+                    <= if is_p5 {
+                        40_000_000_000
+                    } else {
+                        expected_bonds[3]
+                    }
                 && bootstrap.native_precision == 0,
             "DPOS_P3_PREPARED",
         )?;
@@ -702,12 +797,20 @@ mod p3 {
                 let registration = r.native()?;
                 need(
                     registration.pool == gp::stable_pool_id(network, registration.operator)
-                        && registration.initial_commission == RATES[i]
-                        && registration.commission == RATES[i]
-                        && registration.maximum_commission == RATES[i]
+                        && registration.initial_commission == expected_rates[i]
+                        && registration.commission == expected_rates[i]
+                        && registration.maximum_commission == expected_rates[i]
                         && registration.self_bond_minimum == prepared.protocol_minimum
                         && registration.metadata
-                            == if is_p6 {
+                            == if is_p11 {
+                                "CEC DPoS S05 P11 isolated development"
+                            } else if is_p10 {
+                                "CEC DPoS S05 P10 isolated development"
+                            } else if is_p9 {
+                                "CEC DPoS S05 P9 isolated development"
+                            } else if is_p7 {
+                                "CEC DPoS S05 P7 isolated development"
+                            } else if is_p6 {
                                 "CEC DPoS S05 P6 isolated development"
                             } else if is_p5 {
                                 "CEC DPoS S05 P5 isolated development"
@@ -734,7 +837,15 @@ mod p3 {
             config: gp::Config {
                 network,
                 campaign: cec_nam::digest(
-                    if is_p6 {
+                    if is_p11 {
+                        b"CEC/DPoS/S05-P11/campaign".as_slice()
+                    } else if is_p10 {
+                        b"CEC/DPoS/S05-P10/campaign".as_slice()
+                    } else if is_p9 {
+                        b"CEC/DPoS/S05-P9/campaign"
+                    } else if is_p7 {
+                        b"CEC/DPoS/S05-P7/campaign"
+                    } else if is_p6 {
                         b"CEC/DPoS/S05-P6/campaign"
                     } else if is_p5 {
                         b"CEC/DPoS/S05-P5/campaign"
@@ -744,7 +855,15 @@ mod p3 {
                     &[&network],
                 ),
                 rules: cec_nam::digest(
-                    if is_p6 {
+                    if is_p11 {
+                        b"CEC/DPoS/S05-P11/rules".as_slice()
+                    } else if is_p10 {
+                        b"CEC/DPoS/S05-P10/rules".as_slice()
+                    } else if is_p9 {
+                        b"CEC/DPoS/S05-P9/rules"
+                    } else if is_p7 {
+                        b"CEC/DPoS/S05-P7/rules"
+                    } else if is_p6 {
                         b"CEC/DPoS/S05-P6/rules"
                     } else if is_p5 {
                         b"CEC/DPoS/S05-P5/rules"
@@ -754,7 +873,15 @@ mod p3 {
                     &[&network],
                 ),
                 cutoff_policy: cec_nam::digest(
-                    if is_p6 {
+                    if is_p11 {
+                        b"CEC/DPoS/S05-P11/cutoff".as_slice()
+                    } else if is_p10 {
+                        b"CEC/DPoS/S05-P10/cutoff".as_slice()
+                    } else if is_p9 {
+                        b"CEC/DPoS/S05-P9/cutoff"
+                    } else if is_p7 {
+                        b"CEC/DPoS/S05-P7/cutoff"
+                    } else if is_p6 {
                         b"CEC/DPoS/S05-P6/cutoff"
                     } else if is_p5 {
                         b"CEC/DPoS/S05-P5/cutoff"
@@ -777,7 +904,7 @@ mod p3 {
                         gp::AllocationClass::PublicRecipient,
                         gp::AllocationClass::PublicRecipient,
                     ];
-                    if is_p6 {
+                    if is_p6 || is_p7 || is_p9 || is_p10 || is_p11 {
                         classes.push(gp::AllocationClass::PublicRecipient);
                     } else if is_p5 {
                         classes.extend([gp::AllocationClass::PublicRecipient; 4]);
@@ -795,12 +922,12 @@ mod p3 {
         root: &Path,
         owners: &[FieldBytes],
         reserve: FieldBytes,
-        sender: Option<FieldBytes>,
+        extra_owner: Option<FieldBytes>,
     ) -> Check<Vec<Allocation>> {
         need(owners.len() == 4, "DPOS_P3_DISTINCT_OWNERS")?;
-        if p6(root) {
+        if p6(root) || commission_owner(root) {
             need(
-                sender.is_some_and(|value| {
+                extra_owner.is_some_and(|value| {
                     !value.is_zero() && value != reserve && !owners.contains(&value)
                 }),
                 "DPOS_P6_INDEPENDENT_SENDER",
@@ -810,7 +937,9 @@ mod p3 {
             (
                 0,
                 100_000_000_000_000
-                    - if p6(root) {
+                    - if commission_owner(root) {
+                        bonds(root)[1]
+                    } else if p6(root) {
                         1000
                     } else if p5(root) {
                         2_760_000_001_000
@@ -840,9 +969,13 @@ mod p3 {
                 owners[3],
             ),
         ];
-        // Dedicated 1000-atom liquid note; carved from alice, never added supply.
-        if p6(root) {
-            allocations.push((5, 1000, sender.ok_or("DPOS_P6_SENDER")?));
+        // Extra allocations are carved from alice, never added supply.
+        if commission_owner(root) {
+            // The commission wallet owns exactly its already-bonded genesis
+            // allocation, with no liquid CEC needed for zero-fee owner actions.
+            allocations.push((5, bonds(root)[1], extra_owner.ok_or("DPOS_P7_OPERATOR")?));
+        } else if p6(root) {
+            allocations.push((5, 1000, extra_owner.ok_or("DPOS_P6_SENDER")?));
         } else if p5(root) {
             allocations.extend([
                 (5, 1000, owners[0]),
@@ -873,7 +1006,15 @@ mod p3 {
             "DPOS_P3_REQUEST_SCOPE",
         )?;
         let plan = &request["plan"];
-        let selected = &plan[if p6(root) {
+        let selected = &plan[if p11(root) {
+            "dpos_p11"
+        } else if p10(root) {
+            "dpos_p10"
+        } else if p9(root) {
+            "dpos_p9"
+        } else if p7(root) {
+            "dpos_p7"
+        } else if p6(root) {
             "dpos_p6"
         } else if p5(root) {
             "dpos_p5"
@@ -888,7 +1029,15 @@ mod p3 {
                 && plan["dpos_i5"].is_null()
                 && selected["local_profile_hex"].as_str()
                     == Some(
-                        hex::encode(if p6(root) {
+                        hex::encode(if p11(root) {
+                            cec_core::pndr_s28_capacity::DposP11Local::identity()
+                        } else if p10(root) {
+                            cec_core::pndr_s28_capacity::DposP10Local::identity()
+                        } else if p9(root) {
+                            cec_core::pndr_s28_capacity::DposP9Local::identity()
+                        } else if p7(root) {
+                            cec_core::pndr_s28_capacity::DposP7Local::identity()
+                        } else if p6(root) {
                             cec_core::pndr_s28_capacity::DposP6Local::identity()
                         } else if p5(root) {
                             cec_core::pndr_s28_capacity::DposP5Local::identity()
@@ -903,7 +1052,13 @@ mod p3 {
             .as_u64()
             .ok_or("DPOS_P3_MINIMUM")?;
         need(
-            minimum > 0 && minimum <= if p5(root) { 40_000_000_000 } else { BONDS[3] },
+            minimum > 0
+                && minimum
+                    <= if p5(root) {
+                        40_000_000_000
+                    } else {
+                        bonds(root)[3]
+                    },
             "DPOS_P3_MINIMUM",
         )?;
         let admission = authority(root, "admission")?.verifying_key().to_bytes();
@@ -932,6 +1087,19 @@ mod p3 {
                 == 4,
             "DPOS_P3_DISTINCT_OWNERS",
         )?;
+        if commission_owner(root) {
+            let operator = owner("operator")?;
+            let actual = ck(
+                setup::prepare_wallet_identity(&root.join("w/operator")),
+                "DPOS_P7_OWNER_IDENTITY",
+            )?;
+            need(
+                operator.bytes() == actual
+                    && !owners.contains(&operator)
+                    && operator != owner("reserve")?,
+                "DPOS_P7_FINANCIAL_OWNER",
+            )?;
+        }
         let mut network = [0; 32];
         OsRng.fill_bytes(&mut network);
         let bootstrap = ck(
@@ -961,7 +1129,9 @@ mod p3 {
             root,
             &owners,
             owner("reserve")?,
-            if p6(root) {
+            if commission_owner(root) {
+                Some(owner("operator")?)
+            } else if p6(root) {
                 Some(owner("sender")?)
             } else {
                 None
@@ -1015,12 +1185,24 @@ mod p3 {
                 pool_hex: hex::encode(gp::stable_pool_id(network, operator)),
                 operator_hex: hex::encode(operator),
                 consensus_hex: hex::encode(consensus),
-                financial_owner_hex: hex::encode(owners[i].bytes()),
-                initial_commission: RATES[i],
-                commission: RATES[i],
-                maximum_commission: RATES[i],
+                financial_owner_hex: hex::encode(if commission_owner(root) && i == 1 {
+                    owner("operator")?.bytes()
+                } else {
+                    owners[i].bytes()
+                }),
+                initial_commission: rates(root)[i],
+                commission: rates(root)[i],
+                maximum_commission: rates(root)[i],
                 self_bond_minimum: minimum,
-                metadata: if p6(root) {
+                metadata: if p11(root) {
+                    "CEC DPoS S05 P11 isolated development"
+                } else if p10(root) {
+                    "CEC DPoS S05 P10 isolated development"
+                } else if p9(root) {
+                    "CEC DPoS S05 P9 isolated development"
+                } else if p7(root) {
+                    "CEC DPoS S05 P7 isolated development"
+                } else if p6(root) {
                     "CEC DPoS S05 P6 isolated development"
                 } else if p5(root) {
                     "CEC DPoS S05 P5 isolated development"
@@ -1066,6 +1248,47 @@ mod p3 {
         }
         save(output, &prepared)?;
         Ok(json!({"status":"PUBLIC_GENESIS_CONTEXT_PREPARED", "members":4}))
+    }
+
+    fn owner_instructions(root: &Path) -> Vec<(u32, &'static str, usize, u64, gp::Role)> {
+        // Each allocation proof authorizes its actual owner, including original O.
+        // P5 delegation allocations remain separately carved.
+        let mut instructions = Vec::new();
+        for (i, (owner, _)) in OWNERS.iter().enumerate() {
+            instructions.push((
+                if commission_owner(root) && i == 1 {
+                    5
+                } else {
+                    ORDINALS[i]
+                },
+                if commission_owner(root) && i == 1 {
+                    "operator"
+                } else {
+                    *owner
+                },
+                i,
+                if p5(root) {
+                    [
+                        40_000_000_000,
+                        400_000_000_000,
+                        40_000_000_000,
+                        40_000_000_000,
+                    ][i]
+                } else {
+                    bonds(root)[i]
+                },
+                gp::Role::SelfBond,
+            ));
+        }
+        if p5(root) {
+            instructions.extend([
+                (6, "p", 0, 2_760_000_000_000, gp::Role::Delegation),
+                (7, "r", 2, 360_000_000_000, gp::Role::Delegation),
+                (8, "s", 3, 360_000_000_000, gp::Role::Delegation),
+            ]);
+        }
+        instructions.sort_by_key(|(ordinal, ..)| *ordinal);
+        instructions
     }
 
     fn finish(root: &Path, input: &Path, output: &Path) -> Check<Value> {
@@ -1148,35 +1371,7 @@ mod p3 {
             "DPOS_P3_INSTRUCTION_CONTEXT",
         )?;
         let artifacts = ck(gp::OwnerArtifacts::derive(), "DPOS_P3_OWNER_RELATION")?;
-        // One allocation instruction has at most one leg per pool. Carve P5
-        // delegation allocations separately rather than changing the canonical codec.
-        let mut instructions = Vec::new();
-        for (i, (owner, _)) in OWNERS.iter().enumerate() {
-            instructions.push((
-                ORDINALS[i],
-                *owner,
-                i,
-                if p5(root) {
-                    [
-                        40_000_000_000,
-                        400_000_000_000,
-                        40_000_000_000,
-                        40_000_000_000,
-                    ][i]
-                } else {
-                    BONDS[i]
-                },
-                gp::Role::SelfBond,
-            ));
-        }
-        if p5(root) {
-            instructions.extend([
-                (6, "p", 0, 2_760_000_000_000, gp::Role::Delegation),
-                (7, "r", 2, 360_000_000_000, gp::Role::Delegation),
-                (8, "s", 3, 360_000_000_000, gp::Role::Delegation),
-            ]);
-        }
-        instructions.sort_by_key(|(ordinal, ..)| *ordinal);
+        let instructions = owner_instructions(root);
         let owner_proofs = instructions.len();
         for (ordinal, owner, i, amount, role) in instructions {
             let directory = root.join("w").join(owner);
@@ -1227,8 +1422,10 @@ mod p3 {
             "DPOS_P3_AUTHENTICATION",
         )?;
         need(
-            authenticated_partition.totals().liquid == 151_000_000_000_000
-                && authenticated_partition.totals().bonded == 4_000_000_000_000
+            authenticated_partition.totals().liquid
+                == 155_000_000_000_000 - u128::from(bonds(root).into_iter().sum::<u64>())
+                && authenticated_partition.totals().bonded
+                    == u128::from(bonds(root).into_iter().sum::<u64>())
                 && authenticated_partition.totals().locked == 45_000_000_000_000
                 && authenticated_partition.pools().len() == 4
                 && authenticated_partition.pools().iter().all(|p| p.selected),
@@ -1250,7 +1447,15 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(P6_ROOT) || output.starts_with(P6_ROOT) {
+            if input.starts_with(P11_ROOT) || output.starts_with(P11_ROOT) {
+                P11_ROOT
+            } else if input.starts_with(P10_ROOT) || output.starts_with(P10_ROOT) {
+                P10_ROOT
+            } else if input.starts_with(P9_ROOT) || output.starts_with(P9_ROOT) {
+                P9_ROOT
+            } else if input.starts_with(P7_ROOT) || output.starts_with(P7_ROOT) {
+                P7_ROOT
+            } else if input.starts_with(P6_ROOT) || output.starts_with(P6_ROOT) {
                 P6_ROOT
             } else if input.starts_with(P5_ROOT) || output.starts_with(P5_ROOT) {
                 P5_ROOT
@@ -1319,6 +1524,263 @@ mod p3 {
                     })
                     .collect(),
             }
+        }
+
+        #[test]
+        fn p7_preserves_partition_allocations_and_has_a_distinct_domain() {
+            let owner = |n: u64| {
+                let mut bytes = [0; 32];
+                bytes[..8].copy_from_slice(&n.to_le_bytes());
+                FieldBytes::new(bytes).unwrap()
+            };
+            let pools = [owner(1), owner(2), owner(3), owner(4)];
+            let allocations =
+                allocation_plan(Path::new(P7_ROOT), &pools, owner(5), Some(owner(6))).unwrap();
+            assert_eq!(allocations.len(), 6);
+            assert_eq!(
+                allocations.iter().map(|a| a.amount).sum::<u64>(),
+                200_000_000_000_000
+            );
+            assert_eq!(
+                allocations
+                    .iter()
+                    .filter(|a| a.owner == owner(6))
+                    .map(|a| a.amount)
+                    .sum::<u64>(),
+                BONDS[1]
+            );
+            assert_eq!(allocations[0].amount, 100_000_000_000_000 - BONDS[1]);
+            assert_eq!(allocations[2].amount, 50_000_000_000_000);
+            let instructions = owner_instructions(Path::new(P7_ROOT));
+            assert_eq!(instructions.len(), 4);
+            let operator = instructions
+                .iter()
+                .find(|(ordinal, ..)| *ordinal == 5)
+                .unwrap();
+            assert_eq!(
+                (operator.1, operator.2, operator.3),
+                ("operator", 1, BONDS[1])
+            );
+            assert!(operator.4 == gp::Role::SelfBond);
+            let bonded = instructions.iter().map(|row| row.3).sum::<u64>();
+            let locked = 45_000_000_000_000u64;
+            let liquid = allocations.iter().map(|a| a.amount).sum::<u64>() - bonded - locked;
+            assert_eq!(
+                (liquid, bonded, locked),
+                (151_000_000_000_000, 4_000_000_000_000, 45_000_000_000_000)
+            );
+            assert_eq!(allocations[5].amount - operator.3, 0);
+
+            let mut value = prepared();
+            let prior = genesis_plan(&value, [1; 32]).unwrap();
+            value.schema = "cec-dpos-s05-p7-genesis-prepared-v1".into();
+            for r in &mut value.registrations {
+                r.metadata = "CEC DPoS S05 P7 isolated development".into();
+            }
+            let next = genesis_plan(&value, [1; 32]).unwrap();
+            assert_ne!(prior.config.campaign, next.config.campaign);
+            assert_ne!(prior.config.rules, next.config.rules);
+            assert_ne!(prior.config.cutoff_policy, next.config.cutoff_policy);
+            assert_eq!(next.config.classes.len(), 6);
+            assert_eq!(next.registrations.len(), 4);
+        }
+
+        #[test]
+        fn p10_original_owner_partition_matches_p9_economics_with_distinct_authority() {
+            let owner = |n: u8| {
+                let mut bytes = [0; 32];
+                bytes[0] = n;
+                FieldBytes::new(bytes).unwrap()
+            };
+            let pools = [owner(1), owner(2), owner(3), owner(4)];
+            let p9_allocations =
+                allocation_plan(Path::new(P9_ROOT), &pools, owner(5), Some(owner(6))).unwrap();
+            let p10_allocations =
+                allocation_plan(Path::new(P10_ROOT), &pools, owner(5), Some(owner(6))).unwrap();
+            assert_eq!(bonds(Path::new(P10_ROOT)), P9_BONDS);
+            assert_eq!(rates(Path::new(P10_ROOT)), P9_RATES);
+            assert_eq!(
+                p10_allocations.iter().map(|a| a.amount).collect::<Vec<_>>(),
+                p9_allocations.iter().map(|a| a.amount).collect::<Vec<_>>()
+            );
+            let instructions = owner_instructions(Path::new(P10_ROOT));
+            assert_eq!(
+                instructions.iter().map(|a| u128::from(a.3)).sum::<u128>(),
+                10_000_000
+            );
+            let original = instructions.iter().find(|row| row.1 == "operator").unwrap();
+            assert_eq!((original.0, original.2, original.3), (5, 1, 3_000_000));
+            assert!(original.4 == gp::Role::SelfBond);
+            assert_eq!(
+                p10_allocations
+                    .iter()
+                    .filter(|a| a.owner == owner(6))
+                    .map(|a| a.amount)
+                    .sum::<u64>(),
+                original.3
+            );
+            let mut value = prepared();
+            value.schema = "cec-dpos-s05-p9-genesis-prepared-v1".into();
+            for (i, r) in value.registrations.iter_mut().enumerate() {
+                r.initial_commission = P9_RATES[i];
+                r.commission = P9_RATES[i];
+                r.maximum_commission = P9_RATES[i];
+                r.metadata = "CEC DPoS S05 P9 isolated development".into();
+            }
+            let p9 = genesis_plan(&value, [1; 32]).unwrap();
+            value.schema = "cec-dpos-s05-p10-genesis-prepared-v1".into();
+            assert!(genesis_plan(&value, [1; 32]).is_err());
+            for r in &mut value.registrations {
+                r.metadata = "CEC DPoS S05 P10 isolated development".into();
+            }
+            let p10 = genesis_plan(&value, [1; 32]).unwrap();
+            assert_ne!(p9.config.campaign, p10.config.campaign);
+            assert_ne!(p9.config.rules, p10.config.rules);
+            assert_ne!(p9.config.cutoff_policy, p10.config.cutoff_policy);
+            assert!(p10.config.classes == p9.config.classes);
+            assert_eq!(
+                schema(Path::new(P10_ROOT), "identity"),
+                "cec-dpos-s05-p10-identity-v1"
+            );
+        }
+
+        #[test]
+        fn p11_share_recovery_uses_fresh_authority_and_zero_liquid_owner() {
+            let owner = |n: u8| {
+                let mut bytes = [0; 32];
+                bytes[0] = n;
+                FieldBytes::new(bytes).unwrap()
+            };
+            let pools = [owner(1), owner(2), owner(3), owner(4)];
+            let root = Path::new(P11_ROOT);
+            let allocations = allocation_plan(root, &pools, owner(5), Some(owner(6))).unwrap();
+            let instructions = owner_instructions(root);
+            assert_eq!(bonds(root), BONDS);
+            assert_eq!(rates(root), RATES);
+            assert_eq!(
+                allocations.iter().map(|row| row.amount).sum::<u64>(),
+                200_000_000_000_000
+            );
+            let original = instructions.iter().find(|row| row.1 == "operator").unwrap();
+            assert_eq!((original.0, original.2, original.3), (5, 1, BONDS[1]));
+            assert!(original.4 == gp::Role::SelfBond);
+            assert_eq!(
+                allocations
+                    .iter()
+                    .filter(|row| row.owner == owner(6))
+                    .map(|row| row.amount)
+                    .sum::<u64>(),
+                original.3
+            );
+            let bonded = instructions.iter().map(|row| row.3).sum::<u64>();
+            let locked = 45_000_000_000_000u64;
+            let liquid = allocations.iter().map(|row| row.amount).sum::<u64>() - bonded - locked;
+            assert_eq!(
+                (liquid, bonded, locked),
+                (151_000_000_000_000, 4_000_000_000_000, 45_000_000_000_000)
+            );
+            assert_eq!(allocations[5].amount - original.3, 0);
+            assert_eq!(schema(root, "identity"), "cec-dpos-s05-p11-identity-v1");
+            let mut value = prepared();
+            value.schema = "cec-dpos-s05-p7-genesis-prepared-v1".into();
+            for row in &mut value.registrations {
+                row.metadata = "CEC DPoS S05 P7 isolated development".into();
+            }
+            let prior = genesis_plan(&value, [1; 32]).unwrap();
+            value.schema = "cec-dpos-s05-p11-genesis-prepared-v1".into();
+            assert!(genesis_plan(&value, [1; 32]).is_err());
+            for row in &mut value.registrations {
+                row.metadata = "CEC DPoS S05 P11 isolated development".into();
+            }
+            let next = genesis_plan(&value, [1; 32]).unwrap();
+            assert_ne!(prior.config.campaign, next.config.campaign);
+            assert_ne!(prior.config.rules, next.config.rules);
+            assert_ne!(prior.config.cutoff_policy, next.config.cutoff_policy);
+            assert!(next.config.classes == prior.config.classes);
+        }
+
+        #[test]
+        fn p9_resized_genesis_preserves_classes_and_zero_liquid_owner() {
+            let owner = |n: u8| {
+                let mut bytes = [0; 32];
+                bytes[0] = n;
+                FieldBytes::new(bytes).unwrap()
+            };
+            let pools = [owner(1), owner(2), owner(3), owner(4)];
+            let operator = owner(6);
+            let allocations =
+                allocation_plan(Path::new(P9_ROOT), &pools, owner(5), Some(operator)).unwrap();
+            let instructions = owner_instructions(Path::new(P9_ROOT));
+            assert_eq!(
+                bonds(Path::new(P9_ROOT)),
+                [4_000_000, 3_000_000, 2_000_000, 1_000_000]
+            );
+            assert_eq!(rates(Path::new(P9_ROOT)), [0, 333_333, 500_000, 1_000_000]);
+            assert_eq!(instructions.len(), 4);
+            let bonded = instructions
+                .iter()
+                .map(|row| u128::from(row.3))
+                .sum::<u128>();
+            assert_eq!(bonded, 10_000_000);
+            assert_eq!(allocations.len(), 6);
+            assert_eq!(
+                allocations
+                    .iter()
+                    .map(|a| u128::from(a.amount))
+                    .sum::<u128>(),
+                supply::GENESIS_CEC
+            );
+            let operator_allocation = allocations
+                .iter()
+                .filter(|a| a.owner == operator)
+                .collect::<Vec<_>>();
+            assert_eq!(operator_allocation.len(), 1);
+            assert_eq!(
+                (
+                    operator_allocation[0].ordinal,
+                    operator_allocation[0].amount
+                ),
+                (5, 3_000_000)
+            );
+            let instruction = instructions.iter().find(|row| row.0 == 5).unwrap();
+            assert_eq!(
+                (instruction.1, instruction.2, instruction.3),
+                ("operator", 1, 3_000_000)
+            );
+            assert!(instruction.4 == gp::Role::SelfBond);
+            assert_eq!(operator_allocation[0].amount - instruction.3, 0);
+            assert_eq!(155_000_000_000_000u128 - bonded, 154_999_990_000_000);
+
+            let mut value = prepared();
+            let prior = genesis_plan(&value, [1; 32]).unwrap();
+            value.schema = "cec-dpos-s05-p9-genesis-prepared-v1".into();
+            for (i, registration) in value.registrations.iter_mut().enumerate() {
+                registration.initial_commission = P9_RATES[i];
+                registration.commission = P9_RATES[i];
+                registration.maximum_commission = P9_RATES[i];
+                registration.metadata = "CEC DPoS S05 P9 isolated development".into();
+            }
+            let next = genesis_plan(&value, [1; 32]).unwrap();
+            assert_ne!(prior.config.campaign, next.config.campaign);
+            assert_ne!(prior.config.rules, next.config.rules);
+            assert_ne!(prior.config.cutoff_policy, next.config.cutoff_policy);
+            let peerlync = allocations
+                .iter()
+                .zip(&next.config.classes)
+                .filter(|(_, class)| **class == gp::AllocationClass::PeerLync)
+                .map(|(allocation, _)| u128::from(allocation.amount))
+                .sum::<u128>();
+            assert_eq!(peerlync, 50_000_000_000_000);
+            assert_eq!(supply::GENESIS_CEC - peerlync, 150_000_000_000_000);
+            assert_eq!(next.config.classes.len(), 6);
+            assert_eq!(next.registrations.len(), 4);
+            value.registrations[1].commission = RATES[1];
+            assert!(genesis_plan(&value, [1; 32]).is_err());
+            value.registrations[1].commission = P9_RATES[1];
+            value.protocol_minimum = P9_BONDS[3] + 1;
+            assert!(genesis_plan(&value, [1; 32]).is_err());
+            assert!(allocation_plan(Path::new(P9_ROOT), &pools, owner(5), Some(pools[1])).is_err());
+            assert!(allocation_plan(Path::new(P9_ROOT), &pools, owner(5), None).is_err());
         }
 
         #[test]

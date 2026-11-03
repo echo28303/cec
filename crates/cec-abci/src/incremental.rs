@@ -1498,6 +1498,29 @@ impl GuardedRecoveryReplay {
     pub fn height(&self) -> u64 {
         self.completed.height()
     }
+    /// Ordinary-note tree identity from the completed exact-history replay.
+    pub fn note_tree(&self) -> Result<(Id, u64), ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let tree = (self.completed.root(), self.completed.tree_size());
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(tree)
+    }
+    /// Recovered staking DATA is read only under the same exact-history lease.
+    /// It grants neither a writer nor monetary application authority.
+    pub fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let state = self.completed.ledger.staking().cloned();
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(state)
+    }
     pub fn state_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
         self.lease
             .check_current()
@@ -1518,6 +1541,17 @@ impl GuardedRecoveryReplay {
             .map_err(|_| ReplayError::ProtectedState)?;
         Ok(commitment)
     }
+    /// Read a native-note spend under the unchanged exact-history lease.
+    pub fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let spend = self.completed.spend(nullifier)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(spend)
+    }
     pub fn accepted_root(&mut self, root: &Id) -> Result<bool, ReplayError> {
         self.lease
             .check_current()
@@ -1527,6 +1561,31 @@ impl GuardedRecoveryReplay {
             .check_current()
             .map_err(|_| ReplayError::ProtectedState)?;
         Ok(present)
+    }
+    /// Dense native inclusion rows remain protected by this same original
+    /// recovery lease. Reading them does not activate or replace a writer.
+    pub fn payment_count(&self) -> Result<u64, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let count = self.completed.payment_count();
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(count)
+    }
+    pub fn payment(
+        &mut self,
+        index: u64,
+    ) -> Result<cec_ledger::paged_state::PublicPaymentRow, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let row = self.completed.payment(index)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(row)
     }
     pub fn applied(&mut self, tx: &Id) -> Result<Option<(u64, u32)>, ReplayError> {
         self.lease

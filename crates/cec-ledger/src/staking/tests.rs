@@ -55,6 +55,9 @@ fn build_fixture_sized(rate: u32, small: bool) -> Fixture {
     build_fixture_count(rate, small, 1)
 }
 fn build_fixture_count(rate: u32, small: bool, count: usize) -> Fixture {
+    build_fixture_count_mode(rate, small, count, false)
+}
+fn build_fixture_count_mode(rate: u32, small: bool, count: usize, inactive_core: bool) -> Fixture {
     let proof = nam_artifacts().identity();
     let policy = resource_policy().id().unwrap();
     let network = [43; 32];
@@ -191,7 +194,7 @@ fn build_fixture_count(rate: u32, small: bool, count: usize) -> Fixture {
                         amount: if count == 1 {
                             amount
                         } else {
-                            if count == 5 && i == 3 {
+                            if count == 5 && i == 3 && !inactive_core {
                                 1
                             } else {
                                 (3 + i) as u64
@@ -265,7 +268,9 @@ fn build_fixture_count(rate: u32, small: bool, count: usize) -> Fixture {
         trust_seconds: 5,
         evidence_seconds: 6,
         unbonding_seconds: 7,
-        local_profile: if rate == 0 && count == 1 {
+        local_profile: if inactive_core {
+            reserve_core_profile()
+        } else if rate == 0 && count == 1 {
             cec_core::pndr_s28_capacity::DposI5Local::identity()
         } else {
             commission_core_profile()
@@ -290,13 +295,15 @@ fn staged(s: &mut State) -> Id {
     let id = [81; 32];
     let units = Units::new(m.units.get() / 2 + 1).unwrap();
     let pending = s.requested_metadata(&m, units, id).unwrap().pop().unwrap();
-    // Synthetic scheduler seam includes the output and first-block timestamp
-    // that the genuine common evaluator creates (covered separately).
+    // COMPONENT DATA: retain both the distinct synthetic SHARE source and
+    // Reserved append, matching the genuine common evaluator's count invariant.
+    s.commitments.push(scalar(200));
     s.commitments.push(scalar(201));
     s.spent.insert(id);
     s.requests.insert(
         id,
         scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
             statement: [82; 32],
             pending,
             requested_height: s.height.max(s.config.initial_height),
@@ -396,6 +403,10 @@ fn native_funded_order_immutable_result_repeat_and_codec() {
         block(&mut s, h, 4_000_000);
     }
     assert!(s.result(id) == Some(&result));
+    // COMPONENT DATA: this scheduler-only seam marks the separate realization;
+    // the joined wallet/writer test proves that operation with its real proof.
+    assert!(s.closure_metadata(&result.metadata).is_err());
+    s.requests.get_mut(&id).unwrap().realized = true;
     let resolved = s.closure_metadata(&result.metadata).unwrap();
     let (carry, payout) = s.redeemed_metadata(&resolved).unwrap();
     assert_eq!(
@@ -660,6 +671,8 @@ fn authenticated_floor_epoch_origin_and_production_maturity() {
     assert_eq!(s.requests[&id].effective_height, Some(252));
     block(&mut s, 252, 4_000_000);
     let result = s.result(id).unwrap().clone();
+    // COMPONENT DATA: realization is exercised genuinely by the joined path.
+    s.requests.get_mut(&id).unwrap().realized = true;
     assert_eq!(
         result.metadata.maturity_seconds,
         252 + u128::from(UNBONDING_SECONDS)
@@ -693,6 +706,323 @@ fn authenticated_floor_epoch_origin_and_production_maturity() {
     assert!(s.closure_metadata(&result.metadata).is_err());
     s.finish_finalized(4_000_000, 0).unwrap();
     assert!(s.encode().is_ok());
+}
+
+#[test]
+fn s06_p2_closure_preserves_maturity_liability_and_historical_authority() {
+    // COMPONENT DATA: this focused scheduler/codec test uses a synthetic staged
+    // request and realization marker. Genuine ownership, proof, certificates and
+    // once-only writer application are exercised by the joined wallet test.
+    let f = fixture();
+    let mut config = f.state.config;
+    config.trust_seconds = TRUST_SECONDS;
+    config.evidence_seconds = EVIDENCE_SECONDS;
+    config.unbonding_seconds = UNBONDING_SECONDS;
+    let mut s = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    let id = staged(&mut s);
+    for h in 1..=241 {
+        block(&mut s, h, 4_000_000);
+    }
+    s.begin_finalized(242, 242, 37, [22; 32], [99; 32], &[])
+        .unwrap();
+    s.finish_finalized(4_000_000, 0).unwrap();
+    let result = s.result(id).unwrap().clone();
+    assert_eq!(result.effective_nanos, 37);
+    assert_eq!(result.metadata.maturity_seconds, 605043);
+    assert_eq!(result.liability_deadline, 518642);
+    s.requests.get_mut(&id).unwrap().realized = true;
+
+    // A higher height with a frozen canonical clock does not mature the Exit.
+    s.begin_finalized(243, 242, 37, [23; 32], [99; 32], &[])
+        .unwrap();
+    assert!(s.closure_metadata(&result.metadata).is_err());
+    s.finish_finalized(4_000_000, 0).unwrap();
+    s.begin_finalized(
+        244,
+        result.liability_deadline,
+        999_999_999,
+        [24; 32],
+        [99; 32],
+        &[],
+    )
+    .unwrap();
+    assert!(s.closure_metadata(&result.metadata).is_err());
+    s.finish_finalized(4_000_000, 0).unwrap();
+    s.begin_finalized(245, 605042, 999_999_999, [25; 32], [99; 32], &[])
+        .unwrap();
+    assert!(s.closure_metadata(&result.metadata).is_err());
+    s.finish_finalized(4_000_000, 0).unwrap();
+    s.begin_finalized(246, 605043, 0, [26; 32], [99; 32], &[])
+        .unwrap();
+    let held = s.account(result.metadata.pool).unwrap().held;
+    let resolved = s.closure_metadata(&result.metadata).unwrap();
+    let mut expected = result.metadata.clone();
+    expected.class = Class::Resolved;
+    assert!(resolved == expected);
+    assert_eq!(s.account(result.metadata.pool).unwrap().held, held);
+    assert!(
+        s.historical_closure_metadata(&result.metadata, 246)
+            .is_err()
+    );
+    s.finish_finalized(4_000_000, 0).unwrap();
+    assert!(
+        s.historical_closure_metadata(&result.metadata, 246)
+            .unwrap()
+            == resolved
+    );
+    assert!(
+        s.historical_closure_metadata(&result.metadata, 245)
+            .is_err()
+    );
+    assert!(
+        s.historical_closure_metadata(&result.metadata, 247)
+            .is_err()
+    );
+    assert!(s.result(id) == Some(&result));
+
+    let mut unrealized = s.clone();
+    unrealized.requests.get_mut(&id).unwrap().realized = false;
+    assert!(unrealized.closure_metadata(&result.metadata).is_err());
+    for field in 0..3 {
+        // Malformed state/metadata counterexamples, not valid penalty states.
+        // Even an exact stored match must not silently erase nonzero accounting.
+        let mut unsupported = s.clone();
+        let metadata = &mut unsupported
+            .requests
+            .get_mut(&id)
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap()
+            .metadata;
+        let exposure = &mut metadata.exposures[0];
+        match field {
+            0 => exposure.accounted = Units::new(1).unwrap(),
+            1 => exposure.paid = Units::new(1).unwrap(),
+            _ => exposure.debt = Units::new(1).unwrap(),
+        }
+        let metadata = metadata.clone();
+        assert!(unsupported.closure_metadata(&metadata).is_err());
+    }
+    let mut wrong = result.metadata.clone();
+    wrong.maturity_seconds -= 1;
+    assert!(s.closure_metadata(&wrong).is_err());
+    let mut wrong = result.metadata.clone();
+    wrong.units = wrong.units.checked_add(Units::new(1).unwrap()).unwrap();
+    assert!(s.closure_metadata(&wrong).is_err());
+    let mut wrong = result.metadata.clone();
+    wrong.effective_height -= 1;
+    assert!(s.closure_metadata(&wrong).is_err());
+    let mut wrong = result.metadata.clone();
+    wrong.exposures[0].basis = wrong.exposures[0]
+        .basis
+        .checked_add(Units::new(1).unwrap())
+        .unwrap();
+    assert!(s.closure_metadata(&wrong).is_err());
+
+    let bytes = s.encode().unwrap();
+    assert!(
+        s.begin_finalized(248, 605044, 0, [28; 32], [99; 32], &[])
+            .is_err()
+    );
+    assert!(
+        s.begin_finalized(247, 605042, 999_999_999, [27; 32], [99; 32], &[])
+            .is_err()
+    );
+    assert!(
+        s.begin_finalized(247, 605044, 0, [27; 32], [0; 32], &[])
+            .is_err()
+    );
+    assert_eq!(s.encode().unwrap(), bytes);
+    let mut missing = s.clone();
+    missing.blocks.remove(&100);
+    assert!(missing.encode().is_err());
+
+    // Isolated reducer forks are DATA, with no real signer's journal forked.
+    // Known, unknown, unrelated and unclassified observations all block this case.
+    for (index, (validator, kind)) in [
+        (Some(s.account(result.metadata.pool).unwrap().consensus), 1),
+        (Some([198; 32]), 1),
+        (None, 1),
+        (None, 999),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let evidence = ObservedEvidence {
+            identity: [100 + index as u8; 32],
+            validator,
+            offense_height: 242,
+            offense_seconds: 242,
+            offense_nanos: 37,
+            finalized_height: 247,
+            finalized_seconds: 605044,
+            finalized_nanos: 0,
+            kind,
+        };
+        let mut observed = s.clone();
+        observed
+            .begin_finalized(247, 605044, 0, [27; 32], [99; 32], &[evidence])
+            .unwrap();
+        // Evidence is already effective in its containing block, before closure.
+        assert_eq!(observed.evidence_status(), EvidenceStatus::Unresolved);
+        assert!(observed.closure_metadata(&result.metadata).is_err());
+        observed.finish_finalized(4_000_000, 0).unwrap();
+        assert!(
+            observed
+                .historical_closure_metadata(&result.metadata, 247)
+                .is_err()
+        );
+        assert!(
+            observed
+                .historical_closure_metadata(&result.metadata, 246)
+                .unwrap()
+                == resolved
+        );
+        let archived = State::decode(
+            &f.state.genesis,
+            &f.trust,
+            config,
+            &observed.encode().unwrap(),
+        )
+        .unwrap();
+        assert!(archived.closure_metadata(&result.metadata).is_err());
+        assert!(
+            archived
+                .historical_closure_metadata(&result.metadata, 246)
+                .unwrap()
+                == resolved
+        );
+        assert_eq!(archived.observed_evidence().len(), 1);
+        assert!(archived.result(id) == Some(&result));
+    }
+    println!(
+        "S06-P2 scheduler/codec PASS: COMPONENT DATA; original 5/6/7-day clocks, exact ceiling, frozen time, realized-result/zero-liability checks, every observation blocks current closure, later evidence preserves historical inclusion audit"
+    );
+}
+
+#[test]
+fn s06_p3_redemption_rechecks_exact_result_and_preserves_historical_audit() {
+    // COMPONENT DATA: staged request/realization only. Accepted Settle membership,
+    // genuine Redeem proof, payout append and debit are joined in the wallet test.
+    let f = fixture();
+    let mut state = f.state.clone();
+    let id = staged(&mut state);
+    for height in 1..=250 {
+        block(&mut state, height, 4_000_000);
+    }
+    state.requests.get_mut(&id).unwrap().realized = true;
+    let exit = state.result(id).unwrap().metadata.clone();
+    let resolved = state.closure_metadata(&exit).unwrap();
+    let expected = state.redeemed_metadata(&resolved).unwrap();
+    assert_eq!(expected.0.class, Class::Mature);
+    assert!(expected.0.role == Role::Delegation);
+    assert_eq!(expected.0.pool, resolved.pool);
+    assert_eq!(
+        Units::from_atoms(expected.1)
+            .unwrap()
+            .checked_add(expected.0.units)
+            .unwrap(),
+        resolved.units
+    );
+    assert!(expected.0.units.get() < Q);
+    assert!(state.historical_redeemed_metadata(&resolved, 250).unwrap() == expected);
+    assert!(state.historical_redeemed_metadata(&resolved, 248).is_err());
+    assert!(state.historical_redeemed_metadata(&resolved, 251).is_err());
+    for field in 0..7 {
+        let mut changed = resolved.clone();
+        match field {
+            0 => changed.units = changed.units.checked_add(Units::new(1).unwrap()).unwrap(),
+            1 => changed.maturity_seconds -= 1,
+            2 => changed.effective_height -= 1,
+            3 => changed.exposures[0].basis = Units::new(1).unwrap(),
+            4 => changed.reservation = [75; 32],
+            5 => changed.role = Role::SelfBond,
+            _ => changed.pool = [76; 32],
+        }
+        assert!(state.redeemed_metadata(&changed).is_err());
+        assert!(state.historical_redeemed_metadata(&changed, 250).is_err());
+    }
+    for field in 0..3 {
+        // Even a matching retained result cannot clear unsupported liabilities.
+        let mut unsupported = state.clone();
+        let metadata = &mut unsupported
+            .requests
+            .get_mut(&id)
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap()
+            .metadata;
+        match field {
+            0 => metadata.exposures[0].accounted = Units::new(1).unwrap(),
+            1 => metadata.exposures[0].paid = Units::new(1).unwrap(),
+            _ => metadata.exposures[0].debt = Units::new(1).unwrap(),
+        }
+        let mut matching = metadata.clone();
+        matching.class = Class::Resolved;
+        assert!(unsupported.redeemed_metadata(&matching).is_err());
+        assert!(
+            unsupported
+                .historical_redeemed_metadata(&matching, 250)
+                .is_err()
+        );
+    }
+    let mut missing = state.clone();
+    missing.requests.clear();
+    assert!(missing.redeemed_metadata(&resolved).is_err());
+    let mut unrealized = state.clone();
+    unrealized.requests.get_mut(&id).unwrap().realized = false;
+    assert!(unrealized.redeemed_metadata(&resolved).is_err());
+    let mut wrong_cohort = resolved.clone();
+    wrong_cohort.exposures[0].history = [77; 32];
+    assert!(state.redeemed_metadata(&wrong_cohort).is_err());
+
+    let observation = ObservedEvidence {
+        identity: [91; 32],
+        validator: None,
+        offense_height: 240,
+        offense_seconds: 240,
+        offense_nanos: 0,
+        finalized_height: 251,
+        finalized_seconds: 251,
+        finalized_nanos: 0,
+        kind: 99,
+    };
+    state
+        .begin_finalized(251, 251, 0, [24; 32], [99; 32], &[observation])
+        .unwrap();
+    assert!(state.redeemed_metadata(&resolved).is_err());
+    assert!(state.historical_redeemed_metadata(&resolved, 251).is_err());
+    state.finish_finalized(4_000_000, 0).unwrap();
+    assert!(state.historical_redeemed_metadata(&resolved, 251).is_err());
+    assert!(state.historical_redeemed_metadata(&resolved, 250).unwrap() == expected);
+    let archived = State::decode(
+        &f.state.genesis,
+        &f.trust,
+        state.config(),
+        &state.encode().unwrap(),
+    )
+    .unwrap();
+    assert!(archived.redeemed_metadata(&resolved).is_err());
+    assert!(
+        archived
+            .historical_redeemed_metadata(&resolved, 250)
+            .unwrap()
+            == expected
+    );
+
+    // Symbolic divmod/codec boundaries, not invented accepted balances or notes.
+    for quanta in [0, 1, Q - 1, Q, Q + 1] {
+        let units = Units::new(quanta).unwrap();
+        let (atoms, carry) = units.atoms_and_carry();
+        assert_eq!(atoms * Q + carry.get(), quanta);
+        assert!(carry.get() < Q);
+        assert_eq!(atoms > 0, quanta >= Q);
+        let mut metadata = expected.0.clone();
+        metadata.units = carry;
+        assert!(Metadata::decode(&metadata.encode().unwrap()).unwrap() == metadata);
+    }
 }
 
 fn initialized_ledger() -> (crate::Ledger, Vec<u8>, crate::InitializationTrust) {
@@ -997,11 +1327,13 @@ fn s05_p1_authenticated_rate_provenance_epoch_exit_and_codec() {
             .unwrap()
             .pop()
             .unwrap();
+        s.commitments.push(scalar(200)); // DATA: distinct SHARE source append.
         s.commitments.push(scalar(202));
         s.spent.insert(id);
         s.requests.insert(
             id,
             scheduler::Request {
+                mode: scheduler::RequestMode::Fixed,
                 statement: [82; 32],
                 pending,
                 requested_height: 1,
@@ -1066,14 +1398,14 @@ fn s05_p1_terminal_post_reward_owner_claims_without_extra_block() {
     // owners can quote economics without predicting a hash containing their proof.
     quote.blocks.get_mut(&h).unwrap().block = [123; 32];
     let shares = quote
-        .commission_credit(only(&quote), CommissionKind::Shares)
+        .commission_credit_after_reward(only(&quote), CommissionKind::Shares)
         .unwrap();
     let reserve = quote
-        .commission_credit(only(&quote), CommissionKind::Reserve)
+        .commission_credit_after_reward(only(&quote), CommissionKind::Reserve)
         .unwrap();
     let artifacts = Artifacts::derive().unwrap();
     let witness = |credit: &CommissionCredit| {
-        Witness::commission_adoption(
+        let witness = Witness::commission_adoption(
             state.binding(),
             anchor,
             credit.identity,
@@ -1082,7 +1414,14 @@ fn s05_p1_terminal_post_reward_owner_claims_without_extra_block() {
             state.genesis.context().identity(),
             state.genesis.root(),
         )
-        .unwrap()
+        .unwrap();
+        if credit.kind == CommissionKind::Shares {
+            witness
+                .with_commission_selection(credit.selection())
+                .unwrap()
+        } else {
+            witness
+        }
     };
     let share_proof = artifacts.prove(&witness(&shares)).unwrap();
     let reserve_proof = artifacts.prove(&witness(&reserve)).unwrap();
@@ -1091,7 +1430,7 @@ fn s05_p1_terminal_post_reward_owner_claims_without_extra_block() {
     block(&mut state, h, 7);
     assert_eq!(
         state
-            .commission_credit(only(&state), CommissionKind::Shares)
+            .commission_credit_after_reward(only(&state), CommissionKind::Shares)
             .unwrap()
             .identity,
         shares.identity
@@ -1340,6 +1679,8 @@ fn s05_p2_same_owner_pool_bound_credits_and_nonfirst_tamper() {
         s.genesis.context().identity(),
         s.genesis.root(),
     )
+    .unwrap()
+    .with_commission_selection(a.selection())
     .unwrap();
     let proof = artifacts.prove(&witness).unwrap();
     let checked = artifacts.verify(&proof).unwrap();
@@ -1354,16 +1695,41 @@ fn s05_p2_same_owner_pool_bound_credits_and_nonfirst_tamper() {
         s.genesis.context().identity(),
         s.genesis.root(),
     )
+    .unwrap()
+    .with_commission_selection(a.selection())
     .unwrap();
     let foreign = artifacts.prove(&foreign_witness).unwrap();
     // This owner's proof is genuine for both pools. The current pool/credit
     // association, rather than a broken old proof, refuses the crossed right.
     artifacts.verify(&foreign).unwrap();
     assert!(s.check(&foreign.statement).is_err());
-    assert!(s.pending_credit(paying[1], a.identity).is_err());
-    s.begin_finalized(2, 2, 0, [3; 32], [99; 32], &[]).unwrap();
+    block(&mut s, 2, 4_000_000);
+    block(&mut s, 3, 4_000_000);
+    assert!(s.check(&checked.statement()).is_ok());
+    let before = s.diagnostics_for(paying[0]).unwrap();
+    s.begin_finalized(4, 4, 0, [3; 32], [99; 32], &[]).unwrap();
     s.apply_checked(&checked).unwrap();
+    assert!(s.apply_checked(&checked).is_err());
+    let materialized = s
+        .commission_credits(paying[0])
+        .unwrap()
+        .get(&a.identity)
+        .unwrap();
+    assert_eq!(materialized.applied_height, 4);
+    assert_eq!(materialized.through_height, 1);
+    let after = s.diagnostics_for(paying[0]).unwrap();
+    assert_eq!(after.backing, before.backing);
+    assert_eq!(after.operator_units, before.operator_units);
+    assert_eq!(after.commission_units, before.commission_units);
+    assert_eq!(after.commission_materialized_units, a.metadata.units);
     s.finish_finalized(0, 0).unwrap();
+    let suffix = s.commission_credit_through(paying[0], 3).unwrap();
+    assert_eq!(suffix.from_height, 2);
+    assert_eq!(
+        suffix.metadata.units.checked_add(a.metadata.units).unwrap(),
+        after.commission_units
+    );
+    assert!(s.commission_credit_through(paying[0], 1).is_err());
     let bytes = s.encode().unwrap();
     assert_eq!(
         State::decode(&s.genesis, &f.trust, s.config, &bytes)
@@ -1392,7 +1758,7 @@ fn s05_p2_same_owner_pool_bound_credits_and_nonfirst_tamper() {
     wrong.binding = [7; 32];
     assert!(s.check(&wrong).is_err());
     assert!(s.authority_snapshot(0).is_err());
-    assert!(s.authority_snapshot(5).is_err());
+    assert!(s.authority_snapshot(7).is_err());
 }
 
 #[test]
@@ -1422,11 +1788,13 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
             .unwrap()
             .pop()
             .unwrap();
+        state.commitments.push(scalar(208)); // DATA: distinct SHARE source append.
         state.commitments.push(scalar(209));
         state.spent.insert(id);
         state.requests.insert(
             id,
             scheduler::Request {
+                mode: scheduler::RequestMode::Fixed,
                 statement: [92; 32],
                 pending,
                 requested_height: 2,
@@ -1465,8 +1833,10 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
     {
         assert_eq!(s.diagnostics_for(id).unwrap().funded_rewards, 0);
     }
-    assert!(codec::capacity_bytes(32, 32).unwrap() <= MAX_STATE_BYTES);
-    assert!(codec::capacity_bytes(0, 0).is_err());
+    let lifetime_bound = codec::capacity_bytes(32, 32, 32).unwrap();
+    assert_eq!(lifetime_bound, 16_615_704);
+    assert!(lifetime_bound <= MAX_STATE_BYTES);
+    assert!(codec::capacity_bytes(0, 0, 0).is_err());
     let id = s.pool_ids()[1];
     for field in [0, 1] {
         let mut bad = s.clone();
@@ -1482,6 +1852,15 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
 
 #[test]
 fn s05_p2_membership_change_retains_local_carry_and_emitted_backing() {
+    emitted_backing_with_late_exit_role(Role::Delegation);
+}
+
+#[test]
+fn s06_p5_operator_committed_activation_preserves_emitted_backing() {
+    emitted_backing_with_late_exit_role(Role::SelfBond);
+}
+
+fn emitted_backing_with_late_exit_role(late_role: Role) {
     let f = build_fixture_count(100_000, true, 33);
     let mut s = f.state;
     let leaving = s
@@ -1501,11 +1880,13 @@ fn s05_p2_membership_change_retains_local_carry_and_emitted_backing() {
         .unwrap()
         .pop()
         .unwrap();
+    s.commitments.push(scalar(206)); // DATA: distinct SHARE source append.
     s.commitments.push(scalar(207));
     s.spent.insert(request);
     s.requests.insert(
         request,
         scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
             statement: [212; 32],
             pending,
             requested_height: 1,
@@ -1533,7 +1914,7 @@ fn s05_p2_membership_change_retains_local_carry_and_emitted_backing() {
         .partition()
         .entitlements()
         .iter()
-        .find(|e| e.pool == entering && e.role == Role::Delegation)
+        .find(|e| e.pool == entering && e.role == late_role)
         .unwrap()
         .identity;
     let m = s.initial_metadata(right).unwrap();
@@ -1543,11 +1924,13 @@ fn s05_p2_membership_change_retains_local_carry_and_emitted_backing() {
         .unwrap()
         .pop()
         .unwrap();
+    s.commitments.push(scalar(205)); // DATA: distinct SHARE source append.
     s.commitments.push(scalar(208));
     s.spent.insert(late);
     s.requests.insert(
         late,
         scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
             statement: [214; 32],
             pending,
             requested_height: 241,
@@ -1585,3 +1968,669 @@ fn s05_p2_membership_change_retains_local_carry_and_emitted_backing() {
 
 #[path = "p3_tests.rs"]
 mod p3_tests;
+
+#[test]
+fn s05_p7_prefix_selection_is_bounded_and_live_cursor_checked() {
+    let f = build_fixture(250_000);
+    let mut state = f.state.clone();
+    let pool = only(&state);
+    block(&mut state, 1, 4_000_000);
+    let first = state.commission_credit_through(pool, 1).unwrap();
+    let witness = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        first.identity,
+        scalar(77).field(),
+        first.metadata.clone(),
+        state.genesis.context().identity(),
+        state.genesis.root(),
+    )
+    .unwrap()
+    .with_commission_selection(first.selection())
+    .unwrap();
+    let encoded = witness.statement.encode().unwrap();
+    assert!(cec_nam::dpos::Statement::decode(&encoded).unwrap() == witness.statement);
+    assert!(encoded.len() <= cec_nam::dpos::MAX_STATEMENT_BYTES);
+    // Historical cutoff binds the actual containing block, unlike the separately
+    // constrained terminal projection which must avoid a containing-proof cycle.
+    let mut different = state.clone();
+    different.blocks.get_mut(&1).unwrap().block[0] ^= 1;
+    assert_ne!(
+        different
+            .commission_credit_through(pool, 1)
+            .unwrap()
+            .identity,
+        first.identity
+    );
+    block(&mut state, 2, 4_000_000);
+    let later = state.commission_credit_through(pool, 2).unwrap();
+    assert!(later.metadata.units > first.metadata.units);
+    assert_ne!(later.identity, first.identity);
+    assert_eq!(
+        first.selection().source(state.binding(), pool),
+        later.selection().source(state.binding(), pool)
+    );
+    assert_eq!(
+        state.commission_credit_through(pool, 1).unwrap().identity,
+        first.identity
+    );
+    assert!(state.check(&witness.statement).is_ok());
+    assert!(state.commission_credit_through(pool, 0).is_err());
+    assert!(state.commission_credit_through(pool, 3).is_err());
+    assert!(state.commission_credit_through([9; 32], 1).is_err());
+    for mutate in 0..9 {
+        let mut bad = witness.statement.clone();
+        match mutate {
+            0 => bad.genesis_owner = scalar(9),
+            1 => bad.binding = [9; 32],
+            2 => bad.profile = [9; 32],
+            3 => bad.commission_selection.as_mut().unwrap().predecessor = 1,
+            4 => bad.commission_selection.as_mut().unwrap().through_height = 3,
+            5 => bad.outputs[0].1.units = Units::ZERO,
+            6 => {
+                bad.outputs[0].1.units = bad.outputs[0]
+                    .1
+                    .units
+                    .checked_add(Units::new(1).unwrap())
+                    .unwrap()
+            }
+            7 => bad.outputs[0].1.class = Class::BondedReserve,
+            8 => bad.commission_selection = None,
+            _ => unreachable!(),
+        }
+        assert!(state.check(&bad).is_err(), "variant {mutate}");
+    }
+    let mut missing = state.clone();
+    missing.blocks.remove(&1);
+    assert!(missing.commission_credit_through(pool, 2).is_err());
+    let mut cursor = state.clone();
+    cursor
+        .pools
+        .get_mut(&pool)
+        .unwrap()
+        .commission
+        .claimed_units = Units::new(1).unwrap();
+    assert!(cursor.commission_credit_through(pool, 1).is_err());
+    // Structural capacity seam: these canonical unique public commitments do
+    // not assert valid private openings. Genuine all-pool terminal installation
+    // is covered separately by the joined guarded-store test.
+    let mut full = state.clone();
+    let optional_slots = 1 + witness.statement.outputs[0].1.reserved_slots() as usize;
+    let exact_count = MAX_CLAIMS - full.reserved_slots as usize - optional_slots;
+    let leaf = |n: u64| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&n.to_le_bytes());
+        FieldBytes::new(bytes).unwrap()
+    };
+    full.commitments = (0..exact_count).map(|i| leaf(10_000 + i as u64)).collect();
+    let mut at_limit = witness.statement.clone();
+    at_limit.checkpoint = full.checkpoint();
+    assert!(full.check(&at_limit).is_ok());
+    full.commitments.push(leaf(10_000 + exact_count as u64));
+    at_limit.checkpoint = full.checkpoint();
+    assert_eq!(full.check(&at_limit), Err(Reject::Bounds));
+    let terminal_slots = full.reserved_slots;
+    let claim_count = full.commitments.len();
+    let minted = full.diagnostics_for(pool).unwrap().commission_units;
+    block(&mut full, 3, 4_000_000);
+    assert!(full.diagnostics_for(pool).unwrap().commission_units > minted);
+    assert_eq!(full.commitments.len(), claim_count);
+    assert_eq!(full.reserved_slots, terminal_slots);
+    assert!(full.commitments.len() + full.reserved_slots as usize <= MAX_CLAIMS);
+    println!(
+        "S05-P7 economic prefix checks PASS: exact completed history, stable old quote, common overlap source, current cursor, bounded selection and nine economic refusals; two genuine genesis-owner setup proofs, no claim proof construction"
+    );
+}
+
+#[path = "reserve_tests.rs"]
+mod reserve_tests;
+
+#[test]
+fn s06_p4_mature_merge_arithmetic_keeps_successor_headroom() {
+    let f = fixture();
+    let state = &f.state;
+    let mut a = state.initial_metadata(f.delegator).unwrap();
+    a.class = Class::Mature;
+    a.maturity_seconds = 0;
+    a.reservation = [0; 32];
+    a.exposures.clear();
+    a.effective_height = 3;
+    let mut b = a.clone();
+    b.effective_height = 7;
+    // Metadata/accountant boundary DATA. The joined component trace supplies
+    // real redemption lineage, proof, both nullifiers, held debit and payout.
+    for (left, right, atoms, carry) in [
+        (0, 0, 0, 0),
+        (1, Q - 2, 0, Q - 1),
+        (1, Q - 1, 1, 0),
+        (Q - 1, Q - 1, 1, Q - 2),
+    ] {
+        a.units = Units::new(left).unwrap();
+        b.units = Units::new(right).unwrap();
+        let (successor, payout) = state.merged_metadata(&a, &b).unwrap();
+        assert_eq!(payout, atoms);
+        assert_eq!(successor.units.get(), carry);
+        assert_eq!(successor.effective_height, 7);
+        assert_eq!(left + right, payout * Q + successor.units.get());
+        // Both inputs release only their own reservations. Appending the
+        // successor consumes one, and its future carry slot remains reserved.
+        assert_eq!(a.reserved_slots() + b.reserved_slots(), 2);
+        assert_eq!(successor.reserved_slots(), 1);
+        assert_eq!(1 + successor.reserved_slots(), 2);
+    }
+    for variant in 0..4 {
+        let mut invalid = b.clone();
+        match variant {
+            0 => invalid.pool = [99; 32],
+            1 => invalid.role = Role::SelfBond,
+            2 => invalid.class = Class::Resolved,
+            3 => invalid.units = Units::new(Q).unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(state.merged_metadata(&a, &invalid).is_err());
+    }
+}
+
+#[test]
+fn s06_p1_genuine_partial_request_reserves_completion_and_refuses_overflow() {
+    let f = fixture();
+    let mut state = f.state.clone();
+    let artifacts = Artifacts::shared().unwrap();
+    let secret = scalar(44);
+    let adoption = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        f.delegator,
+        secret.field(),
+        state.initial_metadata(f.delegator).unwrap(),
+        state.genesis.context().identity(),
+        state.genesis.root(),
+    )
+    .unwrap();
+    let evidence = artifacts.prove(&adoption).unwrap();
+    state
+        .apply_checked(&artifacts.verify(&evidence).unwrap())
+        .unwrap();
+    let input = adoption.output_claims()[0].clone();
+    let cm = input
+        .commitment(state.binding(), Artifacts::profile())
+        .unwrap();
+    let tree = cec_nam::proof::NoteTree::new(state.commitments()).unwrap();
+    let index = state.commitments().iter().position(|c| *c == cm).unwrap();
+    let nf = input
+        .nullifier(state.binding(), Artifacts::profile(), secret.field())
+        .unwrap();
+    let outputs = state
+        .requested_metadata(
+            &input.metadata,
+            Units::new(input.metadata.units.get() / 2 + 1).unwrap(),
+            nf.bytes(),
+        )
+        .unwrap();
+    let request = Witness::continuation(
+        state.binding(),
+        state.checkpoint(),
+        state.root().unwrap(),
+        &[input.clone()],
+        vec![tree.membership(index as u32).unwrap()],
+        secret.field(),
+        outputs,
+        Action::RequestExit,
+        None,
+        state.genesis.context().identity(),
+        state.genesis.root(),
+    )
+    .unwrap();
+    let checked = artifacts
+        .verify(&artifacts.prove(&request).unwrap())
+        .unwrap();
+    state.check(&request.statement).unwrap();
+    let freed = input.metadata.reserved_slots();
+    let added: u32 = request
+        .statement
+        .outputs
+        .iter()
+        .map(|(_, m)| m.reserved_slots())
+        .sum();
+    assert!(added > freed);
+    // Only the finite occupancy counter is synthetic. Both proofs, membership,
+    // owner, outputs and economics are genuine, with the current claim anchor.
+    let mut exact = state.clone();
+    exact.reserved_slots = (MAX_CLAIMS
+        - exact.commitments.len()
+        - request.statement.outputs.len()
+        - exact.reserve_record_slots()) as u32
+        + freed
+        - added;
+    exact.check(&request.statement).unwrap();
+    let mut overflow = exact.clone();
+    overflow.reserved_slots += 1;
+    let original = overflow.encode().unwrap();
+    assert!(matches!(
+        overflow.apply_checked(&checked),
+        Err(Reject::Bounds)
+    ));
+    assert_eq!(overflow.encode().unwrap(), original);
+    exact.apply_checked(&checked).unwrap();
+    assert_eq!(
+        exact.commitments.len() + exact.reserved_slots as usize + exact.reserve_record_slots(),
+        MAX_CLAIMS
+    );
+    let reserved = request.output_claims().last().unwrap();
+    assert_eq!(reserved.metadata.reserved_slots(), 4);
+    // Both subsequent zero-payout appends are already prepaid: changing the
+    // representation consumes one append and releases exactly one terminal slot.
+    // These are metadata-only capacity DATA, not accepted settlement outputs.
+    let mut exit_budget = reserved.metadata.clone();
+    exit_budget.class = Class::Exit;
+    let mut resolved_budget = exit_budget.clone();
+    resolved_budget.class = Class::Resolved;
+    assert_eq!(
+        reserved.metadata.reserved_slots(),
+        1 + exit_budget.reserved_slots()
+    );
+    assert_eq!(
+        exit_budget.reserved_slots(),
+        1 + resolved_budget.reserved_slots()
+    );
+    assert_eq!(
+        reserved.metadata.exposures,
+        input
+            .metadata
+            .exposures
+            .iter()
+            .map(|e| {
+                let mut e = e.clone();
+                e.basis = request.statement.outputs.last().unwrap().1.units;
+                e
+            })
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "S06-P1 capacity PASS: two genuine proofs, partial outputs prepay terminal slots, optional overflow refuses atomically; occupancy counter synthetic, no cap increase"
+    );
+}
+
+#[test]
+fn s06_p5_exact_selfbond_minimum_and_genuine_shortfall_reducer() {
+    let f = build_fixture_count(100_000, true, 4);
+    let mut s = f.state.clone();
+    // The original first pool has 3 operator atoms, one foreign delegation atom,
+    // and zero commission. Select from authenticated rights, not sorted IDs.
+    let right = s
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.role == Role::Delegation)
+        .unwrap()
+        .clone();
+    let pool = right.pool;
+    let initial = s
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.pool == pool && e.role == Role::SelfBond)
+        .unwrap()
+        .clone();
+    let m = s.initial_metadata(initial.identity).unwrap();
+    let account = s.pools[&pool].clone();
+    assert_eq!(account.operator.get(), 3 * Q);
+    assert_eq!(account.delegation.get(), Q);
+    assert_eq!(s.commission_rate(pool).unwrap(), 0);
+    let equality = Units::new(Q).unwrap();
+    let shortfall = Units::new(Q + 1).unwrap();
+    let equal_pool = account.pool.exit(equality).unwrap().0;
+    assert!(
+        registry::select(
+            pool,
+            account.consensus,
+            equal_pool,
+            account.operator.checked_sub(equality).unwrap(),
+            account.minimum
+        )
+        .is_ok()
+    );
+    let below_pool = account.pool.exit(shortfall).unwrap().0;
+    assert!(
+        registry::select(
+            pool,
+            account.consensus,
+            below_pool,
+            account.operator.checked_sub(shortfall).unwrap(),
+            account.minimum
+        )
+        .is_err()
+    );
+    // Public composition accepts both financial requests, without rounding the
+    // fractional-quanta shortfall or trapping funds to retain validator status.
+    assert!(s.requested_metadata(&m, equality, [91; 32]).is_ok());
+    assert!(s.requested_metadata(&m, shortfall, [91; 32]).is_ok());
+
+    let a = Artifacts::shared().unwrap();
+    let adopt = Witness::adoption(
+        s.binding(),
+        s.checkpoint(),
+        initial.identity,
+        scalar(77).field(),
+        m,
+        s.genesis.context().identity(),
+        s.genesis.root(),
+    )
+    .unwrap();
+    let adopt_proof = a.prove(&adopt).unwrap();
+    s.begin_finalized(1, 1, 0, [1; 32], [99; 32], &[]).unwrap();
+    s.apply_checked(&a.verify(&adopt_proof).unwrap()).unwrap();
+    s.finish_finalized(0, 0).unwrap();
+    let claim = adopt.output_claims()[0].clone();
+    let request_id = claim
+        .nullifier(s.binding(), Artifacts::profile(), scalar(77).field())
+        .unwrap()
+        .bytes();
+    let outputs = s
+        .requested_metadata(&claim.metadata, shortfall, request_id)
+        .unwrap();
+    let tree = cec_nam::proof::NoteTree::new(s.commitments()).unwrap();
+    let request = Witness::continuation(
+        s.binding(),
+        s.checkpoint(),
+        tree.root(),
+        &[claim],
+        vec![tree.membership(0).unwrap()],
+        scalar(77).field(),
+        outputs,
+        Action::RequestExit,
+        None,
+        s.genesis.context().identity(),
+        s.genesis.root(),
+    )
+    .unwrap();
+    let request_proof = a.prove(&request).unwrap();
+    let checked = a.verify(&request_proof).unwrap();
+    s.begin_finalized(2, 2, 0, [2; 32], [99; 32], &[]).unwrap();
+    s.apply_checked(&checked).unwrap();
+    s.finish_finalized(0, 0).unwrap();
+    let pending = s.diagnostics_for(pool).unwrap();
+    assert_eq!(pending.operator_units, account.operator);
+    assert_eq!(pending.delegator_units, account.delegation);
+    assert_eq!(pending.effective_operator_exited_units, Units::ZERO);
+    for h in 3..=240 {
+        block(&mut s, h, 0);
+    }
+    let emitted = s.authority_at(242).unwrap();
+    assert_eq!(s.current().len(), 4);
+    assert_eq!(emitted.len(), 3);
+    assert!(!emitted.iter().any(|p| p.pool == pool));
+    assert!(s.result(request_id).is_none());
+    assert_eq!(s.pools[&pool].pool, account.pool);
+    assert_eq!(s.pools[&pool].held, Units::ZERO);
+    // H+1 still rewards the old book even when that makes a later ordinary
+    // eligibility calculation different. The emitted removal is immutable.
+    block(&mut s, 241, 4_000_000);
+    assert!(s.pools[&pool].funded_rewards > 0);
+    assert_eq!(s.authority_at(242).unwrap(), emitted);
+    let before_e = s.pools[&pool].clone();
+    let (expected_pool, expected_held) = before_e.pool.exit(shortfall).unwrap();
+    block(&mut s, 242, 0);
+    assert_eq!(s.current(), emitted);
+    assert_eq!(s.pools[&pool].pool, expected_pool);
+    assert_eq!(s.pools[&pool].held, expected_held);
+    assert_eq!(s.pools[&pool].delegation, account.delegation);
+    assert_eq!(
+        s.pools[&pool].operator,
+        account.operator.checked_sub(shortfall).unwrap()
+    );
+    assert_eq!(
+        s.diagnostics_for(pool)
+            .unwrap()
+            .effective_operator_exited_units,
+        shortfall
+    );
+    assert_eq!(
+        s.result(request_id).unwrap().quote_backing,
+        before_e.pool.backing
+    );
+    let bytes = s.encode().unwrap();
+    let mut reopened = State::decode(&s.genesis, &f.trust, s.config, &bytes).unwrap();
+    assert_eq!(reopened.encode().unwrap(), bytes);
+    assert!(reopened.apply_checked(&checked).is_err());
+    assert_eq!(reopened.encode().unwrap(), bytes);
+    let mut wrong_role = s.clone();
+    wrong_role
+        .requests
+        .get_mut(&request_id)
+        .unwrap()
+        .pending
+        .role = Role::Delegation;
+    assert!(wrong_role.encode().is_err());
+    // This is economic/scheduler COMPONENT evidence. No post-removal financial
+    // certificate or changed-member signing permission is constructed here.
+}
+
+#[test]
+fn s06_p5_commission_history_refusals_and_role_pending_bounds() {
+    let f = build_fixture_count(100_000, true, 3);
+    let mut s = f.state.clone();
+    block(&mut s, 1, 4_000_000);
+    let pool = s
+        .pool_ids()
+        .into_iter()
+        .find(|id| s.commission_rate(*id).unwrap() > 0)
+        .unwrap();
+    let c = s.commission_credit_through(pool, 1).unwrap();
+    // A real funded quote is still not accepted/materialized ownership.
+    assert!(
+        s.requested_metadata(&c.metadata, c.metadata.units, [91; 32])
+            .is_err()
+    );
+    let a = Artifacts::shared().unwrap();
+    let w = Witness::adoption(
+        s.binding(),
+        s.checkpoint(),
+        c.identity,
+        scalar(77).field(),
+        c.metadata.clone(),
+        s.genesis.context().identity(),
+        s.genesis.root(),
+    )
+    .unwrap()
+    .with_commission_selection(c.selection())
+    .unwrap();
+    let proof = a.prove(&w).unwrap();
+    s.begin_finalized(2, 2, 0, [2; 32], [99; 32], &[]).unwrap();
+    s.apply_checked(&a.verify(&proof).unwrap()).unwrap();
+    s.finish_finalized(0, 0).unwrap();
+    assert!(
+        s.requested_metadata(&c.metadata, c.metadata.units, [91; 32])
+            .is_ok()
+    );
+    for mutation in 0..6 {
+        let mut m = c.metadata.clone();
+        match mutation {
+            0 => m.role = Role::Delegation,
+            1 => m.pool = s.pool_ids().into_iter().find(|id| *id != pool).unwrap(),
+            2 => m.exposures[0].history = [89; 32],
+            3 => {
+                m.exposures[0].basis = m.exposures[0]
+                    .basis
+                    .checked_add(Units::new(1).unwrap())
+                    .unwrap()
+            }
+            4 => m.exposures[0].debt = Units::new(1).unwrap(),
+            _ => m.effective_height += 1,
+        }
+        assert!(s.requested_metadata(&m, m.units, [91; 32]).is_err());
+    }
+    for profile in [
+        cec_core::pndr_s28_capacity::DposI5Local::identity(),
+        cec_core::pndr_s28_capacity::DposP3Local::identity(),
+        cec_core::pndr_s28_capacity::DposP5Local::identity(),
+        cec_core::pndr_s28_capacity::DposP6Local::identity(),
+        cec_core::pndr_s28_capacity::DposP7Local::identity(),
+        cec_core::pndr_s28_capacity::DposP9Local::identity(),
+        cec_core::pndr_s28_capacity::DposP10Local::identity(),
+        cec_core::pndr_s28_capacity::DposP11Local::identity(),
+    ] {
+        let mut live = s.clone();
+        live.config.local_profile = profile;
+        assert!(!live.config.operator_share_exits());
+        assert!(
+            live.requested_metadata(&c.metadata, c.metadata.units, [91; 32])
+                .is_err()
+        );
+    }
+    // Reserve each role independently. DATA occupancy uses real source metadata;
+    // the joined test supplies genuine requests and durable monetary persistence.
+    let initial = s
+        .genesis
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.role == Role::SelfBond && e.pool == pool)
+        .unwrap()
+        .identity;
+    let m = s.initial_metadata(initial).unwrap();
+    let pending = s
+        .requested_metadata(&m, m.units, [91; 32])
+        .unwrap()
+        .pop()
+        .unwrap();
+    s.commitments.push(scalar(209)); // DATA: original genesis SHARE source append.
+    s.commitments.push(scalar(210));
+    s.spent.insert([91; 32]);
+    s.requests.insert(
+        [91; 32],
+        scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
+            statement: [92; 32],
+            pending,
+            requested_height: 2,
+            requested_seconds: 2,
+            effective_height: None,
+            result: None,
+            realized: false,
+        },
+    );
+    // Funded commission is additional current SelfBond. Reserving just the
+    // initial claim cannot exhaust that role subtotal. Reserve a distinct
+    // accepted prefix branch too, leaving one share quantum unrequested.
+    let commission_units = c
+        .metadata
+        .units
+        .checked_sub(Units::new(1).unwrap())
+        .unwrap();
+    let pending = s
+        .requested_metadata(&c.metadata, commission_units, [93; 32])
+        .unwrap()
+        .pop()
+        .unwrap();
+    s.commitments.push(scalar(212));
+    s.spent.insert([93; 32]);
+    s.requests.insert(
+        [93; 32],
+        scheduler::Request {
+            mode: scheduler::RequestMode::Fixed,
+            statement: [94; 32],
+            pending,
+            requested_height: 2,
+            requested_seconds: 2,
+            effective_height: None,
+            result: None,
+            realized: false,
+        },
+    );
+    assert!(s.requested_metadata(&m, m.units, [95; 32]).is_err());
+    let bytes = s.encode().unwrap();
+    assert_eq!(
+        State::decode(&s.genesis, &f.trust, s.config, &bytes)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn s06_p5_operator_inactive_finality_and_mixed_role_reservations() {
+    let f = build_fixture_count(100_000, true, 5);
+    let mut s = f.state.clone();
+    block(&mut s, 1, 0);
+    let inactive = s
+        .genesis
+        .partition()
+        .pools()
+        .iter()
+        .find(|p| p.registration.paused)
+        .unwrap()
+        .registration
+        .pool;
+    // The paused pool has both independently owned genesis roles. Its pending
+    // operator and foreign-delegator obligations coexist without role borrowing.
+    s.begin_finalized(2, 2, 17, [2; 32], [99; 32], &[]).unwrap();
+    let mut requests = Vec::new();
+    for (i, role) in [Role::SelfBond, Role::Delegation].into_iter().enumerate() {
+        let entitlement = s
+            .genesis
+            .partition()
+            .entitlements()
+            .iter()
+            .find(|e| e.pool == inactive && e.role == role)
+            .unwrap()
+            .identity;
+        let m = s.initial_metadata(entitlement).unwrap();
+        let id = [101 + i as u8; 32];
+        let units = Units::new(m.units.get() / 2).unwrap();
+        let pending = s.requested_metadata(&m, units, id).unwrap().pop().unwrap();
+        s.commitments.push(scalar(221 + i as u8)); // DATA: distinct SHARE source append.
+        s.commitments.push(scalar(211 + i as u8));
+        s.spent.insert(id);
+        s.requests.insert(
+            id,
+            scheduler::Request {
+                mode: scheduler::RequestMode::Fixed,
+                statement: [103 + i as u8; 32],
+                pending,
+                requested_height: 2,
+                requested_seconds: 2,
+                effective_height: None,
+                result: None,
+                realized: false,
+            },
+        );
+        requests.push((id, role, units));
+    }
+    let before = s.pools[&inactive].clone();
+    s.finish_finalized(0, 0).unwrap();
+    for (id, role, units) in requests {
+        let r = s.result(id).unwrap();
+        assert_eq!(r.effective_height, 2);
+        assert!(r.metadata.role == role);
+        assert_eq!(r.metadata.maturity_seconds, 10);
+        assert_eq!(
+            s.pools[&inactive].role_units(role),
+            before.role_units(role).checked_sub(units).unwrap()
+        );
+    }
+    let bytes = s.encode().unwrap();
+    assert_eq!(
+        State::decode(&s.genesis, &f.trust, s.config, &bytes)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        bytes
+    );
+}
+
+#[path = "target_tests.rs"]
+mod target_tests;
+
+#[path = "horizon_tests.rs"]
+mod horizon_tests;
+
+#[path = "p8_tests.rs"]
+mod p8_tests;
+
+pub(super) fn redelegation_fixture() -> State {
+    reserve_tests::reserve_fixture().0
+}

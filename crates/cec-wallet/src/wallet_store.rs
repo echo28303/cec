@@ -5595,7 +5595,7 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
                         (op.tx, op.sequence, op.bytes)
                     } else {
                         let receipt: ReceiptRecord = decode(&record)?;
-                        if receipt.candidate_scope[0] == receipt.candidate_scope[1] {
+                        if !valid_scope(&receipt.candidate_scope) {
                             return Err(WalletError::Artifact);
                         }
                         (receipt.tx, receipt.sequence, receipt.bytes)
@@ -5750,3 +5750,7 @@ fn selected_payment_header(profile: &Id, bytes: &[u8]) -> Result<[u8; cec_crypto
         .try_into()
         .map_err(|_| WalletError::Artifact)
 }
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[path = "dpos_mixed_tests.rs"]
+mod dpos_mixed_tests;

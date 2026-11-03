@@ -110,6 +110,8 @@ fn genuine_claim_dispatch_cache_and_context_rebinding_refusals() {
         effective_height: 1,
         maturity_seconds: 0,
         reservation: [0; 32],
+        target_lineage: [0; 32],
+        move_lineage: [0; 32],
         exposures: vec![],
     };
     let witness = dpos::Witness::adoption(

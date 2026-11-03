@@ -9,12 +9,15 @@ pub mod dpos_genesis;
 pub mod dpos_i5_journey;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_i5_native;
+mod dpos_move;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_owner;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod dpos_owner_tests;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_p6_journey;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod dpos_p7_journey;
 mod indexed_store;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_checks;

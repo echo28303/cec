@@ -1,0 +1,2163 @@
+//! Owner-scoped commission and share-exit DATA, shared by closed live wrappers
+//! and source-bound P8 core. This module returns no replay or writer capability.
+use super::*;
+use cec_ledger::{
+    NetworkDescriptor,
+    staking::{CommissionKind, ReserveResult, State},
+};
+use cec_nam::{
+    dpos::{Action, Artifacts, Claim, Class, Statement, Units},
+    genesis_partition::Role,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InventoryCompletion {
+    /// Ordinary archive retention must preserve uncertain plans and locks.
+    Retain,
+    /// Unsupported uncertain or included-but-unconfirmed state stays guarded.
+    Complete,
+}
+#[derive(Serialize)]
+pub(crate) struct InventorySummary {
+    pub(crate) claims: Vec<serde_json::Value>,
+    pub(crate) results: Vec<serde_json::Value>,
+    pub(crate) pools: Vec<serde_json::Value>,
+}
+#[derive(Clone, Copy)]
+enum Domain {
+    Shares,
+    Reserve,
+    MixedCore,
+}
+impl Domain {
+    fn select(d: &NetworkDescriptor) -> Result<Self> {
+        if d.dpos_share_recovery() {
+            return Ok(Self::Shares);
+        }
+        if d.dpos_reserve_recovery() {
+            return Ok(Self::Reserve);
+        }
+        if d.staking_config()
+            .is_some_and(|c| c.local_profile == cec_ledger::staking::reserve_core_profile())
+            && !d.network_admission_allowed()
+        {
+            return Ok(Self::MixedCore);
+        }
+        Err(WalletError::Network)
+    }
+    fn allows(self, s: &Statement) -> bool {
+        let share = s.action == Action::Adopt
+            && s.commission_selection.is_some()
+            && s.reserve_selection.is_none()
+            && s.outputs.len() == 1;
+        let reserve = matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
+            && s.commission_selection.is_none()
+            && ((s.action == Action::CaptureReserve
+                && s.reserve_selection.is_some()
+                && s.outputs.is_empty())
+                || (s.action == Action::RealizeReserve
+                    && s.reserve_selection.is_none()
+                    && s.outputs.len() == 1));
+        match self {
+            Self::Shares => share,
+            Self::Reserve => reserve,
+            Self::MixedCore => share || reserve || claim_lifecycle(s),
+        }
+    }
+}
+/// These public shapes identify the core-only lifecycle; they do not identify a
+/// continuation's private owner. That requires its exact input opening below.
+fn claim_lifecycle(s: &Statement) -> bool {
+    let Some((_, first)) = s.outputs.first() else {
+        return false;
+    };
+    let role = first.role;
+    s.commission_selection.is_none()
+        && s.reserve_selection.is_none()
+        && (s.action == Action::RequestTarget) == s.target_atoms.is_some()
+        && (s.action == Action::RequestMove) == s.move_destination.is_some()
+        && matches!(role, Role::Delegation | Role::SelfBond)
+        && s.outputs.iter().all(|(_, m)| m.role == role)
+        && s.inputs.iter().all(|m| m.role == role)
+        && match s.action {
+            Action::Adopt => {
+                s.inputs.is_empty()
+                    && s.nullifiers.is_empty()
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::Active
+            }
+            Action::Split => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::Active
+                    && s.outputs.len() == 2
+                    && s.outputs.iter().all(|(_, m)| m.class == Class::Active)
+            }
+            Action::RequestExit => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::Active
+                    && matches!(s.outputs.len(), 1 | 2)
+                    && s.outputs
+                        .last()
+                        .is_some_and(|(_, m)| m.class == Class::Reserved)
+            }
+            Action::RequestReserve => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::BondedReserve
+                    && role == Role::SelfBond
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::ReserveReserved
+            }
+            Action::RequestTarget => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::Active
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::TargetReserved
+            }
+            Action::RequestMove => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::Active
+                    && role == Role::Delegation
+                    && matches!(s.outputs.len(), 1 | 2)
+                    && s.outputs
+                        .last()
+                        .is_some_and(|(_, m)| m.class == Class::MoveReserved)
+                    && (s.outputs.len() == 1 || s.outputs[0].1.class == Class::Active)
+            }
+            Action::RealizeMove => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::MoveReserved
+                    && role == Role::Delegation
+                    && matches!(s.outputs.len(), 1 | 2)
+                    && s.outputs[0].1.class == Class::Active
+                    && (s.outputs.len() == 1 || s.outputs[1].1.class == Class::Exit)
+            }
+            Action::RealizeTarget => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::TargetReserved
+                    && matches!(s.outputs.len(), 1 | 2)
+                    && s.outputs
+                        .iter()
+                        .all(|(_, m)| matches!(m.class, Class::Active | Class::Exit))
+                    && (s.outputs.len() == 1
+                        || (s.outputs[0].1.class == Class::Active
+                            && s.outputs[1].1.class == Class::Exit))
+            }
+            Action::RealizeExit => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && matches!(s.inputs[0].class, Class::Reserved | Class::ReserveReserved)
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::Exit
+            }
+            Action::Settle => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::Exit
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::Resolved
+            }
+            Action::Redeem => {
+                s.inputs.len() == 1
+                    && s.nullifiers.len() == 1
+                    && s.inputs[0].class == Class::Resolved
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::Mature
+            }
+            Action::Merge => {
+                s.inputs.len() == 2
+                    && s.nullifiers.len() == 2
+                    && s.nullifiers[0] != s.nullifiers[1]
+                    && s.inputs.iter().all(|m| m.class == Class::Mature)
+                    && s.inputs[0].pool == s.inputs[1].pool
+                    && s.outputs.len() == 1
+                    && s.outputs[0].1.class == Class::Mature
+            }
+            _ => false,
+        }
+}
+pub(super) fn supports(d: &NetworkDescriptor) -> bool {
+    Domain::select(d).is_ok()
+}
+
+fn statement_pool(s: &Statement) -> Result<Id> {
+    s.reserve_selection
+        .map(|r| r.pool)
+        .or_else(|| s.outputs.first().map(|(_, m)| m.pool))
+        .ok_or(WalletError::History)
+}
+fn common(s: &Statement, state: &State, d: &NetworkDescriptor, domain: Domain) -> Result<Id> {
+    let pool = statement_pool(s)?;
+    if !domain.allows(s)
+        || (s.action == Action::RequestTarget) != s.target_atoms.is_some()
+        || (s.action == Action::RequestMove) != s.move_destination.is_some()
+        || s.binding != state.binding()
+        || s.profile != Artifacts::profile()
+        || s.nam_context != d.nam_context().identity()
+        || (!matches!(s.action, Action::Redeem | Action::Merge)
+            && (s.payout_atoms != 0 || s.payout_commitment.is_some()))
+    {
+        return Err(WalletError::History);
+    }
+    if claim_lifecycle(s) {
+        if s.action == Action::Adopt {
+            let e = state
+                .entitlement(s.entitlement)
+                .map_err(|_| WalletError::History)?;
+            if e.owner != s.genesis_owner
+                || e.pool != pool
+                || e.role != s.outputs[0].1.role
+                || state
+                    .initial_metadata(s.entitlement)
+                    .map_err(|_| WalletError::History)?
+                    != s.outputs[0].1
+            {
+                return Err(WalletError::History);
+            }
+        }
+    } else if !s.inputs.is_empty()
+        || !s.nullifiers.is_empty()
+        || state
+            .financial_owner(pool)
+            .map_err(|_| WalletError::History)?
+            != s.genesis_owner
+    {
+        return Err(WalletError::History);
+    }
+    Ok(pool)
+}
+
+fn split_outputs(s: &Statement) -> Result<()> {
+    let expected = cec_nam::dpos::split_metadata(&s.inputs[0], s.outputs[0].1.units)
+        .map_err(|_| WalletError::History)?;
+    if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+fn request_outputs(s: &Statement) -> Result<()> {
+    let input = &s.inputs[0];
+    let pending = &s.outputs.last().ok_or(WalletError::History)?.1;
+    if pending.units == Units::ZERO || pending.units > input.units {
+        return Err(WalletError::History);
+    }
+    let mut expected = if pending.units == input.units {
+        vec![input.clone()]
+    } else {
+        cec_nam::dpos::split_metadata(
+            input,
+            input
+                .units
+                .checked_sub(pending.units)
+                .map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::History)?
+    };
+    let last = expected.last_mut().ok_or(WalletError::History)?;
+    last.class = Class::Reserved;
+    last.reservation = s.nullifiers[0].bytes();
+    if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+fn reserve_request_outputs(s: &Statement, state: &State) -> Result<Id> {
+    let input = s.inputs.first().ok_or(WalletError::History)?;
+    let history = input.exposures.first().ok_or(WalletError::History)?.history;
+    let result = state
+        .reserve_result_by_identity(history)
+        .map_err(|_| WalletError::History)?;
+    if input.class != Class::BondedReserve
+        || input.role != Role::SelfBond
+        || result.realized_height.is_none()
+        || result.metadata().map_err(|_| WalletError::History)? != *input
+    {
+        return Err(WalletError::History);
+    }
+    let mut expected = input.clone();
+    expected.class = Class::ReserveReserved;
+    expected.reservation = s.nullifiers.first().ok_or(WalletError::History)?.bytes();
+    if s.outputs.len() != 1 || s.outputs[0].1 != expected {
+        return Err(WalletError::History);
+    }
+    Ok(history)
+}
+/// Retain the whole-source ownership lock without treating its U as the
+/// selected economic withdrawal x or consulting a changing preview quote.
+fn target_request_outputs(s: &Statement) -> Result<()> {
+    let mut expected = s.inputs.first().ok_or(WalletError::History)?.clone();
+    expected.class = Class::TargetReserved;
+    expected.reservation = s.nullifiers.first().ok_or(WalletError::History)?.bytes();
+    if s.target_atoms.is_none() || s.outputs.len() != 1 || s.outputs[0].1 != expected {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+/// Retention owns the immutable proposed representation, not current readiness.
+/// A prepared Settle remains locked and archivable if new evidence later blocks
+/// inclusion. Accepted history separately checks the inclusion-time authority.
+fn settlement_output(s: &Statement) -> Result<()> {
+    let input = &s.inputs[0];
+    if input
+        .exposures
+        .iter()
+        .any(|e| e.accounted != Units::ZERO || e.paid != Units::ZERO || e.debt != Units::ZERO)
+    {
+        return Err(WalletError::History);
+    }
+    let mut expected = input.clone();
+    expected.class = Class::Resolved;
+    if s.outputs[0].1 != expected {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+/// Immutable proposed conversion only. Current readiness belongs to inclusion;
+/// retention must keep an exact exposed plan locked after a later observation.
+fn redemption_output(s: &Statement) -> Result<()> {
+    let input = &s.inputs[0];
+    let (atoms, carry) = input.units.atoms_and_carry();
+    let mut expected = input.clone();
+    expected.class = Class::Mature;
+    expected.units = carry;
+    expected.maturity_seconds = 0;
+    expected.reservation = [0; 32];
+    expected.target_lineage = [0; 32];
+    expected.move_lineage = [0; 32];
+    expected.exposures.clear();
+    if s.outputs[0].1 != expected
+        || s.payout_atoms != atoms
+        || s.payout_commitment.is_some() != (atoms != 0)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+/// Mature carries have no new maturity or evidence clearance. The accountant
+/// owns their exact same-pool/role conversion for both retention and accepted
+/// history; each input's earlier redemption is audited through its own lineage.
+fn merge_output(s: &Statement, state: &State) -> Result<()> {
+    let (metadata, atoms) = state
+        .merged_metadata(&s.inputs[0], &s.inputs[1])
+        .map_err(|_| WalletError::History)?;
+    if s.outputs[0].1 != metadata
+        || s.payout_atoms != atoms
+        || s.payout_commitment.is_some() != (atoms != 0)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+/// Validate the public effect against the accountant, including foreign owners.
+/// The view already owns proof/finality authentication; private candidate proof
+/// verification below owns the retained witness-to-public-statement boundary.
+fn included(s: &Statement, state: &State, pool: Id, height: u64, index: u32) -> Result<()> {
+    match s.action {
+        Action::Adopt if claim_lifecycle(s) => {
+            if !state.source_consumed(s.entitlement) {
+                return Err(WalletError::History);
+            }
+        }
+        Action::Adopt => {
+            let c = state
+                .commission_credits(pool)
+                .map_err(|_| WalletError::History)?
+                .get(&s.entitlement)
+                .ok_or(WalletError::History)?;
+            if c.kind != CommissionKind::Shares
+                || c.after_reward
+                || Some(c.selection()) != s.commission_selection
+                || c.applied_height != height
+                || s.outputs[0].1 != c.metadata
+                || c.metadata.class != Class::Active
+                || c.metadata.role != cec_nam::genesis_partition::Role::SelfBond
+                || c.metadata.units == Units::ZERO
+                || !state.source_consumed(s.entitlement)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::CaptureReserve => {
+            let r = state
+                .reserve_result(pool, s.entitlement)
+                .map_err(|_| WalletError::History)?;
+            if r.applied_height != height
+                || Some(cec_nam::dpos::ReserveSelection {
+                    pool,
+                    predecessor: r.predecessor,
+                }) != s.reserve_selection
+                || r.statement
+                    != cec_nam::digest(
+                        b"CEC/DPoS/reserve-owner-request/v1",
+                        &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                    )
+                || !state.source_consumed(r.source)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RealizeReserve => {
+            let r = state
+                .reserve_result_by_identity(s.entitlement)
+                .map_err(|_| WalletError::History)?;
+            if r.pool != pool
+                || r.realized_height != Some(height)
+                || r.amount == Units::ZERO
+                || s.outputs[0].1 != r.metadata().map_err(|_| WalletError::History)?
+                || !state.source_consumed(r.identity)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::Split => split_outputs(s)?,
+        Action::RequestExit => {
+            request_outputs(s)?;
+            if let Some(r) = state.result(s.nullifiers[0].bytes()) {
+                let pending = &s.outputs.last().ok_or(WalletError::History)?.1;
+                if r.request != s.nullifiers[0].bytes()
+                    || r.statement
+                        != cec_nam::digest(
+                            b"CEC/DPoS/owner-request/v1",
+                            &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                        )
+                    || r.requested_units != pending.units
+                    || r.metadata.pool != pool
+                    || r.metadata.role != pending.role
+                    || r.metadata.exposures != pending.exposures
+                    || r.effective_height < height
+                {
+                    return Err(WalletError::History);
+                }
+            }
+        }
+        Action::RequestReserve => {
+            let source = reserve_request_outputs(s, state)?;
+            let request = s.nullifiers[0].bytes();
+            let (statement, requested_height, original) = state
+                .historical_reserve_request(request)
+                .map_err(|_| WalletError::History)?;
+            let r = state.result(request).ok_or(WalletError::History)?;
+            if original != s.inputs[0]
+                || requested_height != height
+                || statement != r.statement
+                || r.dimension != (cec_ledger::staking::ExitDimension::Reserve { result: source })
+                || r.statement
+                    != cec_nam::digest(
+                        b"CEC/DPoS/owner-request/v1",
+                        &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                    )
+                || r.effective_height != height
+                || r.requested_units != s.inputs[0].units
+                || r.metadata.units != s.inputs[0].units
+                || r.metadata.exposures != s.inputs[0].exposures
+                || r.quote_backing != Units::ZERO
+                || r.quote_supply != Units::ZERO
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RequestTarget => {
+            target_request_outputs(s)?;
+            let request = s.nullifiers[0].bytes();
+            let selected = state
+                .historical_target_selection(request)
+                .map_err(|_| WalletError::History)?;
+            if selected.height != height
+                || selected.operation_index != index
+                || selected.source != request
+                || selected.original != s.inputs[0]
+                || Some(selected.target_atoms) != s.target_atoms
+                || selected.original_units != s.inputs[0].units
+                || state.target_request_statement(request)
+                    != Some(cec_nam::digest(
+                        b"CEC/DPoS/owner-request/v1",
+                        &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                    ))
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RequestMove => {
+            crate::wallet_store::dpos_owner_store::move_request_outputs(s)?;
+            let request = s.nullifiers[0].bytes();
+            let (statement, requested_height, pending, destination) = state
+                .historical_move_request(request)
+                .map_err(|_| WalletError::History)?;
+            if requested_height != height
+                || pending != s.outputs.last().ok_or(WalletError::History)?.1
+                || Some(destination) != s.move_destination
+                || statement
+                    != cec_nam::digest(
+                        b"CEC/DPoS/owner-request/v1",
+                        &[&s.encode().map_err(|_| WalletError::Artifact)?],
+                    )
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RealizeMove => {
+            let expected = state
+                .historical_realized_move_metadata(&s.inputs[0], height)
+                .map_err(|_| WalletError::History)?;
+            if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RealizeTarget => {
+            let expected = state
+                .historical_realized_target_metadata(&s.inputs[0], height)
+                .map_err(|_| WalletError::History)?;
+            if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RealizeExit => {
+            let r = state
+                .result(s.inputs[0].reservation)
+                .ok_or(WalletError::History)?;
+            if s.outputs[0].1 != r.metadata || r.effective_height > height {
+                return Err(WalletError::History);
+            }
+        }
+        Action::Settle => {
+            settlement_output(s)?;
+            if state
+                .historical_closure_metadata(&s.inputs[0], height)
+                .map_err(|_| WalletError::History)?
+                != s.outputs[0].1
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::Redeem => {
+            redemption_output(s)?;
+            let (metadata, atoms) = state
+                .historical_redeemed_metadata(&s.inputs[0], height)
+                .map_err(|_| WalletError::History)?;
+            if s.outputs[0].1 != metadata || s.payout_atoms != atoms {
+                return Err(WalletError::History);
+            }
+        }
+        Action::Merge => merge_output(s, state)?,
+        _ => return Err(WalletError::History),
+    }
+    if s.nullifiers.iter().any(|nf| !state.claim_spent(nf.bytes())) {
+        return Err(WalletError::History);
+    }
+    for (cm, _) in &s.outputs {
+        if !state.commitments().contains(cm) {
+            return Err(WalletError::History);
+        }
+    }
+    Ok(())
+}
+fn pending(s: &Statement, state: &State, pool: Id) -> Result<()> {
+    match s.action {
+        Action::Adopt if claim_lifecycle(s) => (),
+        Action::Adopt => {
+            let c = state
+                .commission_credit_through(
+                    pool,
+                    s.commission_selection
+                        .ok_or(WalletError::History)?
+                        .through_height,
+                )
+                .map_err(|_| WalletError::History)?;
+            if c.identity != s.entitlement
+                || Some(c.selection()) != s.commission_selection
+                || s.outputs[0].1 != c.metadata
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::CaptureReserve => {
+            if Some(
+                state
+                    .reserve_selection(pool)
+                    .map_err(|_| WalletError::History)?,
+            ) != s.reserve_selection
+                || state
+                    .reserve_source(pool)
+                    .map_err(|_| WalletError::History)?
+                    != s.entitlement
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RealizeReserve => {
+            let r = state
+                .reserve_result_by_identity(s.entitlement)
+                .map_err(|_| WalletError::History)?;
+            if r.pool != pool
+                || r.realized_height.is_some()
+                || r.metadata().map_err(|_| WalletError::History)? != s.outputs[0].1
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Action::Split => split_outputs(s)?,
+        Action::RequestExit => request_outputs(s)?,
+        Action::RequestReserve => {
+            reserve_request_outputs(s, state)?;
+        }
+        Action::RequestTarget => target_request_outputs(s)?,
+        Action::RequestMove => {
+            crate::wallet_store::dpos_owner_store::move_request_outputs(s)?;
+        }
+        Action::RealizeMove => {
+            let expected = state
+                .realized_move_metadata(&s.inputs[0])
+                .map_err(|_| WalletError::History)?;
+            if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RealizeTarget => {
+            let expected = state
+                .realized_target_metadata(&s.inputs[0])
+                .map_err(|_| WalletError::History)?;
+            if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+                return Err(WalletError::History);
+            }
+        }
+        Action::RealizeExit => {
+            let r = state
+                .result(s.inputs[0].reservation)
+                .ok_or(WalletError::History)?;
+            if s.outputs[0].1 != r.metadata {
+                return Err(WalletError::History);
+            }
+        }
+        Action::Settle => settlement_output(s)?,
+        Action::Redeem => redemption_output(s)?,
+        Action::Merge => merge_output(s, state)?,
+        _ => return Err(WalletError::History),
+    }
+    if (s.action.owner_association() && state.source_consumed(s.entitlement))
+        || s.nullifiers.iter().any(|nf| state.claim_spent(nf.bytes()))
+    {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+fn opening_summary(
+    opening: &Claim,
+    s: &Statement,
+    output: usize,
+    secret: cec_nam::note::FieldBytes,
+    state: &State,
+) -> Result<serde_json::Value> {
+    let (cm, metadata) = s.outputs.get(output).ok_or(WalletError::Artifact)?;
+    let nf = opening
+        .nullifier(s.binding, s.profile, secret.field())
+        .map_err(|_| WalletError::Crypto)?;
+    if opening
+        .commitment(s.binding, s.profile)
+        .map_err(|_| WalletError::Crypto)?
+        != *cm
+        || opening.metadata != *metadata
+        || (s.action.owner_association()
+            && (opening.owner() != s.genesis_owner || opening.origin() != s.entitlement))
+    {
+        return Err(WalletError::History);
+    }
+    let source = crate::wallet_store::dpos_owner_store::financial_source(s)?
+        .or_else(|| s.nullifiers.first().map(|nf| nf.bytes()))
+        .ok_or(WalletError::History)?;
+    let mut row = serde_json::json!({
+        "claim":hex::encode(cm.bytes()),"opening_sha256":hex::encode(Sha256::digest(opening.encode().map_err(|_| WalletError::Artifact)?)),
+        "owner_nullifier_sha256":hex::encode(Sha256::digest(nf.bytes())),"owner":hex::encode(opening.owner().bytes()),
+        "pool":hex::encode(metadata.pool),"units":metadata.units.get(),"class":metadata.class as u8,
+        "role":metadata.role as u8,"maturity_seconds":metadata.maturity_seconds,
+        "move_lineage":hex::encode(metadata.move_lineage),
+        "dimension":if metadata.class == Class::TargetReserved {"MIXED_COMPONENTS"} else if matches!(metadata.class, Class::Active | Class::Reserved | Class::MoveReserved) {"SHARE_UNITS"} else {"ASSET_QUANTA"},
+        "origin_height":metadata.effective_height,"source":hex::encode(source),"origin":hex::encode(opening.origin()),
+        "metadata_sha256":hex::encode(Sha256::digest(metadata.encode().map_err(|_| WalletError::Artifact)?)),
+        "predecessor":s.commission_selection.map(|v|v.predecessor),"through_height":s.commission_selection.map(|v|v.through_height),
+        "consumed_claim_nullifiers":s.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>()
+    });
+    if metadata.class == Class::TargetReserved {
+        let request = metadata.reservation;
+        let selected = state
+            .target_selection(request)
+            .ok_or(WalletError::History)?;
+        let pool = state
+            .pool_for(metadata.pool)
+            .map_err(|_| WalletError::History)?;
+        let current = !state.claim_spent(nf.bytes());
+        let value = |units: Units| -> Result<Units> {
+            if !current || units == Units::ZERO {
+                Ok(Units::ZERO)
+            } else {
+                pool.exit(units)
+                    .map(|(_, q)| q)
+                    .map_err(|_| WalletError::History)
+            }
+        };
+        let retained = value(selected.retained_units)?;
+        let result = state.result(request);
+        let exited = result.map(|r| r.metadata.units).unwrap_or(Units::ZERO);
+        let pending = if result.is_none() {
+            selected.withdrawn_units
+        } else {
+            Units::ZERO
+        };
+        let pending_value = value(pending)?;
+        let total = if current {
+            retained
+                .checked_add(exited)
+                .and_then(|q| q.checked_add(pending_value))
+                .map_err(|_| WalletError::History)?
+        } else {
+            Units::ZERO
+        };
+        row["original_locked_share_units"] = selected.original_units.get().into();
+        row["retained_share_units"] = selected.retained_units.get().into();
+        row["retained_value_asset_quanta"] = retained.get().into();
+        row["pending_exit_share_units"] = pending.get().into();
+        row["exited_asset_quanta"] = exited.get().into();
+        row["current_value_asset_quanta"] = total.get().into();
+        row["target_atoms"] = selected.target_atoms.into();
+    }
+    Ok(row)
+}
+
+pub(crate) fn audit_commission_inventory(
+    store: &mut WalletStore,
+    view: &mut impl DposRecoveryView,
+    genesis: &cec_ledger::Ledger,
+    completion: InventoryCompletion,
+) -> Result<InventorySummary> {
+    let d = genesis.descriptor();
+    let domain = Domain::select(d)?;
+    if !matches!(domain, Domain::MixedCore)
+        && view.note_tree()? != (genesis.root(), genesis.tree_size())
+    {
+        return Err(WalletError::History);
+    }
+    store.audit_dpos_owner()?;
+    if matches!(domain, Domain::MixedCore) {
+        audit_export_engine(&mut store.engine)?;
+        audit_joint_keys(store)?;
+        store.audit_pndr_send()?;
+    } else {
+        store.audit_p10_empty_ordinary_rows()?;
+    }
+    let state = view.staking()?.ok_or(WalletError::Network)?;
+    if genesis
+        .staking()
+        .is_none_or(|initial| initial.binding() != state.binding())
+    {
+        return Err(WalletError::Network);
+    }
+    let secret = crate::nam_spending_secret(&*store.seed_copy()?)?;
+    let owner = cec_nam::note::owner(secret.field())
+        .map(cec_nam::note::FieldBytes::from_field)
+        .map_err(|_| WalletError::Crypto)?;
+    let m = store.metadata()?.clone();
+    if m.network != genesis.context().network
+        || m.profile != genesis.context().profile
+        || m.binding.as_ref().is_none_or(|b| {
+            b.genesis != genesis.genesis_hash() || b.config != genesis.context().config
+        })
+        || d.nam_genesis()
+            .partition()
+            .liquid_allocations()
+            .iter()
+            .any(|a| a.owner == owner)
+    {
+        return Err(WalletError::Network);
+    }
+    let verifier = cec_nam::proof::Verifier::new(d.nam_context().clone(), d.nam_artifacts())
+        .map_err(|_| WalletError::Artifact)?;
+    // Complete public operation coverage is distinct from private claim count.
+    // Captures have zero outputs; foreign claims are valid without local openings.
+    let mut public = BTreeMap::new();
+    let mut public_claims = BTreeSet::new();
+    let mut public_sources = BTreeSet::new();
+    let mut public_spends = BTreeMap::new();
+    let mut public_requests = BTreeMap::new();
+    let mut exit_held = BTreeMap::<Id, Units>::new();
+    let mut operator_exited = BTreeMap::<Id, Units>::new();
+    let mut delegation_exited = BTreeMap::<Id, Units>::new();
+    let mut moved_out = BTreeMap::<Id, Units>::new();
+    let mut moved_in = BTreeMap::<Id, Units>::new();
+    let mut paid_quanta = BTreeMap::<Id, Units>::new();
+    let mut ordinary = BTreeMap::new();
+    let mut ordinary_spends = BTreeMap::new();
+    let mut native_outputs = BTreeMap::new();
+    let mut next_position = genesis.tree_size();
+    for position in 0..genesis.tree_size() {
+        if view.commitment(position)?
+            != *genesis
+                .commitments()
+                .get(usize::try_from(position).map_err(|_| WalletError::Limit)?)
+                .ok_or(WalletError::History)?
+        {
+            return Err(WalletError::History);
+        }
+    }
+    let mut previous_at = None;
+    for i in 0..view.payment_count()? {
+        let row = view.payment(i)?;
+        let c = cec_nam::operation::Candidate::decode(&row.payment)
+            .map_err(|_| WalletError::Artifact)?;
+        if c.identity().map_err(|_| WalletError::Artifact)? != row.tx
+            || &c.body.context != d.nam_context()
+            || row.nullifiers
+                != c.body
+                    .nullifiers
+                    .iter()
+                    .map(|nf| nf.bytes())
+                    .collect::<Vec<_>>()
+            || row.output_positions.len() != c.body.outputs.len()
+            || row.first_position != next_position
+            || view.applied(&row.tx)? != Some((row.height, row.index))
+            || !view.accepted_root(&c.body.root.bytes())?
+            || previous_at.is_some_and(|at| at >= (row.height, row.index))
+        {
+            return Err(WalletError::History);
+        }
+        previous_at = Some((row.height, row.index));
+        for (index, (cm, position)) in c.body.outputs.iter().zip(&row.output_positions).enumerate()
+        {
+            if *position != next_position
+                || view.commitment(*position)? != cm.bytes()
+                || native_outputs
+                    .insert(cm.bytes(), (row.tx, index as u16, *position, row.height))
+                    .is_some()
+            {
+                return Err(WalletError::History);
+            }
+            next_position = next_position.checked_add(1).ok_or(WalletError::Limit)?;
+        }
+        let cec_nam::operation::Kind::DposClaim { statement } = &c.body.kind else {
+            if !matches!(domain, Domain::MixedCore)
+                || c.body.kind != cec_nam::operation::Kind::Transfer
+            {
+                return Err(WalletError::History);
+            }
+            for nf in &c.body.nullifiers {
+                if view.spend(&nf.bytes())? != Some(row.tx)
+                    || ordinary_spends.insert(nf.bytes(), row.tx).is_some()
+                {
+                    return Err(WalletError::History);
+                }
+            }
+            if ordinary
+                .insert(row.tx, (c, (row.height, row.index), row.payment))
+                .is_some()
+            {
+                return Err(WalletError::History);
+            }
+            continue;
+        };
+        let s = Statement::decode(statement).map_err(|_| WalletError::Artifact)?;
+        let pool = common(&s, &state, d, domain)?;
+        if c.body.root != s.native_root
+            || c.body.fee != 0
+            || c.body.outputs != s.payout_commitment.into_iter().collect::<Vec<_>>()
+            || c.body.nullifiers != s.nullifiers
+            || (s.action.owner_association() && !public_sources.insert(s.entitlement))
+            || public
+                .insert(row.tx, (s.clone(), (row.height, row.index)))
+                .is_some()
+        {
+            return Err(WalletError::History);
+        }
+        included(&s, &state, pool, row.height, row.index)?;
+        if matches!(s.action, Action::Redeem | Action::Merge) {
+            let paid = paid_quanta.entry(pool).or_insert(Units::ZERO);
+            *paid = paid
+                .checked_add(Units::from_atoms(s.payout_atoms).map_err(|_| WalletError::History)?)
+                .map_err(|_| WalletError::History)?;
+        }
+        for nf in &s.nullifiers {
+            if public_spends.insert(nf.bytes(), row.tx).is_some() {
+                return Err(WalletError::History);
+            }
+        }
+        if matches!(
+            s.action,
+            Action::RequestExit
+                | Action::RequestTarget
+                | Action::RequestReserve
+                | Action::RequestMove
+        ) {
+            let request = s.nullifiers[0].bytes();
+            if public_requests.insert(request, s.clone()).is_some() {
+                return Err(WalletError::History);
+            }
+            if let Some(r) = state
+                .result(request)
+                .filter(|r| r.dimension == cec_ledger::staking::ExitDimension::Shares)
+            {
+                let held = exit_held.entry(pool).or_insert(Units::ZERO);
+                *held = held
+                    .checked_add(r.metadata.units)
+                    .map_err(|_| WalletError::History)?;
+                let role_exits = match r.metadata.role {
+                    Role::SelfBond => &mut operator_exited,
+                    Role::Delegation => &mut delegation_exited,
+                };
+                let exited = role_exits.entry(pool).or_insert(Units::ZERO);
+                *exited = exited
+                    .checked_add(r.requested_units)
+                    .map_err(|_| WalletError::History)?;
+            }
+        }
+        if s.action == Action::RequestMove {
+            if let Some(result) = state.move_result(s.nullifiers[0].bytes()) {
+                if let Some(quote) = &result.quote {
+                    let out = moved_out.entry(result.source.pool).or_insert(Units::ZERO);
+                    *out = out
+                        .checked_add(result.source.units)
+                        .map_err(|_| WalletError::History)?;
+                    let incoming = moved_in.entry(result.destination).or_insert(Units::ZERO);
+                    *incoming = incoming
+                        .checked_add(quote.destination_units)
+                        .map_err(|_| WalletError::History)?;
+                    let held = exit_held.entry(result.source.pool).or_insert(Units::ZERO);
+                    *held = held
+                        .checked_add(quote.residual)
+                        .map_err(|_| WalletError::History)?;
+                }
+            }
+        }
+        for (cm, _) in &s.outputs {
+            if !public_claims.insert(cm.bytes()) {
+                return Err(WalletError::History);
+            }
+        }
+    }
+    let (current_root, current_size) = view.note_tree()?;
+    if next_position != current_size || !view.accepted_root(&current_root)? {
+        return Err(WalletError::History);
+    }
+    if public_claims != state.commitments().iter().map(|cm| cm.bytes()).collect() {
+        return Err(WalletError::History);
+    }
+    // A realization represents an existing effective request. It contributes no
+    // additional held assets and must preserve that request's exact Reserved input.
+    for (s, at) in public.values() {
+        if s.action == Action::RequestReserve
+            && !public.values().any(|(prior, prior_at)| {
+                prior.action == Action::RealizeReserve
+                    && prior_at < at
+                    && prior.outputs[0].1 == s.inputs[0]
+            })
+        {
+            return Err(WalletError::History);
+        }
+        if matches!(
+            s.action,
+            Action::RealizeExit | Action::RealizeTarget | Action::RealizeMove
+        ) && public_requests
+            .get(&s.inputs[0].reservation)
+            .is_none_or(|request| {
+                request
+                    .outputs
+                    .last()
+                    .is_none_or(|(_, m)| *m != s.inputs[0])
+            })
+        {
+            return Err(WalletError::History);
+        }
+        // A currently realized result alone does not prove it was realized
+        // before this historical Settle. Read its actual public predecessor.
+        if s.action == Action::Settle
+            && !public.values().any(|(prior, prior_at)| {
+                matches!(
+                    prior.action,
+                    Action::RealizeExit | Action::RealizeTarget | Action::RealizeMove
+                ) && prior_at < at
+                    && prior.outputs.iter().any(|(_, m)| *m == s.inputs[0])
+            })
+        {
+            return Err(WalletError::History);
+        }
+        if s.action == Action::Redeem
+            && !public.values().any(|(prior, prior_at)| {
+                prior.action == Action::Settle && prior_at < at && prior.outputs[0].1 == s.inputs[0]
+            })
+        {
+            return Err(WalletError::History);
+        }
+    }
+    // Scan positions are a separate wallet index: prove their complete
+    // bijection with authenticated public operations, including zero-output
+    // captures and foreign activity. Counters alone cannot hide orphan rows.
+    let count = view.payment_count()?;
+    if store.metadata()?.public_scan_count != count {
+        return Err(WalletError::History);
+    }
+    let prefix = CurrentIndexKey::new(b"public-payment/")?;
+    let mut after = None;
+    let mut positions = BTreeSet::new();
+    loop {
+        let page = store.engine.prefix(
+            prefix.as_bytes(),
+            after.as_ref(),
+            32,
+            crate::indexed_store::MAX_PAGE_BYTES,
+        )?;
+        for (key, raw) in page.rows {
+            let position: PaymentPositionData = decode(&raw)?;
+            if position.global_index >= count || !positions.insert(position.global_index) {
+                return Err(WalletError::History);
+            }
+            let row = view.payment(position.global_index)?;
+            if current_key(b"public-payment/", &row.tx)?.as_bytes() != key
+                || (position.height, position.index, position.first_position)
+                    != (row.height, row.index, row.first_position)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    if positions.len() as u64 != count {
+        return Err(WalletError::History);
+    }
+    let mut seen_tx = BTreeSet::new();
+    let mut seen_share = BTreeSet::new();
+    let mut seen_capture = BTreeSet::new();
+    let mut seen_realize = BTreeSet::new();
+    // Opening-derived nullifiers identify this owner's hidden continuations.
+    // Keep all outputs, including historical ancestors, then prove every spend
+    // has an exact retained accepted successor. No spent-row bypass is allowed.
+    let mut owner_outputs = BTreeMap::new();
+    let mut owner_inputs = Vec::new();
+    let mut owned_notes = BTreeMap::new();
+    let mut summary = InventorySummary {
+        claims: vec![],
+        results: vec![],
+        pools: vec![],
+    };
+    for plan in store.dpos_plans()? {
+        let witness = plan.witness(secret)?;
+        let s = &witness.statement;
+        let pool = common(s, &state, d, domain)?;
+        if (s.action.owner_association() && s.genesis_owner != owner)
+            || !view.accepted_root(&plan.native_root)?
+        {
+            return Err(WalletError::History);
+        }
+        let status = store.dpos_status(&plan.id)?;
+        let candidate = store.dpos_candidate(&plan.id)?;
+        let checked_candidate = if let Some(c) = &candidate {
+            let checked = verifier
+                .verify(
+                    &cec_api::decode(&c.bytes, cec_nam::operation::MAX_CANDIDATE)
+                        .map_err(|_| WalletError::Artifact)?,
+                )
+                .map_err(|_| WalletError::Crypto)?;
+            if checked.identity() != c.id || checked.dpos_claim().is_none_or(|v| v.statement() != s)
+            {
+                return Err(WalletError::History);
+            }
+            Some(checked)
+        } else {
+            None
+        };
+        let actual = match &candidate {
+            Some(c) => view.applied(&c.id)?,
+            None => None,
+        };
+        if completion == InventoryCompletion::Complete && status.confirmed.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for (input, nf) in witness.input_claims().iter().zip(&s.nullifiers) {
+            owner_inputs.push((
+                nf.bytes(),
+                input
+                    .commitment(s.binding, s.profile)
+                    .map_err(|_| WalletError::Crypto)?
+                    .bytes(),
+                input.encode().map_err(|_| WalletError::Artifact)?.to_vec(),
+                actual,
+                candidate.as_ref().map(|c| c.id),
+            ));
+        }
+        let Some(at) = actual else {
+            if status.confirmed.is_some() {
+                return Err(WalletError::History);
+            }
+            pending(s, &state, pool)?;
+            continue;
+        };
+        let c = candidate.ok_or(WalletError::Artifact)?;
+        if status.tx != Some(c.id)
+            || status.confirmed.is_some_and(|v| v != at)
+            || public
+                .get(&c.id)
+                .is_none_or(|(ps, pa)| ps != s || *pa != at)
+            || !seen_tx.insert(c.id)
+        {
+            return Err(WalletError::History);
+        }
+        included(s, &state, pool, at.0, at.1)?;
+        if status.confirmed.is_some()
+            && let Some((note, association)) = crate::dpos_owner::confirmed_payout_note(
+                view,
+                secret,
+                m.network,
+                genesis.genesis_hash(),
+                &witness,
+                checked_candidate.as_ref().ok_or(WalletError::Artifact)?,
+                at,
+            )?
+            && owned_notes
+                .insert(note.nullifier, (note, association))
+                .is_some()
+        {
+            return Err(WalletError::History);
+        }
+        match s.action {
+            Action::Adopt if s.commission_selection.is_some() => {
+                if !seen_share.insert((pool, s.entitlement)) {
+                    return Err(WalletError::History);
+                }
+            }
+            Action::Adopt | Action::Split => (),
+            Action::CaptureReserve => {
+                let r = state
+                    .reserve_result(pool, s.entitlement)
+                    .map_err(|_| WalletError::History)?;
+                if !seen_capture.insert(r.identity) {
+                    return Err(WalletError::History);
+                }
+                if status.confirmed.is_some() {
+                    let row = store.dpos_result(&r.identity)?;
+                    if row.plan != plan.id
+                        || row.transaction != c.id
+                        || row.index != at.1
+                        || !row.matches(r)
+                    {
+                        return Err(WalletError::History);
+                    }
+                }
+            }
+            Action::RealizeReserve => {
+                if !seen_realize.insert(s.entitlement) {
+                    return Err(WalletError::History);
+                }
+            }
+            Action::RequestExit | Action::RequestReserve => {
+                let request = s.nullifiers[0].bytes();
+                let reserved = witness
+                    .output_claims()
+                    .last()
+                    .ok_or(WalletError::Artifact)?;
+                let reserved_nf = reserved
+                    .nullifier(s.binding, s.profile, secret.field())
+                    .map_err(|_| WalletError::Crypto)?
+                    .bytes();
+                let result = state.result(request);
+                summary.results.push(serde_json::json!({
+                    "kind":if s.action == Action::RequestReserve {"RESERVE_EXIT"} else if reserved.metadata.role == Role::SelfBond {"SELF_BOND_EXIT"} else {"DELEGATION_EXIT"}, "request":hex::encode(request),
+                    "pool":hex::encode(pool), "requested_height":at.0,
+                    "requested_units":reserved.metadata.units.get(),
+                    "status":if state.claim_spent(reserved_nf) {"REALIZED"} else if result.is_some() {"EFFECTIVE_PENDING_REALIZATION"} else {"PENDING_EFFECTIVE"},
+                    "identity":result.map(|r|r.identity().map(hex::encode)).transpose().map_err(|_| WalletError::History)?,
+                    "amount_asset_quanta":result.map(|r|r.metadata.units.get()),
+                    "effective_height":result.map(|r|r.effective_height),
+                    "effective_seconds":result.map(|r|r.effective_seconds),
+                    "effective_nanos":result.map(|r|r.effective_nanos),
+                    "effective_block":result.map(|r|hex::encode(r.block)),
+                    "maturity_seconds":result.map(|r|r.metadata.maturity_seconds),
+                    "liability_deadline":result.map(|r|r.liability_deadline)
+                }));
+            }
+            Action::RequestTarget => {
+                let request = s.nullifiers[0].bytes();
+                let selected = state
+                    .target_selection(request)
+                    .ok_or(WalletError::History)?;
+                let reserved = witness
+                    .output_claims()
+                    .first()
+                    .ok_or(WalletError::Artifact)?;
+                let nf = reserved
+                    .nullifier(s.binding, s.profile, secret.field())
+                    .map_err(|_| WalletError::Crypto)?
+                    .bytes();
+                let result = state.result(request);
+                summary.results.push(serde_json::json!({
+                    "kind":if selected.original.role == Role::SelfBond {"SELF_BOND_TARGET"} else {"DELEGATION_TARGET"},
+                    "request":hex::encode(request),"pool":hex::encode(pool),
+                    "source":hex::encode(selected.source),"target_atoms":selected.target_atoms,
+                    "requested_height":selected.height,"requested_index":selected.operation_index,
+                    "selection_backing_asset_quanta":selected.quote_backing.get(),
+                    "selection_supply_share_units":selected.quote_supply.get(),
+                    "original_units":selected.original_units.get(),
+                    "retained_share_units":selected.retained_units.get(),
+                    "withdrawn_share_units":selected.withdrawn_units.get(),
+                    "status":if state.claim_spent(nf) {"REALIZED"} else if selected.withdrawn_units == Units::ZERO {"NO_EXCESS_PENDING_RETURN"} else if result.is_some() {"EFFECTIVE_PENDING_REALIZATION"} else {"PENDING_EFFECTIVE"},
+                    "identity":result.map(|r|r.identity().map(hex::encode)).transpose().map_err(|_| WalletError::History)?,
+                    "amount_asset_quanta":result.map(|r|r.metadata.units.get()),
+                    "effective_height":result.map(|r|r.effective_height),
+                    "effective_seconds":result.map(|r|r.effective_seconds),
+                    "effective_nanos":result.map(|r|r.effective_nanos),
+                    "effective_block":result.map(|r|hex::encode(r.block)),
+                    "effective_backing_asset_quanta":result.map(|r|r.quote_backing.get()),
+                    "effective_supply_share_units":result.map(|r|r.quote_supply.get()),
+                    "maturity_seconds":result.map(|r|r.metadata.maturity_seconds),
+                    "liability_deadline":result.map(|r|r.liability_deadline)
+                }));
+            }
+            Action::RequestMove => {
+                let request = s.nullifiers[0].bytes();
+                let pending = witness
+                    .output_claims()
+                    .last()
+                    .ok_or(WalletError::Artifact)?;
+                let nf = pending
+                    .nullifier(s.binding, s.profile, secret.field())
+                    .map_err(|_| WalletError::Crypto)?
+                    .bytes();
+                let result = state.move_result(request);
+                summary.results.push(serde_json::json!({
+                    "kind":"DELEGATION_MOVE", "request":hex::encode(request),
+                    "source_pool":hex::encode(s.inputs[0].pool),
+                    "destination_pool":s.move_destination.map(hex::encode),
+                    "requested_height":at.0, "requested_units":pending.metadata.units.get(),
+                    "identity":result.map(|r|r.identity().map(hex::encode)).transpose().map_err(|_| WalletError::History)?,
+                    "outcome":result.map(|r|if r.quote.is_some() {"MOVED"} else {"NO_MOVE"}),
+                    "effective_height":result.map(|r|r.effective_height),
+                    "liability_deadline":result.map(|r|r.liability_deadline),
+                    "moved_asset_quanta":result.and_then(|r|r.quote.as_ref().map(|q|q.assets.get())),
+                    "destination_share_units":result.and_then(|r|r.quote.as_ref().map(|q|q.destination_units.get())),
+                    "destination_cost_asset_quanta":result.and_then(|r|r.quote.as_ref().map(|q|q.cost.get())),
+                    "residual_asset_quanta":result.and_then(|r|r.quote.as_ref().map(|q|q.residual.get())),
+                    "status":if state.claim_spent(nf) {"REALIZED"} else if result.is_some() {"DECIDED_PENDING_REALIZATION"} else {"PENDING_EFFECTIVE"}
+                }));
+            }
+            Action::RealizeExit | Action::RealizeTarget | Action::RealizeMove => (),
+            Action::Settle => {
+                summary.results.push(serde_json::json!({
+                    "kind":if s.inputs[0].role == Role::SelfBond {"SELF_BOND_SETTLEMENT"} else {"DELEGATION_SETTLEMENT"}, "transaction":hex::encode(c.id),
+                    "pool":hex::encode(pool), "inclusion_height":at.0,
+                    "inclusion_index":at.1, "amount_asset_quanta":s.outputs[0].1.units.get(),
+                    "effective_height":s.outputs[0].1.effective_height,
+                    "maturity_seconds":s.outputs[0].1.maturity_seconds,
+                    "status":"RESOLVED_HELD"
+                }));
+            }
+            Action::Redeem | Action::Merge => {
+                summary.results.push(serde_json::json!({
+                    "kind":match (s.inputs[0].role, s.action) {
+                        (Role::SelfBond, Action::Merge) => "SELF_BOND_CARRY_MERGE",
+                        (Role::SelfBond, _) => "SELF_BOND_REDEMPTION",
+                        (_, Action::Merge) => "DELEGATION_CARRY_MERGE",
+                        _ => "DELEGATION_REDEMPTION",
+                    }, "transaction":hex::encode(c.id),
+                    "pool":hex::encode(pool), "inclusion_height":at.0,
+                    "inclusion_index":at.1, "payout_native_atoms":s.payout_atoms,
+                    "paid_asset_quanta":Units::from_atoms(s.payout_atoms).map_err(|_|WalletError::History)?.get(),
+                    "carry_asset_quanta":s.outputs[0].1.units.get(),
+                    "consumed_claim_nullifiers":s.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
+                    "status":if status.confirmed.is_some() {"CONFIRMED"} else {"INCLUDED_UNCONFIRMED"}
+                }));
+            }
+            _ => return Err(WalletError::History),
+        }
+        for (output, opening) in witness.output_claims().iter().enumerate() {
+            let mut row = opening_summary(opening, s, output, secret, &state)?;
+            if status.confirmed.is_some() {
+                let private = store.dpos_claim(&s.outputs[output].0.bytes())?;
+                if private.plan != plan.id
+                    || private.binding != s.binding
+                    || private.profile != s.profile
+                    || private.claim != plan.outputs[output]
+                {
+                    return Err(WalletError::History);
+                }
+            }
+            let nf = opening
+                .nullifier(s.binding, s.profile, secret.field())
+                .map_err(|_| WalletError::Crypto)?
+                .bytes();
+            if owner_outputs
+                .insert(
+                    nf,
+                    (
+                        s.outputs[output].0.bytes(),
+                        opening
+                            .encode()
+                            .map_err(|_| WalletError::Artifact)?
+                            .to_vec(),
+                        at,
+                        summary.claims.len(),
+                    ),
+                )
+                .is_some()
+            {
+                return Err(WalletError::History);
+            }
+            row["inclusion_height"] = at.0.into();
+            row["inclusion_index"] = at.1.into();
+            row["plan"] = hex::encode(plan.id).into();
+            row["transaction"] = hex::encode(c.id).into();
+            summary.claims.push(row);
+        }
+    }
+    let mut linked_spends = BTreeSet::new();
+    for (nf, cm, encoded, at, tx) in owner_inputs {
+        let Some((source_cm, source_encoded, source_at, _)) = owner_outputs.get(&nf) else {
+            return Err(WalletError::History);
+        };
+        if cm != *source_cm || encoded != *source_encoded || at.is_some_and(|at| at <= *source_at) {
+            return Err(WalletError::History);
+        }
+        if at.is_some() && (!linked_spends.insert(nf) || tx != public_spends.get(&nf).copied()) {
+            return Err(WalletError::History);
+        }
+    }
+    for (nf, (_, _, _, index)) in owner_outputs {
+        let spent = state.claim_spent(nf);
+        let successor = public_spends.get(&nf);
+        if spent != successor.is_some()
+            || spent != linked_spends.contains(&nf)
+            || successor.is_some_and(|tx| !seen_tx.contains(tx))
+        {
+            return Err(WalletError::History);
+        }
+        summary.claims[index]["unspent"] = (!spent).into();
+        summary.claims[index]["status"] =
+            (if spent { "CONSUMED_HISTORY" } else { "CURRENT" }).into();
+        summary.claims[index]["successor"] = successor.map(hex::encode).into();
+    }
+    if public
+        .iter()
+        .any(|(tx, (s, _))| s.genesis_owner == owner && !seen_tx.contains(tx))
+    {
+        return Err(WalletError::History);
+    }
+    if matches!(domain, Domain::MixedCore) {
+        audit_ordinary_inventory(
+            store,
+            view,
+            genesis,
+            completion,
+            &ordinary,
+            &ordinary_spends,
+            &native_outputs,
+            &mut owned_notes,
+        )?;
+    }
+    for pool in state.pool_ids() {
+        let owned = state
+            .financial_owner(pool)
+            .map_err(|_| WalletError::History)?
+            == owner;
+        let mut cursor = state.config().initial_height - 1;
+        let mut units = Units::ZERO;
+        let mut credits = state
+            .commission_credits(pool)
+            .map_err(|_| WalletError::History)?
+            .values()
+            .collect::<Vec<_>>();
+        credits.sort_by_key(|c| c.through_height);
+        for c in credits {
+            if c.kind != CommissionKind::Shares
+                || c.from_height != cursor.checked_add(1).ok_or(WalletError::Limit)?
+                || !public_sources.contains(&c.identity)
+                || (owned && !seen_share.contains(&(pool, c.identity)))
+            {
+                return Err(WalletError::History);
+            }
+            cursor = c.through_height;
+            units = units
+                .checked_add(c.metadata.units)
+                .map_err(|_| WalletError::History)?;
+        }
+        let mut predecessor = 0u64;
+        let mut pending_q = Units::ZERO;
+        let mut realized_q = Units::ZERO;
+        let mut pending_count = 0;
+        let mut results = state
+            .reserve_results(pool)
+            .map_err(|_| WalletError::History)?
+            .values()
+            .collect::<Vec<_>>();
+        results.sort_by_key(|r| r.applied_height);
+        for r in results {
+            if r.predecessor != predecessor
+                || !public_sources.contains(&r.source)
+                || (owned && !seen_capture.contains(&r.identity))
+                || (r.realized_height.is_some()
+                    && (!public_sources.contains(&r.identity)
+                        || (owned && !seen_realize.contains(&r.identity))))
+            {
+                return Err(WalletError::History);
+            }
+            predecessor = predecessor.checked_add(1).ok_or(WalletError::Limit)?;
+            if r.realized_height.is_some() {
+                realized_q = realized_q
+                    .checked_add(r.amount)
+                    .map_err(|_| WalletError::History)?;
+            } else if r.amount != Units::ZERO {
+                pending_count += 1;
+                pending_q = pending_q
+                    .checked_add(r.amount)
+                    .map_err(|_| WalletError::History)?;
+            }
+            if owned {
+                summary.results.push(result_summary(r));
+            }
+        }
+        let diag = state
+            .diagnostics_for(pool)
+            .map_err(|_| WalletError::History)?;
+        let initial = genesis
+            .staking()
+            .ok_or(WalletError::Network)?
+            .diagnostics_for(pool)
+            .map_err(|_| WalletError::History)?;
+        let exited_operator = operator_exited.get(&pool).copied().unwrap_or(Units::ZERO);
+        let exited_delegation = delegation_exited.get(&pool).copied().unwrap_or(Units::ZERO);
+        if initial
+            .operator_units
+            .checked_add(diag.commission_units)
+            .and_then(|units| units.checked_sub(exited_operator))
+            .map_err(|_| WalletError::History)?
+            != diag.operator_units
+            || exited_operator != diag.effective_operator_exited_units
+            || initial
+                .delegator_units
+                .checked_add(moved_in.get(&pool).copied().unwrap_or(Units::ZERO))
+                .and_then(|units| {
+                    units.checked_sub(moved_out.get(&pool).copied().unwrap_or(Units::ZERO))
+                })
+                .and_then(|units| units.checked_sub(exited_delegation))
+                .map_err(|_| WalletError::History)?
+                != diag.delegator_units
+            || units != diag.commission_materialized_units
+            || pending_q != diag.commission_pending_reserve
+            || realized_q != diag.commission_materialized_reserve
+            || pending_count > 1
+            || diag.paid_native
+                != u128::from(paid_quanta.get(&pool).copied().unwrap_or(Units::ZERO).get())
+            || pending_q
+                .checked_add(realized_q)
+                .and_then(|q| q.checked_add(exit_held.get(&pool).copied().unwrap_or(Units::ZERO)))
+                .map_err(|_| WalletError::History)?
+                != diag
+                    .held_reserve
+                    .checked_add(paid_quanta.get(&pool).copied().unwrap_or(Units::ZERO))
+                    .map_err(|_| WalletError::History)?
+        {
+            return Err(WalletError::History);
+        }
+        let outstanding = diag
+            .commission_units
+            .checked_sub(units)
+            .map_err(|_| WalletError::History)?;
+        if matches!(domain, Domain::Shares)
+            && (pending_q != Units::ZERO || realized_q != Units::ZERO)
+        {
+            return Err(WalletError::History);
+        }
+        summary.pools.push(serde_json::json!({"pool":hex::encode(pool),"owned":owned,"cursor":cursor,
+            "claimed_units":units.get(),"minted_units":diag.commission_units.get(),"unmaterialized_units":outstanding.get(),
+            "initial_operator_units":initial.operator_units.get(),"effectively_exited_operator_units":exited_operator.get(),"current_operator_units":diag.operator_units.get(),
+            "initial_delegation_units":initial.delegator_units.get(),"effectively_exited_delegation_units":exited_delegation.get(),"current_delegation_units":diag.delegator_units.get(),
+            "moved_out_share_units":moved_out.get(&pool).copied().unwrap_or(Units::ZERO).get(),"moved_in_share_units":moved_in.get(&pool).copied().unwrap_or(Units::ZERO).get(),
+            "pending_asset_quanta":pending_q.get(),"realized_asset_quanta":realized_q.get(),"exit_held_asset_quanta":exit_held.get(&pool).copied().unwrap_or(Units::ZERO).get(),"held_asset_quanta":diag.held_reserve.get(),"paid_asset_quanta":diag.paid_native}));
+    }
+    summary.claims.sort_by_key(|r| {
+        (
+            r["pool"].as_str().unwrap_or("").to_owned(),
+            r["through_height"].as_u64(),
+        )
+    });
+    Ok(summary)
+}
+
+type OrdinaryHistory = BTreeMap<Id, (cec_nam::operation::Candidate, (u64, u32), Vec<u8>)>;
+type NativeOutputs = BTreeMap<Id, (Id, u16, u64, u64)>;
+type OwnedNotes = BTreeMap<Id, (NamNoteData, pndr_import::ImportAssociation)>;
+
+/// This component join reuses the ordinary wallet's retained intent/outbox,
+/// payload validator, proof verifier, note identity audit and completion state.
+/// It adds no transfer arithmetic, delivery authority or writable restore port.
+fn audit_ordinary_inventory(
+    store: &mut WalletStore,
+    view: &mut impl DposRecoveryView,
+    genesis: &cec_ledger::Ledger,
+    completion: InventoryCompletion,
+    public: &OrdinaryHistory,
+    public_spends: &BTreeMap<Id, Id>,
+    native_outputs: &NativeOutputs,
+    owned: &mut OwnedNotes,
+) -> Result<()> {
+    let metadata = store.metadata()?.clone();
+    if metadata.active_recovery != 0
+        || metadata.swap_count != 0
+        || metadata.native_control_count != 0
+        || metadata.seed_only_guard
+        || metadata.contradiction_guard
+        || metadata.completion.recovery_open != 0
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let progress = store.pndr_progress()?;
+    if progress.delivered != 0
+        || progress.reconciled != 0
+        || progress.completed != 0
+        || !progress.cursor.is_empty()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let secret = crate::nam_spending_secret(&*store.seed_copy()?)?;
+    let owner = cec_nam::note::FieldBytes::from_field(
+        cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Crypto)?,
+    );
+    let d = genesis.descriptor();
+    let verifier = cec_nam::proof::Verifier::new(d.nam_context().clone(), d.nam_artifacts())
+        .map_err(|_| WalletError::Artifact)?;
+    let mut commands = BTreeSet::new();
+    let mut operations = BTreeMap::new();
+    let mut expected_locks = BTreeSet::new();
+    let mut pending_count = 0u64;
+    let mut after = None;
+    loop {
+        let page = store.engine.prefix(
+            b"p/nam-send-request/",
+            after.as_ref(),
+            32,
+            crate::indexed_store::MAX_PAGE_BYTES,
+        )?;
+        for (row_key, raw) in page.rows {
+            let request: pndr_send_store::SendRequestData = decode(&raw)?;
+            if row_key != key(b"p/nam-send-request/", &request.command)
+                || request.kind()? != cec_nam::operation::Kind::Transfer
+                || !commands.insert(request.command)
+            {
+                return Err(WalletError::History);
+            }
+            let intent = store.intent_data(&request.command)?;
+            let Some(outbox) = store.pndr_outbox(&request.command)? else {
+                if completion == InventoryCompletion::Complete {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                pending_count = pending_count.checked_add(1).ok_or(WalletError::Limit)?;
+                expected_locks.extend(intent.inputs.iter().copied());
+                continue;
+            };
+            let checked = verifier
+                .verify(&outbox.bytes)
+                .map_err(|_| WalletError::Crypto)?;
+            let op = store.operation(&outbox.tx)?.ok_or(WalletError::History)?;
+            if checked.identity() != outbox.tx
+                || checked.body().kind != cec_nam::operation::Kind::Transfer
+                || checked.body().context != *d.nam_context()
+                || !view.accepted_root(&checked.body().root.bytes())?
+                || op.original.is_some()
+                || op.owned_real_inputs != intent.inputs
+                || op.candidate_scope
+                    != checked
+                        .body()
+                        .nullifiers
+                        .iter()
+                        .map(|n| n.bytes())
+                        .collect::<Vec<_>>()
+                || !store.blob_equals(&op.bytes, &outbox.bytes)?
+                || operations
+                    .insert(outbox.tx, op.owned_real_inputs.clone())
+                    .is_some()
+            {
+                return Err(WalletError::History);
+            }
+            let status = store.state_data(&outbox.tx)?.ok_or(WalletError::History)?;
+            let actual = view.applied(&outbox.tx)?;
+            if let Some(at) = actual {
+                if public
+                    .get(&outbox.tx)
+                    .is_none_or(|(_, public_at, bytes)| *public_at != at || *bytes != outbox.bytes)
+                {
+                    return Err(WalletError::History);
+                }
+            }
+            if status.state != CurrentState::Checkpointed {
+                if completion == InventoryCompletion::Complete {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                pending_count = pending_count.checked_add(1).ok_or(WalletError::Limit)?;
+                expected_locks.extend(intent.inputs.iter().copied());
+                continue;
+            }
+            let at = actual.ok_or(WalletError::History)?;
+            for retained in &outbox.outputs {
+                let payload = cec_nam::private::Payload::decode(&retained.payload)
+                    .map_err(|_| WalletError::Artifact)?;
+                if payload.opening.owner != owner {
+                    continue;
+                }
+                // Sender change is the supported local continuation. Recipient
+                // intake remains outside this closed component inventory.
+                if retained.role != 2 || payload.opening.asset != cec_nam::note::NATIVE {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                let cm = payload
+                    .opening
+                    .commitment()
+                    .map_err(|_| WalletError::Note)?
+                    .bytes();
+                let nf = payload
+                    .opening
+                    .nullifier(secret.field())
+                    .map_err(|_| WalletError::Note)?
+                    .bytes();
+                let (origin, index, position, height) =
+                    native_outputs.get(&cm).ok_or(WalletError::History)?;
+                if *origin != outbox.tx || *index != payload.output_index || *height != at.0 {
+                    return Err(WalletError::History);
+                }
+                let note = NamNoteData {
+                    origin: outbox.tx,
+                    output_index: *index,
+                    nullifier: nf,
+                    commitment: cm,
+                    opening: payload
+                        .opening
+                        .encode()
+                        .map_err(|_| WalletError::Note)?
+                        .to_vec(),
+                    internal: true,
+                    position: *position,
+                };
+                let association = pndr_import::ImportAssociation {
+                    network: metadata.network,
+                    genesis: genesis.genesis_hash(),
+                    profile: metadata.profile,
+                    tid: outbox.tx,
+                    output_index: *index,
+                    commitment: cm,
+                    nullifier: nf,
+                    position: *position,
+                    accepted_height: at.0,
+                    accepted_state: view.state_hash_at(at.0)?,
+                };
+                if owned.insert(nf, (note, association)).is_some() {
+                    return Err(WalletError::History);
+                }
+            }
+        }
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    if metadata.intent_count != commands.len() as u64
+        || metadata.operation_count != operations.len() as u64
+        || u64::from(metadata.active_ordinary) != pending_count
+    {
+        return Err(WalletError::History);
+    }
+    // Every retained note is either the exact confirmed payout or the normal
+    // sender's exact confirmed change. No foreign opening is required or added.
+    let mut expected_rows = BTreeMap::new();
+    for (nf, (note, association)) in owned.iter() {
+        if view.commitment(note.position)? != note.commitment
+            || store.nam_note(nf)?.as_ref() != Some(note)
+            || store.pndr_association(nf)?.as_ref() != Some(association)
+        {
+            return Err(WalletError::Note);
+        }
+        if let Some(tx) = view.spend(nf)? {
+            if public_spends.get(nf) != Some(&tx)
+                || operations
+                    .get(&tx)
+                    .is_none_or(|inputs| !inputs.contains(nf))
+                || view.applied(&tx)?.ok_or(WalletError::History)?
+                    <= view.applied(&note.origin)?.ok_or(WalletError::History)?
+            {
+                return Err(WalletError::History);
+            }
+        } else if public_spends.contains_key(nf) {
+            return Err(WalletError::History);
+        }
+        expected_rows.insert(key(b"p/nam-note/", nf), encode(note)?);
+        expected_rows.insert(key(b"p/nam-commitment/", &note.commitment), encode(nf)?);
+        expected_rows.insert(key(b"p/nam-note-association/", nf), encode(association)?);
+        expected_rows.insert(
+            sequence_key(b"p/nam-note-position/", note.position),
+            encode(nf)?,
+        );
+    }
+    // Private inputs cannot introduce an independently funded or orphaned note.
+    for inputs in operations.values() {
+        if inputs.iter().any(|nf| !owned.contains_key(nf)) {
+            return Err(WalletError::History);
+        }
+    }
+    for prefix in [b"p/nam-note".as_slice(), b"p/nam-commitment/"] {
+        exact_rows(store, prefix, &expected_rows)?;
+    }
+    let mut expected_ids = BTreeMap::new();
+    for command in &commands {
+        expected_ids.insert(key(b"p/intent/", command), ());
+    }
+    exact_keys(store, b"p/intent/", &expected_ids)?;
+    for tx in operations.keys() {
+        expected_ids.insert(key(b"p/op/", tx), ());
+        expected_ids.insert(current_key(b"state/", tx)?.as_bytes().to_vec(), ());
+    }
+    exact_keys(store, b"p/op/", &expected_ids)?;
+    exact_keys(
+        store,
+        CurrentIndexKey::new(b"state/")?.as_bytes(),
+        &expected_ids,
+    )?;
+    // The normal receipt decoder owns certificate authentication, resolving
+    // explicit tags against the same retained staking history as execution.
+    // Receipts cannot introduce another candidate or an unknown input scope.
+    let state = view.staking()?.ok_or(WalletError::Network)?;
+    let mut receipt_keys = BTreeMap::new();
+    let mut receipt_final = BTreeMap::new();
+    let mut cursor = None;
+    loop {
+        let page = store.history(HistoryKind::Receipts, cursor.as_ref(), 32)?;
+        for item in page.items {
+            let HistoryItem::Receipt(record) = item else {
+                return Err(WalletError::Artifact);
+            };
+            if !operations.contains_key(&record.tx) {
+                return Err(WalletError::History);
+            }
+            let op = store.operation(&record.tx)?.ok_or(WalletError::History)?;
+            let mut bytes = Zeroizing::new(Vec::new());
+            store.stream_blob(&record.bytes, &mut *bytes)?;
+            let authority_height = view
+                .applied(&record.tx)?
+                .map(|at| at.0)
+                .unwrap_or(state.height().checked_add(1).ok_or(WalletError::Limit)?);
+            let baseline = cec_ledger::cec_roster(d, Some(&state), authority_height)
+                .map_err(|_| WalletError::Receipt)?;
+            let receipt = cec_core::certificate::Receipt::decode_selected_resolved(
+                &bytes,
+                &genesis.context(),
+                &baseline,
+                d.limits().max_transaction_bytes,
+                d.receipt_profile(),
+                |tag| {
+                    if tag.effective_height > authority_height {
+                        return Err(cec_core::Error::InvalidCertificate);
+                    }
+                    let roster = cec_ledger::cec_roster(d, Some(&state), tag.effective_height)
+                        .map_err(|_| cec_core::Error::InvalidCertificate)?;
+                    if roster.authority_tag() != Some(tag) {
+                        return Err(cec_core::Error::InvalidCertificate);
+                    }
+                    Ok(roster)
+                },
+            )
+            .map_err(|_| WalletError::Receipt)?;
+            if record.candidate_scope != op.candidate_scope
+                || !store.blob_equals(&op.bytes, receipt.payment)?
+            {
+                return Err(WalletError::History);
+            }
+            receipt_keys.insert(key(b"p/receipt/", &record.tx), ());
+            for nf in &record.candidate_scope {
+                if receipt_final
+                    .insert(
+                        current_key(b"receipt-final/", nf)?.as_bytes().to_vec(),
+                        encode(&record.tx)?,
+                    )
+                    .is_some()
+                {
+                    return Err(WalletError::History);
+                }
+            }
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if receipt_keys.len() as u64 != metadata.receipt_count {
+        return Err(WalletError::History);
+    }
+    exact_keys(store, b"p/receipt/", &receipt_keys)?;
+    exact_rows(
+        store,
+        CurrentIndexKey::new(b"receipt-final/")?.as_bytes(),
+        &receipt_final,
+    )?;
+    for nf in expected_locks {
+        if !owned.contains_key(&nf) {
+            return Err(WalletError::History);
+        }
+        expected_ids.insert(current_key(b"lock/", &nf)?.as_bytes().to_vec(), ());
+    }
+    exact_keys(
+        store,
+        CurrentIndexKey::new(b"lock/")?.as_bytes(),
+        &expected_ids,
+    )?;
+    for suffix in [b"p/nam-send-outbox/".as_slice(), b"p/nam-send-frames/"] {
+        let mut keys = BTreeMap::new();
+        for command in &commands {
+            keys.insert(key(suffix, command), ());
+        }
+        // An uncertain request may have no outbox/frames. Their validators own
+        // required rows; this enumeration refuses extra unreferenced rows.
+        known_keys(store, suffix, &keys)?;
+    }
+    for prefix in [
+        b"p/nam-delivery/".as_slice(),
+        b"p/note",
+        b"p/swap-",
+        b"p/s25-workflow/",
+        b"p/child/",
+        b"p/invalidation/",
+        b"p/terminal-",
+        b"p/native-control-event/",
+    ] {
+        exact_keys(store, prefix, &BTreeMap::new())?;
+    }
+    Ok(())
+}
+
+fn exact_rows(
+    store: &mut WalletStore,
+    prefix: &[u8],
+    expected: &BTreeMap<Vec<u8>, Zeroizing<Vec<u8>>>,
+) -> Result<()> {
+    let mut after = None;
+    let mut count = 0usize;
+    loop {
+        let page = store.engine.prefix(
+            prefix,
+            after.as_ref(),
+            32,
+            crate::indexed_store::MAX_PAGE_BYTES,
+        )?;
+        for (key, raw) in page.rows {
+            if expected
+                .get(&key)
+                .is_none_or(|value| value.as_slice() != raw.as_slice())
+            {
+                return Err(WalletError::History);
+            }
+            count += 1;
+        }
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    if count != expected.keys().filter(|k| k.starts_with(prefix)).count() {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+fn known_keys(
+    store: &mut WalletStore,
+    prefix: &[u8],
+    expected: &BTreeMap<Vec<u8>, ()>,
+) -> Result<usize> {
+    let mut after = None;
+    let mut count = 0;
+    loop {
+        let page = store.engine.prefix(
+            prefix,
+            after.as_ref(),
+            32,
+            crate::indexed_store::MAX_PAGE_BYTES,
+        )?;
+        for (key, _) in page.rows {
+            if !expected.contains_key(&key) {
+                return Err(WalletError::History);
+            }
+            count += 1;
+        }
+        after = page.next;
+        if after.is_none() {
+            return Ok(count);
+        }
+    }
+}
+fn exact_keys(
+    store: &mut WalletStore,
+    prefix: &[u8],
+    expected: &BTreeMap<Vec<u8>, ()>,
+) -> Result<()> {
+    if known_keys(store, prefix, expected)?
+        != expected.keys().filter(|k| k.starts_with(prefix)).count()
+    {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+fn result_summary(r: &ReserveResult) -> serde_json::Value {
+    serde_json::json!({"identity":hex::encode(r.identity),"source":hex::encode(r.source),"pool":hex::encode(r.pool),
+        "predecessor":r.predecessor,"amount_asset_quanta":r.amount.get(),"origin":hex::encode(r.origin),"origin_height":r.origin_height,
+        "applied_height":r.applied_height,"realized_height":r.realized_height,"status":if r.amount == Units::ZERO {"EMPTY"} else if r.realized_height.is_some(){"REALIZED"}else{"PENDING"}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cec_nam::{
+        dpos::{CommissionSelection, Metadata, ReserveSelection, Witness},
+        genesis_partition::Role,
+        note::FieldBytes,
+    };
+
+    #[test]
+    fn closed_core_full_request_and_merge_keep_live_policies_closed() {
+        // Shape/partition DATA only. The joined lifecycle owns genuine proofs,
+        // authenticated accounting and both retained private predecessor joins.
+        let field = |value| {
+            let mut bytes = [0; 32];
+            bytes[0] = value;
+            FieldBytes::new(bytes).unwrap()
+        };
+        let secret = field(7);
+        let active = Metadata {
+            pool: [1; 32],
+            role: Role::Delegation,
+            class: Class::Active,
+            units: Units::new(17).unwrap(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![],
+        };
+        let mut request = Witness::adoption(
+            [2; 32],
+            [3; 32],
+            [4; 32],
+            secret.field(),
+            active.clone(),
+            [5; 32],
+            secret,
+        )
+        .unwrap()
+        .statement
+        .clone();
+        request.action = Action::RequestExit;
+        request.inputs = vec![active.clone()];
+        request.nullifiers = vec![secret];
+        let mut reserved = active;
+        reserved.class = Class::Reserved;
+        reserved.reservation = secret.bytes();
+        request.outputs = vec![(field(8), reserved.clone())];
+        assert!(Domain::MixedCore.allows(&request));
+        assert!(!Domain::Shares.allows(&request));
+        assert!(!Domain::Reserve.allows(&request));
+        request_outputs(&request).unwrap();
+        let mut operator_request = request.clone();
+        operator_request.inputs[0].role = Role::SelfBond;
+        operator_request.outputs[0].1.role = Role::SelfBond;
+        assert!(Domain::MixedCore.allows(&operator_request));
+        assert!(!Domain::Shares.allows(&operator_request));
+        assert!(!Domain::Reserve.allows(&operator_request));
+        request_outputs(&operator_request).unwrap();
+        let mut reserve = operator_request.clone();
+        reserve.action = Action::RequestReserve;
+        reserve.inputs[0].class = Class::BondedReserve;
+        reserve.outputs[0].1.class = Class::ReserveReserved;
+        assert!(Domain::MixedCore.allows(&reserve));
+        assert!(!Domain::Shares.allows(&reserve));
+        assert!(!Domain::Reserve.allows(&reserve));
+        assert!(crate::dpos_owner::check_live_claim_actions(&reserve).is_err());
+        reserve.inputs[0].role = Role::Delegation;
+        reserve.outputs[0].1.role = Role::Delegation;
+        assert!(!Domain::MixedCore.allows(&reserve));
+        operator_request.outputs[0].1.role = Role::Delegation;
+        assert!(!Domain::MixedCore.allows(&operator_request));
+        let mut target = request.clone();
+        target.action = Action::RequestTarget;
+        target.target_atoms = Some(5);
+        target.outputs[0].1.class = Class::TargetReserved;
+        assert!(Domain::MixedCore.allows(&target));
+        assert!(!Domain::Shares.allows(&target));
+        assert!(!Domain::Reserve.allows(&target));
+        target_request_outputs(&target).unwrap();
+        let mut changed_lock = target.clone();
+        changed_lock.outputs[0].1.units = Units::new(16).unwrap();
+        assert!(target_request_outputs(&changed_lock).is_err());
+        let mut missing_target = target.clone();
+        missing_target.target_atoms = None;
+        assert!(!Domain::MixedCore.allows(&missing_target));
+        let mut realize = target.clone();
+        realize.action = Action::RealizeTarget;
+        realize.target_atoms = None;
+        realize.inputs = vec![target.outputs[0].1.clone()];
+        realize.outputs = vec![(field(9), request.inputs[0].clone())];
+        assert!(Domain::MixedCore.allows(&realize));
+        assert!(!Domain::Shares.allows(&realize));
+        assert!(!Domain::Reserve.allows(&realize));
+        realize.target_atoms = Some(5);
+        assert!(!Domain::MixedCore.allows(&realize));
+        // A later exit of the retained branch keeps target provenance until
+        // redemption. Mature carry ends that lineage, as in the accountant.
+        let mut redemption = request.clone();
+        redemption.inputs[0].class = Class::Resolved;
+        redemption.inputs[0].target_lineage = [42; 32];
+        redemption.inputs[0].units = Units::new(17).unwrap();
+        redemption.outputs[0].1 = redemption.inputs[0].clone();
+        redemption.outputs[0].1.class = Class::Mature;
+        redemption.outputs[0].1.target_lineage = [0; 32];
+        redemption_output(&redemption).unwrap();
+        redemption.outputs[0].1.target_lineage = [42; 32];
+        assert!(redemption_output(&redemption).is_err());
+        let mut duplicate = request.clone();
+        duplicate.outputs.push((field(9), reserved));
+        assert!(request_outputs(&duplicate).is_err());
+
+        let mut mature = request.inputs[0].clone();
+        mature.class = Class::Mature;
+        mature.units = Units::new(3000).unwrap();
+        let mut merge = request;
+        merge.action = Action::Merge;
+        merge.inputs = vec![mature.clone(), mature.clone()];
+        merge.nullifiers = vec![secret, field(8)];
+        mature.units = Units::new(1904).unwrap();
+        merge.outputs = vec![(field(9), mature)];
+        merge.payout_atoms = 1;
+        merge.payout_commitment = Some(field(10));
+        assert!(Domain::MixedCore.allows(&merge));
+        assert!(!Domain::Shares.allows(&merge));
+        assert!(!Domain::Reserve.allows(&merge));
+        let mut duplicate = merge.clone();
+        duplicate.nullifiers[1] = duplicate.nullifiers[0];
+        assert!(!Domain::MixedCore.allows(&duplicate));
+        let mut foreign_pool = merge.clone();
+        foreign_pool.inputs[1].pool = [11; 32];
+        assert!(!Domain::MixedCore.allows(&foreign_pool));
+        for class in [Class::Active, Class::Reserved, Class::Exit, Class::Resolved] {
+            let mut non_mature = merge.clone();
+            non_mature.inputs[1].class = class;
+            assert!(!Domain::MixedCore.allows(&non_mature));
+        }
+        let mut operator = merge;
+        for input in &mut operator.inputs {
+            input.role = Role::SelfBond;
+        }
+        operator.outputs[0].1.role = Role::SelfBond;
+        assert!(Domain::MixedCore.allows(&operator));
+        assert!(!Domain::Shares.allows(&operator));
+        assert!(!Domain::Reserve.allows(&operator));
+        operator.inputs[1].role = Role::Delegation;
+        assert!(!Domain::MixedCore.allows(&operator));
+    }
+
+    #[test]
+    fn narrow_policy_does_not_follow_the_inventory_shape() {
+        let mut bytes = [0; 32];
+        bytes[0] = 7;
+        let secret = FieldBytes::new(bytes).unwrap();
+        let metadata = Metadata {
+            pool: [1; 32],
+            role: Role::SelfBond,
+            class: Class::Active,
+            units: Units::new(17).unwrap(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![],
+        };
+        let adoption = Witness::adoption(
+            [2; 32],
+            [3; 32],
+            [4; 32],
+            secret.field(),
+            metadata,
+            [5; 32],
+            secret,
+        )
+        .unwrap();
+        assert!(Domain::MixedCore.allows(&adoption.statement));
+        assert!(!Domain::Shares.allows(&adoption.statement));
+        assert!(!Domain::Reserve.allows(&adoption.statement));
+        let share = adoption
+            .clone()
+            .with_commission_selection(CommissionSelection {
+                predecessor: 0,
+                through_height: 1,
+            })
+            .unwrap();
+        let reserve = Witness::reserve_capture(
+            [2; 32],
+            [3; 32],
+            ReserveSelection {
+                pool: [1; 32],
+                predecessor: 0,
+            },
+            secret.field(),
+            [5; 32],
+            secret,
+        )
+        .unwrap();
+        assert!(Domain::Shares.allows(&share.statement));
+        assert!(!Domain::Shares.allows(&reserve.statement));
+        assert!(Domain::Reserve.allows(&reserve.statement));
+        assert!(!Domain::Reserve.allows(&share.statement));
+        assert!(Domain::MixedCore.allows(&share.statement));
+        assert!(Domain::MixedCore.allows(&reserve.statement));
+        let mut delegation = adoption.statement.clone();
+        delegation.outputs[0].1.role = Role::Delegation;
+        assert!(Domain::MixedCore.allows(&delegation));
+        assert!(!Domain::Shares.allows(&delegation));
+        assert!(!Domain::Reserve.allows(&delegation));
+
+        // Shape and immutable-output DATA only; actual owner/proof/economic
+        // acceptance is exercised through the common joined lifecycle.
+        let mut exit = delegation.outputs[0].1.clone();
+        exit.class = Class::Exit;
+        exit.maturity_seconds = 604801;
+        exit.exposures = vec![cec_nam::dpos::Exposure::new([8; 32], exit.units)];
+        let mut resolved = exit.clone();
+        resolved.class = Class::Resolved;
+        let mut settle = delegation.clone();
+        settle.action = Action::Settle;
+        settle.inputs = vec![exit];
+        settle.nullifiers = vec![secret];
+        settle.outputs = vec![(secret, resolved)];
+        assert!(Domain::MixedCore.allows(&settle));
+        assert!(!Domain::Shares.allows(&settle));
+        assert!(!Domain::Reserve.allows(&settle));
+        settlement_output(&settle).unwrap();
+        let mut changed = settle.clone();
+        changed.outputs[0].1.maturity_seconds += 1;
+        assert!(settlement_output(&changed).is_err());
+        for field in 0..3 {
+            let mut liability = settle.clone();
+            let exposure = &mut liability.inputs[0].exposures[0];
+            match field {
+                0 => exposure.accounted = Units::new(1).unwrap(),
+                1 => exposure.paid = Units::new(1).unwrap(),
+                _ => exposure.debt = Units::new(1).unwrap(),
+            }
+            liability.outputs[0].1.exposures = liability.inputs[0].exposures.clone();
+            assert!(settlement_output(&liability).is_err());
+        }
+        settle.inputs[0].role = Role::SelfBond;
+        settle.outputs[0].1.role = Role::SelfBond;
+        assert!(Domain::MixedCore.allows(&settle));
+        assert!(!Domain::Shares.allows(&settle));
+        assert!(!Domain::Reserve.allows(&settle));
+        settle.outputs[0].1.role = Role::Delegation;
+        assert!(!Domain::MixedCore.allows(&settle));
+    }
+}

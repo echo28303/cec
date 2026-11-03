@@ -1,0 +1,679 @@
+# Delegation exit and settlement: maintained core and archive contract
+
+S06-P1/P2/P3/P4 join the existing owner, claim, accountant, scheduler and encrypted
+archive paths from an adopted Delegation Active claim through Resolved, same-owner
+native payout plus Mature carry, complete exit of the remaining delegation,
+two-input Mature carry Merge and an exact ordinary spend. They reuse the source-bound
+P8 core descriptor with network admission disabled. Public hashes, times and native
+vectors in the component checks are synthetic DATA. No native replay capability,
+new live permit, writable archive restoration or production activation is created.
+S05-P1 through P12 retain their documented scopes; this is no additional S05 campaign.
+
+## Ownership and lineage
+
+The delegator proves the private consumed claim's owner. That owner can differ
+from the pool operator and its financial owner. Commission adoption still requires
+the financial owner and SelfBond metadata. Delegation adoption requires the exact
+authenticated genesis entitlement, owner, pool, role and metadata. Neither role is
+converted into the other.
+
+The maintained owner preparation calls `continuation_witness`, shared with the
+component test, to derive outputs from authenticated state and private inputs.
+A partial RequestExit consumes one Active nullifier and creates an Active
+remainder plus a Reserved claim. Both retain the same owner and exact partition
+of the original exposure bases. The request ID is the consumed Active nullifier.
+Plans, proofs, candidate bytes and locks are retained in the ordinary encrypted
+wallet. An uncertain request keeps its exact candidate and locks; elapsed time
+cannot release them or authorize a replacement.
+
+A full RequestExit consumes all units of that owner's remaining Active claim.
+It produces one Reserved output and no zero-unit Active claim. The same scheduler
+and accountant retain a separate immutable result, original maturity and liability
+deadline for each request. Existing operator eligibility and nonempty roster
+checks still apply; full delegation exit does not withdraw operator assets or
+erase the earlier held carry.
+
+The shared inventory audit selects its supported actions from the authenticated
+descriptor. P10/P11 live wrappers keep their narrow commission policies. Only the
+closed P8 core domain also accepts Delegation Adopt, RequestExit, RealizeExit,
+the no-observed-evidence Settle and Redeem cases, same-pool/role Mature Merge,
+payout notes and ordinary
+Transfer/change provenance. Live wrappers retain zero ordinary-money inventories.
+It verifies retained candidate proofs and joins every private input encoding to
+its accepted producer output and public nullifier successor. Consumed ancestors
+remain `CONSUMED_HISTORY`, with the exact successor, and contribute no current
+value. Unspent leaves are `CURRENT`. A missing later successor cannot pass Complete
+even if the stale private subset passes the local row audit. Foreign public
+activity never requires another owner's private opening. No stable delegator
+identity is added to the public continuation statement.
+
+## Effective accounting and late realization
+
+With 240-block epochs, a request captured at snapshot H schedules E=H+2. H and
+H+1 keep the original reward entitlements. E settlement happens before E rewards,
+without an owner proof or callback. The existing inactive-pool/emitted-backing
+rule remains unchanged. The already emitted voting vector stays fixed even when
+H+1 rewards change backing relative to the snapshot.
+
+For effective quote backing B, supply S and requested ownership units u, the
+existing checked finite arithmetic records `x = floor(B*u/S)` asset quanta, removes
+u from supply and delegation, subtracts x from backing and adds x to held. The
+rounding remainder stays in pool backing. Units and asset quanta are different
+dimensions. The Active remainder continues to share subsequent rewards; the
+Reserved claim after E represents the fixed result, not additional bonded shares.
+
+The retained scheduler owns the immutable result: request and statement binding,
+quote, effective block/hash, seconds/nanos, asset amount, original exposures,
+maturity and liability deadline. The archived public descriptor retains the complete canonical staking State,
+including this result, time, quote, maturity and liabilities. The component
+closure also retains and reopens the actual public payment/index pages used for
+coverage; the private archive alone is not a standalone native-history backup.
+Its Block/Commit envelope remains synthetic DATA. A hash alone is insufficient.
+No duplicate exit-result balance or private result schema is introduced.
+
+A later RealizeExit consumes the Reserved nullifier and installs the exact Exit
+metadata. It neither exits economically again nor changes held, reprices assets,
+restarts maturity, clears evidence or creates a native note. With ordinary windows,
+maturity is effective seconds +604800, conservatively rounded up by one whole
+second when effective nanos are nonzero. Exposure bases remain the original share
+liability basis, rather than becoming x.
+
+At each finalized state, asset conservation remains
+`backing + live commission reserve + held + paid = initial backing + funded rewards`.
+Held decomposes into pending/materialized commission Reserve and effective
+Delegation exits, including both unrealized and realized exits exactly once.
+Historical private claims and held decompositions are not added as more assets.
+
+## Mature settlement without payout
+
+S06-P2 reuses owner Close/continuation, `State::closure_metadata`, immutable
+`ExitResult` and the existing Settle proof. It requires a genuinely realized,
+unspent Delegation Exit, exact matching result and current cohort, original
+maturity reached and liability deadline strictly passed under the common ledger's
+consensus-state time. Ordinary windows remain trust/evidence/unbonding
+432000/518400/604800 seconds. The whole-second maturity ceiling is unchanged:
+an effective timestamp242s+37ns matures at605043s, not605042.999999999s. Late
+realization does not restart either clock. Height, wallet time, RPC responses and
+caller flags grant no settlement authority.
+
+The selected development predicate requires **no retained evidence observations**.
+Unknown attribution/kind, apparently unrelated and late evidence all block it.
+Input exposure accounted/paid/debt must already be zero; settlement never resets
+nonzero liability. No penalty allocation, hold expiry, administrative signature,
+clearance ledger or exception list is added. The common finalized evaluator
+ingests the containing block's evidence before Settle. A genuine proof prepared
+on a clean state cannot bypass a later observation, including one in that block.
+
+Settle consumes the Exit nullifier once and appends the same owner's Resolved
+claim. Only its class changes: amount, pool, role, effective time/maturity and
+exposure provenance remain exact. Held, backing, reserve, share supply, treasury,
+payout, fees, burn and the ordinary note tree have zero operation delta. Normal
+one-block subsidy/allocation is accounted separately. Current leaves are the
+Active remainder and Resolved claim; consumed Active/Reserved/Exit ancestors stay
+in history and are excluded from current rights.
+
+Included settlement is audited at its retained canonical inclusion block using
+`historical_closure_metadata` and exact public/private predecessor lineage.
+Archived canonical time/evidence, real public position/index pages, candidates,
+proofs and private openings are read back on import/reopen. A stale subset missing
+the whole Settle closure cannot pass Complete despite complete public indexes.
+Later observations do not erase accepted history or its private opening. They
+remain relevant to future payout policy; Resolved is no unconditional redemption
+waiver. Retain preserves an uncertain Settle and locks even after readiness is
+blocked; Complete continues to guard unsupported uncertainty.
+
+An empty observed set is not proof that all external evidence arrived or that no
+misconduct occurred. Deliberately spaced contiguous block times and evidence in
+these tests are **COMPONENT DATA**. Native evidence completeness, censorship,
+halt-clock policy, serious-penalty settlement and mainnet suitability remain
+unqualified. No signed-native finality or live recovery follows from this join.
+
+## Persistence, archives and finite resources
+
+The normal encrypted archive exporter, guarded importer and disk reopen retain
+all plans, both partial outputs, consumed ancestors, candidate/proof bytes,
+source/nullifier locks, inclusion indexes and result reconstruction dependencies.
+Complete accepts a confirmed pending or effective-unrealized request. Retain keeps
+prepared, uncertain and included-before-Confirm states; Complete refuses those
+states as `RecoveryGuarded`. Import remains guarded after a successful audit.
+
+The real serialized writer verifies certificates, persists Stage, then activates.
+An interrupted Stage reopens the original identity and signing history; an exact
+retry uses the same candidate and cannot append, burn, reserve or realize twice.
+Contradictory retry retains its existing refusal/halt behavior. H01's all-four
+DEVELOPMENT handover still gates changed financial authority while consensus and
+rewards progress. No weighted recovery availability claim is made.
+
+Existing claim-slot reservations prepay partial outputs and future terminal work.
+The wallet's existing 32-plan limit holds three future slots for every planned
+RequestExit until its exact RealizeExit is retained, then two until its exact
+Settle is retained and one until its exact Redeem is retained. Exact encoded private predecessor/successor lineage, bound to
+network/proof/context, discharges only the corresponding promise; uncertainty
+does not release it. An exact plan retry adds no row or reservation. The same
+prospective count includes each uncertain or confirmed-positive Reserve capture
+lacking its exact realization plan. Only an authenticated confirmed
+EMPTY capture needs no future realization slot. Optional work cannot consume a
+previously promised completion slot. No global claim, plan, byte or journal quota
+is raised. Proposal preparation keeps
+ordered conflicts and capacity checks, but its transient economic fold cannot
+encode, stage or activate as finalized state.
+
+Focused S06-P2 evidence is the genuine joined wallet test
+`wallet_store::dpos_mixed_tests::exit_tests::genuine_mature_delegation_settlement_archive_and_replay`,
+the scheduler/codec test
+`staking::tests::s06_p2_closure_preserves_maturity_liability_and_historical_authority`,
+the mixed wallet plan-boundary test
+`wallet_store::dpos_mixed_tests::exit_tests::mixed_plan_capacity_retains_each_pending_completion`
+and the existing ledger capacity test
+`staking::tests::s06_p1_genuine_partial_request_reserves_completion_and_refuses_overflow`.
+The joined test explicitly selects its ignored component test; unselected native tests
+are not evidence. The capacity check labels its occupancy counter synthetic and
+uses real adoption/request proofs. Scope and executed results are recorded in the
+S06-P1 and S06-P2 support reports at their actual scopes.
+
+## Redemption and actual ordinary spend
+
+Redeem converts the same owner's accepted Delegation Resolved claim using
+`atoms, carry = divmod(asset_quanta, 4096)`. Current execution rechecks the exact
+realized immutable ExitResult, original effective maturity and strict liability
+deadline, current cohort, already-zero liabilities and no retained observations.
+Accepted claim membership proves the Resolved input; only Settle produces that
+class. Historical inventory additionally joins its exact earlier accepted Settle.
+The containing block's observations are ingested before operations. Earlier
+settlement, a prepared proof, greater height or a wallet clock cannot waive a
+new observation. Missing/truncated retained context fails closed.
+
+One common prepared transition consumes the staking nullifier, debits
+`atoms*4096` from that pool's held assets, increments `paid_native` by that same
+**asset-quanta** amount, appends the one native payout commitment if atoms is
+positive, and appends the same owner's Mature carry. Zero atoms append no ordinary
+note and incur no phantom append. Carry stays held, even when it is below one
+native atom. Redemption has no issuance, burn or dust sweep. Ordinary one-block
+subsidy remains separate. Competing claim randomness has the same staking
+nullifier and is excluded by the original financial signing journals.
+
+The shared `confirmed_payout_note` owner helper associates the retained witness's
+opening with exact proof bytes, actual accepted inclusion, output position,
+commitment and accepted state. Its normal encrypted confirmation batch stores
+both carry and note association; exact retry rechecks those durable rows. A
+Stage interruption reopens the original financial writer and retries the same
+candidate. An encrypted confirmation interruption likewise reopens the original
+wallet without resetting private signing or lock history.
+
+The ordinary Transfer consumes that exact payout opening and ordinary nullifier
+using the current accepted common-note-tree path. In the selected genuine fixture,
+`2333762862885 = 569766323*4096 + 3877`; the payout is spent as recipient100,
+owner change569766216 and fee7. The delegator has no liquid genesis CEC. Normal
+intent/locks, outbox, proof, financial certificates, common evaluator, writer and
+change completion are reused. Delivery fields in this component adapter are
+explicit syntactic DATA; no protected delivery, recipient intake, native replay
+capability or live release is established. The ordinary nullifier and staking
+claim nullifier are distinct. Fee7 is allocated once by the existing effective
+power and S05-R01 accountant, followed by normal commissions.
+
+The closed core inventory explains every common-note append and public operation,
+then joins payout and change openings to their actual notes, associations,
+positions, ordinary spend and retained operation history. Current Active/Mature
+rights and current change are distinct from consumed Resolved ancestors and the
+spent payout. Foreign recipient commitments are common public outputs; this owner
+need not copy a foreign private opening. Unknown/orphaned rows and stale snapshots
+missing payout, carry, ancestor, accepted spend or change refuse. Imports reopen
+actual archived descriptors and public payment/index pages. Per-height accepted
+hashes used by component audits are retained component DATA, not a native block
+history backup. Imported destinations stay guarded; P10/P11 live scopes do not
+expand.
+
+Historical redemption uses its actual retained inclusion-time result, time and
+evidence. A later observation blocks new redemption without erasing an earlier
+valid note or archive. There is no clawback, evidence exception list or new S07
+clearance policy. Pool conservation includes historical paid flow:
+`backing + live reserve + held + paid_quanta = initial pool + funded rewards`.
+Whole-system current supply counts current liquid outputs, locked assets, backing,
+reserve and held; it excludes the historical paid flow already represented by
+those outputs. Spent payout and consumed claims are history, not extra assets.
+
+This join removes the closed component audit's obsolete unchanged-note-root and
+zero-money assumptions, while sharing existing proof, ordinary inventory and
+confirmation primitives. No new monetary subsystem, schema migration, proof family
+or quota is needed. Resource accounting includes the native payout append, proof,
+bytes, common queries and writer journal. The existing 16KiB prepaid candidate
+bound also covers RequestExit and all three continuations. Both common application
+and financial signing preserve native note headroom from the existing claim
+reservations; exact retained pending metadata deltas trade a Redeem reservation
+for its actual output. Writer count/byte admission adds the three exit promises
+to the existing Reserve/final-credit envelope without increasing its quotas. RequestExit preserves exact RealizeExit,
+Settle and Redeem plan room together with pending Reserve realizations and existing
+carry-merge headroom. Finite completion reservation does not
+claim unlimited wallet lifetime.
+
+## Complete delegation and two-input carry Merge
+
+The two real redemptions retain separate same-owner Mature carries `a,b < 4096`.
+The shared composer sorts their distinct action-independent nullifiers and proves
+both private ownerships and actual accepted memberships with the existing two-input
+relation. Matching pool, role and Mature metadata remain accountant requirements.
+Mature has no active exposure or running maturity timer. Merge grants no evidence
+clearance and does not restart either exit's seven-day wait.
+
+The common atomic transition consumes both inputs, appends one Mature successor
+and computes `atoms,remainder = divmod(a+b,4096)`. A positive payout debits exactly
+`atoms*4096` held quanta, increases historical `paid_native` by those same quanta
+and appends one same-owner ordinary native note. Zero payout has no native append;
+a zero Mature successor keeps the existing canonical shape. Both consumed private
+branches remain in the archive, including the one-output full request. The
+successor's first-origin convention cannot replace the second ancestry branch.
+
+The closed core inventory uses the shared payout association and ordinary spend
+audit for Redeem and Merge. Retain preserves an uncertain Merge and both encrypted
+locks; Complete refuses missing branches, successor, note association or accepted
+spend, including a coherent stale view hiding the whole Merge/spend closure.
+Actual imports reopen retained canonical descriptor and public pages and remain
+guarded. P10/P11 and public/default/mixed live recovery scopes stay closed.
+The component adapter retains bounded public page objects, initialization inputs
+and per-height hashes in an existing synthetic public-source frame. Reopened
+audits read that imported frame and its extracted immutable pages. Missing pages
+refuse even while the original fixture remains available. Unselected PageStore
+publication scratch is preserved at the source and excluded from this closure;
+the obsolete live hash-file audit path is removed. This remains component DATA,
+with unchanged production archive grammar and guard.
+
+For two linked exits, prospective wallet and writer reservations include the six
+exit continuations and one Merge alongside pending Reserve obligations. Only exact
+retained lineage discharges its own promise. Each additional request carry reserves
+one future Merge in its bounded pool/role group; public counting is conservative
+across hidden owners. Both Mature inputs release their own append reservations,
+and the successor retains one slot for future carry work. Local native signing
+room trades only an exact unspent payout with a real local Reserve intent;
+learned or Publish-only certificates release none. The existing 16KiB candidate,
+32-plan, 64-local/256-global, byte and journal bounds remain unchanged. Proposal
+folds including Merge cannot encode, stage or activate finalized money.
+
+The S06-P4 joined component test is
+`wallet_store::dpos_mixed_tests::exit_tests::merge_tests::genuine_full_delegation_carry_merge_and_exact_note_spend`.
+It uses a fresh partial exit followed by the full remaining position, separate
+original maturity checks, two actual redemptions, a real Merge Stage interruption
+and original writer reopen/retry, actual encrypted archives and complete replay.
+The exact Merge-created one-atom note is the only input of recipient1/change0/fee0;
+there is no zero-valued ordinary change output. Component delivery DATA does not
+establish recipient intake, PNDR delivery or native finality. Prospective arithmetic
+is checked against the executed results; actual amounts and check scope are in the
+S06-P4 support report.
+
+## Operator initial and materialized commission SHARE exits (S06-P5)
+
+The source-bound closed core profiles also accept financial-owner continuations
+of authenticated initial SelfBond and already accepted commission SHARE claims.
+The same owner proof, request, scheduler, result, maturity, settlement, redemption,
+note and guarded writer paths apply. Role::SelfBond remains unchanged throughout;
+administration and consensus keys confer no financial authority. A distinct
+delegator's units and private ownership remain independent.
+
+An initial claim retains its authenticated genesis cohort. A commission claim
+retains the immutable identity, exposure history and finite basis of its accepted
+SHARE prefix. Every split conserves basis and every continuation proves membership
+and ownership of its actual predecessor. Neither an unmaterialized minted total,
+a live commission reserve nor BondedReserve is a substitute source. A full claim
+exit consumes only that claim; later rewards and disjoint prefixes remain owned.
+
+Requests reserve the matching role's units once. Pending units remain in the
+effective financial book and earn through H+1; projected snapshot eligibility
+excludes them. At E, the existing deterministic request order uses each immediately
+preceding funded pool quote, reduces that role and total supply, and moves the
+exact floor-valued assets from backing to held. Emitted power remains immutable.
+Canonical execution and replay share one role debit; no parallel balance or exit
+ledger is added. Effective operator exit totals are derived from retained results:
+
+`operator_units = initial_operator_units + cumulative_commission_minted_units
+                  - effectively_exited_operator_units`.
+
+`operator_units + delegation_units = pool_share_supply`.
+
+Minted and claimed-prefix totals remain cumulative after withdrawal. Their
+difference describes never-materialized units, not currently bonded operator
+stake. An exited credit cannot be reissued. Current claims, consumed ancestry,
+held carries and historical paid flow remain distinct inventory quantities.
+
+Minimum eligibility compares exact cross-products before any whole-CEC rounding:
+`backing_quanta * projected_operator_units >= minimum_atoms * Q * projected_supply`.
+Equality is eligible. An otherwise authorized shortfall request schedules removal
+at H+2 without slashing, forced delegator withdrawal or an operator capital lock.
+Inactive uncommitted requests use their own finalized height; emitted commitments
+retain backing until their scheduled reduction (S04-R01). This economic removal
+does not qualify a changed-member financial signer set. H01 remains fixed-member
+DEVELOPMENT; the payout journey retains all four original identities.
+
+Each result retains its own original seven-day maturity, strict evidence deadline,
+exposure and exact immutable result. Current evidence-first checks apply again to
+Settle and Redeem. Observed or unknown evidence blocks new payout here; accepted
+history and existing paid notes are retained. Redemption uses the same one-use
+held debit, historical paid accounting, protected association and ordinary note
+append. The commission-derived note can then fund recipient100, exact owner change
+and fee7 through ordinary monetary composition; component delivery DATA grants no
+PNDR qualification.
+
+MixedCore inventory now includes both roles' initial/commission ancestors,
+successors, notes, spends and change. Encrypted independent imports reopen retained
+public pages with no live-source fallback, preserve uncertain locks and remain
+guarded. Complete refuses a stale private subset hiding a whole withdrawal closure.
+The existing 32-plan, claim/native append, candidate, query, byte and journal bounds
+prepay both roles' RealizeExit/Settle/Redeem chains, same-role carry Merge promises
+and outstanding Reserve realizations. There is no extra operator capacity lane.
+Existing live profiles and owner wrappers retain their earlier action sets.
+
+The joined test is
+`wallet_store::dpos_mixed_tests::exit_tests::merge_tests::operator_tests::genuine_operator_initial_and_commission_exit_note_spend`.
+Its blocks, times, evidence and archive public envelope are COMPONENT DATA. The
+S06-P5 report records actual amounts, proof counts and the precise removal scope.
+
+## Remaining boundary
+
+S06 remaining groups are broader target inventory where needed, unconverted operator
+Reserve/whole-pool lifecycle where needed, direct redelegation, and separately
+authorized native/financial-membership/protection joins. S07 separately owns positive-evidence
+assessment/slashing/holds and native clock/halt security. No automatic successor,
+new deposit/cohort, live cash-out, mixed live recovery, native/PNDR qualification,
+public activation, release or real-fund use follows from the component result.
+
+## Finalized-request Withdraw Above Target (S06-P6 / S06-T01)
+
+The owner approved S06-T01 for maintained-core/guarded-archive DEVELOPMENT.
+`RequestTarget` consumes one explicitly selected Active claim and authorizes an
+exact whole-native-atom target T. It is a one-time per-claim instruction. Neither
+a wallet-wide balance nor a balance at effectiveness, redemption or a later time
+is promised. Existing live profiles refuse both target actions.
+
+At the request's actual finalized operation position, after beginning-of-block
+transitions/evidence and earlier ordered operations but before current rewards,
+the common accountant selects from current bonded backing B, supply S and owned
+units U. For T=0 it withdraws U. For T>0 with no excess it retains U. Otherwise it
+retains `k = ceil((T*4096)*S/B)` and withdraws `x = U-k`. If rounding leaves no whole
+share to withdraw, the same no-exit ownership return applies. Supported exact
+exposure partitions and checked finite arithmetic are mandatory. The retained
+quote is at least T, with excess rounding bounded by one share's quote.
+
+The explicit statement-v4/proof-profile extension constrains target64 alongside
+the full context, owner continuity, membership and action. Different targets and
+ordinary actions share the original action-independent claim nullifier. A saved
+preview grants no result authority; reward-only drift does not require reproving.
+The finalized selection retains h/index, B/S/U/T/k/x and original source metadata;
+the existing effective exit independently retains E/time/block, conversion quote,
+assets, maturity and liabilities. Proposal folds remain nonactivatable.
+
+One `TargetReserved(U)` temporarily protects ownership. Only x is a pending
+economic withdrawal; k stays bonded, eligible and reward-bearing while its owner
+is offline. At E the existing role-aware scheduler moves only x's assets to held.
+Late `RealizeTarget` creates exact same-owner Active(k), when positive, and the
+frozen Exit, with original exposures and maturity. It does not reprice, credit
+held twice, reset history or remint commission prefixes. NO_EXCESS returns only
+Active(U), consumes its instruction once and creates no Exit, maturity or payout.
+Full exit omits a zero Active output. A zero-valued effective exit still follows
+the existing legitimate Exit lifecycle.
+
+Metadata-v2 adds an explicit optional target lineage, set on the returned Active
+branch and preserved by ordinary transforms. This public per-request provenance
+lets the writer track prepaid rights even when two owners have otherwise equal
+metadata. It introduces no stable owner identifier or public private-claim
+commitment/future nullifier. The same-owner proof and exact reducer outputs
+prevent arbitrary introduction; equal split leaves retain their multiplicity.
+Canonical old formats refuse rather than convert. Existing count/byte limits do
+not increase; unsupported large shapes refuse before reservation.
+
+Before optional admission, wallet and financial writer reserve the temporary
+return, both possible successors, the retained branch's ordinary future exit,
+Settle/Redeem and same-role carry Merge, alongside mixed Reserve obligations.
+Authenticated selections/realizations remove only nonexistent branches. Unknown
+outcomes keep locks and worst-case promises. Finite-height admission leaves room
+for effectiveness and the retained branch's later ordinary completion.
+
+Inventory values the temporary right as retained SHARE NAV plus pending/effective
+exit assets once, and audits selection and both private branches against imported
+canonical state and independently retained public pages. Retain preserves uncertain
+candidates; Complete refuses incomplete closure. All imports remain guarded.
+The representative component test continues through original-maturity
+Settle/Redeem and ordinary spending of ONLY the resulting payout note as
+recipient100 + exact owner change + fee7. Blocks, clocks, evidence and delivery
+remain COMPONENT DATA; genuine proofs/signatures and durable writer operations
+establish component behavior only. Existing S04-R01/P01, S05-R01/H01 DEVELOPMENT,
+C01, primary-four membership and no-observed-evidence restrictions remain.
+
+Simplification: this extends the existing owner/claim/request/scheduler, encrypted
+archive and ordinary spend implementations. There is no target balance ledger,
+second scheduler, watcher or recurring withdrawal service. Remaining groups are
+broader target inventory as needed, unconverted Reserve/whole-pool lifecycle,
+direct redelegation and separately authorized native/membership/protection joins.
+
+## Captured commission Reserve withdrawal (S06-P7 / S06-R01)
+
+The owner approved S06-R01 for maintained-core/guarded-archive DEVELOPMENT.
+Only the entire selected, already-realized captured `BondedReserve` can enter
+`RequestReserve`. Its amount is fixed asset quanta. The accepted capture result,
+its complete accrual origin and source predecessor, actual realization and private
+owner continuation authenticate that source. Initial SelfBond and commission SHARE
+histories keep their separate authority. Live and historical native profiles do
+not gain this action.
+
+A `ReserveReserved` claim temporarily locks ownership. Finalized execution records
+an immediate-effective immutable result using the actual request height, block,
+seconds and nanos, before rewards. Its dimension is explicitly Reserve with the
+original capture identity; share quote fields are zero. Neither request nor late
+`RealizeExit` changes backing, held, supply, either role's units or power. The
+original capture already credited held once. A capture or materialization time
+cannot start the seven-day withdrawal clock. Nonzero nanos retain the existing
+maturity ceiling and strict evidence deadline.
+
+The existing private continuation proof and Settle/Redeem path materialize and
+close that exact Exit. Current clearance conservatively refuses every retained
+observation and incompatible liability; historical inclusion audits use original
+accepted state. Payout is `floor(q/4096)` native atoms and the exact remainder is
+same-owner Mature carry, with no zero-valued native note for a sub-atom claim.
+Only paid atoms debit held. Captured/materialized counters and SHARE prefixes
+remain cumulative; they are historical flow, not additional current assets.
+
+Completion admission reserves the entire captured Reserve chain alongside SHARE
+and target obligations using existing claim, wallet, native append, writer and
+journal limits. Exact accepted lineage trades its own prepaid work; unknown
+outcomes retain locks and promises. The archive retains the capture, realization,
+withdrawal result, consumed private predecessors, current successors and any
+ordinary payout/spend association against its own retained public dependencies.
+Imports remain guarded.
+
+This reuses the common claim proof, accountant, writer and archive. No parallel
+Reserve ledger or synthetic share-price adapter is introduced. Partial/target
+Reserve requests, direct legacy reserve adoption, positive-evidence settlement,
+whole-pool closure and new financial membership remain outside this slice.
+
+The owner's continuation authorization resolves the initial completion-horizon
+blocker by reserving blocks in the existing 4,096-block CORE lifetime. Admission
+keeps enough blocks for every accepted positive capture's ownership transitions
+through redemption, potential same-pool/role carry merges, accepted share-request
+scheduler waits, and the future full exit of target-retained Active branches.
+It also prepays the finalized clock-advance block needed before current-state
+Settle preparation/signing. Before a Reserve request that clock is a future
+allowance; afterward its immutable maturity controls the allowance, which clears
+only when actual finalized time reaches maturity. Proposal-time previews affect
+resource estimates and create no result or clearance authority.
+Counters measure only completion work, never balances or spend authority. Exact
+accepted continuations reduce their reserved work; waiting consumes its immutable
+scheduled allowance. Unrelated blocks and optional new instructions must leave
+that suffix available. Final credit allowances and unsubmitted ordinary instructions
+do not create fictitious completion debt.
+
+Financial writers additionally retain block room for exact unresolved signed or
+imported candidates, including unknown capture/target outcomes. Only exact applied
+transactions or authenticated conflicting consumption retire those promises.
+An arbitrary transfer, timeout or learned signature cannot release another
+candidate's room. Proposal checks and actual Stage/reopen use the same prospective
+height and accepted effects. The resource rule applies only to this maintained
+CORE profile; it neither raises a cap nor changes maturity or evidence clearance.
+
+The prepaid staking endpoint is native-note creation and eventual carry Merge.
+An ordinary payment acquires its own completion reservation when its exact
+candidate is retained. Its private nullifier is not publicly linked to the payout
+commitment to retire an invented promise for all future recipient/change spending.
+The joined monetary case separately spends only the exact Reserve payout.
+
+## Initially inactive pool: independent final-share exit (S06-P8)
+
+The source-bound Reserve CORE descriptor can retain bounded funded, signed-paused
+registrations in addition to its exactly four selected financial members. The
+roster joins selected consensus keys explicitly; registration order never maps an
+inactive account to a financial writer. Current and retained authority snapshots
+keep those same four selected pool/key identities. Existing native/live profiles
+still require their original registration/roster counts and permissions. The
+additional accounts use the existing claim, state-byte and lifetime caps; account
+inventory and authority size are counted separately in the encoded-state envelope.
+
+A paused registration with no effective or emitted future power uses the existing
+inactive request-finality rule. The delegator and operator independently authorize
+full exits of their own claims. When the last owner exits all remaining units S
+against backing B, the existing `floor(B*S/S)` conversion moves exactly B into held
+and derives backing=0 and supply=0. Older exit assets already in held, commission
+Reserve and other owners' rights are excluded. No new Closed flag, forced pool-wide
+withdrawal, disposal authority, registration deletion or cohort reset is needed.
+The pool remains readable with its sources, claims, results, liability history and
+completion obligations intact. Empty backing does not grant payout clearance.
+
+Each owner's immutable result starts its own maturity/deadline at that owner's
+actual finalized request. Both owners can realize, Settle and Redeem after the
+share book becomes empty, subject to current maturity, evidence and liability
+checks. Held debits only the paid native atoms. A canonical zero Mature carry is
+retained without creating a zero-valued ordinary note. Paid historical flow and
+consumed claim ancestors remain separate from current stock. Accepted inclusion
+can still be audited after later evidence makes current settlement refuse.
+
+The genuine joined check uses five authenticated registrations/four original
+writers, distinct D/O financial owners without liquid genesis funding, and a
+paused book with D300/O100 atoms. D first leaves 300 held; O's last-share exit
+moves only the remaining 100. Independent original-maturity payouts debit each
+owner's amount. D's original encrypted wallet reopens and spends only that exact
+post-closure note as recipient1 + D change299 + fee0; O's payout stays separate.
+Stage interruption/exact retry covers both final-share closure and the older
+payout. Common replay, original writer reopens and independently imported public
+page closures preserve both histories. Missing archive dependencies or later
+private successors refuse; imports remain guarded.
+
+P7 completion-block and readiness-clock admission continues alongside private
+plan/claim, native-note, byte and journal reservations. Resource-only exact-tail
+checks cover both owners together; zero shares or power cancels no promise.
+Block, time, evidence and delivery inputs remain COMPONENT DATA. This establishes
+completion for a pool already paused at genesis, not live membership removal,
+active commission cleanup, deposit/reopening, a new cohort or whole-network
+termination. Direct redelegation and native/membership/protection joins remain
+separate work. The next direct-redelegation boundary is one same-owner source
+claim and one funded eligible destination, with an atomic move preserving both
+exposures, seven-day source liability, anti-chaining and effective power/rewards.
+Specify that joined contract before implementation; a liquid exit/redeposit is
+not a direct-redelegation substitute.
+
+## Direct delegation moves (S06-P9, CORE/archive only)
+
+S06-D01 is implemented in the source-bound `reserve_core_profile` domain. The
+existing four financial members and H01 release rules remain unchanged. Native,
+public, default and mixed live admission do not accept the new actions or their
+successors. Metadata v4, statement v6, the five-bit action relation and staking
+codec v9 form one current format; earlier bytes are rejected without migration.
+
+`RequestMove` consumes the original action-independent claim nullifier. Its proof
+binds the exact source metadata, units, destination and full NAM/profile context.
+It produces a `MoveReserved` owner claim and, for a partial request, a productive
+source remainder. Destination and source must be distinct funded active pools;
+only Delegation is supported. `RealizeMove` later consumes the reserved claim.
+It materializes the already effective destination shares and optional residual,
+or returns productive source ownership after a terminal NO_MOVE. There is no
+liquid withdrawal, deposit fee, principal commission or automatic retry.
+
+At snapshot H, after ordinary operations and funded rewards, requests are visited
+in nullifier order. Safe moves are projected first, then ordinary exits, and one
+immutable update is emitted for E=H+2. Actual E applies that same order before E
+rewards. H+1 retains the prior authority. E prices need not equal H prices and do
+not cause the emitted vector to be recomputed.
+
+For actual pre-reward source/destination books, checked `Pool::exit` and
+`Pool::deposit_units` implement:
+
+```
+X = floor(Bs*u/Ss)        v = floor(X*Sd/Bd)
+C = ceil(Bd*v/Sd)         R = X-C
+source:      backing -= X; supply/delegation -= u; held += R
+destination: backing += C; supply/delegation += v
+```
+
+Each pool's audited equation is `initial + funded + transfer_in = backing +
+commission_reserve + held + historical_paid + transfer_out`. Transfer flows use
+C, not X; they cancel globally. R is held exactly once at the source. Different
+pools' share counts are not an asset-conservation equation. Destination shares
+earn E rewards even while their owner is offline. Realization changes no book,
+price, effective time, ordinary note tree or already earned reward.
+
+### Why emitted moves remain representable
+
+Scheduling and durable replay share `redelegation::projection`. In this bounded
+CORE domain H+1 is not another snapshot. Its new exit requests cannot change
+books before E. Emitted source and destination sets are disjoint: repeated
+outgoing moves from one source and repeated incoming moves into a destination
+are supported; an optional request that would make a pool serve both roles is
+returned NO_MOVE before emission. Moves precede already due ordinary exits.
+
+Let T be total initial staking assets plus all already funded staking rewards.
+The existing finite accountant accepts at most `G=floor((MAX-T)/Q)` further gross
+atoms. For destination power p and total old power P, any H+1 Hamilton allocation
+is at most `ceil(G*p/P)` atoms (using a ceiling bound, not assuming monotonicity of
+largest-remainder allocations). Define `K=ceil((Bd+Q*ceil(G*p/P))/Sd)` from H.
+A request is emitted only if `floor(Bs*u/Ss) >= K`. This conservative rule derives
+from remaining global headroom; it is not a new economic minimum or fee policy.
+Small requests may return NO_MOVE even when one particular future quote would
+have succeeded. Mandatory funded rewards are never refused to preserve a move.
+
+Source price cannot decrease under funded rewards, ceiling-priced commission
+entry or earlier source exits. Thus actual X is at least its H floor. On the
+destination, `B<=K*S` survives commission minting and every prior incoming move:
+`ceil(B*v/S)<=K*v`. Consequently actual `X*Sd>=Bd`, so v is positive and C<=X.
+The maintained funded `B>=S` domain also ensures v<=C<=X and bounded supply.
+Participating operators must meet their minimum even after subtracting all due
+operator exits using the conservative H price; scheduling cannot rely on an exit
+rounding windfall for continued eligibility. Unsafe requests become immutable
+NO_MOVE outcomes at H, before emission, preserving the same owner's source units
+through a new protected successor without an exit clock or resurrected input.
+
+### One source obligation, distinct destination entry
+
+The immutable `MoveResult` stores source metadata/basis once, actual X/C/R,
+both quotes, original nullifier, destination, E block/time and original deadlines.
+The destination has a new entry-history identifier with its own v-unit basis;
+it never receives the destination genesis cohort. The residual has a separate
+asset-dimensional history with R basis. Both reference the same source lot via
+`move_lineage`; neither contains a second independently collectible full source
+basis. Splits retain that reference and split only their local unit basis.
+Subsequent results retain their predecessor source metadata, so retired history
+is still authenticated and independently reconstructible.
+
+The source window begins at E and uses the existing whole-second ceiling when E
+has nonzero nanoseconds. Before original maturity and strict evidence clearance,
+any further direct move of these units or a split descendant refuses. Unrelated
+source remainder units do not acquire that personal restriction. Ordinary FULL
+unbonding remains available during the window; Settle/Redeem check their own exit
+maturity and every original source obligation. Current unknown/observed evidence
+continues to guard clearance. Successful historical inclusion is not a future
+clearance certificate. This implements no positive-evidence penalty, overlap
+allocation or hold-expiration policy.
+
+### Completion and persistence
+
+MoveReserved prepays realization, destination exit/realization/settlement/
+redemption, residual settlement/redemption, source readiness, separate per-pool
+carries and finite clock/block headroom. A partial source remainder keeps its own
+future exit reservation. Actual confirmation alone releases absent NO_MOVE or
+zero-residual branches. Unknown private plans, candidates and writer outcomes
+retain their original debt and locks; proof observation cannot release them.
+The existing 32-plan, 4096-claim/block, writer journal and 16 MiB state limits stay
+unchanged. The shared request/claim occupancy proof bounds the conservative
+32-authority lifetime encoding at 16,615,704 bytes; four-member P9 uses a smaller
+envelope. The additional record does not get an independent maximum occupancy.
+
+Canonical pages contain both pool changes and the immutable result in one staged
+writer transition. Exact retry/replay cannot debit or credit twice. Encrypted
+archives retain pending/consumed ancestors, source remainder and both successors,
+private locks/candidates and their own canonical public dependencies. Reopened
+imports stay guarded. Missing or altered imported history cannot be satisfied
+by the live fixture's files. All supplied block, clock, header and evidence inputs
+in these tests are COMPONENT DATA, not native finality or PNDR qualification.

@@ -17,7 +17,7 @@ impl State {
     ) -> Result<Vec<Metadata>> {
         if !input.class.is_shares()
             || !self.pools.contains_key(&input.pool)
-            || input.role != Role::Delegation
+            || (input.role == Role::SelfBond && !self.config.operator_share_exits())
             || units == Units::ZERO
             || units > input.units
             || request == [0; 32]
@@ -34,35 +34,21 @@ impl State {
         pending.class = Class::Reserved;
         pending.reservation = request;
         pending.encode()?;
-        // Current reservation, not stale proof state, limits all competing requests.
-        let reserved = self
+        // Pending exits reserve their actual role without changing the effective
+        // financial book. A self-bond shortfall removes eligibility, not ownership.
+        let mut accounts = self.pools.clone();
+        for r in self
             .requests
             .values()
-            .filter(|r| r.result.is_none() && r.pending.pool == input.pool)
-            .try_fold(Units::ZERO, |sum, r| sum.checked_add(r.pending.units))?;
-        let p = self.account(input.pool)?;
-        if reserved.checked_add(units)? > p.delegation {
-            return Err(Reject::Bounds);
-        }
-        let (projected, _) = p.pool.exit(reserved.checked_add(units)?)?;
-        // Preserve an eligible operator's exact self-bond guarantee, while a
-        // preexisting inactive candidate's delegation is still allowed to exit.
-        match registry::select(input.pool, p.consensus, p.pool, p.operator, p.minimum) {
-            Ok(_) => {
-                registry::select(input.pool, p.consensus, projected, p.operator, p.minimum)?;
-            }
-            Err(Reject::Authorization) => {}
-            Err(e) => return Err(e),
-        }
-        let mut accounts = self.pools.clone();
-        for r in self.requests.values().filter(|r| r.result.is_none()) {
+            .filter(|r| self.economically_pending(r) && r.pending.units != Units::ZERO)
+        {
             let p = accounts.get_mut(&r.pending.pool).ok_or(Reject::State)?;
             p.pool = p.pool.exit(r.pending.units)?.0;
-            p.delegation = p.delegation.checked_sub(r.pending.units)?;
+            p.debit_role(r.pending.role, r.pending.units)?;
         }
         let p = accounts.get_mut(&input.pool).ok_or(Reject::State)?;
         p.pool = p.pool.exit(units)?.0;
-        p.delegation = p.delegation.checked_sub(units)?;
+        p.debit_role(input.role, units)?;
         registry::select_all(
             &accounts,
             &self.current.iter().map(|p| p.pool).collect(),
@@ -70,29 +56,133 @@ impl State {
         )?;
         Ok(outputs)
     }
-    fn check_cohort(&self, m: &Metadata) -> Result<()> {
-        if !self.pools.contains_key(&m.pool)
-            || m.exposures.len() != 1
-            || m.exposures[0].history != self.account(m.pool)?.cohort
-            || m.exposures[0].accounted != Units::ZERO
-            || m.exposures[0].paid != Units::ZERO
-            || m.exposures[0].debt != Units::ZERO
-            || ((m.class.is_shares() || m.class == Class::Reserved)
-                && m.exposures[0].basis != m.units)
+    /// Entire accepted captured asset claim; this never quotes or exits shares.
+    pub fn requested_reserve_metadata(&self, input: &Metadata, request: Id) -> Result<Metadata> {
+        if !self.config.reserve_withdrawal()
+            || input.class != Class::BondedReserve
+            || request == [0; 32]
+        {
+            return Err(Reject::Authorization);
+        }
+        self.check_cohort(input)?;
+        let result = self.reserve_result_by_identity(input.exposures[0].history)?;
+        if result.metadata()? != *input || result.realized_height.is_none() {
+            return Err(Reject::Context);
+        }
+        // Completion work is protected by the common post-transition horizon
+        // rank, including accepted carries and unrelated outstanding claims.
+        let mut pending = input.clone();
+        pending.class = Class::ReserveReserved;
+        pending.reservation = request;
+        pending.encode()?;
+        Ok(pending)
+    }
+    /// Audit accepted request ownership without consulting current clearance.
+    pub fn historical_reserve_request(&self, request: Id) -> Result<(Id, u64, Metadata)> {
+        self.validate_durable()?;
+        let r = self.requests.get(&request).ok_or(Reject::Context)?;
+        let scheduler::RequestMode::Reserve { result } = r.mode else {
+            return Err(Reject::Context);
+        };
+        Ok((
+            r.statement,
+            r.requested_height,
+            self.reserve_result_by_identity(result)?.metadata()?,
+        ))
+    }
+    pub(super) fn check_cohort(&self, m: &Metadata) -> Result<()> {
+        let p = self.account(m.pool)?;
+        if m.move_lineage != [0; 32] {
+            return self.check_move_cohort(m);
+        }
+        if m.exposures.len() != 1 {
+            return Err(Reject::Context);
+        }
+        let e = &m.exposures[0];
+        if e.accounted != Units::ZERO
+            || e.paid != Units::ZERO
+            || e.debt != Units::ZERO
+            || ((m.class.is_shares()
+                || matches!(
+                    m.class,
+                    Class::Reserved | Class::TargetReserved | Class::MoveReserved
+                ))
+                && e.basis != m.units)
+        {
+            return Err(Reject::Context);
+        }
+        // A captured Reserve has its own typed accepted history. It cannot be
+        // relabelled as a SHARE cohort or a legacy commission Reserve credit.
+        if let Ok(result) = self.reserve_result_by_identity(e.history) {
+            if !self.config.reserve_withdrawal()
+                || m.role != Role::SelfBond
+                || !matches!(
+                    m.class,
+                    Class::BondedReserve | Class::ReserveReserved | Class::Exit | Class::Resolved
+                )
+                || result.pool != m.pool
+                || result.amount != m.units
+                || e.basis != result.amount
+                || result.realized_height.is_none()
+                || !self.consumed.contains(&result.identity)
+                || !self.consumed.contains(&result.source)
+                || m.target_lineage != [0; 32]
+                || (matches!(m.class, Class::BondedReserve | Class::ReserveReserved)
+                    && m.effective_height != result.origin_height)
+            {
+                return Err(Reject::Context);
+            }
+            return Ok(());
+        }
+        if matches!(m.class, Class::BondedReserve | Class::ReserveReserved) {
+            return Err(Reject::Context);
+        }
+        if e.history == p.cohort {
+            return Ok(());
+        }
+        // Only an accepted SHARE prefix can introduce another history. Proof
+        // membership and the predecessor relation retain its exact private chain;
+        // its finite original basis cannot be inflated or relabelled Delegation.
+        let c = p
+            .commission
+            .credits
+            .get(&e.history)
+            .ok_or(Reject::Context)?;
+        if !self.config.operator_share_exits()
+            || m.role != Role::SelfBond
+            || c.kind != CommissionKind::Shares
+            || c.identity != e.history
+            || c.metadata.pool != m.pool
+            || c.metadata.role != Role::SelfBond
+            || c.metadata.exposures
+                != vec![cec_nam::dpos::Exposure::new(c.identity, c.metadata.units)]
+            || !self.consumed.contains(&c.identity)
+            || e.basis > c.metadata.units
+            || ((m.class.is_shares()
+                || matches!(
+                    m.class,
+                    Class::Reserved | Class::TargetReserved | Class::MoveReserved
+                ))
+                && m.effective_height != c.metadata.effective_height)
         {
             return Err(Reject::Context);
         }
         Ok(())
     }
     pub fn realized_metadata(&self, input: &Metadata) -> Result<Metadata> {
-        if input.class != Class::Reserved {
+        if !matches!(input.class, Class::Reserved | Class::ReserveReserved) {
             return Err(Reject::Authorization);
         }
         let r = self
             .requests
             .get(&input.reservation)
             .ok_or(Reject::Authorization)?;
-        if r.realized || &r.pending != input {
+        if !matches!(
+            r.mode,
+            scheduler::RequestMode::Fixed | scheduler::RequestMode::Reserve { .. }
+        ) || r.realized
+            || &r.pending != input
+        {
             return Err(Reject::Conflict);
         }
         r.result
@@ -101,18 +191,39 @@ impl State {
             .ok_or(Reject::Authorization)
     }
     pub fn redeemed_metadata(&self, input: &Metadata) -> Result<(Metadata, u64)> {
-        if !self.pools.contains_key(&input.pool)
-            || input.class != Class::Resolved
-            || input.role != Role::Delegation
-            || u128::from(self.seconds) < input.maturity_seconds
-            || self.evidence_status() != EvidenceStatus::Complete
-        {
+        let exit = Self::redemption_exit(input)?;
+        // Resolved is not a readiness waiver. Recheck the immutable realized
+        // result, original maturity/deadline, current cohort and zero liability
+        // under current evidence before accepting any payout. The checked claim
+        // additionally proves membership of the accepted Settle output.
+        if self.closure_metadata(&exit)? != *input {
+            return Err(Reject::Context);
+        }
+        Self::redemption_output(input)
+    }
+    /// Audit an already included redemption at its retained canonical block.
+    /// The caller must independently establish accepted Settle/Redeem lineage,
+    /// proof, native output and inclusion; this grants no current payout permit.
+    pub fn historical_redeemed_metadata(
+        &self,
+        input: &Metadata,
+        height: u64,
+    ) -> Result<(Metadata, u64)> {
+        let exit = Self::redemption_exit(input)?;
+        if self.historical_closure_metadata(&exit, height)? != *input {
+            return Err(Reject::Context);
+        }
+        Self::redemption_output(input)
+    }
+    fn redemption_exit(input: &Metadata) -> Result<Metadata> {
+        if input.class != Class::Resolved {
             return Err(Reject::Authorization);
         }
-        self.check_cohort(input)?;
-        if input.exposures.iter().any(|e| e.debt != Units::ZERO) {
-            return Err(Reject::Authorization);
-        }
+        let mut exit = input.clone();
+        exit.class = Class::Exit;
+        Ok(exit)
+    }
+    fn redemption_output(input: &Metadata) -> Result<(Metadata, u64)> {
         let (atoms, carry) = input.units.atoms_and_carry();
         Ok((
             Metadata {
@@ -123,6 +234,8 @@ impl State {
                 effective_height: input.effective_height,
                 maturity_seconds: 0,
                 reservation: [0; 32],
+                target_lineage: [0; 32],
+                move_lineage: [0; 32],
                 exposures: vec![],
             },
             atoms,
@@ -150,15 +263,43 @@ impl State {
     }
     fn check_at(&self, s: &Statement, checkpoint: Id) -> Result<()> {
         if self.config.reward_only()
+            || (self.config.native_commission_shares()
+                && (s.action != Action::Adopt || s.commission_selection.is_none()))
+            || (self.config.native_reserve_capture()
+                && !matches!(s.action, Action::CaptureReserve | Action::RealizeReserve))
             || (self.config.native_financial()
+                && !self.config.native_commission_shares()
+                && !self.config.native_reserve_capture()
                 && !matches!(s.action, Action::Adopt | Action::RequestExit))
         {
             return Err(Reject::Authorization);
         }
         s.encode()?;
+        if matches!(s.action, Action::RequestMove | Action::RealizeMove)
+            && !self.config.reserve_withdrawal()
+        {
+            return Err(Reject::Authorization);
+        }
+        if s.action == Action::RequestReserve && !self.config.reserve_withdrawal() {
+            return Err(Reject::Authorization);
+        }
+        if matches!(s.action, Action::RequestTarget | Action::RealizeTarget)
+            && !self.config.target_withdrawal()
+        {
+            return Err(Reject::Authorization);
+        }
+        if (matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
+            || s.reserve_selection.is_some())
+            && !self.config.reserve_capture()
+        {
+            return Err(Reject::Authorization);
+        }
         // P5 adopts only authenticated original genesis entitlements. The normal
         // commission-credit fallback is outside its prospective action permit.
-        if self.config.native_financial() && s.action == Action::Adopt {
+        if self.config.native_financial()
+            && !self.config.native_commission_shares()
+            && s.action == Action::Adopt
+        {
             self.entitlement(s.entitlement)?;
         }
         if s.nam_context != self.genesis.context().identity()
@@ -176,6 +317,16 @@ impl State {
         if s.checkpoint != checkpoint {
             return Err(Reject::Context);
         }
+        if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
+            self.check_reserve_statement(s)?;
+            self.check_completion_statement(s)?;
+            let mut commitments = self.commitments.clone();
+            commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
+            if !commitments.is_empty() {
+                cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
+            }
+            return Ok(());
+        }
         let outputs = s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
         if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.consumed.contains(&s.entitlement) {
@@ -184,12 +335,14 @@ impl State {
             let (owner, metadata) = if s.action == Action::Adopt
                 && let Ok(e) = self.entitlement(s.entitlement)
             {
+                if s.commission_selection.is_some() {
+                    return Err(Reject::Authorization);
+                }
                 (e.owner, self.initial_metadata(s.entitlement)?)
             } else {
                 (
                     self.financial_owner(outputs[0].pool)?,
-                    self.pending_credit(outputs[0].pool, s.entitlement)?
-                        .metadata,
+                    self.statement_credit(s)?.metadata,
                 )
             };
             if owner != s.genesis_owner || outputs != vec![metadata] {
@@ -219,6 +372,44 @@ impl State {
                     }
                     (self.requested_metadata(input, pending.units, id)?, 0)
                 }
+                Action::RequestMove => {
+                    let id = s.nullifiers[0].bytes();
+                    if self.requests.contains_key(&id) {
+                        return Err(Reject::Conflict);
+                    }
+                    (
+                        self.requested_move_metadata(
+                            input,
+                            outputs.last().ok_or(Reject::Encoding)?.units,
+                            s.move_destination.ok_or(Reject::Encoding)?,
+                            id,
+                        )?,
+                        0,
+                    )
+                }
+                Action::RealizeMove => (self.realized_move_metadata(input)?, 0),
+                Action::RequestReserve => {
+                    let id = s.nullifiers[0].bytes();
+                    if self.requests.contains_key(&id) {
+                        return Err(Reject::Conflict);
+                    }
+                    (vec![self.requested_reserve_metadata(input, id)?], 0)
+                }
+                Action::RequestTarget => {
+                    let id = s.nullifiers[0].bytes();
+                    if self.requests.contains_key(&id) {
+                        return Err(Reject::Conflict);
+                    }
+                    (
+                        self.requested_target_metadata(
+                            input,
+                            s.target_atoms.ok_or(Reject::Encoding)?,
+                            id,
+                        )?,
+                        0,
+                    )
+                }
+                Action::RealizeTarget => (self.realized_target_metadata(input)?, 0),
                 Action::RealizeExit => (vec![self.realized_metadata(input)?], 0),
                 Action::Settle => (vec![self.closure_metadata(input)?], 0),
                 Action::Redeem => {
@@ -229,7 +420,7 @@ impl State {
                     let (m, p) = self.merged_metadata(input, &s.inputs[1])?;
                     (vec![m], p)
                 }
-                // No selected history, immediate operator exit, new cohort or arbitrary settlement.
+                // No arbitrary source, new cohort, immediate exit or unsupported settlement.
                 _ => return Err(Reject::Authorization),
             };
             if outputs != expected || s.payout_atoms != payout {
@@ -245,7 +436,7 @@ impl State {
             if self.entitlement(s.entitlement).is_ok() {
                 8
             } else {
-                self.commission_claim_budget(s.outputs[0].1.pool, s.entitlement)?
+                self.commission_claim_budget(&self.statement_credit(s)?)
             }
         } else {
             s.inputs.iter().map(Metadata::reserved_slots).sum()
@@ -256,12 +447,22 @@ impl State {
             .checked_sub(freed)
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
-        if self.commitments.len() + s.outputs.len() + reserved as usize > MAX_CLAIMS {
+        if self.commitments.len()
+            + s.outputs.len()
+            + reserved as usize
+            + self.reserve_record_slots()
+            > MAX_CLAIMS
+            || self.consumed.len()
+                + usize::from(matches!(s.action, Action::Adopt | Action::AdoptCommission))
+                + reserved as usize
+                > MAX_CLAIMS
+        {
             return Err(Reject::Bounds);
         }
         let mut commitments = self.commitments.clone();
         commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
         cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
+        self.check_completion_statement(s)?;
         Ok(())
     }
     /// Opaque proof verification is mandatory before this transactional state update.
@@ -270,7 +471,18 @@ impl State {
         if checked.statement().action == Action::AdoptCommission {
             return Err(Reject::Authorization);
         }
-        self.apply_checked_at(checked, self.checkpoint())
+        self.apply_checked_at_position(checked, self.checkpoint(), None)
+    }
+    /// Actual canonical operation position, supplied by the common evaluator.
+    pub fn apply_checked_at_operation(
+        &mut self,
+        checked: &CheckedClaim,
+        operation_index: u32,
+    ) -> Result<ClaimEffects> {
+        if checked.statement().action == Action::AdoptCommission {
+            return Err(Reject::Authorization);
+        }
+        self.apply_checked_at_position(checked, self.checkpoint(), Some(operation_index))
     }
     /// Deferred association, after exact finalized funding, in the same common transition.
     pub(crate) fn apply_commission_after_reward(
@@ -284,35 +496,61 @@ impl State {
         self.apply_checked_at(checked, checkpoint)
     }
     fn apply_checked_at(&mut self, checked: &CheckedClaim, checkpoint: Id) -> Result<ClaimEffects> {
+        self.apply_checked_at_position(checked, checkpoint, None)
+    }
+    fn apply_checked_at_position(
+        &mut self,
+        checked: &CheckedClaim,
+        checkpoint: Id,
+        operation_index: Option<u32>,
+    ) -> Result<ClaimEffects> {
         let s = checked.statement();
+        if matches!(
+            s.action,
+            Action::RequestTarget | Action::RequestReserve | Action::RequestMove
+        ) && (self.in_progress.is_none() || operation_index.is_none())
+        {
+            return Err(Reject::Context);
+        }
+        if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
+            && self.in_progress.is_none()
+        {
+            return Err(Reject::Context);
+        }
         if checked.profile() != Artifacts::profile() {
             return Err(Reject::Context);
         }
         self.check_at(s, checkpoint)?;
         let mut next = self.clone();
-        let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
-            if self.entitlement(s.entitlement).is_ok() {
-                8
-            } else {
-                self.commission_claim_budget(s.outputs[0].1.pool, s.entitlement)?
-            }
+        let (freed, added) = if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve)
+        {
+            self.reserve_freed_added(s)?
         } else {
-            s.inputs.iter().map(Metadata::reserved_slots).sum()
+            let freed = if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+                if self.entitlement(s.entitlement).is_ok() {
+                    8
+                } else {
+                    self.commission_claim_budget(&self.statement_credit(s)?)
+                }
+            } else {
+                s.inputs.iter().map(Metadata::reserved_slots).sum()
+            };
+            (
+                freed,
+                s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum(),
+            )
         };
-        let added: u32 = s.outputs.iter().map(|(_, m)| m.reserved_slots()).sum();
         next.reserved_slots = next
             .reserved_slots
             .checked_sub(freed)
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
         next.commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
-        if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
+        if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
+            next.apply_reserve_statement(s)?;
+        } else if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_err() {
-                next.materialize_credit(
-                    s.outputs[0].1.pool,
-                    s.entitlement,
-                    s.action == Action::AdoptCommission,
-                )?;
+                next.materialize_credit(self.statement_credit(s)?)?;
             }
             next.consumed.insert(s.entitlement);
         } else {
@@ -322,6 +560,7 @@ impl State {
             next.requests.insert(
                 s.nullifiers[0].bytes(),
                 scheduler::Request {
+                    mode: scheduler::RequestMode::Fixed,
                     statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
                     pending: s.outputs.last().ok_or(Reject::Encoding)?.1.clone(),
                     requested_height: self.height,
@@ -332,7 +571,80 @@ impl State {
                 },
             );
         }
-        if s.action == Action::RealizeExit {
+        if s.action == Action::RequestMove {
+            next.requests.insert(
+                s.nullifiers[0].bytes(),
+                scheduler::Request {
+                    mode: scheduler::RequestMode::Move(redelegation::MoveRecord {
+                        destination: s.move_destination.ok_or(Reject::Encoding)?,
+                        projection: None,
+                        result: None,
+                    }),
+                    statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                    pending: s.outputs.last().ok_or(Reject::Encoding)?.1.clone(),
+                    requested_height: self.height,
+                    requested_seconds: self.seconds,
+                    effective_height: None,
+                    result: None,
+                    realized: false,
+                },
+            );
+        }
+        if s.action == Action::RequestReserve {
+            let id = s.nullifiers[0].bytes();
+            next.requests.insert(
+                id,
+                scheduler::Request {
+                    mode: scheduler::RequestMode::Reserve {
+                        result: s.inputs[0].exposures[0].history,
+                    },
+                    statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                    pending: s.outputs[0].1.clone(),
+                    requested_height: self.height,
+                    requested_seconds: self.seconds,
+                    effective_height: None,
+                    result: None,
+                    realized: false,
+                },
+            );
+            // Actual finalized operation position, before rewards. Proposals
+            // retain only the opaque lock and cannot fabricate result time.
+            if next.blocks.contains_key(&next.height) {
+                next.settle_request(id)?;
+                next.in_progress
+                    .as_mut()
+                    .ok_or(Reject::Context)?
+                    .exits
+                    .push(id);
+            }
+        }
+        if s.action == Action::RequestTarget {
+            let id = s.nullifiers[0].bytes();
+            let selected = self.select_target(
+                &s.inputs[0],
+                s.target_atoms.ok_or(Reject::Encoding)?,
+                id,
+                operation_index.ok_or(Reject::Context)?,
+            )?;
+            let pending = selected.pending()?;
+            next.requests.insert(
+                id,
+                scheduler::Request {
+                    mode: scheduler::RequestMode::Target(selected),
+                    statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                    pending,
+                    requested_height: self.height,
+                    requested_seconds: self.seconds,
+                    effective_height: None,
+                    result: None,
+                    realized: false,
+                },
+            );
+        }
+        if matches!(
+            s.action,
+            Action::RealizeExit | Action::RealizeTarget | Action::RealizeMove
+        ) {
             next.requests
                 .get_mut(&s.inputs[0].reservation)
                 .ok_or(Reject::State)?
@@ -346,6 +658,9 @@ impl State {
                 .paid_native
                 .checked_add(u128::from(paid.get()))
                 .ok_or(Reject::Bounds)?;
+        }
+        if !matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
+            next.apply_completion_transition(self, s, false)?;
         }
         next.validate()?;
         let effects = ClaimEffects {

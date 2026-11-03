@@ -520,7 +520,19 @@ impl Node {
         let p3 = descriptor.dpos_reward_only();
         let p5 = descriptor.dpos_native_financial();
         let p6 = descriptor.dpos_owner_transfer();
-        let expected_profile = if p6 {
+        let p11 = descriptor.dpos_share_recovery();
+        let p7 = descriptor.dpos_commission_share() && !p11;
+        let p10 = descriptor.dpos_reserve_recovery();
+        let p9 = descriptor.dpos_reserve_capture() && !p10;
+        let expected_profile = if p11 {
+            cec_core::pndr_s28_capacity::DposP11Local::identity()
+        } else if p10 {
+            cec_core::pndr_s28_capacity::DposP10Local::identity()
+        } else if p9 {
+            cec_core::pndr_s28_capacity::DposP9Local::identity()
+        } else if p7 {
+            cec_core::pndr_s28_capacity::DposP7Local::identity()
+        } else if p6 {
             cec_core::pndr_s28_capacity::DposP6Local::identity()
         } else if p5 {
             cec_core::pndr_s28_capacity::DposP5Local::identity()
@@ -558,7 +570,18 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        native_validators_members_source(permit.manifest(), &self.engine, &keys, p3, p5, p6)?;
+        native_validators_members_source(
+            permit.manifest(),
+            &self.engine,
+            &keys,
+            p3,
+            p5,
+            p6,
+            p7,
+            p9,
+            p10,
+            p11,
+        )?;
         if self.engine.expected_chain_id != original.chain_id() {
             return Err(Code::WrongNetwork);
         }
@@ -605,6 +628,10 @@ impl Node {
         match request {
             Request::DposP5Control { action } => dpos_p5::control(self.clone(), action, authorization.as_deref()).await,
             Request::DposP6Control { action } => dpos_p5::control_p6(self.clone(), action, authorization.as_deref()).await,
+            Request::DposP7Control { action } => dpos_p5::control_p7(self.clone(), action, authorization.as_deref()).await,
+            Request::DposP9Control { action } => dpos_p5::control_p9(self.clone(), action, authorization.as_deref()).await,
+            Request::DposP11Control { action } => dpos_p5::control_p11(self.clone(), action, authorization.as_deref()).await,
+            Request::DposP10Control { action } => dpos_p5::control_p10(self.clone(), action, authorization.as_deref()).await,
             Request::GetSwapCapabilities => Ok(swap::capabilities(self)),
             Request::SubmitSwapSeal { lock_b64 } => swap::seal(self.clone(), lock_b64).await,
             Request::FundSwap { seal_id_hex } => swap::fund(self.clone(), cec_api::id(&seal_id_hex)?).await,
@@ -779,7 +806,18 @@ fn native_validators_height(height: u64, committed_native_height: u64) -> Result
 
 #[cfg(feature = "pndr-local-network-candidate")]
 fn native_validators_source(manifest: &Value, engine: &engine::Engine, key: &Id) -> Result<()> {
-    native_validators_members_source(manifest, engine, &[*key], false, false, false)
+    native_validators_members_source(
+        manifest,
+        engine,
+        &[*key],
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -790,8 +828,20 @@ fn native_validators_members_source(
     p3: bool,
     p5: bool,
     p6: bool,
+    p7: bool,
+    p9: bool,
+    p10: bool,
+    p11: bool,
 ) -> Result<()> {
-    let schema = if p6 {
+    let schema = if p11 {
+        "cec-dpos-s05-p11-local-network-authorization-v1"
+    } else if p10 {
+        "cec-dpos-s05-p10-local-network-authorization-v1"
+    } else if p9 {
+        "cec-dpos-s05-p9-local-network-authorization-v1"
+    } else if p7 {
+        "cec-dpos-s05-p7-local-network-authorization-v1"
+    } else if p6 {
         "cec-dpos-s05-p6-local-network-authorization-v1"
     } else if p5 {
         "cec-dpos-s05-p5-local-network-authorization-v1"
@@ -800,7 +850,14 @@ fn native_validators_members_source(
     } else {
         "cec-dpos-i5-local-network-authorization-v1"
     };
-    if manifest["schema_version"] != schema || keys.len() != if p3 || p5 || p6 { 4 } else { 1 } {
+    if manifest["schema_version"] != schema
+        || keys.len()
+            != if p3 || p5 || p6 || p7 || p9 || p10 || p11 {
+                4
+            } else {
+                1
+            }
+    {
         return Err(Code::WrongProfile);
     }
     let nodes = manifest["nodes"]
@@ -1006,29 +1063,39 @@ fn dpos_p3_native_validators_source_binds_all_members() {
     let valid =
         json!({"schema_version":"cec-dpos-s05-p3-local-network-authorization-v1", "nodes":nodes});
     assert_eq!(
-        native_validators_members_source(&valid, &engine, &keys, true, false, false),
+        native_validators_members_source(
+            &valid, &engine, &keys, true, false, false, false, false, false, false
+        ),
         Ok(())
     );
     assert_eq!(
-        native_validators_members_source(&valid, &engine, &keys, false, false, false),
+        native_validators_members_source(
+            &valid, &engine, &keys, false, false, false, false, false, false, false
+        ),
         Err(Code::WrongProfile)
     );
     let mut wrong = valid.clone();
     wrong["nodes"][3]["comet_public_key_hex"] = json!(hex::encode([9; 32]));
     assert_eq!(
-        native_validators_members_source(&wrong, &engine, &keys, true, false, false),
+        native_validators_members_source(
+            &wrong, &engine, &keys, true, false, false, false, false, false, false
+        ),
         Err(Code::WrongNetwork)
     );
     wrong = valid.clone();
     wrong["nodes"][3] = wrong["nodes"][2].clone();
     assert_eq!(
-        native_validators_members_source(&wrong, &engine, &keys, true, false, false),
+        native_validators_members_source(
+            &wrong, &engine, &keys, true, false, false, false, false, false, false
+        ),
         Err(Code::WrongNetwork)
     );
     wrong = valid.clone();
     wrong["schema_version"] = json!("cec-dpos-i5-local-network-authorization-v1");
     assert_eq!(
-        native_validators_members_source(&wrong, &engine, &keys, true, false, false),
+        native_validators_members_source(
+            &wrong, &engine, &keys, true, false, false, false, false, false, false
+        ),
         Err(Code::WrongProfile)
     );
 }
@@ -1057,22 +1124,194 @@ fn p6_native_history_route_refuses_p5_and_incomplete_members() {
     let mut permit =
         json!({"schema_version":"cec-dpos-s05-p6-local-network-authorization-v1","nodes":nodes});
     assert_eq!(
-        native_validators_members_source(&permit, &engine, &keys, false, true, true),
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, true, false, false, false, false
+        ),
         Ok(())
     );
     assert_eq!(
-        native_validators_members_source(&permit, &engine, &keys, false, true, false),
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, false, false, false
+        ),
         Err(Code::WrongProfile)
     );
     permit["schema_version"] = json!("cec-dpos-s05-p5-local-network-authorization-v1");
     assert_eq!(
-        native_validators_members_source(&permit, &engine, &keys, false, true, true),
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, true, false, false, false, false
+        ),
         Err(Code::WrongProfile)
     );
     permit["schema_version"] = json!("cec-dpos-s05-p6-local-network-authorization-v1");
     permit["nodes"][3] = permit["nodes"][2].clone();
     assert_eq!(
-        native_validators_members_source(&permit, &engine, &keys, false, true, true),
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, true, false, false, false, false
+        ),
+        Err(Code::WrongNetwork)
+    );
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn p7_native_history_route_refuses_prior_profiles_and_incomplete_members() {
+    let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let engine = engine::Engine {
+        address: "127.0.0.1:26657".parse().unwrap(),
+        max_response: cec_api::MAX_NATIVE_VALIDATORS,
+        expected_chain_id: "p7-chain".into(),
+        expected_node_id: "node-0".into(),
+    };
+    let nodes = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            json!({
+                "engine_node_id":format!("node-{i}"),
+                "engine_rpc":format!("127.0.0.1:{}",26657+i),
+                "comet_public_key_hex":hex::encode(key),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut permit =
+        json!({"schema_version":"cec-dpos-s05-p7-local-network-authorization-v1","nodes":nodes});
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, true, false, false, false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, false, false, false
+        ),
+        Err(Code::WrongProfile)
+    );
+    permit["schema_version"] = json!("cec-dpos-s05-p5-local-network-authorization-v1");
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, true, false, false, false
+        ),
+        Err(Code::WrongProfile)
+    );
+    permit["schema_version"] = json!("cec-dpos-s05-p7-local-network-authorization-v1");
+    permit["nodes"][3] = permit["nodes"][2].clone();
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, true, false, false, false
+        ),
+        Err(Code::WrongNetwork)
+    );
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn p10_p11_native_history_routes_refuse_prior_profiles_and_incomplete_members() {
+    check_recovery_native_history_route(false);
+    check_recovery_native_history_route(true);
+}
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+fn check_recovery_native_history_route(p11: bool) {
+    let schema = if p11 {
+        "cec-dpos-s05-p11-local-network-authorization-v1"
+    } else {
+        "cec-dpos-s05-p10-local-network-authorization-v1"
+    };
+    let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let engine = engine::Engine {
+        address: "127.0.0.1:26657".parse().unwrap(),
+        max_response: cec_api::MAX_NATIVE_VALIDATORS,
+        expected_chain_id: "p10-chain".into(),
+        expected_node_id: "node-0".into(),
+    };
+    let nodes = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            json!({
+                "engine_node_id":format!("node-{i}"),
+                "engine_rpc":format!("127.0.0.1:{}",26657+i),
+                "comet_public_key_hex":hex::encode(key),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut permit = json!({"schema_version":schema,"nodes":nodes});
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, false, !p11, p11
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, false, false, false
+        ),
+        Err(Code::WrongProfile)
+    );
+    permit["schema_version"] = json!("cec-dpos-s05-p5-local-network-authorization-v1");
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, false, !p11, p11
+        ),
+        Err(Code::WrongProfile)
+    );
+    permit["schema_version"] = json!(schema);
+    permit["nodes"][3] = permit["nodes"][2].clone();
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, false, !p11, p11
+        ),
+        Err(Code::WrongNetwork)
+    );
+}
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn p9_native_history_route_refuses_prior_profiles_and_incomplete_members() {
+    let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let engine = engine::Engine {
+        address: "127.0.0.1:26657".parse().unwrap(),
+        max_response: cec_api::MAX_NATIVE_VALIDATORS,
+        expected_chain_id: "p9-chain".into(),
+        expected_node_id: "node-0".into(),
+    };
+    let nodes = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            json!({
+                "engine_node_id":format!("node-{i}"),
+                "engine_rpc":format!("127.0.0.1:{}",26657+i),
+                "comet_public_key_hex":hex::encode(key),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut permit =
+        json!({"schema_version":"cec-dpos-s05-p9-local-network-authorization-v1","nodes":nodes});
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, true, false, false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, false, false, false
+        ),
+        Err(Code::WrongProfile)
+    );
+    permit["schema_version"] = json!("cec-dpos-s05-p5-local-network-authorization-v1");
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, true, false, false
+        ),
+        Err(Code::WrongProfile)
+    );
+    permit["schema_version"] = json!("cec-dpos-s05-p9-local-network-authorization-v1");
+    permit["nodes"][3] = permit["nodes"][2].clone();
+    assert_eq!(
+        native_validators_members_source(
+            &permit, &engine, &keys, false, true, false, false, true, false, false
+        ),
         Err(Code::WrongNetwork)
     );
 }

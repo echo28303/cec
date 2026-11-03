@@ -845,7 +845,10 @@ fn semantic_check(
     let history_bytes = file(checked, KitFileRole::HistoryTrust)?;
     let history_schema: serde_json::Value =
         serde_json::from_slice(history_bytes).map_err(|_| WalletError::Artifact)?;
-    if history_schema["schema"] == crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA {
+    if history_schema["schema"] == crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA
+        || history_schema["schema"] == crate::pndr_owner_restore::P10_HISTORY_SOURCE_SCHEMA
+        || history_schema["schema"] == crate::pndr_owner_restore::P11_HISTORY_SOURCE_SCHEMA
+    {
         crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
     } else {
         // Retained v1 kit inspection is not authority for current I5 restore;

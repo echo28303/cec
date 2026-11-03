@@ -46,7 +46,22 @@ impl LocalState {
             || (self.financial_authority == self.authority
                 && self.handover.as_ref().is_none_or(|h| h.released.is_some()))
     }
-    pub(super) fn financial_request(&self, payment: &PaymentFacts) -> Result<()> {
+    pub(super) fn financial_request(
+        &self,
+        payment: &PaymentFacts,
+        prepaid_completion: bool,
+    ) -> Result<()> {
+        if prepaid_completion
+            && (!self.handover_enabled
+                || !((matches!(payment.authority, Some(AuthorityClaim::Entitlement { .. }))
+                    && payment.nullifiers.is_empty()
+                    && payment.output_count == 0)
+                    || (payment.authority.is_none()
+                        && (1..=2).contains(&payment.nullifiers.len())
+                        && payment.output_count <= 1)))
+        {
+            return Err(Error::InvalidState);
+        }
         if !self.financial_ready() {
             return Err(Error::RecoveryGuarded);
         }
@@ -55,7 +70,7 @@ impl LocalState {
             if !carried
                 && !self.handover_originated.contains(&payment.tx)
                 && (self.handover_originated.len() >= handover::MAX_LOCAL_PAYMENTS
-                    || self.handover_count >= handover::MAX_TRANSITIONS)
+                    || (!prepaid_completion && self.handover_count >= handover::MAX_TRANSITIONS))
             {
                 return Err(Error::CapacityExhausted);
             }
@@ -69,6 +84,34 @@ impl LocalState {
             if all.len() > handover::MAX_PAYMENTS {
                 return Err(Error::CapacityExhausted);
             }
+        }
+        Ok(())
+    }
+    /// Read-only admission guard for already funded future completion facts.
+    /// Call on the prospective local state after an optional operation. The
+    /// caller supplies its authenticated remaining-obligation count; this does
+    /// not invent mutable reservations or enlarge either H01 fact limit.
+    pub fn check_financial_completion_headroom(
+        &self,
+        local_remaining: usize,
+        global_remaining: usize,
+    ) -> Result<()> {
+        if !self.handover_enabled {
+            return Err(Error::InvalidState);
+        }
+        let local = self
+            .handover_originated
+            .len()
+            .checked_add(local_remaining)
+            .ok_or(Error::CapacityExhausted)?;
+        let carried = self
+            .handover_projection()?
+            .facts
+            .len()
+            .checked_add(global_remaining)
+            .ok_or(Error::CapacityExhausted)?;
+        if local > handover::MAX_LOCAL_PAYMENTS || carried > handover::MAX_PAYMENTS {
+            return Err(Error::CapacityExhausted);
         }
         Ok(())
     }
@@ -431,5 +474,309 @@ impl LocalState {
                     && !self.checkpoint_tx.contains(&tx)
                     && !self.invalidated(p)
             })
+    }
+}
+
+#[cfg(test)]
+mod completion_capacity_tests {
+    use super::*;
+    use crate::certificate::{Certificate, Roster, Vote};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn fixture() -> (LocalState, Context, Vec<SigningKey>, Roster) {
+        let keys = (31..35)
+            .map(|n| SigningKey::from_bytes(&[n; 32]))
+            .collect::<Vec<_>>();
+        let roster = Roster::from_weighted_keys(
+            &keys
+                .iter()
+                .zip([70, 10, 10, 10])
+                .map(|(key, power)| (key.verifying_key().to_bytes(), power))
+                .collect::<Vec<_>>(),
+            1,
+            [9; 32],
+        )
+        .unwrap();
+        let context = Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        state.enable_handover().unwrap();
+        (state, context, keys, roster)
+    }
+    fn facts(index: u16) -> PaymentFacts {
+        let mut tx = [0; 32];
+        tx[0] = 11;
+        tx[1..3].copy_from_slice(&index.to_le_bytes());
+        let mut identity = tx;
+        identity[0] = 12;
+        PaymentFacts {
+            tx,
+            nullifiers: vec![],
+            output_count: 0,
+            authority: Some(AuthorityClaim::Entitlement { identity }),
+        }
+    }
+    fn reserve_certificate(
+        context: Context,
+        keys: &[SigningKey],
+        roster: &Roster,
+        payment: &PaymentFacts,
+    ) -> VerifiedCertificate {
+        let vote = Vote {
+            phase: Phase::Reserve,
+            tx: payment.tx,
+            signer: 0,
+            signature: keys[0]
+                .sign(&roster.statement(&context, Phase::Reserve, payment.tx))
+                .to_bytes(),
+        };
+        Certificate::collect(&context, roster, Phase::Reserve, payment.tx, &[vote])
+            .unwrap()
+            .verify(&context, roster)
+            .unwrap()
+    }
+    #[test]
+    fn s06_p3_prepaid_claim_nullifier_keeps_certificate_exclusion_and_leaf_budget() {
+        let (mut state, context, keys, roster) = fixture();
+        state.handover_count = handover::MAX_TRANSITIONS;
+        let mut payment = facts(800);
+        payment.authority = None;
+        payment.nullifiers = vec![[80; 32]];
+        payment.output_count = 1;
+        let before = state.obligated_leaves;
+        assert_eq!(state.reserve(&payment), Err(Error::CapacityExhausted));
+        assert_eq!(state.reserve_completion(&payment), Ok(Outcome::NewIntent));
+        assert_eq!(state.obligated_leaves, before + 1);
+        assert_eq!(
+            state.reserve_completion(&payment),
+            Ok(Outcome::ExistingIntent)
+        );
+        assert_eq!(state.obligated_leaves, before + 1);
+        let rc = reserve_certificate(context, &keys, &roster, &payment);
+        assert!(state.has_reservation(&payment.tx));
+        let mut publish_only = fixture().0;
+        let leaf_before = publish_only.obligated_leaves();
+        publish_only.publish_completion(&payment, &rc).unwrap();
+        assert!(!publish_only.has_reservation(&payment.tx));
+        assert_eq!(publish_only.obligated_leaves(), leaf_before);
+        assert_eq!(
+            state.publish_completion(&payment, &rc),
+            Ok(Outcome::NewIntent)
+        );
+        let mut conflict = payment.clone();
+        conflict.tx = [81; 32];
+        assert_eq!(
+            state.reserve_completion(&conflict),
+            Err(Error::CertifiedConflict)
+        );
+        let mut bad = payment.clone();
+        bad.output_count = 2;
+        assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
+        bad = payment.clone();
+        bad.nullifiers.extend([[82; 32], [83; 32]]);
+        assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
+        let mut exhausted = fixture().0;
+        exhausted.budget = 0;
+        assert_eq!(
+            exhausted.reserve_completion(&payment),
+            Err(Error::CapacityExhausted)
+        );
+    }
+    #[test]
+    fn s06_p4_prepaid_merge_excludes_both_inputs_and_keeps_one_native_obligation() {
+        let (mut state, context, keys, roster) = fixture();
+        state.handover_count = handover::MAX_TRANSITIONS;
+        let mut merge = facts(810);
+        merge.authority = None;
+        merge.nullifiers = vec![[90; 32], [91; 32]];
+        merge.output_count = 1;
+        assert_eq!(state.reserve(&merge), Err(Error::CapacityExhausted));
+        assert_eq!(state.reserve_completion(&merge), Ok(Outcome::NewIntent));
+        assert_eq!(state.obligated_leaves(), 1);
+        assert_eq!(
+            state.reserve_completion(&merge),
+            Ok(Outcome::ExistingIntent)
+        );
+        assert_eq!(state.obligated_leaves(), 1);
+        for (index, input) in merge.nullifiers.iter().enumerate() {
+            let mut conflict = merge.clone();
+            conflict.tx = [100 + index as u8; 32];
+            conflict.nullifiers = vec![*input];
+            assert_eq!(
+                state.reserve_completion(&conflict),
+                Err(Error::ReservationConflict)
+            );
+        }
+        let rc = reserve_certificate(context, &keys, &roster, &merge);
+        state.publish_completion(&merge, &rc).unwrap();
+        for (index, input) in merge.nullifiers.iter().enumerate() {
+            let mut conflict = merge.clone();
+            conflict.tx = [110 + index as u8; 32];
+            conflict.nullifiers = vec![*input];
+            assert_eq!(
+                state.reserve_completion(&conflict),
+                Err(Error::CertifiedConflict)
+            );
+        }
+        let mut publish_only = fixture().0;
+        publish_only.publish_completion(&merge, &rc).unwrap();
+        assert!(!publish_only.has_reservation(&merge.tx));
+        assert_eq!(publish_only.obligated_leaves(), 0);
+        let mut insufficient = fixture().0;
+        insufficient.budget = 0;
+        assert_eq!(
+            insufficient.reserve_completion(&merge),
+            Err(Error::CapacityExhausted)
+        );
+    }
+    #[test]
+    fn prepaid_completion_after_eighth_transition_keeps_conflicts_readiness_and_local_cap() {
+        let (mut state, context, keys, roster) = fixture();
+        // Constructed transition-boundary counter. This is a protocol component,
+        // not eight newly executed store handovers or genuine ledger operations.
+        state.handover_count = handover::MAX_TRANSITIONS;
+        let payment = facts(1);
+        assert_eq!(state.reserve(&payment), Err(Error::CapacityExhausted));
+        assert_eq!(state.reserve_completion(&payment), Ok(Outcome::NewIntent));
+        assert_eq!(
+            state.reserve_completion(&payment),
+            Ok(Outcome::ExistingIntent)
+        );
+        assert!(state.signing_permitted(Phase::Reserve, payment.tx));
+        let rc = reserve_certificate(context, &keys, &roster, &payment);
+        assert_eq!(
+            state.publish_completion(&payment, &rc),
+            Ok(Outcome::NewIntent)
+        );
+        assert_eq!(
+            state.publish_completion(&payment, &rc),
+            Ok(Outcome::ExistingIntent)
+        );
+        assert!(state.signing_permitted(Phase::Publish, payment.tx));
+        let mut conflict = facts(2);
+        conflict.authority = payment.authority;
+        assert_eq!(
+            state.reserve_completion(&conflict),
+            Err(Error::CertifiedConflict)
+        );
+        let mut uncertified = fixture().0;
+        uncertified.handover_count = handover::MAX_TRANSITIONS;
+        uncertified.reserve_completion(&payment).unwrap();
+        assert_eq!(
+            uncertified.reserve_completion(&conflict),
+            Err(Error::ReservationConflict)
+        );
+        let mut changed = payment.clone();
+        changed.authority = facts(3).authority;
+        assert_eq!(state.reserve_completion(&changed), Err(Error::InvalidState));
+        assert!(state.check_financial_completion_headroom(63, 255).is_ok());
+        assert_eq!(
+            state.check_financial_completion_headroom(64, 255),
+            Err(Error::CapacityExhausted)
+        );
+        assert_eq!(
+            state.check_financial_completion_headroom(63, 256),
+            Err(Error::CapacityExhausted)
+        );
+        assert_eq!(
+            state.check_financial_completion_headroom(usize::MAX, 0),
+            Err(Error::CapacityExhausted)
+        );
+        let mut bad = payment.clone();
+        bad.output_count = 1;
+        assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
+        bad = payment.clone();
+        bad.nullifiers = vec![[7; 32]];
+        assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
+        bad = payment.clone();
+        bad.authority = Some(AuthorityClaim::Issuer {
+            asset: [8; 32],
+            nonce: 0,
+        });
+        assert_eq!(state.reserve_completion(&bad), Err(Error::InvalidState));
+        let mut guarded = state.clone();
+        let target = Roster::from_weighted_keys(
+            &keys
+                .iter()
+                .zip([10, 70, 10, 10])
+                .map(|(key, power)| (key.verifying_key().to_bytes(), power))
+                .collect::<Vec<_>>(),
+            2,
+            [10; 32],
+        )
+        .unwrap();
+        guarded.transition_authority(&target).unwrap();
+        assert_eq!(
+            guarded.reserve_completion(&facts(4)),
+            Err(Error::RecoveryGuarded)
+        );
+        assert_eq!(
+            guarded.publish_completion(&payment, &rc),
+            Err(Error::RecoveryGuarded)
+        );
+        for i in 2..=handover::MAX_LOCAL_PAYMENTS as u16 {
+            state.reserve_completion(&facts(i)).unwrap();
+        }
+        assert_eq!(
+            state.handover_originated.len(),
+            handover::MAX_LOCAL_PAYMENTS
+        );
+        assert_eq!(
+            state.reserve_completion(&facts(65)),
+            Err(Error::CapacityExhausted)
+        );
+        assert_eq!(
+            state.reserve_completion(&payment),
+            Ok(Outcome::ExistingIntent)
+        );
+        assert_eq!(state.check_financial_completion_headroom(0, 0), Ok(()));
+        assert_eq!(
+            state.check_financial_completion_headroom(1, 0),
+            Err(Error::CapacityExhausted)
+        );
+        println!(
+            "P8_CORE_PREPAID_COMPLETION constructed_transition_count=8 optional_refused=true completion_reserve_publish=true unchanged_local_cap=64 genuine_certificate=true conflicts_and_readiness_preserved=true"
+        );
+    }
+    #[test]
+    fn prepaid_completion_preserves_global_carried_fact_cap() {
+        let (mut state, _, _, _) = fixture();
+        state.handover_count = handover::MAX_TRANSITIONS;
+        // Constructed authenticated-import projection boundary; no handover
+        // signature or ledger-authorization claim is made for these facts.
+        state.learned.facts = (1000..1255).map(facts).collect();
+        state.learned.facts.sort_by_key(|payment| payment.tx);
+        assert_eq!(state.handover_projection().unwrap().facts.len(), 255);
+        assert_eq!(state.check_financial_completion_headroom(64, 1), Ok(()));
+        assert_eq!(
+            state.check_financial_completion_headroom(64, 2),
+            Err(Error::CapacityExhausted)
+        );
+        assert_eq!(
+            state.reserve_completion(&facts(500)),
+            Ok(Outcome::NewIntent)
+        );
+        assert_eq!(
+            state.handover_projection().unwrap().facts.len(),
+            handover::MAX_PAYMENTS
+        );
+        assert_eq!(
+            state.reserve_completion(&facts(501)),
+            Err(Error::CapacityExhausted)
+        );
+        assert_eq!(state.check_financial_completion_headroom(63, 0), Ok(()));
+        assert_eq!(
+            state.check_financial_completion_headroom(63, 1),
+            Err(Error::CapacityExhausted)
+        );
+        // Existing carried operations keep their ordinary continuation allowance.
+        assert_eq!(state.reserve(&facts(1000)), Ok(Outcome::NewIntent));
+        assert_eq!(state.handover_originated.len(), 1);
+        println!(
+            "P8_CORE_PREPAID_HEADROOM constructed_imported_facts=255 completion_admitted_at256=true cap257_refused=true local_global_headroom_independent=true"
+        );
     }
 }

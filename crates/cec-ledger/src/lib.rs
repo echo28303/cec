@@ -35,11 +35,21 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
             .filter(|s| {
                 matches!(
                     s.action,
-                    cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::AdoptCommission
+                    cec_nam::dpos::Action::Adopt
+                        | cec_nam::dpos::Action::AdoptCommission
+                        | cec_nam::dpos::Action::CaptureReserve
+                        | cec_nam::dpos::Action::RealizeReserve
                 )
             })
             .map(|s| AuthorityClaim::Entitlement {
-                identity: s.entitlement,
+                identity: s
+                    .reserve_selection
+                    .map(|selection| selection.source(s.binding))
+                    .or_else(|| {
+                        s.commission_selection
+                            .map(|selection| selection.source(s.binding, s.outputs[0].1.pool))
+                    })
+                    .unwrap_or(s.entitlement),
             }),
         Kind::Register { asset, .. } => Some(AuthorityClaim::Admission { asset }),
         Kind::Mint { asset, nonce, .. }
@@ -233,7 +243,7 @@ impl NativeBlockInput {
     }
 }
 /// Preserve descriptor signer indices while assigning the actual financial powers.
-pub(crate) fn cec_roster(
+pub fn cec_roster(
     descriptor: &NetworkDescriptor,
     staking: Option<&staking::State>,
     height: u64,
@@ -299,6 +309,16 @@ pub(crate) fn staking_hash(
 pub type SpendMap = OrdMap<Id, Id>;
 /// Bounded reference startup decoding, unrelated to native tree capacity.
 pub const MAX_BOOTSTRAP_BYTES: usize = 64 * 1024 * 1024;
+
+/// Include already promised staking terminal appends in the same native tree.
+pub(crate) fn ensure_capacity_with_reserve(
+    current: u64,
+    leaves: usize,
+    reserved: usize,
+) -> Result<()> {
+    let total = leaves.checked_add(reserved).ok_or(LedgerError::Capacity)?;
+    ensure_capacity(current, total)
+}
 
 fn ensure_capacity(current: u64, leaves: usize) -> Result<()> {
     let next = u64::try_from(leaves)
@@ -1410,4 +1430,18 @@ mod capacity_tests {
         assert!(ensure_capacity(u64::MAX, 1).is_err());
         assert!(ensure_capacity(0, usize::MAX).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn s06_p3_native_tree_preserves_mixed_completion_headroom() {
+    // Synthetic occupancy only: 3/2/1 remaining Exit/Resolved/Mature claim
+    // appends and pending Reserve share the native budget, without new quotas.
+    let mixed = 3 + 2 + 1 + 2;
+    let exact = TREE_CAPACITY - mixed as u64 - 1;
+    assert!(ensure_capacity_with_reserve(exact, 1, mixed).is_ok());
+    assert!(ensure_capacity_with_reserve(exact + 1, 1, mixed).is_err());
+    assert!(ensure_capacity_with_reserve(exact, 2, mixed).is_err());
+    assert!(ensure_capacity_with_reserve(TREE_CAPACITY - mixed as u64, 0, mixed).is_ok());
+    assert!(ensure_capacity_with_reserve(u64::MAX, 0, mixed).is_err());
 }

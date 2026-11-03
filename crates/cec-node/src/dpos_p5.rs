@@ -105,7 +105,13 @@ pub(crate) async fn control(
     action: Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
-    control_for_profile(node, action, authorization, false).await
+    control_for_profile(
+        node,
+        action,
+        authorization,
+        cec_core::pndr_s28_capacity::DposP5Local::identity(),
+    )
+    .await
 }
 
 pub(crate) async fn control_p6(
@@ -113,17 +119,85 @@ pub(crate) async fn control_p6(
     action: cec_api::dpos_p6::Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
-    control_for_profile(node, action.into(), authorization, true).await
+    control_for_profile(
+        node,
+        action.into(),
+        authorization,
+        cec_core::pndr_s28_capacity::DposP6Local::identity(),
+    )
+    .await
+}
+
+pub(crate) async fn control_p7(
+    node: Arc<Node>,
+    action: cec_api::dpos_p7::Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    control_for_profile(
+        node,
+        action.into(),
+        authorization,
+        cec_core::pndr_s28_capacity::DposP7Local::identity(),
+    )
+    .await
+}
+
+pub(crate) async fn control_p11(
+    node: Arc<Node>,
+    action: cec_api::dpos_p11::Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    control_for_profile(
+        node,
+        action.into(),
+        authorization,
+        cec_core::pndr_s28_capacity::DposP11Local::identity(),
+    )
+    .await
+}
+
+pub(crate) async fn control_p10(
+    node: Arc<Node>,
+    action: cec_api::dpos_p10::Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    control_for_profile(
+        node,
+        action.into(),
+        authorization,
+        cec_core::pndr_s28_capacity::DposP10Local::identity(),
+    )
+    .await
+}
+
+pub(crate) async fn control_p9(
+    node: Arc<Node>,
+    action: cec_api::dpos_p9::Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    control_for_profile(
+        node,
+        action.into(),
+        authorization,
+        cec_core::pndr_s28_capacity::DposP9Local::identity(),
+    )
+    .await
 }
 
 async fn control_for_profile(
     node: Arc<Node>,
     action: Action,
     authorization: Option<&str>,
-    p6: bool,
+    profile: Id,
 ) -> Result<Value> {
     node.require_network_admission()?;
-    if !node.descriptor.dpos_native_financial() || node.descriptor.dpos_owner_transfer() != p6 {
+    if !node.descriptor.dpos_native_financial()
+        || node
+            .descriptor
+            .staking_config()
+            .map(|config| config.local_profile)
+            != Some(profile)
+    {
         return Err(Code::WrongProfile);
     }
     if authorization != Some(node.metrics_authorization.as_str()) {

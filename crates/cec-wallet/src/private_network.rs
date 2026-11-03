@@ -367,7 +367,12 @@ pub(crate) fn operation(request: &Request) -> cec_api::Result<(RouteRole, u16)> 
     use RouteRole::{PublicHistory as H, Submission as S};
     Ok(match request {
         // Owner-private native control is never a wallet network operation.
-        Request::DposP5Control { .. } | Request::DposP6Control { .. } => {
+        Request::DposP5Control { .. }
+        | Request::DposP6Control { .. }
+        | Request::DposP7Control { .. }
+        | Request::DposP9Control { .. }
+        | Request::DposP10Control { .. }
+        | Request::DposP11Control { .. } => {
             return Err(Code::LocalAuthRequired);
         }
         Request::GetSwapCapabilities => (H, 1),

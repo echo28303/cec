@@ -98,7 +98,7 @@ fn adoption(
     secret: u64,
     ledger: &Ledger,
 ) -> Witness {
-    Witness::adoption(
+    let witness = Witness::adoption(
         state.binding(),
         state.checkpoint(),
         credit.identity,
@@ -107,7 +107,14 @@ fn adoption(
         ledger.descriptor().nam_context().identity(),
         FieldBytes::new(ledger.root()).unwrap(),
     )
-    .unwrap()
+    .unwrap();
+    if credit.kind == CommissionKind::Shares {
+        witness
+            .with_commission_selection(credit.selection())
+            .unwrap()
+    } else {
+        witness
+    }
 }
 fn owner_secret(f: &Fixture, pool: Id) -> u64 {
     let owner = f
@@ -570,7 +577,7 @@ fn genuine_multipool_fee_claims_and_durable_replay() {
         let credit = quote
             .staking()
             .unwrap()
-            .commission_credit(pool, kind)
+            .commission_credit_after_reward(pool, kind)
             .unwrap();
         let witness = Witness::commission_adoption(
             memory.staking().unwrap().binding(),
@@ -582,6 +589,13 @@ fn genuine_multipool_fee_claims_and_durable_replay() {
             FieldBytes::new(memory.root()).unwrap(),
         )
         .unwrap();
+        let witness = if kind == CommissionKind::Shares {
+            witness
+                .with_commission_selection(credit.selection())
+                .unwrap()
+        } else {
+            witness
+        };
         let valid = claims.prove(&witness).unwrap();
         claims.verify(&valid).unwrap();
         let entry = claim_entry(&memory, &valid, &keys);
@@ -601,7 +615,7 @@ fn genuine_multipool_fee_claims_and_durable_replay() {
     let mut projected = quote
         .staking()
         .unwrap()
-        .commission_credit(target, CommissionKind::Shares)
+        .commission_credit_after_reward(target, CommissionKind::Shares)
         .unwrap();
     projected.metadata.units = projected
         .metadata
@@ -619,6 +633,9 @@ fn genuine_multipool_fee_claims_and_durable_replay() {
         FieldBytes::new(memory.root()).unwrap(),
     )
     .unwrap();
+    let witness = witness
+        .with_commission_selection(projected.selection())
+        .unwrap();
     let incorrect = claims.prove(&witness).unwrap();
     claims.verify(&incorrect).unwrap();
     let mut wrong_projection = entries
@@ -842,7 +859,11 @@ fn genuine_multipool_fee_claims_and_durable_replay() {
     let mut terminal_pools = std::collections::BTreeSet::new();
     for pool in &pools {
         for kind in [CommissionKind::Shares, CommissionKind::Reserve] {
-            let Ok(credit) = quote.staking().unwrap().commission_credit(*pool, kind) else {
+            let Ok(credit) = quote
+                .staking()
+                .unwrap()
+                .commission_credit_after_reward(*pool, kind)
+            else {
                 continue;
             };
             let witness = Witness::commission_adoption(
@@ -855,6 +876,13 @@ fn genuine_multipool_fee_claims_and_durable_replay() {
                 FieldBytes::new(terminal.root()).unwrap(),
             )
             .unwrap();
+            let witness = if kind == CommissionKind::Shares {
+                witness
+                    .with_commission_selection(credit.selection())
+                    .unwrap()
+            } else {
+                witness
+            };
             let evidence = claims.prove(&witness).unwrap();
             claims.verify(&evidence).unwrap();
             entries.push(claim_entry(&terminal, &evidence, &keys));

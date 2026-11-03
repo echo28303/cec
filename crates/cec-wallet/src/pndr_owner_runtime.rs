@@ -113,7 +113,16 @@ fn local_api_endpoint(
         || address.to_string() != selected
         || if manifest["schema_version"] == "cec-dpos-i5-local-network-authorization-v1" {
             nodes.len() != 1
-        } else if manifest["schema_version"] == "cec-dpos-s05-p6-local-network-authorization-v1" {
+        } else if matches!(
+            manifest["schema_version"].as_str(),
+            Some(
+                "cec-dpos-s05-p6-local-network-authorization-v1"
+                    | "cec-dpos-s05-p7-local-network-authorization-v1"
+                    | "cec-dpos-s05-p9-local-network-authorization-v1"
+                    | "cec-dpos-s05-p10-local-network-authorization-v1"
+                    | "cec-dpos-s05-p11-local-network-authorization-v1"
+            )
+        ) {
             nodes.len() != 4
         } else {
             !matches!(nodes.len(), 4 | 9)
@@ -173,10 +182,26 @@ impl CheckedLocalSelection {
             }
             let raw: serde_json::Value =
                 serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
-            if raw["schema_version"] == "cec-network-dpos-s05-p6-local-v1" {
+            if raw["schema_version"] == "cec-network-dpos-s05-p11-local-v1" {
+                cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-dpos-s05-p11-local-network-authorization-v1"
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p10-local-v1" {
+                cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-dpos-s05-p10-local-network-authorization-v1"
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p9-local-v1" {
+                cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-dpos-s05-p9-local-network-authorization-v1"
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p6-local-v1" {
                 cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
                 "cec-dpos-s05-p6-local-network-authorization-v1"
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p7-local-v1" {
+                cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-dpos-s05-p7-local-network-authorization-v1"
             } else {
                 "cec-dpos-i5-local-network-authorization-v1"
             }
@@ -470,31 +495,89 @@ pub struct OwnerRuntimeConfig {
     pub history_target: Option<u64>,
 }
 
-/// P6 selects the two distinct ND1 grammars and contact role from the checked
-/// native permit. Merely copying an I5 archive-codec label is insufficient.
+/// P6, P7 and P9 select the distinct ND1 grammars and contact role from their exact
+/// checked native permit. An I5 archive-codec label alone grants no authority.
 #[cfg(feature = "pndr-local-network-candidate")]
-pub(crate) fn check_p6_runtime_workers(
+pub(crate) fn check_selected_runtime_workers(
     genesis: &ApplicationGenesis,
     config: &OwnerRuntimeConfig,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
     let value: serde_json::Value =
         serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
-    if value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
+    let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
+    let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
+    let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
+    let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
+    let recovery = p10 || p11;
+    if !p7 && !p9 && !recovery && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
         return Ok(());
     }
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
-        .map_err(|_| Error::Configuration)?;
+    let binding = if p11 {
+        cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if p10 {
+        cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if p9 {
+        cec_core::pndr_p9_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if p7 {
+        cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
+    } else {
+        cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
+    }
+    .map_err(|_| Error::Configuration)?;
     if !matches!(
         config.services.archive_codec,
         ArchiveCodecSettings::DposI5LocalV1
     ) || config.services.replacement_bootstrap.is_some()
-        || config.restored_indexed_directory.is_some()
+        || (!recovery && config.restored_indexed_directory.is_some())
     {
         return Err(Error::Configuration);
+    }
+    if recovery && config.restored_indexed_directory.is_some() {
+        let layout = if p11 {
+            crate::pndr_owner_services::p11_same_pair_restore_layout
+        } else {
+            crate::pndr_owner_services::p10_same_pair_restore_layout
+        };
+        let restored = layout(
+            &config.services.original.path,
+            &config.services.endpoint_root,
+            &config.services.writer_context.path,
+            &config.owner_root,
+        )
+        .ok_or(Error::Configuration)?;
+        if config.restored_indexed_directory.as_ref() != Some(&restored.join("restored/data"))
+            || config.keyring_directory != restored.join("restored/keyring")
+            || !["public-pages", "public-pages-resume-01"]
+                .iter()
+                .any(|name| config.public_pages.as_os_str() == restored.join(name).as_os_str())
+            || config.history_blocks != restored.join("history-cache")
+        {
+            return Err(Error::Configuration);
+        }
+        let original: [u8; 160] = config
+            .services
+            .original
+            .private_bytes(160)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Configuration)?;
+        let raw = crate::pndr_owner_restore::read(
+            &restored.join("original-inputs/history-trust"),
+            crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+        )
+        .map_err(|_| Error::Configuration)?;
+        let history = crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)
+            .and_then(|profile| profile.history(&raw, &original))
+            .map_err(|_| Error::Configuration)?;
+        if config.history_helper.path != history.history_helper_path
+            || config.history_helper.sha256_hex != history.history_helper_sha256_hex
+        {
+            return Err(Error::ArtifactPin);
+        }
     }
     for (role, selected) in [
         ("seal", &config.seal_worker),
@@ -819,9 +902,25 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 let load = if manifest["schema_version"]
+                    == "cec-dpos-s05-p11-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_dpos_p11_local_with_cancel
+                } else if manifest["schema_version"]
+                    == "cec-dpos-s05-p10-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_dpos_p10_local_with_cancel
+                } else if manifest["schema_version"]
+                    == "cec-dpos-s05-p9-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_dpos_p9_local_with_cancel
+                } else if manifest["schema_version"]
                     == "cec-dpos-s05-p6-local-network-authorization-v1"
                 {
                     ApplicationGenesis::load_dpos_p6_local_with_cancel
+                } else if manifest["schema_version"]
+                    == "cec-dpos-s05-p7-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_dpos_p7_local_with_cancel
                 } else if matches!(
                     config.services.archive_codec,
                     ArchiveCodecSettings::DposI5LocalV1
@@ -877,7 +976,7 @@ impl OwnerRuntimeHandle {
         }
         let contact_pin = config.contact_history_worker.worker()?;
         #[cfg(feature = "pndr-local-network-candidate")]
-        check_p6_runtime_workers(&genesis, &config)?;
+        check_selected_runtime_workers(&genesis, &config)?;
         let seal_pin = config.seal_worker.worker()?;
         let own_root = id(&config.own_contact_root_hex)?;
         let change_root = id(&config.own_change_root_hex)?;
@@ -899,12 +998,20 @@ impl OwnerRuntimeHandle {
         let restored_receive = matches!(service.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
             && service.current_local_plan.is_none()
             && service.replacement_bootstrap.is_none()
-            && crate::pndr_owner_services::i5_same_pair_restore_layout(
+            && (crate::pndr_owner_services::i5_same_pair_restore_layout(
                 &service.original.path,
                 &service.endpoint_root,
                 &service.writer_context.path,
                 &config.owner_root,
             )
+            .or_else(|| {
+                crate::pndr_owner_services::recovery_same_pair_restore_layout(
+                    &service.original.path,
+                    &service.endpoint_root,
+                    &service.writer_context.path,
+                    &config.owner_root,
+                )
+            }))
             .is_some_and(|restored| {
                 service.receive_enrollment.path == restored.join("original-inputs/enrollment")
             });
@@ -1188,6 +1295,118 @@ fn finish(report: ActorReport) -> OwnerRuntimeReport {
 #[cfg(test)]
 mod archive_codec_settings_tests {
     use super::*;
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    #[ignore = "explicit current restored P10 published configuration; public genesis and imported trust only"]
+    fn p10_published_loader_refuses_open_worker_as_sealer() {
+        published_loader_refuses_open_worker_as_sealer(
+            "CEC_PNDR_P10_PUBLISHED_CONFIG",
+            crate::pndr_owner_restore::RecoveryProfile::ReserveP10,
+        );
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    #[ignore = "explicit current restored P11 published configuration; public genesis and imported trust only"]
+    fn p11_published_loader_refuses_open_worker_as_sealer() {
+        published_loader_refuses_open_worker_as_sealer(
+            "CEC_PNDR_P11_PUBLISHED_CONFIG",
+            crate::pndr_owner_restore::RecoveryProfile::ShareP11,
+        );
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn published_loader_refuses_open_worker_as_sealer(
+        variable: &str,
+        selected: crate::pndr_owner_restore::RecoveryProfile,
+    ) {
+        let path = PathBuf::from(std::env::var_os(variable).expect("EXPLICIT_PUBLISHED_CONFIG"));
+        let restored = selected.restored_root();
+        canonical(&path).unwrap();
+        assert!(path.starts_with(restored));
+        let mut config: OwnerRuntimeConfig =
+            serde_json::from_slice(&crate::secret_store::read_private(&path, 1024 * 1024).unwrap())
+                .unwrap();
+        assert_eq!(config.schema, SCHEMA);
+        assert!(matches!(config.open_mode, OpenMode::Published));
+        assert_eq!(config.owner_root, restored);
+        assert_eq!(
+            config.restored_indexed_directory,
+            Some(restored.join("restored/data")),
+        );
+        assert_eq!(
+            config.services.original.path,
+            restored.join("original-inputs/original"),
+        );
+        let ReleaseSettings::Local { authorization, .. } = &config.release else {
+            panic!("P10_LOCAL_AUTHORIZATION_REQUIRED");
+        };
+        let native = selected.run_root().join("native");
+        assert_eq!(
+            authorization.path,
+            native.join("pndr-local-authorization.json")
+        );
+        assert_eq!(
+            config.engine_genesis.path,
+            native.join("engine-genesis.json")
+        );
+        assert_eq!(config.profile_directory, native.join("profile"));
+        assert!(config.history_helper.path.starts_with(native.join("bin")));
+        let authorization = authorization
+            .private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)
+            .unwrap();
+        let helper = config.history_helper.worker().unwrap();
+        config
+            .engine_genesis
+            .private_bytes(32 * 1024 * 1024)
+            .unwrap();
+        let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory).unwrap();
+        let load = match selected {
+            crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
+                ApplicationGenesis::load_dpos_p10_local
+            }
+            crate::pndr_owner_restore::RecoveryProfile::ShareP11 => {
+                ApplicationGenesis::load_dpos_p11_local
+            }
+        };
+        let genesis = load(
+            &helper.path,
+            &config.engine_genesis.path,
+            id(&config.engine_genesis.sha256_hex).unwrap(),
+            id(&config.expected.config_hex).unwrap(),
+            profile.artifacts(),
+            profile.trust(),
+            &authorization,
+        )
+        .unwrap();
+        assert!(match selected {
+            crate::pndr_owner_restore::RecoveryProfile::ReserveP10 =>
+                genesis.ledger().descriptor().dpos_reserve_recovery(),
+            crate::pndr_owner_restore::RecoveryProfile::ShareP11 =>
+                genesis.ledger().descriptor().dpos_share_recovery(),
+        });
+        let context = genesis.ledger().context();
+        assert_eq!(context.network, id(&config.expected.network_hex).unwrap());
+        assert_eq!(context.profile, id(&config.expected.profile_hex).unwrap());
+        assert_eq!(
+            genesis.ledger().genesis_hash(),
+            id(&config.expected.genesis_hex).unwrap(),
+        );
+
+        // This is the real published-loader check, before any wallet open or
+        // service dispatch. It reads only imported original/history trust.
+        assert_eq!(check_selected_runtime_workers(&genesis, &config), Ok(()));
+        assert_ne!(
+            config.seal_worker.path,
+            config.services.envelope_worker.path
+        );
+        config.seal_worker.path = config.services.envelope_worker.path.clone();
+        config.seal_worker.sha256_hex = config.services.envelope_worker.sha256_hex.clone();
+        assert_eq!(
+            check_selected_runtime_workers(&genesis, &config),
+            Err(Error::ArtifactPin),
+        );
+    }
+
     #[test]
     fn incomplete_restore_refuses_regular_dangling_and_unreadable_marker_paths() {
         let root = std::env::temp_dir().join(format!(
@@ -1566,6 +1785,33 @@ mod dpos_i5_local_selection_tests {
         assert!(local_api_endpoint(&manifest, "127.0.0.1:41000").is_err());
         manifest["nodes"] = serde_json::json!([{"api_address":"127.0.0.1:41000"}]);
         assert!(local_api_endpoint(&manifest, "127.0.0.1:41000").is_err());
+    }
+    #[test]
+    fn p7_route_requires_exact_four_selected_loopback_endpoints() {
+        let mut manifest = serde_json::json!({"schema_version":"cec-dpos-s05-p7-local-network-authorization-v1", "nodes":[
+            {"api_address":"127.0.0.1:42000"}, {"api_address":"127.0.0.1:42001"},
+            {"api_address":"127.0.0.1:42002"}, {"api_address":"127.0.0.1:42003"}
+        ]});
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:42000").is_ok());
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:42004").is_err());
+        manifest["nodes"].as_array_mut().unwrap().pop();
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:42000").is_err());
+    }
+    #[test]
+    fn p9_route_requires_exact_four_selected_loopback_endpoints() {
+        let mut manifest = serde_json::json!({"schema_version":"cec-dpos-s05-p9-local-network-authorization-v1", "nodes":[
+            {"api_address":"127.0.0.1:43000"}, {"api_address":"127.0.0.1:43001"},
+            {"api_address":"127.0.0.1:43002"}, {"api_address":"127.0.0.1:43003"}
+        ]});
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:43000").is_ok());
+        for selected in ["127.0.0.1:43004", "192.0.2.1:43000", "127.0.0.1:0"] {
+            assert!(local_api_endpoint(&manifest, selected).is_err());
+        }
+        manifest["nodes"][1]["api_address"] = serde_json::json!("127.0.0.1:43000");
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:43000").is_err());
+        manifest["nodes"][1]["api_address"] = serde_json::json!("127.0.0.1:43001");
+        manifest["nodes"].as_array_mut().unwrap().pop();
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:43000").is_err());
     }
     #[test]
     fn single_endpoint_requires_explicit_i5_manifest_shape_and_loopback() {

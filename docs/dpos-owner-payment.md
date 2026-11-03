@@ -57,3 +57,6 @@ included. Unknown outcomes remain guarded; continuation first inspects original
 wallet/provider/native state and reuses the same command as required. The driver
 refuses to create a second fixture automatically. One concise support report owns
 actual test/run results and remaining gates.
+
+The separate [P7 commission-share path](dpos-commission-prefix.md) uses its own
+permit and original owner. It does not expand this P6 Transfer-only profile.

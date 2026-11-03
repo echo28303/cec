@@ -24,6 +24,12 @@ pub struct ObservedEvidence {
     pub finalized_nanos: u32,
     pub kind: u32,
 }
+/// Economic dimension is authenticated in the immutable result identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitDimension {
+    Shares,
+    Reserve { result: Id },
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExitResult {
     pub request: Id,
@@ -32,6 +38,8 @@ pub struct ExitResult {
     pub effective_seconds: u64,
     pub effective_nanos: u32,
     pub block: Id,
+    pub dimension: ExitDimension,
+    /// Zero for the asset-valued Reserve dimension.
     pub quote_backing: Units,
     pub quote_supply: Units,
     pub requested_units: Units,
@@ -41,8 +49,12 @@ pub struct ExitResult {
 impl ExitResult {
     pub fn identity(&self) -> Result<Id> {
         Ok(digest(
-            b"CEC/DPoS/immutable-exit/v1",
+            b"CEC/DPoS/immutable-exit/v2",
             &[
+                &match self.dimension {
+                    ExitDimension::Shares => vec![0],
+                    ExitDimension::Reserve { result } => [vec![1], result.to_vec()].concat(),
+                },
                 &self.request,
                 &self.statement,
                 &self.effective_height.to_le_bytes(),
@@ -59,7 +71,15 @@ impl ExitResult {
     }
 }
 #[derive(Clone, PartialEq, Eq)]
+pub(super) enum RequestMode {
+    Fixed,
+    Move(redelegation::MoveRecord),
+    Target(TargetSelection),
+    Reserve { result: Id },
+}
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Request {
+    pub mode: RequestMode,
     pub statement: Id,
     pub pending: Metadata,
     pub requested_height: u64,
@@ -67,6 +87,11 @@ pub(super) struct Request {
     pub effective_height: Option<u64>,
     pub result: Option<ExitResult>,
     pub realized: bool,
+}
+impl Request {
+    pub(super) fn finished(&self) -> bool {
+        self.result.is_some() || matches!(&self.mode, RequestMode::Move(m) if m.result.is_some())
+    }
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Scheduled {
@@ -158,12 +183,19 @@ impl State {
     }
     /// Actual retained native authority, plus already emitted immutable updates.
     pub fn authority_snapshot(&self, height: u64) -> Result<AuthoritySnapshot> {
+        // A proposal can fold ownership at a prospective height without a
+        // native record. Only actual retained records extend authority history.
+        let retained_height = self
+            .blocks
+            .last_key_value()
+            .map(|(h, _)| *h)
+            .unwrap_or(self.config.initial_height - 1);
         if height < self.config.initial_height
-            || height > self.height.checked_add(2).ok_or(Reject::Bounds)?
+            || height > retained_height.checked_add(2).ok_or(Reject::Bounds)?
         {
             return Err(Reject::Context);
         }
-        let selected = if height > self.height {
+        let selected = if height > retained_height {
             self.schedules
                 .range(..=height)
                 .next_back()
@@ -202,7 +234,7 @@ impl State {
         Ok(self.authority_snapshot(height)?.powers)
     }
     pub fn historical(&self, height: u64) -> Result<Vec<Power>> {
-        if height > self.height {
+        if !self.blocks.contains_key(&height) {
             return Err(Reject::Context);
         }
         self.authority_at(height)
@@ -237,6 +269,70 @@ impl State {
     }
     pub fn observed_evidence(&self) -> &[ObservedEvidence] {
         &self.evidence
+    }
+    /// Fold selected SHARE ownership for proposal checking only. There is no
+    /// native block, timestamp, evidence, authority activation or reward here.
+    /// The existing incomplete-phase marker makes durable encoding refuse this
+    /// clone; the evaluator also keeps native_authenticated=false, so ledger
+    /// activation and native-candidate reuse remain closed.
+    pub(crate) fn begin_commission_proposal(&mut self, height: u64) -> Result<()> {
+        if !(self.config.native_commission_shares()
+            || self.config.local_profile == commission_core_profile()
+            || self.config.local_profile == financial_handover_core_profile()
+            || self.config.reserve_capture())
+            || self.blocks.contains_key(&height)
+            || self.blocks.len() >= MAX_BLOCKS
+        {
+            return Err(Reject::Authorization);
+        }
+        if self.in_progress.is_some() {
+            // Continue the same ordered hypothetical fold, retaining its live
+            // cursor, consumption, claim anchor and terminal-capacity checks.
+            return if self.height == height {
+                Ok(())
+            } else {
+                Err(Reject::Context)
+            };
+        }
+        if height != self.height.checked_add(1).ok_or(Reject::Bounds)? {
+            return Err(Reject::Context);
+        }
+        let mut next = self.clone();
+        next.height = height;
+        next.in_progress = Some(BlockEffects {
+            validator_update: None,
+            effective: next.current.clone(),
+            exits: vec![],
+            reward_atoms: 0,
+            fee_atoms: 0,
+        });
+        // Reuse the same beginning-of-block arithmetic for a hypothetical E,
+        // without timestamps, accepted result bytes, or durable authority.
+        if let Some(scheduled) = next.schedules.remove(&height) {
+            for id in scheduled.requests {
+                let r = next.requests.get(&id).ok_or(Reject::State)?.clone();
+                if r.finished() || r.effective_height != Some(height) {
+                    return Err(Reject::State);
+                }
+                if let RequestMode::Move(m) = &r.mode {
+                    let q = redelegation::apply_move(&mut next.pools, &r.pending, m.destination)?;
+                    next.transient_move_flows
+                        .insert(id, (r.pending.pool, m.destination, q.cost));
+                    continue;
+                }
+                let p = next.account_mut(r.pending.pool)?;
+                let (pool, assets) = p.pool.exit(r.pending.units)?;
+                p.pool = pool;
+                p.debit_role(r.pending.role, r.pending.units)?;
+                p.held = p.held.checked_add(assets)?;
+            }
+            next.current = scheduled.powers.clone();
+            next.history.insert(height, scheduled.powers);
+            next.in_progress.as_mut().ok_or(Reject::State)?.effective = next.current.clone();
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
     }
     /// ONLY the common ledger's authenticated finalized/replay path calls this.
     /// Ingest the complete native evidence set before E and any owner closure.
@@ -300,7 +396,7 @@ impl State {
         if let Some(scheduled) = next.schedules.remove(&height) {
             for id in scheduled.requests {
                 let r = next.requests.get(&id).ok_or(Reject::State)?;
-                if r.result.is_some() || r.effective_height != Some(height) {
+                if r.finished() || r.effective_height != Some(height) {
                     return Err(Reject::State);
                 }
                 next.settle_request(id)?;
@@ -309,7 +405,6 @@ impl State {
             next.current = scheduled.powers.clone();
             next.history.insert(height, scheduled.powers);
         }
-        next.validate()?;
         let effects = BlockEffects {
             validator_update: None,
             effective: next.current.clone(),
@@ -318,13 +413,19 @@ impl State {
             fee_atoms: 0,
         };
         next.in_progress = Some(effects.clone());
+        // Completion debt is enforced after owner operations, not before the
+        // exact-fit continuation has a chance to discharge its reserved step.
+        next.validate()?;
         *self = next;
         Ok(effects)
     }
-    fn settle_request(&mut self, id: Id) -> Result<()> {
+    pub(super) fn settle_request(&mut self, id: Id) -> Result<()> {
         let r = self.requests.get(&id).ok_or(Reject::State)?.clone();
-        if r.result.is_some() || r.effective_height.is_some_and(|h| h != self.height) {
+        if r.finished() || r.effective_height.is_some_and(|h| h != self.height) {
             return Err(Reject::State);
+        }
+        if matches!(r.mode, RequestMode::Move(_)) {
+            return self.settle_move(id);
         }
         let quote = self.account(r.pending.pool)?.pool;
         let (pool, assets, result) = exit_result(
@@ -337,10 +438,12 @@ impl State {
             self.blocks.get(&self.height).ok_or(Reject::State)?.block,
             self.config,
         )?;
-        let p = self.account_mut(r.pending.pool)?;
-        p.pool = pool;
-        p.delegation = p.delegation.checked_sub(r.pending.units)?;
-        p.held = p.held.checked_add(assets)?;
+        if !matches!(r.mode, RequestMode::Reserve { .. }) {
+            let p = self.account_mut(r.pending.pool)?;
+            p.pool = pool;
+            p.debit_role(r.pending.role, r.pending.units)?;
+            p.held = p.held.checked_add(assets)?;
+        }
         let r = self.requests.get_mut(&id).ok_or(Reject::State)?;
         r.effective_height = Some(self.height);
         r.result = Some(result);
@@ -364,13 +467,16 @@ impl State {
             .requests
             .iter()
             .filter(|(_, r)| {
-                r.result.is_none()
+                r.pending.units != Units::ZERO
+                    && !r.finished()
                     && r.effective_height.is_none()
-                    && !next.current.iter().any(|p| p.pool == r.pending.pool)
-                    && !next
-                        .schedules
-                        .values()
-                        .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))
+                    && !matches!(r.mode, RequestMode::Move(_))
+                    && (matches!(r.mode, RequestMode::Reserve { .. })
+                        || (!next.current.iter().any(|p| p.pool == r.pending.pool)
+                            && !next
+                                .schedules
+                                .values()
+                                .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))))
             })
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
@@ -438,24 +544,41 @@ impl State {
             let ids = next
                 .requests
                 .iter()
-                .filter(|(_, r)| r.result.is_none() && r.effective_height.is_none())
+                .filter(|(_, r)| {
+                    r.pending.units != Units::ZERO && !r.finished() && r.effective_height.is_none()
+                })
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
-            let mut projected = next.pools.clone();
-            for id in &ids {
+            let projection =
+                redelegation::projection(&next, &next.pools, &next.current, &ids, height)?;
+            let powers = projection.powers;
+            for id in &projection.no_moves {
                 let r = &next.requests[id];
-                let p = projected.get_mut(&r.pending.pool).ok_or(Reject::State)?;
-                p.pool = p.pool.exit(r.pending.units)?.0;
-                p.delegation = p.delegation.checked_sub(r.pending.units)?;
+                let result = redelegation::make_result(
+                    *id,
+                    r,
+                    height,
+                    next.seconds,
+                    next.nanos,
+                    next.blocks[&height].block,
+                    None,
+                    next.config,
+                )?;
+                let r = next.requests.get_mut(id).ok_or(Reject::State)?;
+                r.effective_height = Some(height);
+                let RequestMode::Move(m) = &mut r.mode else {
+                    return Err(Reject::State);
+                };
+                m.result = Some(result);
             }
-            let incumbents = next.current.iter().map(|p| p.pool).collect();
-            let powers = registry::select_all(&projected, &incumbents, &next.genesis)?;
-            for id in &ids {
-                next.requests
-                    .get_mut(id)
-                    .ok_or(Reject::State)?
-                    .effective_height = Some(effective);
+            for id in &projection.scheduled {
+                let r = next.requests.get_mut(id).ok_or(Reject::State)?;
+                r.effective_height = Some(effective);
+                if let RequestMode::Move(m) = &mut r.mode {
+                    m.projection = Some(projection.moves.get(id).ok_or(Reject::State)?.clone());
+                }
             }
+            let ids = projection.scheduled;
             if next
                 .schedules
                 .insert(
@@ -484,34 +607,68 @@ impl State {
         Ok(effects)
     }
     pub fn closure_metadata(&self, input: &Metadata) -> Result<Metadata> {
+        self.closure_metadata_at(
+            input,
+            self.height,
+            self.seconds,
+            self.evidence_status() == EvidenceStatus::Complete,
+        )
+    }
+    /// Audit an already included settlement against its retained canonical block.
+    /// This does not grant current settlement or future redemption authority.
+    /// The caller separately establishes the claim's actual inclusion and lineage.
+    pub fn historical_closure_metadata(&self, input: &Metadata, height: u64) -> Result<Metadata> {
+        if self.in_progress.is_some() && height == self.height {
+            return Err(Reject::Context);
+        }
+        let block = self.blocks.get(&height).ok_or(Reject::Context)?;
+        self.closure_metadata_at(
+            input,
+            height,
+            block.seconds,
+            !self.evidence.iter().any(|e| e.finalized_height <= height),
+        )
+    }
+    fn closure_metadata_at(
+        &self,
+        input: &Metadata,
+        height: u64,
+        seconds: u64,
+        no_observed_evidence: bool,
+    ) -> Result<Metadata> {
         if input.class != Class::Exit
             || !self.pools.contains_key(&input.pool)
-            || input.role != Role::Delegation
+            || (input.role == Role::SelfBond && !self.config.operator_share_exits())
         {
             return Err(Reject::Authorization);
         }
-        let result = self
-            .requests
-            .values()
-            .filter_map(|r| r.result.as_ref())
-            .find(|r| r.metadata == *input)
-            .ok_or(Reject::Context)?;
+        // The maintained no-penalty case must already have zero liabilities.
+        // In particular, settlement never clears unsupported nonzero debt.
+        self.check_cohort(input)?;
+        let (effective_height, liability_deadline) = if let Some(pair) = self.move_closure(input)? {
+            pair
+        } else {
+            let result = self
+                .requests
+                .values()
+                .filter(|r| r.realized)
+                .filter_map(|r| r.result.as_ref())
+                .find(|r| r.metadata == *input)
+                .ok_or(Reject::Context)?;
+            (result.effective_height, result.liability_deadline)
+        };
+        self.check_move_clearance(input, height, seconds, no_observed_evidence)?;
         // Every block from initialized height to the present was ingested contiguously.
         // All liable offenses ended before E; the E-based deadline is conservative.
-        if self.height < result.effective_height
-            || u128::from(self.seconds) < input.maturity_seconds
-            || self.seconds <= result.liability_deadline
-            || self.evidence_status() != EvidenceStatus::Complete
+        if height < effective_height
+            || u128::from(seconds) < input.maturity_seconds
+            || seconds <= liability_deadline
+            || !no_observed_evidence
         {
             return Err(Reject::Authorization);
         }
         let mut output = input.clone();
         output.class = Class::Resolved;
-        for e in &mut output.exposures {
-            e.accounted = Units::ZERO;
-            e.paid = Units::ZERO;
-            e.debt = Units::ZERO;
-        }
         output.encode()?;
         Ok(output)
     }
@@ -541,7 +698,25 @@ pub(super) fn exit_result(
     block: Id,
     config: Config,
 ) -> Result<(Pool, Units, ExitResult)> {
-    let (pool, assets) = quote.exit(r.pending.units)?;
+    let (pool, assets, dimension, quote_backing, quote_supply) = match r.mode {
+        RequestMode::Reserve { result } => (
+            quote,
+            r.pending.units,
+            ExitDimension::Reserve { result },
+            Units::ZERO,
+            Units::ZERO,
+        ),
+        _ => {
+            let (pool, assets) = quote.exit(r.pending.units)?;
+            (
+                pool,
+                assets,
+                ExitDimension::Shares,
+                quote.backing,
+                quote.supply,
+            )
+        }
+    };
     let mut metadata = r.pending.clone();
     metadata.class = Class::Exit;
     metadata.reservation = [0; 32];
@@ -561,8 +736,9 @@ pub(super) fn exit_result(
         effective_seconds: seconds,
         effective_nanos: nanos,
         block,
-        quote_backing: quote.backing,
-        quote_supply: quote.supply,
+        dimension,
+        quote_backing,
+        quote_supply,
         requested_units: r.pending.units,
         metadata,
         liability_deadline: seconds

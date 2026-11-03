@@ -34,7 +34,21 @@ pub(crate) fn open_with_services(
     let config: OwnerRuntimeConfig =
         serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
     let p6 = config.owner_root == Path::new(cec_core::pndr_p6_binding::RUN_ROOT);
-    let root = Path::new(if p6 {
+    let p7 = config.owner_root == Path::new(cec_core::pndr_p7_binding::RUN_ROOT);
+    let p9 = config.owner_root == Path::new(cec_core::pndr_p9_binding::RUN_ROOT);
+    let p10 = config.owner_root == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
+        || config.owner_root == Path::new(cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT);
+    let p11 = config.owner_root == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
+        || config.owner_root == Path::new(cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT);
+    let root = Path::new(if p11 {
+        cec_core::pndr_p11_binding::RUN_ROOT
+    } else if p10 {
+        cec_core::pndr_p10_binding::RUN_ROOT
+    } else if p9 {
+        cec_core::pndr_p9_binding::RUN_ROOT
+    } else if p7 {
+        cec_core::pndr_p7_binding::RUN_ROOT
+    } else if p6 {
         cec_core::pndr_p6_binding::RUN_ROOT
     } else {
         RUN_ROOT
@@ -94,7 +108,15 @@ pub(crate) fn open_with_services(
     let profile = guarded(cec_abci::cli::NamProfileFiles::load(
         &config.profile_directory,
     ))?;
-    let load = if p6 {
+    let load = if p11 {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_p11_local_with_cancel
+    } else if p10 {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_p10_local_with_cancel
+    } else if p9 {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_p9_local_with_cancel
+    } else if p7 {
+        cec_abci::genesis::ApplicationGenesis::load_dpos_p7_local_with_cancel
+    } else if p6 {
         cec_abci::genesis::ApplicationGenesis::load_dpos_p6_local_with_cancel
     } else {
         cec_abci::genesis::ApplicationGenesis::load_dpos_i5_local_with_cancel
@@ -119,7 +141,7 @@ pub(crate) fn open_with_services(
     {
         return Err(WalletError::Network);
     }
-    guarded(runtime::check_p6_runtime_workers(&genesis, &config))?;
+    guarded(runtime::check_selected_runtime_workers(&genesis, &config))?;
     let selection = guarded(runtime::CheckedLocalSelection::check(
         &genesis,
         id(&authorization.sha256_hex)?,
@@ -137,12 +159,28 @@ pub(crate) fn open_with_services(
         runtime::ArchiveCodecSettings::DposI5LocalV1
     ) && service.current_local_plan.is_none()
         && service.replacement_bootstrap.is_none()
-        && crate::pndr_owner_services::i5_same_pair_restore_layout(
-            &service.original.path,
-            &service.endpoint_root,
-            &service.writer_context.path,
-            &config.owner_root,
-        )
+        && (if p11 {
+            crate::pndr_owner_services::p11_same_pair_restore_layout(
+                &service.original.path,
+                &service.endpoint_root,
+                &service.writer_context.path,
+                &config.owner_root,
+            )
+        } else if p10 {
+            crate::pndr_owner_services::p10_same_pair_restore_layout(
+                &service.original.path,
+                &service.endpoint_root,
+                &service.writer_context.path,
+                &config.owner_root,
+            )
+        } else {
+            crate::pndr_owner_services::i5_same_pair_restore_layout(
+                &service.original.path,
+                &service.endpoint_root,
+                &service.writer_context.path,
+                &config.owner_root,
+            )
+        })
         .is_some_and(|restored| {
             service.receive_enrollment.path == restored.join("original-inputs/enrollment")
         });
@@ -265,6 +303,8 @@ pub fn run(configuration: &Path, command: &Path) -> std::result::Result<Outcome,
     }
     let raw = secret_store::read_private(command, 64 * 1024)?;
     let command: Command = serde_json::from_slice(&raw).map_err(|_| CliError::Command)?;
-    let mut wallet = open(configuration)?;
-    Ok(cli::success(wallet.dpos_command(command)?))
+    let (mut wallet, services) = open_with_services(configuration)?;
+    Ok(cli::success(
+        wallet.dpos_command_with_services(command, &services)?,
+    ))
 }

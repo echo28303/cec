@@ -377,7 +377,7 @@ fn genuine_commission_fee_owner_and_durable_replay() {
                     credit: &cec_ledger::staking::CommissionCredit,
                     secret: u64,
                     ledger: &Ledger| {
-        Witness::adoption(
+        let witness = Witness::adoption(
             state.binding(),
             state.checkpoint(),
             credit.identity,
@@ -386,7 +386,14 @@ fn genuine_commission_fee_owner_and_durable_replay() {
             ledger.descriptor().nam_context().identity(),
             FieldBytes::new(ledger.root()).unwrap(),
         )
-        .unwrap()
+        .unwrap();
+        if credit.kind == CommissionKind::Shares {
+            witness
+                .with_commission_selection(credit.selection())
+                .unwrap()
+        } else {
+            witness
+        }
     };
     let foreign = claims.prove(&adoption(st, &shares, 44, &memory)).unwrap();
     claims.verify(&foreign).unwrap();
@@ -529,7 +536,7 @@ fn genuine_commission_fee_owner_and_durable_replay() {
         let credit = quote
             .staking()
             .unwrap()
-            .commission_credit(only(quote.staking().unwrap()), kind)
+            .commission_credit_after_reward(only(quote.staking().unwrap()), kind)
             .unwrap();
         let witness = Witness::commission_adoption(
             memory.staking().unwrap().binding(),
@@ -541,6 +548,13 @@ fn genuine_commission_fee_owner_and_durable_replay() {
             FieldBytes::new(memory.root()).unwrap(),
         )
         .unwrap();
+        let witness = if kind == CommissionKind::Shares {
+            witness
+                .with_commission_selection(credit.selection())
+                .unwrap()
+        } else {
+            witness
+        };
         let evidence = claims.prove(&witness).unwrap();
         claims.verify(&evidence).unwrap();
         entries.push(claim_entry(&memory, &evidence, &key));

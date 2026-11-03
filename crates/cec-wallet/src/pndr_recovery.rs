@@ -6,6 +6,11 @@ use std::{fs::File, path::Path};
 #[cfg(feature = "pndr-send-candidate")]
 #[path = "pndr_archive_order.rs"]
 mod archive_order;
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "dpos_inventory.rs"]
+mod dpos_inventory;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) use dpos_inventory::{InventoryCompletion, audit_commission_inventory};
 pub(crate) const DESCRIPTOR_CAP: usize = 4096;
 
 /// Independently retained original enrollment, not an archive-supplied flag.
@@ -817,8 +822,623 @@ fn audit_joint_financial_history(
             }
         }
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    audit_joint_dpos_history(store, replay, genesis)?;
+    history_stage(71);
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if genesis.ledger().descriptor().dpos_reserve_recovery()
+        || genesis.ledger().descriptor().dpos_share_recovery()
+    {
+        history_stage(72);
+        let (root, size) = replay.note_tree().map_err(|_| WalletError::History)?;
+        history_stage(73);
+        audit_transfer_free_dpos_native_positions(store, replay, genesis)?;
+        if genesis.ledger().descriptor().dpos_share_recovery() {
+            audit_p11_share_state(store, replay, genesis, false)?;
+            store.audit_p11_zero_ordinary_state(genesis, root, size)?;
+        } else {
+            store.audit_p10_zero_ordinary_state(genesis, root, size)?;
+        }
+        history_stage(74);
+    }
     Ok(())
 }
+
+// The same audit reads only two existing authenticated replay types. Neither
+// recovered DATA nor a caller readiness flag can implement this private port.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) trait DposRecoveryView {
+    fn note_tree(&mut self) -> Result<(Id, u64)>;
+    fn commitment(&mut self, position: u64) -> Result<Id>;
+    fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>>;
+    fn state_hash_at(&mut self, height: u64) -> Result<Id>;
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>>;
+    fn accepted_root(&mut self, root: &Id) -> Result<bool>;
+    fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>>;
+    fn payment_count(&self) -> Result<u64>;
+    fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow>;
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
+    fn note_tree(&mut self) -> Result<(Id, u64)> {
+        cec_abci::incremental::GuardedRecoveryReplay::note_tree(self)
+            .map_err(|_| WalletError::History)
+    }
+    fn commitment(&mut self, position: u64) -> Result<Id> {
+        self.commitment(position).map_err(|_| WalletError::History)
+    }
+    fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>> {
+        self.spend(nullifier).map_err(|_| WalletError::History)
+    }
+    fn state_hash_at(&mut self, height: u64) -> Result<Id> {
+        self.state_hash_at(height).map_err(|_| WalletError::History)
+    }
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+        self.staking().map_err(|_| WalletError::History)
+    }
+    fn accepted_root(&mut self, root: &Id) -> Result<bool> {
+        self.accepted_root(root).map_err(|_| WalletError::History)
+    }
+    fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>> {
+        self.applied(transaction).map_err(|_| WalletError::History)
+    }
+    fn payment_count(&self) -> Result<u64> {
+        self.payment_count().map_err(|_| WalletError::History)
+    }
+    fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+        self.payment(index).map_err(|_| WalletError::History)
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
+    fn note_tree(&mut self) -> Result<(Id, u64)> {
+        Ok((self.root(), self.tree_size()))
+    }
+    fn commitment(&mut self, position: u64) -> Result<Id> {
+        self.commitment(position).map_err(|_| WalletError::History)
+    }
+    fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>> {
+        self.spend(nullifier).map_err(|_| WalletError::History)
+    }
+    fn state_hash_at(&mut self, height: u64) -> Result<Id> {
+        self.state_hash_at(height).map_err(|_| WalletError::History)
+    }
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+        self.staking().map_err(|_| WalletError::History)
+    }
+    fn accepted_root(&mut self, root: &Id) -> Result<bool> {
+        self.accepted_root(root).map_err(|_| WalletError::History)
+    }
+    fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>> {
+        self.applied(transaction).map_err(|_| WalletError::History)
+    }
+    fn payment_count(&self) -> Result<u64> {
+        Ok(self.payment_count())
+    }
+    fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+        self.payment(index).map_err(|_| WalletError::History)
+    }
+}
+
+/// The native scan stores inclusion positions for every C01 candidate too.
+/// These are authenticated positions, not ordinary notes or payment intents.
+#[cfg(feature = "pndr-local-network-candidate")]
+fn check_transfer_free_dpos_native_position(
+    replay: &mut impl DposRecoveryView,
+    key: &[u8],
+    position: &PaymentPositionData,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    let native = replay.payment(position.global_index)?;
+    check_transfer_free_dpos_native_position_row(key, position, &native, genesis)?;
+    if replay.applied(&native.tx)? != Some((native.height, native.index)) {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+fn check_transfer_free_dpos_native_position_row(
+    key: &[u8],
+    position: &PaymentPositionData,
+    native: &cec_ledger::paged_state::PublicPaymentRow,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    let descriptor = genesis.ledger().descriptor();
+    if !(descriptor.dpos_reserve_recovery() || descriptor.dpos_share_recovery())
+        || current_key(b"public-payment/", &native.tx)?.as_bytes() != key
+        || (position.height, position.index, position.first_position)
+            != (native.height, native.index, native.first_position)
+        || !native.nullifiers.is_empty()
+        || !native.output_positions.is_empty()
+    {
+        return Err(WalletError::History);
+    }
+    // Native replay already verified the committed proof and operation class.
+    // Decode the exact authenticated row for identity/shape/context binding;
+    // another proof verification here would not own a distinct trust boundary.
+    let candidate = cec_nam::operation::Candidate::decode(&native.payment)
+        .map_err(|_| WalletError::Artifact)?;
+    if candidate.identity().map_err(|_| WalletError::Artifact)? != native.tx
+        || &candidate.body.context != descriptor.nam_context()
+        || candidate.body.fee != 0
+        || !candidate.body.nullifiers.is_empty()
+        || !candidate.body.outputs.is_empty()
+    {
+        return Err(WalletError::History);
+    }
+    let cec_nam::operation::Kind::DposClaim { statement } = &candidate.body.kind else {
+        return Err(WalletError::History);
+    };
+    let statement =
+        cec_nam::dpos::Statement::decode(statement).map_err(|_| WalletError::Artifact)?;
+    let allowed = if descriptor.dpos_share_recovery() {
+        statement.action == cec_nam::dpos::Action::Adopt
+            && statement.commission_selection.is_some()
+            && statement.reserve_selection.is_none()
+            && statement.outputs.len() == 1
+    } else {
+        matches!(
+            statement.action,
+            cec_nam::dpos::Action::CaptureReserve | cec_nam::dpos::Action::RealizeReserve
+        )
+    };
+    if !allowed
+        || statement.payout_atoms != 0
+        || statement.payout_commitment.is_some()
+        || statement.nam_context != descriptor.nam_context().identity()
+    {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+fn audit_transfer_free_dpos_native_positions(
+    store: &mut WalletStore,
+    replay: &mut impl DposRecoveryView,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    if !(genesis.ledger().descriptor().dpos_reserve_recovery()
+        || genesis.ledger().descriptor().dpos_share_recovery())
+    {
+        return Err(WalletError::Network);
+    }
+    let count = replay.payment_count()?;
+    if store.metadata()?.public_scan_count != count {
+        return Err(WalletError::History);
+    }
+    let prefix = CurrentIndexKey::new(b"public-payment/")?;
+    let mut cursor = None;
+    let mut covered = std::collections::BTreeSet::new();
+    loop {
+        let page = store.engine.prefix(
+            prefix.as_bytes(),
+            cursor.as_ref(),
+            32,
+            crate::indexed_store::MAX_PAGE_BYTES,
+        )?;
+        for (key, raw) in page.rows {
+            let position: PaymentPositionData = decode(&raw)?;
+            if position.global_index >= count || !covered.insert(position.global_index) {
+                return Err(WalletError::History);
+            }
+            check_transfer_free_dpos_native_position(replay, &key, &position, genesis)?;
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if u64::try_from(covered.len()).map_err(|_| WalletError::Limit)? != count {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+
+/// The protected owner can have a positive pending Reserve and no liquid note
+/// or claim output. Authenticate that ownership against the exact native replay
+/// before recovery can acquire a writable successor.
+#[cfg(feature = "pndr-send-candidate")]
+fn audit_joint_dpos_history(
+    store: &mut WalletStore,
+    replay: &mut impl DposRecoveryView,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    store.audit_dpos_owner()?;
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if dpos_inventory::supports(genesis.ledger().descriptor()) {
+        audit_commission_inventory(store, replay, genesis.ledger(), InventoryCompletion::Retain)?;
+        return Ok(());
+    }
+    let plans = store.dpos_plans()?;
+    if plans.is_empty() {
+        return Ok(());
+    }
+    let state = replay
+        .staking()
+        .map_err(|_| WalletError::History)?
+        .ok_or(WalletError::Network)?;
+    let descriptor = genesis.ledger().descriptor();
+    let verifier =
+        cec_nam::proof::Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
+            .map_err(|_| WalletError::Artifact)?;
+    for plan in plans {
+        let statement = plan.public()?;
+        if statement.binding != state.binding()
+            || statement.profile != cec_nam::dpos::Artifacts::profile()
+            || statement.nam_context != descriptor.nam_context().identity()
+            || !replay
+                .accepted_root(&plan.native_root)
+                .map_err(|_| WalletError::History)?
+        {
+            return Err(WalletError::History);
+        }
+        let status = store.dpos_status(&plan.id)?;
+        if let Some(candidate) = store.dpos_candidate(&plan.id)? {
+            let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE)
+                .map_err(|_| WalletError::Artifact)?;
+            let checked = verifier.verify(&bytes).map_err(|_| WalletError::Crypto)?;
+            if checked.identity() != candidate.id
+                || checked
+                    .dpos_claim()
+                    .is_none_or(|claim| claim.statement() != &statement)
+                || status
+                    .confirmed
+                    .is_some_and(|at| replay.applied(&candidate.id).ok().flatten() != Some(at))
+            {
+                return Err(WalletError::History);
+            }
+        }
+        if status.confirmed.is_some() {
+            for (commitment, _) in &statement.outputs {
+                if !state.commitments().contains(commitment) {
+                    return Err(WalletError::History);
+                }
+            }
+            if statement.action == cec_nam::dpos::Action::RealizeReserve {
+                let result = state
+                    .reserve_result_by_identity(statement.entitlement)
+                    .map_err(|_| WalletError::History)?;
+                if result.realized_height != status.confirmed.map(|at| at.0)
+                    || statement
+                        .outputs
+                        .iter()
+                        .map(|(_, metadata)| metadata.clone())
+                        .collect::<Vec<_>>()
+                        != vec![result.metadata().map_err(|_| WalletError::History)?]
+                {
+                    return Err(WalletError::History);
+                }
+            }
+        }
+    }
+    for row in store.dpos_results()? {
+        let result = state
+            .reserve_result_by_identity(row.identity)
+            .map_err(|_| WalletError::History)?;
+        if !row.matches(result)
+            || row.binding != state.binding()
+            || row.profile != cec_nam::dpos::Artifacts::profile()
+            || row.nam_context != descriptor.nam_context().identity()
+            || replay
+                .applied(&row.transaction)
+                .map_err(|_| WalletError::History)?
+                != Some((row.applied_height, row.index))
+        {
+            return Err(WalletError::History);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl WalletStore {
+    /// P10 has no ordinary monetary workflow. Check both the maintained
+    /// inventory APIs and one-row namespace probes so orphan rows cannot hide
+    /// behind zero counters. Enrolled receive-key grants remain retained.
+    pub(crate) fn audit_p10_empty_ordinary_rows(&mut self) -> Result<()> {
+        self.ensure_committed()?;
+        let metadata = self.metadata()?;
+        if metadata.operation_count != 0
+            || metadata.receipt_count != 0
+            || metadata.intent_count != 0
+            || metadata.active_ordinary != 0
+            || metadata.active_recovery != 0
+            || metadata.swap_count != 0
+            || metadata.native_control_count != 0
+            || metadata.seed_only_guard
+            || metadata.contradiction_guard
+            || metadata.completion.ordinary_open != 0
+            || metadata.completion.recovery_open != 0
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let progress = self.pndr_progress()?;
+        let (notes, next) = self.current_note_page(None, 1)?;
+        let (ordinary_notes, locks) = self.inspection_notes_and_locks()?;
+        if progress.delivered != 0
+            || progress.reconciled != 0
+            || progress.completed != 0
+            || !progress.cursor.is_empty()
+            || !notes.is_empty()
+            || next.is_some()
+            || !ordinary_notes.is_empty()
+            || !locks.is_empty()
+            || !self.nam_notes(None, 1)?.is_empty()
+            || !self.pndr_imported_nullifiers(None, 1)?.is_empty()
+            || !self.pndr_send_commands(1)?.is_empty()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for prefix in [
+            b"p/nam-note".as_slice(),
+            b"p/nam-commitment/",
+            b"p/nam-delivery/",
+            b"p/nam-send-",
+            b"p/nam-authority/",
+            b"p/nam-authority-sequence/",
+            b"p/nam-owner-authorized-proof-recovery/",
+            b"p/intent",
+            b"p/op/",
+            b"p/op-seq/",
+            b"p/receipt",
+            b"p/note",
+            b"p/swap-",
+            b"p/s25-workflow/",
+            b"p/child/",
+            b"p/candidate/",
+            b"p/receiver-command/",
+            b"p/invalidation/",
+            b"p/terminal-",
+            b"p/credit-",
+            b"p/recovery-budget",
+            b"p/native-control-event/",
+        ] {
+            let page = self
+                .engine
+                .prefix(prefix, None, 1, crate::indexed_store::MAX_PAGE_BYTES)?;
+            if !page.rows.is_empty() || page.next.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        for prefix in [
+            b"note/".as_slice(),
+            b"note-event/",
+            b"lock/",
+            b"state/",
+            b"nam-delivery-state/",
+            b"active/",
+            b"active-intent/",
+            b"original/",
+            b"lineage/",
+            b"candidate/",
+            b"receipt-final/",
+            b"proof-intent/",
+            b"swap-",
+            b"s25-",
+            b"completion/",
+            b"recovery-budget/",
+            b"invalidation/",
+            b"native-control-budget/",
+        ] {
+            let prefix = CurrentIndexKey::new(prefix)?;
+            let page = self.engine.prefix(
+                prefix.as_bytes(),
+                None,
+                1,
+                crate::indexed_store::MAX_PAGE_BYTES,
+            )?;
+            if !page.rows.is_empty() || page.next.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
+    }
+
+    /// A closed P10-only ordinary-state guard. It cannot authorize a restore;
+    /// callers separately retain full native DPoS and private ownership audits.
+    pub(crate) fn audit_p10_zero_ordinary_state(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        ordinary_root: Id,
+        ordinary_size: u64,
+    ) -> Result<()> {
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_reserve_recovery()
+            || !descriptor.network_admission_allowed()
+            || ordinary_root != genesis.ledger().root()
+            || ordinary_size != genesis.ledger().tree_size()
+        {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        if self.dpos_results()?.iter().filter(|r| r.amount > 0).count() != 1 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.audit_transfer_free_owner_binding(genesis, &binding)
+    }
+
+    pub(crate) fn audit_p11_zero_ordinary_state(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        ordinary_root: Id,
+        ordinary_size: u64,
+    ) -> Result<()> {
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_share_recovery()
+            || !descriptor.network_admission_allowed()
+            || ordinary_root != genesis.ledger().root()
+            || ordinary_size != genesis.ledger().tree_size()
+            || !self.dpos_results()?.is_empty()
+        {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        self.audit_transfer_free_owner_binding(genesis, &binding)
+    }
+
+    fn audit_transfer_free_owner_binding(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        binding: &cec_core::pndr_p6_binding::Binding,
+    ) -> Result<()> {
+        let descriptor = genesis.ledger().descriptor();
+        let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
+        let owner = cec_nam::note::owner(secret.field())
+            .map(cec_nam::note::FieldBytes::from_field)
+            .map_err(|_| WalletError::Crypto)?;
+        let metadata = self.metadata()?;
+        let native = genesis.ledger().context();
+        let private_binding = metadata.binding.as_ref().ok_or(WalletError::Network)?;
+        if binding.owners.len() != 1
+            || binding.owners[0].owner_key != owner.bytes()
+            || metadata.network != native.network
+            || metadata.profile != native.profile
+            || private_binding.config != native.config
+            || private_binding.genesis != genesis.ledger().genesis_hash()
+            || descriptor
+                .nam_genesis()
+                .partition()
+                .liquid_allocations()
+                .iter()
+                .any(|a| a.owner == owner)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.audit_dpos_owner()?;
+        self.audit_p10_empty_ordinary_rows()
+    }
+}
+
+/// Recheck the exact current selected native view after fresh suffix progress
+/// and normal successor reopen. Downloaded bytes themselves grant no authority.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn audit_p10_reserve_recovery(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    if !genesis.ledger().descriptor().dpos_reserve_recovery()
+        || view.network_descriptor().bytes() != genesis.ledger().descriptor().bytes()
+        || view.context() != genesis.ledger().context()
+        || view.genesis_hash() != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    store.check_joint_selection(view.selection_hash())?;
+    audit_joint_dpos_history(store, view, genesis)?;
+    audit_transfer_free_dpos_native_positions(store, view, genesis)?;
+    audit_commission_inventory(store, view, genesis.ledger(), InventoryCompletion::Complete)?;
+    store.audit_p10_zero_ordinary_state(genesis, view.root(), view.tree_size())?;
+    store.check_joint_selection(view.selection_hash())
+}
+/// The P11 audit is selected by original admitted trust, never by recovered
+/// rows. This summary exposes public claim facts and one-way private digests;
+/// it cannot supply an opening or a claim selector to restoration.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn audit_p11_share_recovery_summary(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<serde_json::Value> {
+    if !genesis.ledger().descriptor().dpos_share_recovery()
+        || view.network_descriptor().bytes() != genesis.ledger().descriptor().bytes()
+        || view.context() != genesis.ledger().context()
+        || view.genesis_hash() != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    store.check_joint_selection(view.selection_hash())?;
+    audit_joint_dpos_history(store, view, genesis)?;
+    audit_transfer_free_dpos_native_positions(store, view, genesis)?;
+    let summary = audit_p11_share_state(store, view, genesis, true)?;
+    store.audit_p11_zero_ordinary_state(genesis, view.root(), view.tree_size())?;
+    store.check_joint_selection(view.selection_hash())?;
+    Ok(summary)
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn audit_p11_share_recovery(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    audit_p11_share_recovery_summary(store, view, genesis).map(|_| ())
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn audit_p11_share_state(
+    store: &mut WalletStore,
+    view: &mut impl DposRecoveryView,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    require_complete: bool,
+) -> Result<serde_json::Value> {
+    if !genesis.ledger().descriptor().dpos_share_recovery() {
+        return Err(WalletError::Network);
+    }
+    // Preserve the original narrow live profile; the shared semantic audit
+    // does not select or widen admission from recovered data.
+    let plans = store.dpos_plans()?;
+    if plans.len() > 2 || !store.dpos_results()?.is_empty() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut pending = 0usize;
+    for plan in &plans {
+        let inclusion = match store.dpos_candidate(&plan.id)? {
+            Some(candidate) => view.applied(&candidate.id)?,
+            None => None,
+        };
+        if inclusion.is_none() {
+            pending += 1;
+        }
+    }
+    if pending > 1 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let summary = audit_commission_inventory(
+        store,
+        view,
+        genesis.ledger(),
+        if require_complete {
+            InventoryCompletion::Complete
+        } else {
+            InventoryCompletion::Retain
+        },
+    )?;
+    if require_complete && summary.claims.is_empty() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    // Preserve P11's original single-owner/global shape restriction. The core
+    // audit's owner-scoped coverage does not broaden this live wrapper.
+    let state = view.staking()?.ok_or(WalletError::Network)?;
+    if state.commitments().len() != summary.claims.len()
+        || view.payment_count()? != summary.claims.len() as u64
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    serde_json::to_value(summary).map_err(|_| WalletError::Artifact)
+}
+
+/// Test-only detached encrypted DATA audit against a genuine selected native
+/// view. Its synthetic private selector is intentionally never writer authority.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn audit_p11_share_native_projection(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<()> {
+    audit_joint_dpos_history(store, view, genesis)?;
+    audit_transfer_free_dpos_native_positions(store, view, genesis)?;
+    audit_p11_share_state(store, view, genesis, true)?;
+    store.audit_p11_zero_ordinary_state(genesis, view.root(), view.tree_size())
+}
+
 /// Actual recovered store remains private to the recovery coordinator. DATA
 /// audits do not expose a writer, selected view or a public replay capability.
 pub(crate) struct GuardedJointRecovery {
@@ -1660,6 +2280,21 @@ impl HistoryBoundJointRecovery {
         public_directory: &Path,
     ) -> Result<(WalletStore, cec_abci::incremental::VerifiedIncremental)> {
         self.check_current()?;
+        // Retention is intentionally permissive for uncertain protected work.
+        // Recovery completion must establish the stricter supported inventory
+        // before activating any publication/writer authority.
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if genesis.ledger().descriptor().dpos_share_recovery() {
+            audit_p11_share_state(&mut self.guarded.store, &mut self.replay, genesis, true)?;
+        } else if dpos_inventory::supports(genesis.ledger().descriptor()) {
+            audit_commission_inventory(
+                &mut self.guarded.store,
+                &mut self.replay,
+                genesis.ledger(),
+                InventoryCompletion::Complete,
+            )?;
+        }
+
         self.guarded
             .store
             .engine
@@ -3139,6 +3774,10 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     [
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
         cec_core::pndr_p6_binding::RUN_ROOT,
+        cec_core::pndr_p7_binding::RUN_ROOT,
+        cec_core::pndr_p9_binding::RUN_ROOT,
+        cec_core::pndr_p10_binding::RUN_ROOT,
+        cec_core::pndr_p11_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -3162,6 +3801,10 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
     let run = s28_archive_run(path)?;
     Ok(
         if run == Path::new(cec_core::pndr_p6_binding::RUN_ROOT)
+            || run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
+            || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
+            || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
+            || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -3177,6 +3820,21 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
 #[cfg(feature = "pndr-send-candidate")]
 fn replacement_archive_projection(run: &Path) -> bool {
     run.parent().is_some_and(|parent| parent.ends_with("S30"))
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
+    if run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
+        || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
+        || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
+        || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
+    {
+        &["p"]
+    } else if recovering {
+        &["q", "r"]
+    } else {
+        &["p", "q", "r"]
+    }
 }
 
 #[cfg(feature = "pndr-send-candidate")]
@@ -3197,11 +3855,7 @@ fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path:
             Err(_) => return Err(WalletError::Permissions),
         };
     let base = if recovering { &recovery } else { &run };
-    let roles: &[&str] = if recovering {
-        &["q", "r"]
-    } else {
-        &["p", "q", "r"]
-    };
+    let roles = s28_archive_roles(&run, recovering);
     let mut selected = None;
     for role in roles {
         let endpoint = base.join(role);
@@ -3431,6 +4085,470 @@ mod dpos_i5_archive_scope_tests {
             archive_chunk_bytes(Capacity::DposI5LocalV1),
             cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
         );
+    }
+
+    #[test]
+    fn original_operator_archive_scope_keeps_original_single_endpoint_and_exact_capacity() {
+        for selected_root in [
+            cec_core::pndr_p7_binding::RUN_ROOT,
+            cec_core::pndr_p9_binding::RUN_ROOT,
+            cec_core::pndr_p10_binding::RUN_ROOT,
+            cec_core::pndr_p11_binding::RUN_ROOT,
+        ] {
+            let root = Path::new(selected_root);
+            for child in [
+                "p/archive-work/input",
+                "w/operator/publication-bootstrap/native.archive",
+            ] {
+                assert_eq!(s28_archive_run(&root.join(child)).unwrap(), root);
+                assert_eq!(
+                    local_archive_capacity(&root.join(child)).unwrap(),
+                    Capacity::DposI5LocalV1
+                );
+            }
+            assert_eq!(s28_archive_roles(root, false), &["p"]);
+            assert!(!replacement_archive_projection(root));
+            assert_eq!(s28_archive_roles(root, true), &["p"]);
+            for invalid in [
+                root.parent().unwrap().join("run-02/p/archive"),
+                std::path::PathBuf::from(format!("{}-other/p/archive", root.display())),
+                root.join("../run-02/p/archive"),
+            ] {
+                assert!(local_archive_capacity(&invalid).is_err());
+            }
+        }
+        assert_eq!(
+            s28_archive_roles(Path::new(cec_core::pndr_p6_binding::RUN_ROOT), false),
+            &["p", "q", "r"]
+        );
+        assert!(archive_reader_tag(Capacity::DposI5LocalV1, ArchiveCodec::S28LocalV1).is_err());
+    }
+
+    /// Exact P10 pending-Reserve archive diagnosis. It reconstructs a separate
+    /// guarded scratch from the already imported provider archive, uses only
+    /// original kit trust/public native tools, and never opens the lost device
+    /// or any provider/network service. No restored writer can be activated here.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    #[ignore = "one explicitly authorized P10 run02 exact archived-history diagnostic"]
+    fn retained_p10_archive_history_diagnostic() {
+        use std::{
+            io::Write,
+            os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            sync::{Arc, atomic::AtomicBool},
+            time::{Duration, Instant},
+        };
+        fn bytes(path: &Path, limit: usize) -> Zeroizing<Vec<u8>> {
+            assert!(path.is_absolute() && path.canonicalize().ok().as_deref() == Some(path));
+            Zeroizing::new(
+                crate::secret_store::read_private(path, limit)
+                    .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_PRIVATE_INPUT")),
+            )
+        }
+        fn pinned(path: &Path, length: usize, hash: &str) -> Zeroizing<Vec<u8>> {
+            let raw = bytes(path, length);
+            assert!(raw.len() == length, "P10_DIAGNOSTIC_PIN_LENGTH");
+            assert!(
+                hex::encode(Sha256::digest(raw.as_slice())) == hash,
+                "P10_DIAGNOSTIC_PIN_HASH"
+            );
+            raw
+        }
+        fn fingerprint(root: &Path) -> (String, u64, u64) {
+            fn visit(
+                root: &Path,
+                path: &Path,
+                digest: &mut Sha256,
+                count: &mut u64,
+                total: &mut u64,
+            ) {
+                let metadata = std::fs::symlink_metadata(path)
+                    .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_FINGERPRINT_METADATA"));
+                assert!(
+                    !metadata.file_type().is_symlink(),
+                    "P10_DIAGNOSTIC_FINGERPRINT_SYMLINK"
+                );
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes();
+                digest.update((relative.len() as u64).to_be_bytes());
+                digest.update(relative);
+                digest.update((metadata.mode() & 0o7777).to_be_bytes());
+                if metadata.is_dir() {
+                    digest.update([0]);
+                    let mut entries = std::fs::read_dir(path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .collect::<Vec<_>>();
+                    entries.sort();
+                    for entry in entries {
+                        visit(root, &entry, digest, count, total);
+                    }
+                } else {
+                    assert!(metadata.is_file(), "P10_DIAGNOSTIC_FINGERPRINT_FILE");
+                    digest.update([1]);
+                    let raw = std::fs::read(path).unwrap();
+                    digest.update((raw.len() as u64).to_be_bytes());
+                    digest.update(Sha256::digest(&raw));
+                    *count += 1;
+                    *total += raw.len() as u64;
+                }
+            }
+            let mut digest = Sha256::new();
+            let (mut count, mut total) = (0, 0);
+            visit(root, root, &mut digest, &mut count, &mut total);
+            (hex::encode(digest.finalize()), count, total)
+        }
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-02",
+        );
+        let failed = root.join("restored/operator");
+        let before = fingerprint(&failed);
+        let original = Original(
+            pinned(
+                &failed.join("original-inputs/original"),
+                160,
+                "2f1420ce3a1ce3d485d94573fa609365b03b035ba3923634f8881e4dc4b6cd0d",
+            )
+            .as_slice()
+            .try_into()
+            .unwrap(),
+        );
+        let carrier = failed.join("archive-work/archive-owner-6ecf6817831189e690c7e69c31aa19c9");
+        let archive = carrier.join("native.recovered");
+        let _archive_pin = pinned(
+            &archive,
+            982330,
+            "29065a6933e4a3005e9d6c386fdf3b30f3cc8671652c3a215110c189947f0303",
+        );
+        let descriptor = pinned(
+            &carrier.join("descriptor.recovered"),
+            1534,
+            "eac2b928408d3d6753caff3e645fd8c446e66ef5d268697bb91bbe30adbeb4b9",
+        );
+        let history_raw = pinned(
+            &failed.join("original-inputs/history-trust"),
+            11007,
+            "68baa0a6811092ded70f6a5cfdb4734b04125d0c9d3a53c35efc9185b10fa021",
+        );
+        let saved =
+            crate::pndr_owner_restore::P10HistorySourceV1::decode(&history_raw, &original.0)
+                .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_ORIGINAL_TRUST"));
+        let trust = saved
+            .history
+            .initialization_trust()
+            .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_INITIALIZATION_TRUST"));
+        let authorization = saved
+            .history
+            .authorization()
+            .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_ORIGINAL_PERMIT"));
+        assert!(
+            authorization.as_slice()
+                == bytes(&root.join("native/pndr-local-authorization.json"), 262144).as_slice(),
+            "P10_DIAGNOSTIC_PUBLIC_PERMIT_CHANGED"
+        );
+        let engine_path = root.join("native/engine-genesis.json");
+        let engine = bytes(&engine_path, 32 * 1024 * 1024);
+        assert!(
+            hex::encode(Sha256::digest(engine.as_slice()))
+                == saved.history.source.engine_genesis_sha256_hex,
+            "P10_DIAGNOSTIC_ENGINE_CHANGED"
+        );
+        let helper_sha: [u8; 32] = hex::decode(&saved.history_helper_sha256_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let _helper = PinnedArchiveWorker::pin(&saved.history_helper_path, helper_sha)
+            .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_HELPER_CHANGED"));
+        let artifacts = Arc::new(
+            cec_nam::proof::Artifacts::derive()
+                .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_COMPILED_ARTIFACTS")),
+        );
+        assert!(
+            artifacts.identity() == trust.genesis.proof,
+            "P10_DIAGNOSTIC_PROOF_CHANGED"
+        );
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let genesis = cec_abci::genesis::ApplicationGenesis::load_dpos_p10_local_with_cancel(
+            &saved.history_helper_path,
+            &engine_path,
+            Sha256::digest(engine.as_slice()).into(),
+            original.0[32..64].try_into().unwrap(),
+            artifacts,
+            &trust,
+            &authorization,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_ADMITTED_GENESIS"));
+        let scratch = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/dpos-s05-p10-build/history-diagnostic-03",
+        );
+        assert!(
+            matches!(std::fs::symlink_metadata(scratch), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "P10_DIAGNOSTIC_ABSENT_SCRATCH"
+        );
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(scratch)
+            .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_FRESH_SCRATCH"));
+        let mut recovered = import_joint(
+            &original,
+            &descriptor,
+            &archive,
+            &scratch.join("quarantine"),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_EXACT_ARCHIVE_IMPORT"));
+        // Read-only counters explain the closed ordinary-state refusal. No
+        // cursor, note, opening, owner key or runtime row contents are emitted.
+        let store = &mut recovered.store;
+        let metadata = store.metadata().unwrap().clone();
+        let progress = store.pndr_progress().unwrap();
+        let (note_page, note_next) = store.current_note_page(None, 1).unwrap();
+        let (notes, locks) = store.inspection_notes_and_locks().unwrap();
+        let nam_notes = store.nam_notes(None, 1).unwrap().len();
+        let imported_nullifiers = store.pndr_imported_nullifiers(None, 1).unwrap().len();
+        let send_commands = store.pndr_send_commands(1).unwrap().len();
+        let plans = store.dpos_plans().unwrap();
+        let results = store.dpos_results().unwrap();
+        let secret = crate::nam_spending_secret(&*store.seed_copy().unwrap()).unwrap();
+        let owner = cec_nam::note::owner(secret.field())
+            .map(cec_nam::note::FieldBytes::from_field)
+            .unwrap();
+        let permit = genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .unwrap();
+        let binding =
+            cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"]).unwrap();
+        let mut present_namespaces = Vec::new();
+        for (current, prefixes) in [
+            (
+                false,
+                vec![
+                    "p/nam-note",
+                    "p/nam-commitment/",
+                    "p/nam-delivery/",
+                    "p/nam-send-",
+                    "p/nam-authority/",
+                    "p/nam-authority-sequence/",
+                    "p/nam-owner-authorized-proof-recovery/",
+                    "p/intent",
+                    "p/op/",
+                    "p/op-seq/",
+                    "p/receipt",
+                    "p/note",
+                    "p/swap-",
+                    "p/s25-workflow/",
+                    "p/child/",
+                    "p/candidate/",
+                    "p/receiver-command/",
+                    "p/invalidation/",
+                    "p/terminal-",
+                    "p/credit-",
+                    "p/recovery-budget",
+                    "p/native-control-event/",
+                ],
+            ),
+            (
+                true,
+                vec![
+                    "note/",
+                    "note-event/",
+                    "lock/",
+                    "state/",
+                    "nam-delivery-state/",
+                    "active/",
+                    "active-intent/",
+                    "original/",
+                    "lineage/",
+                    "candidate/",
+                    "receipt-final/",
+                    "proof-intent/",
+                    "public-payment/",
+                    "swap-",
+                    "s25-",
+                    "completion/",
+                    "recovery-budget/",
+                    "invalidation/",
+                    "native-control-budget/",
+                ],
+            ),
+        ] {
+            for prefix in prefixes {
+                let key = if current {
+                    CurrentIndexKey::new(prefix.as_bytes())
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    prefix.as_bytes().to_vec()
+                };
+                let page = store
+                    .engine
+                    .prefix(&key, None, 1, crate::indexed_store::MAX_PAGE_BYTES)
+                    .unwrap();
+                present_namespaces.push(serde_json::json!({"current":current,"namespace":prefix,
+                    "present":!page.rows.is_empty(),"has_next":page.next.is_some()}));
+            }
+        }
+        let counter_diagnostic = serde_json::json!({
+            "descriptor_p10_recovery":genesis.ledger().descriptor().dpos_reserve_recovery(),
+            "descriptor_admission_allowed":genesis.ledger().descriptor().network_admission_allowed(),
+            "metadata_network_matches":metadata.network==genesis.ledger().context().network,
+            "metadata_profile_matches":metadata.profile==genesis.ledger().context().profile,
+            "metadata_config_matches":metadata.binding.as_ref().is_some_and(|b|b.config==genesis.ledger().context().config),
+            "metadata_genesis_matches":metadata.binding.as_ref().is_some_and(|b|b.genesis==genesis.ledger().genesis_hash()),
+            "public_scan_count":metadata.public_scan_count,"operation_count":metadata.operation_count,"receipt_count":metadata.receipt_count,"intent_count":metadata.intent_count,
+            "active_ordinary":metadata.active_ordinary,"active_recovery":metadata.active_recovery,"swap_count":metadata.swap_count,
+            "native_control_count":metadata.native_control_count,"seed_only_guard":metadata.seed_only_guard,
+            "contradiction_guard":metadata.contradiction_guard,"ordinary_completion_open":metadata.completion.ordinary_open,
+            "recovery_completion_open":metadata.completion.recovery_open,"delivered":progress.delivered,
+            "reconciled":progress.reconciled,"completed":progress.completed,"cursor_length":progress.cursor.len(),
+            "note_page_count":note_page.len(),"note_page_has_next":note_next.is_some(),"ordinary_note_count":notes.len(),
+            "lock_count":locks.len(),"nam_note_count":nam_notes,"imported_nullifier_count":imported_nullifiers,
+            "send_command_count":send_commands,"dpos_plan_count":plans.len(),
+            "dpos_plan_roots_match_genesis":plans.iter().map(|p|p.native_root==genesis.ledger().root()).collect::<Vec<_>>(),
+            "positive_result_count":results.iter().filter(|r|r.amount>0).count(),
+            "selected_owner_matches":binding.owners.len()==1 && binding.owners[0].owner_key==owner.bytes(),
+            "genesis_owner_liquid_allocations":genesis.ledger().descriptor().nam_genesis().partition().liquid_allocations()
+                .iter().filter(|a|a.owner==owner).count(),
+            "ordinary_namespaces":present_namespaces,
+            "empty_ordinary_audit_error":store.audit_p10_empty_ordinary_rows().err().map(|e|e.to_string())});
+        // This input cache is deliberately absent: recovery must materialize
+        // the protected original prefix solely from its archived dependencies.
+        let result = recovered.verify_history_classified(
+            &genesis,
+            &scratch.join("public-pages"),
+            &saved.history_helper_path,
+            &engine_path,
+            &scratch.join("no-external-history"),
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        );
+        let (verified, stage, class, error) = match result {
+            Ok(mut bound) => {
+                let prefix = CurrentIndexKey::new(b"public-payment/").unwrap();
+                let page = bound
+                    .guarded
+                    .store
+                    .engine
+                    .prefix(
+                        prefix.as_bytes(),
+                        None,
+                        1,
+                        crate::indexed_store::MAX_PAGE_BYTES,
+                    )
+                    .unwrap();
+                assert!(
+                    page.rows.len() == 1,
+                    "P10_DIAGNOSTIC_ACTUAL_CAPTURE_POSITION"
+                );
+                let (key, raw) = &page.rows[0];
+                let position: PaymentPositionData = decode(raw).unwrap();
+                check_transfer_free_dpos_native_position(
+                    &mut bound.replay,
+                    key,
+                    &position,
+                    &genesis,
+                )
+                .unwrap();
+                let mut changed = position.clone();
+                changed.first_position = changed.first_position.checked_add(1).unwrap();
+                assert!(
+                    check_transfer_free_dpos_native_position(
+                        &mut bound.replay,
+                        key,
+                        &changed,
+                        &genesis
+                    )
+                    .is_err(),
+                    "P10_DIAGNOSTIC_CHANGED_POSITION_REFUSES"
+                );
+                changed = position.clone();
+                changed.global_index = bound.replay.payment_count().unwrap();
+                assert!(
+                    check_transfer_free_dpos_native_position(
+                        &mut bound.replay,
+                        key,
+                        &changed,
+                        &genesis
+                    )
+                    .is_err(),
+                    "P10_DIAGNOSTIC_ORPHAN_POSITION_REFUSES"
+                );
+                let mut wrong_key = key.clone();
+                *wrong_key.last_mut().unwrap() ^= 1;
+                assert!(
+                    check_transfer_free_dpos_native_position(
+                        &mut bound.replay,
+                        &wrong_key,
+                        &position,
+                        &genesis
+                    )
+                    .is_err(),
+                    "P10_DIAGNOSTIC_WRONG_TX_KEY_REFUSES"
+                );
+                let mut native = bound.replay.payment(position.global_index).unwrap();
+                let candidate = cec_nam::operation::Candidate::decode(&native.payment).unwrap();
+                let mut wrong_action = candidate;
+                wrong_action.body.kind = cec_nam::operation::Kind::Transfer;
+                wrong_action.body.nullifiers = vec![wrong_action.body.root];
+                wrong_action.body.outputs = vec![wrong_action.body.root];
+                // Canonical detached DATA with a wrong operation class. Its
+                // reused proof is never verified, signed, replayed or applied.
+                native.payment = wrong_action.encode().unwrap();
+                native.tx = wrong_action.identity().unwrap();
+                let wrong_key = current_key(b"public-payment/", &native.tx).unwrap();
+                assert!(
+                    check_transfer_free_dpos_native_position_row(
+                        wrong_key.as_bytes(),
+                        &position,
+                        &native,
+                        &genesis
+                    )
+                    .is_err(),
+                    "P10_DIAGNOSTIC_WRONG_ACTION_REFUSES"
+                );
+                drop(bound);
+                (true, None, None, None)
+            }
+            Err(failure) => (
+                false,
+                failure.replay.as_ref().map(|f| f.stage_code()),
+                failure.replay.as_ref().map(|f| f.source_class_code()),
+                Some(failure.error.to_string()),
+            ),
+        };
+        let after = fingerprint(&failed);
+        let record = serde_json::json!({"schema":"cec-dpos-p10-exact-archive-history-diagnostic-v1",
+            "history_verified":verified,"replay_stage":stage,"replay_class":class,"wallet_error":error,
+            "ordinary_state_diagnostic":counter_diagnostic,
+            "original_partial_before":before,"original_partial_after":after,
+            "original_partial_unchanged":before==after,"provider_or_native_actions":0,"proofs_created":0,
+            "original_sources":"AUTHENTICATED_ARCHIVE_ONLY","writer_activated":false,
+            "native_position_refusals_exercised":verified});
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(scratch.join("result.json"))
+            .unwrap_or_else(|_| panic!("P10_DIAGNOSTIC_RESULT_FILE"));
+        output
+            .write_all(&serde_json::to_vec(&record).unwrap())
+            .and_then(|_| output.sync_all())
+            .unwrap();
+        File::open(scratch)
+            .and_then(|directory| directory.sync_all())
+            .unwrap();
+        eprintln!("P10_HISTORY_DIAGNOSTIC={record}");
+        assert!(before == after, "P10_DIAGNOSTIC_ORIGINAL_PARTIAL_CHANGED");
+        assert!(verified, "P10_DIAGNOSTIC_HISTORY_REFUSED");
     }
 
     /// One offline diagnostic of capture028's already authenticated archive.

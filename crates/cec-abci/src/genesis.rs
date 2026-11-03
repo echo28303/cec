@@ -328,7 +328,7 @@ impl ApplicationGenesis {
             authorization,
             cancel,
             deadline,
-            false,
+            5,
         )
     }
     /// A separate, descriptor-bound local permit selects P6 native financial admission. An
@@ -377,7 +377,203 @@ impl ApplicationGenesis {
             authorization,
             cancel,
             deadline,
-            true,
+            6,
+        )
+    }
+    /// A separate, descriptor-bound local permit selects P7 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p7_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p7_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p7_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            7,
+        )
+    }
+    /// A separate, descriptor-bound local permit selects P11 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p11_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p11_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p11_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            11,
+        )
+    }
+    /// A separate, descriptor-bound local permit selects P10 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p10_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p10_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p10_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            10,
+        )
+    }
+    /// A separate, descriptor-bound local permit selects P9 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p9_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_p9_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_p9_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            9,
         )
     }
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -391,7 +587,7 @@ impl ApplicationGenesis {
         authorization: &[u8],
         cancel: Arc<AtomicBool>,
         deadline: Instant,
-        p6: bool,
+        profile: u8,
     ) -> Result<Self, BootstrapError> {
         let mut genesis = Self::load_nam_with_cancel(
             helper,
@@ -407,14 +603,26 @@ impl ApplicationGenesis {
         if genesis.ledger.staking().is_none() {
             return Err(BootstrapError::Contract);
         }
-        if p6 {
-            genesis
+        match profile {
+            11 => genesis
                 .ledger
-                .authorize_dpos_p6_local(authorization, expected_engine_sha256)?;
-        } else {
-            genesis
+                .authorize_dpos_p11_local(authorization, expected_engine_sha256)?,
+            10 => genesis
                 .ledger
-                .authorize_dpos_p5_local(authorization, expected_engine_sha256)?;
+                .authorize_dpos_p10_local(authorization, expected_engine_sha256)?,
+            9 => genesis
+                .ledger
+                .authorize_dpos_p9_local(authorization, expected_engine_sha256)?,
+            7 => genesis
+                .ledger
+                .authorize_dpos_p7_local(authorization, expected_engine_sha256)?,
+            6 => genesis
+                .ledger
+                .authorize_dpos_p6_local(authorization, expected_engine_sha256)?,
+            5 => genesis
+                .ledger
+                .authorize_dpos_p5_local(authorization, expected_engine_sha256)?,
+            _ => return Err(BootstrapError::Contract),
         }
         // NativeExecutable has already pinned the actual open observer against
         // this immutable build lock; bind that same identity to the selected exact permit.
@@ -703,7 +911,11 @@ impl ApplicationGenesis {
             let profile = staking.config().local_profile;
             let fixed_four = profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
-                || profile == cec_core::pndr_s28_capacity::DposP6Local::identity();
+                || profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
+                || profile == cec_core::pndr_s28_capacity::DposP7Local::identity()
+                || profile == cec_core::pndr_s28_capacity::DposP9Local::identity()
+                || profile == cec_core::pndr_s28_capacity::DposP10Local::identity()
+                || profile == cec_core::pndr_s28_capacity::DposP11Local::identity();
             if !fixed_four && profile != cec_core::pndr_s28_capacity::DposI5Local::identity() {
                 return Err(BootstrapError::Contract);
             }

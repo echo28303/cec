@@ -16,6 +16,8 @@ use serde_json::Value;
 use std::{collections::BTreeSet, str::FromStr, sync::Arc};
 
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+/// Prospective P8 K12 owner-shape bound for prepaid dependency capacity.
+pub const P8_OWNER_CANDIDATE_BYTES: usize = 16 * 1024;
 // Retained interface names for the S09 recovery and swap consumer ports. Current
 // NAM has no runtime recovery/supply/swap operation until its complete transition.
 pub const RECOVERY_CONTRACT: &str = "cec-safe-contention-recovery-v1";
@@ -107,12 +109,22 @@ impl NetworkDescriptor {
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let core_handover = v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
+        let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let reward_only = v["schema_version"] == "cec-network-dpos-s05-p3-local-v1";
         let owner_transfer = v["schema_version"] == "cec-network-dpos-s05-p6-local-v1";
-        let native_financial =
-            owner_transfer || v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
+        let share_recovery = v["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
+        let commission_share =
+            share_recovery || v["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
+        let reserve_recovery = v["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
+        let reserve_capture =
+            reserve_recovery || v["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
+        let native_financial = owner_transfer
+            || commission_share
+            || reserve_capture
+            || v["schema_version"] == "cec-network-dpos-s05-p5-local-v1";
         let dpos = core_commission
             || core_handover
+            || core_reserve
             || reward_only
             || native_financial
             || v["schema_version"] == "cec-network-dpos-i5-local-v1";
@@ -166,10 +178,20 @@ impl NetworkDescriptor {
                 || !genesis.partition().is_dpos()
                 || config.initial_height != 1
                 || config.local_profile
-                    != if core_handover {
+                    != if core_reserve {
+                        crate::staking::reserve_core_profile()
+                    } else if core_handover {
                         crate::staking::financial_handover_core_profile()
                     } else if core_commission {
                         crate::staking::commission_core_profile()
+                    } else if share_recovery {
+                        cec_core::pndr_s28_capacity::DposP11Local::identity()
+                    } else if reserve_recovery {
+                        cec_core::pndr_s28_capacity::DposP10Local::identity()
+                    } else if reserve_capture {
+                        cec_core::pndr_s28_capacity::DposP9Local::identity()
+                    } else if commission_share {
+                        cec_core::pndr_s28_capacity::DposP7Local::identity()
                     } else if owner_transfer {
                         cec_core::pndr_s28_capacity::DposP6Local::identity()
                     } else if native_financial {
@@ -277,8 +299,36 @@ impl NetworkDescriptor {
                 .iter()
                 .map(|m| m.comet_public_key)
                 .collect::<BTreeSet<_>>();
-            if registered != configured
-                || registered.len() != genesis.partition().pools().len()
+            let selected = genesis
+                .partition()
+                .pools()
+                .iter()
+                .filter(|p| p.selected)
+                .map(|p| p.registration.consensus)
+                .collect::<BTreeSet<_>>();
+            // The source-bound Reserve CORE may retain funded paused accounts.
+            // Financial authority is the authenticated selected set, joined by
+            // consensus key rather than registry position. Native/live profiles
+            // retain their original all-registered-equals-four restriction.
+            if registered.len() != genesis.partition().pools().len()
+                // Preserve consensus/financial key separation across every
+                // registration, including accounts absent from the roster.
+                || members.iter().any(|m| registered.contains(&m.cec_public_key))
+                || (if core_reserve {
+                    selected != configured
+                        || members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+                        || genesis.partition().pools().iter().any(|p| {
+                            p.power == 0
+                                || p.registration.retired
+                                || if p.selected {
+                                    p.registration.paused
+                                } else {
+                                    !p.registration.paused || p.self_bond == 0
+                                }
+                        })
+                } else {
+                    registered != configured
+                })
                 || ((reward_only || core_handover || native_financial)
                     && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                         || genesis.partition().pools().iter().any(|p| {
@@ -289,6 +339,7 @@ impl NetworkDescriptor {
                         })))
                 || (!core_commission
                     && !core_handover
+                    && !core_reserve
                     && !reward_only
                     && !native_financial
                     && members.len() != 1)
@@ -321,16 +372,20 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
-        if core_commission || core_handover {
-            // Reserve both terminal credit shapes for EVERY configured candidate,
-            // even a currently unselected pool with retained credit. The upper
+        if core_commission || core_handover || core_reserve || reserve_capture {
+            // Reserve both terminal credits for EVERY configured candidate,
+            // plus one frozen-result realization per pool in P8. The upper
             // bound includes the 64KiB proof, bounded owner statement, envelope,
             // framing and two full certificate sets. No native quota is changed.
             let count = genesis
                 .partition()
                 .pools()
                 .len()
-                .checked_mul(2)
+                .checked_mul(if core_reserve || reserve_capture {
+                    3
+                } else {
+                    2
+                })
                 .ok_or(LedgerError::Arithmetic)?;
             let signatures = members
                 .len()
@@ -403,6 +458,24 @@ impl NetworkDescriptor {
             c.local_profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
         })
     }
+    pub fn dpos_commission_share(&self) -> bool {
+        self.staking.is_some_and(|c| c.native_commission_shares())
+    }
+    /// Exact existing-SHARE recovery admission, distinct from P7 and Reserve.
+    pub fn dpos_share_recovery(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::DposP11Local::identity()
+        })
+    }
+    /// Exact original-kit recovery admission, distinct from the P9 money class.
+    pub fn dpos_reserve_recovery(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::DposP10Local::identity()
+        })
+    }
+    pub fn dpos_reserve_capture(&self) -> bool {
+        self.staking.is_some_and(|c| c.native_reserve_capture())
+    }
     /// Enforced at every raw/cached verifier and evaluator entry point.
     pub(crate) fn check_payment_kind(
         &self,
@@ -411,18 +484,120 @@ impl NetworkDescriptor {
         if self.dpos_reward_only() {
             return Err(LedgerError::UnsupportedKind);
         }
+        if let cec_nam::operation::Kind::DposClaim { statement } = &candidate.body.kind {
+            if self.dpos_owner_transfer() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            let claim =
+                cec_nam::dpos::Statement::decode(statement).map_err(LedgerError::Staking)?;
+            if matches!(
+                claim.action,
+                cec_nam::dpos::Action::RequestTarget | cec_nam::dpos::Action::RealizeTarget
+            ) && !self.staking.is_some_and(|c| c.operator_share_exits())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            // Captured Reserve withdrawal belongs only to the source-bound
+            // core/archive profile. Sharing the claim relation never admits it
+            // to native, live or historical financial profiles.
+            if (matches!(
+                claim.action,
+                cec_nam::dpos::Action::RequestReserve
+                    | cec_nam::dpos::Action::RequestMove
+                    | cec_nam::dpos::Action::RealizeMove
+            ) || claim.inputs.iter().any(|m| {
+                matches!(
+                    m.class,
+                    cec_nam::dpos::Class::ReserveReserved | cec_nam::dpos::Class::MoveReserved
+                ) || m.move_lineage != [0; 32]
+            }) || claim.outputs.iter().any(|(_, m)| {
+                matches!(
+                    m.class,
+                    cec_nam::dpos::Class::ReserveReserved | cec_nam::dpos::Class::MoveReserved
+                ) || m.move_lineage != [0; 32]
+            })) && !self.staking.is_some_and(|c| c.reserve_withdrawal())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            // Operator withdrawal is a closed component action set. Existing
+            // live profiles keep their original admission even when they share
+            // the maintained economic reducer and private claim relation.
+            if matches!(
+                claim.action,
+                cec_nam::dpos::Action::RequestExit
+                    | cec_nam::dpos::Action::RealizeExit
+                    | cec_nam::dpos::Action::Settle
+                    | cec_nam::dpos::Action::Redeem
+                    | cec_nam::dpos::Action::Merge
+            ) && claim
+                .inputs
+                .iter()
+                .any(|m| m.role == cec_nam::genesis_partition::Role::SelfBond)
+                && !self.staking.is_some_and(|c| c.operator_share_exits())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            if self.staking.is_some_and(|c| c.reserve_capture())
+                && (claim.action.owner_association()
+                    || matches!(
+                        claim.action,
+                        cec_nam::dpos::Action::RequestExit
+                            | cec_nam::dpos::Action::RequestReserve
+                            | cec_nam::dpos::Action::RequestTarget
+                            | cec_nam::dpos::Action::RequestMove
+                            | cec_nam::dpos::Action::RealizeMove
+                            | cec_nam::dpos::Action::RealizeTarget
+                            | cec_nam::dpos::Action::RealizeExit
+                            | cec_nam::dpos::Action::Settle
+                            | cec_nam::dpos::Action::Redeem
+                            | cec_nam::dpos::Action::Merge
+                    ))
+                && candidate.encode().map_err(LedgerError::Nam)?.len() > P8_OWNER_CANDIDATE_BYTES
+            {
+                return Err(LedgerError::ResourceLimit);
+            }
+            if (matches!(
+                claim.action,
+                cec_nam::dpos::Action::CaptureReserve | cec_nam::dpos::Action::RealizeReserve
+            ) || claim.reserve_selection.is_some())
+                && !self.staking.is_some_and(|c| c.reserve_capture())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+        }
         if self.dpos_native_financial() {
             let allowed = match &candidate.body.kind {
-                cec_nam::operation::Kind::Transfer => !candidate.body.nullifiers.is_empty(),
+                cec_nam::operation::Kind::Transfer => {
+                    !self.dpos_commission_share()
+                        && !self.dpos_reserve_capture()
+                        && !candidate.body.nullifiers.is_empty()
+                }
                 cec_nam::operation::Kind::DposClaim { statement }
                     if !self.dpos_owner_transfer() =>
                 {
                     let claim = cec_nam::dpos::Statement::decode(statement)
                         .map_err(LedgerError::Staking)?;
-                    matches!(
-                        claim.action,
-                        cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::RequestExit
-                    )
+                    if self.dpos_reserve_capture() {
+                        matches!(
+                            claim.action,
+                            cec_nam::dpos::Action::CaptureReserve
+                                | cec_nam::dpos::Action::RealizeReserve
+                        ) && candidate.body.fee == 0
+                            && claim.payout_atoms == 0
+                    } else if self.dpos_commission_share() {
+                        claim.action == cec_nam::dpos::Action::Adopt
+                            && claim.commission_selection.is_some()
+                            && candidate.body.fee == 0
+                            && claim.payout_atoms == 0
+                            && claim.outputs.len() == 1
+                            && claim.outputs[0].1.class == cec_nam::dpos::Class::Active
+                            && claim.outputs[0].1.role == cec_nam::genesis_partition::Role::SelfBond
+                    } else {
+                        matches!(
+                            claim.action,
+                            cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::RequestExit
+                        )
+                    }
                 }
                 _ => false,
             };

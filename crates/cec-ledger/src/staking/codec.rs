@@ -1,20 +1,39 @@
 use super::*;
-use scheduler::{BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, Scheduled};
-const MAGIC: &[u8; 8] = b"CECSTK\x03\x00";
+use scheduler::{
+    BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
+};
+const MAGIC: &[u8; 8] = b"CECSTK\x09\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
-/// Conservative complete-lifetime envelope for this fixed, one-cohort domain.
-/// Requests and credits each append a claim, so their combined count is bounded
-/// by the shared claim tree. Their largest encoding is a realized request (585).
-pub(super) fn capacity_bytes(pool_count: usize, entitlements: usize) -> Result<usize> {
-    if pool_count == 0 || pool_count > MAX_CLAIMS || entitlements > MAX_CLAIMS {
+/// Conservative complete-lifetime envelope for the supported one-history domain.
+/// Let C be appended claims and R all fixed/target/Reserve/move requests. Each
+/// request consumes a distinct earlier claim and appends its typed lock, so
+/// 2R <= C; durable replay also checks R + credits + realized Reserve results <= C.
+/// With both authenticated lineage references, metadata is at most 233 bytes.
+/// A target request is at most 1044 bytes, fixed/Reserve at most 815, and a move
+/// at most 774 (its source metadata is the pending claim, not a second copy).
+/// Credits are at most 303 bytes. Thus records cost at most
+/// 1044R + 303(C-R) <= 674C; 704 is a conservative rounded shared-slot bound.
+/// Reserve captures cost 277 bytes and share C + captures <= MAX_CLAIMS. No
+/// additional independent move-record budget or larger state/count cap exists.
+pub(super) fn capacity_bytes(
+    pool_count: usize,
+    entitlements: usize,
+    members: usize,
+) -> Result<usize> {
+    if pool_count == 0
+        || pool_count > MAX_CLAIMS
+        || entitlements > MAX_CLAIMS
+        || members == 0
+        || members > 32
+        || members > pool_count
+    {
         return Err(Reject::Bounds);
     }
-    let members = pool_count.min(32);
     let terms = [
         1024usize, // All scalar fields, framing and count prefixes.
-        pool_count.checked_mul(224).ok_or(Reject::Bounds)?,
+        pool_count.checked_mul(240).ok_or(Reject::Bounds)?,
         MAX_CLAIMS
-            .checked_mul(3 * 32 + 585 + 122 + 32)
+            .checked_mul(3 * 32 + 704 + 130 + 32)
             .ok_or(Reject::Bounds)?,
         MAX_BLOCKS
             .checked_mul(136 + 92 * members)
@@ -71,6 +90,13 @@ fn powers(b: &mut Vec<u8>, values: &[Power]) -> Result<()> {
     Ok(())
 }
 fn result(b: &mut Vec<u8>, r: &ExitResult) -> Result<()> {
+    match r.dimension {
+        ExitDimension::Shares => b.push(0),
+        ExitDimension::Reserve { result } => {
+            b.push(1);
+            b.extend(result);
+        }
+    }
     b.extend(r.request);
     b.extend(r.statement);
     u64b(b, r.effective_height);
@@ -84,6 +110,30 @@ fn result(b: &mut Vec<u8>, r: &ExitResult) -> Result<()> {
     u64b(b, r.liability_deadline);
     Ok(())
 }
+fn move_quote(b: &mut Vec<u8>, q: &MoveQuote) {
+    for u in q.units() {
+        b.extend(u.encode());
+    }
+}
+fn optional_move_quote(b: &mut Vec<u8>, q: Option<&MoveQuote>) {
+    b.push(u8::from(q.is_some()));
+    if let Some(q) = q {
+        move_quote(b, q);
+    }
+}
+fn move_result(b: &mut Vec<u8>, r: &MoveResult) {
+    // Source is encoded once as Request.pending and checked by durable replay.
+    b.extend(r.request);
+    b.extend(r.statement);
+    b.extend(r.destination);
+    u64b(b, r.effective_height);
+    u64b(b, r.effective_seconds);
+    b.extend(r.effective_nanos.to_le_bytes());
+    b.extend(r.block);
+    optional_move_quote(b, r.quote.as_ref());
+    u64b(b, r.liability_deadline);
+    b.extend(r.maturity_seconds.to_le_bytes());
+}
 impl State {
     /// Canonical complete-lifetime encoded bound for the authenticated domain.
     /// A durable writer can reserve native progress independently of local
@@ -92,6 +142,11 @@ impl State {
         capacity_bytes(
             self.pools.len(),
             self.genesis.partition().entitlements().len(),
+            if self.config.reserve_withdrawal() {
+                cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+            } else {
+                self.pools.len().min(32)
+            },
         )
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -119,6 +174,13 @@ impl State {
             }
             b.extend(p.paid_native.to_le_bytes());
             b.extend(p.funded_rewards.to_le_bytes());
+            for count in p.completion_carries {
+                b.extend(
+                    u16::try_from(count)
+                        .map_err(|_| Reject::Bounds)?
+                        .to_le_bytes(),
+                );
+            }
             for u in [
                 p.commission.minted,
                 p.commission.reserve,
@@ -128,6 +190,26 @@ impl State {
                 b.extend(u.encode());
             }
             b.extend(p.commission.rate_carry.to_le_bytes());
+            u64b(&mut b, p.commission.reserve_predecessor);
+            count(&mut b, p.commission.reserve_results.len())?;
+            for (source, r) in &p.commission.reserve_results {
+                b.extend(source);
+                b.extend(r.identity);
+                b.extend(r.statement);
+                b.extend(r.pool);
+                u64b(&mut b, r.predecessor);
+                u64b(&mut b, r.applied_height);
+                u64b(&mut b, r.applied_seconds);
+                b.extend(r.applied_nanos.to_le_bytes());
+                b.extend(r.block);
+                b.extend(r.origin);
+                u64b(&mut b, r.origin_height);
+                b.extend(r.amount.encode());
+                b.push(u8::from(r.realized_height.is_some()));
+                if let Some(h) = r.realized_height {
+                    u64b(&mut b, h);
+                }
+            }
             count(&mut b, p.commission.credits.len())?;
             for (id, c) in &p.commission.credits {
                 b.extend(id);
@@ -139,6 +221,7 @@ impl State {
                 u64b(&mut b, c.through_height);
                 u64b(&mut b, c.applied_height);
                 b.push(u8::from(c.after_reward));
+                u64b(&mut b, c.reserve_predecessor);
                 bytes(&mut b, &c.metadata.encode()?)?;
             }
         }
@@ -153,11 +236,54 @@ impl State {
             }
         }
         b.extend(self.reserved_slots.to_le_bytes());
+        b.extend(self.completion_steps.to_le_bytes());
+        b.extend(self.completion_active.to_le_bytes());
+        b.extend(self.completion_unrequested.to_le_bytes());
         count(&mut b, self.requests.len())?;
         for (id, r) in &self.requests {
             b.extend(id);
             b.extend(r.statement);
-            bytes(&mut b, &r.pending.encode()?)?;
+            match &r.mode {
+                RequestMode::Fixed => b.push(0),
+                RequestMode::Move(m) => {
+                    b.push(3);
+                    b.extend(m.destination);
+                    optional_move_quote(&mut b, m.projection.as_ref());
+                }
+                RequestMode::Reserve { result } => {
+                    b.push(2);
+                    b.extend(result);
+                }
+                RequestMode::Target(t) => {
+                    b.push(1);
+                    u64b(&mut b, t.height);
+                    b.extend(t.operation_index.to_le_bytes());
+                    for units in [
+                        t.quote_backing,
+                        t.quote_supply,
+                        t.original_units,
+                        t.retained_units,
+                        t.withdrawn_units,
+                    ] {
+                        b.extend(units.encode());
+                    }
+                    u64b(&mut b, t.target_atoms);
+                    b.extend(t.source);
+                    bytes(&mut b, &t.original.encode()?)?;
+                }
+            }
+            // NO_EXCESS has no zero private claim or economic exit.
+            let pending = match &r.mode {
+                RequestMode::Target(t) if t.withdrawn_units == Units::ZERO => t.owner_lock(),
+                _ => r.pending.clone(),
+            };
+            bytes(&mut b, &pending.encode()?)?;
+            if let RequestMode::Move(m) = &r.mode {
+                b.push(u8::from(m.result.is_some()));
+                if let Some(result) = &m.result {
+                    move_result(&mut b, result);
+                }
+            }
             u64b(&mut b, r.requested_height);
             u64b(&mut b, r.requested_seconds);
             b.push(u8::from(r.effective_height.is_some()));
@@ -288,11 +414,45 @@ impl State {
             p.held = r.units()?;
             p.paid_native = r.u128()?;
             p.funded_rewards = r.u128()?;
+            for count in &mut p.completion_carries {
+                *count = u32::from(u16::from_le_bytes(r.take(2)?.try_into().unwrap()));
+            }
             p.commission.minted = r.units()?;
             p.commission.reserve = r.units()?;
             p.commission.claimed_units = r.units()?;
             p.commission.claimed_reserve = r.units()?;
             p.commission.rate_carry = r.u32()?;
+            p.commission.reserve_predecessor = r.u64()?;
+            let results = r.count(MAX_CLAIMS)?;
+            credit_count = credit_count.checked_add(results).ok_or(Reject::Bounds)?;
+            if credit_count > MAX_CLAIMS {
+                return Err(Reject::Bounds);
+            }
+            for _ in 0..results {
+                let source = r.id()?;
+                let result = ReserveResult {
+                    source,
+                    identity: r.id()?,
+                    statement: r.id()?,
+                    pool: r.id()?,
+                    predecessor: r.u64()?,
+                    applied_height: r.u64()?,
+                    applied_seconds: r.u64()?,
+                    applied_nanos: r.u32()?,
+                    block: r.id()?,
+                    origin: r.id()?,
+                    origin_height: r.u64()?,
+                    amount: r.units()?,
+                    realized_height: if r.boolean()? { Some(r.u64()?) } else { None },
+                };
+                if p.commission
+                    .reserve_results
+                    .insert(source, result)
+                    .is_some()
+                {
+                    return Err(Reject::Encoding);
+                }
+            }
             let m = r.count(MAX_CLAIMS)?;
             credit_count = credit_count.checked_add(m).ok_or(Reject::Bounds)?;
             if credit_count > MAX_CLAIMS {
@@ -312,6 +472,7 @@ impl State {
                     through_height: r.u64()?,
                     applied_height: r.u64()?,
                     after_reward: r.boolean()?,
+                    reserve_predecessor: r.u64()?,
                     metadata: r.metadata()?,
                 };
                 if p.commission.credits.insert(identity, credit).is_some() {
@@ -334,11 +495,52 @@ impl State {
             }
         }
         s.reserved_slots = r.u32()?;
+        s.completion_steps = r.u32()?;
+        s.completion_active = r.u32()?;
+        s.completion_unrequested = r.u32()?;
         let n = r.count(MAX_CLAIMS)?;
         for _ in 0..n {
             let id = r.id()?;
             let statement = r.id()?;
-            let pending = r.metadata()?;
+            let mut mode = match r.take(1)?[0] {
+                0 => RequestMode::Fixed,
+                3 => RequestMode::Move(redelegation::MoveRecord {
+                    destination: r.id()?,
+                    projection: r.optional_move_quote()?,
+                    result: None,
+                }),
+                2 => RequestMode::Reserve { result: r.id()? },
+                1 => RequestMode::Target(TargetSelection {
+                    height: r.u64()?,
+                    operation_index: r.u32()?,
+                    quote_backing: r.units()?,
+                    quote_supply: r.units()?,
+                    original_units: r.units()?,
+                    retained_units: r.units()?,
+                    withdrawn_units: r.units()?,
+                    target_atoms: r.u64()?,
+                    source: r.id()?,
+                    original: r.metadata()?,
+                }),
+                _ => return Err(Reject::Encoding),
+            };
+            let encoded_pending = r.metadata()?;
+            let pending = match &mode {
+                RequestMode::Target(t) if t.withdrawn_units == Units::ZERO => {
+                    if encoded_pending != t.owner_lock() {
+                        return Err(Reject::Encoding);
+                    }
+                    t.pending()?
+                }
+                _ => encoded_pending,
+            };
+            if let RequestMode::Move(m) = &mut mode {
+                m.result = if r.boolean()? {
+                    Some(r.move_result(pending.clone())?)
+                } else {
+                    None
+                };
+            }
             let requested_height = r.u64()?;
             let requested_seconds = r.u64()?;
             let effective_height = if r.boolean()? { Some(r.u64()?) } else { None };
@@ -352,6 +554,7 @@ impl State {
                 .insert(
                     id,
                     Request {
+                        mode,
                         statement,
                         pending,
                         requested_height,
@@ -482,8 +685,100 @@ impl State {
         }
         Ok(s)
     }
-    fn validate_durable(&self) -> Result<()> {
+    fn replay_commission_phase(
+        &self,
+        id: Id,
+        p: &mut PoolAccount,
+        height: u64,
+        after_reward: bool,
+    ) -> Result<()> {
+        let actual = &self.pools[&id].commission;
+        // Realizing a prior result only changes its ownership representation.
+        if !after_reward {
+            for result in actual
+                .reserve_results
+                .values()
+                .filter(|r| r.realized_height == Some(height))
+            {
+                let retained = p
+                    .commission
+                    .reserve_results
+                    .get_mut(&result.source)
+                    .ok_or(Reject::State)?;
+                if retained.realized_height.is_some() || retained.amount == Units::ZERO {
+                    return Err(Reject::State);
+                }
+                retained.realized_height = Some(height);
+                p.commission.claimed_reserve =
+                    p.commission.claimed_reserve.checked_add(retained.amount)?;
+            }
+        }
+        for credit in actual.credits.values().filter(|c| {
+            c.kind == CommissionKind::Shares
+                && c.applied_height == height
+                && c.after_reward == after_reward
+        }) {
+            replay_credit(p, credit, self.minted_through(id, credit.through_height)?)?;
+        }
+        // All live Reserve consumers retain one monotonically ordered generation.
+        // This reconstructs even capture/direct sequences within the same block.
+        let mut events = actual
+            .credits
+            .values()
+            .filter(|c| {
+                c.kind == CommissionKind::Reserve
+                    && c.applied_height == height
+                    && c.after_reward == after_reward
+            })
+            .map(|c| (c.reserve_predecessor, Some(c), None))
+            .collect::<Vec<_>>();
+        if !after_reward {
+            events.extend(
+                actual
+                    .reserve_results
+                    .values()
+                    .filter(|r| r.applied_height == height)
+                    .map(|r| (r.predecessor, None, Some(r))),
+            );
+        }
+        events.sort_by_key(|(generation, _, _)| *generation);
+        for (generation, credit, result) in events {
+            if generation != p.commission.reserve_predecessor {
+                return Err(Reject::State);
+            }
+            if let Some(c) = credit {
+                replay_credit(p, c, self.minted_through(id, c.through_height)?)?;
+            }
+            if let Some(r) = result {
+                if r.amount != p.commission.reserve
+                    || p.commission
+                        .reserve_results
+                        .values()
+                        .any(|prior| prior.amount != Units::ZERO && prior.realized_height.is_none())
+                {
+                    return Err(Reject::State);
+                }
+                p.commission.reserve = Units::ZERO;
+                p.held = p.held.checked_add(r.amount)?;
+                p.commission.reserve_predecessor =
+                    generation.checked_add(1).ok_or(Reject::Bounds)?;
+                let mut retained = r.clone();
+                retained.realized_height = None;
+                if p.commission
+                    .reserve_results
+                    .insert(r.source, retained)
+                    .is_some()
+                {
+                    return Err(Reject::State);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn validate_durable(&self) -> Result<()> {
         if self.in_progress.is_some()
+            || !self.transient_reserve_captures.is_empty()
+            || !self.transient_move_flows.is_empty()
             || self.spent.len() > MAX_CLAIMS
             || self.consumed.len() > MAX_CLAIMS
             || self.schedules.len() > 2
@@ -548,34 +843,130 @@ impl State {
                     held: Units::ZERO,
                     paid_native: 0,
                     funded_rewards: 0,
+                    completion_carries: actual.completion_carries,
                 },
             );
+        }
+        // Every accepted request requires its distinct earlier SHARE source
+        // append as well as its Reserved/TargetReserved/MoveReserved append. This necessary
+        // count invariant also underpins the complete-lifetime byte envelope;
+        // exact source membership remains the common proof/public-page audit.
+        if self.requests.len().checked_mul(2).ok_or(Reject::Bounds)? > self.commitments.len() {
+            return Err(Reject::State);
         }
         if self
             .requests
             .len()
             .checked_add(credit_ids.len())
+            .and_then(|n| {
+                n.checked_add(
+                    self.pools
+                        .values()
+                        .map(|p| {
+                            p.commission
+                                .reserve_results
+                                .values()
+                                .filter(|r| r.realized_height.is_some())
+                                .count()
+                        })
+                        .sum::<usize>(),
+                )
+            })
             .ok_or(Reject::Bounds)?
             > self.commitments.len()
         {
             return Err(Reject::State);
         }
         for (id, r) in &self.requests {
-            let p = accounts.get(&r.pending.pool).ok_or(Reject::State)?;
             let requested_block = self.blocks.get(&r.requested_height).ok_or(Reject::State)?;
+            let original = match &r.mode {
+                RequestMode::Fixed | RequestMode::Reserve { .. } | RequestMode::Move(_) => {
+                    &r.pending
+                }
+                RequestMode::Target(t) => &t.original,
+            };
             if *id == [0; 32]
                 || r.statement == [0; 32]
-                || r.pending.class != Class::Reserved
+                || r.pending.class
+                    != if matches!(r.mode, RequestMode::Reserve { .. }) {
+                        Class::ReserveReserved
+                    } else if matches!(r.mode, RequestMode::Move(_)) {
+                        Class::MoveReserved
+                    } else {
+                        Class::Reserved
+                    }
                 || r.pending.reservation != *id
-                || r.pending.role != Role::Delegation
+                || (r.pending.role == Role::SelfBond && !self.config.operator_share_exits())
                 || r.requested_seconds != requested_block.seconds
                 || !self.spent.contains(id)
-                || r.pending.exposures
-                    != vec![cec_nam::dpos::Exposure::new(p.cohort, r.pending.units)]
+                || match &r.mode {
+                    RequestMode::Fixed => self.check_cohort(&r.pending).is_err(),
+                    RequestMode::Move(m) => {
+                        !self.config.reserve_withdrawal()
+                            || self.check_cohort(&r.pending).is_err()
+                            || r.pending.role != Role::Delegation
+                            || r.pending.pool == m.destination
+                            || !self.pools.contains_key(&m.destination)
+                            || r.pending.units == Units::ZERO
+                            || r.pending.effective_height > r.requested_height
+                            || r.result.is_some()
+                            || m.result.as_ref().is_some_and(|m| m.source != r.pending)
+                    }
+                    RequestMode::Reserve { result } => {
+                        self.check_cohort(&r.pending).is_err()
+                            || !self.config.reserve_withdrawal()
+                            || self.reserve_result_by_identity(*result).is_err()
+                            || r.pending.exposures[0].history != *result
+                            || self
+                                .reserve_result_by_identity(*result)?
+                                .realized_height
+                                .is_none_or(|h| h > r.requested_height)
+                            || r.result.is_none()
+                            || r.effective_height != Some(r.requested_height)
+                    }
+                    RequestMode::Target(t) => {
+                        !self.config.target_withdrawal()
+                            || t.height != r.requested_height
+                            || t.source != *id
+                            || self.check_cohort(&t.original).is_err()
+                            || t.pending()? != r.pending
+                    }
+                }
+                || original.exposures.first().is_some_and(|e| {
+                    self.pools[&r.pending.pool]
+                        .commission
+                        .credits
+                        .get(&e.history)
+                        .is_some_and(|c| c.applied_height > r.requested_height)
+                })
             {
                 return Err(Reject::State);
             }
-            r.pending.encode()?;
+            match &r.mode {
+                RequestMode::Target(t) if t.withdrawn_units == Units::ZERO => {
+                    t.owner_lock().encode()?;
+                }
+                _ => {
+                    r.pending.encode()?;
+                }
+            }
+            // A source cannot borrow an authenticated successor from a future
+            // conversion or NO_MOVE. Current lineage authentication alone does
+            // not establish that the source existed when this request arrived.
+            let mut source = original;
+            for depth in 0..=self.requests.len() {
+                if source.move_lineage == [0; 32] {
+                    break;
+                }
+                if depth == self.requests.len() {
+                    return Err(Reject::State);
+                }
+                let lot = self.move_by_identity(source.move_lineage)?;
+                if lot.effective_height > r.requested_height {
+                    return Err(Reject::State);
+                }
+                source = &lot.source;
+            }
         }
         let mut current = registry::select_all(&accounts, &BTreeSet::new(), &self.genesis)?;
         let mut history = BTreeMap::from([(self.config.initial_height, current.clone())]);
@@ -593,10 +984,40 @@ impl State {
                 return Err(Reject::State);
             }
             time = (b.seconds, b.nanos);
-            // E occurs before owner operations and rewards; requests use global ID order.
+            // E occurs before owner operations and rewards, using the emitted request groups.
             if let Some(scheduled) = schedules.remove(h) {
+                // Conversions are canonical by request ID and precede ordinary exits.
                 for id in &scheduled.requests {
                     let request = self.requests.get(id).ok_or(Reject::State)?;
+                    if let RequestMode::Move(m) = &request.mode {
+                        if m.projection.is_none() {
+                            return Err(Reject::State);
+                        }
+                        let quote = redelegation::apply_move(
+                            &mut accounts,
+                            &request.pending,
+                            m.destination,
+                        )?;
+                        let expected = redelegation::make_result(
+                            *id,
+                            request,
+                            *h,
+                            b.seconds,
+                            b.nanos,
+                            b.block,
+                            Some(quote),
+                            self.config,
+                        )?;
+                        if m.result.as_ref() != Some(&expected) {
+                            return Err(Reject::State);
+                        }
+                    }
+                }
+                for id in &scheduled.requests {
+                    let request = self.requests.get(id).ok_or(Reject::State)?;
+                    if matches!(request.mode, RequestMode::Move(_)) {
+                        continue;
+                    }
                     let p = accounts
                         .get_mut(&request.pending.pool)
                         .ok_or(Reject::State)?;
@@ -614,7 +1035,7 @@ impl State {
                         return Err(Reject::State);
                     }
                     p.pool = pool;
-                    p.delegation = p.delegation.checked_sub(request.pending.units)?;
+                    p.debit_role(request.pending.role, request.pending.units)?;
                     p.held = p.held.checked_add(assets)?;
                 }
                 current = scheduled.powers;
@@ -624,25 +1045,47 @@ impl State {
                 return Err(Reject::State);
             }
             for (id, p) in &mut accounts {
-                for c in self.pools[id]
-                    .commission
-                    .credits
-                    .values()
-                    .filter(|c| c.applied_height == *h && !c.after_reward)
-                {
-                    replay_credit(p, c)?;
+                self.replay_commission_phase(*id, p, *h, false)?;
+            }
+            let mut positions = BTreeSet::new();
+            for r in self.requests.values().filter(|r| r.requested_height == *h) {
+                if let RequestMode::Move(m) = &r.mode {
+                    let no_evidence = !self.evidence.iter().any(|e| e.finalized_height <= *h);
+                    self.check_move_clearance(&r.pending, *h, b.seconds, no_evidence)?;
+                    if !no_evidence {
+                        return Err(Reject::State);
+                    }
+                    for id in [r.pending.pool, m.destination] {
+                        let p = accounts.get(&id).ok_or(Reject::State)?;
+                        if !current.iter().any(|p| p.pool == id)
+                            || p.pool.backing == Units::ZERO
+                            || p.pool.supply == Units::ZERO
+                        {
+                            return Err(Reject::State);
+                        }
+                    }
+                }
+                if let RequestMode::Target(t) = &r.mode {
+                    if !positions.insert(t.operation_index) {
+                        return Err(Reject::State);
+                    }
+                    t.validate_quote(accounts.get(&t.original.pool).ok_or(Reject::State)?.pool)?;
+                    self.check_target_horizon_at(t.height, t.retained_units, t.withdrawn_units)?;
                 }
             }
             let immediate = self
                 .requests
                 .iter()
                 .filter(|(id, r)| {
-                    r.requested_height <= *h
+                    r.pending.units != Units::ZERO
+                        && !matches!(r.mode, RequestMode::Move(_))
+                        && r.requested_height <= *h
                         && !assigned.contains_key(*id)
-                        && !current.iter().any(|p| p.pool == r.pending.pool)
-                        && !schedules
-                            .values()
-                            .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))
+                        && (matches!(r.mode, RequestMode::Reserve { .. })
+                            || (!current.iter().any(|p| p.pool == r.pending.pool)
+                                && !schedules
+                                    .values()
+                                    .any(|s| s.powers.iter().any(|p| p.pool == r.pending.pool))))
                 })
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
@@ -664,9 +1107,11 @@ impl State {
                 if request.result.as_ref() != Some(&expected) {
                     return Err(Reject::State);
                 }
-                p.pool = pool;
-                p.delegation = p.delegation.checked_sub(request.pending.units)?;
-                p.held = p.held.checked_add(assets)?;
+                if !matches!(request.mode, RequestMode::Reserve { .. }) {
+                    p.pool = pool;
+                    p.debit_role(request.pending.role, request.pending.units)?;
+                    p.held = p.held.checked_add(assets)?;
+                }
                 assigned.insert(id, *h);
             }
             let gross_atoms = b
@@ -728,26 +1173,53 @@ impl State {
                 let ids = self
                     .requests
                     .iter()
-                    .filter(|(id, r)| r.requested_height <= *h && !assigned.contains_key(*id))
+                    .filter(|(id, r)| {
+                        r.pending.units != Units::ZERO
+                            && r.requested_height <= *h
+                            && !assigned.contains_key(*id)
+                    })
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>();
-                let mut projected = accounts.clone();
-                for id in &ids {
-                    let r = &self.requests[id];
-                    let p = projected.get_mut(&r.pending.pool).ok_or(Reject::State)?;
-                    p.pool = p.pool.exit(r.pending.units)?.0;
-                    p.delegation = p.delegation.checked_sub(r.pending.units)?;
+                let projection = redelegation::projection(self, &accounts, &current, &ids, *h)?;
+                for id in &projection.no_moves {
+                    let request = &self.requests[id];
+                    let RequestMode::Move(m) = &request.mode else {
+                        return Err(Reject::State);
+                    };
+                    let expected = redelegation::make_result(
+                        *id,
+                        request,
+                        *h,
+                        b.seconds,
+                        b.nanos,
+                        b.block,
+                        None,
+                        self.config,
+                    )?;
+                    if m.projection.is_some() || m.result.as_ref() != Some(&expected) {
+                        return Err(Reject::State);
+                    }
+                    assigned.insert(*id, *h);
+                }
+                for (id, quote) in &projection.moves {
+                    let RequestMode::Move(m) = &self.requests[id].mode else {
+                        return Err(Reject::State);
+                    };
+                    if m.projection.as_ref() != Some(quote) {
+                        return Err(Reject::State);
+                    }
+                }
+                for id in &projection.scheduled {
                     assigned.insert(*id, effective);
                 }
-                let incumbents = current.iter().map(|p| p.pool).collect();
-                let powers = registry::select_all(&projected, &incumbents, &self.genesis)?;
+                let powers = projection.powers;
                 if schedules
                     .insert(
                         effective,
                         Scheduled {
                             emitted_height: *h,
                             powers,
-                            requests: ids,
+                            requests: projection.scheduled,
                         },
                     )
                     .is_some()
@@ -756,14 +1228,7 @@ impl State {
                 }
             }
             for (id, p) in &mut accounts {
-                for c in self.pools[id]
-                    .commission
-                    .credits
-                    .values()
-                    .filter(|c| c.applied_height == *h && c.after_reward)
-                {
-                    replay_credit(p, c)?;
-                }
+                self.replay_commission_phase(*id, p, *h, true)?;
             }
             funded = funded
                 .checked_add(u128::from(Units::from_atoms(gross_atoms)?.get()))
@@ -778,8 +1243,11 @@ impl State {
         }
         for (id, r) in &self.requests {
             if r.effective_height != assigned.get(id).copied()
-                || r.result.is_some() != r.effective_height.is_some_and(|h| h <= self.height)
-                || (r.realized && r.result.is_none())
+                || r.finished() != r.effective_height.is_some_and(|h| h <= self.height)
+                || (r.realized && !r.finished() && r.pending.units != Units::ZERO)
+                || matches!(&r.mode, RequestMode::Move(m)
+                    if m.projection.is_some() != (m.result.as_ref().is_some_and(|result| result.quote.is_some())
+                        || r.effective_height.is_some_and(|h| h > self.height)))
             {
                 return Err(Reject::State);
             }
@@ -805,7 +1273,13 @@ impl State {
             return Err(Reject::State);
         }
         for id in &self.consumed {
-            if !credit_ids.contains(id) {
+            if !credit_ids.contains(id)
+                && !self
+                    .pools
+                    .values()
+                    .flat_map(|p| p.commission.reserve_results.values())
+                    .any(|r| r.source == *id || (r.realized_height.is_some() && r.identity == *id))
+            {
                 self.entitlement(*id)?;
             }
         }
@@ -828,13 +1302,11 @@ impl State {
         Ok(())
     }
 }
-fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit) -> Result<()> {
+fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit, selected_minted: Units) -> Result<()> {
     match c.kind {
         CommissionKind::Shares => {
-            if c.metadata.units
-                != p.commission
-                    .minted
-                    .checked_sub(p.commission.claimed_units)?
+            if selected_minted > p.commission.minted
+                || c.metadata.units != selected_minted.checked_sub(p.commission.claimed_units)?
             {
                 return Err(Reject::State);
             }
@@ -842,9 +1314,16 @@ fn replay_credit(p: &mut PoolAccount, c: &CommissionCredit) -> Result<()> {
                 p.commission.claimed_units.checked_add(c.metadata.units)?;
         }
         CommissionKind::Reserve => {
-            if c.metadata.units != p.commission.reserve {
+            if c.metadata.units != p.commission.reserve
+                || c.reserve_predecessor != p.commission.reserve_predecessor
+            {
                 return Err(Reject::State);
             }
+            p.commission.reserve_predecessor = p
+                .commission
+                .reserve_predecessor
+                .checked_add(1)
+                .ok_or(Reject::Bounds)?;
             p.commission.reserve = p.commission.reserve.checked_sub(c.metadata.units)?;
             p.commission.claimed_reserve =
                 p.commission.claimed_reserve.checked_add(c.metadata.units)?;
@@ -923,8 +1402,47 @@ impl<'a> Reader<'a> {
         registry::validate(&values)?;
         Ok(values)
     }
+    fn move_quote(&mut self) -> Result<MoveQuote> {
+        Ok(MoveQuote {
+            source_backing: self.units()?,
+            source_supply: self.units()?,
+            destination_backing: self.units()?,
+            destination_supply: self.units()?,
+            assets: self.units()?,
+            destination_units: self.units()?,
+            cost: self.units()?,
+            residual: self.units()?,
+        })
+    }
+    fn optional_move_quote(&mut self) -> Result<Option<MoveQuote>> {
+        if self.boolean()? {
+            Ok(Some(self.move_quote()?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn move_result(&mut self, source: Metadata) -> Result<MoveResult> {
+        Ok(MoveResult {
+            request: self.id()?,
+            statement: self.id()?,
+            destination: self.id()?,
+            effective_height: self.u64()?,
+            effective_seconds: self.u64()?,
+            effective_nanos: self.u32()?,
+            block: self.id()?,
+            quote: self.optional_move_quote()?,
+            liability_deadline: self.u64()?,
+            maturity_seconds: self.u128()?,
+            source,
+        })
+    }
     fn result(&mut self) -> Result<ExitResult> {
         Ok(ExitResult {
+            dimension: match self.take(1)?[0] {
+                0 => ExitDimension::Shares,
+                1 => ExitDimension::Reserve { result: self.id()? },
+                _ => return Err(Reject::Encoding),
+            },
             request: self.id()?,
             statement: self.id()?,
             effective_height: self.u64()?,

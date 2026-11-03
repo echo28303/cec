@@ -66,9 +66,10 @@ operates separately on each pool's real allocation. Commission is not another
 mint. Carries, reserves, owner rights and source provenance remain pool-bound.
 
 There is one state hash, guarded writer, Stage/Activate path, subsidy counter,
-fee holding/debit and accountant. P3 changes no stored monetary codec: CECSTK v3,
-the P2 paged/store formats and complete vector Stage tag15 remain current.
-No predecessor reader, migration or reset is introduced.
+fee holding/debit and accountant. P3 qualification used CECSTK v3,
+the P2 paged/store formats and complete vector Stage tag15. Current
+[P7 source](dpos-commission-prefix.md) requires CECSTK v4 for fresh state;
+retained P3 evidence is not migrated, reset or reinterpreted.
 
 ## Bounded maintained journey
 

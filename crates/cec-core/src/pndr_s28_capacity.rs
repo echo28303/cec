@@ -203,6 +203,68 @@ impl DposP6Local {
     }
 }
 
+/// Fixed-four native finalized-prefix commission SHARE materialization only.
+/// All handover, storage and native-height bounds remain the existing P5 domain.
+/// This data identity grants neither startup nor owner signing authority.
+pub struct DposP7Local;
+impl DposP7Local {
+    pub const MEMBERS: usize = DposP5Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP5Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P7-LOCAL-PREFIX-COMMISSION-SHARES-v1\0");
+        hash.update(DposP5Local::identity());
+        hash.finalize().into()
+    }
+}
+
+/// Fixed-four native commission Reserve capture and delayed realization only.
+/// Shares P8's finite completion envelope without changing any earlier identity.
+pub struct DposP9Local;
+impl DposP9Local {
+    pub const MEMBERS: usize = DposP5Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP5Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P9-LOCAL-CAPTURE-REALIZE-RESERVE-v1\0");
+        hash.update(DposP5Local::identity());
+        hash.finalize().into()
+    }
+}
+
+/// Fixed-four original-kit Reserve recovery using the same original provider pair.
+/// Monetary operations and finite bounds are unchanged; this distinct identity
+/// does not grant validator recovery, provider replacement or weighted recovery.
+pub struct DposP10Local;
+impl DposP10Local {
+    pub const MEMBERS: usize = DposP9Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP9Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P10-LOCAL-ORIGINAL-KIT-RESERVE-RECOVERY-v1\0");
+        hash.update(DposP9Local::identity());
+        hash.finalize().into()
+    }
+}
+
+/// Existing commission SHARE opening recovery, then disjoint prefix continuation.
+/// Reuses the fixed-four P7 monetary and completion envelope; no public authority.
+pub struct DposP11Local;
+impl DposP11Local {
+    pub const MEMBERS: usize = DposP7Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP7Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-DPOS-S05-P11-LOCAL-ORIGINAL-KIT-SHARE-RECOVERY-v1\0");
+        hash.update(DposP7Local::identity());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;

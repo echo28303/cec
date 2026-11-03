@@ -267,7 +267,7 @@ fn request(
         )?;
         let claim = ck(
             Claim::decode(&ck(
-                cec_api::decode(&retained.claims_b64[0], 335),
+                cec_api::decode(&retained.claims_b64[0], 367),
                 "DPOS_P5_FIXTURE_CLAIM",
             )?),
             "DPOS_P5_FIXTURE_CLAIM",

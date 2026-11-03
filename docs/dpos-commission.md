@@ -2,12 +2,14 @@
 
 P2 established this development accountant through core inputs. P3 reuses it
 in the separately authorized [fixed-member native reward-only profile](dpos-native-authority.md).
-Financial runtime admission and mainnet activation remain closed.
+Public/default financial admission and mainnet activation remain closed.
+P7 adds separately permitted [finalized-prefix SHARE materialization](dpos-commission-prefix.md)
+through the protected original owner; native reserve capture stays closed.
 The independently pinned genesis discloses rate r with denominator D=1,000,000,
 financial owner, initial ceiling and maximum ceiling. Registration verifies
 0 <= r <= min(initial,maximum) <= D. No rate editing is supported. Positive
-commission requires commission_core_profile(), distinct from the enrolled I5
-identity; I5 retains its zero-commission configuration restriction.
+commission uses an explicit commission-enabled core or separately admitted native
+profile, distinct from enrolled I5; I5 retains its zero-commission restriction.
 
 For gross funded reward G in Q4096 asset quanta, compute (C,k')=divmod(G*r+k,D).
 Each pool has its own carry k, following only its allocated gross stream.
@@ -51,13 +53,15 @@ optional materialization to this boundary, never refuse a funded mandatory rewar
 
 Lazy share and reserve entitlements use the existing genuine Adopt relation:
 owner knowledge, complete instruction/metadata commitment and ordinary NAM
-context are proved; the common reducer separately checks the exact current
-credit ID, amount, financial owner and once-only consumption. IDs bind state,
-kind, last materialization boundary, current finalized height and accrual
-economics. Prior actual block hashes are bound; the through-height block hash is
-excluded from the owner authorization digest to avoid a proof-containing block
-hash cycle. Its actual hash remains in the committed source record. Each
-materialization retains its boundary, phase and metadata. Share
+context are proved; the common reducer separately checks the exact selected
+credit, amount, financial owner, live cursor and once-only consumption. Completed
+SHARE selections bind an explicit predecessor/cutoff and the actual cutoff block;
+later rewards preserve those selected units. All competing share selections from
+one pool/predecessor share one financial exclusion lane, including the terminal
+core action. Only that exact post-reward containing-block construction omits its
+own block hash to avoid a proof/hash cycle. Historical reserve balances cannot be
+selected as shares. Each materialization records its actual inclusion height,
+selected boundary, phase and metadata. Share
 exposure uses its own accrual history identity, never the genesis cohort. Reserve
 exposure uses asset quanta. Block records retain source and conversion amounts
 for public provenance and deterministic validation. Broader penalty allocation,
@@ -66,7 +70,7 @@ is the tranche boundary, not a declaration that every unit was bonded then; the
 full economic prefix retains earlier carried-reserve origins. Unsupported claim
 transforms refuse. Offline owners are unnecessary for accrual.
 
-All fields use current CECSTK v3, bound by existing state hash, page records and
+All fields use current CECSTK v4, bound by existing state hash, page records and
 guarded Stage/Activate. No old-state reader, conversion or reset is provided.
 Existing common subsidy, fee holding/debit, proof verification and writer own the
 transition. E exits still precede E rewards; emitted powers remain immutable
@@ -89,8 +93,11 @@ ratios to bound terminal foregone value. Entry rounding contributes less than on
 quantum per conversion at that operation, likewise weighted by later price ratios.
 The rate-division allocation error remains below one unweighted quantum; do not
 confuse that with a promise of below-one-quantum final compounded economic error.
-A uniform loose reserve bound is ceil(MAX/S_operator,0)-1 quanta, where S_operator,0 is the initial retained
-operator self-bond units; supply never falls below that retained amount; actual per-operation bounds are much tighter.
+A uniform loose reserve bound in the original no-operator-exit domain is
+ceil(MAX/S_operator,0)-1 quanta, where S_operator,0 is the initial retained
+operator self-bond units. That initial-supply lower bound does not apply after
+S06-P5's closed-core SelfBond withdrawals; the actual current-supply per-operation
+bound remains valid. Actual per-operation bounds are much tighter.
 Small pools at large prices can have material idle residuals. This is explicitly
 bounded development arithmetic and does not select mainnet precision or claim
 perfect ideal allocation. Every recorded residual remains the financial owner's.
@@ -162,9 +169,10 @@ obligations are accepted. The 3-pool joined fixture uses 16MiB public/checkpoint
 settings; signed/native/PNDR service quotas are unchanged. Arithmetic 32-member
 coverage does not claim a reachable 32-pool funded network qualification.
 
-P2 formats are CECSTK v3, cec-paged-ledger-dpos-p2-v1,
+Retained P2 evidence used CECSTK v3, cec-paged-ledger-dpos-p2-v1,
 CEC-STORE-DPOS-P2-1 and native-input journal Stage tag 15 with a canonical bounded
-update vector. Old formats refuse without conversion/reset. The new core profile
+update vector. Current P7 source requires CECSTK v4 and DPCS v2 for fresh state;
+retained fixtures are not converted or reset. The core profile
 binds all maintained staking reducer/allocator/codec/accountant sources and claim
 proof profile. Native I5 adapters explicitly reject this core identity; default,
 public and native admission remain disabled. This core result does not establish
