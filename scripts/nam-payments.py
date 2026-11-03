@@ -2073,9 +2073,11 @@ class Journey:
                     start('recovery-native-capture-o')
                 final = self.recovery_settlement('o')
                 stop('recovery-native-pause-o')
-            step('recovery-inspect-o', 'recovery-o-inspect-retained.json', final)
             step('recovery-alice-observe', f'recovery-alice-{final}-snapshot.json', final)
             step('recovery-bob-observe', f'recovery-bob-{final}-snapshot.json', final)
+            # The settled pending-archive audit reopens the published owner view;
+            # ordinary observation must first authenticate and install height F.
+            step('recovery-inspect-o', 'recovery-o-inspect-retained.json', final)
             step('recovery-accounting', 'result.json', final)
             if not (ROOT/'recovery-final-replay.json').exists():
                 folder = self.capture.call('recovery-native-replay',
