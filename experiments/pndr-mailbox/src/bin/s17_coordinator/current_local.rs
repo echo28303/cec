@@ -834,6 +834,19 @@ struct Providers {
     children: Vec<Child>,
     root: PathBuf,
 }
+fn provider_plan_path(root: &Path, domain: u8, request: &[u8]) -> PathBuf {
+    if root == Path::new(l::PRIVATE_NAM_S09) {
+        // Original enrollment adds standby scopes to a later child request.
+        // Keep each exact request immutable without rewriting its predecessor;
+        // the provider parser still authenticates the required role/path shape.
+        root.join(format!(
+            "provider-{domain}-{}.plan",
+            hex_id(&p::hash(request, &Metrics::default()))
+        ))
+    } else {
+        root.join(format!("provider-{domain}.plan"))
+    }
+}
 impl Providers {
     fn start(
         root: &Path,
@@ -879,7 +892,7 @@ impl Providers {
             for index in (0..roots.len()).step_by(2) {
                 path_blob(&mut request, &roots[index + domain as usize])?;
             }
-            let plan = root.join(format!("provider-{domain}.plan"));
+            let plan = provider_plan_path(root, domain, &request);
             s26::stable(&plan, &request)?;
             let capture = |suffix: &str| {
                 OpenOptions::new()
@@ -2756,6 +2769,60 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nam_standby_provider_restart_preserves_each_immutable_child_request() -> Result<()> {
+        let root = Path::new(l::PRIVATE_NAM_S09);
+        let request = |domain: u8, standbys: bool| -> Result<Vec<u8>> {
+            let mut raw = TAG.to_vec();
+            raw.push(2);
+            path_blob(&mut raw, root)?;
+            path_blob(&mut raw, &root.join("clock"))?;
+            raw.push(domain);
+            let original = if domain == 0 {
+                ["p/sa", "p/ra", "q/sa", "q/ra", "r/sa", "r/ra"]
+            } else {
+                ["p/sb", "p/rb", "q/sb", "q/rb", "r/sb", "r/rb"]
+            };
+            for name in original {
+                path_blob(&mut raw, &root.join(name))?;
+            }
+            if standbys {
+                for name in if domain == 0 {
+                    ["q/sc", "q/rc", "p/rc", "p/sc"]
+                } else {
+                    ["q/sd", "q/rd", "p/rd", "p/sd"]
+                } {
+                    path_blob(&mut raw, &root.join(name))?;
+                }
+            }
+            Ok(raw)
+        };
+        for domain in 0..2 {
+            let original = request(domain, false)?;
+            let expanded = request(domain, true)?;
+            let original_path = provider_plan_path(root, domain, &original);
+            let expanded_path = provider_plan_path(root, domain, &expanded);
+            assert_ne!(original_path, expanded_path);
+            assert_ne!(original_path, root.join(format!("provider-{domain}.plan")));
+            assert_eq!(
+                expanded_path,
+                provider_plan_path(root, domain, &request(domain, true)?)
+            );
+            // Historical profiles keep their established child-plan routing.
+            for unchanged in [l::PRIVATE_NAM_S07, l::PRIVATE_NAM_S08, l::PRIVATE_DPOS_P10] {
+                let unchanged = Path::new(unchanged);
+                assert_eq!(
+                    provider_plan_path(unchanged, domain, &expanded),
+                    unchanged.join(format!("provider-{domain}.plan"))
+                );
+            }
+        }
+        assert_ne!(
+            provider_plan_path(root, 0, &request(0, true)?),
+            provider_plan_path(root, 1, &request(1, true)?)
+        );
+        Ok(())
+    }
     #[test]
     fn late_completion_plan_refuses_window_scope_aliases_and_trailing_bytes() -> Result<()> {
         let root = Path::new(l::PRIVATE_NAM_S08_SECOND);
