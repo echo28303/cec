@@ -1834,7 +1834,7 @@ fn s05_p2_inactive_exits_selection_and_storage_bounds() {
         assert_eq!(s.diagnostics_for(id).unwrap().funded_rewards, 0);
     }
     let lifetime_bound = codec::capacity_bytes(32, 32, 32).unwrap();
-    assert_eq!(lifetime_bound, 16_288_024);
+    assert_eq!(lifetime_bound, 16_615_704);
     assert!(lifetime_bound <= MAX_STATE_BYTES);
     assert!(codec::capacity_bytes(0, 0, 0).is_err());
     let id = s.pool_ids()[1];
@@ -2630,3 +2630,7 @@ mod horizon_tests;
 
 #[path = "p8_tests.rs"]
 mod p8_tests;
+
+pub(super) fn redelegation_fixture() -> State {
+    reserve_tests::reserve_fixture().0
+}

@@ -307,6 +307,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
         maturity_seconds: 0,
         reservation: [0; 32],
         target_lineage: [0; 32],
+        move_lineage: [0; 32],
         exposures: vec![],
     };
     let adoption = |source| {
@@ -1260,3 +1261,6 @@ mod reserve_exit;
 
 #[path = "dpos_pool_closure_tests.rs"]
 mod pool_closure;
+
+#[path = "dpos_redelegation_tests.rs"]
+mod redelegation;

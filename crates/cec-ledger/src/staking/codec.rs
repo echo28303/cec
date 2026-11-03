@@ -2,21 +2,19 @@ use super::*;
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
-const MAGIC: &[u8; 8] = b"CECSTK\x08\x00";
+const MAGIC: &[u8; 8] = b"CECSTK\x09\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
-/// Let C be appended claims and R be all fixed/target/Reserve request records. A request
-/// consumes a unique SHARE or captured asset source and appends its typed lock; these
-/// classes are disjoint, so 2R <= C (also checked by durable replay below).
-/// Replay separately checks R + credits + realized Reserve results <= C.
-/// A full target record is at most 948 bytes, including original/pending/Exit
-/// metadata with 201-byte single-history + lineage encodings. A fixed record is
-/// at most 751 (with lineage), as is an asset Reserve request; a commission credit
-/// at most 271. Thus combined request/credit
-/// records cost <= 948R + 271(C-R) <= 610C; 624 is a conservative rounded bound.
-/// Reserve capture records cost 277 bytes each and consume separate history
-/// slots; C + captures <= MAX_CLAIMS, so the same 624-per-shared-slot bound
-/// covers mixed Reserve histories too, without raising the byte/count caps.
+/// Let C be appended claims and R all fixed/target/Reserve/move requests. Each
+/// request consumes a distinct earlier claim and appends its typed lock, so
+/// 2R <= C; durable replay also checks R + credits + realized Reserve results <= C.
+/// With both authenticated lineage references, metadata is at most 233 bytes.
+/// A target request is at most 1044 bytes, fixed/Reserve at most 815, and a move
+/// at most 774 (its source metadata is the pending claim, not a second copy).
+/// Credits are at most 303 bytes. Thus records cost at most
+/// 1044R + 303(C-R) <= 674C; 704 is a conservative rounded shared-slot bound.
+/// Reserve captures cost 277 bytes and share C + captures <= MAX_CLAIMS. No
+/// additional independent move-record budget or larger state/count cap exists.
 pub(super) fn capacity_bytes(
     pool_count: usize,
     entitlements: usize,
@@ -35,7 +33,7 @@ pub(super) fn capacity_bytes(
         1024usize, // All scalar fields, framing and count prefixes.
         pool_count.checked_mul(240).ok_or(Reject::Bounds)?,
         MAX_CLAIMS
-            .checked_mul(3 * 32 + 624 + 130 + 32)
+            .checked_mul(3 * 32 + 704 + 130 + 32)
             .ok_or(Reject::Bounds)?,
         MAX_BLOCKS
             .checked_mul(136 + 92 * members)
@@ -111,6 +109,30 @@ fn result(b: &mut Vec<u8>, r: &ExitResult) -> Result<()> {
     bytes(b, &r.metadata.encode()?)?;
     u64b(b, r.liability_deadline);
     Ok(())
+}
+fn move_quote(b: &mut Vec<u8>, q: &MoveQuote) {
+    for u in q.units() {
+        b.extend(u.encode());
+    }
+}
+fn optional_move_quote(b: &mut Vec<u8>, q: Option<&MoveQuote>) {
+    b.push(u8::from(q.is_some()));
+    if let Some(q) = q {
+        move_quote(b, q);
+    }
+}
+fn move_result(b: &mut Vec<u8>, r: &MoveResult) {
+    // Source is encoded once as Request.pending and checked by durable replay.
+    b.extend(r.request);
+    b.extend(r.statement);
+    b.extend(r.destination);
+    u64b(b, r.effective_height);
+    u64b(b, r.effective_seconds);
+    b.extend(r.effective_nanos.to_le_bytes());
+    b.extend(r.block);
+    optional_move_quote(b, r.quote.as_ref());
+    u64b(b, r.liability_deadline);
+    b.extend(r.maturity_seconds.to_le_bytes());
 }
 impl State {
     /// Canonical complete-lifetime encoded bound for the authenticated domain.
@@ -223,6 +245,11 @@ impl State {
             b.extend(r.statement);
             match &r.mode {
                 RequestMode::Fixed => b.push(0),
+                RequestMode::Move(m) => {
+                    b.push(3);
+                    b.extend(m.destination);
+                    optional_move_quote(&mut b, m.projection.as_ref());
+                }
                 RequestMode::Reserve { result } => {
                     b.push(2);
                     b.extend(result);
@@ -251,6 +278,12 @@ impl State {
                 _ => r.pending.clone(),
             };
             bytes(&mut b, &pending.encode()?)?;
+            if let RequestMode::Move(m) = &r.mode {
+                b.push(u8::from(m.result.is_some()));
+                if let Some(result) = &m.result {
+                    move_result(&mut b, result);
+                }
+            }
             u64b(&mut b, r.requested_height);
             u64b(&mut b, r.requested_seconds);
             b.push(u8::from(r.effective_height.is_some()));
@@ -469,8 +502,13 @@ impl State {
         for _ in 0..n {
             let id = r.id()?;
             let statement = r.id()?;
-            let mode = match r.take(1)?[0] {
+            let mut mode = match r.take(1)?[0] {
                 0 => RequestMode::Fixed,
+                3 => RequestMode::Move(redelegation::MoveRecord {
+                    destination: r.id()?,
+                    projection: r.optional_move_quote()?,
+                    result: None,
+                }),
                 2 => RequestMode::Reserve { result: r.id()? },
                 1 => RequestMode::Target(TargetSelection {
                     height: r.u64()?,
@@ -496,6 +534,13 @@ impl State {
                 }
                 _ => encoded_pending,
             };
+            if let RequestMode::Move(m) = &mut mode {
+                m.result = if r.boolean()? {
+                    Some(r.move_result(pending.clone())?)
+                } else {
+                    None
+                };
+            }
             let requested_height = r.u64()?;
             let requested_seconds = r.u64()?;
             let effective_height = if r.boolean()? { Some(r.u64()?) } else { None };
@@ -733,6 +778,7 @@ impl State {
     pub(super) fn validate_durable(&self) -> Result<()> {
         if self.in_progress.is_some()
             || !self.transient_reserve_captures.is_empty()
+            || !self.transient_move_flows.is_empty()
             || self.spent.len() > MAX_CLAIMS
             || self.consumed.len() > MAX_CLAIMS
             || self.schedules.len() > 2
@@ -802,7 +848,7 @@ impl State {
             );
         }
         // Every accepted request requires its distinct earlier SHARE source
-        // append as well as its Reserved/TargetReserved append. This necessary
+        // append as well as its Reserved/TargetReserved/MoveReserved append. This necessary
         // count invariant also underpins the complete-lifetime byte envelope;
         // exact source membership remains the common proof/public-page audit.
         if self.requests.len().checked_mul(2).ok_or(Reject::Bounds)? > self.commitments.len() {
@@ -834,7 +880,9 @@ impl State {
         for (id, r) in &self.requests {
             let requested_block = self.blocks.get(&r.requested_height).ok_or(Reject::State)?;
             let original = match &r.mode {
-                RequestMode::Fixed | RequestMode::Reserve { .. } => &r.pending,
+                RequestMode::Fixed | RequestMode::Reserve { .. } | RequestMode::Move(_) => {
+                    &r.pending
+                }
                 RequestMode::Target(t) => &t.original,
             };
             if *id == [0; 32]
@@ -842,6 +890,8 @@ impl State {
                 || r.pending.class
                     != if matches!(r.mode, RequestMode::Reserve { .. }) {
                         Class::ReserveReserved
+                    } else if matches!(r.mode, RequestMode::Move(_)) {
+                        Class::MoveReserved
                     } else {
                         Class::Reserved
                     }
@@ -851,6 +901,17 @@ impl State {
                 || !self.spent.contains(id)
                 || match &r.mode {
                     RequestMode::Fixed => self.check_cohort(&r.pending).is_err(),
+                    RequestMode::Move(m) => {
+                        !self.config.reserve_withdrawal()
+                            || self.check_cohort(&r.pending).is_err()
+                            || r.pending.role != Role::Delegation
+                            || r.pending.pool == m.destination
+                            || !self.pools.contains_key(&m.destination)
+                            || r.pending.units == Units::ZERO
+                            || r.pending.effective_height > r.requested_height
+                            || r.result.is_some()
+                            || m.result.as_ref().is_some_and(|m| m.source != r.pending)
+                    }
                     RequestMode::Reserve { result } => {
                         self.check_cohort(&r.pending).is_err()
                             || !self.config.reserve_withdrawal()
@@ -889,6 +950,23 @@ impl State {
                     r.pending.encode()?;
                 }
             }
+            // A source cannot borrow an authenticated successor from a future
+            // conversion or NO_MOVE. Current lineage authentication alone does
+            // not establish that the source existed when this request arrived.
+            let mut source = original;
+            for depth in 0..=self.requests.len() {
+                if source.move_lineage == [0; 32] {
+                    break;
+                }
+                if depth == self.requests.len() {
+                    return Err(Reject::State);
+                }
+                let lot = self.move_by_identity(source.move_lineage)?;
+                if lot.effective_height > r.requested_height {
+                    return Err(Reject::State);
+                }
+                source = &lot.source;
+            }
         }
         let mut current = registry::select_all(&accounts, &BTreeSet::new(), &self.genesis)?;
         let mut history = BTreeMap::from([(self.config.initial_height, current.clone())]);
@@ -906,10 +984,40 @@ impl State {
                 return Err(Reject::State);
             }
             time = (b.seconds, b.nanos);
-            // E occurs before owner operations and rewards; requests use global ID order.
+            // E occurs before owner operations and rewards, using the emitted request groups.
             if let Some(scheduled) = schedules.remove(h) {
+                // Conversions are canonical by request ID and precede ordinary exits.
                 for id in &scheduled.requests {
                     let request = self.requests.get(id).ok_or(Reject::State)?;
+                    if let RequestMode::Move(m) = &request.mode {
+                        if m.projection.is_none() {
+                            return Err(Reject::State);
+                        }
+                        let quote = redelegation::apply_move(
+                            &mut accounts,
+                            &request.pending,
+                            m.destination,
+                        )?;
+                        let expected = redelegation::make_result(
+                            *id,
+                            request,
+                            *h,
+                            b.seconds,
+                            b.nanos,
+                            b.block,
+                            Some(quote),
+                            self.config,
+                        )?;
+                        if m.result.as_ref() != Some(&expected) {
+                            return Err(Reject::State);
+                        }
+                    }
+                }
+                for id in &scheduled.requests {
+                    let request = self.requests.get(id).ok_or(Reject::State)?;
+                    if matches!(request.mode, RequestMode::Move(_)) {
+                        continue;
+                    }
                     let p = accounts
                         .get_mut(&request.pending.pool)
                         .ok_or(Reject::State)?;
@@ -941,6 +1049,22 @@ impl State {
             }
             let mut positions = BTreeSet::new();
             for r in self.requests.values().filter(|r| r.requested_height == *h) {
+                if let RequestMode::Move(m) = &r.mode {
+                    let no_evidence = !self.evidence.iter().any(|e| e.finalized_height <= *h);
+                    self.check_move_clearance(&r.pending, *h, b.seconds, no_evidence)?;
+                    if !no_evidence {
+                        return Err(Reject::State);
+                    }
+                    for id in [r.pending.pool, m.destination] {
+                        let p = accounts.get(&id).ok_or(Reject::State)?;
+                        if !current.iter().any(|p| p.pool == id)
+                            || p.pool.backing == Units::ZERO
+                            || p.pool.supply == Units::ZERO
+                        {
+                            return Err(Reject::State);
+                        }
+                    }
+                }
                 if let RequestMode::Target(t) = &r.mode {
                     if !positions.insert(t.operation_index) {
                         return Err(Reject::State);
@@ -954,6 +1078,7 @@ impl State {
                 .iter()
                 .filter(|(id, r)| {
                     r.pending.units != Units::ZERO
+                        && !matches!(r.mode, RequestMode::Move(_))
                         && r.requested_height <= *h
                         && !assigned.contains_key(*id)
                         && (matches!(r.mode, RequestMode::Reserve { .. })
@@ -1055,23 +1180,46 @@ impl State {
                     })
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>();
-                let mut projected = accounts.clone();
-                for id in &ids {
-                    let r = &self.requests[id];
-                    let p = projected.get_mut(&r.pending.pool).ok_or(Reject::State)?;
-                    p.pool = p.pool.exit(r.pending.units)?.0;
-                    p.debit_role(r.pending.role, r.pending.units)?;
+                let projection = redelegation::projection(self, &accounts, &current, &ids, *h)?;
+                for id in &projection.no_moves {
+                    let request = &self.requests[id];
+                    let RequestMode::Move(m) = &request.mode else {
+                        return Err(Reject::State);
+                    };
+                    let expected = redelegation::make_result(
+                        *id,
+                        request,
+                        *h,
+                        b.seconds,
+                        b.nanos,
+                        b.block,
+                        None,
+                        self.config,
+                    )?;
+                    if m.projection.is_some() || m.result.as_ref() != Some(&expected) {
+                        return Err(Reject::State);
+                    }
+                    assigned.insert(*id, *h);
+                }
+                for (id, quote) in &projection.moves {
+                    let RequestMode::Move(m) = &self.requests[id].mode else {
+                        return Err(Reject::State);
+                    };
+                    if m.projection.as_ref() != Some(quote) {
+                        return Err(Reject::State);
+                    }
+                }
+                for id in &projection.scheduled {
                     assigned.insert(*id, effective);
                 }
-                let incumbents = current.iter().map(|p| p.pool).collect();
-                let powers = registry::select_all(&projected, &incumbents, &self.genesis)?;
+                let powers = projection.powers;
                 if schedules
                     .insert(
                         effective,
                         Scheduled {
                             emitted_height: *h,
                             powers,
-                            requests: ids,
+                            requests: projection.scheduled,
                         },
                     )
                     .is_some()
@@ -1095,8 +1243,11 @@ impl State {
         }
         for (id, r) in &self.requests {
             if r.effective_height != assigned.get(id).copied()
-                || r.result.is_some() != r.effective_height.is_some_and(|h| h <= self.height)
-                || (r.realized && r.result.is_none() && r.pending.units != Units::ZERO)
+                || r.finished() != r.effective_height.is_some_and(|h| h <= self.height)
+                || (r.realized && !r.finished() && r.pending.units != Units::ZERO)
+                || matches!(&r.mode, RequestMode::Move(m)
+                    if m.projection.is_some() != (m.result.as_ref().is_some_and(|result| result.quote.is_some())
+                        || r.effective_height.is_some_and(|h| h > self.height)))
             {
                 return Err(Reject::State);
             }
@@ -1250,6 +1401,40 @@ impl<'a> Reader<'a> {
         }
         registry::validate(&values)?;
         Ok(values)
+    }
+    fn move_quote(&mut self) -> Result<MoveQuote> {
+        Ok(MoveQuote {
+            source_backing: self.units()?,
+            source_supply: self.units()?,
+            destination_backing: self.units()?,
+            destination_supply: self.units()?,
+            assets: self.units()?,
+            destination_units: self.units()?,
+            cost: self.units()?,
+            residual: self.units()?,
+        })
+    }
+    fn optional_move_quote(&mut self) -> Result<Option<MoveQuote>> {
+        if self.boolean()? {
+            Ok(Some(self.move_quote()?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn move_result(&mut self, source: Metadata) -> Result<MoveResult> {
+        Ok(MoveResult {
+            request: self.id()?,
+            statement: self.id()?,
+            destination: self.id()?,
+            effective_height: self.u64()?,
+            effective_seconds: self.u64()?,
+            effective_nanos: self.u32()?,
+            block: self.id()?,
+            quote: self.optional_move_quote()?,
+            liability_deadline: self.u64()?,
+            maturity_seconds: self.u128()?,
+            source,
+        })
     }
     fn result(&mut self) -> Result<ExitResult> {
         Ok(ExitResult {

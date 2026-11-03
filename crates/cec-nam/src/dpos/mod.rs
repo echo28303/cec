@@ -8,9 +8,9 @@ mod proof;
 mod tests;
 mod units;
 pub use claim::{
-    Action, Claim, Class, CommissionSelection, EXIT_SECONDS, Evidence, Exposure, MAX_CLAIMS,
-    MAX_HISTORIES, MAX_STATEMENT_BYTES, Metadata, ReserveSelection, Statement, Witness,
-    split_metadata,
+    Action, Claim, Class, CommissionSelection, EXIT_SECONDS, Evidence, Exposure, MAX_CLAIM_BYTES,
+    MAX_CLAIMS, MAX_HISTORIES, MAX_METADATA_BYTES, MAX_STATEMENT_BYTES, Metadata, ReserveSelection,
+    Statement, Witness, split_metadata,
 };
 pub use proof::{Artifacts, CheckedClaim};
 pub use units::{ENCODED_LEN, Entry, MAX, Pool, Q, Units, exact_basis_split};

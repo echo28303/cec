@@ -176,7 +176,11 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
 pub(crate) fn check_live_claim_actions(statement: &dpos::Statement) -> Result<()> {
     if matches!(
         statement.action,
-        Action::RequestTarget | Action::RealizeTarget | Action::RequestReserve
+        Action::RequestTarget
+            | Action::RealizeTarget
+            | Action::RequestReserve
+            | Action::RequestMove
+            | Action::RealizeMove
     ) {
         return Err(WalletError::Network);
     }
@@ -188,6 +192,14 @@ pub(crate) fn check_live_claim_actions(statement: &dpos::Statement) -> Result<()
         .iter()
         .chain(statement.outputs.iter().map(|(_, metadata)| metadata))
         .any(|metadata| metadata.role == cec_nam::genesis_partition::Role::SelfBond)
+    {
+        return Err(WalletError::Network);
+    }
+    if statement
+        .inputs
+        .iter()
+        .chain(statement.outputs.iter().map(|(_, m)| m))
+        .any(|m| m.move_lineage != [0; 32])
     {
         return Err(WalletError::Network);
     }

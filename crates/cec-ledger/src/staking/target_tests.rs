@@ -274,6 +274,7 @@ fn s06_p6_target_optional_capacity_exact_fit_and_overflow() {
         commission_selection: None,
         reserve_selection: None,
         target_atoms: Some(target),
+        move_destination: None,
         genesis_owner: FieldBytes::new([0; 32]).unwrap(),
         root: s.root().unwrap(),
         nullifiers: vec![scalar(91)],

@@ -9,10 +9,34 @@ struct Work {
     steps: u32,
     active: u32,
     carries: u32,
+    /// A pending move prepays the destination carry separately from the source.
+    destination_carry: Option<Id>,
     unrequested: u32,
 }
 impl State {
     fn completion_work(&self, metadata: &Metadata) -> Result<Work> {
+        if metadata.class == Class::MoveReserved {
+            let request = self
+                .requests
+                .get(&metadata.reservation)
+                .ok_or(Reject::Context)?;
+            let RequestMode::Move(movement) = &request.mode else {
+                return Err(Reject::Context);
+            };
+            if request.pending != *metadata || movement.destination == metadata.pool {
+                return Err(Reject::Context);
+            }
+            // One realization, four future destination exit steps and two
+            // source-residual steps. Neither a zero residual nor a NO_MOVE
+            // result releases this prepaid work before private realization.
+            return Ok(Work {
+                steps: 7,
+                active: 1,
+                carries: 1,
+                destination_carry: Some(movement.destination),
+                unrequested: 0,
+            });
+        }
         let (steps, active, carries) = match metadata.class {
             Class::BondedReserve => {
                 // Existing direct legacy credits remain outside the captured
@@ -28,7 +52,11 @@ impl State {
             Class::Exit => (2, 0, 1),
             Class::Resolved => (1, 0, 1),
             Class::Mature => (0, 0, 1),
-            Class::Active if metadata.target_lineage != [0; 32] => (4, 1, 1),
+            Class::Active
+                if metadata.target_lineage != [0; 32] || metadata.move_lineage != [0; 32] =>
+            {
+                (4, 1, 1)
+            }
             Class::TargetReserved => {
                 let selection = self
                     .target_selection(metadata.reservation)
@@ -50,6 +78,7 @@ impl State {
             steps,
             active,
             carries,
+            destination_carry: None,
             unrequested: u32::from(metadata.class == Class::BondedReserve && steps != 0),
         })
     }
@@ -74,6 +103,10 @@ impl State {
         let index = usize::from(role == Role::Delegation);
         let p = self.account_mut(pool)?;
         p.completion_carries[index] = change(p.completion_carries[index], work.carries)?;
+        if let Some(destination) = work.destination_carry {
+            let p = self.account_mut(destination)?;
+            p.completion_carries[index] = change(p.completion_carries[index], 1)?;
+        }
         Ok(())
     }
     pub(super) fn apply_completion_transition(
@@ -96,6 +129,7 @@ impl State {
                             steps: 5,
                             active: 0,
                             carries: 1,
+                            destination_carry: None,
                             unrequested: 1,
                         },
                         true,
@@ -111,6 +145,7 @@ impl State {
                         steps: 5,
                         active: 0,
                         carries: 1,
+                        destination_carry: None,
                         unrequested: 1,
                     },
                     false,
@@ -133,6 +168,7 @@ impl State {
                     steps: 7,
                     active: 1,
                     carries: 2,
+                    destination_carry: None,
                     unrequested: 0,
                 }
             } else {
@@ -143,7 +179,7 @@ impl State {
         Ok(())
     }
     fn completion_wait(&self, request: &Request) -> Result<usize> {
-        if request.result.is_some()
+        if request.finished()
             || request.pending.units == Units::ZERO
             || matches!(request.mode, RequestMode::Reserve { .. })
         {
@@ -198,9 +234,19 @@ impl State {
                 .and_then(|n| {
                     n.checked_add(usize::from(
                         request.pending.units != Units::ZERO
-                            && request.result.as_ref().is_none_or(|r| {
-                                r.metadata.maturity_seconds > u128::from(self.seconds)
-                            }),
+                            && match &request.mode {
+                                RequestMode::Move(movement) => {
+                                    movement.result.as_ref().is_none_or(|result| {
+                                        result.quote.is_some()
+                                            && (result.maturity_seconds > u128::from(self.seconds)
+                                                || u128::from(result.liability_deadline)
+                                                    >= u128::from(self.seconds))
+                                    })
+                                }
+                                _ => request.result.as_ref().is_none_or(|r| {
+                                    r.metadata.maturity_seconds > u128::from(self.seconds)
+                                }),
+                            },
                     ))
                 })
                 .ok_or(Reject::Bounds)?;
@@ -306,7 +352,10 @@ impl State {
         }
         if matches!(
             statement.action,
-            Action::RequestExit | Action::RequestTarget | Action::RequestReserve
+            Action::RequestExit
+                | Action::RequestTarget
+                | Action::RequestReserve
+                | Action::RequestMove
         ) {
             let id = statement.nullifiers[0].bytes();
             let (mode, mut pending) = if statement.action == Action::RequestTarget {
@@ -319,12 +368,16 @@ impl State {
                 let pending = selected.pending()?;
                 (RequestMode::Target(selected), pending)
             } else {
-                let mode = if statement.action == Action::RequestReserve {
-                    RequestMode::Reserve {
+                let mode = match statement.action {
+                    Action::RequestReserve => RequestMode::Reserve {
                         result: statement.inputs[0].exposures[0].history,
-                    }
-                } else {
-                    RequestMode::Fixed
+                    },
+                    Action::RequestMove => RequestMode::Move(redelegation::MoveRecord {
+                        destination: statement.move_destination.ok_or(Reject::Encoding)?,
+                        projection: None,
+                        result: None,
+                    }),
+                    _ => RequestMode::Fixed,
                 };
                 (
                     mode,

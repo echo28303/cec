@@ -21,6 +21,7 @@ fn metadata(class: Class, units: u64) -> Metadata {
         },
         reservation: [0; 32],
         target_lineage: [0; 32],
+        move_lineage: [0; 32],
         exposures: vec![],
     }
 }
@@ -127,7 +128,8 @@ fn maximal_bounded_merge_statement_and_exposure_split() {
     s.inputs = vec![input.clone(), input.clone()];
     s.outputs[0].1 = input;
     let encoded = s.encode().unwrap();
-    assert_eq!(encoded.len(), MAX_STATEMENT_BYTES);
+    assert_eq!(encoded.len(), 1105);
+    assert!(encoded.len() <= MAX_STATEMENT_BYTES);
     assert!(Statement::decode(&encoded).unwrap() == s);
 }
 
@@ -586,7 +588,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     assert_eq!(statement.target_atoms, Some(2));
     assert_eq!(statement.inputs[0].units, statement.outputs[0].1.units);
     let bytes = statement.encode().unwrap();
-    assert_eq!(&bytes[..6], b"DPCS\x05\x00");
+    assert_eq!(&bytes[..6], b"DPCS\x06\x00");
     assert!(Statement::decode(&bytes).unwrap() == *statement);
     for end in 0..bytes.len() {
         assert!(Statement::decode(&bytes[..end]).is_err());
@@ -614,7 +616,7 @@ fn target_current_codec_exact_policy_and_completion_budget() {
     reserved.target_lineage = [31; 32];
     let lineage_bytes = reserved.encode().unwrap();
     assert_eq!(lineage_bytes.len(), ordinary_size + 32);
-    assert_eq!(&lineage_bytes[..6], b"DPCM\x03\x01");
+    assert_eq!(&lineage_bytes[..6], b"DPCM\x04\x01");
     assert!(Metadata::decode(&lineage_bytes).unwrap() == reserved);
     let mut noncanonical = lineage_bytes.clone();
     noncanonical[ordinary_size..].fill(0);
@@ -642,7 +644,8 @@ fn target_public_instance_is_constrained_to_u64_and_owner_continues() {
     use super::proof::Relation;
     let witness = target_witness(u64::MAX);
     let circuit = Relation::<1, 1>::new(&witness).unwrap();
-    assert_eq!(*circuit.public.last().unwrap(), Fp::from(u64::MAX));
+    let target_index = circuit.public.len() - 3;
+    assert_eq!(circuit.public[target_index], Fp::from(u64::MAX));
     assert!(
         MockProver::run(14, &circuit, vec![circuit.public.clone()])
             .unwrap()
@@ -651,7 +654,7 @@ fn target_public_instance_is_constrained_to_u64_and_owner_continues() {
     );
     // Bypass the Rust u64/codec envelope to exercise the actual range gadget.
     let mut oversized = circuit.clone();
-    *oversized.public.last_mut().unwrap() = Fp::from(u64::MAX) + Fp::from(1);
+    oversized.public[target_index] = Fp::from(u64::MAX) + Fp::from(1);
     assert!(
         MockProver::run(14, &oversized, vec![oversized.public.clone()])
             .unwrap()
@@ -741,4 +744,179 @@ fn reserve_current_codec_asset_dimension_and_completion_budget() {
         }
         assert!(malformed.encode().is_err());
     }
+}
+
+fn move_witness(partial: bool) -> Witness {
+    let secret = Fp::from(7);
+    let binding = [3; 32];
+    let mut active = metadata(Class::Active, 6 * Q);
+    active.exposures = vec![Exposure::new([10; 32], active.units)];
+    let claim = Claim::new(secret, [4; 32], active).unwrap();
+    let tree = NoteTree::new(&[claim.commitment(binding, Artifacts::profile()).unwrap()]).unwrap();
+    let mut outputs = if partial {
+        split_metadata(&claim.metadata, Units::new(4 * Q).unwrap()).unwrap()
+    } else {
+        vec![claim.metadata.clone()]
+    };
+    let pending = outputs.last_mut().unwrap();
+    pending.class = Class::MoveReserved;
+    pending.reservation = claim
+        .nullifier(binding, Artifacts::profile(), secret)
+        .unwrap()
+        .bytes();
+    Witness::move_request(
+        binding,
+        [8; 32],
+        tree.root(),
+        &[claim],
+        vec![tree.membership(0).unwrap()],
+        secret,
+        outputs,
+        [2; 32],
+        [9; 32],
+        FieldBytes::from_field(Fp::from(9)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn move_codec_binds_destination_units_lineage_and_bounded_shapes() {
+    for partial in [false, true] {
+        let witness = move_witness(partial);
+        let statement = &witness.statement;
+        assert_eq!(statement.action, Action::RequestMove);
+        assert_eq!(statement.move_destination, Some([2; 32]));
+        let lock = &statement.outputs.last().unwrap().1;
+        assert_eq!(lock.class, Class::MoveReserved);
+        assert!(lock.class.is_reserved());
+        assert_eq!(lock.reserved_slots(), 11);
+        assert_eq!(lock.units.get(), if partial { 2 * Q } else { 6 * Q });
+        let encoded = statement.encode().unwrap();
+        assert_eq!(&encoded[..6], b"DPCS\x06\x00");
+        assert!(Statement::decode(&encoded).unwrap() == *statement);
+        for end in 0..encoded.len() {
+            assert!(Statement::decode(&encoded[..end]).is_err());
+        }
+        let mut old = encoded;
+        old[4] = 5;
+        assert!(Statement::decode(&old).is_err());
+        for destination in [None, Some([0; 32]), Some(statement.inputs[0].pool)] {
+            let mut invalid = statement.clone();
+            invalid.move_destination = destination;
+            assert!(invalid.encode().is_err());
+        }
+        let mut competing = statement.clone();
+        competing.move_destination = Some([12; 32]);
+        assert!(competing.nullifiers == statement.nullifiers);
+        assert_ne!(competing.encode().unwrap(), statement.encode().unwrap());
+        let mut exit = statement.clone();
+        exit.action = Action::RequestExit;
+        assert!(exit.encode().is_err());
+        exit.move_destination = None;
+        exit.encode().unwrap();
+        assert!(exit.nullifiers == statement.nullifiers);
+    }
+    let mut full = metadata(Class::Active, 6 * Q);
+    full.target_lineage = [20; 32];
+    full.move_lineage = [21; 32];
+    full.exposures = vec![
+        Exposure::new([10; 32], full.units),
+        Exposure::new([11; 32], full.units),
+    ];
+    let encoded = full.encode().unwrap();
+    assert_eq!(encoded.len(), MAX_METADATA_BYTES);
+    assert_eq!(MAX_METADATA_BYTES, 297);
+    assert_eq!(&encoded[..6], b"DPCM\x04\x03");
+    assert!(Metadata::decode(&encoded).unwrap() == full);
+    let split = split_metadata(&full, Units::new(2 * Q).unwrap()).unwrap();
+    for output in split {
+        assert_eq!(output.move_lineage, full.move_lineage);
+        assert_eq!(output.target_lineage, full.target_lineage);
+    }
+    let claim = Claim::new(Fp::from(7), [4; 32], full.clone()).unwrap();
+    let private = claim.encode().unwrap();
+    assert_eq!(private.len(), MAX_CLAIM_BYTES);
+    assert!(Claim::decode(&private).is_ok());
+    let mut old = encoded.clone();
+    old[4] = 3;
+    assert!(Metadata::decode(&old).is_err());
+    let mut zero_lineage = encoded;
+    zero_lineage[MAX_METADATA_BYTES - 32..].fill(0);
+    assert!(Metadata::decode(&zero_lineage).is_err());
+    let mut largest = move_witness(true).statement.clone();
+    largest.inputs[0] = full.clone();
+    largest.outputs[0].1 = full.clone();
+    full.class = Class::MoveReserved;
+    full.reservation = [22; 32];
+    largest.outputs[1].1 = full;
+    let largest_bytes = largest.encode().unwrap();
+    assert_eq!(largest_bytes.len(), MAX_STATEMENT_BYTES);
+    assert_eq!(MAX_STATEMENT_BYTES, 1329);
+    assert!(Statement::decode(&largest_bytes).unwrap() == largest);
+}
+
+#[test]
+fn move_relation_constrains_five_bit_actions_and_destination_limbs() {
+    use super::proof::Relation;
+    let witness = move_witness(false);
+    let circuit = Relation::<1, 1>::new(&witness).unwrap();
+    assert!(
+        MockProver::run(14, &circuit, vec![circuit.public.clone()])
+            .unwrap()
+            .verify()
+            .is_ok()
+    );
+    for tag in [0u64, 18, 31, 32] {
+        let mut invalid = circuit.clone();
+        invalid.public[6] = Fp::from(tag);
+        assert!(
+            MockProver::run(14, &invalid, vec![invalid.public.clone()])
+                .unwrap()
+                .verify()
+                .is_err()
+        );
+    }
+    let mut invalid = circuit;
+    let last = invalid.public.len() - 1;
+    invalid.public[last] = Fp::from(u64::MAX) * Fp::from(u64::MAX)
+        + Fp::from(u64::MAX)
+        + Fp::from(u64::MAX)
+        + Fp::from(1);
+    assert!(
+        MockProver::run(14, &invalid, vec![invalid.public.clone()])
+            .unwrap()
+            .verify()
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "genuine current-profile move proof and destination substitution refusal; primary owns execution"]
+fn genuine_move_owner_proof_binds_destination_units_and_scope() {
+    let artifacts = Artifacts::shared().unwrap();
+    let witness = move_witness(true);
+    let evidence = artifacts.prove(&witness).unwrap();
+    assert_eq!(
+        artifacts
+            .verify(&evidence)
+            .unwrap()
+            .statement()
+            .move_destination,
+        Some([2; 32])
+    );
+    let mut destination = evidence.clone();
+    destination.statement.move_destination = Some([12; 32]);
+    destination.statement.encode().unwrap();
+    assert_eq!(artifacts.verify(&destination).err(), Some(Reject::Proof));
+    let mut quantity = evidence.clone();
+    quantity.statement.outputs[1].1.units = Units::new(Q).unwrap();
+    assert_eq!(artifacts.verify(&quantity).err(), Some(Reject::Proof));
+    let mut lineage = evidence.clone();
+    lineage.statement.outputs[0].1.move_lineage = [23; 32];
+    assert_eq!(artifacts.verify(&lineage).err(), Some(Reject::Proof));
+    let mut exit = evidence;
+    exit.statement.action = Action::RequestExit;
+    exit.statement.move_destination = None;
+    assert!(exit.statement.nullifiers == witness.statement.nullifiers);
+    assert_eq!(artifacts.verify(&exit).err(), Some(Reject::Proof));
 }

@@ -801,6 +801,7 @@ fn check_share_only_profile(schema: &str, profile: Id) {
         maturity_seconds: 0,
         reservation: [0; 32],
         target_lineage: [0; 32],
+        move_lineage: [0; 32],
         exposures: vec![cec_nam::dpos::Exposure::new(quote, units)],
     };
     let witness = Witness::adoption(

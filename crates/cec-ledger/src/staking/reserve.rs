@@ -70,6 +70,7 @@ impl ReserveResult {
             maturity_seconds: 0,
             reservation: [0; 32],
             target_lineage: [0; 32],
+            move_lineage: [0; 32],
             exposures: vec![Exposure::new(self.identity, self.amount)],
         };
         metadata.encode()?;

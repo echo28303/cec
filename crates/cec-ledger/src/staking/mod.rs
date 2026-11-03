@@ -3,6 +3,7 @@
 mod accountant;
 mod codec;
 mod horizon;
+mod redelegation;
 mod registry;
 mod reserve;
 mod rewards;
@@ -20,6 +21,7 @@ use cec_nam::{
     note::FieldBytes,
 };
 pub use codec::MAX_STATE_BYTES;
+pub use redelegation::{MoveQuote, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
 pub use rewards::{
@@ -138,6 +140,7 @@ pub struct State {
     in_progress: Option<BlockEffects>,
     // Proposal-only source fold; never encoded or interpreted as finalized results.
     transient_reserve_captures: BTreeMap<Id, (Id, u64, Units)>,
+    transient_move_flows: BTreeMap<Id, (Id, Id, Units)>,
 }
 
 /// Pool-local assets and rights. Sources, claim conflicts and activation are global.
@@ -183,6 +186,8 @@ pub struct Diagnostics {
     /// Historical share-unit flow, derived from immutable effective exit results.
     pub effective_operator_exited_units: Units,
     pub delegator_units: Units,
+    pub transfer_in: u128,
+    pub transfer_out: u128,
     pub commission_units: Units,
     pub commission_reserve: Units,
     pub commission_materialized_units: Units,
@@ -336,6 +341,7 @@ impl State {
             evidence: vec![],
             in_progress: None,
             transient_reserve_captures: BTreeMap::new(),
+            transient_move_flows: BTreeMap::new(),
         };
         state.validate()?;
         Ok(state)
@@ -363,7 +369,7 @@ impl State {
     }
     fn economically_pending(&self, r: &scheduler::Request) -> bool {
         !matches!(r.mode, scheduler::RequestMode::Reserve { .. })
-            && r.result.is_none()
+            && !r.finished()
             && !(self.in_progress.is_some() && r.effective_height.is_some_and(|h| h <= self.height))
     }
     fn effective_operator_exits(&self, id: Id) -> Result<Units> {
@@ -435,6 +441,7 @@ impl State {
             maturity_seconds: 0,
             reservation: [0; 32],
             target_lineage: [0; 32],
+            move_lineage: [0; 32],
             exposures: vec![cec_nam::dpos::Exposure::new(
                 self.account(e.pool)?.cohort,
                 Units::from_atoms(e.amount)?,
@@ -451,6 +458,8 @@ impl State {
             operator_units: p.operator,
             effective_operator_exited_units: self.effective_operator_exits(id)?,
             delegator_units: p.delegation,
+            transfer_in: self.transfer_flows(id)?.0,
+            transfer_out: self.transfer_flows(id)?.1,
             commission_units: p.commission.minted,
             commission_reserve: p.commission.reserve,
             commission_materialized_units: p.commission.claimed_units,
@@ -509,6 +518,8 @@ impl State {
                 .commission_pending_reserve
                 .checked_add(p.commission_pending_reserve)
                 .expect("conserved assets");
+            d.transfer_in += p.transfer_in;
+            d.transfer_out += p.transfer_out;
             d.reserve_predecessor = 0;
             d.commission_rate_carry = 0;
         }
@@ -600,8 +611,11 @@ impl State {
                 .and_then(|v| v.checked_add(u128::from(p.held.get())))
                 .and_then(|v| v.checked_add(p.paid_native))
                 .ok_or(Reject::Bounds)?;
+            let (transfer_in, transfer_out) = self.transfer_flows(*id)?;
             let funded = u128::from(p.initial_assets.get())
                 .checked_add(p.funded_rewards)
+                .and_then(|v| v.checked_add(transfer_in))
+                .and_then(|v| v.checked_sub(transfer_out))
                 .ok_or(Reject::Bounds)?;
             if p.operator.checked_add(p.delegation)? != p.pool.supply || assets != funded {
                 return Err(Reject::State);
@@ -646,4 +660,9 @@ impl State {
         self.root()?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn redelegation_fixture() -> State {
+    tests::redelegation_fixture()
 }

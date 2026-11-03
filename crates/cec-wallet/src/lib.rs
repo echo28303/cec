@@ -9,6 +9,7 @@ pub mod dpos_genesis;
 pub mod dpos_i5_journey;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_i5_native;
+mod dpos_move;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_owner;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]

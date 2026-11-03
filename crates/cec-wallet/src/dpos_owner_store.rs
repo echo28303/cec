@@ -212,7 +212,10 @@ impl PlanData {
         let claims = |values: &[String]| {
             values
                 .iter()
-                .map(|v| Claim::decode(&decode_bytes(v, 367)?).map_err(|_| WalletError::Artifact))
+                .map(|v| {
+                    Claim::decode(&decode_bytes(v, cec_nam::dpos::MAX_CLAIM_BYTES)?)
+                        .map_err(|_| WalletError::Artifact)
+                })
                 .collect::<Result<Vec<_>>>()
         };
         let paths = self
@@ -256,7 +259,8 @@ impl PlanData {
 }
 impl ClaimData {
     pub(crate) fn opening(&self) -> Result<Claim> {
-        Claim::decode(&decode_bytes(&self.claim, 367)?).map_err(|_| WalletError::Artifact)
+        Claim::decode(&decode_bytes(&self.claim, cec_nam::dpos::MAX_CLAIM_BYTES)?)
+            .map_err(|_| WalletError::Artifact)
     }
 }
 /// Private reservation follows the SAME financial source as authority signing.
@@ -301,7 +305,46 @@ fn check_plan_capacity(plans: usize, future: usize) -> Result<()> {
     }
     Ok(())
 }
-/// Target work beyond the retained plans themselves. Pending selection promises
+/// Immutable request shape only: retention must not reinterpret an already
+/// signed request using a later price or clearance observation.
+pub(crate) fn move_request_outputs(s: &Statement) -> Result<Vec<cec_nam::dpos::Metadata>> {
+    use cec_nam::dpos::{Class, Units};
+    let input = s.inputs.first().ok_or(WalletError::Artifact)?;
+    let pending = &s.outputs.last().ok_or(WalletError::Artifact)?.1;
+    let destination = s.move_destination.ok_or(WalletError::Artifact)?;
+    if input.class != Class::Active
+        || input.role != cec_nam::genesis_partition::Role::Delegation
+        || destination == input.pool
+        || destination == [0; 32]
+        || pending.units == Units::ZERO
+        || pending.units > input.units
+    {
+        return Err(WalletError::Artifact);
+    }
+    let mut expected = if pending.units == input.units {
+        vec![input.clone()]
+    } else {
+        cec_nam::dpos::split_metadata(
+            input,
+            input
+                .units
+                .checked_sub(pending.units)
+                .map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?
+    };
+    let reserved = expected.last_mut().ok_or(WalletError::Artifact)?;
+    reserved.class = Class::MoveReserved;
+    reserved.reservation = s.nullifiers.first().ok_or(WalletError::Artifact)?.bytes();
+    if expected.len() == 2 && expected[0].target_lineage == [0; 32] {
+        expected[0].target_lineage = s.nullifiers[0].bytes();
+    }
+    if expected != s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>() {
+        return Err(WalletError::Artifact);
+    }
+    Ok(expected)
+}
+/// Target and move work beyond the retained plans themselves. Pending selection promises
 /// realization + an Active full-exit chain + Exit settlement/redemption. Exact
 /// confirmed realization outputs alone may remove an absent branch. An uncertain
 /// realization occupies its prepaid slot but cannot reduce either branch's rights.
@@ -325,7 +368,7 @@ fn target_capacity(
                 return Err(WalletError::RecoveryGuarded);
             }
         }
-        if s.action == Action::RealizeTarget {
+        if matches!(s.action, Action::RealizeTarget | Action::RealizeMove) {
             let input = plan.inputs.first().ok_or(WalletError::Artifact)?;
             if realizations
                 .insert(private_claim(s, input), index)
@@ -340,21 +383,36 @@ fn target_capacity(
     let mut carries = Vec::new();
     let mut active = Vec::new();
     for (plan, s) in plans.iter().zip(&statements) {
-        if s.action != Action::RequestTarget {
+        if !matches!(s.action, Action::RequestTarget | Action::RequestMove) {
             continue;
         }
-        let temporary = private_claim(s, plan.outputs.first().ok_or(WalletError::Artifact)?);
+        let moving = s.action == Action::RequestMove;
+        let temporary = private_claim(s, plan.outputs.last().ok_or(WalletError::Artifact)?);
+        // A partial move's unaffected source remainder is an independent Active
+        // branch even while the requested lot is waiting for effective exchange.
+        if moving && s.outputs.len() == 2 {
+            active.push((
+                private_claim(s, plan.outputs.first().ok_or(WalletError::Artifact)?),
+                carry_group(s, &s.outputs[0].1),
+            ));
+        }
+        let pending_groups = || -> Result<Vec<CarryGroup>> {
+            let source = carry_group(s, &s.inputs[0]);
+            let mut destination = source;
+            if moving {
+                destination.3 = s.move_destination.ok_or(WalletError::Artifact)?;
+            }
+            Ok(vec![source, destination])
+        };
         let Some(index) = realizations.get(&temporary) else {
             future += 7;
-            let group = carry_group(s, &s.inputs[0]);
-            carries.extend([group, group]);
+            carries.extend(pending_groups()?);
             continue;
         };
         let realization = plans[*index];
         if !confirmed.contains(&realization.id) {
             future += 6;
-            let group = carry_group(s, &s.inputs[0]);
-            carries.extend([group, group]);
+            carries.extend(pending_groups()?);
             continue;
         }
         let statement = &statements[*index];
@@ -421,6 +479,7 @@ fn target_capacity(
                     pending.reservation = s.nullifiers[0].bytes();
                     expected
                 }
+                Action::RequestMove => move_request_outputs(s)?,
                 Action::RequestTarget => {
                     let mut pending = input.clone();
                     pending.class = Class::TargetReserved;
@@ -442,6 +501,7 @@ fn target_capacity(
         }
         match s.action {
             Action::RequestTarget => (),
+            Action::RequestMove => (),
             Action::Split | Action::AttachSelectedHistory | Action::RequestExit => {
                 for (claim, (_, metadata)) in plan.outputs.iter().zip(&s.outputs) {
                     if metadata.class == Class::Active {
@@ -1332,6 +1392,7 @@ mod target_capacity_tests {
                 [0; 32]
             },
             target_lineage: [0; 32],
+            move_lineage: [0; 32],
             exposures: vec![],
         }
     }
@@ -1690,5 +1751,374 @@ mod target_capacity_tests {
         let foreign = plan(&exit(unrelated, 4 * Q));
         let (future, exits, carries) = capacity(&[&p, &r, &foreign], &[&r]);
         assert_eq!((future, exits.len(), carries.len()), (4, 1, 2));
+    }
+
+    fn move_capacity_request(input: Claim, units: u64) -> Witness {
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        let tree =
+            NoteTree::new(&[input.commitment([3; 32], Artifacts::profile()).unwrap()]).unwrap();
+        let mut outputs = if units == input.metadata.units.get() {
+            vec![input.metadata.clone()]
+        } else {
+            cec_nam::dpos::split_metadata(
+                &input.metadata,
+                input
+                    .metadata
+                    .units
+                    .checked_sub(Units::new(units).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let request = input
+            .nullifier([3; 32], Artifacts::profile(), secret.field())
+            .unwrap()
+            .bytes();
+        let pending = outputs.last_mut().unwrap();
+        pending.class = Class::MoveReserved;
+        pending.reservation = request;
+        if outputs.len() == 2 && outputs[0].target_lineage == [0; 32] {
+            outputs[0].target_lineage = request;
+        }
+        Witness::move_request(
+            [3; 32],
+            [8; 32],
+            tree.root(),
+            &[input],
+            vec![tree.membership(0).unwrap()],
+            secret.field(),
+            outputs,
+            [2; 32],
+            [9; 32],
+            native_root(),
+        )
+        .unwrap()
+    }
+
+    fn move_capacity_realization(request: &Witness, no_move: bool, residual: bool) -> Witness {
+        let pending = request.output_claims().last().unwrap();
+        let mut active = if no_move {
+            pending.metadata.clone()
+        } else {
+            let mut destination = metadata(Class::Active, 3 * Q);
+            destination.pool = [2; 32];
+            destination.move_lineage = [31; 32];
+            destination
+        };
+        active.class = Class::Active;
+        active.reservation = [0; 32];
+        let mut outputs = vec![active];
+        if residual {
+            let mut exit = metadata(Class::Exit, 19);
+            exit.move_lineage = [31; 32];
+            outputs.push(exit);
+        }
+        continuation(pending.clone(), outputs, Action::RealizeMove)
+    }
+
+    fn move_capacity_total(plans: &[&PlanData], confirmed: &[&PlanData]) -> usize {
+        let (future, exits, carries) = capacity(plans, confirmed);
+        let mut groups = std::collections::BTreeMap::new();
+        for group in carries {
+            *groups.entry(group).or_insert(0usize) += 1;
+        }
+        future + 2 * exits.len() + groups.values().map(|n| n.saturating_sub(1)).sum::<usize>()
+    }
+
+    fn move_capacity_store(path: &std::path::Path) -> WalletStore {
+        use cec_abci::joint_head::Context;
+        let context = Context {
+            network: [1; 32],
+            config: [2; 32],
+            genesis: [3; 32],
+            profile: [4; 32],
+        };
+        let metadata = super::super::Metadata {
+            schema: DOMAIN.into(),
+            seed: [7; 32],
+            network: context.network,
+            profile: context.profile,
+            binding: Some(BindingData {
+                config: context.config,
+                genesis: context.genesis,
+                fee: 0,
+            }),
+            recovery_v2: false,
+            next_receiver: [0; 11],
+            next_change: [0; 11],
+            seed_only_guard: false,
+            contradiction_guard: false,
+            contradiction: None,
+            observed_floor: None,
+            private_floor: None,
+            operation_count: 0,
+            receipt_count: 0,
+            event_count: 0,
+            intent_count: 0,
+            resolution_cursor: 0,
+            public_scan_count: 0,
+            swap_scan_count: 0,
+            swap_credit_objects: 0,
+            swap_credit_heads: 0,
+            swap_count: 0,
+            native_control_count: 0,
+            native_control_objects: 0,
+            native_control_heads: 0,
+            native_control_counts: [0; 4],
+            active_ordinary: 0,
+            active_recovery: 0,
+            admission: Admission {
+                ordinary_active: 4096,
+                recovery_reserve: 1024,
+            },
+            completion: CompletionBudget::default(),
+        };
+        let engine = IndexedStore::component_create(
+            path,
+            encode(&metadata).unwrap().to_vec(),
+            [5; 32],
+            context,
+        )
+        .unwrap();
+        let generation = engine.generation();
+        WalletStore {
+            engine,
+            metadata,
+            committed_metadata: None,
+            committed_generation: generation,
+            final_operation_failure: None,
+            intent_reservation_failure: None,
+        }
+    }
+
+    fn move_capacity_adoption(source: u8) -> Witness {
+        let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+        Witness::adoption(
+            [3; 32],
+            [8; 32],
+            [source; 32],
+            secret.field(),
+            metadata(Class::Active, 6 * Q),
+            [9; 32],
+            native_root(),
+        )
+        .unwrap()
+    }
+
+    fn move_capacity_confirm(store: &mut WalletStore, p: &PlanData) {
+        // Resource seam DATA only: no accepted payment, proof or public receipt.
+        let mut batch = store.batch();
+        batch
+            .current(
+                current_key(STATUS, &p.id).unwrap(),
+                &StatusData {
+                    tx: Some([42; 32]),
+                    confirmed: Some((2, 0)),
+                },
+            )
+            .unwrap();
+        store.commit(batch).unwrap();
+    }
+
+    fn move_capacity_asset_tail(input: Claim) -> Vec<Witness> {
+        let mut resolved = input.metadata.clone();
+        resolved.class = Class::Resolved;
+        let settlement = continuation(input, vec![resolved], Action::Settle);
+        let mut mature = settlement.output_claims()[0].metadata.clone();
+        mature.class = Class::Mature;
+        mature.maturity_seconds = 0;
+        mature.target_lineage = [0; 32];
+        mature.move_lineage = [0; 32];
+        mature.exposures.clear();
+        let redemption = continuation(
+            settlement.output_claims()[0].clone(),
+            vec![mature],
+            Action::Redeem,
+        );
+        vec![settlement, redemption]
+    }
+
+    fn move_capacity_share_tail(input: Claim, assets: u64) -> Vec<Witness> {
+        let request = exit(input.clone(), input.metadata.units.get());
+        let mut asset = request.output_claims()[0].metadata.clone();
+        asset.class = Class::Exit;
+        asset.reservation = [0; 32];
+        asset.units = Units::new(assets).unwrap();
+        asset.maturity_seconds = 9;
+        let realization = continuation(
+            request.output_claims()[0].clone(),
+            vec![asset],
+            Action::RealizeExit,
+        );
+        let mut tail = move_capacity_asset_tail(realization.output_claims()[0].clone());
+        let mut chain = vec![request, realization];
+        chain.append(&mut tail);
+        chain
+    }
+
+    #[test]
+    fn s06_p9_move_capacity_exact32_full_partial_and_complete_private_branches() {
+        // Synthetic resource seam with genuine randomized owner openings and
+        // actual encrypted reservation/lock writes. No monetary/proof claim.
+        for partial in [false, true] {
+            let root = crate::tests::scratch();
+            let mut store = move_capacity_store(&root.join("move-capacity"));
+            let original = move_capacity_adoption(4);
+            store.dpos_reserve(&plan(&original)).unwrap();
+            let request = move_capacity_request(
+                original.output_claims()[0].clone(),
+                if partial { 2 * Q } else { 6 * Q },
+            );
+            let p = plan(&request);
+            assert_eq!(
+                move_capacity_total(&[&p], &[]),
+                if partial { 12 } else { 7 }
+            );
+            for source in 50..if partial { 68 } else { 73 } {
+                store
+                    .dpos_reserve(&plan(&move_capacity_adoption(source)))
+                    .unwrap();
+            }
+            store.dpos_reserve(&p).unwrap();
+            assert_eq!(
+                store.dpos_plans().unwrap().len(),
+                if partial { 20 } else { 25 }
+            );
+            let optional = plan(&move_capacity_adoption(99));
+            let generation = store.generation();
+            assert!(matches!(
+                store.dpos_reserve(&optional),
+                Err(WalletError::Limit)
+            ));
+            assert_eq!(store.generation(), generation);
+            assert!(
+                store
+                    .dpos_claim_locked(&p.public().unwrap().nullifiers[0].bytes())
+                    .unwrap()
+            );
+            let realization = move_capacity_realization(&request, false, true);
+            let realized = plan(&realization);
+            store.dpos_reserve(&realized).unwrap();
+            let destination = move_capacity_share_tail(realization.output_claims()[0].clone(), 17);
+            // A proposed realization occupies its slot but cannot discharge
+            // destination/residual promises before confirmed accepted shape.
+            assert!(matches!(
+                store.dpos_reserve(&plan(&destination[0])),
+                Err(WalletError::Limit)
+            ));
+            // A synthetic proof/submission observation without confirmed
+            // inclusion also keeps every prepaid economic branch outstanding.
+            let mut observed = store.batch();
+            observed
+                .current(
+                    current_key(STATUS, &realized.id).unwrap(),
+                    &StatusData {
+                        tx: Some([41; 32]),
+                        confirmed: None,
+                    },
+                )
+                .unwrap();
+            store.commit(observed).unwrap();
+            assert!(matches!(
+                store.dpos_reserve(&plan(&destination[0])),
+                Err(WalletError::Limit)
+            ));
+            move_capacity_confirm(&mut store, &realized);
+            for witness in &destination {
+                store.dpos_reserve(&plan(witness)).unwrap();
+            }
+            let residual = move_capacity_asset_tail(realization.output_claims()[1].clone());
+            for witness in &residual {
+                store.dpos_reserve(&plan(witness)).unwrap();
+            }
+            if partial {
+                let remainder = move_capacity_share_tail(request.output_claims()[0].clone(), 13);
+                for witness in &remainder {
+                    store.dpos_reserve(&plan(witness)).unwrap();
+                }
+                let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
+                let mut inputs = vec![
+                    remainder.last().unwrap().output_claims()[0].clone(),
+                    residual.last().unwrap().output_claims()[0].clone(),
+                ];
+                inputs.sort_by_key(|claim| {
+                    claim
+                        .nullifier([3; 32], Artifacts::profile(), secret.field())
+                        .unwrap()
+                        .bytes()
+                });
+                let commitments = inputs
+                    .iter()
+                    .map(|c| c.commitment([3; 32], Artifacts::profile()).unwrap())
+                    .collect::<Vec<_>>();
+                let tree = NoteTree::new(&commitments).unwrap();
+                let mut output = inputs[0].metadata.clone();
+                output.units = Units::new(32).unwrap();
+                let merge = Witness::continuation(
+                    [3; 32],
+                    [8; 32],
+                    tree.root(),
+                    &inputs,
+                    vec![tree.membership(0).unwrap(), tree.membership(1).unwrap()],
+                    secret.field(),
+                    vec![output],
+                    Action::Merge,
+                    None,
+                    [9; 32],
+                    native_root(),
+                )
+                .unwrap();
+                store.dpos_reserve(&plan(&merge)).unwrap();
+            }
+            assert_eq!(store.dpos_plans().unwrap().len(), MAX_PLANS);
+            assert!(matches!(
+                store.dpos_reserve(&optional),
+                Err(WalletError::Limit)
+            ));
+        }
+    }
+
+    #[test]
+    fn s06_p9_move_capacity_no_move_zero_residual_require_confirmed_shape() {
+        for partial in [false, true] {
+            let original = move_capacity_adoption(4);
+            let request = move_capacity_request(
+                original.output_claims()[0].clone(),
+                if partial { 2 * Q } else { 6 * Q },
+            );
+            let p = plan(&request);
+            let pending = move_capacity_total(&[&p], &[]);
+            assert_eq!(pending, if partial { 12 } else { 7 });
+            assert!(check_plan_capacity(MAX_PLANS - pending, pending).is_ok());
+            assert!(matches!(
+                check_plan_capacity(MAX_PLANS - pending + 1, pending),
+                Err(WalletError::Limit)
+            ));
+            for no_move in [false, true] {
+                let realized = plan(&move_capacity_realization(&request, no_move, false));
+                let unconfirmed = move_capacity_total(&[&p, &realized], &[]);
+                assert_eq!(unconfirmed, pending - 1);
+                // Exact retained witness reconstruction grants no authenticated
+                // confirmation or branch cancellation.
+                realized
+                    .witness(crate::nam_spending_secret(&[7; 32]).unwrap())
+                    .unwrap();
+                assert_eq!(move_capacity_total(&[&p, &realized], &[]), unconfirmed);
+                let confirmed = move_capacity_total(&[&p, &realized], &[&realized]);
+                assert_eq!(
+                    confirmed,
+                    if partial {
+                        if no_move { 9 } else { 8 }
+                    } else {
+                        4
+                    }
+                );
+                assert!(check_plan_capacity(MAX_PLANS - confirmed, confirmed).is_ok());
+                assert!(matches!(
+                    check_plan_capacity(MAX_PLANS - confirmed + 1, confirmed),
+                    Err(WalletError::Limit)
+                ));
+            }
+        }
     }
 }

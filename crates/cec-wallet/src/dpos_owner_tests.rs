@@ -22,6 +22,7 @@ fn plan_with_role(role: Role) -> PlanData {
         maturity_seconds: 0,
         reservation: [0; 32],
         target_lineage: [0; 32],
+        move_lineage: [0; 32],
         exposures: vec![],
     };
     let witness = Witness::adoption(
@@ -580,6 +581,7 @@ fn genuine_share_wallet_archive_opening_cursor_and_reentry() {
         maturity_seconds: 0,
         reservation: [0; 32],
         target_lineage: [0; 32],
+        move_lineage: [0; 32],
         exposures: vec![cec_nam::dpos::Exposure::new(
             [72; 32],
             Units::new(17).unwrap(),

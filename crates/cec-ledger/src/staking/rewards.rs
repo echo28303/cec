@@ -17,6 +17,7 @@ pub fn commission_core_profile() -> Id {
                 include_bytes!("mod.rs"),
                 include_bytes!("registry.rs"),
                 include_bytes!("scheduler.rs"),
+                include_bytes!("redelegation.rs"),
                 include_bytes!("accountant.rs"),
                 include_bytes!("codec.rs"),
                 include_bytes!("horizon.rs"),
@@ -309,6 +310,7 @@ impl State {
                 maturity_seconds: 0,
                 reservation: [0; 32],
                 target_lineage: [0; 32],
+                move_lineage: [0; 32],
                 exposures: vec![Exposure::new(identity, units)],
             },
         })

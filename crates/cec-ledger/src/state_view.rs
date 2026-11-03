@@ -924,6 +924,8 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                 || matches!(
                                     claim.statement().action,
                                     cec_nam::dpos::Action::RequestTarget
+                                        | cec_nam::dpos::Action::RequestMove
+                                        | cec_nam::dpos::Action::RealizeMove
                                         | cec_nam::dpos::Action::RealizeTarget
                                 )
                                 || (!self.descriptor.network_admission_allowed()

@@ -17,7 +17,12 @@ use std::collections::BTreeSet;
 use zeroize::{Zeroize, Zeroizing};
 pub const MAX_HISTORIES: usize = 2;
 pub const MAX_CLAIMS: usize = 4096;
-pub const MAX_STATEMENT_BYTES: usize = 1105;
+/// Two histories plus the two independent authenticated lineage IDs.
+pub const MAX_METADATA_BYTES: usize = 105 + 64 * MAX_HISTORIES + 32 * 2;
+pub const MAX_CLAIM_BYTES: usize = 102 + MAX_METADATA_BYTES;
+/// Largest shape: RequestMove, one input and two outputs, all full metadata.
+pub const MAX_STATEMENT_BYTES: usize =
+    208 + 32 + 3 * (2 + MAX_METADATA_BYTES) + 2 * 32 + 3 * 32 + 32;
 pub const EXIT_SECONDS: u64 = 604800;
 pub(crate) const CLAIM_TAG: u64 = 0x49324311;
 pub(crate) const NF_TAG: u64 = 0x49324312;
@@ -36,12 +41,14 @@ pub enum Class {
     TargetReserved = 9,
     /// Full captured Reserve assets locked to one withdrawal request.
     ReserveReserved = 10,
+    /// Source share units reserved for one direct move.
+    MoveReserved = 11,
 }
 impl Class {
     pub fn is_reserved(self) -> bool {
         matches!(
             self,
-            Self::Reserved | Self::TargetReserved | Self::ReserveReserved
+            Self::Reserved | Self::TargetReserved | Self::ReserveReserved | Self::MoveReserved
         )
     }
     pub fn is_shares(self) -> bool {
@@ -83,6 +90,8 @@ pub struct Metadata {
     pub reservation: Id,
     /// Authenticated target remainder provenance; zero for ordinary claims.
     pub target_lineage: Id,
+    /// Immutable direct-move result linking the one retained source obligation.
+    pub move_lineage: Id,
     pub exposures: Vec<Exposure>,
 }
 impl Metadata {
@@ -98,7 +107,8 @@ impl Metadata {
                 && (self.units == Units::ZERO
                     || self.maturity_seconds != 0
                     || self.role != Role::SelfBond
-                    || self.target_lineage != [0; 32]))
+                    || self.target_lineage != [0; 32]
+                    || self.move_lineage != [0; 32]))
             || (self.class == Class::Mature
                 && (self.units.get() >= Q
                     || self.maturity_seconds != 0
@@ -107,8 +117,9 @@ impl Metadata {
         {
             return Err(Reject::Bounds);
         }
-        let mut b = b"DPCM\x03\x00".to_vec();
-        b[5] = u8::from(self.target_lineage != [0; 32]);
+        let mut b = b"DPCM\x04\x00".to_vec();
+        b[5] = u8::from(self.target_lineage != [0; 32])
+            | (u8::from(self.move_lineage != [0; 32]) << 1);
         b.extend(self.pool);
         b.push(match self.role {
             Role::SelfBond => 1,
@@ -142,14 +153,17 @@ impl Metadata {
         if self.target_lineage != [0; 32] {
             b.extend(self.target_lineage);
         }
+        if self.move_lineage != [0; 32] {
+            b.extend(self.move_lineage);
+        }
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 105 || &b[..5] != b"DPCM\x03" || b[5] > 1 {
+        if b.len() < 105 || b.len() > MAX_METADATA_BYTES || &b[..5] != b"DPCM\x04" || b[5] > 3 {
             return Err(Reject::Encoding);
         }
         let count = b[104] as usize;
-        if count > MAX_HISTORIES || b.len() != 105 + 64 * count + 32 * usize::from(b[5]) {
+        if count > MAX_HISTORIES || b.len() != 105 + 64 * count + 32 * b[5].count_ones() as usize {
             return Err(Reject::Encoding);
         }
         let exposures = b[105..105 + 64 * count]
@@ -182,14 +196,20 @@ impl Metadata {
                 8 => Class::BondedReserve,
                 9 => Class::TargetReserved,
                 10 => Class::ReserveReserved,
+                11 => Class::MoveReserved,
                 _ => return Err(Reject::Encoding),
             },
             units: Units::decode(&b[40..48])?,
             effective_height: u64::from_le_bytes(b[48..56].try_into().unwrap()),
             maturity_seconds: u128::from_le_bytes(b[56..72].try_into().unwrap()),
             reservation: b[72..104].try_into().unwrap(),
-            target_lineage: if b[5] == 1 {
-                b[105 + 64 * count..].try_into().unwrap()
+            target_lineage: if b[5] & 1 != 0 {
+                b[105 + 64 * count..137 + 64 * count].try_into().unwrap()
+            } else {
+                [0; 32]
+            },
+            move_lineage: if b[5] & 2 != 0 {
+                b[b.len() - 32..].try_into().unwrap()
             } else {
                 [0; 32]
             },
@@ -213,6 +233,11 @@ impl Metadata {
     pub fn reserved_slots(&self) -> u32 {
         if self.class.is_shares() {
             (MAX_HISTORIES - self.exposures.len()) as u32 + 5
+        } else if self.class == Class::MoveReserved {
+            // Two realization appends, a destination Active with one local
+            // history (six slots), and an optional source residual (three).
+            // Source liability lives once in the linked immutable move result.
+            11
         } else if self.class == Class::TargetReserved {
             // Two realization appends plus the retained Active future rights
             // and the Exit/Settle/Redeem/carry chain.
@@ -290,6 +315,10 @@ pub enum Action {
     RealizeTarget = 14,
     /// Withdraw the entire accepted captured Reserve in asset quanta.
     RequestReserve = 15,
+    /// Reserve exact source shares for an authenticated destination.
+    RequestMove = 16,
+    /// Materialize the immutable move result without repricing.
+    RealizeMove = 17,
 }
 impl Action {
     pub fn owner_association(self) -> bool {
@@ -347,6 +376,8 @@ pub struct Statement {
     pub reserve_selection: Option<ReserveSelection>,
     /// Present exactly for RequestTarget; zero means full exit, never a default.
     pub target_atoms: Option<u64>,
+    /// Present exactly for RequestMove; the reserved output authenticates units.
+    pub move_destination: Option<Id>,
     pub genesis_owner: FieldBytes,
     pub root: FieldBytes,
     pub nullifiers: Vec<FieldBytes>,
@@ -381,6 +412,15 @@ impl Statement {
             return Err(Reject::Encoding);
         }
         if (self.action == Action::RequestTarget) != self.target_atoms.is_some() {
+            return Err(Reject::Encoding);
+        }
+        if (self.action == Action::RequestMove) != self.move_destination.is_some()
+            || self.move_destination.is_some_and(|destination| {
+                destination == [0; 32]
+                    || self.inputs.len() != 1
+                    || destination == self.inputs[0].pool
+            })
+        {
             return Err(Reject::Encoding);
         }
         let reserve_output = self.outputs.len() == 1
@@ -431,7 +471,9 @@ impl Statement {
             | Action::RequestReserve => shape == (1, 1),
             Action::Merge => shape == (2, 1),
             Action::RequestTarget => shape == (1, 1),
-            Action::RealizeTarget => matches!(shape, (1, 1) | (1, 2)),
+            Action::RealizeTarget | Action::RequestMove | Action::RealizeMove => {
+                matches!(shape, (1, 1) | (1, 2))
+            }
         };
         if !valid
             || self.nullifiers.len() != shape.0
@@ -509,11 +551,12 @@ impl Statement {
         // A separate constrained 64-bit public instance; the action distinguishes
         // an authorized zero target from the inactive zero on ordinary actions.
         fields.push(Fp::from(self.target_atoms.unwrap_or(0)));
+        fields.extend(note::asset_limbs(self.move_destination.unwrap_or([0; 32])));
         Ok(fields)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.fields()?;
-        let mut b = b"DPCS\x05\x00".to_vec();
+        let mut b = b"DPCS\x06\x00".to_vec();
         b.extend(self.binding);
         b.extend(self.profile);
         b.extend(self.checkpoint);
@@ -565,13 +608,16 @@ impl Statement {
         if let Some(target) = self.target_atoms {
             b.extend(target.to_le_bytes());
         }
+        if let Some(destination) = self.move_destination {
+            b.extend(destination);
+        }
         if b.len() > MAX_STATEMENT_BYTES {
             return Err(Reject::Bounds);
         }
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x05\x00" {
+        if b.len() < 304 || b.len() > MAX_STATEMENT_BYTES || &b[..6] != b"DPCS\x06\x00" {
             return Err(Reject::Encoding);
         }
         let action = match b[102] {
@@ -582,6 +628,8 @@ impl Statement {
             13 => Action::RequestTarget,
             14 => Action::RealizeTarget,
             15 => Action::RequestReserve,
+            16 => Action::RequestMove,
+            17 => Action::RealizeMove,
             2 => Action::Split,
             3 => Action::AttachSelectedHistory,
             4 => Action::Exit,
@@ -627,7 +675,7 @@ impl Statement {
                     .unwrap(),
             ) as usize;
             offset += 2;
-            if len > 265 {
+            if len > MAX_METADATA_BYTES {
                 return Err(Reject::Bounds);
             }
             metadata.push(Metadata::decode(
@@ -720,6 +768,17 @@ impl Statement {
         } else {
             None
         };
+        let move_destination = if action == Action::RequestMove {
+            let destination = b
+                .get(offset..offset + 32)
+                .ok_or(Reject::Encoding)?
+                .try_into()
+                .unwrap();
+            offset += 32;
+            Some(destination)
+        } else {
+            None
+        };
         if offset != b.len() {
             return Err(Reject::Encoding);
         }
@@ -736,6 +795,7 @@ impl Statement {
             commission_selection,
             reserve_selection,
             target_atoms,
+            move_destination,
             genesis_owner: field(143)?,
             root: field(175)?,
             nullifiers,
@@ -805,7 +865,7 @@ impl Claim {
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if !(207..=367).contains(&b.len()) || &b[..6] != b"DPCC\x01\x00" {
+        if !(207..=MAX_CLAIM_BYTES).contains(&b.len()) || &b[..6] != b"DPCC\x01\x00" {
             return Err(Reject::Encoding);
         }
         let field = |bytes: &[u8]| {
@@ -890,6 +950,7 @@ impl Witness {
             commission_selection: None,
             reserve_selection: None,
             target_atoms: None,
+            move_destination: None,
             genesis_owner: claim.owner,
             root: FieldBytes::from_field(Fp::ZERO),
             nullifiers: vec![],
@@ -954,6 +1015,7 @@ impl Witness {
             commission_selection: None,
             reserve_selection: Some(selection),
             target_atoms: None,
+            move_destination: None,
             genesis_owner: FieldBytes::from_field(
                 note::owner(secret).map_err(|_| Reject::Authorization)?,
             ),
@@ -1026,7 +1088,7 @@ impl Witness {
         nam_context: Id,
         native_root: FieldBytes,
     ) -> Result<Self> {
-        Self::continuation_with_target(
+        Self::continuation_with_intent(
             binding,
             checkpoint,
             root,
@@ -1038,6 +1100,7 @@ impl Witness {
             payout,
             nam_context,
             native_root,
+            None,
             None,
         )
     }
@@ -1056,7 +1119,7 @@ impl Witness {
         nam_context: Id,
         native_root: FieldBytes,
     ) -> Result<Self> {
-        Self::continuation_with_target(
+        Self::continuation_with_intent(
             binding,
             checkpoint,
             root,
@@ -1069,10 +1132,41 @@ impl Witness {
             nam_context,
             native_root,
             Some(target_atoms),
+            None,
+        )
+    }
+    /// Authorize exact reserved source units and one destination with the original nullifier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_request(
+        binding: Id,
+        checkpoint: Id,
+        root: FieldBytes,
+        inputs: &[Claim],
+        memberships: Vec<Membership>,
+        secret: Fp,
+        outputs: Vec<Metadata>,
+        destination: Id,
+        nam_context: Id,
+        native_root: FieldBytes,
+    ) -> Result<Self> {
+        Self::continuation_with_intent(
+            binding,
+            checkpoint,
+            root,
+            inputs,
+            memberships,
+            secret,
+            outputs,
+            Action::RequestMove,
+            None,
+            nam_context,
+            native_root,
+            None,
+            Some(destination),
         )
     }
     #[allow(clippy::too_many_arguments)]
-    fn continuation_with_target(
+    fn continuation_with_intent(
         binding: Id,
         checkpoint: Id,
         root: FieldBytes,
@@ -1085,6 +1179,7 @@ impl Witness {
         nam_context: Id,
         native_root: FieldBytes,
         target_atoms: Option<u64>,
+        move_destination: Option<Id>,
     ) -> Result<Self> {
         if inputs.is_empty()
             || inputs.len() > 2
@@ -1129,6 +1224,7 @@ impl Witness {
             commission_selection: None,
             reserve_selection: None,
             target_atoms,
+            move_destination,
             genesis_owner: FieldBytes::from_field(Fp::ZERO),
             root,
             nullifiers,

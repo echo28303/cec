@@ -564,3 +564,116 @@ claim and one funded eligible destination, with an atomic move preserving both
 exposures, seven-day source liability, anti-chaining and effective power/rewards.
 Specify that joined contract before implementation; a liquid exit/redeposit is
 not a direct-redelegation substitute.
+
+## Direct delegation moves (S06-P9, CORE/archive only)
+
+S06-D01 is implemented in the source-bound `reserve_core_profile` domain. The
+existing four financial members and H01 release rules remain unchanged. Native,
+public, default and mixed live admission do not accept the new actions or their
+successors. Metadata v4, statement v6, the five-bit action relation and staking
+codec v9 form one current format; earlier bytes are rejected without migration.
+
+`RequestMove` consumes the original action-independent claim nullifier. Its proof
+binds the exact source metadata, units, destination and full NAM/profile context.
+It produces a `MoveReserved` owner claim and, for a partial request, a productive
+source remainder. Destination and source must be distinct funded active pools;
+only Delegation is supported. `RealizeMove` later consumes the reserved claim.
+It materializes the already effective destination shares and optional residual,
+or returns productive source ownership after a terminal NO_MOVE. There is no
+liquid withdrawal, deposit fee, principal commission or automatic retry.
+
+At snapshot H, after ordinary operations and funded rewards, requests are visited
+in nullifier order. Safe moves are projected first, then ordinary exits, and one
+immutable update is emitted for E=H+2. Actual E applies that same order before E
+rewards. H+1 retains the prior authority. E prices need not equal H prices and do
+not cause the emitted vector to be recomputed.
+
+For actual pre-reward source/destination books, checked `Pool::exit` and
+`Pool::deposit_units` implement:
+
+```
+X = floor(Bs*u/Ss)        v = floor(X*Sd/Bd)
+C = ceil(Bd*v/Sd)         R = X-C
+source:      backing -= X; supply/delegation -= u; held += R
+destination: backing += C; supply/delegation += v
+```
+
+Each pool's audited equation is `initial + funded + transfer_in = backing +
+commission_reserve + held + historical_paid + transfer_out`. Transfer flows use
+C, not X; they cancel globally. R is held exactly once at the source. Different
+pools' share counts are not an asset-conservation equation. Destination shares
+earn E rewards even while their owner is offline. Realization changes no book,
+price, effective time, ordinary note tree or already earned reward.
+
+### Why emitted moves remain representable
+
+Scheduling and durable replay share `redelegation::projection`. In this bounded
+CORE domain H+1 is not another snapshot. Its new exit requests cannot change
+books before E. Emitted source and destination sets are disjoint: repeated
+outgoing moves from one source and repeated incoming moves into a destination
+are supported; an optional request that would make a pool serve both roles is
+returned NO_MOVE before emission. Moves precede already due ordinary exits.
+
+Let T be total initial staking assets plus all already funded staking rewards.
+The existing finite accountant accepts at most `G=floor((MAX-T)/Q)` further gross
+atoms. For destination power p and total old power P, any H+1 Hamilton allocation
+is at most `ceil(G*p/P)` atoms (using a ceiling bound, not assuming monotonicity of
+largest-remainder allocations). Define `K=ceil((Bd+Q*ceil(G*p/P))/Sd)` from H.
+A request is emitted only if `floor(Bs*u/Ss) >= K`. This conservative rule derives
+from remaining global headroom; it is not a new economic minimum or fee policy.
+Small requests may return NO_MOVE even when one particular future quote would
+have succeeded. Mandatory funded rewards are never refused to preserve a move.
+
+Source price cannot decrease under funded rewards, ceiling-priced commission
+entry or earlier source exits. Thus actual X is at least its H floor. On the
+destination, `B<=K*S` survives commission minting and every prior incoming move:
+`ceil(B*v/S)<=K*v`. Consequently actual `X*Sd>=Bd`, so v is positive and C<=X.
+The maintained funded `B>=S` domain also ensures v<=C<=X and bounded supply.
+Participating operators must meet their minimum even after subtracting all due
+operator exits using the conservative H price; scheduling cannot rely on an exit
+rounding windfall for continued eligibility. Unsafe requests become immutable
+NO_MOVE outcomes at H, before emission, preserving the same owner's source units
+through a new protected successor without an exit clock or resurrected input.
+
+### One source obligation, distinct destination entry
+
+The immutable `MoveResult` stores source metadata/basis once, actual X/C/R,
+both quotes, original nullifier, destination, E block/time and original deadlines.
+The destination has a new entry-history identifier with its own v-unit basis;
+it never receives the destination genesis cohort. The residual has a separate
+asset-dimensional history with R basis. Both reference the same source lot via
+`move_lineage`; neither contains a second independently collectible full source
+basis. Splits retain that reference and split only their local unit basis.
+Subsequent results retain their predecessor source metadata, so retired history
+is still authenticated and independently reconstructible.
+
+The source window begins at E and uses the existing whole-second ceiling when E
+has nonzero nanoseconds. Before original maturity and strict evidence clearance,
+any further direct move of these units or a split descendant refuses. Unrelated
+source remainder units do not acquire that personal restriction. Ordinary FULL
+unbonding remains available during the window; Settle/Redeem check their own exit
+maturity and every original source obligation. Current unknown/observed evidence
+continues to guard clearance. Successful historical inclusion is not a future
+clearance certificate. This implements no positive-evidence penalty, overlap
+allocation or hold-expiration policy.
+
+### Completion and persistence
+
+MoveReserved prepays realization, destination exit/realization/settlement/
+redemption, residual settlement/redemption, source readiness, separate per-pool
+carries and finite clock/block headroom. A partial source remainder keeps its own
+future exit reservation. Actual confirmation alone releases absent NO_MOVE or
+zero-residual branches. Unknown private plans, candidates and writer outcomes
+retain their original debt and locks; proof observation cannot release them.
+The existing 32-plan, 4096-claim/block, writer journal and 16 MiB state limits stay
+unchanged. The shared request/claim occupancy proof bounds the conservative
+32-authority lifetime encoding at 16,615,704 bytes; four-member P9 uses a smaller
+envelope. The additional record does not get an independent maximum occupancy.
+
+Canonical pages contain both pool changes and the immutable result in one staged
+writer transition. Exact retry/replay cannot debit or credit twice. Encrypted
+archives retain pending/consumed ancestors, source remainder and both successors,
+private locks/candidates and their own canonical public dependencies. Reopened
+imports stay guarded. Missing or altered imported history cannot be satisfied
+by the live fixture's files. All supplied block, clock, header and evidence inputs
+in these tests are COMPONENT DATA, not native finality or PNDR qualification.

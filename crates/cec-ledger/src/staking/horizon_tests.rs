@@ -22,6 +22,7 @@ fn statement(
         commission_selection: None,
         reserve_selection: None,
         target_atoms: None,
+        move_destination: None,
         genesis_owner: scalar(0),
         root: s.root().unwrap(),
         nullifiers: (0..inputs.len()).map(|i| scalar(100 + i as u8)).collect(),
@@ -503,7 +504,7 @@ fn s06_p7_horizon_counter_codec_bounds_and_current_format() {
     s.completion_unrequested = 1;
     s.account_mut(pool).unwrap().completion_carries[0] = 1;
     let bytes = s.encode().unwrap();
-    assert_eq!(&bytes[..8], b"CECSTK\x08\x00");
+    assert_eq!(&bytes[..8], b"CECSTK\x09\x00");
     let reopened = State::decode(&s.genesis, &f.trust, s.config, &bytes).unwrap();
     assert_eq!(reopened.completion_steps, 4);
     assert_eq!(reopened.completion_unrequested, 1);

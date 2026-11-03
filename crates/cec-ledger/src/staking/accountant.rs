@@ -92,6 +92,9 @@ impl State {
     }
     pub(super) fn check_cohort(&self, m: &Metadata) -> Result<()> {
         let p = self.account(m.pool)?;
+        if m.move_lineage != [0; 32] {
+            return self.check_move_cohort(m);
+        }
         if m.exposures.len() != 1 {
             return Err(Reject::Context);
         }
@@ -99,7 +102,11 @@ impl State {
         if e.accounted != Units::ZERO
             || e.paid != Units::ZERO
             || e.debt != Units::ZERO
-            || ((m.class.is_shares() || matches!(m.class, Class::Reserved | Class::TargetReserved))
+            || ((m.class.is_shares()
+                || matches!(
+                    m.class,
+                    Class::Reserved | Class::TargetReserved | Class::MoveReserved
+                ))
                 && e.basis != m.units)
         {
             return Err(Reject::Context);
@@ -151,7 +158,11 @@ impl State {
                 != vec![cec_nam::dpos::Exposure::new(c.identity, c.metadata.units)]
             || !self.consumed.contains(&c.identity)
             || e.basis > c.metadata.units
-            || ((m.class.is_shares() || matches!(m.class, Class::Reserved | Class::TargetReserved))
+            || ((m.class.is_shares()
+                || matches!(
+                    m.class,
+                    Class::Reserved | Class::TargetReserved | Class::MoveReserved
+                ))
                 && m.effective_height != c.metadata.effective_height)
         {
             return Err(Reject::Context);
@@ -224,6 +235,7 @@ impl State {
                 maturity_seconds: 0,
                 reservation: [0; 32],
                 target_lineage: [0; 32],
+                move_lineage: [0; 32],
                 exposures: vec![],
             },
             atoms,
@@ -263,6 +275,11 @@ impl State {
             return Err(Reject::Authorization);
         }
         s.encode()?;
+        if matches!(s.action, Action::RequestMove | Action::RealizeMove)
+            && !self.config.reserve_withdrawal()
+        {
+            return Err(Reject::Authorization);
+        }
         if s.action == Action::RequestReserve && !self.config.reserve_withdrawal() {
             return Err(Reject::Authorization);
         }
@@ -355,6 +372,22 @@ impl State {
                     }
                     (self.requested_metadata(input, pending.units, id)?, 0)
                 }
+                Action::RequestMove => {
+                    let id = s.nullifiers[0].bytes();
+                    if self.requests.contains_key(&id) {
+                        return Err(Reject::Conflict);
+                    }
+                    (
+                        self.requested_move_metadata(
+                            input,
+                            outputs.last().ok_or(Reject::Encoding)?.units,
+                            s.move_destination.ok_or(Reject::Encoding)?,
+                            id,
+                        )?,
+                        0,
+                    )
+                }
+                Action::RealizeMove => (self.realized_move_metadata(input)?, 0),
                 Action::RequestReserve => {
                     let id = s.nullifiers[0].bytes();
                     if self.requests.contains_key(&id) {
@@ -472,8 +505,10 @@ impl State {
         operation_index: Option<u32>,
     ) -> Result<ClaimEffects> {
         let s = checked.statement();
-        if matches!(s.action, Action::RequestTarget | Action::RequestReserve)
-            && (self.in_progress.is_none() || operation_index.is_none())
+        if matches!(
+            s.action,
+            Action::RequestTarget | Action::RequestReserve | Action::RequestMove
+        ) && (self.in_progress.is_none() || operation_index.is_none())
         {
             return Err(Reject::Context);
         }
@@ -536,6 +571,25 @@ impl State {
                 },
             );
         }
+        if s.action == Action::RequestMove {
+            next.requests.insert(
+                s.nullifiers[0].bytes(),
+                scheduler::Request {
+                    mode: scheduler::RequestMode::Move(redelegation::MoveRecord {
+                        destination: s.move_destination.ok_or(Reject::Encoding)?,
+                        projection: None,
+                        result: None,
+                    }),
+                    statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                    pending: s.outputs.last().ok_or(Reject::Encoding)?.1.clone(),
+                    requested_height: self.height,
+                    requested_seconds: self.seconds,
+                    effective_height: None,
+                    result: None,
+                    realized: false,
+                },
+            );
+        }
         if s.action == Action::RequestReserve {
             let id = s.nullifiers[0].bytes();
             next.requests.insert(
@@ -587,7 +641,10 @@ impl State {
                 },
             );
         }
-        if matches!(s.action, Action::RealizeExit | Action::RealizeTarget) {
+        if matches!(
+            s.action,
+            Action::RealizeExit | Action::RealizeTarget | Action::RealizeMove
+        ) {
             next.requests
                 .get_mut(&s.inputs[0].reservation)
                 .ok_or(Reject::State)?

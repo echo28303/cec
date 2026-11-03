@@ -201,16 +201,19 @@ fn certificate(l: &Ledger, r: &Roster, phase: Phase, votes: &[Vote]) -> Certific
 
 impl Core {
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
-        Self::new_mode(root, own, foreign, false, false, false)
+        Self::new_mode(root, own, foreign, false, false, false, false)
     }
     pub fn new_delegation(root: &Path, own: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, own, operator, true, false, false)
+        Self::new_mode(root, own, operator, true, false, false, false)
     }
     pub fn new_reserve(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true, false)
+        Self::new_mode(root, delegator, operator, true, true, false, false)
     }
     pub fn new_inactive(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true, true)
+        Self::new_mode(root, delegator, operator, true, true, true, false)
+    }
+    pub fn new_move(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
+        Self::new_mode(root, delegator, operator, true, true, false, true)
     }
     fn new_mode(
         root: &Path,
@@ -219,6 +222,7 @@ impl Core {
         delegation: bool,
         reserve: bool,
         inactive: bool,
+        move_mode: bool,
     ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
@@ -264,14 +268,14 @@ impl Core {
         // Exact self-bond allocations leave neither financial owner an ordinary note.
         let own_amount = if inactive {
             300
-        } else if reserve {
+        } else if reserve && !move_mode {
             2
         } else {
             1_200_000_000
         };
         let foreign_amount = if inactive {
             100
-        } else if reserve {
+        } else if reserve && !move_mode {
             4
         } else if delegation {
             400_000_000
@@ -452,7 +456,7 @@ impl Core {
                             pool: r.registration.pool,
                             amount: if inactive && r.registration.paused {
                                 foreign_amount
-                            } else if reserve {
+                            } else if reserve && !move_mode {
                                 1
                             } else if !delegation && r.registration.pool == own_pool {
                                 1_000_000_000
@@ -1174,7 +1178,8 @@ impl Core {
                 + d.paid_native;
             assert_eq!(
                 actual,
-                u128::from(self.initial_backing[&pool].get()) + d.funded_rewards
+                u128::from(self.initial_backing[&pool].get()) + d.funded_rewards + d.transfer_in
+                    - d.transfer_out
             );
             assets += actual;
         }

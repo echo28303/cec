@@ -500,16 +500,22 @@ impl NetworkDescriptor {
             // Captured Reserve withdrawal belongs only to the source-bound
             // core/archive profile. Sharing the claim relation never admits it
             // to native, live or historical financial profiles.
-            if (claim.action == cec_nam::dpos::Action::RequestReserve
-                || claim
-                    .inputs
-                    .iter()
-                    .any(|m| m.class == cec_nam::dpos::Class::ReserveReserved)
-                || claim
-                    .outputs
-                    .iter()
-                    .any(|(_, m)| m.class == cec_nam::dpos::Class::ReserveReserved))
-                && !self.staking.is_some_and(|c| c.reserve_withdrawal())
+            if (matches!(
+                claim.action,
+                cec_nam::dpos::Action::RequestReserve
+                    | cec_nam::dpos::Action::RequestMove
+                    | cec_nam::dpos::Action::RealizeMove
+            ) || claim.inputs.iter().any(|m| {
+                matches!(
+                    m.class,
+                    cec_nam::dpos::Class::ReserveReserved | cec_nam::dpos::Class::MoveReserved
+                ) || m.move_lineage != [0; 32]
+            }) || claim.outputs.iter().any(|(_, m)| {
+                matches!(
+                    m.class,
+                    cec_nam::dpos::Class::ReserveReserved | cec_nam::dpos::Class::MoveReserved
+                ) || m.move_lineage != [0; 32]
+            })) && !self.staking.is_some_and(|c| c.reserve_withdrawal())
             {
                 return Err(LedgerError::UnsupportedKind);
             }
@@ -538,6 +544,8 @@ impl NetworkDescriptor {
                         cec_nam::dpos::Action::RequestExit
                             | cec_nam::dpos::Action::RequestReserve
                             | cec_nam::dpos::Action::RequestTarget
+                            | cec_nam::dpos::Action::RequestMove
+                            | cec_nam::dpos::Action::RealizeMove
                             | cec_nam::dpos::Action::RealizeTarget
                             | cec_nam::dpos::Action::RealizeExit
                             | cec_nam::dpos::Action::Settle

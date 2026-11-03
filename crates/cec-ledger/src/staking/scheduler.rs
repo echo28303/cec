@@ -73,6 +73,7 @@ impl ExitResult {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum RequestMode {
     Fixed,
+    Move(redelegation::MoveRecord),
     Target(TargetSelection),
     Reserve { result: Id },
 }
@@ -86,6 +87,11 @@ pub(super) struct Request {
     pub effective_height: Option<u64>,
     pub result: Option<ExitResult>,
     pub realized: bool,
+}
+impl Request {
+    pub(super) fn finished(&self) -> bool {
+        self.result.is_some() || matches!(&self.mode, RequestMode::Move(m) if m.result.is_some())
+    }
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Scheduled {
@@ -305,8 +311,14 @@ impl State {
         if let Some(scheduled) = next.schedules.remove(&height) {
             for id in scheduled.requests {
                 let r = next.requests.get(&id).ok_or(Reject::State)?.clone();
-                if r.result.is_some() || r.effective_height != Some(height) {
+                if r.finished() || r.effective_height != Some(height) {
                     return Err(Reject::State);
+                }
+                if let RequestMode::Move(m) = &r.mode {
+                    let q = redelegation::apply_move(&mut next.pools, &r.pending, m.destination)?;
+                    next.transient_move_flows
+                        .insert(id, (r.pending.pool, m.destination, q.cost));
+                    continue;
                 }
                 let p = next.account_mut(r.pending.pool)?;
                 let (pool, assets) = p.pool.exit(r.pending.units)?;
@@ -384,7 +396,7 @@ impl State {
         if let Some(scheduled) = next.schedules.remove(&height) {
             for id in scheduled.requests {
                 let r = next.requests.get(&id).ok_or(Reject::State)?;
-                if r.result.is_some() || r.effective_height != Some(height) {
+                if r.finished() || r.effective_height != Some(height) {
                     return Err(Reject::State);
                 }
                 next.settle_request(id)?;
@@ -409,8 +421,11 @@ impl State {
     }
     pub(super) fn settle_request(&mut self, id: Id) -> Result<()> {
         let r = self.requests.get(&id).ok_or(Reject::State)?.clone();
-        if r.result.is_some() || r.effective_height.is_some_and(|h| h != self.height) {
+        if r.finished() || r.effective_height.is_some_and(|h| h != self.height) {
             return Err(Reject::State);
+        }
+        if matches!(r.mode, RequestMode::Move(_)) {
+            return self.settle_move(id);
         }
         let quote = self.account(r.pending.pool)?.pool;
         let (pool, assets, result) = exit_result(
@@ -453,8 +468,9 @@ impl State {
             .iter()
             .filter(|(_, r)| {
                 r.pending.units != Units::ZERO
-                    && r.result.is_none()
+                    && !r.finished()
                     && r.effective_height.is_none()
+                    && !matches!(r.mode, RequestMode::Move(_))
                     && (matches!(r.mode, RequestMode::Reserve { .. })
                         || (!next.current.iter().any(|p| p.pool == r.pending.pool)
                             && !next
@@ -529,27 +545,40 @@ impl State {
                 .requests
                 .iter()
                 .filter(|(_, r)| {
-                    r.pending.units != Units::ZERO
-                        && r.result.is_none()
-                        && r.effective_height.is_none()
+                    r.pending.units != Units::ZERO && !r.finished() && r.effective_height.is_none()
                 })
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
-            let mut projected = next.pools.clone();
-            for id in &ids {
+            let projection =
+                redelegation::projection(&next, &next.pools, &next.current, &ids, height)?;
+            let powers = projection.powers;
+            for id in &projection.no_moves {
                 let r = &next.requests[id];
-                let p = projected.get_mut(&r.pending.pool).ok_or(Reject::State)?;
-                p.pool = p.pool.exit(r.pending.units)?.0;
-                p.debit_role(r.pending.role, r.pending.units)?;
+                let result = redelegation::make_result(
+                    *id,
+                    r,
+                    height,
+                    next.seconds,
+                    next.nanos,
+                    next.blocks[&height].block,
+                    None,
+                    next.config,
+                )?;
+                let r = next.requests.get_mut(id).ok_or(Reject::State)?;
+                r.effective_height = Some(height);
+                let RequestMode::Move(m) = &mut r.mode else {
+                    return Err(Reject::State);
+                };
+                m.result = Some(result);
             }
-            let incumbents = next.current.iter().map(|p| p.pool).collect();
-            let powers = registry::select_all(&projected, &incumbents, &next.genesis)?;
-            for id in &ids {
-                next.requests
-                    .get_mut(id)
-                    .ok_or(Reject::State)?
-                    .effective_height = Some(effective);
+            for id in &projection.scheduled {
+                let r = next.requests.get_mut(id).ok_or(Reject::State)?;
+                r.effective_height = Some(effective);
+                if let RequestMode::Move(m) = &mut r.mode {
+                    m.projection = Some(projection.moves.get(id).ok_or(Reject::State)?.clone());
+                }
             }
+            let ids = projection.scheduled;
             if next
                 .schedules
                 .insert(
@@ -616,18 +645,24 @@ impl State {
         // The maintained no-penalty case must already have zero liabilities.
         // In particular, settlement never clears unsupported nonzero debt.
         self.check_cohort(input)?;
-        let result = self
-            .requests
-            .values()
-            .filter(|r| r.realized)
-            .filter_map(|r| r.result.as_ref())
-            .find(|r| r.metadata == *input)
-            .ok_or(Reject::Context)?;
+        let (effective_height, liability_deadline) = if let Some(pair) = self.move_closure(input)? {
+            pair
+        } else {
+            let result = self
+                .requests
+                .values()
+                .filter(|r| r.realized)
+                .filter_map(|r| r.result.as_ref())
+                .find(|r| r.metadata == *input)
+                .ok_or(Reject::Context)?;
+            (result.effective_height, result.liability_deadline)
+        };
+        self.check_move_clearance(input, height, seconds, no_observed_evidence)?;
         // Every block from initialized height to the present was ingested contiguously.
         // All liable offenses ended before E; the E-based deadline is conservative.
-        if height < result.effective_height
+        if height < effective_height
             || u128::from(seconds) < input.maturity_seconds
-            || seconds <= result.liability_deadline
+            || seconds <= liability_deadline
             || !no_observed_evidence
         {
             return Err(Reject::Authorization);
