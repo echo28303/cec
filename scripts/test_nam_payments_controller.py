@@ -350,7 +350,7 @@ class ControllerChecks(unittest.TestCase):
             root = main/'.local/CEC-NAM/S09/run-01'
             root.mkdir(parents=True, mode=0o700)
             for directory in ('saved-recovery', 'native/profile', 'restored', 'recovery/q', 'recovery/q/sa',
-                              'recovery/q/sb', 'w/q', 'history', 'q/sa', 'q/ra'):
+                              'recovery/q/sb', 'w/q', 'history', 'q/sa', 'q/ra', 'q/rb', 'q/rc'):
                 (root/directory).mkdir(parents=True, mode=0o700)
             for name in ('runtime.json', 'recovery-kit-check.json', 'clock',
                          'saved-recovery/bob-original-kit', 'saved-recovery/bob-original-card.json',
@@ -364,7 +364,8 @@ class ControllerChecks(unittest.TestCase):
             secret.write_bytes(b'private')
             (root/'history/oracle').write_bytes(b'private')
             provider_private = [root/'recovery/q/sa/private-key', root/'recovery/q/sb/private-database',
-                                root/'q/sa/private-database', root/'q/ra/private-database']
+                                root/'q/sa/private-database', root/'q/ra/private-database',
+                                root/'q/rb/private-key', root/'q/rc/private-database']
             for path in provider_private:
                 path.write_bytes(b'provider private state')
             worker = main/'.local/artifact-store/objects/sha256'/('a'*64)
@@ -374,12 +375,20 @@ class ControllerChecks(unittest.TestCase):
             journey.roles = {'archive': {'path': str(worker), 'sha256_hex': 'a'*64}}
             listener = socket.socket(socket.AF_UNIX)
             listener.bind(str(root/'recovery/q/c.sock'))
+            selected = []
+            for service in ('rb', 'rc'):
+                endpoint = root/'q'/service/'m.sock'
+                selected_listener = socket.socket(socket.AF_UNIX)
+                selected_listener.bind(str(endpoint))
+                selected_listener.listen(1)
+                selected_listener.settimeout(2)
+                selected.append((endpoint, selected_listener))
             left, right = socket.socketpair()
             oracles = [root/'recovery-kit-check.json', root/'initial-2-snapshot.json', root/'result.json']
             for path in oracles:
                 path.write_bytes(b'private acceptance oracle')
             aliases = [Path('/proc')/str(os.getpid())/'root'/str(path).lstrip('/')
-                       for path in [secret, *oracles]]
+                       for path in [secret, *provider_private, *oracles]]
             script = ('import os,socket,struct,sys\n'
                       'pid,uid,gid=struct.unpack("3i",socket.socket(fileno=0).getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))\n'
                       'assert pid>0 and uid==os.getuid()\n'
@@ -387,7 +396,10 @@ class ControllerChecks(unittest.TestCase):
                       'try: fd=os.open(sys.argv[3],os.O_WRONLY)\n'
                       'except OSError as error: assert error.errno in (13,30)\n'
                       'else: os.close(fd); raise AssertionError("authority mount writable")\n'
-                      'for name in sys.argv[6:]:\n'
+                      'for name in sys.argv[6:8]:\n'
+                      ' assert os.stat(os.path.dirname(name)).st_mode & 0o777 == 0o700\n'
+                      ' with socket.socket(socket.AF_UNIX) as selected: selected.connect(name); selected.sendall(b"R")\n'
+                      'for name in sys.argv[8:]:\n'
                       ' try: fd=os.open(name,os.O_RDONLY)\n'
                       ' except (PermissionError,FileNotFoundError): continue\n'
                       ' os.close(fd); raise AssertionError(name)\n')
@@ -396,14 +408,20 @@ class ControllerChecks(unittest.TestCase):
                     argv = journey.recovery_restore_sandbox([sys.executable, '-c', script,
                         root/'saved-recovery/bob-original-kit', root/'provider-plan',
                         root/'recovery/q/original-recovery-kit', root/'recovery/q/sa/config', root/'recovery/q/sb/config',
-                        secret, root/'history/oracle', *provider_private, *oracles, *aliases])
+                        *(endpoint for endpoint, _ in selected), secret, root/'history/oracle', *provider_private, *oracles, *aliases])
                     result = subprocess.run(argv, stdin=right, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 self.assertTrue(all(path.read_bytes() == b'private acceptance oracle' for path in oracles))
+                for _, selected_listener in selected:
+                    connection, _ = selected_listener.accept()
+                    with connection:
+                        self.assertEqual(connection.recv(2), b'R')
             finally:
                 left.close()
                 right.close()
                 listener.close()
+                for _, selected_listener in selected:
+                    selected_listener.close()
 
 
 if __name__ == '__main__':

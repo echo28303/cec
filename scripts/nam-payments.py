@@ -1616,6 +1616,10 @@ class Journey:
             # their original pair, namespace, funding and capacity bindings.
             for name in ('c.sock', 'enrollment', 'original-recovery-kit', 'sa/config', 'sb/config'):
                 mount(ROOT/'recovery/q'/name, writable=name == 'c.sock')
+            # Original-bootstrap selected own-receive survivor/replacement routes.
+            # Create empty private parents and bind only their Unix sockets.
+            for service in ('rb', 'rc'):
+                mount(ROOT/'q'/service/'m.sock', writable=True)
         return args+list(map(str, argv))
 
     def recovery_provider_arrangement(self, absent):
