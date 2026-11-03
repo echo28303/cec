@@ -2896,9 +2896,17 @@ impl Driver {
     }
     fn evidence_scopes(&self) -> Result<[ReadEvidenceScope<'_>; 4]> {
         let uploads = self.upload.as_ref().ok_or(Error::MissingObject)?;
+        let mut senders = [uploads[1].clone(), uploads[3].clone()];
+        // Native protection can retain the same enrolled sender key as the
+        // command. Merge exact physical associations and whole signed sets.
+        merge_native_uploads(&mut senders, &self.native_upload)?;
         Ok(std::array::from_fn(|index| {
             let domain = index / 2;
-            let mut upload = uploads[index].clone();
+            let upload = if index % 2 == 0 {
+                uploads[index].clone()
+            } else {
+                senders[domain].clone()
+            };
             let (endpoint, catalog, metrics) = if index % 2 == 0 {
                 let service = &self.recipient.services[domain];
                 (
@@ -2907,13 +2915,6 @@ impl Driver {
                     &self.recipient.m,
                 )
             } else {
-                upload
-                    .members
-                    .extend(self.native_upload[domain].members.clone());
-                upload.sets.extend(self.native_upload[domain].sets.clone());
-                upload
-                    .receipts
-                    .extend(self.native_upload[domain].receipts.clone());
                 let service = &self.sender.services[domain];
                 (service.endpoint.as_path(), &service.catalog, &self.sender.m)
             };

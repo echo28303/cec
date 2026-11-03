@@ -1736,6 +1736,35 @@ pub(super) fn replacement_route_keys(driver: &Driver) -> Result<(Vec<u8>, Vec<u8
     let (receive, change, _) = workflow_keys(driver, None)?;
     Ok((receive, change))
 }
+fn replacement_change_key(driver: &Driver) -> Result<Vec<u8>> {
+    let context = driver.replacement.as_ref().ok_or(Error::Denied)?;
+    let change = l::read(
+        &driver
+            .sender
+            .original
+            .parent()
+            .ok_or(Error::Denied)?
+            .join("change-key-cipher"),
+        65536,
+    )?
+    .to_vec();
+    if let Some(keys) = context.bootstrap.route_keys {
+        l::need(p::hash(&change, &driver.sender.m) == keys[1])?;
+    }
+    Ok(change)
+}
+pub(super) fn native_sender_key_dependency(driver: &Driver) -> Result<Option<(p::Id, u32)>> {
+    if !is_nam_replacement(driver) {
+        return Ok(None);
+    }
+    let change = replacement_change_key(driver)?;
+    let digest = p::hash(&change, &driver.sender.m);
+    l::need(driver.route_sender_key == Some(digest))?;
+    Ok(Some((
+        digest,
+        u32::try_from(change.len()).map_err(|_| Error::Invalid)?,
+    )))
+}
 pub(super) fn workflow_keys(
     driver: &Driver,
     completed_key: Option<&p::Id>,
@@ -1767,19 +1796,7 @@ pub(super) fn workflow_keys(
     } else {
         fetch(&receive_ns.services[receive_slots[0]], &receipt)?
     };
-    let change = l::read(
-        &driver
-            .sender
-            .original
-            .parent()
-            .ok_or(Error::Denied)?
-            .join("change-key-cipher"),
-        65536,
-    )?
-    .to_vec();
-    if let Some(keys) = context.bootstrap.route_keys {
-        l::need(p::hash(&change, &driver.sender.m) == keys[1])?;
-    }
+    let change = replacement_change_key(driver)?;
     let origin = funding_policy(driver, false, 0)?.origin()?;
     Ok((receive, change, origin))
 }

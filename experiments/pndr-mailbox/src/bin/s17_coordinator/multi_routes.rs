@@ -235,6 +235,7 @@ fn selected_upload(
     key: p::Id,
     domain: usize,
     now: u64,
+    native: Option<&Upload>,
 ) -> Result<Upload> {
     let mut upload = empty();
     let pin = enrollment.pin();
@@ -305,6 +306,14 @@ fn selected_upload(
             }
         }
     }
+    if !covered.contains(&upload.members[0].object)
+        && let Some(native) = native
+        && retained_member_covered(native, &upload.members[0], enrollment.namespace(), pin, now)?
+    {
+        // The complete signed set stays in native evidence. Do not copy its
+        // history-dependent membership into this command's immutable batches.
+        covered.insert(upload.members[0].object);
+    }
     // A crash may leave a newly uploaded object before its protection set. It
     // stays in the snapshot and must be completed by the exact upload retry.
     l::need(covered.contains(&upload.members[0].object))?;
@@ -314,6 +323,34 @@ fn selected_upload(
     Ok(upload)
 }
 
+fn retained_member_covered(
+    upload: &Upload,
+    member: &a::Association,
+    namespace: &p::Id,
+    pin: &p::Pin,
+    now: u64,
+) -> Result<bool> {
+    l::need(upload.sets.len() == upload.receipts.len())?;
+    let mut covered = false;
+    for (reference, (expected, receipt)) in upload.sets.iter().zip(&upload.receipts) {
+        let protected =
+            a::Protected::verify_saved_body(receipt, pin, expected, &Metrics::default())?;
+        let fields = protected.fields();
+        l::need(
+            fields.namespace == *namespace
+                && reference[..32] == fields.original_grant
+                && reference[32..] == fields.original_request
+                && fields
+                    .members
+                    .iter()
+                    .all(|member| upload.members.contains(member)),
+        )?;
+        protected.current_at(now)?;
+        covered |= fields.members.contains(member);
+    }
+    Ok(covered)
+}
+
 /// Startup reconstructs native physical associations in the base sender
 /// snapshot, while native_upload holds publications made since that startup.
 /// Routed delivery replaces the base snapshot only for its own command journal;
@@ -321,6 +358,7 @@ fn selected_upload(
 fn restored_native_upload(
     base: &Upload,
     native: &BTreeSet<(p::Id, u32)>,
+    sender_key: Option<(p::Id, u32)>,
     namespace: &p::Id,
     pin: &p::Pin,
     metrics: &Metrics,
@@ -352,9 +390,28 @@ fn restored_native_upload(
         if fields
             .members
             .iter()
-            .all(|member| upload.members.contains(member))
+            .any(|member| native.contains(&(member.digest, member.length)))
+            && fields.members.iter().all(|member| {
+                upload.members.contains(member)
+                    || (sender_key == Some((member.digest, member.length))
+                        && base.members.contains(member))
+            })
         {
             protected.current_at(now)?;
+            // Migration can protect native objects together with the original
+            // sender key. Retain that exact enrolled dependency and the whole
+            // signed set; unrelated command notes never enter this closure.
+            for member in &fields.members {
+                if let Some(old) = upload
+                    .members
+                    .iter()
+                    .find(|old| old.object == member.object)
+                {
+                    l::need(old == member)?;
+                } else {
+                    upload.members.push(member.clone());
+                }
+            }
             upload.sets.push(*reference);
             upload.receipts.push((expected.clone(), receipt.clone()));
             covered.extend(fields.members.iter().map(|member| member.object));
@@ -387,11 +444,13 @@ fn routed_native_uploads(driver: &Driver) -> Result<[Upload; 2]> {
         })
         .collect::<Result<BTreeSet<_>>>()?;
     let now = driver.sender.now()?;
+    let sender_key = s30::native_sender_key_dependency(driver)?;
     let restored = [0, 1]
         .map(|domain| {
             restored_native_upload(
                 &base[domain * 2 + 1],
                 &identities,
+                sender_key,
                 driver.sender.services[domain].catalog.namespace(),
                 driver.sender.services[domain].catalog.pin(),
                 &driver.sender.m,
@@ -436,6 +495,7 @@ fn with_sender<T>(
                         key,
                         domain,
                         driver.sender.now()?,
+                        s30::is_nam_replacement(driver).then_some(&native[domain]),
                     )
                 })
                 .into_iter()
@@ -484,6 +544,9 @@ fn with_route<T>(
     }
     let mut route = driver.routes.remove(&route_id).ok_or(Error::Denied)?;
     let result = (|| {
+        let routed_native = preflight::at(preflight::Stage::RoutedNativeInventory, || {
+            routed_native_uploads(driver)
+        })?;
         let mut selected = None;
         if let Some(command) = command {
             l::need(command != [0; 32])?;
@@ -502,6 +565,7 @@ fn with_route<T>(
                                 route_id,
                                 domain,
                                 driver.sender.now()?,
+                                None,
                             )
                         })
                         .into_iter()
@@ -526,6 +590,7 @@ fn with_route<T>(
                                 key,
                                 domain,
                                 driver.sender.now()?,
+                                s30::is_nam_replacement(driver).then_some(&routed_native[domain]),
                             )
                         })
                         .into_iter()
@@ -545,9 +610,6 @@ fn with_route<T>(
         }
         // Keep restored native associations out of the command upload journal:
         // its stable protection-batch IDs must not depend on history length.
-        let routed_native = preflight::at(preflight::Stage::RoutedNativeInventory, || {
-            routed_native_uploads(driver)
-        })?;
         std::mem::swap(&mut driver.recipient, &mut route.recipient);
         let previous_native = std::mem::replace(&mut driver.native_upload, routed_native);
         let previous = if command.is_some() {
@@ -824,7 +886,8 @@ mod tests {
             receipts: vec![old_set.1.clone(), unrelated_set.1.clone()],
         };
         let native = BTreeSet::from([(old.digest, old.length), (new.digest, new.length)]);
-        let restored = restored_native_upload(&base, &native, &namespace, &pin, &metrics, 110)?;
+        let restored =
+            restored_native_upload(&base, &native, None, &namespace, &pin, &metrics, 110)?;
         l::need(
             restored.members == vec![old.clone(), alias.clone()]
                 && restored.sets == vec![old_set.0],
@@ -866,18 +929,29 @@ mod tests {
             receipts: vec![foreign.1],
         };
         l::need(
-            restored_native_upload(&foreign_base, &native, &namespace, &pin, &metrics, 110)
-                .is_err(),
+            restored_native_upload(
+                &foreign_base,
+                &native,
+                None,
+                &namespace,
+                &pin,
+                &metrics,
+                110,
+            )
+            .is_err(),
         )?;
         let mut missing = base.clone();
         missing.sets.remove(0);
         missing.receipts.remove(0);
         l::need(
-            restored_native_upload(&missing, &native, &namespace, &pin, &metrics, 110).is_err(),
+            restored_native_upload(&missing, &native, None, &namespace, &pin, &metrics, 110)
+                .is_err(),
         )?;
         // Sender-only routes reuse this exact verifier for the complete real
         // native archive closure: expired or mixed sets cannot supply it.
-        l::need(restored_native_upload(&base, &native, &namespace, &pin, &metrics, 1001).is_err())?;
+        l::need(
+            restored_native_upload(&base, &native, None, &namespace, &pin, &metrics, 1001).is_err(),
+        )?;
         let mixed = protected(namespace, vec![old.clone(), unrelated.clone()], 98)?;
         let mixed_base = Upload {
             members: vec![old.clone(), unrelated.clone()],
@@ -885,12 +959,181 @@ mod tests {
             receipts: vec![mixed.1],
         };
         l::need(
-            restored_native_upload(&mixed_base, &native, &namespace, &pin, &metrics, 110).is_err(),
+            restored_native_upload(&mixed_base, &native, None, &namespace, &pin, &metrics, 110)
+                .is_err(),
+        )?;
+        // The imported S30 target groups a complete eight-object set:
+        // seven real native objects plus the already-enrolled sender key.
+        let imported_native = (10..17u8)
+            .map(|object| member(object, &[object]))
+            .collect::<Vec<_>>();
+        let imported_identities = imported_native
+            .iter()
+            .map(|member| (member.digest, member.length))
+            .collect::<BTreeSet<_>>();
+        let mut imported_members = imported_native.clone();
+        imported_members.push(current_key.clone());
+        let imported_set = protected(namespace, imported_members.clone(), 102)?;
+        let imported = Upload {
+            members: imported_members.clone(),
+            sets: vec![imported_set.0],
+            receipts: vec![imported_set.1.clone()],
+        };
+        let dependency = (current_key.digest, current_key.length);
+        let complete = restored_native_upload(
+            &imported,
+            &imported_identities,
+            Some(dependency),
+            &namespace,
+            &pin,
+            &metrics,
+            110,
+        )?;
+        l::need(
+            complete.members.len() == 8
+                && imported_members
+                    .iter()
+                    .all(|member| complete.members.contains(member))
+                && complete.sets == imported.sets
+                && complete.receipts == imported.receipts,
+        )?;
+        for wrong in [
+            None,
+            Some(([0; 32], current_key.length)),
+            Some((current_key.digest, current_key.length + 1)),
+        ] {
+            l::need(
+                restored_native_upload(
+                    &imported,
+                    &imported_identities,
+                    wrong,
+                    &namespace,
+                    &pin,
+                    &metrics,
+                    110,
+                )
+                .is_err(),
+            )?;
+        }
+        // Command selection can rely on this exact current signed coverage,
+        // while keeping all native members out of its stable upload journal.
+        l::need(retained_member_covered(
+            &complete,
+            &current_key,
+            &namespace,
+            &pin,
+            110,
+        )?)?;
+        l::need(!retained_member_covered(
+            &complete, &unrelated, &namespace, &pin, 110,
+        )?)?;
+        let mut unprotected = complete.clone();
+        unprotected.sets.clear();
+        unprotected.receipts.clear();
+        l::need(!retained_member_covered(
+            &unprotected,
+            &current_key,
+            &namespace,
+            &pin,
+            110,
+        )?)?;
+        let mut incomplete = complete.clone();
+        incomplete
+            .members
+            .retain(|member| member != &imported_native[0]);
+        l::need(
+            retained_member_covered(&incomplete, &current_key, &namespace, &pin, 110).is_err(),
+        )?;
+        l::need(retained_member_covered(&complete, &current_key, &namespace, &pin, 1001).is_err())?;
+        // Evidence merges this full closure with the same command's key and
+        // change. Shared physical key membership is counted exactly once.
+        let command_set = protected(
+            namespace,
+            vec![current_key.clone(), current_change.clone()],
+            104,
+        )?;
+        let command = Upload {
+            members: vec![current_key.clone(), current_change.clone()],
+            sets: vec![command_set.0],
+            receipts: vec![command_set.1],
+        };
+        let mut evidence = [command.clone(), command];
+        merge_native_uploads(&mut evidence, &[complete.clone(), complete.clone()])?;
+        for upload in &evidence {
+            l::need(
+                upload.members.len() == 9
+                    && upload.sets.len() == 2
+                    && upload.receipts.len() == 2
+                    && upload
+                        .members
+                        .iter()
+                        .filter(|member| **member == current_key)
+                        .count()
+                        == 1
+                    && !upload.members.contains(&unrelated),
+            )?;
+        }
+        l::need(
+            restored_native_upload(
+                &imported,
+                &imported_identities,
+                Some(dependency),
+                &namespace,
+                &pin,
+                &metrics,
+                1001,
+            )
+            .is_err(),
+        )?;
+        let mut damaged_import = imported.clone();
+        let last = damaged_import.receipts[0].1.len() - 1;
+        damaged_import.receipts[0].1[last] ^= 1;
+        l::need(
+            retained_member_covered(&damaged_import, &current_key, &namespace, &pin, 110).is_err(),
+        )?;
+        l::need(
+            restored_native_upload(
+                &damaged_import,
+                &imported_identities,
+                Some(dependency),
+                &namespace,
+                &pin,
+                &metrics,
+                110,
+            )
+            .is_err(),
+        )?;
+        let mut absent_key = imported.clone();
+        absent_key.members.retain(|member| member != &current_key);
+        l::need(
+            restored_native_upload(
+                &absent_key,
+                &imported_identities,
+                Some(dependency),
+                &namespace,
+                &pin,
+                &metrics,
+                110,
+            )
+            .is_err(),
+        )?;
+        l::need(
+            restored_native_upload(
+                &mixed_base,
+                &native,
+                Some(dependency),
+                &namespace,
+                &pin,
+                &metrics,
+                110,
+            )
+            .is_err(),
         )?;
         let mut corrupt = base.clone();
         *corrupt.receipts[0].1.last_mut().ok_or(Error::Invalid)? ^= 1;
         l::need(
-            restored_native_upload(&corrupt, &native, &namespace, &pin, &metrics, 110).is_err(),
+            restored_native_upload(&corrupt, &native, None, &namespace, &pin, &metrics, 110)
+                .is_err(),
         )?;
         Ok(())
     }
