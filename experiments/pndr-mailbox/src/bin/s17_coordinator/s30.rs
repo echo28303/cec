@@ -1677,14 +1677,22 @@ pub(super) fn workflow_keys(
     if let (Some(expected), Some(actual)) = (enrolled_key.as_ref(), completed_key) {
         l::need(expected == actual)?;
     }
-    let receipt = workflow_key_receipt(
-        receive_prefix.objects(),
-        enrolled_key.as_ref().or(completed_key),
-    )?;
+    let receipt = if context.bootstrap.nam {
+        s26::canonical_key_receipt(
+            &receive_ns.services[receive_slots[0]].endpoint,
+            &receive_ns.services[receive_slots[0]].catalog,
+            &receive_prefix,
+            enrolled_key.ok_or(Error::Denied)?,
+            || driver.sender.now(),
+            &driver.sender.m,
+        )?
+    } else {
+        workflow_key_receipt(receive_prefix.objects(), completed_key)?.clone()
+    };
     let receive = if is_nam_replacement(driver) && driver.active_route == Some([0; 32]) {
         Vec::new()
     } else {
-        fetch(&receive_ns.services[receive_slots[0]], receipt)?
+        fetch(&receive_ns.services[receive_slots[0]], &receipt)?
     };
     let change = l::read(
         &driver
@@ -2250,7 +2258,7 @@ fn delivery_service(service: &Service) -> Result<delivery::DeliveryService> {
         sponsor,
     })
 }
-fn upload_inventory(driver: &mut Driver) -> Result<()> {
+fn upload_inventory(driver: &mut Driver, recipient_key: Option<p::Id>) -> Result<()> {
     let time = driver.sender.now()?;
     let mut uploads: [Upload; 4] = std::array::from_fn(|_| Upload {
         members: Vec::new(),
@@ -2263,11 +2271,23 @@ fn upload_inventory(driver: &mut Driver) -> Result<()> {
             driver.sender.services[domain].catalog.pin(),
             time,
         )?;
-        uploads[domain * 2] = s19::discovered_upload(
-            &driver.recipient.catalog(domain)?,
-            driver.recipient.services[domain].catalog.pin(),
-            time,
-        )?;
+        let prefix = driver.recipient.catalog(domain)?;
+        uploads[domain * 2] = if let Some(digest) = recipient_key {
+            s26::canonical_key_inventory(
+                &driver.recipient.services[domain].endpoint,
+                &driver.recipient.services[domain].catalog,
+                &prefix,
+                digest,
+                || driver.sender.now(),
+                &driver.recipient.m,
+            )?
+        } else {
+            s19::discovered_upload(
+                &prefix,
+                driver.recipient.services[domain].catalog.pin(),
+                time,
+            )?
+        };
     }
     driver.upload = Some(uploads);
     Ok(())
@@ -2312,6 +2332,7 @@ fn reopen_native_prefix(driver: &mut Driver) -> Result<()> {
 }
 fn fence(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let context = driver.replacement.as_ref().ok_or(Error::Denied)?;
+    let recipient_key = context.bootstrap.route_keys.map(|keys| keys[0]);
     let ns = &context.bootstrap.namespaces[context.bootstrap.primary];
     let verified = anchor(
         ns,
@@ -2333,7 +2354,7 @@ fn fence(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
             driver.sender.pair.capacity,
         ))?
     } else {
-        upload_inventory(driver)?;
+        upload_inventory(driver, recipient_key)?;
         let uploads = driver.upload.as_ref().ok_or(Error::Denied)?;
         let mut closure = Vec::new();
         let mut expected = [[0; 112]; 2];
@@ -2432,7 +2453,7 @@ fn fence(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         .sender
         .stable(&dir.join("committed"), &transaction.encode()?)?;
     retain_writer_context(driver, &committed)?;
-    upload_inventory(driver)?;
+    upload_inventory(driver, recipient_key)?;
     transaction.encode()
 }
 fn retain_writer_context(driver: &Driver, committed: &w::Committed) -> Result<()> {
@@ -3140,7 +3161,7 @@ fn recover_at(
     driver.native_copies = copies;
     driver.publication_serial = serial;
     stage.phase = "UPLOAD_INVENTORY";
-    upload_inventory(&mut driver)?;
+    upload_inventory(&mut driver, boot.route_keys.map(|keys| keys[0]))?;
     if boot.nam {
         let own = &boot.namespaces[1];
         let slots = selected_slots(own, &proofs[1], time)?;

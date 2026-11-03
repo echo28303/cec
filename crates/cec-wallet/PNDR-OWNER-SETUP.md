@@ -18,6 +18,13 @@ An operator adapter configures the authenticated local coordinator, two protecte
 
 Pin `ServiceSettings.provider_worker` and the corresponding restore worker to the **`s17-coordinator` executable** that implements the `PNDRS17D` version-1, role-3 original-catalog retrieval request. [`PndrOwnerServices::discover`](src/pndr_owner_services.rs) sends that exact request and accepts only exit 0, empty stderr and `S17_MAILBOX_DRIVER PASS` on stdout. The older `s12h-provider` binary does not implement this role-3 contract; selecting it closes discovery before history import. Bind the actual executable hash, not a compatible-looking filename.
 
+The NAM recovery daemon can reuse an already protected recovery-key ciphertext
+without uploading it again. If setup retained multiple physical aliases, it
+authenticates every alias's current signed protection and exact fresh readback
+before selecting one logical key for the unchanged client. It retains the signed
+catalog and physical data and refuses a projection that would hide another
+required object. Monetary-note deduplication remains a separate import check.
+
 Supply `SetupEnvironment` with trusted `ApplicationGenesis`, the selected history helper, engine genesis, history blocks, original height and exact archive-worker pin. Give `CreateWallet` a nonzero stable `command_id`, an owner-private absolute `directory` and `TransportMode`. `TransportMode::Off` is the default. This local carrier refuses an explicit `Tor` selection; it never falls back to direct transport from a failed Tor route. A later deliberate mode change requires a separately supported carrier and trust decision. Normal/loopback operation does not hide the client's network address or establish production network privacy.
 
 Private input/output paths must meet the module's ownership, no-symlink and mode checks (0700 directories, 0600 files). Keep secret kits, recovery backends, owner authorities, wallets and runtime captures outside Git, normal JSON/status, argv, environment and logs. Use distinct, already prepared owner-private parents for one-time output files and workspaces. A checksum does not encrypt a secret file.

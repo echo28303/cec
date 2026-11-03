@@ -1777,11 +1777,36 @@ pub(super) fn own_receive_evidence(driver: &Driver, body: &[u8]) -> Result<Vec<u
             catalog: &own.services[domain].catalog,
             metrics: &own.m,
             domain: driver.declared_catalog_domain(domain, &own.services[domain].catalog),
-            upload: s19::discovered_upload(
-                &prefix,
-                own.services[domain].catalog.pin(),
-                driver.sender.now()?,
-            )?,
+            upload: if l::current_local_root(&driver.sender.work)
+                .is_some_and(|run| run == Path::new(l::PRIVATE_NAM_S09))
+            {
+                let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
+                let key = if s30::is_nam_replacement(driver) {
+                    driver
+                        .sender
+                        .original
+                        .parent()
+                        .ok_or(Error::Denied)?
+                        .join("receive-key-cipher")
+                } else {
+                    owner.join("original-own-key-cipher")
+                };
+                let digest = p::hash(&l::read(&key, 65536)?, &driver.sender.m);
+                s26::canonical_key_inventory(
+                    &own.services[domain].endpoint,
+                    &own.services[domain].catalog,
+                    &prefix,
+                    digest,
+                    || driver.sender.now(),
+                    &own.m,
+                )?
+            } else {
+                s19::discovered_upload(
+                    &prefix,
+                    own.services[domain].catalog.pin(),
+                    driver.sender.now()?,
+                )?
+            },
         };
     }
     read_evidence(
@@ -2221,6 +2246,58 @@ fn run_healthy_nam_owner(raw: &[u8]) -> Result<()> {
     result.and(listener.close())
 }
 
+// S09's unused third owner shares Alice as its original outgoing peer.
+// Protect its distinct own receiving scope without changing that immutable
+// peer enrollment or repeating Alice's already protected key upload.
+fn protect_third_own_keys(
+    driver: &mut Driver,
+    own_key: &[u8],
+    change: &[u8],
+    peer_key: &[u8],
+) -> Result<()> {
+    l::need(driver.sender.work == Path::new(l::PRIVATE_NAM_S09).join("r/send"))?;
+    let mut own = driver.own_receive.take().ok_or(Error::Denied)?;
+    std::mem::swap(&mut driver.recipient, &mut own);
+    let result = (|| {
+        if driver.upload.is_none() {
+            driver.upload = Some(std::array::from_fn(|_| Upload {
+                members: vec![],
+                sets: vec![],
+                receipts: vec![],
+            }));
+        }
+        for domain in 0..2 {
+            let prefix = driver.recipient.catalog(domain)?;
+            let upload = s19::discovered_upload(
+                &prefix,
+                driver.recipient.services[domain].catalog.pin(),
+                driver.sender.now()?,
+            )?;
+            driver.upload.as_mut().ok_or(Error::MissingObject)?[domain * 2] = upload;
+        }
+        s26::protect_keys(driver, Some(own_key), Some(change))
+    })();
+    std::mem::swap(&mut driver.recipient, &mut own);
+    driver.own_receive = Some(own);
+    result?;
+    // The temporary own-scope upload must never masquerade as the original
+    // outgoing peer's evidence. Rebuild that peer view from its signed APIs.
+    for domain in 0..2 {
+        let service = &driver.recipient.services[domain];
+        let prefix = driver.recipient.catalog(domain)?;
+        let upload = s26::canonical_key_inventory(
+            &service.endpoint,
+            &service.catalog,
+            &prefix,
+            p::hash(peer_key, &driver.sender.m),
+            || driver.sender.now(),
+            &driver.recipient.m,
+        )?;
+        driver.upload.as_mut().ok_or(Error::MissingObject)?[domain * 2] = upload;
+    }
+    Ok(())
+}
+
 fn run_at(raw: &[u8]) -> Result<()> {
     if raw.get(TAG.len()) == Some(&3) {
         return startup("HEALTHY_OWNER", || run_healthy_nam_owner(raw));
@@ -2567,11 +2644,20 @@ fn run_at(raw: &[u8]) -> Result<()> {
                 (index + 1) % 3
             };
             startup(["KEY_P", "KEY_Q", "KEY_R"][index], || {
-                s26::protect_keys(
-                    driver,
-                    Some(&l::read(&plan.owners[target].receive, 65536)?),
-                    Some(&l::read(&plan.owners[index].change, 65536)?),
-                )
+                if plan.root == Path::new(l::PRIVATE_NAM_S09) && index == 2 {
+                    protect_third_own_keys(
+                        driver,
+                        &l::read(&plan.owners[index].receive, 65536)?,
+                        &l::read(&plan.owners[index].change, 65536)?,
+                        &l::read(&plan.owners[target].receive, 65536)?,
+                    )
+                } else {
+                    s26::protect_keys(
+                        driver,
+                        Some(&l::read(&plan.owners[target].receive, 65536)?),
+                        Some(&l::read(&plan.owners[index].change, 65536)?),
+                    )
+                }
             })?;
         }
     } else {

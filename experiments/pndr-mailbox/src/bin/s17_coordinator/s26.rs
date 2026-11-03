@@ -987,45 +987,267 @@ fn check_key_readiness(
         },
     )
 }
+// A recovery key is one logical ciphertext even when an earlier setup left
+// multiple physical receipts. Authenticate every retained alias before choosing
+// a stable representative; aliases stay in the signed catalog and provider DB.
+fn key_alias_projection(
+    objects: &[p::Receipt],
+    sets: &[a::Protected],
+    digest: p::Id,
+    mut now: impl FnMut() -> Result<u64>,
+    metrics: &Metrics,
+    mut fetch: impl FnMut(&p::Receipt) -> Result<(p::Receipt, Vec<u8>)>,
+) -> Result<(p::Receipt, std::collections::BTreeSet<p::Id>)> {
+    for set in sets {
+        set.current_at(now()?)?;
+    }
+    let aliases = objects
+        .iter()
+        .filter(|receipt| receipt.fields().digest == digest)
+        .collect::<Vec<_>>();
+    let selected = aliases
+        .iter()
+        .min_by_key(|receipt| receipt.fields().object)
+        .map(|receipt| (**receipt).clone())
+        .ok_or(Error::MissingObject)?;
+    let mut expected = None;
+    let mut redundant = std::collections::BTreeSet::new();
+    for receipt in aliases {
+        let member = a::Association::from_receipt(receipt);
+        l::need(
+            sets.iter()
+                .any(|set| set.fields().members.contains(&member)),
+        )?;
+        let (actual, bytes) = fetch(receipt)?;
+        l::need(
+            actual.bytes() == receipt.bytes()
+                && bytes.len() == receipt.fields().length as usize
+                && p::hash(&bytes, metrics) == digest
+                && expected.as_ref().is_none_or(|expected| *expected == bytes),
+        )?;
+        expected = Some(bytes);
+        if receipt.fields().object != selected.fields().object {
+            redundant.insert(receipt.fields().object);
+        }
+    }
+    // Key setup uses individual protected sets. Never discard another object's
+    // required readback or a signed set's member merely to hide a duplicate key.
+    for set in sets {
+        set.current_at(now()?)?;
+        if set
+            .fields()
+            .members
+            .iter()
+            .any(|member| redundant.contains(&member.object))
+        {
+            l::need(
+                set.fields()
+                    .members
+                    .iter()
+                    .all(|member| redundant.contains(&member.object)),
+            )?;
+        }
+    }
+    Ok((selected, redundant))
+}
+pub(super) fn canonical_key_receipt(
+    endpoint: &Path,
+    enrollment: &c::Enrollment,
+    prefix: &c::VerifiedCatalogPrefix,
+    digest: p::Id,
+    now: impl FnMut() -> Result<u64>,
+    metrics: &Metrics,
+) -> Result<p::Receipt> {
+    key_alias_projection(
+        prefix.objects(),
+        prefix.retained_sets(),
+        digest,
+        now,
+        metrics,
+        |receipt| {
+            let query = l::random()?;
+            let response = l::exchange(
+                endpoint,
+                &p::request(2, enrollment.read(), query, receipt.fields().object, &[])?,
+                p::MAX_RESPONSE + 4,
+            )?;
+            p::verify_get(
+                &response,
+                &query,
+                enrollment.namespace(),
+                &receipt.fields().object,
+                enrollment.pin(),
+                metrics,
+            )
+        },
+    )
+    .map(|(receipt, _)| receipt)
+}
+pub(super) fn canonical_key_inventory(
+    endpoint: &Path,
+    enrollment: &c::Enrollment,
+    prefix: &c::VerifiedCatalogPrefix,
+    digest: p::Id,
+    mut now: impl FnMut() -> Result<u64>,
+    metrics: &Metrics,
+) -> Result<Upload> {
+    let (_, redundant) = key_alias_projection(
+        prefix.objects(),
+        prefix.retained_sets(),
+        digest,
+        &mut now,
+        metrics,
+        |receipt| {
+            let query = l::random()?;
+            let response = l::exchange(
+                endpoint,
+                &p::request(2, enrollment.read(), query, receipt.fields().object, &[])?,
+                p::MAX_RESPONSE + 4,
+            )?;
+            p::verify_get(
+                &response,
+                &query,
+                enrollment.namespace(),
+                &receipt.fields().object,
+                enrollment.pin(),
+                metrics,
+            )
+        },
+    )?;
+    let mut upload = Upload {
+        members: vec![],
+        sets: vec![],
+        receipts: vec![],
+    };
+    upload.members.extend(
+        prefix
+            .objects()
+            .iter()
+            .filter(|receipt| !redundant.contains(&receipt.fields().object))
+            .map(a::Association::from_receipt),
+    );
+    for set in prefix.retained_sets() {
+        set.current_at(now()?)?;
+        if set
+            .fields()
+            .members
+            .iter()
+            .any(|member| redundant.contains(&member.object))
+        {
+            continue;
+        }
+        let fields = set.fields();
+        let mut reference = [0; 64];
+        reference[..32].copy_from_slice(&fields.original_grant);
+        reference[32..].copy_from_slice(&fields.original_request);
+        upload.sets.push(reference);
+        upload.receipts.push((
+            fields.expected_body(enrollment.pin())?,
+            set.bytes().to_vec(),
+        ));
+    }
+    Ok(upload)
+}
+
 pub(super) fn protect_keys(
     driver: &mut Driver,
     receive: Option<&[u8]>,
     change: Option<&[u8]>,
 ) -> Result<()> {
     let quarantined = driver.startup_pending.is_some();
+    let nam = l::current_local_root(&driver.sender.work)
+        .is_some_and(|root| root == Path::new(l::PRIVATE_NAM_S09));
+    let mut present = [false; 2];
+    if nam && !quarantined {
+        for (scope, expected) in [receive, change].into_iter().enumerate() {
+            if let Some(expected) = expected {
+                let mut complete = true;
+                for domain in 0..2 {
+                    let (endpoint, catalog, prefix) = if scope == 0 {
+                        let service = &driver.recipient.services[domain];
+                        (
+                            &service.endpoint,
+                            &service.catalog,
+                            driver.recipient.catalog(domain)?,
+                        )
+                    } else {
+                        let service = &driver.sender.services[domain];
+                        (
+                            &service.endpoint,
+                            &service.catalog,
+                            driver.sender.catalog(domain)?,
+                        )
+                    };
+                    let digest = p::hash(expected, &driver.sender.m);
+                    if prefix
+                        .objects()
+                        .iter()
+                        .any(|receipt| receipt.fields().digest == digest)
+                    {
+                        canonical_key_receipt(
+                            endpoint,
+                            catalog,
+                            &prefix,
+                            digest,
+                            || driver.sender.now(),
+                            &driver.sender.m,
+                        )?;
+                    } else {
+                        complete = false;
+                    }
+                }
+                present[scope] = complete;
+            }
+        }
+    }
     if quarantined {
         l::need(
             driver.sender.pair.capacity.is_extended_local()
                 && l::is_s28_capacity_path(&driver.sender.work),
         )?;
     } else {
-        let objects = key_upload_body(driver.sender.pair.capacity, receive, change)?;
-        driver.upload_objects(&objects)?;
+        if (!present[0] && receive.is_some()) || (!present[1] && change.is_some()) {
+            let objects = key_upload_body(
+                driver.sender.pair.capacity,
+                if present[0] { None } else { receive },
+                if present[1] { None } else { change },
+            )?;
+            driver.upload_objects(&objects)?;
+        }
     }
     for domain in 0..2 {
-        // Authenticate all four catalogs, including an unrequested scope.
-        // Archive/control readback and complete history remain owned by the
-        // preceding inventory restoration; this phase establishes key readiness.
         let sender = driver.sender.catalog(domain)?;
         let recipient = driver.recipient.catalog(domain)?;
-        let service = &driver.sender.services[domain];
-        check_key_readiness(
-            &service.endpoint,
-            &service.catalog,
-            &sender,
-            change,
-            || driver.sender.now(),
-            &driver.sender.m,
-        )?;
-        let service = &driver.recipient.services[domain];
-        check_key_readiness(
-            &service.endpoint,
-            &service.catalog,
-            &recipient,
-            receive,
-            || driver.sender.now(),
-            &driver.recipient.m,
-        )?;
+        for (scope, expected, prefix) in [(0usize, receive, &recipient), (1usize, change, &sender)]
+        {
+            let (endpoint, catalog) = if scope == 0 {
+                let service = &driver.recipient.services[domain];
+                (&service.endpoint, &service.catalog)
+            } else {
+                let service = &driver.sender.services[domain];
+                (&service.endpoint, &service.catalog)
+            };
+            if nam && let Some(expected) = expected {
+                let upload = canonical_key_inventory(
+                    endpoint,
+                    catalog,
+                    prefix,
+                    p::hash(expected, &driver.sender.m),
+                    || driver.sender.now(),
+                    &driver.sender.m,
+                )?;
+                driver.upload.as_mut().ok_or(Error::MissingObject)?[domain * 2 + scope] = upload;
+            } else {
+                check_key_readiness(
+                    endpoint,
+                    catalog,
+                    prefix,
+                    expected,
+                    || driver.sender.now(),
+                    &driver.sender.m,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -1429,6 +1651,157 @@ mod reopen_tests {
 #[cfg(test)]
 mod inventory_tests {
     use super::*;
+    #[test]
+    fn nam_duplicate_key_aliases_require_every_signed_current_readback_in_both_domains()
+    -> Result<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+        fn sign(key: &SigningKey, domain: &[u8], kind: u8, body: &[u8]) -> Vec<u8> {
+            let mut message = domain.to_vec();
+            message.push(kind);
+            message.extend((body.len() as u32).to_be_bytes());
+            message.extend(body);
+            key.sign(&message).to_bytes().to_vec()
+        }
+        for domain in 0..2u8 {
+            let metrics = Metrics::default();
+            let key = SigningKey::from_bytes(&[91 + domain; 32]);
+            let pin = p::Pin::new([93; 32], key.verifying_key().to_bytes(), &metrics)?;
+            let namespace = [94 + domain; 32];
+            let bytes = b"original enrolled opaque recovery key";
+            let receipt = |object: u8| -> Result<p::Receipt> {
+                let mut raw = b"PNDRS09A\x01\x01".to_vec();
+                for id in [
+                    *pin.network(),
+                    *pin.service(),
+                    namespace,
+                    [96; 32],
+                    [object; 32],
+                    [object; 32],
+                ] {
+                    raw.extend(id);
+                }
+                raw.extend((bytes.len() as u32).to_be_bytes());
+                raw.extend(p::hash(bytes, &metrics));
+                raw.extend((object as u64).to_be_bytes());
+                raw.extend(1u64.to_be_bytes());
+                raw.extend(sign(&key, b"CEC-PNDR-S09-AUTH\x01", 2, &raw));
+                p::Receipt::verify(&raw, &pin, &namespace, &[object; 32], &metrics)
+            };
+            let objects = vec![receipt(2)?, receipt(1)?];
+            let protect = |receipt: &p::Receipt| -> Result<a::Protected> {
+                let members = vec![a::Association::from_receipt(receipt)];
+                let units = a::set_units(&members)?;
+                let fields = a::ProtectedFields {
+                    namespace,
+                    account: [97; 32],
+                    policy: [98; 32],
+                    original_grant: [99; 32],
+                    original_request: receipt.fields().object,
+                    operation_grant: [99; 32],
+                    operation_request: receipt.fields().object,
+                    previous: [0; 32],
+                    generation: 1,
+                    admitted_at: 100,
+                    recorded_at: 100,
+                    until: 1000,
+                    charge: a::cost(units, 100, 1000)?,
+                    units,
+                    step: 0,
+                    members,
+                };
+                let expected = fields.expected_body(&pin)?;
+                let mut signed = expected.clone();
+                signed.extend(sign(&key, b"CEC-PNDR-S10-AUTH\x01", 3, &expected));
+                a::Protected::verify_saved_body(&signed, &pin, &expected, &metrics)
+            };
+            let sets = objects.iter().map(protect).collect::<Result<Vec<_>>>()?;
+            let query = [100; 32];
+            let response = |receipt: &p::Receipt| {
+                let mut raw = vec![0; 4];
+                raw.extend(b"PNDRS09R\x01");
+                raw.extend([2, 0]);
+                raw.extend(query);
+                raw.extend(receipt.bytes());
+                raw.extend(bytes);
+                let length = (raw.len() - 4) as u32;
+                raw[..4].copy_from_slice(&length.to_be_bytes());
+                raw
+            };
+            let verify = |receipt: &p::Receipt, raw: &[u8], expected_namespace: &p::Id| {
+                p::verify_get(
+                    raw,
+                    &query,
+                    expected_namespace,
+                    &receipt.fields().object,
+                    &pin,
+                    &metrics,
+                )
+            };
+            let mut fetched = Vec::new();
+            let (selected, redundant) = key_alias_projection(
+                &objects,
+                &sets,
+                p::hash(bytes, &metrics),
+                || Ok(110),
+                &metrics,
+                |receipt| {
+                    fetched.push(receipt.fields().object);
+                    verify(receipt, &response(receipt), &namespace)
+                },
+            )?;
+            assert_eq!(selected.fields().object, [1; 32]);
+            assert_eq!(redundant, std::collections::BTreeSet::from([[2; 32]]));
+            assert_eq!(fetched.len(), 2);
+            assert_eq!(objects.len(), 2);
+            assert_eq!(sets.len(), 2);
+            // Original exact-one readiness remains strict. The server projects
+            // only after both real signatures, coverage and GET bytes pass.
+            assert!(
+                verify_key_readiness(
+                    &objects,
+                    &sets,
+                    Some(bytes),
+                    || Ok(110),
+                    &metrics,
+                    |receipt| verify(receipt, &response(receipt), &namespace)
+                )
+                .is_err()
+            );
+            for case in 0..5 {
+                let selected_sets = if case == 0 {
+                    &sets[..1]
+                } else {
+                    sets.as_slice()
+                };
+                assert!(
+                    key_alias_projection(
+                        &objects,
+                        selected_sets,
+                        p::hash(bytes, &metrics),
+                        || Ok(if case == 1 { 1000 } else { 110 }),
+                        &metrics,
+                        |receipt| {
+                            let mut raw = response(receipt);
+                            if case == 2 && receipt.fields().object == [2; 32] {
+                                let end = raw.len() - 1;
+                                raw[end] ^= 1;
+                            }
+                            if case == 3 && receipt.fields().object == [2; 32] {
+                                raw[47 + p::RECEIPT_LEN - 1] ^= 1;
+                            }
+                            verify(
+                                receipt,
+                                &raw,
+                                if case == 4 { &[101; 32] } else { &namespace },
+                            )
+                        }
+                    )
+                    .is_err()
+                );
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn key_readiness_requires_exact_signed_current_coverage_and_fresh_readback() -> Result<()> {
         use ed25519_dalek::{Signer, SigningKey};

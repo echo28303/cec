@@ -226,7 +226,8 @@ pub(super) fn initialize_replacement(driver: &mut Driver) -> Result<()> {
 /// pre-enrolled key. Other senders' notes remain outside this projection.
 fn selected_upload(
     prefix: &c::VerifiedCatalogPrefix,
-    pin: &p::Pin,
+    endpoint: &Path,
+    enrollment: &c::Enrollment,
     work: &Path,
     command: p::Id,
     key: p::Id,
@@ -234,13 +235,29 @@ fn selected_upload(
     now: u64,
 ) -> Result<Upload> {
     let mut upload = empty();
+    let pin = enrollment.pin();
     let keys = prefix
         .objects()
         .iter()
         .filter(|receipt| receipt.fields().digest == key)
         .collect::<Vec<_>>();
-    l::need(keys.len() == 1)?;
-    upload.members.push(a::Association::from_receipt(keys[0]));
+    let canonical =
+        if l::current_local_root(work).is_some_and(|root| root == Path::new(l::PRIVATE_NAM_S09)) {
+            s26::canonical_key_receipt(
+                endpoint,
+                enrollment,
+                prefix,
+                key,
+                || Ok(now),
+                &Metrics::default(),
+            )?
+        } else {
+            l::need(keys.len() == 1)?;
+            keys[0].clone()
+        };
+    upload
+        .members
+        .push(a::Association::from_receipt(&canonical));
     let folder = work.join("admitted-delivery").join(hex_id(&command));
     if folder.try_exists().map_err(|_| Error::StorageUnavailable)? {
         pndr_mailbox::private_root(&folder)?;
@@ -408,7 +425,8 @@ fn with_sender<T>(
                 .map(|domain| {
                     selected_upload(
                         &prefixes[domain],
-                        driver.sender.services[domain].catalog.pin(),
+                        &driver.sender.services[domain].endpoint,
+                        &driver.sender.services[domain].catalog,
                         &driver.sender.work,
                         command,
                         key,
@@ -473,7 +491,8 @@ fn with_route<T>(
                             let prefix = route.recipient.catalog(domain)?;
                             selected_upload(
                                 &prefix,
-                                route.recipient.services[domain].catalog.pin(),
+                                &route.recipient.services[domain].endpoint,
+                                &route.recipient.services[domain].catalog,
                                 &route.recipient.work,
                                 command,
                                 route_id,
@@ -496,7 +515,8 @@ fn with_route<T>(
                             let prefix = driver.sender.catalog(domain)?;
                             selected_upload(
                                 &prefix,
-                                driver.sender.services[domain].catalog.pin(),
+                                &driver.sender.services[domain].endpoint,
+                                &driver.sender.services[domain].catalog,
                                 &driver.sender.work,
                                 command,
                                 key,
