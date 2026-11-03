@@ -93,6 +93,82 @@ class ControllerChecks(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_EXECUTING_CONTROLLER_SOURCE_REQUIRED'):
                     controller.select_controller(runtime, None)
 
+    def s09_client_fixture(self, main):
+        root = main/'.local/CEC-NAM/S09/run-01'
+        (root/'native').mkdir(parents=True)
+        (root/'native/manifest.json').write_bytes(b'original native manifest')
+        (root/'provider-plan').write_bytes(b'original enrolled provider plan')
+        store_root = main/'.local/artifact-store'
+        store_root.mkdir(parents=True)
+        def pin(digest):
+            return {'path': str(store_root/'objects/sha256'/digest), 'sha256_hex': digest}
+        roles = {'provider': pin('a'*64), 'current_discovery': pin('a'*64),
+                 'archive': pin('b'*64), 'verifier': pin('c'*64), 'wallet_test': pin('d'*64)}
+        runtime = {'roles': roles, 'native_directory': str(root/'native')}
+        controller.save(root/'runtime.json', runtime)
+        state = []
+        for name in ('funding-origin', 'clock', 'w/p/recovery-backend', 'w/q/receive-key.cipher',
+                     'w/r/change-key.cipher', 'p/enrollment', 'w/p/history-trust'):
+            path = root/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'retained original '+name.encode())
+            state.append(path)
+        bindings = {'original_runtime_sha256': controller.sha(root/'runtime.json'),
+                    'native_manifest_sha256': controller.sha(root/'native/manifest.json'),
+                    'provider_plan_sha256': controller.sha(root/'provider-plan'),
+                    'original_archive_sha256': 'b'*64, 'original_provider_sha256': 'a'*64,
+                    'original_current_discovery_sha256': 'a'*64}
+        build = {'roles': {'provider': {'sha256': 'e'*64, 'bytes': 1}}, 'provenance': bindings}
+        calls = []
+        class Store:
+            root = store_root
+            def select(self, build_id):
+                calls.append(build_id)
+                return build_id, build
+            def object(self, digest):
+                return self.root/'objects/sha256'/digest
+        return root, runtime, roles, Store, calls, state
+
+    def test_pre_protection_client_selection_preserves_state_and_reuses_after_kit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            main = Path(temporary)
+            root, runtime, roles, Store, calls, state = self.s09_client_fixture(main)
+            original = {str(path): path.read_bytes() for path in state}
+            with patch.object(controller, 'ROOT', root), patch.object(controller, 'RECOVERY_ROOT', root), \
+                 patch.object(controller, 'MAIN', main), patch.object(controller, '_VALIDATED_BUILDS', {}), \
+                 patch.object(controller, 'module', return_value=SimpleNamespace(Store=Store)):
+                selected = controller.select_pre_enrollment_workers(runtime, roles, '1'*64)
+                self.assertEqual(selected['provider'], selected['current_discovery'])
+                self.assertEqual(selected['provider']['sha256_hex'], 'e'*64)
+                self.assertEqual(selected['archive'], roles['archive'])
+                self.assertEqual(selected['verifier'], roles['verifier'])
+                retained = (root/'pre-enrollment-worker-selection.json').read_bytes()
+                (root/'w/p/protection-context').write_bytes(b'protected')
+                (root/'w/q/original-kit').write_bytes(b'pre-loss kit')
+                self.assertEqual(controller.select_pre_enrollment_workers(runtime, roles), selected)
+                self.assertEqual((root/'pre-enrollment-worker-selection.json').read_bytes(), retained)
+                self.assertEqual(calls, ['1'*64])
+                with self.assertRaisesRegex(RuntimeError, 'RETAINED_INITIAL_WORKER_SELECTION_CHANGED'):
+                    controller.select_pre_enrollment_workers(runtime, roles, '2'*64)
+            self.assertEqual({str(path): path.read_bytes() for path in state}, original)
+            self.assertEqual(runtime['roles']['provider']['sha256_hex'], 'a'*64)
+
+    def test_first_client_selection_after_protection_or_archive_repin_refuses(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            main = Path(temporary)
+            root, runtime, roles, Store, calls, _ = self.s09_client_fixture(main)
+            with patch.object(controller, 'ROOT', root), patch.object(controller, 'RECOVERY_ROOT', root), \
+                 patch.object(controller, 'MAIN', main), patch.object(controller, '_VALIDATED_BUILDS', {}), \
+                 patch.object(controller, 'module', return_value=SimpleNamespace(Store=Store)):
+                (root/'w/q/protection-context').write_bytes(b'protected')
+                with self.assertRaisesRegex(RuntimeError, 'BEFORE_FIRST_PROTECTION_OR_KIT'):
+                    controller.select_pre_enrollment_workers(runtime, roles, '1'*64)
+                self.assertFalse((root/'pre-enrollment-worker-selection.json').exists())
+                self.assertEqual(calls, [])
+                altered = {**roles, 'archive': roles['provider']}
+                with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_ARCHIVE_VERIFIER_PINS_REQUIRED'):
+                    controller.select_pre_enrollment_workers(runtime, altered, '1'*64)
+
     def test_phase_worker_and_supervisor_receive_same_remaining_parent(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -141,7 +217,9 @@ class ControllerChecks(unittest.TestCase):
             for name in ('runtime.json', 'recovery-kit-check.json', 'clock',
                          'saved-recovery/bob-original-kit', 'saved-recovery/bob-original-card.json',
                          'native/manifest.json', 'native/engine-genesis.json',
-                         'native/pndr-local-authorization.json', 'recovery/q/enrollment'):
+                         'native/pndr-local-authorization.json', 'recovery/q/enrollment',
+                         'pre-enrollment-worker-selection.json', 'pre-protection-client-acceptance.json',
+                         'provider-plan'):
                 (root/name).write_bytes(b'original')
             secret = root/'w/q/donor'
             secret.write_bytes(b'private')
@@ -159,14 +237,15 @@ class ControllerChecks(unittest.TestCase):
                       'pid,uid,gid=struct.unpack("3i",socket.socket(fileno=0).getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))\n'
                       'assert pid>0 and uid==os.getuid()\n'
                       'assert open(sys.argv[1],"rb").read()==b"original"\n'
-                      'for name in sys.argv[2:]:\n'
+                      'assert open(sys.argv[2],"rb").read()==b"original"\n'
+                      'for name in sys.argv[3:]:\n'
                       ' try: fd=os.open(name,os.O_RDONLY)\n'
                       ' except (PermissionError,FileNotFoundError): continue\n'
                       ' os.close(fd); raise AssertionError(name)\n')
             try:
                 with patch.object(controller, 'MAIN', main), patch.object(controller, 'ROOT', root):
                     argv = journey.recovery_restore_sandbox([sys.executable, '-c', script,
-                        root/'saved-recovery/bob-original-kit', secret, root/'history/oracle', alias])
+                        root/'saved-recovery/bob-original-kit', root/'provider-plan', secret, root/'history/oracle', alias])
                     result = subprocess.run(argv, stdin=right, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
             finally:

@@ -669,8 +669,66 @@ def select_provider_daemon(runtime, build_id=None):
     return daemon
 
 
+def select_s09_pre_protection_clients(runtime, roles, build_id=None):
+    """Replace only unprotected client code; enrolled state and archive pins stay exact."""
+    path = ROOT/'pre-enrollment-worker-selection.json'
+    previous = None
+    if os.path.lexists(path):
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+             and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+             and 0 < info.st_size <= 65536, 'BOUNDED_PRIVATE_INITIAL_WORKER_SELECTION')
+        previous = read(path)
+        need(type(previous) is dict and previous.get('schema') == 'cec-nam-s09-pre-protection-client-v1',
+             'S09_PRE_PROTECTION_SELECTION_SCHEMA')
+        if build_id is None:
+            build_id = previous.get('worker_build_id')
+        need(build_id == previous.get('worker_build_id'), 'RETAINED_INITIAL_WORKER_SELECTION_CHANGED')
+    if build_id is None:
+        return roles
+    need(type(build_id) is str and len(build_id) == 64
+         and all(c in '0123456789abcdef' for c in build_id), 'EXACT_INITIAL_WORKER_BUILD_REQUIRED')
+    need(roles['archive'] == runtime['roles']['archive']
+         and roles['verifier'] == runtime['roles']['verifier'], 'S09_ORIGINAL_ARCHIVE_VERIFIER_PINS_REQUIRED')
+    bindings = {'original_runtime_sha256': sha(ROOT/'runtime.json'),
+                'native_manifest_sha256': sha(Path(runtime['native_directory'])/'manifest.json'),
+                'provider_plan_sha256': sha(ROOT/'provider-plan'),
+                'original_archive_sha256': runtime['roles']['archive']['sha256_hex'],
+                'original_provider_sha256': runtime['roles']['provider']['sha256_hex'],
+                'original_current_discovery_sha256': runtime['roles']['current_discovery']['sha256_hex']}
+    if previous is None:
+        absent = ['recovery-protection-ready.json', 'setup-result.json', 'recovery-kit-check.json',
+                  'recovery-save-kit-authorized.json', 'saved-recovery/bob-original-kit']
+        absent += [f'w/{owner}/{marker}' for owner in ('p', 'q', 'r') for marker in (
+            'protection-context', 'protection-context-before-first-kit-history', 'original-kit',
+            'saved-kit-exported', 'saved-kit-checked', 'saved-kit-replacement-binding')]
+        need(not any(os.path.lexists(ROOT/name) for name in absent)
+             and not any(ROOT.glob('recovery-operation-*.json')),
+             'S09_CLIENT_SELECTION_REQUIRES_BEFORE_FIRST_PROTECTION_OR_KIT')
+    artifact = module('nam_s09_pre_protection_client_artifacts', C/'scripts/cec_artifacts.py')
+    store = artifact.Store()
+    need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_INITIAL_WORKER_STORE_REQUIRED')
+    selected, build = validated_build_selection(store, build_id)
+    need(selected == build_id and set(build['roles']) == {'provider'},
+         'S09_EXACT_SINGLE_PROVIDER_CLIENT_ROLE_REQUIRED')
+    need(type(build['provenance']) is dict
+         and all(build['provenance'].get(name) == digest for name, digest in bindings.items()),
+         'INITIAL_WORKERS_ORIGINAL_CONTEXT_REQUIRED')
+    row = build['roles']['provider']
+    client = {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
+    workers = {'provider': client, 'current_discovery': client}
+    record = {'schema': 'cec-nam-s09-pre-protection-client-v1', 'worker_build_id': build_id,
+              **bindings, 'original_archive': runtime['roles']['archive'],
+              'original_provider': runtime['roles']['provider'],
+              'original_current_discovery': runtime['roles']['current_discovery'], 'roles': workers}
+    exact(path, encoded(record))
+    return {**roles, **workers}
+
+
 def select_pre_enrollment_workers(runtime, roles, build_id=None):
-    """Select the exact repaired initial archive/provider pair, once before enrollment."""
+    """Select scoped initial workers without borrowing another fixture's authority."""
+    if ROOT == RECOVERY_ROOT:
+        return select_s09_pre_protection_clients(runtime, roles, build_id)
     path = ROOT/'pre-enrollment-worker-selection.json'
     previous = None
     if os.path.lexists(path):
@@ -1504,6 +1562,10 @@ class Journey:
                      'native/manifest.json', 'native/engine-genesis.json',
                      'native/pndr-local-authorization.json', 'native/profile'):
             mount(ROOT/name)
+        if (ROOT/'pre-enrollment-worker-selection.json').exists():
+            mount(ROOT/'pre-enrollment-worker-selection.json')
+            mount(ROOT/'pre-protection-client-acceptance.json')
+            mount(ROOT/'provider-plan')
         mount(ROOT/'restored', writable=True)
         if bootstrap:
             mount(ROOT/'recovery', writable=True)
@@ -1874,6 +1936,7 @@ class Journey:
                      'public_source_limit': forecast['history_source_bytes']})
             step('create', 'create-result.json')
             if not (ROOT/'recovery-kit-check.json').exists():
+                step('recovery-authority-preflight', 'recovery-authority-preflight.json')
                 self.start_providers()
                 step('protect', 'recovery-protection-ready.json')
                 self.recovery_enroll_replacement()

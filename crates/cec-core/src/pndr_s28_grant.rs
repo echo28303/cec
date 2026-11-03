@@ -18,6 +18,8 @@ const P10_ROOT: &str =
 const P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
 
+const NAM_S09_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
+
 type Id = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -761,6 +763,14 @@ pub fn verify_local_endpoint_files(
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    // These exact names select DATA routing only. The caller still verifies
+    // original enrollment, recovery material and both signed configurations.
+    for role in ["p", "q", "r", "recovery/q"] {
+        let root = std::path::Path::new(NAM_S09_ROOT).join(role);
+        if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+            return Ok(root);
+        }
+    }
     // P7 enrolls one original owner and one endpoint. Its exact permit does not
     // extend the older three-endpoint layouts to this private run.
     let p7 = std::path::Path::new(P7_ROOT).join("p");
@@ -1019,6 +1029,41 @@ mod tests {
             assert!(pair(&raw, foreign).is_err());
             raw[8] = if version == 3 { 4 } else { 3 };
             assert!(pair(&raw, identity).is_err());
+        }
+    }
+
+    #[test]
+    fn nam_s09_endpoint_selection_is_exact_and_cannot_select_dpos_capacity() {
+        let run = std::path::Path::new(NAM_S09_ROOT);
+        for role in ["p", "q", "r", "recovery/q"] {
+            let root = run.join(role);
+            assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            // Capacity refusal precedes all endpoint file reads.
+            assert!(matches!(
+                verify_local_endpoint_files(&root.join("c.sock"), DposI5Local::identity()),
+                Err(Error::Context)
+            ));
+        }
+        for tail in [
+            "s/c.sock",
+            "recovery/p/c.sock",
+            "recovery/r/c.sock",
+            "restored/bob/c.sock",
+            "p/./c.sock",
+            "p/../q/c.sock",
+            "p/m.sock",
+            "p/c.sock/../c.sock",
+        ] {
+            assert!(s28_endpoint_root(&run.join(tail)).is_err());
+        }
+        for run in [
+            run.parent().unwrap().join("run-02"),
+            std::path::PathBuf::from(format!("{NAM_S09_ROOT}-other")),
+            std::path::PathBuf::from(
+                "/media/echo/WD4TB1/privacy_coin/cec_subagents/foreign/.local/CEC-NAM/S09/run-01",
+            ),
+        ] {
+            assert!(s28_endpoint_root(&run.join("p/c.sock")).is_err());
         }
     }
 

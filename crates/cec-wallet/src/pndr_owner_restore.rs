@@ -1039,17 +1039,27 @@ fn nam_stale_writer_path(path: &Path) -> Result<()> {
 }
 /// Save a detached genuine old authorization header before device/provider loss.
 /// This artifact is only a refusal probe; restoration never accepts it as input.
-pub(crate) fn nam_save_stale_writer_request(path: &Path) -> Result<[u8; 32]> {
+pub(crate) fn nam_save_stale_writer_request(path: &Path, history_trust: &Path) -> Result<[u8; 32]> {
     nam_stale_writer_path(path)?;
     let root = Path::new(cec_core::pndr_nam_binding::RUN_ROOT);
     let original: [u8; 160] = read(&root.join("w/q/original"), 160)?
         .as_slice()
         .try_into()
         .map_err(|_| WalletError::Artifact)?;
-    NamHistorySourceV1::decode(
-        &read(&root.join("w/q/history-trust"), MAX_HISTORY_SOURCE_BYTES)?,
-        &original,
-    )?;
+    if history_trust.parent() != Some(root.join("w/q").as_path())
+        || !history_trust
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name == "history-trust"
+                    || name
+                        .strip_prefix("history-trust-s09-")
+                        .is_some_and(|suffix| !suffix.is_empty())
+            })
+    {
+        return Err(WalletError::Network);
+    }
+    NamHistorySourceV1::decode(&read(history_trust, MAX_HISTORY_SOURCE_BYTES)?, &original)?;
     save_stale_writer_request_at(path, &root.join("q"), NAM_STALE_WRITER_SCHEMA)
 }
 /// Challenge only the original service that survives the authenticated provider

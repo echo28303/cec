@@ -48,6 +48,14 @@ the first kit export. The kit fixes that route and the required software roles;
 a later controller hint cannot replace them. The unused predecessor history-only
 route-switch API has been removed.
 
+The S09 local adapter permits an explicit provider/discovery client correction
+before any protection context or kit export exists. Selection binds the original
+runtime, native manifest, provider plan and original worker pins, retaining the
+archive/verifier pins and all existing keys, grants and state. It creates a new
+build-specific history-trust input and retains a failed preparatory input. Later
+loads must reproduce the exact accepted selection; this cannot change an exported
+kit's roles or reopen selection after protection.
+
 ## Retained factors and restore inputs
 
 `SoftwareRecoveryKitV1` is the software factor API; its current package and manifest use version 2. It bundles the unencrypted-at-rest software recovery credential, original `KitTrust`, authenticated manifest and original role files: `enrollment`, `receive-discovery`, `change-discovery`, `receive-key-cipher`, `change-key-cipher`, `owner-bootstrap`, `history-trust` and `service-recovery`. `request-bootstrap` and the preauthorized `replacement-bootstrap` are optional original roles. Version-1 packages are unsupported by this reader; retain their matched historical software. The complete saved kit is **spending-equivalent** when its declared services and authenticated history are available. File permissions and its encrypted manifest do not encrypt the credential or full kit. Keep it beyond the original device-loss boundary, preferably on protected user-controlled offline storage; two folders on one host are not independent custody.

@@ -4342,6 +4342,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_p9_binding::RUN_ROOT,
         cec_core::pndr_p10_binding::RUN_ROOT,
         cec_core::pndr_p11_binding::RUN_ROOT,
+        cec_core::pndr_nam_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4383,11 +4384,21 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
 
 #[cfg(feature = "pndr-send-candidate")]
 fn replacement_archive_projection(run: &Path) -> bool {
-    run.parent().is_some_and(|parent| parent.ends_with("S30"))
+    run == Path::new(cec_core::pndr_nam_binding::RUN_ROOT)
+        || run.parent().is_some_and(|parent| parent.ends_with("S30"))
 }
 
 #[cfg(feature = "pndr-send-candidate")]
 fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
+    if run == Path::new(cec_core::pndr_nam_binding::RUN_ROOT) {
+        // Only Bob replaces his original pair. Alice and Carol retain their
+        // original authority even after the recovery workspace is created.
+        return if recovering {
+            &["p", "recovery/q", "r"]
+        } else {
+            &["p", "q", "r"]
+        };
+    }
     if run == Path::new(cec_core::pndr_p7_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
@@ -4411,14 +4422,27 @@ fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path:
     let recovery = run.join("recovery");
     // S30 replaces unavailable provider helpers. I5 keeps its original pair:
     // recovery of an owner does not move the enrolled provider grants/configs.
-    let recovering = replacement_archive_projection(&run)
-        && match std::fs::symlink_metadata(&recovery) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => true,
+    let nam = run == Path::new(cec_core::pndr_nam_binding::RUN_ROOT);
+    let recovering = if nam {
+        // A recovery directory alone may contain only an original-kit checking
+        // workspace. Select the new endpoint only once its retained enrollment
+        // exists; signed original/context/config checks below remain required.
+        match std::fs::symlink_metadata(recovery.join("q/enrollment")) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => true,
             Ok(_) => return Err(WalletError::Permissions),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => return Err(WalletError::Permissions),
-        };
-    let base = if recovering { &recovery } else { &run };
+        }
+    } else {
+        replacement_archive_projection(&run)
+            && match std::fs::symlink_metadata(&recovery) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => true,
+                Ok(_) => return Err(WalletError::Permissions),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return Err(WalletError::Permissions),
+            }
+    };
+    let base = if recovering && !nam { &recovery } else { &run };
     let roles = s28_archive_roles(&run, recovering);
     let mut selected = None;
     for role in roles {
@@ -4554,6 +4578,45 @@ mod archive_reader_codec_tests {
             s07.join("../S08/integration-run-01/issuer/original"),
         ] {
             assert!(s28_archive_run(&foreign).is_err());
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn nam_s09_archive_scope_keeps_original_peers_and_only_projects_bob() {
+        use cec_core::pndr_publication::Capacity;
+        let root = Path::new(cec_core::pndr_nam_binding::RUN_ROOT);
+        for child in [
+            "p/archive-work/input",
+            "q/archive-work/input",
+            "r/archive-work/input",
+            "w/p/publication-bootstrap/native.archive",
+            "recovery/q/archive-work/input",
+            "restored/bob/archive-work/input",
+        ] {
+            assert_eq!(s28_archive_run(&root.join(child)).unwrap(), root);
+            assert_eq!(
+                local_archive_capacity(&root.join(child)).unwrap(),
+                Capacity::S28LocalV1
+            );
+        }
+        assert_eq!(s28_archive_roles(root, false), &["p", "q", "r"]);
+        assert_eq!(s28_archive_roles(root, true), &["p", "recovery/q", "r"]);
+        assert!(replacement_archive_projection(root));
+        assert!(
+            archive_reader_tag(
+                Capacity::S28LocalV1,
+                cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+            )
+            .is_err()
+        );
+        for invalid in [
+            root.parent().unwrap().join("run-02/p/archive"),
+            std::path::PathBuf::from(format!("{}-other/p/archive", root.display())),
+            root.join("p/./archive"),
+            root.join("../run-01/p/archive"),
+        ] {
+            assert!(s28_archive_run(&invalid).is_err());
         }
     }
 

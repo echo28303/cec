@@ -190,6 +190,9 @@ struct InitialWorkerSelection {
 fn selected_initial_workers(root: &Path, native: &Path, input: &Value) -> Check<Value> {
     let mut roles = input["roles"].clone();
     let path = root.join("pre-enrollment-worker-selection.json");
+    if root == Path::new(RECOVERY_ROOT) && path.exists() {
+        return recovery::selected_preprotection_workers(root, native, input, &path);
+    }
     if !path.exists() {
         return Ok(roles);
     }
@@ -599,6 +602,7 @@ impl Run {
                 .root
                 .join("pre-enrollment-worker-selection.json")
                 .exists()
+                && !self.recovery_journey()
                 && request.directory.join("setup-command").exists()
                 && !request.directory.join("setup-archive-selection").exists()
             {
@@ -738,7 +742,7 @@ impl Run {
                     "API_ADDRESS",
                 )?,
             };
-            let history_trust = owner.join("history-trust");
+            let history_trust = self.recovery_history_source_path(n)?;
             {
                 let mut source = source;
                 source.address = ck(
@@ -755,7 +759,13 @@ impl Run {
                 "SETUP_SETTINGS",
             )?;
             let protected = ck(
-                setup::protect_wallet(&self.request(n), &env, settings, history_trust),
+                setup::protect_wallet(&self.request(n), &env, settings, history_trust).inspect_err(
+                    |error| {
+                        // WalletError is a closed, fieldless enum. Log only its
+                        // typed variant and the fixture owner ordinal.
+                        eprintln!("NAM_SETUP owner={n} stage=PROTECT_WALLET class={error:?}");
+                    },
+                ),
                 "PROTECT_WALLET",
             )?;
             let kit_path = owner.join("original-kit");

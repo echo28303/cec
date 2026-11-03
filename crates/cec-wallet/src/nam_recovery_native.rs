@@ -31,7 +31,168 @@ pub(super) fn fixture_preflight(root: &Path) -> Check<Value> {
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreProtectionClientSelection {
+    schema: String,
+    worker_build_id: String,
+    original_runtime_sha256: String,
+    native_manifest_sha256: String,
+    provider_plan_sha256: String,
+    original_archive_sha256: String,
+    original_provider_sha256: String,
+    original_current_discovery_sha256: String,
+    original_archive: PinnedFile,
+    original_provider: PinnedFile,
+    original_current_discovery: PinnedFile,
+    roles: std::collections::BTreeMap<String, PinnedFile>,
+}
+pub(super) fn selected_preprotection_workers(
+    root: &Path,
+    native: &Path,
+    input: &Value,
+    path: &Path,
+) -> Check<Value> {
+    need(
+        root == Path::new(RECOVERY_ROOT)
+            && path == root.join("pre-enrollment-worker-selection.json"),
+        "RECOVERY_CLIENT_SELECTION_EXACT_SCOPE",
+    )?;
+    let raw = read(path, 65536)?;
+    let selection: PreProtectionClientSelection =
+        ck(serde_json::from_slice(&raw), "RECOVERY_CLIENT_SELECTION")?;
+    need(
+        selection.schema == "cec-nam-s09-pre-protection-client-v1"
+            && hash(&selection.worker_build_id)
+                .is_ok_and(|id| hex::encode(id) == selection.worker_build_id)
+            && selection
+                .roles
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                == ["current_discovery", "provider"]
+            && selection.original_runtime_sha256 == pin(&root.join("runtime.json"))?.sha256_hex
+            && selection.native_manifest_sha256 == pin(&native.join("manifest.json"))?.sha256_hex
+            && selection.provider_plan_sha256 == pin(&root.join("provider-plan"))?.sha256_hex,
+        "RECOVERY_CLIENT_ORIGINAL_CONTEXT",
+    )?;
+    for (role, original, digest) in [
+        (
+            "archive",
+            &selection.original_archive,
+            &selection.original_archive_sha256,
+        ),
+        (
+            "provider",
+            &selection.original_provider,
+            &selection.original_provider_sha256,
+        ),
+        (
+            "current_discovery",
+            &selection.original_current_discovery,
+            &selection.original_current_discovery_sha256,
+        ),
+    ] {
+        let old: PinnedFile = ck(
+            serde_json::from_value(input["roles"][role].clone()),
+            "RECOVERY_CLIENT_ORIGINAL_ROLE",
+        )?;
+        need(
+            original.path == old.path
+                && original.sha256_hex == old.sha256_hex
+                && *digest == old.sha256_hex,
+            "RECOVERY_CLIENT_ORIGINAL_PIN",
+        )?;
+    }
+    let provider = selection
+        .roles
+        .get("provider")
+        .ok_or("RECOVERY_CLIENT_PROVIDER")?;
+    let discovery = selection
+        .roles
+        .get("current_discovery")
+        .ok_or("RECOVERY_CLIENT_DISCOVERY")?;
+    need(
+        provider.path == discovery.path && provider.sha256_hex == discovery.sha256_hex,
+        "RECOVERY_CLIENT_ONE_CURRENT_BINARY",
+    )?;
+    hash(&provider.sha256_hex)?;
+    let expected =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256")
+            .join(&provider.sha256_hex);
+    need(
+        provider.path == expected
+            && ck(
+                std::fs::canonicalize(&expected),
+                "RECOVERY_CLIENT_CANONICAL_OBJECT",
+            )? == expected
+            && pin(&expected)?.sha256_hex == provider.sha256_hex,
+        "RECOVERY_CLIENT_ACTUAL_FROZEN_OBJECT",
+    )?;
+    let acceptance = root.join("pre-protection-client-acceptance.json");
+    let accepted = json!({"schema":"cec-nam-s09-pre-protection-client-acceptance-v1","selection_sha256":hex::encode(Sha256::digest(&raw)),"worker_build_id":selection.worker_build_id});
+    if !acceptance.exists() {
+        for name in NAMES {
+            for marker in [
+                "protection-context",
+                "protection-context-before-first-kit-history",
+                "saved-kit-replacement-binding",
+                "saved-kit-exported",
+                "saved-kit-checked",
+                "original-kit",
+            ] {
+                need(
+                    !root
+                        .join("w")
+                        .join(name)
+                        .join(marker)
+                        .try_exists()
+                        .map_err(|_| "RECOVERY_CLIENT_STAGE_METADATA")?,
+                    "RECOVERY_CLIENT_BEFORE_FIRST_PROTECTION_ONLY",
+                )?;
+            }
+        }
+        need(
+            [
+                "recovery-kit-check.json",
+                "recovery-protection-ready.json",
+                "setup-result.json",
+                "recovery-save-kit-authorized.json",
+            ]
+            .into_iter()
+            .all(|name| !root.join(name).exists()),
+            "RECOVERY_CLIENT_BEFORE_K_ONLY",
+        )?;
+    }
+    save(&acceptance, &accepted)?;
+    let mut roles = input["roles"].clone();
+    roles["provider"] = ck(
+        serde_json::to_value(provider),
+        "RECOVERY_CLIENT_EFFECTIVE_PROVIDER",
+    )?;
+    roles["current_discovery"] = ck(
+        serde_json::to_value(discovery),
+        "RECOVERY_CLIENT_EFFECTIVE_DISCOVERY",
+    )?;
+    Ok(roles)
+}
+
 impl Run {
+    pub(super) fn recovery_history_source_path(&self, n: usize) -> Check<PathBuf> {
+        let selection = self.root.join("pre-enrollment-worker-selection.json");
+        if selection.exists() {
+            let value: PreProtectionClientSelection = ck(
+                serde_json::from_slice(&read(&selection, 65536)?),
+                "RECOVERY_HISTORY_CLIENT_SELECTION",
+            )?;
+            hash(&value.worker_build_id)?;
+            Ok(self
+                .owner(n)
+                .join(format!("history-trust-s09-{}", value.worker_build_id)))
+        } else {
+            Ok(self.owner(n).join("history-trust"))
+        }
+    }
     pub(super) fn recovery_journey(&self) -> bool {
         self.root == Path::new(RECOVERY_ROOT)
     }
@@ -1029,6 +1190,29 @@ impl Run {
                     "actual_frozen_archive_verifier":frozen}),
                 )
             }
+            "recovery-authority-preflight" => {
+                for n in 0..3 {
+                    let endpoint = self.endpoint(n).join("c.sock");
+                    ck(
+                        crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(
+                            &endpoint,
+                        ),
+                        "RECOVERY_RETAINED_ARCHIVE_ENDPOINT_AUTHORITY",
+                    )?;
+                    ck(
+                        cec_core::pndr_s28_grant::verify_local_endpoint_files(
+                            &endpoint,
+                            cec_core::pndr_publication::Capacity::S28LocalV1.identity(),
+                        ),
+                        "RECOVERY_RETAINED_DELIVERY_ENDPOINT_AUTHORITY",
+                    )?;
+                }
+                save(
+                    &self.root.join("recovery-authority-preflight.json"),
+                    &json!({"status":"PASS","original_signed_endpoint_roles":3,
+                    "archive_endpoint_and_delivery_endpoint_verified":true,"network_calls_or_wallet_opens":0,"provider_client":self.role("provider")?}),
+                )
+            }
             "recovery-provision" => {
                 let mut owner = self.published(0, &self.config(0, target, false)?)?;
                 let seed = supply_authority_seed(&self.root, "issuer_k0")?;
@@ -1080,6 +1264,7 @@ impl Run {
                 let digest = ck(
                     crate::pndr_owner_restore::nam_save_stale_writer_request(
                         &self.root.join("saved-recovery/bob-original-writer-header"),
+                        &self.recovery_history_source_path(1)?,
                     ),
                     "RECOVERY_SAVE_ORIGINAL_STALE_HEADER",
                 )?;
