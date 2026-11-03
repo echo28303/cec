@@ -171,7 +171,7 @@ archives stay recovery-guarded. No live profile gains target actions. See the
 [maintained target contract](../../docs/dpos-delegation-exit.md#finalized-request-withdraw-above-target-s06-p6--s06-t01).
 
 S06-P7 closed-core Reserve withdrawal uses current `DPCS` v5 / `DPCM` v3 and
-staking state v7. `RequestReserve` consumes one entire realized captured
+staking state v8. `RequestReserve` consumes one entire realized captured
 `BondedReserve`; `ReserveReserved` keeps asset quanta and the original liability
 history. Its immutable result records actual finalized request time and an explicit
 Reserve source, with no share conversion quote. The existing encrypted plans,

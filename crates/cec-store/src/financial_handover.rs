@@ -139,7 +139,215 @@ fn continuation_intent(
     ));
     Ok(value)
 }
+/// Decoded only from dependencies already checked at retention/import. This
+/// projection grants neither economic authority nor a second signing intent.
+struct HorizonDependency {
+    tx: Id,
+    native_nullifiers: Vec<Id>,
+    claim: Option<cec_nam::dpos::Statement>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HorizonSource {
+    Financial(Id),
+    Claim(Id),
+}
+fn check_completion_block_budget(
+    height: u64,
+    terminal: u64,
+    accepted: usize,
+    pending: usize,
+) -> Result<(), StoreError> {
+    let remaining = terminal.checked_sub(height).ok_or(StoreError::Busy)?;
+    let required = accepted.checked_add(pending).ok_or(StoreError::Busy)?;
+    if u64::try_from(required).map_err(|_| StoreError::Busy)? > remaining {
+        return Err(StoreError::Busy);
+    }
+    Ok(())
+}
+/// Pending optional instructions retain their worst accepted completion shape.
+/// Exact ordinary payments remain separate promises even when inputs overlap;
+/// competing claim policies on one source reserve the maximum alternative.
+fn pending_horizon_blocks(
+    dependencies: &[HorizonDependency],
+    is_applied: &impl Fn(&Id) -> bool,
+    native_spent: &impl Fn(&Id) -> bool,
+    claim_spent: &impl Fn(&Id) -> bool,
+    source_consumed: &impl Fn(&Id) -> bool,
+    covered: &impl Fn(&cec_nam::dpos::Statement) -> bool,
+) -> Result<usize, StoreError> {
+    use cec_nam::dpos::{Action, Class};
+    let wait = cec_ledger::staking::EPOCH as usize + 2;
+    let mut payments = BTreeSet::new();
+    let mut optional = BTreeMap::<HorizonSource, usize>::new();
+    for dependency in dependencies {
+        if is_applied(&dependency.tx) {
+            continue;
+        }
+        let Some(s) = &dependency.claim else {
+            if !dependency.native_nullifiers.iter().any(native_spent) {
+                payments.insert(dependency.tx);
+            }
+            continue;
+        };
+        if s.nullifiers.iter().any(|nf| claim_spent(&nf.bytes())) {
+            continue;
+        }
+        let source = if s.action.owner_association() {
+            let source = if let Some(selection) = s.reserve_selection {
+                selection.source(s.binding)
+            } else if let Some(selection) = s.commission_selection {
+                selection.source(
+                    s.binding,
+                    s.outputs.first().ok_or(StoreError::Integrity)?.1.pool,
+                )
+            } else {
+                s.entitlement
+            };
+            if source_consumed(&source) {
+                continue;
+            }
+            HorizonSource::Financial(source)
+        } else {
+            HorizonSource::Claim(s.nullifiers.first().ok_or(StoreError::Integrity)?.bytes())
+        };
+        // This never subtracts canonical staking debt. Its exact accepted
+        // predecessor already owns the containing completion block, even when
+        // current time/evidence does not yet permit that particular candidate.
+        if covered(s) {
+            continue;
+        }
+        let blocks = match s.action {
+            // Preparing Settle requires an already committed maturity clock;
+            // its readiness block cannot be borrowed from Settle's own block.
+            Action::CaptureReserve => 8, // block + 5 steps + clock + possible Merge
+            Action::RequestExit => 1 + 3 + wait + 1 + 1,
+            Action::RequestTarget => 1 + 7 + 2 * wait + 2 + 2,
+            _ => s.outputs.iter().try_fold(1usize, |total, (_, metadata)| {
+                let future = match metadata.class {
+                    Class::Active if metadata.target_lineage != [0; 32] => 4 + wait + 1 + 1,
+                    Class::BondedReserve => 6,
+                    Class::Reserved => 3 + wait + 1 + 1,
+                    Class::ReserveReserved => 5,
+                    Class::TargetReserved => 7 + 2 * wait + 2 + 2,
+                    Class::Exit => 4,
+                    Class::Resolved => 2,
+                    Class::Mature => 1,
+                    _ => 0,
+                };
+                total.checked_add(future).ok_or(StoreError::Busy)
+            })?,
+        };
+        optional
+            .entry(source)
+            .and_modify(|prior| *prior = (*prior).max(blocks))
+            .or_insert(blocks);
+    }
+    optional.values().try_fold(payments.len(), |total, blocks| {
+        total.checked_add(*blocks).ok_or(StoreError::Busy)
+    })
+}
 impl State {
+    fn check_completion_horizon_at(
+        &self,
+        staking: &cec_ledger::staking::State,
+        prepared: Option<&PreparedCheckpoint>,
+        dependencies: &[HorizonDependency],
+    ) -> Result<(), StoreError> {
+        let is_applied = |tx: &Id| {
+            self.ledger.applied().contains_key(tx)
+                || prepared.is_some_and(|p| p.delta().applied().iter().any(|(id, _)| id == tx))
+        };
+        let native_spent = |nf: &Id| {
+            self.ledger.spends().contains_key(nf)
+                || prepared.is_some_and(|p| p.delta().spends().iter().any(|(id, _)| id == nf))
+        };
+        let statements = dependencies
+            .iter()
+            .filter_map(|d| d.claim.as_ref().map(|s| (d.tx, s.clone())))
+            .collect::<Vec<_>>();
+        let covered = |s: &cec_nam::dpos::Statement| {
+            if s.action == cec_nam::dpos::Action::RealizeReserve {
+                return staking
+                    .reserve_result_by_identity(s.entitlement)
+                    .is_ok_and(|result| {
+                        staking.source_consumed(result.source)
+                            && result.realized_height.is_none()
+                            && result.metadata().is_ok_and(|metadata| {
+                                s.outputs.len() == 1 && s.outputs[0].1 == metadata
+                            })
+                            && staking
+                                .financial_owner(result.pool)
+                                .is_ok_and(|owner| owner == s.genesis_owner)
+                    });
+            }
+            exit_predecessor_retained(s, &statements, &is_applied)
+        };
+        let pending = pending_horizon_blocks(
+            dependencies,
+            &is_applied,
+            &native_spent,
+            &|nf| staking.claim_spent(*nf),
+            &|source| staking.source_consumed(*source),
+            &covered,
+        )?;
+        let terminal = staking
+            .config()
+            .initial_height
+            .checked_add(cec_ledger::staking::MAX_BLOCKS as u64 - 1)
+            .ok_or(StoreError::Busy)?;
+        check_completion_block_budget(
+            staking.height(),
+            terminal,
+            staking
+                .completion_block_reserve()
+                .map_err(cec_ledger::LedgerError::Staking)?,
+            pending,
+        )
+    }
+    /// The committed head and every durable prospective Stage must retain the
+    /// same exact promises. Stage has not replaced `ledger` yet: its canonical
+    /// staking state and authenticated applied/spend delta own that comparison.
+    fn check_financial_completion_horizon(&self) -> Result<(), StoreError> {
+        let Some(staking) = self
+            .ledger
+            .staking()
+            .filter(|s| s.config().reserve_withdrawal())
+        else {
+            return Ok(());
+        };
+        let dependencies = self
+            .financial
+            .dependencies
+            .iter()
+            .map(|(tx, dependency)| {
+                let candidate = cec_nam::operation::Candidate::decode(&dependency.payment)
+                    .map_err(|_| StoreError::Integrity)?;
+                let claim = match candidate.body.kind {
+                    cec_nam::operation::Kind::DposClaim { statement } => Some(
+                        cec_nam::dpos::Statement::decode(&statement)
+                            .map_err(|_| StoreError::Integrity)?,
+                    ),
+                    _ => None,
+                };
+                Ok(HorizonDependency {
+                    tx: *tx,
+                    native_nullifiers: candidate
+                        .body
+                        .nullifiers
+                        .iter()
+                        .map(|nf| nf.bytes())
+                        .collect(),
+                    claim,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        self.check_completion_horizon_at(staking, None, &dependencies)?;
+        for prepared in self.staged.values() {
+            let staking = prepared.staking().ok_or(StoreError::Integrity)?;
+            self.check_completion_horizon_at(staking, Some(prepared), &dependencies)?;
+        }
+        Ok(())
+    }
     /// These bytes were proof-checked before retention/import. Re-decoding the
     /// public statement does not grant monetary or signing authorization.
     fn exit_statements(&self) -> Result<Vec<(Id, cec_nam::dpos::Statement)>, StoreError> {
@@ -879,6 +1087,7 @@ impl Inner {
         if !next.ledger.descriptor().financial_handover_enabled() {
             return Ok(());
         }
+        next.check_financial_completion_horizon()?;
         let mut global = 0usize;
         let mut local = 0usize;
         for (tx, dependency) in &next.financial.dependencies {
@@ -1980,6 +2189,156 @@ mod p8_capacity_tests {
         merge.payout_commitment = Some(field(73));
         ordered.push(([80; 32], merge));
         ordered
+    }
+    fn horizon_transfer(tx: u8, input: u8) -> HorizonDependency {
+        HorizonDependency {
+            tx: [tx; 32],
+            native_nullifiers: vec![[input; 32]],
+            claim: None,
+        }
+    }
+    #[test]
+    fn s06_p7_horizon_exact_transfer_identity_retry_and_prospective_state() {
+        // Projection seam DATA. Every retained dependency has already passed
+        // proof verification; these callbacks stand for authenticated indices.
+        let dependencies = [
+            horizon_transfer(1, 11),
+            horizon_transfer(1, 11),
+            horizon_transfer(2, 12),
+        ];
+        let no = |_: &Id| false;
+        let uncovered = |_: &cec_nam::dpos::Statement| false;
+        let pending =
+            pending_horizon_blocks(&dependencies, &no, &no, &no, &no, &uncovered).unwrap();
+        assert_eq!(pending, 2); // same-ID exact retries never double reserve
+        assert!(check_completion_block_budget(4093, 4095, 0, pending).is_ok());
+        assert!(check_completion_block_budget(4094, 4095, 0, pending).is_err());
+        assert!(check_completion_block_budget(4093, 4095, 1, pending).is_err());
+        assert!(check_completion_block_budget(4093, 4095, usize::MAX, pending).is_err());
+        // An unrelated applied payment, or an unrelated spent input, does not
+        // discharge either exact accepted transaction promise.
+        assert_eq!(
+            pending_horizon_blocks(
+                &dependencies,
+                &|id| *id == [99; 32],
+                &|nf| *nf == [99; 32],
+                &no,
+                &no,
+                &uncovered
+            )
+            .unwrap(),
+            2
+        );
+        let included = |id: &Id| *id == [1; 32];
+        let conflict = |nf: &Id| *nf == [12; 32];
+        assert_eq!(
+            pending_horizon_blocks(&dependencies, &included, &no, &no, &no, &uncovered).unwrap(),
+            1
+        );
+        assert_eq!(
+            pending_horizon_blocks(&dependencies, &included, &conflict, &no, &no, &uncovered)
+                .unwrap(),
+            0
+        );
+        // At a prospective terminal Stage, its exact applied/spend delta must
+        // be used. The unchanged committed head alone would permit the block.
+        assert!(check_completion_block_budget(4094, 4095, 0, 1).is_ok());
+        assert!(check_completion_block_budget(4095, 4095, 0, 1).is_err());
+        assert!(check_completion_block_budget(4095, 4095, 0, 0).is_ok());
+    }
+    #[test]
+    fn s06_p7_horizon_unknown_capture_optional_share_target_and_imported_lineage() {
+        use cec_nam::dpos::{Action, Class};
+        let rows = projected_reserve_statements();
+        let no = |_: &Id| false;
+        let uncovered = |_: &cec_nam::dpos::Statement| false;
+        let claim = |tx, s: &cec_nam::dpos::Statement| HorizonDependency {
+            tx,
+            native_nullifiers: vec![],
+            claim: Some(s.clone()),
+        };
+        let captures = [claim(rows[0].0, &rows[0].1), claim([199; 32], &rows[0].1)];
+        assert_eq!(
+            pending_horizon_blocks(&captures, &no, &no, &no, &no, &uncovered).unwrap(),
+            8
+        );
+        // Source conflict is canonical consumption, never a zero quote or an
+        // imported owner's assertion that materialization has happened.
+        assert_eq!(
+            pending_horizon_blocks(
+                &captures,
+                &no,
+                &no,
+                &no,
+                &|source| *source == rows[0].1.entitlement,
+                &uncovered
+            )
+            .unwrap(),
+            0
+        );
+        let mut request = projected_exit_statements()[0].clone();
+        let ordinary = claim(request.0, &request.1);
+        assert_eq!(
+            pending_horizon_blocks(&[ordinary], &no, &no, &no, &no, &uncovered).unwrap(),
+            248
+        );
+        request.1.action = Action::RequestTarget;
+        request.1.outputs[0].1.class = Class::TargetReserved;
+        let alternative = [
+            claim(rows[0].0, &rows[0].1),
+            claim([200; 32], &request.1),
+            claim([201; 32], &projected_exit_statements()[0].1),
+            horizon_transfer(3, 13),
+        ];
+        let pending = pending_horizon_blocks(&alternative, &no, &no, &no, &no, &uncovered).unwrap();
+        assert_eq!(pending, 8 + 496 + 1);
+        // Both optional protected Active branches retain their own later
+        // maturity readiness block as well as wait/exit/Merge work.
+        let mut split = projected_exit_statements()[0].1.clone();
+        split.action = Action::Split;
+        let mut active = split.inputs[0].clone();
+        active.class = Class::Active;
+        active.target_lineage = [77; 32];
+        split.outputs = vec![
+            (split.outputs[0].0, active.clone()),
+            (split.outputs[0].0, active),
+        ];
+        assert_eq!(
+            pending_horizon_blocks(&[claim([202; 32], &split)], &no, &no, &no, &no, &uncovered)
+                .unwrap(),
+            1 + 2 * 248
+        );
+        assert!(check_completion_block_budget(4095 - pending as u64, 4095, 0, pending).is_ok());
+        assert!(check_completion_block_budget(4096 - pending as u64, 4095, 0, pending).is_err());
+        let continuation = claim(rows[3].0, &rows[3].1);
+        let producer = claim(rows[2].0, &rows[2].1);
+        let statements = vec![rows[2].clone(), rows[3].clone()];
+        // Mere imported/proof-checked predecessor bytes are not accepted debt.
+        let imported =
+            |s: &cec_nam::dpos::Statement| exit_predecessor_retained(s, &statements, &no);
+        assert_eq!(
+            pending_horizon_blocks(&[continuation], &no, &no, &no, &no, &imported).unwrap(),
+            5
+        );
+        let accepted = |id: &Id| *id == rows[2].0;
+        let covered =
+            |s: &cec_nam::dpos::Statement| exit_predecessor_retained(s, &statements, &accepted);
+        assert_eq!(
+            pending_horizon_blocks(
+                &[producer, claim(rows[3].0, &rows[3].1)],
+                &accepted,
+                &no,
+                &no,
+                &no,
+                &covered
+            )
+            .unwrap(),
+            0
+        );
+        // The mandatory candidate fits equality because its accepted source's
+        // four canonical future blocks already include it and maturity readiness.
+        assert!(check_completion_block_budget(4091, 4095, 4, 0).is_ok());
+        assert!(check_completion_block_budget(4092, 4095, 4, 0).is_err());
     }
     /// Projection seam DATA: immutable result and inclusion facts are supplied
     /// here; the joined owner test establishes the genuine funded economics.

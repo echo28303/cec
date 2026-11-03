@@ -19,6 +19,7 @@ pub fn commission_core_profile() -> Id {
                 include_bytes!("scheduler.rs"),
                 include_bytes!("accountant.rs"),
                 include_bytes!("codec.rs"),
+                include_bytes!("horizon.rs"),
                 include_bytes!("reserve.rs"),
                 include_bytes!("target.rs"),
             ],

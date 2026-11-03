@@ -482,12 +482,32 @@ Reserve ledger or synthetic share-price adapter is introduced. Partial/target
 Reserve requests, direct legacy reserve adoption, positive-evidence settlement,
 whole-pool closure and new financial membership remain outside this slice.
 
-The current finite component lifetime remains a completion-contract limitation:
-capture/request admission checks that their remaining operations fit the current
-4,096-block horizon, but unrelated finalized blocks do not reserve that horizon
-for offline owners. An accepted request can therefore retain every claim/storage
-slot and still be unable to realize or redeem after the block lifetime is exhausted.
-This is an unresolved S06-P7 rights blocker, not a successful no-stranding guarantee.
-Preserving completion block headroom requires a separately resolved admission
-policy; raising the cap, changing the request clock or releasing held value is not
-an authorized repair.
+The owner's continuation authorization resolves the initial completion-horizon
+blocker by reserving blocks in the existing 4,096-block CORE lifetime. Admission
+keeps enough blocks for every accepted positive capture's ownership transitions
+through redemption, potential same-pool/role carry merges, accepted share-request
+scheduler waits, and the future full exit of target-retained Active branches.
+It also prepays the finalized clock-advance block needed before current-state
+Settle preparation/signing. Before a Reserve request that clock is a future
+allowance; afterward its immutable maturity controls the allowance, which clears
+only when actual finalized time reaches maturity. Proposal-time previews affect
+resource estimates and create no result or clearance authority.
+Counters measure only completion work, never balances or spend authority. Exact
+accepted continuations reduce their reserved work; waiting consumes its immutable
+scheduled allowance. Unrelated blocks and optional new instructions must leave
+that suffix available. Final credit allowances and unsubmitted ordinary instructions
+do not create fictitious completion debt.
+
+Financial writers additionally retain block room for exact unresolved signed or
+imported candidates, including unknown capture/target outcomes. Only exact applied
+transactions or authenticated conflicting consumption retire those promises.
+An arbitrary transfer, timeout or learned signature cannot release another
+candidate's room. Proposal checks and actual Stage/reopen use the same prospective
+height and accepted effects. The resource rule applies only to this maintained
+CORE profile; it neither raises a cap nor changes maturity or evidence clearance.
+
+The prepaid staking endpoint is native-note creation and eventual carry Merge.
+An ordinary payment acquires its own completion reservation when its exact
+candidate is retained. Its private nullifier is not publicly linked to the payout
+commitment to retire an invented promise for all future recipient/change spending.
+The joined monetary case separately spends only the exact Reserve payout.

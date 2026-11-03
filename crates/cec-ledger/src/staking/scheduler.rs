@@ -393,7 +393,6 @@ impl State {
             next.current = scheduled.powers.clone();
             next.history.insert(height, scheduled.powers);
         }
-        next.validate()?;
         let effects = BlockEffects {
             validator_update: None,
             effective: next.current.clone(),
@@ -402,6 +401,9 @@ impl State {
             fee_atoms: 0,
         };
         next.in_progress = Some(effects.clone());
+        // Completion debt is enforced after owner operations, not before the
+        // exact-fit continuation has a chance to discharge its reserved step.
+        next.validate()?;
         *self = next;
         Ok(effects)
     }

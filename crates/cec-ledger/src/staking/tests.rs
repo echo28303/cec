@@ -2619,3 +2619,6 @@ fn s06_p5_operator_inactive_finality_and_mixed_role_reservations() {
 
 #[path = "target_tests.rs"]
 mod target_tests;
+
+#[path = "horizon_tests.rs"]
+mod horizon_tests;

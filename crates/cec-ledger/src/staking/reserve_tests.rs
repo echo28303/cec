@@ -1,6 +1,6 @@
 use super::*;
 
-fn reserve_fixture() -> (State, Trust) {
+pub(super) fn reserve_fixture() -> (State, Trust) {
     let f = build_fixture_count(100_000, true, 4);
     let mut config = f.state.config;
     config.local_profile = reserve_core_profile();
@@ -22,7 +22,7 @@ fn capture_witness(s: &State, pool: Id) -> Witness {
 }
 // Accountant-only seam: genuine cryptography is exercised by the common-store
 // integration. This helper grants no production setter or opaque checked effect.
-fn apply_component(s: &mut State, witness: &Witness) {
+pub(super) fn apply_component(s: &mut State, witness: &Witness) {
     s.check(&witness.statement).unwrap();
     let (freed, added) = s.reserve_freed_added(&witness.statement).unwrap();
     s.reserved_slots = s.reserved_slots - freed + added;

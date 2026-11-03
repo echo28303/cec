@@ -1,0 +1,363 @@
+//! CORE resource admission for accepted ownership continuations. These counters
+//! reserve finite block work; they neither value assets nor grant spend authority.
+use super::*;
+use cec_nam::dpos::{Action, Statement};
+use scheduler::{Request, RequestMode};
+
+#[derive(Default)]
+struct Work {
+    steps: u32,
+    active: u32,
+    carries: u32,
+    unrequested: u32,
+}
+impl State {
+    fn completion_work(&self, metadata: &Metadata) -> Result<Work> {
+        let (steps, active, carries) = match metadata.class {
+            Class::BondedReserve => {
+                // Existing direct legacy credits remain outside the captured
+                // withdrawal lane. Public class labels cannot create its debt.
+                let captured = metadata
+                    .exposures
+                    .first()
+                    .and_then(|e| self.reserve_result_by_identity(e.history).ok())
+                    .is_some_and(|r| r.metadata().is_ok_and(|m| m == *metadata));
+                if captured { (4, 0, 1) } else { (0, 0, 0) }
+            }
+            Class::Reserved | Class::ReserveReserved => (3, 0, 1),
+            Class::Exit => (2, 0, 1),
+            Class::Resolved => (1, 0, 1),
+            Class::Mature => (0, 0, 1),
+            Class::Active if metadata.target_lineage != [0; 32] => (4, 1, 1),
+            Class::TargetReserved => {
+                let selection = self
+                    .target_selection(metadata.reservation)
+                    .ok_or(Reject::Context)?;
+                if selection.owner_lock() != *metadata {
+                    return Err(Reject::Context);
+                }
+                let retained = u32::from(selection.retained_units != Units::ZERO);
+                let withdrawn = u32::from(selection.withdrawn_units != Units::ZERO);
+                (
+                    1 + 4 * retained + 2 * withdrawn,
+                    retained,
+                    retained + withdrawn,
+                )
+            }
+            _ => (0, 0, 0),
+        };
+        Ok(Work {
+            steps,
+            active,
+            carries,
+            unrequested: u32::from(metadata.class == Class::BondedReserve && steps != 0),
+        })
+    }
+    fn change_completion_work(
+        &mut self,
+        pool: Id,
+        role: Role,
+        work: Work,
+        add: bool,
+    ) -> Result<()> {
+        let change = |old: u32, amount: u32| {
+            if add {
+                old.checked_add(amount)
+            } else {
+                old.checked_sub(amount)
+            }
+            .ok_or(Reject::Bounds)
+        };
+        self.completion_steps = change(self.completion_steps, work.steps)?;
+        self.completion_active = change(self.completion_active, work.active)?;
+        self.completion_unrequested = change(self.completion_unrequested, work.unrequested)?;
+        let index = usize::from(role == Role::Delegation);
+        let p = self.account_mut(pool)?;
+        p.completion_carries[index] = change(p.completion_carries[index], work.carries)?;
+        Ok(())
+    }
+    pub(super) fn apply_completion_transition(
+        &mut self,
+        before: &State,
+        statement: &Statement,
+        conservative: bool,
+    ) -> Result<()> {
+        if !self.config.reserve_withdrawal() {
+            return Ok(());
+        }
+        match statement.action {
+            Action::CaptureReserve => {
+                let pool = statement.reserve_selection.ok_or(Reject::Encoding)?.pool;
+                if conservative || before.account(pool)?.commission.reserve != Units::ZERO {
+                    self.change_completion_work(
+                        pool,
+                        Role::SelfBond,
+                        Work {
+                            steps: 5,
+                            active: 0,
+                            carries: 1,
+                            unrequested: 1,
+                        },
+                        true,
+                    )?;
+                }
+            }
+            Action::RealizeReserve => {
+                let result = before.reserve_result_by_identity(statement.entitlement)?;
+                self.change_completion_work(
+                    result.pool,
+                    Role::SelfBond,
+                    Work {
+                        steps: 5,
+                        active: 0,
+                        carries: 1,
+                        unrequested: 1,
+                    },
+                    false,
+                )?;
+            }
+            _ => (),
+        }
+        for input in &statement.inputs {
+            self.change_completion_work(
+                input.pool,
+                input.role,
+                before.completion_work(input)?,
+                false,
+            )?;
+        }
+        for (_, output) in &statement.outputs {
+            let work = if conservative && output.class == Class::TargetReserved {
+                // Prepared target quotes can change before canonical execution.
+                Work {
+                    steps: 7,
+                    active: 1,
+                    carries: 2,
+                    unrequested: 0,
+                }
+            } else {
+                self.completion_work(output)?
+            };
+            self.change_completion_work(output.pool, output.role, work, true)?;
+        }
+        Ok(())
+    }
+    fn completion_wait(&self, request: &Request) -> Result<usize> {
+        if request.result.is_some()
+            || request.pending.units == Units::ZERO
+            || matches!(request.mode, RequestMode::Reserve { .. })
+        {
+            return Ok(0);
+        }
+        let effective = match request.effective_height {
+            Some(height) => height,
+            None => {
+                let offset = request
+                    .requested_height
+                    .checked_sub(self.config.initial_height)
+                    .ok_or(Reject::Context)?;
+                self.config
+                    .initial_height
+                    .checked_add(
+                        (offset / EPOCH + 1)
+                            .checked_mul(EPOCH)
+                            .ok_or(Reject::Bounds)?,
+                    )
+                    .and_then(|h| h.checked_add(1))
+                    .ok_or(Reject::Bounds)?
+            }
+        };
+        usize::try_from(effective.saturating_sub(self.height)).map_err(|_| Reject::Bounds)
+    }
+    /// Future CORE blocks reserved for accepted transitions, possible same-role
+    /// carry merges, latent retained SHARE exits and immutable scheduled waits.
+    pub fn completion_block_reserve(&self) -> Result<usize> {
+        if !self.config.reserve_withdrawal() {
+            return Ok(0);
+        }
+        let mut required = (self.completion_steps as usize)
+            .checked_add(self.completion_unrequested as usize)
+            .ok_or(Reject::Bounds)?;
+        for pool in self.pools.values() {
+            for carries in pool.completion_carries {
+                required = required
+                    .checked_add(carries.saturating_sub(1) as usize)
+                    .ok_or(Reject::Bounds)?;
+            }
+        }
+        required = required
+            .checked_add(
+                (self.completion_active as usize)
+                    .checked_mul((EPOCH + 3) as usize)
+                    .ok_or(Reject::Bounds)?,
+            )
+            .ok_or(Reject::Bounds)?;
+        for request in self.requests.values() {
+            required = required
+                .checked_add(self.completion_wait(request)?)
+                .and_then(|n| {
+                    n.checked_add(usize::from(
+                        request.pending.units != Units::ZERO
+                            && request.result.as_ref().is_none_or(|r| {
+                                r.metadata.maturity_seconds > u128::from(self.seconds)
+                            }),
+                    ))
+                })
+                .ok_or(Reject::Bounds)?;
+        }
+        Ok(required)
+    }
+    /// Read-only proposal resource preview; this creates no finalized block,
+    /// timestamp, result, authority update or serializable state.
+    pub fn check_completion_horizon_at(&self, height: u64, extra: usize) -> Result<()> {
+        if !self.config.reserve_withdrawal() {
+            return Ok(());
+        }
+        if height < self.height || height > self.height.checked_add(1).ok_or(Reject::Bounds)? {
+            return Err(Reject::Context);
+        }
+        let mut preview = self.clone();
+        preview.height = height;
+        preview.check_completion_horizon(extra)
+    }
+    /// Read-only resource preview at a supplied prospective consensus time.
+    /// This cannot authorize a proof prepared before current maturity readiness.
+    pub fn check_completion_horizon_at_time(
+        &self,
+        height: u64,
+        seconds: u64,
+        nanos: u32,
+        extra: usize,
+    ) -> Result<()> {
+        if !self.config.reserve_withdrawal() {
+            return Ok(());
+        }
+        if height < self.height
+            || height > self.height.checked_add(1).ok_or(Reject::Bounds)?
+            || nanos >= 1_000_000_000
+            || (seconds, nanos) < (self.seconds, self.nanos)
+        {
+            return Err(Reject::Context);
+        }
+        let mut preview = self.clone();
+        preview.height = height;
+        preview.seconds = seconds;
+        preview.nanos = nanos;
+        preview.check_completion_horizon(extra)
+    }
+    /// Extra already-retained block obligations can share this same allowance.
+    pub fn check_completion_horizon(&self, extra: usize) -> Result<()> {
+        if !self.config.reserve_withdrawal() {
+            return Ok(());
+        }
+        let terminal = self
+            .config
+            .initial_height
+            .checked_add(MAX_BLOCKS as u64 - 1)
+            .ok_or(Reject::Bounds)?;
+        let remaining = terminal.checked_sub(self.height).ok_or(Reject::Bounds)?;
+        let required = self
+            .completion_block_reserve()?
+            .checked_add(extra)
+            .ok_or(Reject::Bounds)?;
+        if u64::try_from(required).map_err(|_| Reject::Bounds)? > remaining {
+            return Err(Reject::Bounds);
+        }
+        Ok(())
+    }
+    pub(super) fn validate_completion_counters(&self) -> Result<()> {
+        let mut carries = 0u32;
+        for pool in self.pools.values() {
+            for count in pool.completion_carries {
+                if count as usize > MAX_CLAIMS {
+                    return Err(Reject::Bounds);
+                }
+                carries = carries.checked_add(count).ok_or(Reject::Bounds)?;
+            }
+        }
+        if self
+            .completion_steps
+            .checked_add(carries)
+            .ok_or(Reject::Bounds)?
+            > self.reserved_slots
+            || self
+                .completion_active
+                .checked_mul(4)
+                .ok_or(Reject::Bounds)?
+                > self.completion_steps
+            || self.completion_unrequested > self.completion_steps
+            || (!self.config.reserve_withdrawal()
+                && (self.completion_steps != 0
+                    || self.completion_active != 0
+                    || self.completion_unrequested != 0
+                    || carries != 0))
+        {
+            return Err(Reject::State);
+        }
+        Ok(())
+    }
+    pub(super) fn check_completion_statement(&self, statement: &Statement) -> Result<()> {
+        if !self.config.reserve_withdrawal() {
+            return Ok(());
+        }
+        let mut projected = self.clone();
+        if projected.in_progress.is_none() && statement.action != Action::AdoptCommission {
+            projected.height = projected.height.checked_add(1).ok_or(Reject::Bounds)?;
+        }
+        if matches!(
+            statement.action,
+            Action::RequestExit | Action::RequestTarget | Action::RequestReserve
+        ) {
+            let id = statement.nullifiers[0].bytes();
+            let (mode, mut pending) = if statement.action == Action::RequestTarget {
+                let selected = projected.select_target(
+                    &statement.inputs[0],
+                    statement.target_atoms.ok_or(Reject::Encoding)?,
+                    id,
+                    0,
+                )?;
+                let pending = selected.pending()?;
+                (RequestMode::Target(selected), pending)
+            } else {
+                let mode = if statement.action == Action::RequestReserve {
+                    RequestMode::Reserve {
+                        result: statement.inputs[0].exposures[0].history,
+                    }
+                } else {
+                    RequestMode::Fixed
+                };
+                (
+                    mode,
+                    statement.outputs.last().ok_or(Reject::Encoding)?.1.clone(),
+                )
+            };
+            if statement.action == Action::RequestTarget {
+                // The worst prospective target has a nonempty exit even when
+                // today's quote says NO_EXCESS. This placeholder is not encoded.
+                pending.units = statement.inputs[0].units;
+            }
+            // Inactive, never-emitted pools become effective within this same
+            // block. No timestamp/result is fabricated by this resource fold.
+            let immediate = !projected.current.iter().any(|p| p.pool == pending.pool)
+                && !projected
+                    .schedules
+                    .values()
+                    .any(|s| s.powers.iter().any(|p| p.pool == pending.pool));
+            projected.requests.insert(
+                id,
+                Request {
+                    mode,
+                    statement: [0; 32],
+                    pending,
+                    requested_height: projected.height,
+                    requested_seconds: projected.seconds,
+                    effective_height: immediate.then_some(projected.height),
+                    result: None,
+                    realized: false,
+                },
+            );
+        }
+        projected.apply_completion_transition(self, statement, true)?;
+        projected.check_completion_horizon(0)
+    }
+}

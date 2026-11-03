@@ -2,7 +2,7 @@ use super::*;
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
-const MAGIC: &[u8; 8] = b"CECSTK\x07\x00";
+const MAGIC: &[u8; 8] = b"CECSTK\x08\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims and R be all fixed/target/Reserve request records. A request
@@ -138,6 +138,13 @@ impl State {
             }
             b.extend(p.paid_native.to_le_bytes());
             b.extend(p.funded_rewards.to_le_bytes());
+            for count in p.completion_carries {
+                b.extend(
+                    u16::try_from(count)
+                        .map_err(|_| Reject::Bounds)?
+                        .to_le_bytes(),
+                );
+            }
             for u in [
                 p.commission.minted,
                 p.commission.reserve,
@@ -193,6 +200,9 @@ impl State {
             }
         }
         b.extend(self.reserved_slots.to_le_bytes());
+        b.extend(self.completion_steps.to_le_bytes());
+        b.extend(self.completion_active.to_le_bytes());
+        b.extend(self.completion_unrequested.to_le_bytes());
         count(&mut b, self.requests.len())?;
         for (id, r) in &self.requests {
             b.extend(id);
@@ -357,6 +367,9 @@ impl State {
             p.held = r.units()?;
             p.paid_native = r.u128()?;
             p.funded_rewards = r.u128()?;
+            for count in &mut p.completion_carries {
+                *count = u32::from(u16::from_le_bytes(r.take(2)?.try_into().unwrap()));
+            }
             p.commission.minted = r.units()?;
             p.commission.reserve = r.units()?;
             p.commission.claimed_units = r.units()?;
@@ -435,6 +448,9 @@ impl State {
             }
         }
         s.reserved_slots = r.u32()?;
+        s.completion_steps = r.u32()?;
+        s.completion_active = r.u32()?;
+        s.completion_unrequested = r.u32()?;
         let n = r.count(MAX_CLAIMS)?;
         for _ in 0..n {
             let id = r.id()?;
@@ -767,6 +783,7 @@ impl State {
                     held: Units::ZERO,
                     paid_native: 0,
                     funded_rewards: 0,
+                    completion_carries: actual.completion_carries,
                 },
             );
         }

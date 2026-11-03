@@ -69,13 +69,8 @@ impl State {
         if result.metadata()? != *input || result.realized_height.is_none() {
             return Err(Reject::Context);
         }
-        // Request, realization, Settle, Redeem and native spend must fit the
-        // existing finite horizon, even when all final blocks have zero rewards.
-        let request_height = self.height + u64::from(self.in_progress.is_none());
-        let terminal = self.config.initial_height + MAX_BLOCKS as u64 - 1;
-        if request_height.checked_add(4).ok_or(Reject::Bounds)? > terminal {
-            return Err(Reject::Bounds);
-        }
+        // Completion work is protected by the common post-transition horizon
+        // rank, including accepted carries and unrelated outstanding claims.
         let mut pending = input.clone();
         pending.class = Class::ReserveReserved;
         pending.reservation = request;
@@ -307,6 +302,7 @@ impl State {
         }
         if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             self.check_reserve_statement(s)?;
+            self.check_completion_statement(s)?;
             let mut commitments = self.commitments.clone();
             commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
             if !commitments.is_empty() {
@@ -433,6 +429,7 @@ impl State {
         let mut commitments = self.commitments.clone();
         commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
         cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
+        self.check_completion_statement(s)?;
         Ok(())
     }
     /// Opaque proof verification is mandatory before this transactional state update.
@@ -604,6 +601,9 @@ impl State {
                 .paid_native
                 .checked_add(u128::from(paid.get()))
                 .ok_or(Reject::Bounds)?;
+        }
+        if !matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
+            next.apply_completion_transition(self, s, false)?;
         }
         next.validate()?;
         let effects = ClaimEffects {

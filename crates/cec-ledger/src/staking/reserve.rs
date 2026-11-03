@@ -172,7 +172,8 @@ impl State {
                 } else {
                     self.height.checked_add(1).ok_or(Reject::Bounds)?
                 };
-                if p.commission.reserve != Units::ZERO
+                if !self.config.reserve_withdrawal()
+                    && p.commission.reserve != Units::ZERO
                     && execution_height.checked_add(6).ok_or(Reject::Bounds)?
                         > self.config.initial_height + MAX_BLOCKS as u64 - 1
                 {
@@ -279,6 +280,7 @@ impl State {
         ))
     }
     pub(super) fn apply_reserve_statement(&mut self, s: &Statement) -> Result<()> {
+        let before = self.clone();
         match s.action {
             Action::CaptureReserve => {
                 let selection = s.reserve_selection.ok_or(Reject::Encoding)?;
@@ -342,6 +344,7 @@ impl State {
             }
             _ => return Err(Reject::Authorization),
         }
+        self.apply_completion_transition(&before, s, false)?;
         Ok(())
     }
     pub(super) fn validate_reserve(&self, pool: Id) -> Result<()> {
@@ -369,7 +372,8 @@ impl State {
                 || r.statement == [0; 32]
                 || r.origin_height != self.config.initial_height
                 || r.applied_height < self.config.initial_height
-                || (r.amount != Units::ZERO
+                || (!self.config.reserve_withdrawal()
+                    && r.amount != Units::ZERO
                     && r.applied_height.checked_add(6).ok_or(Reject::Bounds)?
                         > self.config.initial_height + MAX_BLOCKS as u64 - 1)
                 || r.applied_height > self.height

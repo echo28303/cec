@@ -2,6 +2,7 @@
 //! The common ledger owns activation, issuance, fee debit and native note append.
 mod accountant;
 mod codec;
+mod horizon;
 mod registry;
 mod reserve;
 mod rewards;
@@ -122,6 +123,9 @@ pub struct State {
     spent: BTreeSet<Id>,
     consumed: BTreeSet<Id>,
     reserved_slots: u32,
+    completion_steps: u32,
+    completion_active: u32,
+    completion_unrequested: u32,
     requests: BTreeMap<Id, scheduler::Request>,
     height: u64,
     seconds: u64,
@@ -150,6 +154,7 @@ struct PoolAccount {
     held: Units,
     paid_native: u128,
     funded_rewards: u128,
+    completion_carries: [u32; 2],
 }
 impl PoolAccount {
     fn role_units(&self, role: Role) -> Units {
@@ -270,6 +275,7 @@ impl State {
                     held: Units::ZERO,
                     paid_native: 0,
                     funded_rewards: 0,
+                    completion_carries: [0; 2],
                 },
             );
         }
@@ -301,6 +307,9 @@ impl State {
                 } else {
                     0
                 },
+            completion_steps: 0,
+            completion_active: 0,
+            completion_unrequested: 0,
             requests: BTreeMap::new(),
             height: config.initial_height - 1,
             seconds: 0,
@@ -518,6 +527,10 @@ impl State {
     }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
+        self.validate_completion_counters()?;
+        if self.in_progress.is_none() {
+            self.check_completion_horizon(0)?;
+        }
         if self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()
             > MAX_CLAIMS
             || self.requests.len() > MAX_CLAIMS

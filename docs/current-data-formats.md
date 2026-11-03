@@ -220,7 +220,7 @@ Claim statements bind the outer native root as well as the full NAM context.
 Current canonical claim metadata is `DPCM` v3 (typed Reserve assets and optional target lineage),
 statements are `DPCS` v5 (explicit target64 and full captured-Reserve withdrawal), and private claim/evidence envelopes
 remain `DPCC`/`DPCE` v1. The source-bound proof profile changes with these fields.
-Canonical staking state v7 retains immutable target selection separately from the
+Canonical staking state v8 retains immutable target selection separately from the
 effective exit and explicitly distinguishes share conversion from fixed Reserve assets. Old formats refuse with no conversion, fallback or retained-run
 restart. Count/byte caps remain unchanged; see the [target contract](dpos-delegation-exit.md#finalized-request-withdraw-above-target-s06-p6--s06-t01).
 

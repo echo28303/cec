@@ -158,6 +158,12 @@ fn capture_realize(
         .unwrap()
         .diagnostics_for(core.own_pool)
         .unwrap();
+    let work_before = core
+        .ledger
+        .staking()
+        .unwrap()
+        .completion_block_reserve()
+        .unwrap();
     let capture = core.capture(core.own_pool, secret);
     let (capture_plan, _) = settle(core, store, capture);
     let result = core
@@ -187,6 +193,13 @@ fn capture_realize(
             .requested_reserve_metadata(&result.metadata().unwrap(), [89; 32])
             .is_err()
     );
+    let captured_work = core
+        .ledger
+        .staking()
+        .unwrap()
+        .completion_block_reserve()
+        .unwrap();
+    assert!(captured_work >= work_before + 6);
     let realization = core.realize(result.identity, secret);
     let (realize_plan, _) = settle(core, store, realization);
     let materialized = claim(store, &realize_plan, 0);
@@ -200,6 +213,14 @@ fn capture_realize(
         .diagnostics_for(core.own_pool)
         .unwrap();
     assert_eq!(after.held_reserve, after_capture.held_reserve);
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .completion_block_reserve()
+            .unwrap(),
+        captured_work - 1
+    );
     assert_eq!(
         after.commission_materialized_reserve,
         before
@@ -617,7 +638,21 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
             .closure_metadata(&exit.metadata)
             .is_err()
     );
+    let before_maturity_clock = core
+        .ledger
+        .staking()
+        .unwrap()
+        .completion_block_reserve()
+        .unwrap();
     core.apply_at(None, maturity, 0, vec![]);
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .completion_block_reserve()
+            .unwrap(),
+        before_maturity_clock - 1
+    );
     let settlement = continuation(&core, secret, exit.clone(), Action::Settle, None);
     let settle_plan = PlanData::from_witness(&settlement, core.ledger.root()).unwrap();
     store.dpos_reserve(&settle_plan).unwrap();
@@ -862,6 +897,93 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
         &mut store,
         &mut core,
     ));
+    // Both separately completed carries retain one prepaid Merge block. The
+    // existing genuine same-owner proof discharges exactly that final promise.
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .completion_block_reserve()
+            .unwrap(),
+        1
+    );
+    let primary_carry = claim(&mut store, &redeem_plan, 0);
+    let merge = crate::dpos_owner::continuation_witness(
+        core.ledger.staking().unwrap(),
+        secret,
+        vec![primary_carry, small_carry.clone()],
+        Action::Merge,
+        None,
+        core.ledger.descriptor().nam_context().identity(),
+        core.ledger.root(),
+    )
+    .unwrap();
+    let merged_atoms = merge.statement.payout_atoms;
+    let merged_carry = merge.statement.outputs[0].1.units;
+    assert_eq!(
+        merged_atoms * dpos::Q + merged_carry.get(),
+        expected_carry.get() + small_quote.get()
+    );
+    let merge_plan = PlanData::from_witness(&merge, core.ledger.root()).unwrap();
+    store.dpos_reserve(&merge_plan).unwrap();
+    let merged = core.prove(&merge);
+    store.dpos_retain_candidate(&merge_plan, &merged).unwrap();
+    let merge_time = now(&core) + 1;
+    core.apply_at(Some(&merged), merge_time, 0, vec![]);
+    let merge_tx = merged.identity().unwrap();
+    let merge_at = core.ledger.applied()[&merge_tx];
+    let verified_merge = cec_nam::proof::Verifier::new(
+        core.ledger.descriptor().nam_context().clone(),
+        core.ledger.descriptor().nam_artifacts(),
+    )
+    .unwrap()
+    .verify(&merged.encode().unwrap())
+    .unwrap();
+    let merge_payout = crate::dpos_owner::confirmed_payout_note(
+        &mut core,
+        secret,
+        genesis.context().network,
+        genesis.genesis_hash(),
+        &merge,
+        &verified_merge,
+        merge_at,
+    )
+    .unwrap();
+    store
+        .dpos_confirm_rows(
+            &merge_plan,
+            merge_tx,
+            merge_at,
+            merge_payout
+                .as_ref()
+                .map(|(note, association)| (note, association)),
+            None,
+        )
+        .unwrap();
+    public_positions(&mut store, &mut core);
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .completion_block_reserve()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .diagnostics_for(core.own_pool)
+            .unwrap()
+            .held_reserve,
+        merged_carry
+    );
+    drop(import(
+        &root,
+        "reserve-prepaid-merge-closed",
+        &mut store,
+        &mut core,
+    ));
     let later_seconds = now(&core) + 1;
     let evidence = observed(&core, &result, later_seconds);
     core.apply_at(None, later_seconds, 0, vec![evidence]);
@@ -899,9 +1021,10 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
         })
         .sum();
     let totals = genesis.descriptor().nam_genesis().partition().totals();
-    let stock = (totals.liquid + totals.locked + 1 + u128::from(change_atoms))
-        * u128::from(dpos::Q)
-        + pool_stock;
+    let stock =
+        (totals.liquid + totals.locked + 1 + u128::from(change_atoms) + u128::from(merged_atoms))
+            * u128::from(dpos::Q)
+            + pool_stock;
     assert_eq!(stock, core.ledger.issued() * u128::from(dpos::Q));
     core.conservation();
     core.replay_and_reopen();
@@ -916,6 +1039,8 @@ fn genuine_reserve_request_late_realization_payout_spend_and_subatom_closure() {
             "cumulative_captured_and_materialized_quanta":quote.get()+small_quote.get(),
             "subatom_mature_carry_quanta":small_carry.metadata.units.get(),"subatom_ordinary_outputs":0,
             "recipient_atoms":1,"owner_change_atoms":change_atoms,"fee_atoms":0,
+            "merged_payout_atoms":merged_atoms,"merged_carry_quanta":merged_carry.get(),
+            "final_completion_block_reserve":core.ledger.staking().unwrap().completion_block_reserve().unwrap(),
             "claim_proofs":core.proof_count,"spend_proofs":spent.genuine_proofs,
             "stage_child_exit":73,"writer_reopens":4,"replay":true,"independent_guarded_archives":true,
             "current_stock_quanta":stock.to_string(),"capture_plan":hex::encode(capture_plan.id),"subatom_capture_plan":hex::encode(small_capture.id),

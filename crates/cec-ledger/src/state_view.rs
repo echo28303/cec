@@ -1181,6 +1181,29 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             );
             holding.amount = 0;
         }
+        // Proposal previews must preserve the same finite continuation suffix
+        // as finalized execution, including empty and ordinary-only proposals.
+        // This read-only resource check creates no timestamp or exit result.
+        if !native_authenticated {
+            let inherited = if effects.staking.is_none() {
+                self.view.staking()
+            } else {
+                None
+            };
+            if let Some(staking) = effects.staking.as_ref().or(inherited.as_ref()) {
+                if let Some(time) = self.block_context.time {
+                    let seconds =
+                        u64::try_from(time.seconds).map_err(|_| LedgerError::Arithmetic)?;
+                    staking
+                        .check_completion_horizon_at_time(height, seconds, time.nanos, 0)
+                        .map_err(LedgerError::Staking)?;
+                } else {
+                    staking
+                        .check_completion_horizon_at(height, 0)
+                        .map_err(LedgerError::Staking)?;
+                }
+            }
+        }
         if let Some(staking) = &effects.staking {
             crate::ensure_capacity_with_reserve(
                 capacity_size,
