@@ -764,9 +764,12 @@ fn clients(ns: &Namespace, maintenance: bool) -> [mc::Client; 4] {
     })
 }
 fn current_directory(ns: &Namespace, time: u64) -> Result<Vec<u8>> {
+    current_directory_at(ns, time, [2, 3])
+}
+fn current_directory_at(ns: &Namespace, time: u64, slots: [usize; 2]) -> Result<Vec<u8>> {
     let peers = clients(ns, false);
     let mut directory = None;
-    for slot in [2, 3] {
+    for slot in slots {
         let response = peers[slot].discover()?;
         let mut r = l::Cursor::new(&response);
         l::need(wire(aw::Enrollment::parse(r.blob(16384)?))? == ns.enrollment)?;
@@ -2825,16 +2828,25 @@ fn peer_retention_slots(driver: &Driver, ns: &Namespace, run: &Path) -> Result<[
         &run.join("recovery/q/selected-q-r"),
         aw::MAX_PROOF_BYTES,
     )?))?;
-    let directory = current_directory(ns, time)?;
+    // This qualified continuation uses B/C. D is an unactivated standby and
+    // legitimately has no selection proof; it cannot attest this live pair.
+    // The signed selection below independently requires this exact B/C epoch.
+    let directory = current_directory_at(ns, time, [1, 2]).inspect_err(|error| {
+        eprintln!("S30_PEER_RETENTION stage=CURRENT_DIRECTORY class={error:?}");
+    })?;
     let retained = proof_with_directory(ns, &retained, &directory, time)?;
     let mut stage = EnrollmentStage {
         phase: "PEER_RETENTION",
         scope: 1,
         slot: 4,
     };
-    let current = discovered_at(ns, Some(0), time, &mut stage)?;
+    let current = discovered_at(ns, Some(0), time, &mut stage).inspect_err(|error| {
+        eprintln!("S30_PEER_RETENTION stage=CURRENT_SELECTION class={error:?}");
+    })?;
     l::need(current.directory == directory)?;
-    checked_peer_retention_slots(ns, &retained, &current, time)
+    checked_peer_retention_slots(ns, &retained, &current, time).inspect_err(|error| {
+        eprintln!("S30_PEER_RETENTION stage=ANCHOR_JOIN class={error:?}");
+    })
 }
 /// Preserve complete peer associations on the authenticated current pair.
 /// Before loss, both original actors supply these aliases; the exact NAM
