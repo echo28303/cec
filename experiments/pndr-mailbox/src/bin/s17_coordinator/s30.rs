@@ -893,14 +893,7 @@ pub(super) fn install_original_admission(driver: &mut Driver) -> Result<()> {
             .each_ref()
             .map(|s| s.enrollment.namespace),
     )?;
-    let recipient = scope(
-        &driver.recipient.pair,
-        driver
-            .recipient
-            .services
-            .each_ref()
-            .map(|s| *s.catalog.namespace()),
-    )?;
+
     let arrangement = wire(wire(aw::Arrangement::genesis(&sender.enrollment))?.identity())?;
     s13::install_admission_context(
         &mut driver.sender,
@@ -908,10 +901,33 @@ pub(super) fn install_original_admission(driver: &mut Driver) -> Result<()> {
         [0, 1].map(|slot| clients(sender, false)[slot].clone()),
         sender.enrollment.retention_until,
     )?;
-    driver.recipient.admission = Some((
-        wire(wire(aw::Arrangement::genesis(&recipient.enrollment))?.identity())?,
-        [0, 1].map(|slot| clients(recipient, false)[slot].clone()),
-    ));
+    let install_recipient = |recipient: &mut RecipientDelivery, required: bool| -> Result<()> {
+        let namespaces = recipient
+            .services
+            .each_ref()
+            .map(|service| *service.catalog.namespace());
+        if !required
+            && !boot
+                .namespaces
+                .iter()
+                .any(|ns| ns.enrollment.namespaces[..2] == namespaces)
+        {
+            return Ok(());
+        }
+        let ns = scope(&recipient.pair, namespaces)?;
+        recipient.admission = Some((
+            wire(wire(aw::Arrangement::genesis(&ns.enrollment))?.identity())?,
+            [0, 1].map(|slot| clients(ns, false)[slot].clone()),
+        ));
+        Ok(())
+    };
+    install_recipient(&mut driver.recipient, true)?;
+    if let Some(own) = driver.own_receive.as_mut() {
+        install_recipient(own, false)?;
+    }
+    for route in driver.routes.values_mut() {
+        install_recipient(&mut route.recipient, false)?;
+    }
     Ok(())
 }
 fn discovered(
@@ -3224,7 +3240,7 @@ fn recover_at(
         let slots = selected_slots(own, &proofs[1], time)?;
         let pair = selected_pair(own, &proofs[1], time)?;
         s26::directory(&state_work.join("own-recv"))?;
-        let delivery = RecipientDelivery::from_recovery(
+        let mut delivery = RecipientDelivery::from_recovery(
             pair,
             [
                 delivery_service(&own.services[slots[0]])?,
@@ -3234,6 +3250,10 @@ fn recover_at(
             clock.clone(),
             true,
         )?;
+        delivery.admission = Some((
+            anchor(own, &proofs[1], time)?.arrangement_identity(),
+            slots.map(|slot| clients(own, false)[slot].clone()),
+        ));
         driver.own_receive = Some(delivery);
     }
     driver.replacement = Some(Context {

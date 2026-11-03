@@ -7,7 +7,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct RecipientRoute {
-    recipient: RecipientDelivery,
+    pub(super) recipient: RecipientDelivery,
     uploads: BTreeMap<p::Id, [Upload; 2]>,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -172,13 +172,14 @@ pub(super) fn initialize_healthy_owner(driver: &mut Driver) -> Result<()> {
             l::read(&route.join("original-receive-key-cipher"), 65536)?.as_slice()
                 == key.as_slice(),
         )?;
-        let recipient = RecipientDelivery::from_recovery(
+        let mut recipient = RecipientDelivery::from_recovery(
             source.pair.clone(),
             [source.services[0].clone(), source.services[1].clone()],
             route.join("recv"),
             driver.sender.clock.clone(),
             true,
         )?;
+        recipient.admission = source.admission.clone();
         driver.routes.insert(
             locator,
             RecipientRoute {
@@ -202,7 +203,7 @@ pub(super) fn initialize_replacement(driver: &mut Driver) -> Result<()> {
     s26::directory(&owner.join("routes"))?;
     s26::directory(&route_root)?;
     s26::directory(&route_root.join("recv"))?;
-    let recipient = RecipientDelivery::from_recovery(
+    let mut recipient = RecipientDelivery::from_recovery(
         driver.recipient.pair.clone(),
         [
             driver.recipient.services[0].clone(),
@@ -212,6 +213,7 @@ pub(super) fn initialize_replacement(driver: &mut Driver) -> Result<()> {
         driver.sender.clock.clone(),
         true,
     )?;
+    recipient.admission = driver.recipient.admission.clone();
     driver.routes.insert(
         locator,
         RecipientRoute {

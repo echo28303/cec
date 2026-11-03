@@ -2228,7 +2228,7 @@ fn run_healthy_nam_owner(raw: &[u8]) -> Result<()> {
     let own = startup("HEALTHY_OWNER_RECEIVE_SCOPES", || {
         s30::original_nam_own_receive(&driver)
     })?;
-    let own_route = RecipientDelivery::from_recovery(
+    let mut own_route = RecipientDelivery::from_recovery(
         own.pair.clone(),
         [own.services[0].clone(), own.services[1].clone()],
         root.join("recv"),
@@ -2236,8 +2236,14 @@ fn run_healthy_nam_owner(raw: &[u8]) -> Result<()> {
         true,
     )?;
     driver.own_receive = Some(own);
-    let peer = std::mem::replace(&mut driver.recipient, own_route);
     s30::install_original_admission(&mut driver)?;
+    own_route.admission = driver
+        .own_receive
+        .as_ref()
+        .ok_or(Error::Denied)?
+        .admission
+        .clone();
+    let peer = std::mem::replace(&mut driver.recipient, own_route);
     s26::restore_current_startup_inventory(&mut driver)?;
     startup("HEALTHY_OWNER_ORIGINAL_WRITER", || {
         driver.restore_healthy_nam_original_writer()

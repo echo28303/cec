@@ -549,6 +549,11 @@ impl Run {
         // scheduling hook is invoked only if the maintained release path needs it.
         need(handoff.is_some(), "RECOVERY_PROSPECTIVE_PARENT_REQUIRED")?;
         let (deadline, ready) = handoff.ok_or("RECOVERY_PARENT")?;
+        if continuation {
+            // Existing services authenticate retained reads before the actor can
+            // queue this exact original. Early pre-proof cases have no baseline.
+            self.recovery_capture(stage, target, "before-continue", Some(deadline))?;
+        }
         let cut_seen = Arc::new(AtomicBool::new(false));
         let response: Option<NativeResponseHook> = if cut {
             let flag = cut_seen.clone();
@@ -640,11 +645,15 @@ impl Run {
             Some(deadline),
         )?;
         if continuation
-            && stage == "o"
-            && self
+            && (self
                 .root
-                .join("recovery-o-uncertain-retained.json")
+                .join(format!("recovery-{stage}-before-continue-retained.json"))
                 .exists()
+                || stage == "o"
+                    && self
+                        .root
+                        .join("recovery-o-uncertain-retained.json")
+                        .exists())
         {
             let report = self.recovery_record(&format!("{label}-actor.json"))?;
             need(
@@ -662,6 +671,7 @@ impl Run {
         parent: Option<Instant>,
     ) -> Check {
         let (sender, _, _, _, output_count) = self.recovery_request(stage)?;
+        let before_continue = suffix == "before-continue";
         let original = self.recovery_record(&format!("recovery-operation-{stage}.json"))?;
         let command: [u8; 16] = ck(
             ck(
@@ -676,22 +686,34 @@ impl Run {
         let operation = ck(
             owner.wallet.store.pndr_workflow_operation(&command),
             "RECOVERY_WORKFLOW",
-        )?
-        .ok_or("RECOVERY_WORKFLOW_MISSING")?;
+        )?;
+        if before_continue && operation.is_none() {
+            return Ok(());
+        }
+        let operation = operation.ok_or("RECOVERY_WORKFLOW_MISSING")?;
         let native = operation.native_command;
-        let row = ck(owner.wallet.store.pndr_outbox(&native), "RECOVERY_OUTBOX")?
-            .ok_or("RECOVERY_OUTBOX_MISSING")?;
+        let row = ck(owner.wallet.store.pndr_outbox(&native), "RECOVERY_OUTBOX")?;
+        if before_continue && row.is_none() {
+            return Ok(());
+        }
+        let row = row.ok_or("RECOVERY_OUTBOX_MISSING")?;
         let request = ck(
             owner.wallet.store.pndr_send_request(&native),
             "RECOVERY_SEND_REQUEST",
         )?
         .ok_or("RECOVERY_SEND_REQUEST_MISSING")?;
         let intent = ck(owner.wallet.store.intent_data(&native), "RECOVERY_INTENT")?;
-        let frames =
-            ck(owner.wallet.store.pndr_frames(&native), "RECOVERY_FRAMES")?.unwrap_or_default();
+        let frames = ck(owner.wallet.store.pndr_frames(&native), "RECOVERY_FRAMES")?;
+        if before_continue && frames.is_none() {
+            return Ok(());
+        }
+        let frames = frames.unwrap_or_default();
+        if before_continue && frames.len() != output_count {
+            return Ok(());
+        }
         need(
             row.outputs.len() == output_count && frames.len() == output_count,
-            "RECOVERY_ALL_REAL_OUTPUTS_PROTECTED",
+            "RECOVERY_ALL_REAL_OUTPUT_FRAMES_RETAINED",
         )?;
         need(
             ck(
@@ -700,11 +722,12 @@ impl Run {
             )?,
             "RECOVERY_DISPATCH_RETAINED",
         )?;
+        let initial_protection = ck(
+            owner.wallet.store.pndr_workflow_initial_protection(&native),
+            "RECOVERY_INITIAL_PROTECTION",
+        )?;
         need(
-            ck(
-                owner.wallet.store.pndr_workflow_initial_protection(&native),
-                "RECOVERY_INITIAL_PROTECTION",
-            )?,
+            before_continue || initial_protection,
             "RECOVERY_FULL_INITIAL_PROTECTION",
         )?;
         let candidate = ck(
@@ -720,10 +743,42 @@ impl Run {
         let financial = self.financial_observation(&mut owner, native)?;
         let data = json!({"stage":stage,"command":hex::encode(command),"native_command":hex::encode(native),"transaction":hex::encode(row.tx),
             "candidate_sha256":hex::encode(Sha256::digest(&row.bytes)),"proof_sha256":hex::encode(Sha256::digest(&candidate.proof)),
-            "proof_or_signing_dispatch_retained":true,"full_initial_protection":true,
+            "proof_or_signing_dispatch_retained":true,"full_initial_protection":initial_protection,
+            "send_request_sha256":hex::encode(Sha256::digest(ck(serde_json::to_vec(&request),"RECOVERY_REQUEST_CAPTURE")?)),
+            "intent_sha256":hex::encode(Sha256::digest(ck(serde_json::to_vec(&intent),"RECOVERY_INTENT_CAPTURE")?)),
+            "signed_outbox_sha256":hex::encode(Sha256::digest(ck(serde_json::to_vec(&row),"RECOVERY_OUTBOX_CAPTURE")?)),
+            "local_financial_state_sha256":hex::encode(ck(owner.wallet.store.pndr_send_local_state(&native),"RECOVERY_RESERVED_LOCAL_STATE")?),
             "inputs":intent.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"fee":request.fee.to_string(),"outputs":outputs,
             "frames_sha256":frames.iter().map(|f|hex::encode(Sha256::digest(&f.note))).collect::<Vec<_>>(),"financial":financial});
-        if stage == "o" && suffix != "uncertain" {
+        let baseline_name = format!("recovery-{stage}-before-continue-retained.json");
+        if self.root.join(&baseline_name).exists() {
+            let baseline = self.recovery_record(&baseline_name)?;
+            for key in [
+                "command",
+                "native_command",
+                "transaction",
+                "candidate_sha256",
+                "proof_sha256",
+                "inputs",
+                "outputs",
+                "frames_sha256",
+                "fee",
+                "send_request_sha256",
+                "intent_sha256",
+                "signed_outbox_sha256",
+            ] {
+                need(
+                    data[key] == baseline[key],
+                    "RECOVERY_IDENTICAL_CONTINUED_FINANCIAL_BYTES",
+                )?;
+            }
+            // Reuse the first retained observation; head/counters may advance
+            // through genuine protection/finality while these bytes stay exact.
+            if before_continue {
+                return Ok(());
+            }
+        }
+        if stage == "o" && !before_continue && suffix != "uncertain" {
             let old = self.recovery_record("recovery-o-uncertain-retained.json")?;
             for key in [
                 "command",
@@ -754,7 +809,7 @@ impl Run {
                 .join(format!("recovery-{stage}-{suffix}-retained.json")),
             &data,
         )?;
-        if stage == "o" {
+        if stage == "o" && !before_continue {
             use crate::wallet_store::pndr_recovery::{
                 Original, audit_pending_nam_archive, audit_settled_pending_nam_archive,
             };
