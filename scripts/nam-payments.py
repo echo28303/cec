@@ -1611,7 +1611,10 @@ class Journey:
         if bootstrap:
             mount(ROOT/'recovery', writable=True)
         else:
-            for name in ('c.sock', 'enrollment'):
+            # These are original-kit home and signed client-authority projections,
+            # not provider keys/databases. The maintained verifier still checks
+            # their original pair, namespace, funding and capacity bindings.
+            for name in ('c.sock', 'enrollment', 'original-recovery-kit', 'sa/config', 'sb/config'):
                 mount(ROOT/'recovery/q'/name, writable=name == 'c.sock')
         return args+list(map(str, argv))
 

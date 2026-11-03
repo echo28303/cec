@@ -349,18 +349,24 @@ class ControllerChecks(unittest.TestCase):
             main = Path(temporary)/'main'
             root = main/'.local/CEC-NAM/S09/run-01'
             root.mkdir(parents=True, mode=0o700)
-            for directory in ('saved-recovery', 'native/profile', 'restored', 'recovery/q', 'w/q', 'history'):
+            for directory in ('saved-recovery', 'native/profile', 'restored', 'recovery/q', 'recovery/q/sa',
+                              'recovery/q/sb', 'w/q', 'history', 'q/sa', 'q/ra'):
                 (root/directory).mkdir(parents=True, mode=0o700)
             for name in ('runtime.json', 'recovery-kit-check.json', 'clock',
                          'saved-recovery/bob-original-kit', 'saved-recovery/bob-original-card.json',
                          'native/manifest.json', 'native/engine-genesis.json',
                          'native/pndr-local-authorization.json', 'recovery/q/enrollment',
+                         'recovery/q/original-recovery-kit', 'recovery/q/sa/config', 'recovery/q/sb/config',
                          'pre-enrollment-worker-selection.json', 'pre-protection-client-acceptance.json',
                          'provider-plan'):
                 (root/name).write_bytes(b'original')
             secret = root/'w/q/donor'
             secret.write_bytes(b'private')
             (root/'history/oracle').write_bytes(b'private')
+            provider_private = [root/'recovery/q/sa/private-key', root/'recovery/q/sb/private-database',
+                                root/'q/sa/private-database', root/'q/ra/private-database']
+            for path in provider_private:
+                path.write_bytes(b'provider private state')
             worker = main/'.local/artifact-store/objects/sha256'/('a'*64)
             worker.parent.mkdir(parents=True)
             worker.write_bytes(b'public frozen worker')
@@ -377,17 +383,20 @@ class ControllerChecks(unittest.TestCase):
             script = ('import os,socket,struct,sys\n'
                       'pid,uid,gid=struct.unpack("3i",socket.socket(fileno=0).getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))\n'
                       'assert pid>0 and uid==os.getuid()\n'
-                      'assert open(sys.argv[1],"rb").read()==b"original"\n'
-                      'assert open(sys.argv[2],"rb").read()==b"original"\n'
-                      'for name in sys.argv[3:]:\n'
+                      'for name in sys.argv[1:6]: assert open(name,"rb").read()==b"original"\n'
+                      'try: fd=os.open(sys.argv[3],os.O_WRONLY)\n'
+                      'except OSError as error: assert error.errno in (13,30)\n'
+                      'else: os.close(fd); raise AssertionError("authority mount writable")\n'
+                      'for name in sys.argv[6:]:\n'
                       ' try: fd=os.open(name,os.O_RDONLY)\n'
                       ' except (PermissionError,FileNotFoundError): continue\n'
                       ' os.close(fd); raise AssertionError(name)\n')
             try:
                 with patch.object(controller, 'MAIN', main), patch.object(controller, 'ROOT', root):
                     argv = journey.recovery_restore_sandbox([sys.executable, '-c', script,
-                        root/'saved-recovery/bob-original-kit', root/'provider-plan', secret, root/'history/oracle',
-                        *oracles, *aliases])
+                        root/'saved-recovery/bob-original-kit', root/'provider-plan',
+                        root/'recovery/q/original-recovery-kit', root/'recovery/q/sa/config', root/'recovery/q/sb/config',
+                        secret, root/'history/oracle', *provider_private, *oracles, *aliases])
                     result = subprocess.run(argv, stdin=right, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 self.assertTrue(all(path.read_bytes() == b'private acceptance oracle' for path in oracles))
