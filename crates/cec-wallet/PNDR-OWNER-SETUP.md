@@ -67,6 +67,13 @@ Replacement enrollment and finite funded capacity must exist before the first ki
 
 When replacement is enrolled, restore authenticates every selected scope against the original enrollment and signed directory, checks the complete migrated associations and two copies, replays genuine native history, and obtains an actual owner FENCE before attaching the selected authority. The ordinary runtime pins the same original bootstrap through `ServiceSettings.replacement_bootstrap`; fresh selected catalog evidence still owns protection and release. A directory, migration result, or kit checksum alone grants no writer authority.
 
+For a retained NAM payment, the verified original bootstrap can bind the approved
+sender policy to its current selected arrangement. This binding requires the
+exact original sender locator and references, unchanged recipient association,
+and the same command, candidate and local state. Fresh signed selected references,
+coverage and release evidence remain required. The mapping grants no recipient
+migration or DPoS authority.
+
 Original-only replacement restore currently requires the saved original directory roster to remain fresh. It has no retained directory floor with which to adopt a renewed roster, so expiry refuses recovery even if storage retention is still funded. The [ordinary owner's directory renewal](PNDR-OWNER-API.md) uses an already retained floor and current reader; that path does not establish original-only recovery across roster renewal. Supporting that capability requires an explicit renewal/floor policy and representative original-only recovery evidence.
 
 `KitTrust` fixes the original 160-byte network/config/profile/genesis/vault identity, receive/change contact roots, finite required-until and transport choice. `ProtectedEnrollment::recovery_card()` exposes that public trust value for independent retention; it contains no software recovery credential. The caller must save the card separately from the secret kit and verify its origin. Supply it as the expected `KitCheckRequest.trust` on self-check/restore. `SoftwareRecoveryKitV1::read_identity` extracts unauthenticated DATA from a supplied kit; trusting that value alone cannot detect substitution of another complete kit. The saved kit is original bootstrap, not a per-payment list; later deposits do not require re-export after each payment.

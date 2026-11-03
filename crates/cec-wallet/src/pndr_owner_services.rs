@@ -97,6 +97,33 @@ fn nam_selected_route_enrollment<'a>(
     Ok(selected)
 }
 
+fn nam_original_history_config(
+    source: &crate::pndr_owner_restore::NamHistorySourceV1,
+    original: &Original,
+    cache: &Path,
+) -> Result<crate::runtime_history::HistoryConfig> {
+    let source = crate::pndr_owner_restore::NamHistorySourceV1::decode(
+        &serde_json::to_vec(source).map_err(|_| WalletError::Artifact)?,
+        &original.0,
+    )?;
+    if cache != Path::new(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT).join("history-cache") {
+        return Err(WalletError::Network);
+    }
+    Ok(crate::runtime_history::HistoryConfig {
+        address: source.history.source.address,
+        private_network: None,
+        cache: cache.to_path_buf(),
+        request_timeout: Duration::from_secs(30),
+    })
+}
+
+fn nam_history_tip_covers(observed: u64, requested: u64) -> Result<()> {
+    if observed < requested {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+
 /// An immutable executable role. The descriptor is held through execution.
 #[derive(Clone)]
 pub(crate) struct WorkerPin {
@@ -4795,6 +4822,31 @@ impl PndrOwnerServices {
         }
         self.config.history_helper.open()?;
         if height > view.height() {
+            if let Some(source) = self.nam_restored_source()? {
+                // Restore retained only its then-current public corpus. The
+                // ordinary restored owner obtains later DATA from that same
+                // original-kit source before the unchanged native verifier
+                // can replay it. Neither source tip nor download is authority.
+                let config = nam_original_history_config(
+                    &source,
+                    &self.original()?,
+                    &self.config.history_blocks,
+                )?;
+                let observed = crate::runtime_history::download_p10_snapshot(
+                    &config,
+                    view.height(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    deadline,
+                )
+                .map_err(|failure| {
+                    eprintln!(
+                        "PNDR_OWNER_HISTORY stage=ORIGINAL_NAM_SUFFIX class={:?}",
+                        failure.error
+                    );
+                    WalletError::History
+                })?;
+                nam_history_tip_covers(observed, height)?;
+            }
             while view.height() < height {
                 let from = view.height();
                 let end = from
@@ -6344,6 +6396,41 @@ mod nam_original_sender_binding_tests {
             "history_helper_path":"/immutable/native-observer", "history_helper_sha256_hex":hex::encode([35;32]),
             "binding":{"capacity_id_hex":hex::encode(Capacity::S28LocalV1.identity()),"owners":owners,"workers":workers,"restored_owner_root":RESTORED_OWNER_ROOT},
         })).unwrap()
+    }
+
+    #[test]
+    fn restored_nam_history_uses_original_source_exact_cache_and_requested_height() {
+        let mut original = Original([8; 160]);
+        original.0[..32].fill(7);
+        let mut saved = source(&original.0);
+        let cache =
+            Path::new(cec_core::pndr_nam_binding::RESTORED_OWNER_ROOT).join("history-cache");
+        let config = nam_original_history_config(&saved, &original, &cache).unwrap();
+        assert_eq!(config.address, saved.history.source.address);
+        assert_eq!(config.cache, cache);
+        assert!(config.private_network.is_none());
+        for path in [
+            Path::new(cec_core::pndr_nam_binding::RUN_ROOT).join("history"),
+            cache.join("../history-cache"),
+            PathBuf::from("/tmp/foreign-history-cache"),
+        ] {
+            assert!(nam_original_history_config(&saved, &original, &path).is_err());
+        }
+        let mut foreign = Original(original.0);
+        foreign.0[32] ^= 1;
+        assert!(nam_original_history_config(&saved, &foreign, &cache).is_err());
+        saved.history.source.address = "192.0.2.1:1234".parse().unwrap();
+        assert!(nam_original_history_config(&saved, &original, &cache).is_err());
+        saved.history.source.address = "127.0.0.1:0".parse().unwrap();
+        assert!(nam_original_history_config(&saved, &original, &cache).is_err());
+        saved.history.source.address = config.address;
+        saved.history.profile = "dpos-i5-local-v1".into();
+        assert!(nam_original_history_config(&saved, &original, &cache).is_err());
+        // The fetched tip is coverage DATA. It cannot lower the receipt's
+        // requested bound or select a later public state on the caller's behalf.
+        assert!(nam_history_tip_covers(8, 8).is_ok());
+        assert!(nam_history_tip_covers(9, 8).is_ok());
+        assert!(nam_history_tip_covers(6, 8).is_err());
     }
 
     #[test]

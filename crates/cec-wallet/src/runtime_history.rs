@@ -464,9 +464,10 @@ pub(crate) fn download_snapshot(
     download_snapshot_with_pairs(config, after, cancel, deadline, CachePairs::Strict)
 }
 
-/// P10's restored cache may contain a still-unselected terminal certificate
-/// from an earlier snapshot. Retain that exact evidence as DATA when the fresh
-/// block is identical; the caller must replay it from its actual selected head.
+/// P10 and current NAM restored caches may contain a still-unselected terminal
+/// certificate from an earlier snapshot. Retain that exact evidence as DATA
+/// when the fresh block is identical; the caller must replay it from its actual
+/// selected head. Original-source and owner bindings belong to the caller.
 pub(crate) fn download_p10_snapshot(
     config: &HistoryConfig,
     after: u64,
