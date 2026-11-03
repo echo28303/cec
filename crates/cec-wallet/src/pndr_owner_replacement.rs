@@ -247,6 +247,7 @@ struct Bootstrap<'a> {
     scopes: Vec<Scope<'a>>,
     nam: bool,
     original_recipient_locator: Option<Id>,
+    original_sender_locator: Option<Id>,
 }
 fn bootstrap(raw: &[u8]) -> Result<Bootstrap<'_>> {
     if raw.len() > MAX_BOOTSTRAP {
@@ -265,15 +266,15 @@ fn bootstrap(raw: &[u8]) -> Result<Bootstrap<'_>> {
     }
     // Exact original home-service credentials, authenticated by the kit.
     r.blob(16_384)?;
-    let original_recipient_locator = if nam {
+    let (original_recipient_locator, original_sender_locator) = if nam {
         let receive: [u8; 32] = r.array()?;
         let change: [u8; 32] = r.array()?;
         if receive == [0; 32] || change == [0; 32] || receive == change {
             return Err(WalletError::Network);
         }
-        Some(receive)
+        (Some(receive), Some(change))
     } else {
-        None
+        (None, None)
     };
     if r.take(1)? != [names.len() as u8] {
         return Err(WalletError::Artifact);
@@ -374,6 +375,7 @@ fn bootstrap(raw: &[u8]) -> Result<Bootstrap<'_>> {
         scopes,
         nam,
         original_recipient_locator,
+        original_sender_locator,
     })
 }
 
@@ -444,6 +446,8 @@ pub(crate) struct SelectedArrangement {
     pub original_enrollment: Vec<u8>,
     /// NAM's default outgoing key digest, fixed by the original kit bootstrap.
     pub original_recipient_locator: Option<Id>,
+    /// Original sender change-key digest; never supplied by a later request.
+    pub original_sender_locator: Option<Id>,
     pub proof: Vec<u8>,
 }
 
@@ -578,6 +582,7 @@ fn decode_selection_floor(
                 enrollment,
                 original_enrollment,
                 original_recipient_locator: b.original_recipient_locator,
+                original_sender_locator: b.original_sender_locator,
                 proof: primary_proof,
             },
             objects,

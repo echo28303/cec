@@ -727,6 +727,7 @@ mod tests {
             enrollment: vec![],
             original_enrollment: vec![],
             original_recipient_locator: None,
+            original_sender_locator: None,
             proof: raw.to_vec(),
         };
         let planned = target(&info, &selected)?;

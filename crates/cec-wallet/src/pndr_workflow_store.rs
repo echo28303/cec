@@ -1471,7 +1471,7 @@ impl WalletStore {
             )));
         for (scope, directory, arrangement, policy) in expected_contacts {
             let enrolled = evidence
-                .contact_references(scope)
+                .authorized_contact_references(scope)
                 .map_err(|_| WalletError::RecoveryGuarded)?;
             if enrolled.directory != directory
                 || enrolled.arrangement != arrangement

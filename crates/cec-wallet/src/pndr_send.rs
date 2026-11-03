@@ -1479,7 +1479,7 @@ impl WalletV2 {
             let enrolled = release_stage!(
                 "CONTACT_REFERENCES",
                 protection
-                    .contact_references(scope)
+                    .authorized_contact_references(scope)
                     .map_err(|_| WalletError::RecoveryGuarded)
             );
             if enrolled.directory != directory

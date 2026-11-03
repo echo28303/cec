@@ -18,7 +18,7 @@ use crate::{
         IntentState,
         pndr_import::ImportDisposition,
         pndr_recovery::{self, CheckedSenderArchive, Original, PinnedArchiveWorker},
-        pndr_send_store::ExposureObservation,
+        pndr_send_store::{ExposureObservation, SendRequestData},
         pndr_workflow_store::WorkflowOperation,
     },
     wallet_v2::WalletV2,
@@ -152,6 +152,105 @@ pub(crate) struct ProtectedCommand {
     command: Id,
     archive: CheckedSenderArchive,
     source: protection::SocketProtectionSource,
+    original_sender: Option<NamOriginalSenderBinding>,
+}
+
+/// Original policy provenance for one immutable NAM operation. Only this
+/// module's verified restored-service path constructs it; raw selected catalog
+/// references and current writer/ESCAPE authority remain unchanged.
+#[derive(Clone)]
+pub(crate) struct NamOriginalSenderBinding {
+    original: protection::EnrolledContactReferences,
+    selected: protection::EnrolledContactReferences,
+    pair: cec_core::pndr_publication::Pair,
+    command: Id,
+    candidate: Id,
+    local_state: Id,
+}
+impl NamOriginalSenderBinding {
+    fn new(
+        source: &crate::pndr_owner_restore::NamHistorySourceV1,
+        original: &Original,
+        selection: &crate::pndr_owner_replacement::SelectedArrangement,
+        request: &SendRequestData,
+        sender_key: &[u8],
+        obligation: &Obligation,
+    ) -> Result<Self> {
+        // The caller obtained this exact source from nam_restored_source(),
+        // which also checks actual owner paths, native permit and worker pins.
+        // Recheck its complete context, never a profile flag alone.
+        crate::pndr_owner_restore::NamHistorySourceV1::decode(
+            &serde_json::to_vec(source).map_err(|_| WalletError::Artifact)?,
+            &original.0,
+        )?;
+        let proof = cec_core::pndr_arrangement::AnchorProof::parse(&selection.proof)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let anchor = &selection.anchor;
+        let (base_pair, base_recipient, base_sender) = guarded(protection::enrollment_context(
+            &selection.original_enrollment,
+        ))?;
+        let (pair, recipient, selected_sender) =
+            guarded(protection::enrollment_context(&selection.enrollment))?;
+        let genesis_pair = cec_core::pndr_arrangement::Arrangement::genesis(&proof.enrollment)
+            .and_then(|arrangement| arrangement.pair(&proof.enrollment))
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let locator: Id = Sha256::digest(sender_key).into();
+        if anchor.arrangement_generation() == 0
+            || pair.capacity != Capacity::S28LocalV1
+            || base_pair.capacity != Capacity::S28LocalV1
+            || pair.original != original.0
+            || base_pair.original != original.0
+            || anchor.original() != &original.0
+            || &pair != anchor.pair()
+            || genesis_pair != base_pair
+            || proof
+                .enrollment
+                .identity()
+                .map_err(|_| WalletError::RecoveryGuarded)?
+                != anchor.enrollment_identity()
+            || base_recipient != recipient
+            || selection.original_sender_locator != Some(locator)
+            || request.sender_recovery_locator != locator
+            || locator == [0; 32]
+            || request.sender_directory != base_sender.directory
+            || request.sender_arrangement != base_sender.arrangement
+            || request.sender_receiving_policy != base_sender.policy
+            || request.command != obligation.command
+            || obligation.command == [0; 32]
+            || obligation.candidate == [0; 32]
+            || obligation.local_state == [0; 32]
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(Self {
+            original: base_sender,
+            selected: selected_sender,
+            pair,
+            command: obligation.command,
+            candidate: obligation.candidate,
+            local_state: obligation.local_state,
+        })
+    }
+
+    pub(crate) fn authorize<'a>(
+        &'a self,
+        pair: &cec_core::pndr_publication::Pair,
+        obligation: &Obligation,
+        raw_selected: &protection::EnrolledContactReferences,
+    ) -> protection::Result<&'a protection::EnrolledContactReferences> {
+        // Registered coverage already commits the obligation identity, whose
+        // local_state includes the exact immutable request. No new wire or
+        // weaker coverage identity is introduced by this local policy join.
+        if pair != &self.pair
+            || *raw_selected != self.selected
+            || obligation.command != self.command
+            || obligation.candidate != self.candidate
+            || obligation.local_state != self.local_state
+        {
+            return Err(protection::Error::Changed);
+        }
+        Ok(&self.original)
+    }
 }
 
 /// Actor-captured binding, never a serialized caller assertion or a writer.
@@ -489,10 +588,13 @@ impl ProtectionJob {
         };
         // Upload ACK alone is never evidence. Every job, including the final
         // release refresh, independently challenges the original providers.
-        let checked = guarded(protected.source.refresh().inspect_err(|_error| {
+        let mut checked = guarded(protected.source.refresh().inspect_err(|_error| {
             #[cfg(test)]
             eprintln!("PNDR_PROTECTION_FAILURE stage=SOURCE_REFRESH class={_error:?}");
         }))?;
+        if let Some(binding) = &protected.original_sender {
+            guarded(checked.attach_original_nam_sender(binding.clone()))?;
+        }
         Ok(ProtectionResult {
             snapshot,
             protected,
@@ -4208,7 +4310,8 @@ impl PndrOwnerServices {
             Some(selected) => Zeroizing::new(selected.enrollment.clone()),
             None => self.original_enrollment()?,
         };
-        let nam_selection = if self.nam_restored_source()?.is_some() {
+        let nam_source = self.nam_restored_source()?;
+        let nam_selection = if nam_source.is_some() {
             Some(selection.as_ref().ok_or(WalletError::RecoveryGuarded)?)
         } else {
             None
@@ -4462,6 +4565,23 @@ impl PndrOwnerServices {
                 .collect::<Result<Vec<_>>>()?,
             nodes,
         };
+        let original_sender = match (&nam_source, nam_selection) {
+            (Some(source), Some(selected)) => Some(
+                NamOriginalSenderBinding::new(
+                    source,
+                    &self.original()?,
+                    selected,
+                    &request,
+                    &sender_key,
+                    &obligation,
+                )
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!("PNDR_PROTECTION_PREPARE_FAILED stage=ORIGINAL_SENDER_BINDING class={_error:?}");
+                })?,
+            ),
+            _ => None,
+        };
         guarded(
             obligation
                 .identity_for_capacity(pair.capacity)
@@ -4530,6 +4650,7 @@ impl PndrOwnerServices {
                 command,
                 archive,
                 source,
+                original_sender,
             },
         })
     }
@@ -5981,6 +6102,363 @@ fn i5_fenced_writer_epoch(previous: u64, next_session: Id, writer: &[u8]) -> Res
     }
     Ok((generation, next_session))
 }
+#[cfg(test)]
+mod nam_original_sender_binding_tests {
+    use super::*;
+    use crate::pndr_owner_replacement::SelectedArrangement;
+    use cec_core::{
+        pndr_arrangement as a, pndr_directory as d,
+        pndr_publication::{Domain, NativeBinding, Pair},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+    fn enrollment(sender: &Pair, recipient: &Pair) -> Vec<u8> {
+        let mut raw = b"PNDRS17EN\x01".to_vec();
+        for pair in [sender, recipient] {
+            let bytes = pair.encode().unwrap();
+            raw.extend((bytes.len() as u32).to_be_bytes());
+            raw.extend(bytes);
+        }
+        for domain in 0..2 {
+            for (scope, pair) in [(0, recipient), (1, sender)] {
+                for field in [
+                    pair.original[..32].try_into().unwrap(),
+                    pair.domains[domain].service,
+                    pair.domains[domain].key,
+                    [domain as u8 + 21; 32],
+                    [scope + 41; 32],
+                    [scope + 51; 32],
+                    [scope + 61; 32],
+                    [scope + 71; 32],
+                    [scope + 81; 32],
+                ] {
+                    raw.extend(field);
+                }
+                raw.extend(1024u64.to_be_bytes());
+            }
+        }
+        raw
+    }
+
+    // A genuine signed S28 directory and complete five-record A/B -> B/C
+    // transition. No test constructor can fabricate the opaque NativeAnchor.
+    fn selected() -> SelectedArrangement {
+        let domains: [Domain; 4] = std::array::from_fn(|i| {
+            let public = key(i as u8 + 2).verifying_key().to_bytes();
+            Domain {
+                service: d::service_id(&public),
+                key: public,
+                enrollment: [i as u8 + 20; 32],
+            }
+        });
+        let roster = d::Roster {
+            network: [7; 32],
+            directory_key: key(1).verifying_key().to_bytes(),
+            generation: 1,
+            not_before: 100,
+            expires_at: 1000,
+            services: std::array::from_fn(|i| d::Descriptor {
+                slot: i as u8,
+                service: domains[i].service,
+                public_key: domains[i].key,
+                protocol: d::MAILBOX_PROTOCOL,
+                suite: d::ED25519_SHA256_SUITE,
+                operator: "component".into(),
+                failure_domain: format!("domain-{i}"),
+                endpoint: format!("bootstrap-{i}"),
+                limits: d::Limits {
+                    objects: 256,
+                    bytes: 16_777_216,
+                    object_bytes: 65_536,
+                    catalog_records: 4096,
+                    control_records: 4096,
+                    migration_records: 4096,
+                    completion_objects: 256,
+                    completion_bytes: 16_777_216,
+                    retention_seconds: 3600,
+                },
+            }),
+        };
+        let mut directory = roster.encode_for_capacity(Capacity::S28LocalV1).unwrap();
+        directory.extend(
+            key(1)
+                .sign(&d::signature_message(&directory).unwrap())
+                .to_bytes(),
+        );
+        let mut original = [8; 160];
+        original[..32].copy_from_slice(&roster.network);
+        let e = a::Enrollment {
+            capacity: Capacity::S28LocalV1,
+            original,
+            network: roster.network,
+            directory_key: roster.directory_key,
+            domains,
+            namespaces: std::array::from_fn(|i| [i as u8 + 30; 32]),
+            initial_slots: [0, 1],
+            retention_until: 900,
+            initial_native: NativeBinding {
+                parent: [40; 32],
+                head: [41; 32],
+                private_manifest: [42; 32],
+                public_record: [43; 32],
+                command: [44; 32],
+                command_kind: 1,
+                archive_digest: [45; 32],
+                archive_length: 100,
+            },
+            initial_writer_generation: 1,
+            initial_session: [46; 32],
+        };
+        let mut trust = d::DirectoryTrust::new(e.network, e.directory_key).unwrap();
+        let original_anchor =
+            a::NativeAnchor::genesis(e.clone(), trust.verify(&directory, 150).unwrap(), 150)
+                .unwrap();
+        let old = a::Arrangement::genesis(&e).unwrap();
+        let intent = a::MigrationIntent {
+            enrollment: e.identity().unwrap(),
+            request: [60; 32],
+            new: old.successor(&e, [1, 2]).unwrap(),
+            old,
+            survivor: 1,
+            target: 2,
+            retention_until: 800,
+        };
+        let inventory = a::Inventory {
+            source: 1,
+            items: vec![original_anchor.freeze_anchor().inventory_entry().unwrap()],
+        };
+        let translation = a::Translation { entries: vec![] };
+        let mut records: [Vec<u8>; 5] = std::array::from_fn(|_| Vec::new());
+        for i in 0..5 {
+            let fields = a::RecordFields {
+                kind: i as u8 + 1,
+                actor: if i == 1 || i == 3 { 1 } else { 2 },
+                enrollment: e.identity().unwrap(),
+                intent: intent.identity().unwrap(),
+                old: intent.old.identity().unwrap(),
+                new: intent.new.identity().unwrap(),
+                inventory: if i == 0 {
+                    [0; 32]
+                } else {
+                    inventory.commitment_for_capacity(e.capacity).unwrap()
+                },
+                mappings: if i < 2 {
+                    [0; 32]
+                } else {
+                    translation.identity().unwrap()
+                },
+                reservation: if i == 0 {
+                    [0; 32]
+                } else {
+                    Sha256::digest(&records[0]).into()
+                },
+                freeze: if i < 2 {
+                    [0; 32]
+                } else {
+                    Sha256::digest(&records[1]).into()
+                },
+                ready: if i < 3 {
+                    [0; 32]
+                } else {
+                    Sha256::digest(&records[2]).into()
+                },
+                selection: if i < 4 {
+                    [0; 32]
+                } else {
+                    Sha256::digest(&records[3]).into()
+                },
+                retention_until: 800,
+                counts: inventory.counts_for_capacity(e.capacity).unwrap(),
+            };
+            records[i] = fields.body_for_capacity(e.capacity).unwrap();
+            let signature = key(fields.actor + 2).sign(&a::signature_message(&records[i]));
+            records[i].extend(signature.to_bytes());
+        }
+        let proof = a::AnchorProof {
+            enrollment: e.clone(),
+            directory,
+            epochs: vec![
+                a::EpochProof {
+                    history: vec![],
+                    transition: Some(a::TransitionProof {
+                        intent,
+                        inventory,
+                        translation,
+                        records,
+                    }),
+                },
+                a::EpochProof {
+                    history: vec![],
+                    transition: None,
+                },
+            ],
+        };
+        let anchor = proof
+            .verify(
+                &e,
+                &mut d::DirectoryTrust::new(e.network, e.directory_key).unwrap(),
+                150,
+            )
+            .unwrap();
+        assert_eq!(anchor.arrangement_generation(), 1);
+        let original_pair = a::Arrangement::genesis(&e).unwrap().pair(&e).unwrap();
+        let mut recipient = original_pair.clone();
+        recipient.original[128..].fill(9);
+        SelectedArrangement {
+            enrollment: enrollment(anchor.pair(), &recipient),
+            original_enrollment: enrollment(&original_pair, &recipient),
+            original_recipient_locator: Some([70; 32]),
+            original_sender_locator: Some(Sha256::digest(b"sender-key").into()),
+            proof: proof.encode().unwrap(),
+            anchor,
+        }
+    }
+
+    fn source(original: &[u8; 160]) -> crate::pndr_owner_restore::NamHistorySourceV1 {
+        use cec_core::pndr_nam_binding::{RESTORED_OWNER_ROOT, ROLES, RUN_ROOT, abi};
+        let workers = ROLES.into_iter().enumerate().map(|(i, role)| (role.to_owned(), serde_json::json!({
+            "path":format!("/immutable/{role}"), "sha256_hex":hex::encode([i as u8 + 10; 32]), "abi":abi(role)
+        }))).collect::<serde_json::Map<_, _>>();
+        let owners = [("alice", "p"), ("bob", "q"), ("carol", "r")].into_iter().enumerate().map(|(i, (owner, role))| serde_json::json!({
+            "owner":owner,"owner_key_hex":hex::encode([i as u8 + 20; 32]),"owner_root":format!("{RUN_ROOT}/w/{role}"),"endpoint_root":format!("{RUN_ROOT}/{role}")
+        })).collect::<Vec<_>>();
+        let permit = serde_json::json!({
+            "schema_version":"cec-nam-local-network-authorization-v1", "nodes":[{}, {}, {}, {}],
+            "network_id_hex":hex::encode(&original[..32]), "config_hash_hex":hex::encode(&original[32..64]),
+            "proof_profile_id_hex":hex::encode(&original[64..96]), "genesis_hash_hex":hex::encode(&original[96..128]),
+            "engine_genesis_sha256_hex":hex::encode([6;32]), "genesis_artifact_hex":hex::encode([7;32]),
+            "resource_policy_id_hex":hex::encode([8;32]), "descriptor_id_hex":hex::encode([9;32]),
+        });
+        serde_json::from_value(serde_json::json!({
+            "schema":"cec-pndr-original-nam-history-source-v1",
+            "history":{
+                "schema":"cec-pndr-original-current-history-source-v2", "profile":"nam-local-v1",
+                "source":{"schema":"cec-pndr-original-history-source-v1","address":"127.0.0.1:1234","engine_genesis_sha256_hex":hex::encode([6;32])},
+                "genesis_artifact_hex":hex::encode([7;32]), "proof_hex":hex::encode(&original[64..96]),
+                "policy_hex":hex::encode([8;32]), "descriptor_hex":hex::encode([9;32]),
+                "local_authorization_b64":cec_api::encode(&cec_core::cj::encode(&permit).unwrap()),
+            },
+            "history_helper_path":"/immutable/native-observer", "history_helper_sha256_hex":hex::encode([35;32]),
+            "binding":{"capacity_id_hex":hex::encode(Capacity::S28LocalV1.identity()),"owners":owners,"workers":workers,"restored_owner_root":RESTORED_OWNER_ROOT},
+        })).unwrap()
+    }
+
+    #[test]
+    fn signed_nam_original_sender_policy_binding_keeps_selected_authority_and_refuses_substitution()
+    {
+        let mut selected = selected();
+        let original = Original(*selected.anchor.original());
+        let mut source = source(&original.0);
+        let (_, _, original_refs) =
+            protection::enrollment_context(&selected.original_enrollment).unwrap();
+        let (pair, _, raw_selected) = protection::enrollment_context(&selected.enrollment).unwrap();
+        assert!(original_refs != raw_selected);
+        let mut request = SendRequestData {
+            command: [1; 32],
+            local_command: [2; 16],
+            legs: vec![],
+            supply: None,
+            sender_policy: vec![],
+            change_context: vec![],
+            sender_key: vec![],
+            sender_recovery_key: vec![],
+            changes: vec![],
+            memo: vec![],
+            fee: 1,
+            checked_at: 150,
+            sender_until: 800,
+            sender_directory: original_refs.directory,
+            sender_arrangement: original_refs.arrangement,
+            sender_receiving_policy: original_refs.policy,
+            sender_recovery_locator: Sha256::digest(b"sender-key").into(),
+            completion_reserve: 32768,
+        };
+        let obligation = Obligation {
+            command: request.command,
+            candidate: [2; 32],
+            local_state: [3; 32],
+            outputs: vec![],
+            nodes: vec![],
+        };
+        let make = |source: &_, selected: &_, request: &_, key: &[u8]| {
+            NamOriginalSenderBinding::new(source, &original, selected, request, key, &obligation)
+        };
+        let binding = make(&source, &selected, &request, b"sender-key").unwrap();
+        assert!(
+            binding
+                .authorize(&pair, &obligation, &raw_selected)
+                .unwrap()
+                == &original_refs
+        );
+        assert!(
+            binding
+                .authorize(&pair, &obligation, &original_refs)
+                .is_err()
+        );
+        // Every refresh/attachment checks the exact selected pair and operation.
+        let mut changed_pair = pair.clone();
+        changed_pair.domains.swap(0, 1);
+        assert!(
+            binding
+                .authorize(&changed_pair, &obligation, &raw_selected)
+                .is_err()
+        );
+        for field in [0, 1, 2] {
+            let mut changed = obligation.clone();
+            match field {
+                0 => changed.command[0] ^= 1,
+                1 => changed.candidate[0] ^= 1,
+                _ => changed.local_state[0] ^= 1,
+            }
+            assert!(binding.authorize(&pair, &changed, &raw_selected).is_err());
+        }
+        for field in [0, 1, 2] {
+            let saved = request.clone();
+            match field {
+                0 => request.sender_directory[0] ^= 1,
+                1 => request.sender_arrangement[0] ^= 1,
+                _ => request.sender_receiving_policy[0] ^= 1,
+            }
+            assert!(make(&source, &selected, &request, b"sender-key").is_err());
+            request = saved;
+        }
+        assert!(make(&source, &selected, &request, b"wrong-key").is_err());
+        selected.original_sender_locator = None;
+        assert!(make(&source, &selected, &request, b"sender-key").is_err());
+        selected.original_sender_locator = Some([99; 32]);
+        assert!(make(&source, &selected, &request, b"sender-key").is_err());
+        selected.original_sender_locator = Some(request.sender_recovery_locator);
+        request.sender_recovery_locator[0] ^= 1;
+        assert!(make(&source, &selected, &request, b"sender-key").is_err());
+        request.sender_recovery_locator[0] ^= 1;
+        let original_enrollment = selected.original_enrollment.clone();
+        selected.original_enrollment = selected.enrollment.clone();
+        assert!(make(&source, &selected, &request, b"sender-key").is_err());
+        selected.original_enrollment = original_enrollment;
+        let raw_enrollment = selected.enrollment.clone();
+        let mut reader = pndr_recovery::Decoder::new(&raw_enrollment);
+        reader.take(10).unwrap();
+        reader.blob(4096).unwrap();
+        let recipient = Pair::parse_any(reader.blob(4096).unwrap()).unwrap();
+        let mut wrong_pair = pair.clone();
+        wrong_pair.domains.swap(0, 1);
+        selected.enrollment = enrollment(&wrong_pair, &recipient);
+        assert!(make(&source, &selected, &request, b"sender-key").is_err());
+        for offset in [0, 32, 64, 96, 128] {
+            let mut foreign = pair.clone();
+            foreign.original[offset] ^= 1;
+            selected.enrollment = enrollment(&foreign, &recipient);
+            assert!(make(&source, &selected, &request, b"sender-key").is_err());
+        }
+        selected.enrollment = raw_enrollment;
+        source.history.profile = "dpos-i5-local-v1".into();
+        assert!(make(&source, &selected, &request, b"sender-key").is_err());
+    }
+}
+
 #[cfg(test)]
 mod i5_same_pair_restore_tests {
     use super::*;

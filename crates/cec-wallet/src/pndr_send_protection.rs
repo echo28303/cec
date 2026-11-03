@@ -252,6 +252,7 @@ pub struct CheckedProtection {
     until: u64,
     pair: Pair,
     contact_references: BTreeMap<Scope, EnrolledContactReferences>,
+    original_nam_sender: Option<crate::pndr_owner_services::NamOriginalSenderBinding>,
 }
 impl CheckedProtection {
     pub(crate) fn verify(
@@ -339,10 +340,41 @@ impl CheckedProtection {
             until: required_until,
             pair,
             contact_references: references,
+            original_nam_sender: None,
         })
     }
     pub(crate) fn contact_references(&self, scope: Scope) -> Result<&EnrolledContactReferences> {
         self.contact_references.get(&scope).ok_or(Error::Incomplete)
+    }
+    pub(crate) fn attach_original_nam_sender(
+        &mut self,
+        binding: crate::pndr_owner_services::NamOriginalSenderBinding,
+    ) -> Result<()> {
+        if self.original_nam_sender.is_some() {
+            return Err(Error::Changed);
+        }
+        binding.authorize(
+            &self.pair,
+            &self.obligation,
+            self.contact_references(Scope::Sender)?,
+        )?;
+        self.original_nam_sender = Some(binding);
+        Ok(())
+    }
+    /// Actual selected references remain available above. The original sender
+    /// policy is accepted only with the separately authenticated NAM mapping;
+    /// recipient scopes always use their exact selected references.
+    pub(crate) fn authorized_contact_references(
+        &self,
+        scope: Scope,
+    ) -> Result<&EnrolledContactReferences> {
+        let selected = self.contact_references(scope)?;
+        match (&self.original_nam_sender, scope) {
+            (Some(binding), Scope::Sender) => {
+                binding.authorize(&self.pair, &self.obligation, selected)
+            }
+            _ => Ok(selected),
+        }
     }
     pub fn escape_intent(
         &self,
@@ -997,6 +1029,7 @@ impl ProtectionSource for SocketProtectionSource {
             until: first.until,
             pair: first.pair.clone(),
             contact_references: references,
+            original_nam_sender: None,
         })
     }
 }
