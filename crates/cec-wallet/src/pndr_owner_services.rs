@@ -6253,22 +6253,22 @@ mod nam_original_sender_binding_tests {
                 reservation: if i == 0 {
                     [0; 32]
                 } else {
-                    Sha256::digest(&records[0]).into()
+                    a::digest(&records[0])
                 },
                 freeze: if i < 2 {
                     [0; 32]
                 } else {
-                    Sha256::digest(&records[1]).into()
+                    a::digest(&records[1])
                 },
                 ready: if i < 3 {
                     [0; 32]
                 } else {
-                    Sha256::digest(&records[2]).into()
+                    a::digest(&records[2])
                 },
                 selection: if i < 4 {
                     [0; 32]
                 } else {
-                    Sha256::digest(&records[3]).into()
+                    a::digest(&records[3])
                 },
                 retention_until: 800,
                 counts: inventory.counts_for_capacity(e.capacity).unwrap(),
