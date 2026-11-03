@@ -218,6 +218,32 @@ def coordinator_available(record):
     return retained_handle_live(record)
 
 
+def coordinator_transport_ready(process, endpoint, timeout=5):
+    """Probe only framed transport; the ordinary actor authenticates service state.
+
+    S18 explicitly denies op25 before dispatch. Its empty DENIED response is a
+    cheap liveness check with no provider reads or financial operation.
+    """
+    need(process.poll() is None, 'OWNED_COORDINATOR_TERMINAL')
+    endpoint = Path(endpoint)
+    if not endpoint.is_socket():
+        return False
+    expected = b'PNDR-NATIVE-COORD-RESULT-v1\n'+b'\x06'+(0).to_bytes(8, 'big')
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(timeout)
+        probe.connect(str(endpoint))
+        probe.sendall(b'PNDR-NATIVE-COORD-v1\n'+b'\x19'+(0).to_bytes(8, 'big'))
+        probe.shutdown(socket.SHUT_WR)
+        response = bytearray()
+        while len(response) < len(expected):
+            part = probe.recv(len(expected)-len(response))
+            need(part, 'COORDINATOR_READINESS_RESPONSE_TRUNCATED')
+            response.extend(part)
+        need(response == expected and probe.recv(1) == b'', 'COORDINATOR_READINESS_RESPONSE_INVALID')
+    need(process.poll() is None, 'OWNED_COORDINATOR_TERMINAL')
+    return True
+
+
 def stopped_owned_handles(run):
     need(not any(retained_handle_live(row) for row in run.processes()),
          'RETAINED_NATIVE_HANDLE_STILL_LIVE')
@@ -1629,7 +1655,7 @@ class Journey:
             self.alice_coordinator, _ = self.capture.spawn('recovery-alice-coordinator',
                 [self.coordinator['path'], '--local-current', alice_plan],
                 {**os.environ, 'RAYON_NUM_THREADS': '4'})
-        self.until(lambda: listening(ROOT/'p/c.sock'), bool,
+        self.until(lambda: coordinator_transport_ready(self.alice_coordinator, ROOT/'p/c.sock'), bool,
                    'RECOVERY_HEALTHY_ALICE_COORDINATOR_READY', seconds=1800)
         self.recovery_arrangement_absent = absent
         return folder
@@ -1645,13 +1671,6 @@ class Journey:
         def blob(path):
             raw = str(path).encode()
             return len(raw).to_bytes(4, 'big')+raw
-        def listening(path):
-            if not path.is_socket():
-                return False
-            with socket.socket(socket.AF_UNIX) as probe:
-                probe.settimeout(.25)
-                probe.connect(str(path))
-            return True
         if not (ROOT/'recovery/inputs-ready.json').exists():
             phase(self.capture, self.roles, 'recovery-inputs',
                   argv_wrapper=lambda argv: self.recovery_restore_sandbox(argv, bootstrap=True))
@@ -1672,8 +1691,8 @@ class Journey:
         def coordinators_ready():
             need(self.alice_coordinator.poll() is None and self.bob_coordinator.poll() is None,
                  'RECOVERY_OWNED_COORDINATOR_TERMINAL')
-            return all(listening(path) for path in
-                       (ROOT/'p/c.sock', ROOT/'recovery/q/c.sock'))
+            return (coordinator_transport_ready(self.alice_coordinator, ROOT/'p/c.sock')
+                    and coordinator_transport_ready(self.bob_coordinator, ROOT/'recovery/q/c.sock'))
         self.until(coordinators_ready, bool, 'RECOVERY_ORIGINAL_ROOTED_COORDINATORS_READY', seconds=1800)
         # No old wallet process is relaunched. The mount boundary additionally
         # denies controller/provider process-root aliases despite host permissions.

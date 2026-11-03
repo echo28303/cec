@@ -58,6 +58,39 @@ class ControllerChecks(unittest.TestCase):
             self.assertFalse(controller.read(folder/'wait.json')['completed_without_native_ready'])
             capture.stop()
 
+    def test_coordinator_readiness_frames_denied_probe_without_empty_connections(self):
+        script = (
+            'import os,socket,sys,time\n'
+            'listener=socket.socket(socket.AF_UNIX); listener.bind(sys.argv[1]); listener.listen(4)\n'
+            'expected=b"PNDR-NATIVE-COORD-v1\\n"+bytes([25])+bytes(8)\n'
+            'for ordinal in range(3):\n'
+            ' conn,_=listener.accept(); conn.settimeout(2); request=b""\n'
+            ' while len(request)<len(expected):\n'
+            '  part=conn.recv(len(expected)-len(request))\n'
+            '  if not part: raise SystemExit(7)\n'
+            '  request+=part\n'
+            ' assert request==expected and conn.recv(1)==b""\n'
+            ' response=b"PNDR-NATIVE-COORD-RESULT-v1\\n"+bytes([6])+(0 if ordinal<2 else 1).to_bytes(8,"big")\n'
+            ' conn.sendall(response[:9]); conn.sendall(response[9:]); conn.close()\n'
+            'time.sleep(30)\n')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            endpoint = root/'c.sock'
+            capture = controller.Capture(root/'captures')
+            process, _ = capture.spawn('inert-coordinator', [sys.executable, '-c', script, str(endpoint)])
+            try:
+                deadline = time.monotonic()+5
+                while not endpoint.is_socket() and time.monotonic()<deadline:
+                    self.assertIsNone(process.poll())
+                    time.sleep(.01)
+                self.assertTrue(controller.coordinator_transport_ready(process, endpoint))
+                self.assertTrue(controller.coordinator_transport_ready(process, endpoint))
+                self.assertIsNone(process.poll())
+                with self.assertRaisesRegex(RuntimeError, 'COORDINATOR_READINESS_RESPONSE_INVALID'):
+                    controller.coordinator_transport_ready(process, endpoint)
+            finally:
+                capture.stop()
+
     def test_real_bwrap_ready_channel_binds_controller_and_exact_launcher_hop(self):
         script = (
             'import os,socket,struct,sys\n'
