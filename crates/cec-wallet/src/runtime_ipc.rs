@@ -42,10 +42,12 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::Estimate { .. }
                     | crate::pndr_api::Command::EstimateSupply { .. }
                     | crate::pndr_api::Command::EstimateContribution { .. }
+                    | crate::pndr_api::Command::Query { .. }
+                    | crate::pndr_api::Command::FeeEvidence { .. }
             }
         );
-    // Status, discovery and quotes perform current authenticated provider and
-    // policy checks without authorizing a financial command.
+    // Observations perform current authenticated provider and policy checks
+    // without authorizing a financial command, including original-ID reads.
     // Framing, admission queues and every mutating command keep their bounds.
     if extended {
         // One existing worker-queue wave can precede this connection: each
@@ -1681,7 +1683,7 @@ mod tests {
         }
     }
     #[test]
-    fn only_status_discovery_and_quotes_have_extended_reply_waits() {
+    fn only_observational_commands_have_extended_reply_waits() {
         assert_eq!(
             command_reply_waits(&TypedRuntimeCommand::Status),
             (Duration::from_secs(30), Duration::from_secs(62))
@@ -1710,6 +1712,12 @@ mod tests {
             };
             for operation in [
                 Command::Discover { limit: 1 },
+                Command::Query {
+                    command_id: "01".repeat(16),
+                },
+                Command::FeeEvidence {
+                    command_id: "01".repeat(16),
+                },
                 Command::Quote {
                     legs: vec![payment.clone()],
                     memo: String::new(),
@@ -1750,6 +1758,10 @@ mod tests {
                 },
                 Command::Confirm {
                     command_id: "01".repeat(16),
+                    quote: quote.clone(),
+                },
+                Command::Reserve {
+                    command_id: "01".repeat(16),
                     quote,
                 },
                 Command::Supply {
@@ -1785,6 +1797,120 @@ mod tests {
         assert_eq!(NORMAL_CAPACITY, 256);
         assert_eq!(CONTROL_CAPACITY, 8);
         assert_eq!(EMERGENCY_CAPACITY, 8);
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn delayed_original_queries_and_fee_evidence_keep_exact_binding_and_unknown_semantics() {
+        use crate::pndr_api::{self as api, Command, Response};
+        let original = "01".repeat(16);
+        let foreign = "02".repeat(16);
+        for evidence in [false, true] {
+            let directory = TestDirectory::new();
+            let (channels, normal, _control, _emergency) = channels();
+            let _server = UnixServer::bind(&directory.socket(), channels).unwrap();
+            let operation = if evidence {
+                Command::FeeEvidence {
+                    command_id: original.clone(),
+                }
+            } else {
+                Command::Query {
+                    command_id: original.clone(),
+                }
+            };
+            let payload = if evidence {
+                Response::FeeEvidence {
+                    command_id: original.clone(),
+                    evidence: api::FeeReleaseEvidence {
+                        transaction_id_hex: "11".repeat(32),
+                        // Transport DTO DATA only; this test grants no Reserve
+                        // certificate, monetary or release authority.
+                        reserve_b64: Some(cec_api::encode(b"transport-only DATA")),
+                        group_b64: None,
+                    },
+                }
+            } else {
+                Response::Operation {
+                    operation: api::ActivityItem {
+                        activity_id: format!("outgoing:{original}"),
+                        direction: api::ActivityDirection::Outgoing,
+                        command_id: Some(original.clone()),
+                        sender_identity: api::SenderIdentity::Unverified,
+                        transaction_id_hex: Some("11".repeat(32)),
+                        legs: vec![api::PaymentLeg {
+                            root_hex: "22".repeat(32),
+                            asset_hex: "00".repeat(32),
+                            amount: 10,
+                        }],
+                        supply: None,
+                        contribution: None,
+                        reserve_only: true,
+                        fee: Some(1),
+                        request_id: None,
+                        financial: api::FinancialState::OutcomeUncertain,
+                        delivery: api::DeliveryState::Protected,
+                        protection: api::ProtectionState::Protected,
+                        initial_protection: api::InitialProtection::Established,
+                        display: api::DisplayState::CheckingPayment,
+                        freshness: api::Freshness::Current,
+                        verified_height: 1,
+                    },
+                }
+            };
+            assert!(payload.valid_for(&operation));
+            let mut wrong = payload.clone();
+            match &mut wrong {
+                Response::Operation { operation } => {
+                    operation.activity_id = format!("outgoing:{foreign}");
+                    operation.command_id = Some(foreign.clone());
+                }
+                Response::FeeEvidence { command_id, .. } => *command_id = foreign.clone(),
+                _ => unreachable!(),
+            }
+            assert!(wrong.valid());
+            let actor = thread::scope(|scope| {
+                let expected_operation = operation.clone();
+                let expected_id = original.clone();
+                let actor = scope.spawn(move || {
+                    for (index, payload) in [Some(payload), Some(wrong), None].into_iter().enumerate() {
+                        let message = normal.recv_timeout(Duration::from_secs(3)).unwrap();
+                        assert!(matches!(&message.command, TypedRuntimeCommand::ContactPayment { operation: selected } if selected == &expected_operation));
+                        if index == 0 {
+                            // Exceeds both former 800ms server and 1800ms client
+                            // waits on the actual framed Unix IPC path.
+                            thread::sleep(Duration::from_millis(2200));
+                        }
+                        if let Some(payload) = payload {
+                            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                            response.command_id = Some(expected_id.clone());
+                            response.contact_payment = Some(payload);
+                            assert!(message.reply.try_send(response).is_ok());
+                        }
+                        // Dropping the final reply preserves Unknown for this
+                        // same original ID; it never creates another command.
+                    }
+                });
+                let command = || TypedRuntimeCommand::ContactPayment {
+                    operation: operation.clone(),
+                };
+                let response = call(&directory.socket(), command()).unwrap();
+                assert!(matches!(response.status, ResponseStatus::Observed));
+                assert_eq!(response.command_id.as_deref(), Some(original.as_str()));
+                assert!(response.contact_payment.unwrap().valid_for(&operation));
+                for _ in 0..2 {
+                    let response = call(&directory.socket(), command()).unwrap();
+                    assert!(matches!(response.status, ResponseStatus::Unknown));
+                    assert!(matches!(
+                        response.error_code,
+                        Some(ResponseCode::QueryCommand)
+                    ));
+                    assert_eq!(response.command_id.as_deref(), Some(original.as_str()));
+                    assert!(response.contact_payment.is_none());
+                }
+                actor.join()
+            });
+            actor.unwrap();
+        }
     }
     fn raw_call(path: &Path, bytes: &[u8]) -> RuntimeResponse {
         let mut stream = UnixStream::connect(path).expect("fixture connect");

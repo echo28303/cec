@@ -299,7 +299,8 @@ retains its observed height, and grants no spending authority. This mechanism
 does not cache incoming Available results or spending commands. Publication and
 write-time fences can still delay the first response.
 
-Status and read-only Discover allow up to 30 seconds for the actor's reply.
+Status, read-only Discover/Quote/Estimate and original-ID Query/FeeEvidence allow
+up to 30 seconds for the actor's reply.
 Their client response window is 62 seconds, including one existing queued
 service turn. These reads perform fresh authenticated provider checks; the
 longer reply allowance does not change framing, queues, financial-command
