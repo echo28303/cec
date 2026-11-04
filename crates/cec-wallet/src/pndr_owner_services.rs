@@ -1569,6 +1569,171 @@ fn original_operator_self_route(
 }
 
 impl PndrOwnerServices {
+    pub(crate) fn fee_estimate(
+        &self,
+        view: &mut VerifiedIncremental,
+        legs: &[crate::pndr_api::PaymentLeg],
+        max_age_seconds: u64,
+        allow_local: bool,
+        parent: Option<Instant>,
+    ) -> Result<crate::fee_estimator::FeeEstimate> {
+        crate::fee_estimator::estimate_current(
+            view,
+            &self.genesis,
+            legs,
+            max_age_seconds,
+            allow_local,
+            parent,
+        )
+    }
+    pub(crate) fn fee_supply_estimate(
+        &self,
+        view: &mut VerifiedIncremental,
+        request: &crate::pndr_api::SupplyRequest,
+        max_age_seconds: u64,
+        allow_local: bool,
+        parent: Option<Instant>,
+    ) -> Result<crate::fee_estimator::FeeEstimate> {
+        let amounts = request.estimate_amounts().ok_or(WalletError::Request)?;
+        let nonce = if matches!(request, crate::pndr_api::SupplyRequest::Register { .. }) {
+            0
+        } else {
+            let registry = view.nam_registry().map_err(|_| WalletError::History)?;
+            let asset: Id = hex::decode(request.asset_hex())
+                .map_err(|_| WalletError::Request)?
+                .try_into()
+                .map_err(|_| WalletError::Request)?;
+            registry
+                .tokens()
+                .get(&asset)
+                .ok_or(WalletError::Request)?
+                .next_nonce()
+                .map_err(|_| WalletError::Arithmetic)?
+        };
+        let kind = request.kind(nonce)?;
+        let usage = cec_ledger::fee_market::conservative_operation_resources(
+            view.network_descriptor(),
+            &kind,
+            request.fee(),
+        )
+        .map_err(|_| WalletError::Limit)?;
+        crate::fee_estimator::estimate_current_for_usage(
+            view,
+            &self.genesis,
+            usage,
+            amounts,
+            max_age_seconds,
+            allow_local,
+            parent,
+        )
+    }
+    pub(crate) fn fee_contribution_estimate(
+        &self,
+        view: &mut VerifiedIncremental,
+        request: &crate::pndr_api::ContributionRequest,
+        max_age_seconds: u64,
+        allow_local: bool,
+        parent: Option<Instant>,
+    ) -> Result<crate::fee_estimator::FeeEstimate> {
+        if !request.valid() {
+            return Err(WalletError::Request);
+        }
+        let target = request.target()?;
+        let reserve = request.reserve()?;
+        view.validate_fee_target(
+            &target.encode().map_err(|_| WalletError::Request)?,
+            &reserve,
+        )
+        .map_err(|_| WalletError::History)?;
+        let usage = cec_ledger::fee_market::conservative_contribution_resources(
+            view.network_descriptor(),
+            &target,
+            &reserve,
+            request.fee,
+        )
+        .map_err(|_| WalletError::Limit)?;
+        let mut estimate = crate::fee_estimator::estimate_current_for_usage(
+            view,
+            &self.genesis,
+            usage,
+            Vec::new(),
+            max_age_seconds,
+            allow_local,
+            parent,
+        )?;
+        if let crate::fee_estimator::Advice::Recent { suggested_fee, .. } = &mut estimate.advice {
+            let group_offer: u64 = suggested_fee.parse().map_err(|_| WalletError::Artifact)?;
+            // The observed rate prices the entire group. Only the additional
+            // offer is advice to this contributor; the target's immutable fee
+            // is already included. Zero means no additional offer is advised.
+            *suggested_fee = if group_offer > target.body.fee {
+                (group_offer - target.body.fee).to_string()
+            } else {
+                "0".into()
+            };
+        }
+        Ok(estimate)
+    }
+    /// A fee-funded claim's openings, approvals and exact candidate must all be
+    /// in the currently provider-protected private/public snapshot before escape.
+    pub(crate) fn dpos_fee_release_preflight(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        plan: Id,
+    ) -> Result<()> {
+        wallet.store.check_native_writable()?;
+        wallet.store.audit_dpos_owner()?;
+        let row = wallet.store.dpos_plan(&plan)?;
+        if row.fee == 0 {
+            return Err(WalletError::Request);
+        }
+        let retained = wallet
+            .store
+            .dpos_candidate(&plan)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let bytes = cec_api::decode(&retained.bytes, cec_nam::operation::MAX_CANDIDATE)
+            .map_err(|_| WalletError::Artifact)?;
+        let candidate =
+            cec_nam::operation::Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
+        row.check_candidate(&candidate)?;
+        if view
+            .applied(&retained.id)
+            .map_err(|_| WalletError::History)?
+            .is_some()
+        {
+            return Err(WalletError::TerminalOperation);
+        }
+        let head = wallet.store.joint_head()?;
+        if !head.requires_publication_archive() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = head.selection_hash().map_err(|_| WalletError::History)?;
+        let private_manifest = head
+            .private_manifest_hash()
+            .map_err(|_| WalletError::History)?;
+        let public_record = head
+            .public_record_hash()
+            .map_err(|_| WalletError::History)?;
+        let (authority, statement) = self.checked_retained_publication(selected)?;
+        let binding = retained_publication_binding(
+            &statement,
+            authority.generation(),
+            authority.session(),
+            authority.successor_anchor(),
+        )?;
+        if binding.head != selected
+            || binding.private_manifest != private_manifest
+            || binding.public_record != public_record
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        wallet.store.check_joint_selection(selected)?;
+        if selected != view.selection_hash() {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(())
+    }
     /// The P9 permit admits one bounded original-owner capture lifecycle. Check
     /// its completion against real current archive/grant usage before release;
     /// no recipient output or ordinary send request is created for this check.
@@ -1759,12 +1924,17 @@ impl PndrOwnerServices {
         let descriptor = self.genesis.ledger().descriptor();
         let value: serde_json::Value =
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Network)?;
+        let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
         let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
         let recovery = p10 || p11;
-        if !p7 && !p9 && !recovery && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1"
+        if !s10
+            && !p7
+            && !p9
+            && !recovery
+            && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1"
         {
             return Ok(false);
         }
@@ -1779,7 +1949,9 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if p11 {
+        let binding = if s10 {
+            cec_core::pndr_nam_s10_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if p11 {
             cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
         } else if p10 {
             cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1791,7 +1963,18 @@ impl PndrOwnerServices {
             cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
         }
         .map_err(|_| WalletError::Network)?;
-        let run_root = if p11 {
+        let s10_root = binding
+            .owners
+            .first()
+            .and_then(|o| o.endpoint_root.parent())
+            .and_then(Path::to_str)
+            .ok_or(WalletError::Network)?;
+        let run_root = if s10 {
+            if !cec_core::pndr_nam_s10_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if p11 {
             cec_core::pndr_p11_binding::RUN_ROOT
         } else if p10 {
             cec_core::pndr_p10_binding::RUN_ROOT
@@ -2920,10 +3103,7 @@ impl PndrOwnerServices {
         let parsed = cec_nam::operation::Candidate::decode(&outbox.bytes)
             .map_err(|_| WalletError::Crypto)?;
         let root = parsed.body.root.bytes();
-        let control = matches!(
-            parsed.body.kind,
-            cec_nam::operation::Kind::Register { .. } | cec_nam::operation::Kind::Rotate { .. }
-        );
+        let control = !parsed.body.needs_proof();
         if !control
             && !view
                 .accepted_root(&root)
@@ -6448,6 +6628,8 @@ mod nam_original_sender_binding_tests {
             local_command: [2; 16],
             legs: vec![],
             supply: None,
+            contribution: None,
+            reserve_only: false,
             sender_policy: vec![],
             change_context: vec![],
             sender_key: vec![],

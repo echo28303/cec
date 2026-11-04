@@ -613,6 +613,8 @@ impl PagedStateDescriptor {
 }
 #[derive(Clone)]
 pub struct PreparedPagedCheckpoint {
+    resource_usage: cec_nam::fees::ResourceUsage,
+    fee_rates: Vec<[u128; 2]>,
     context: Context,
     previous_hash: Id,
     input_hash: Id,
@@ -625,6 +627,12 @@ pub struct PreparedPagedCheckpoint {
     commitments: Arc<Vec<Id>>,
 }
 impl PreparedPagedCheckpoint {
+    pub fn resource_usage(&self) -> cec_nam::fees::ResourceUsage {
+        self.resource_usage
+    }
+    pub fn fee_rates(&self) -> &[[u128; 2]] {
+        &self.fee_rates
+    }
     pub fn staking(&self) -> Option<&crate::staking::State> {
         self.staking.as_ref()
     }
@@ -1838,6 +1846,8 @@ impl PagedLedger {
         }
         next.check_shape()?;
         Ok(PreparedPagedCheckpoint {
+            resource_usage: evaluation.resource_usage,
+            fee_rates: evaluation.fee_rates,
             context: self.context(),
             previous_hash: self.state_hash(),
             input_hash: evaluation.input_hash,

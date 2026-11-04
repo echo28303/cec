@@ -295,10 +295,15 @@ fn genuine_finalized_target_withdrawal_and_only_payout_spend() {
         assert!(
             dpos::Artifacts::shared()
                 .unwrap()
-                .verify(&dpos::Evidence {
-                    statement: changed.clone(),
-                    proof: candidate.proof.clone(),
-                })
+                .verify_bound(
+                    &dpos::Evidence {
+                        statement: changed.clone(),
+                        proof: cec_nam::proof::decode_claim_proofs(&candidate.proof)
+                            .unwrap()
+                            .0,
+                    },
+                    candidate.body.intent().unwrap()
+                )
                 .is_err()
         );
         bad.body.kind = cec_nam::operation::Kind::DposClaim {

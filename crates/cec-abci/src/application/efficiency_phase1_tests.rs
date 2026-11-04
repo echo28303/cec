@@ -322,7 +322,7 @@ fn efficiency_phase1_durable_finalize_precedes_cache() {
         assert_eq!(response.app_hash.as_ref(), staged.state_hash.as_slice());
         assert_eq!(
             *app.selected_commit.lock().unwrap(),
-            Some((1, staged.input_hash))
+            Some((1, staged.input_hash,false))
         );
         let before = metrics();
         let sequence = writer.status().unwrap().durable_sequence;

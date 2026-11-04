@@ -1,6 +1,7 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
 //! No network, database, clock, local reservations, worker cache or peer fetch.
 pub mod descriptor;
+pub mod fee_market;
 /// Canonical registry bound for callers reserving durable checkpoint capacity.
 pub const MAX_REGISTRY_STATE_BYTES: usize = cec_nam::registry::MAX_STATE_BYTES;
 pub mod genesis_import_observation;
@@ -341,7 +342,8 @@ pub fn descriptor_digest(raw: &[u8]) -> Id {
     cec_nam::digest(b"NAM/descriptor", &[raw])
 }
 /// Conserved protocol-owned CEC, attributed to a finalized engine block.
-/// There is intentionally no debit API until the authorized economics join exists.
+/// Authenticated native economics consumes the exact source atomically in the
+/// same prepared transition; this record is not a wallet spending capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FeeHolding {
     pub height: u64,
@@ -675,6 +677,117 @@ impl ProposalCandidates<'_> {
             .map(|(i, (raw, checked))| (i, raw.as_slice(), checked.as_ref()))
     }
 
+    /// Enumerate at most 2^8 subsets using already verified members. Retain the
+    /// best feasible fee-rate option and target alone, without another proof
+    /// verification or unbounded duplicated envelope storage.
+    pub fn with_fee_options(
+        mut self,
+        native_limit: u64,
+        optional_budget: Option<(u64, u128)>,
+    ) -> Result<Self> {
+        let mut output = Vec::with_capacity(self.entries.len() * 2);
+        for (raw, result) in std::mem::take(&mut self.entries) {
+            let checked = match result {
+                Ok(c) => c,
+                Err(e) => {
+                    output.push((raw, Err(e)));
+                    continue;
+                }
+            };
+            let Some(group) = checked.fee_group.as_ref() else {
+                output.push((raw, Ok(checked)));
+                continue;
+            };
+            if group.additions.is_empty() {
+                output.push((raw, Ok(checked)));
+                continue;
+            }
+            let mut best: Option<(u128, u128, usize, Vec<u8>, state_view::CheckedEntry)> = None;
+            let mut alone = None;
+            for mask in 0usize..(1usize << group.additions.len()) {
+                let mut option = group.clone();
+                option.additions = group
+                    .additions
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, a)| a.clone())
+                    .collect();
+                let mut candidate = checked.clone();
+                candidate.payments = std::iter::once(checked.payments[0].clone())
+                    .chain(
+                        checked
+                            .payments
+                            .iter()
+                            .skip(1)
+                            .enumerate()
+                            .filter(|(i, _)| mask & (1 << i) != 0)
+                            .map(|(_, p)| p.clone()),
+                    )
+                    .collect();
+                candidate.fee_group = Some(option.clone());
+                let mut bytes = Vec::new();
+                put_bytes(&mut bytes, &option.encode()?)?;
+                let mut view = state_view::MemoryView {
+                    ledger: self.ledger,
+                };
+                let evaluator = state_view::Evaluator::new(
+                    &mut view,
+                    self.ledger.descriptor(),
+                    self.ledger.context(),
+                );
+                let usage = evaluator.entry_resources(&bytes, &candidate)?;
+                let policy = self.ledger.descriptor().resource_policy();
+                let work = policy.work(usage).map_err(LedgerError::Nam)?;
+                let fee = candidate.offered_fee()?;
+                if mask == 0 {
+                    alone = Some((bytes.clone(), Ok(candidate.clone())));
+                }
+                let mut native = bytes.len();
+                let mut varint = 1usize;
+                while native >= 128 {
+                    varint += 1;
+                    native >>= 7;
+                }
+                if bytes
+                    .len()
+                    .checked_add(1 + varint)
+                    .is_none_or(|n| n as u128 > native_limit as u128)
+                    || bytes.len() > self.ledger.descriptor().limits().max_checkpoint_bytes
+                    || policy.check_capacity(usage).is_err()
+                    || (!candidate.mandatory()
+                        && optional_budget.is_some_and(|(bytes, limit)| {
+                            usage.public_bytes > bytes || work > limit
+                        }))
+                {
+                    continue;
+                }
+                let replace = if let Some((old_fee, old_work, old_mask, _, _)) = &best {
+                    cec_nam::fee_selection::compare_rates(fee, work, *old_fee, *old_work)
+                        .map_err(LedgerError::Nam)?
+                        .then_with(|| old_mask.cmp(&mask))
+                        .is_gt()
+                } else {
+                    true
+                };
+                if replace {
+                    best = Some((fee, work, mask, bytes, candidate));
+                }
+            }
+            if let Some((_, _, mask, bytes, candidate)) = best {
+                output.push((bytes, Ok(candidate)));
+                if mask != 0 {
+                    if let Some(alone) = alone {
+                        output.push(alone);
+                    }
+                }
+            } else if let Some(alone) = alone {
+                output.push(alone);
+            }
+        }
+        self.entries = output;
+        Ok(self)
+    }
     /// Prepare an ordered subset without independently verifying its entries
     /// again. Bounds and uniqueness are checked before consuming any entries;
     /// the complete selected-block preflight and ordered state fold still run.
@@ -714,6 +827,8 @@ impl ProposalCandidates<'_> {
 /// inspect its effects, but cannot replace them with an arbitrary state hash.
 #[derive(Clone)]
 pub struct PreparedCheckpoint {
+    resource_usage: cec_nam::fees::ResourceUsage,
+    fee_rates: Vec<[u128; 2]>,
     context: Context,
     previous_hash: Id,
     input_hash: Id,
@@ -725,6 +840,12 @@ pub struct PreparedCheckpoint {
     validator_update: Option<Vec<staking::Power>>,
 }
 impl PreparedCheckpoint {
+    pub fn resource_usage(&self) -> cec_nam::fees::ResourceUsage {
+        self.resource_usage
+    }
+    pub fn fee_rates(&self) -> &[[u128; 2]] {
+        &self.fee_rates
+    }
     pub fn staking(&self) -> Option<&staking::State> {
         self.next.staking.as_ref()
     }
@@ -1072,6 +1193,58 @@ impl Ledger {
             self.registry(),
         )?)
     }
+    /// Current full-envelope capacity check for the financial writer's locked
+    /// admission boundary, using opaque genuinely verified operations.
+    pub fn check_conditional_capacity(
+        &self,
+        target: &VerifiedPayment,
+        addition: &VerifiedPayment,
+    ) -> Result<()> {
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .check_conditional_capacity(target, addition)
+    }
+    /// Explicit immutable conditional funding lane. Ordinary payment/receipt
+    /// methods deliberately retain their refusal of a bare contribution.
+    pub fn verify_conditional_payment(
+        &self,
+        crypto: &NativeCrypto,
+        bytes: &[u8],
+    ) -> Result<VerifiedPayment> {
+        let candidate = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
+        self.descriptor.check_payment_kind(&candidate)?;
+        Ok(crypto.verify_nam_conditional_operation(
+            bytes,
+            self.descriptor.nam_context(),
+            self.descriptor.nam_artifacts(),
+            self.accepted_roots(),
+            self.registry(),
+        )?)
+    }
+    pub fn verify_conditional_payment_admission(
+        &self,
+        crypto: &NativeCrypto,
+        bytes: &[u8],
+    ) -> Result<VerifiedPayment> {
+        let candidate = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
+        self.descriptor.check_payment_kind(&candidate)?;
+        Ok(crypto.verify_nam_conditional_operation_admission(
+            bytes,
+            self.descriptor.nam_context(),
+            self.descriptor.nam_artifacts(),
+            self.accepted_roots(),
+            self.registry(),
+        )?)
+    }
+    pub fn checkpoint_entry_resources(
+        &self,
+        raw: &[u8],
+        checked: &state_view::CheckedEntry,
+    ) -> Result<cec_nam::fees::ResourceUsage> {
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .entry_resources(raw, checked)
+    }
     /// Read-only eligibility for exact raw candidate bytes at this committed
     /// state. This does not supply a receipt or authorize checkpoint application.
     pub fn validate_retained_payment(&self, crypto: &NativeCrypto, raw: &[u8]) -> Result<Id> {
@@ -1373,6 +1546,8 @@ impl Ledger {
         };
         next.roots.push(root);
         Ok(PreparedCheckpoint {
+            resource_usage: evaluation.resource_usage,
+            fee_rates: evaluation.fee_rates,
             context: self.context,
             previous_hash: self.state_hash(),
             input_hash: evaluation.input_hash,

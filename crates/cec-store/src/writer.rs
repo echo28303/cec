@@ -363,6 +363,9 @@ pub struct DurableWriter {
     crypto: Arc<NativeCrypto>,
     metrics: Arc<PerformanceMetrics>,
     resources: WriterResourceLimits,
+    // Local proposer opportunity only. No financial meaning, journal entry or
+    // authority survives restart; height binding prevents a stale open race.
+    nam_s10_optional_height: std::sync::atomic::AtomicU64,
 }
 struct WriterGuard<'a> {
     // Drop the hold span while the mutex is still held.
@@ -585,11 +588,25 @@ fn recovery_vote_key(tx: Id) -> Vec<u8> {
     key.extend(tx);
     key
 }
+fn automatic_checkpoint_receipt(raw: &[u8]) -> Result<bool, StoreError> {
+    if cec_core::conditional::FeeGroup::is_group(raw) {
+        return Ok(cec_core::conditional::FeeGroup::decode(raw)?
+            .publish
+            .is_some());
+    }
+    Ok(true)
+}
+
 fn vote_location(phase: Phase, tx: Id) -> (&'static str, Vec<u8>) {
     match phase {
         Phase::Reserve => ("reserve_votes", tx.to_vec()),
         Phase::Publish => ("publish_votes", tx.to_vec()),
         Phase::Recover => ("meta", recovery_vote_key(tx)),
+        Phase::ConditionalPublish => {
+            let mut key = b"nam/conditional-vote/".to_vec();
+            key.extend(tx);
+            ("meta", key)
+        }
     }
 }
 pub(crate) fn historical_roster(
@@ -1365,6 +1382,8 @@ impl State {
                 | Event::Receipt(_)
                 | Event::Stage { .. }
                 | Event::Continue { .. }
+                | Event::ConditionalPublish { .. }
+                | Event::FeeGroup(_)
         ) {
             replay_validation = Validated::new(&self.ledger, crypto, event)?;
             Some(&replay_validation)
@@ -1506,6 +1525,59 @@ impl State {
                 }
                 records.extend(counter_records(self));
                 outcome = Some(result);
+            }
+            Event::FeeGroup(raw) => {
+                let group = cec_core::conditional::FeeGroup::decode(raw)?;
+                let v = checked
+                    .and_then(|v| v.group.as_ref())
+                    .ok_or(StoreError::Integrity)?;
+                let target = v.0.payments().first().ok_or(StoreError::Integrity)?;
+                let roster = certificate_roster(&self.ledger, &group.reserve)?;
+                let reserve = Certificate::decode(&group.reserve, &roster)?
+                    .verify(&self.ledger.context(), &roster)?;
+                self.local.learn_reserve(&facts(target), &reserve)?;
+                for (addition, payment) in group.additions.iter().zip(v.0.payments().iter().skip(1))
+                {
+                    let roster = certificate_roster(&self.ledger, &addition.certificate)?;
+                    let certificate = Certificate::decode(&addition.certificate, &roster)?
+                        .verify(&self.ledger.context(), &roster)?;
+                    self.local.learn_conditional(
+                        &facts(target),
+                        &facts(payment),
+                        addition.binding,
+                        &reserve,
+                        &certificate,
+                    )?;
+                }
+                let mut key = b"nam/fee-group/".to_vec();
+                key.extend(target.tx_id());
+                records.push(Record::new("meta", key, raw.clone()));
+                for addition in &group.additions {
+                    let mut key = b"nam/fee-contribution/".to_vec();
+                    key.extend(addition.binding.contribution);
+                    records.push(Record::new("meta", key, raw.clone()));
+                    records.push(Record::new(
+                        "receipts",
+                        keyed_variant(addition.binding.contribution, raw),
+                        raw.clone(),
+                    ));
+                }
+                for payment in v.0.payments() {
+                    records.push(Record::new(
+                        "tx",
+                        *payment.tx_id(),
+                        payment.bytes().to_vec(),
+                    ));
+                }
+                records.push(Record::new(
+                    "receipts",
+                    keyed_variant(*target.tx_id(), raw),
+                    raw.clone(),
+                ));
+                records.extend(counter_records(self));
+            }
+            Event::ConditionalPublish { .. } => {
+                outcome = self.apply_conditional(event, checked, &mut records)?;
             }
             Event::Receipt(raw) => {
                 if self.ledger.descriptor().mode() != Mode::Cec {
@@ -1827,6 +1899,37 @@ impl State {
                             || (self.ledger.descriptor().swaps_enabled()
                                 && receipt.starts_with(cec_core::swap::ENTRY_PREFIX))
                         {
+                            continue;
+                        }
+                        if cec_core::conditional::FeeGroup::is_group(receipt) {
+                            let group = cec_core::conditional::FeeGroup::decode(receipt)?;
+                            let target = cec_nam::operation::Candidate::decode(&group.target)
+                                .map_err(|_| StoreError::Integrity)?
+                                .identity()
+                                .map_err(|_| StoreError::Integrity)?;
+                            records.push(Record::new(
+                                "rc",
+                                keyed_variant(target, &group.reserve),
+                                group.reserve,
+                            ));
+                            let mut key = b"nam/fee-group/".to_vec();
+                            key.extend(target);
+                            records.push(Record::new("meta", key, receipt));
+                            for addition in &group.additions {
+                                let mut key = b"nam/fee-contribution/".to_vec();
+                                key.extend(addition.binding.contribution);
+                                records.push(Record::new("meta", key, receipt));
+                                records.push(Record::new(
+                                    "receipts",
+                                    keyed_variant(addition.binding.contribution, receipt),
+                                    receipt,
+                                ));
+                            }
+                            records.push(Record::new(
+                                "receipts",
+                                keyed_variant(target, receipt),
+                                receipt,
+                            ));
                             continue;
                         }
                         let decoded = decode_receipt(&self.ledger, receipt)?;
@@ -2656,6 +2759,7 @@ impl DurableWriter {
             crypto,
             metrics,
             resources,
+            nam_s10_optional_height: std::sync::atomic::AtomicU64::new(0),
         })
     }
     pub fn open(
@@ -2779,6 +2883,7 @@ impl DurableWriter {
             crypto,
             metrics,
             resources,
+            nam_s10_optional_height: std::sync::atomic::AtomicU64::new(0),
         })
     }
     fn lock(&self) -> Result<WriterGuard<'_>, StoreError> {
@@ -2796,6 +2901,49 @@ impl DurableWriter {
     pub fn snapshot(&self) -> Result<Ledger, StoreError> {
         self.metrics.increment(Counter::SnapshotCalls);
         Ok(self.lock()?.state.ledger.as_ref().clone())
+    }
+    pub fn nam_s10_fee_window(&self) -> Result<u64, StoreError> {
+        let g = self.lock()?;
+        if !g.state.ledger.descriptor().nam_s10_local() {
+            return Err(StoreError::FastPathDisabled);
+        }
+        let next = g
+            .state
+            .ledger
+            .height()
+            .checked_add(1)
+            .ok_or(StoreError::Limit)?;
+        let selected = self
+            .nam_s10_optional_height
+            .load(std::sync::atomic::Ordering::Acquire);
+        Ok(if selected == next { selected } else { 0 })
+    }
+    /// Explicit owner-controlled OPTIONAL proposal opportunity. Mandatory
+    /// completion and consensus validity never consult this local gate.
+    pub fn set_nam_s10_fee_window(&self, height: Option<u64>) -> Result<(), StoreError> {
+        let g = self.lock()?;
+        if !g.state.ledger.descriptor().nam_s10_local() {
+            return Err(StoreError::FastPathDisabled);
+        }
+        if height.is_some_and(|h| g.state.ledger.height().checked_add(1) != Some(h)) {
+            return Err(StoreError::Configuration);
+        }
+        self.nam_s10_optional_height
+            .store(height.unwrap_or(0), std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    /// Closing H cannot erase a concurrently authorized H+1 opportunity.
+    pub fn close_nam_s10_fee_window(&self, height: u64) -> Result<(), StoreError> {
+        if !self.lock()?.state.ledger.descriptor().nam_s10_local() {
+            return Err(StoreError::FastPathDisabled);
+        }
+        let _ = self.nam_s10_optional_height.compare_exchange(
+            height,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+        Ok(())
     }
     pub fn crypto(&self) -> Arc<NativeCrypto> {
         Arc::clone(&self.crypto)
@@ -3010,6 +3158,120 @@ impl DurableWriter {
                     .ok_or(StoreError::Integrity)?
                     .tx_id(),
             ),
+        }
+    }
+    pub fn learn_fee_group(&self, raw: &[u8]) -> Result<(), StoreError> {
+        self.require_network_admission()?;
+        let event = Event::FeeGroup(raw.to_vec());
+        let validated = self.prevalidate(&event)?;
+        let mut g = self.lock()?;
+        validated.check_current(&g.state.ledger, &event)?;
+        let target = validated
+            .group
+            .as_ref()
+            .and_then(|(entry, _)| entry.payments().first())
+            .ok_or(StoreError::Integrity)?;
+        let mut key = b"nam/fee-group/".to_vec();
+        key.extend(target.tx_id());
+        if g.store.get("meta", &key)?.as_deref() == Some(raw) {
+            return Ok(());
+        }
+        g.persist(&self.crypto, event, Some(&validated))?;
+        Ok(())
+    }
+    /// Independently funded conditional offer. Every dependency, slot and input
+    /// guard is durably approved before the existing signer emits its vote.
+    pub fn conditional_publish(
+        &self,
+        target: &[u8],
+        payment: &[u8],
+        reserve: &[u8],
+        binding: cec_core::conditional::ConditionalBinding,
+    ) -> Result<VoteOutcome, StoreError> {
+        let statement = binding.statement_id()?;
+        let authority = {
+            let g = self.lock()?;
+            match g
+                .state
+                .local
+                .signing_authority(Phase::ConditionalPublish, statement)
+            {
+                Ok(Some(original)) if Some(original) != g.state.local.authority_tag() => {
+                    g.state.local.authority_tag()
+                }
+                _ => None,
+            }
+        };
+        self.conditional_publish_selected(target, payment, reserve, binding, authority)
+    }
+    pub fn continue_conditional_publish(
+        &self,
+        target: &[u8],
+        payment: &[u8],
+        reserve: &[u8],
+        binding: cec_core::conditional::ConditionalBinding,
+    ) -> Result<VoteOutcome, StoreError> {
+        let authority = self
+            .lock()?
+            .state
+            .local
+            .authority_tag()
+            .ok_or(StoreError::Configuration)?;
+        self.conditional_publish_selected(target, payment, reserve, binding, Some(authority))
+    }
+    fn conditional_publish_selected(
+        &self,
+        target: &[u8],
+        payment: &[u8],
+        reserve: &[u8],
+        binding: cec_core::conditional::ConditionalBinding,
+        authority: Option<AuthorityTag>,
+    ) -> Result<VoteOutcome, StoreError> {
+        self.require_network_admission()?;
+        self.check_request_size(target.len(), reserve.len())?;
+        self.check_request_size(payment.len(), reserve.len())?;
+        let event = Event::ConditionalPublish {
+            target: target.to_vec(),
+            payment: payment.to_vec(),
+            rc: reserve.to_vec(),
+            binding,
+            authority,
+        };
+        let validated = self.prevalidate(&event)?;
+        let statement = binding.statement_id()?;
+        let mut g = self.lock()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        validated.check_current(&g.state.ledger, &event)?;
+        let known = match authority {
+            None => g
+                .state
+                .intents
+                .contains(&(Phase::ConditionalPublish, statement)),
+            Some(tag) => g.state.financial.continuations.contains(&(
+                Phase::ConditionalPublish,
+                statement,
+                tag,
+            )),
+        };
+        if !known {
+            g.check_new_intent()?;
+            let outcome = g
+                .persist(&self.crypto, event, Some(&validated))?
+                .ok_or(StoreError::Integrity)?;
+            if outcome == Outcome::AlreadyCheckpointed {
+                return Ok(VoteOutcome::AlreadyCheckpointed);
+            }
+            if outcome == Outcome::SafetyHalt {
+                return Ok(VoteOutcome::SafetyHalt);
+            }
+        }
+        match authority {
+            None => g.sign(&self.crypto, Phase::ConditionalPublish, statement),
+            Some(tag) => {
+                g.sign_continuation(&self.crypto, Phase::ConditionalPublish, statement, tag)
+            }
         }
     }
     /// Genuine owner-authorized recovery: durable atomic fences and exact
@@ -3334,7 +3596,10 @@ impl DurableWriter {
     pub fn artifact(&self, family: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         if !matches!(
             family,
-            "tx" | "reserve_history"
+            "fee_group"
+                | "fee_contribution"
+                | "tx"
+                | "reserve_history"
                 | "reserve_votes"
                 | "rc"
                 | "publish_votes"
@@ -3349,6 +3614,18 @@ impl DurableWriter {
             return Err(StoreError::Configuration);
         }
         let g = self.lock()?;
+        if matches!(family, "fee_group" | "fee_contribution") {
+            if key.len() != 32 {
+                return Err(StoreError::Configuration);
+            }
+            let mut selected = if family == "fee_group" {
+                b"nam/fee-group/".to_vec()
+            } else {
+                b"nam/fee-contribution/".to_vec()
+            };
+            selected.extend(key);
+            return g.store.get("meta", &selected);
+        }
         if !g.state.ledger.descriptor().network_admission_allowed()
             && matches!(
                 family,
@@ -3719,6 +3996,13 @@ impl DurableWriter {
         let (rows, next) = g.store.receipt_page(after, limit)?;
         let mut entries = Vec::new();
         for (tx, receipt) in rows {
+            // Reserve-only groups are optional availability, not a Publish
+            // completion obligation. Only an explicit owner SubmitFeeGroup
+            // may queue them; mere certification/retention must not defeat a
+            // deliberate late-contribution transport boundary.
+            if !automatic_checkpoint_receipt(&receipt)? {
+                continue;
+            }
             if !g.state.ledger.applied().contains_key(&tx) {
                 let mut entry = Vec::new();
                 cec_core::wire::put_bytes(&mut entry, &receipt)?;
@@ -4276,3 +4560,23 @@ mod authority_signing_tests {
 #[cfg(test)]
 #[path = "weighted_history_tests.rs"]
 mod weighted_history_tests;
+
+#[cfg(test)]
+mod fee_completion_relay_tests {
+    use super::*;
+    #[test]
+    fn reserve_only_groups_never_become_automatic_publication_work() {
+        // COMPONENT DATA: only the framing/relay classification is tested.
+        // Monetary/certificate eligibility remains the retention trust boundary.
+        let mut group = cec_core::conditional::FeeGroup {
+            target: vec![1],
+            reserve: vec![2],
+            publish: None,
+            additions: vec![],
+        };
+        assert!(!automatic_checkpoint_receipt(&group.encode().unwrap()).unwrap());
+        group.publish = Some(vec![3]);
+        assert!(automatic_checkpoint_receipt(&group.encode().unwrap()).unwrap());
+        assert!(automatic_checkpoint_receipt(b"ordinary authenticated receipt").unwrap());
+    }
+}

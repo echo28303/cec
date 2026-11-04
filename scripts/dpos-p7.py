@@ -456,7 +456,7 @@ def execute(args,lab,before,store,build,workers):
         need(E+180<BUDGETS['prospective_height'],'PROSPECTIVE_TRANSITION_ROOM')
         journey.record('prospective-C1-cutoff-transition',dict(h=h,H=H,E=E,preparation_room_blocks=E-h))
         operations={}
-        prepared=journey.phase(command=dict(op='commission',pool=pool,through_height=h),height=h)
+        prepared=journey.phase(command=dict(op='commission',fee=0,pool=pool,through_height=h),height=h)
         plan1=prepared['result']['plan'];proved=journey.phase(command=dict(op='prove',plan=plan1))
         candidate1=exact_candidate(proved,plan1)
         done,_=journey.prefix();need(done<E,'C1_PROVED_AND_PROTECTED_BEFORE_TRANSITION')
@@ -487,7 +487,7 @@ def execute(args,lab,before,store,build,workers):
         need(terminal['claims']==reopened['claims'] and terminal['result']['consumed_submit_refused'], 'EXACT_DUPLICATE_C1_NO_EFFECT')
         operations['C1']['terminal_duplicate']=terminal['result']
         h2,_=journey.prefix();need(h2>h,'LATER_AUTHENTICATED_C2_CUTOFF')
-        prepared2=journey.phase(command=dict(op='commission',pool=pool,through_height=h2),height=h2)
+        prepared2=journey.phase(command=dict(op='commission',fee=0,pool=pool,through_height=h2),height=h2)
         plan2=prepared2['result']['plan'];proved2=journey.phase(command=dict(op='prove',plan=plan2));candidate2=exact_candidate(proved2,plan2)
         need(candidate2['selection']==dict(predecessor=h,through_height=h2),'C2_DISJOINT_ADVANCED_CURSOR')
         operations['C2']=settle('C2',plan2,candidate2)

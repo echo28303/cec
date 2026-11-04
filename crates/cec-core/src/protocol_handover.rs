@@ -51,15 +51,12 @@ impl LocalState {
         payment: &PaymentFacts,
         prepaid_completion: bool,
     ) -> Result<()> {
-        if prepaid_completion
-            && (!self.handover_enabled
-                || !((matches!(payment.authority, Some(AuthorityClaim::Entitlement { .. }))
-                    && payment.nullifiers.is_empty()
-                    && payment.output_count == 0)
-                    || (payment.authority.is_none()
-                        && (1..=2).contains(&payment.nullifiers.len())
-                        && payment.output_count <= 1)))
-        {
+        // The common caller authenticates the exact persisted completion
+        // source and its reserved capacity. A funded completion may also carry
+        // liquid CEC inputs/change; the former zero-funded shape filter would
+        // reject that genuine union. PaymentFacts::check still owns the single
+        // three-input/seven-output bound for every operation.
+        if prepaid_completion && !self.handover_enabled {
             return Err(Error::InvalidState);
         }
         if !self.financial_ready() {
@@ -154,6 +151,17 @@ impl LocalState {
             );
         }
         needed.extend(self.authority_pending.values().copied());
+        let conditional = self
+            .conditional
+            .values()
+            .copied()
+            .chain(self.learned.conditional.iter().copied())
+            .collect::<BTreeSet<_>>();
+        for binding in &conditional {
+            needed.remove(&binding.statement_id()?);
+            needed.insert(binding.target);
+            needed.insert(binding.contribution);
+        }
         let mut facts = BTreeMap::new();
         for tx in &needed {
             if let Some(p) = self.facts.get(tx) {
@@ -246,6 +254,7 @@ impl LocalState {
         }
         let value = SafetyProjection {
             facts: facts.into_values().collect(),
+            conditional: conditional.into_iter().collect(),
             restrictions: restrictions.into_iter().collect(),
             intents: intents.into_iter().collect(),
             sealed: self.sealed.iter().copied().collect(),
@@ -332,6 +341,25 @@ impl LocalState {
                 return Err(Error::InvalidRoster);
             }
         }
+        for p in &merged.facts {
+            if self
+                .facts
+                .insert(p.tx, p.clone())
+                .is_some_and(|old| old != *p)
+            {
+                return Err(Error::InvalidState);
+            }
+        }
+        for binding in &merged.conditional {
+            let statement = binding.statement_id()?;
+            self.conditional.insert(statement, *binding);
+            self.conditional_slots
+                .entry((binding.target, binding.slot))
+                .or_insert(statement);
+            self.conditional_by_contribution
+                .entry(binding.contribution)
+                .or_insert(statement);
+        }
         self.learned = merged;
         self.handover.as_mut().unwrap().installed = Some(root);
         Ok(())
@@ -395,7 +423,7 @@ impl LocalState {
                 .iter()
                 .find(|old| old.tx == r.owner)
                 .ok_or(Error::InvalidState)?;
-            if self.invalidated(old) {
+            if self.invalidated(old) || self.conditional_retired(&old.tx) {
                 continue;
             }
             if r.kind == handover::PENDING_AUTHORITY
@@ -464,14 +492,41 @@ impl LocalState {
         }
         self.common(p)
     }
+    pub fn continue_conditional_publish(
+        &mut self,
+        target: &PaymentFacts,
+        contribution: &PaymentFacts,
+        binding: crate::conditional::ConditionalBinding,
+        reserve: &VerifiedCertificate,
+    ) -> Result<Outcome> {
+        self.continue_check(contribution)?;
+        if !self.learned.conditional.contains(&binding) {
+            return Err(Error::RecoveryGuarded);
+        }
+        let tag = self.authority.ok_or(Error::InvalidRoster)?;
+        let statement = binding.statement_id()?;
+        let outcome = self.conditional_publish(target, contribution, binding, reserve)?;
+        if matches!(outcome, Outcome::NewIntent | Outcome::ExistingIntent) {
+            self.continuations
+                .insert((Phase::ConditionalPublish, statement, tag));
+        }
+        Ok(outcome)
+    }
     pub fn continuation_permitted(&self, phase: Phase, tx: Id, tag: AuthorityTag) -> bool {
+        let payment = if phase == Phase::ConditionalPublish {
+            self.conditional
+                .get(&tx)
+                .and_then(|b| self.facts.get(&b.contribution))
+        } else {
+            self.facts.get(&tx)
+        };
         self.financial_ready()
             && self.authority == Some(tag)
             && self.continuations.contains(&(phase, tx, tag))
             && self.phase_signing_safe(phase, tx)
-            && self.facts.get(&tx).is_some_and(|p| {
+            && payment.is_some_and(|p| {
                 self.check_learned(p, phase == Phase::Publish).is_ok()
-                    && !self.checkpoint_tx.contains(&tx)
+                    && !self.checkpoint_tx.contains(&p.tx)
                     && !self.invalidated(p)
             })
     }

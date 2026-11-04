@@ -2045,6 +2045,9 @@ impl RuntimeBackend {
                                 HistoryCurrentState::Checkpointed
                             }
                             wallet_store::CurrentState::Recovered => HistoryCurrentState::Recovered,
+                            wallet_store::CurrentState::ConditionalRetired => {
+                                HistoryCurrentState::ConditionalRetired
+                            }
                         }),
                 },
                 HistoryItem::Receipt(receipt) => HistoryEntry::Receipt {

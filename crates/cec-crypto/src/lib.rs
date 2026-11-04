@@ -734,6 +734,7 @@ impl NativeCrypto {
             accepted_roots,
             registry,
             Lane::Consensus,
+            false,
         )
     }
     pub fn verify_nam_operation_admission<R: RootMembership + ?Sized>(
@@ -751,6 +752,45 @@ impl NativeCrypto {
             accepted_roots,
             registry,
             Lane::Admission,
+            false,
+        )
+    }
+    /// Immutable contribution funding verification only. The common evaluator
+    /// must separately authenticate the conditional certificate and atomic group.
+    pub fn verify_nam_conditional_operation<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &cec_nam::operation::Context,
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        accepted_roots: &R,
+        registry: &cec_nam::registry::Registry,
+    ) -> Result<CheckedPayment> {
+        self.verify_nam_operation_lane(
+            bytes,
+            context,
+            artifacts,
+            accepted_roots,
+            registry,
+            Lane::Consensus,
+            true,
+        )
+    }
+    pub fn verify_nam_conditional_operation_admission<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &cec_nam::operation::Context,
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        accepted_roots: &R,
+        registry: &cec_nam::registry::Registry,
+    ) -> Result<CheckedPayment> {
+        self.verify_nam_operation_lane(
+            bytes,
+            context,
+            artifacts,
+            accepted_roots,
+            registry,
+            Lane::Admission,
+            true,
         )
     }
     fn verify_nam_operation_lane<R: RootMembership + ?Sized>(
@@ -761,6 +801,7 @@ impl NativeCrypto {
         accepted_roots: &R,
         registry: &cec_nam::registry::Registry,
         lane: Lane,
+        conditional: bool,
     ) -> Result<CheckedPayment> {
         use cec_nam::operation::Kind;
         self.verification.request();
@@ -771,9 +812,13 @@ impl NativeCrypto {
         {
             return Err(CryptoError::WrongContext);
         }
+        if matches!(candidate.body.kind, Kind::FeeContribution { .. }) != conditional {
+            return Err(CryptoError::WrongContext);
+        }
         if !matches!(
             candidate.body.kind,
             Kind::Transfer
+                | Kind::FeeContribution { .. }
                 | Kind::Register { .. }
                 | Kind::Mint { .. }
                 | Kind::Burn { .. }
@@ -785,7 +830,7 @@ impl NativeCrypto {
         self.verification.state_recheck();
         registry.check(&candidate).map_err(CryptoError::Nam)?;
         let anchor = candidate.body.root.bytes();
-        let proof = if candidate.body.kind.needs_proof() {
+        let proof = if candidate.body.needs_proof() {
             if !accepted_roots.contains_root(&anchor) {
                 return Err(CryptoError::UnknownAnchor);
             }

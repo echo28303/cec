@@ -69,13 +69,24 @@ fn retained_randomized_plan_roundtrip_wrong_owner_and_missing_dependency_refuse(
 fn owner_commands_accept_no_private_witness_or_selected_settlement_data() {
     use crate::dpos_owner::Command;
     assert!(
-        serde_json::from_str::<Command>(r#"{"op":"close","claim":"00","settlement":{}}"#).is_err()
-    );
-    assert!(
-        serde_json::from_str::<Command>(r#"{"op":"redeem","claim":"00","payout_owner":"other"}"#)
+        serde_json::from_str::<Command>(r#"{"op":"close","fee":0,"claim":"00","settlement":{}}"#)
             .is_err()
     );
-    assert!(serde_json::from_str::<Command>(r#"{"op":"request","claim":"00","units":1}"#).is_ok());
+    assert!(
+        serde_json::from_str::<Command>(
+            r#"{"op":"redeem","fee":0,"claim":"00","payout_owner":"other"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<Command>(r#"{"op":"request","fee":0,"claim":"00","units":1}"#)
+            .is_ok()
+    );
+    assert!(serde_json::from_str::<Command>(r#"{"op":"request","claim":"00","units":1}"#).is_err());
+    assert!(
+        serde_json::from_str::<Command>(r#"{"op":"request","fee":3,"claim":"00","units":1}"#)
+            .is_ok()
+    );
     assert!(note::owner(field(7).field()).unwrap() != note::owner(field(8).field()).unwrap());
 }
 
@@ -83,11 +94,14 @@ fn owner_commands_accept_no_private_witness_or_selected_settlement_data() {
 fn commission_command_selects_only_public_cutoff_and_pool() {
     use crate::dpos_owner::Command;
     assert!(
-        serde_json::from_str::<Command>(r#"{"op":"commission","pool":"00","through_height":240}"#)
-            .is_ok()
+        serde_json::from_str::<Command>(
+            r#"{"op":"commission","fee":0,"pool":"00","through_height":240}"#
+        )
+        .is_ok()
     );
     for field in ["units", "owner", "opening", "predecessor", "candidate"] {
-        let mut value = serde_json::json!({"op":"commission","pool":"00","through_height":240});
+        let mut value =
+            serde_json::json!({"op":"commission","fee":0,"pool":"00","through_height":240});
         value[field] = serde_json::json!(1);
         assert!(serde_json::from_value::<Command>(value).is_err(), "{field}");
     }
@@ -125,8 +139,8 @@ fn retained_commission_selection_and_opening_roundtrip_together() {
 fn reserve_commands_take_only_pool_or_finalized_result() {
     use crate::dpos_owner::Command;
     for command in [
-        serde_json::json!({"op":"capture_reserve","pool":"00"}),
-        serde_json::json!({"op":"realize_reserve","result":"00"}),
+        serde_json::json!({"op":"capture_reserve","fee":0,"pool":"00"}),
+        serde_json::json!({"op":"realize_reserve","fee":0,"result":"00"}),
     ] {
         assert!(serde_json::from_value::<Command>(command.clone()).is_ok());
         for field in [
@@ -160,10 +174,7 @@ fn genuine_reserve_wallet_pending_result_reentry_and_exact_realization() {
         pndr_import_history::{HistoryPaths, create_fresh, reopen},
         wallet_store::dpos_owner_store::{ResultData, financial_source},
     };
-    use cec_nam::{
-        dpos::{Action, ReserveSelection},
-        operation::{Body, Candidate, Kind},
-    };
+    use cec_nam::dpos::{Action, ReserveSelection};
     use rand_core::RngCore;
     use std::{fs, path::PathBuf};
     let native =
@@ -235,22 +246,21 @@ fn genuine_reserve_wallet_pending_result_reentry_and_exact_realization() {
         artifacts.verify(&evidence).unwrap().statement().action,
         Action::CaptureReserve
     );
-    let native_root = view.root();
-    let make_candidate = |evidence: &cec_nam::dpos::Evidence| Candidate {
-        body: Body {
-            context: genesis.ledger().descriptor().nam_context().clone(),
-            root: FieldBytes::new(native_root).unwrap(),
-            nullifiers: evidence.statement.nullifiers.clone(),
-            outputs: vec![],
-            fee: 0,
-            kind: Kind::DposClaim {
-                statement: evidence.statement.encode().unwrap(),
-            },
-        },
-        proof: evidence.proof.clone(),
-        signature: None,
+    let prover =
+        cec_nam::proof::Prover::new(genesis.ledger().descriptor().nam_artifacts()).unwrap();
+    let make_candidate = |witness: &Witness| {
+        prover
+            .fund_claim(
+                genesis.ledger().descriptor().nam_context(),
+                &artifacts,
+                witness,
+                vec![],
+                &[],
+                0,
+            )
+            .unwrap()
     };
-    let candidate = make_candidate(&evidence);
+    let candidate = make_candidate(&restored.witness(secret).unwrap());
     let tx = candidate.identity().unwrap();
     wallet
         .store
@@ -478,7 +488,7 @@ fn genuine_reserve_wallet_pending_result_reentry_and_exact_realization() {
     .unwrap();
     let alternative = PlanData::from_witness(&alternative, view.root()).unwrap();
     assert!(wallet.store.dpos_reserve(&alternative).is_err());
-    let candidate = make_candidate(&realization_evidence);
+    let candidate = make_candidate(&restored.witness(secret).unwrap());
     let tx = candidate.identity().unwrap();
     wallet
         .store
@@ -531,10 +541,7 @@ fn genuine_share_wallet_archive_opening_cursor_and_reentry() {
         pndr_import_history::{HistoryPaths, create_fresh, reopen},
         wallet_store::dpos_owner_store::{ClaimData, financial_source},
     };
-    use cec_nam::{
-        dpos::CommissionSelection,
-        operation::{Body, Candidate, Kind},
-    };
+    use cec_nam::dpos::CommissionSelection;
     use rand_core::RngCore;
     use std::{fs, path::PathBuf};
     let native =
@@ -635,20 +642,17 @@ fn genuine_share_wallet_archive_opening_cursor_and_reentry() {
     let mut invalid = evidence.clone();
     invalid.statement.outputs[0].1.units = Units::new(18).unwrap();
     assert!(artifacts.verify(&invalid).is_err());
-    let candidate = Candidate {
-        body: Body {
-            context: genesis.ledger().descriptor().nam_context().clone(),
-            root: FieldBytes::new(view.root()).unwrap(),
-            nullifiers: vec![],
-            outputs: vec![],
-            fee: 0,
-            kind: Kind::DposClaim {
-                statement: evidence.statement.encode().unwrap(),
-            },
-        },
-        proof: evidence.proof.clone(),
-        signature: None,
-    };
+    let candidate = cec_nam::proof::Prover::new(genesis.ledger().descriptor().nam_artifacts())
+        .unwrap()
+        .fund_claim(
+            genesis.ledger().descriptor().nam_context(),
+            &artifacts,
+            &plan.witness(secret).unwrap(),
+            vec![],
+            &[],
+            0,
+        )
+        .unwrap();
     wallet
         .store
         .dpos_retain_candidate(&plan, &candidate)

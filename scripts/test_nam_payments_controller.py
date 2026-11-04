@@ -438,5 +438,93 @@ class ControllerChecks(unittest.TestCase):
                     selected_listener.close()
 
 
+class FeeContinuationChecks(unittest.TestCase):
+    def test_current_native_cut_reuses_signed_bytes_without_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'history').mkdir()
+            for height in range(1,7):
+                for kind in ('block','commit'):(root/'history'/f'{kind}-{height}.json').write_bytes(b'original')
+            controller.save(root/'fee-cut-t-c.json',dict(transactions={'t':'11'*32,'c':'22'*32},checkpoints={'t':4,'c':4},through=5))
+            journey=object.__new__(controller.Journey);journey.fee_height=2
+            journey.fee_known_settlement=lambda stages:{'t':('11'*32,4),'c':('22'*32,4)}
+            journey.history=lambda height:self.fail('retained signed bytes must be reused')
+            journey.fee_ready=lambda:self.fail('no new native readiness/dispatch')
+            with patch.object(controller,'ROOT',root):
+                cut=journey.fee_settlement(('t','c'),ready=lambda:self.fail('no engine restart for retained finality'))
+                self.assertEqual(cut,5);self.assertEqual(journey.fee_height,5)
+                (root/'history/commit-6.json').write_bytes(b'original')
+                journey.fee_known_settlement=lambda stages:{'t':('11'*32,4),'c':('22'*32,5)}
+                with self.assertRaisesRegex(RuntimeError,'RETAINED_FINALITY_CUT'):journey.fee_settlement(('t','c'))
+
+    def test_terminal_primary_resume_never_redispatches_or_opens_a_window(self):
+        import threading
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'history').mkdir();(root/'history/block-2.json').write_bytes(b'original')
+            controller.save(root/'runtime.json',dict(journey='fees'))
+            controller.save(root/'forecast.json',dict(controller_seconds=86400))
+            controller.save(root/'fee-cut-i.json',dict(through=20))
+            for marker in ('create-result.json','setup-result.json','contacts-result.json','supply-provisioned.json',
+                           'fee-operation-t.json','fee-operation-l.json','fee-history-forecast.json','fee-private-capacity.json','pending-c-archive-pending-result.json',
+                           'pending-c-archive-terminal-result.json','pending-l-archive-pending-result.json',
+                           'pending-l-archive-terminal-result.json','fee-late-l-0.json','fee-late-l-after-r-0.json'):
+                controller.save(root/marker,dict(retained=True))
+            journey=object.__new__(controller.Journey);journey.runtime=dict(journey='fees')
+            journey.run=SimpleNamespace(manifest=dict(validators=[dict(operator_id=f'v{i:03}') for i in range(4)]),native_preflight=lambda node:dict(height=21,engine_may_have_signed=False))
+            journey.capture=SimpleNamespace(stop=lambda:[]);journey.stop_clock=threading.Event();journey.clock_thread=None;journey.clock_error=None
+            journey.clock=lambda **kwargs:None;journey.start_providers=lambda:None
+            lifecycle=[];phases=[];finished=[]
+            journey.lifecycle=lambda label,operation,**kwargs:lifecycle.append(operation) or dict(status='NODES_READY' if operation=='start_nodes' else 'STOPPED')
+            journey.fee_phase=lambda name,*args,**kwargs:phases.append(name)
+            journey.fee_known_settlement=lambda stages:{stage:(stage,12) for stage in stages}
+            journey.fee_settlement=lambda stages,**kwargs:20
+            journey.fee_group=lambda stage:self.fail('a finalized original group must never be rebuilt/submitted')
+            journey.fee_window=lambda:self.fail('a finalized group must never open a new selection window')
+            journey.api=lambda *args,**kwargs:self.fail('unexpected financial dispatch')
+            journey.fee_finish=lambda height:finished.append(height)
+            with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOT',root), \
+                 patch.object(controller,'FEE_ROOTS',(root,root/'preflight')),patch.object(controller,'stopped_owned_handles',lambda run:None):
+                journey.execute_fees(resume=True)
+            self.assertEqual(lifecycle,['start_nodes','stop'])
+            self.assertFalse(any('submit' in name or 'continue' in name for name in phases))
+            self.assertEqual(finished,[20])
+            self.assertTrue(controller.read(root/'execution-outcome-0.json')['success'])
+
+    def test_every_optional_window_waits_for_an_actual_new_common_commit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);nodes=[dict(operator_id=f'v{i:03}',api_address=f'127.0.0.1:{12000+i}') for i in range(4)]
+            for node in nodes:
+                directory=root/'validators'/node['operator_id'];directory.mkdir(parents=True)
+                (directory/'metrics-token').write_text('component-token')
+            journey=object.__new__(controller.Journey);journey.native_directory=root
+            events=[];state=dict(height=7)
+            journey.api=lambda *args,**kwargs:dict(height=state['height'])
+            def until(action,predicate,code,**kwargs):
+                self.assertEqual(code,'FEE_REAL_EMPTY_COMMIT_WINDOW')
+                self.assertFalse(predicate(action()))
+                state['height']=8
+                self.assertTrue(predicate(action()))
+                events.append('actual-new-commit')
+                return action()
+            journey.until=until
+            def request(address,body,**kwargs):
+                self.assertEqual(body,dict(operation='nam_s10_fee_window',height=9))
+                self.assertEqual(events[0],'actual-new-commit')
+                events.append(address);return dict(status='OPEN')
+            journey.run=SimpleNamespace(manifest=dict(validators=nodes),_local_public_request=request)
+            records=[];journey.fee_record=lambda label,value:records.append((label,value))
+            journey.fee_window()
+            self.assertEqual(len(events),5)
+            self.assertEqual(records[0][1]['height'],9)
+
+    def test_partial_current_node_inclusion_refuses_before_retry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            controller.save(root/'fee-t-reserved-snapshot.json',dict(observation=dict(transaction='11'*32)))
+            journey=object.__new__(controller.Journey)
+            journey.api=lambda index,*args,**kwargs:dict(status='CHECKPOINTED',checkpoint_height=4) if index==0 else dict(status='RESERVED')
+            with patch.object(controller,'ROOT',root):
+                with self.assertRaisesRegex(RuntimeError,'RECONCILE_BEFORE_DISPATCH'):journey.fee_known_settlement(('t',))
+
+
 if __name__ == '__main__':
     unittest.main()

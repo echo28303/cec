@@ -25,6 +25,8 @@ mod nam_payments_checks;
 mod nam_payments_native;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod fee_estimator;
 #[cfg(feature = "pndr-recovery-candidate")]
 pub mod pndr_archive_verifier;
 #[cfg(feature = "pndr-send-candidate")]

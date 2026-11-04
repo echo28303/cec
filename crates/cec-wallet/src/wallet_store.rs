@@ -552,6 +552,7 @@ pub enum CurrentState {
     Guarded,
     Checkpointed,
     Recovered,
+    ConditionalRetired,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -589,6 +590,16 @@ pub(crate) struct OwnedSpendData {
 pub(crate) struct TerminalConflictData {
     pub original: Id,
     pub consumed: Vec<OwnedSpendData>,
+}
+/// Authenticated target terminal observation; never a refund or an appended note.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConditionalRetirementData {
+    pub target: Id,
+    pub included_height: Option<u64>,
+    pub invalidating_winner: Option<Id>,
+    pub observed_height: u64,
+    pub observed_state: Id,
 }
 /// Native winners of an unpublished ordinary intent's owned real notes.
 /// No original monetary transaction exists, and this DATA cannot create one.
@@ -2473,11 +2484,20 @@ impl WalletStore {
     pub fn record_current_state_data(&mut self, tx: Id, state: CurrentState) -> Result<()> {
         self.ensure_committed()?;
         self.metadata()?;
-        if matches!(state, CurrentState::Checkpointed | CurrentState::Recovered) {
+        if matches!(
+            state,
+            CurrentState::Checkpointed | CurrentState::Recovered | CurrentState::ConditionalRetired
+        ) {
             return Err(WalletError::RecoveryGuarded);
         }
         if self.operation(&tx)?.is_none() {
             return Err(WalletError::UnknownOperation);
+        }
+        if self
+            .state_data(&tx)?
+            .is_some_and(|old| old.state == CurrentState::ConditionalRetired)
+        {
+            return Err(WalletError::TerminalOperation);
         }
         if state == CurrentState::Final && self.receipt(&tx)?.is_none() {
             return Err(WalletError::Receipt);
@@ -3906,6 +3926,252 @@ impl WalletStore {
     /// Native-owning WalletV2 supplies checked inclusion data through its opaque
     /// CheckedInclusion object. This private DTO method cannot create that object.
     /// It removes only CURRENT references; immutable history and old roots remain.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn retire_conditional(
+        &mut self,
+        command: Id,
+        data: &ConditionalRetirementData,
+    ) -> Result<bool> {
+        self.check_native_writable()?;
+        let request = self
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let approval = request.contribution.as_ref().ok_or(WalletError::Request)?;
+        let target = approval
+            .request
+            .target()?
+            .identity()
+            .map_err(|_| WalletError::Artifact)?;
+        let row = self
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let marker = key(b"p/nam-send-retired/", &command);
+        if target != data.target
+            || data.observed_state == [0; 32]
+            || data.observed_height == 0
+            || data.invalidating_winner == Some([0; 32])
+            || data.included_height.is_some() == data.invalidating_winner.is_some()
+            || data
+                .included_height
+                .is_some_and(|h| h > data.observed_height)
+        {
+            return Err(WalletError::History);
+        }
+        if let Some(old) = self.optional::<ConditionalRetirementData>(&marker)? {
+            return if old.target == data.target
+                && self
+                    .state_data(&row.tx)?
+                    .is_some_and(|s| s.state == CurrentState::ConditionalRetired)
+            {
+                Ok(false)
+            } else {
+                Err(WalletError::History)
+            };
+        }
+        let op = self.operation(&row.tx)?.ok_or(WalletError::Artifact)?;
+        if op.original.is_some()
+            || self
+                .state_data(&row.tx)?
+                .is_none_or(|s| s.state != CurrentState::Pending)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for nf in &op.owned_real_inputs {
+            if self
+                .lock_data(nf)?
+                .is_none_or(|l| l.original != row.tx || l.current_child.is_some())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let mut batch = self.batch();
+        let event = batch.event(EventData::State {
+            tx: row.tx,
+            state: CurrentState::ConditionalRetired,
+        })?;
+        batch.current(
+            state_key(&row.tx)?,
+            &StateData {
+                state: CurrentState::ConditionalRetired,
+                latest_event: event,
+            },
+        )?;
+        batch.retained(marker, data)?;
+        for nf in &op.owned_real_inputs {
+            batch.bound()?;
+            batch.removed.push(lock_key(nf)?);
+        }
+        for nf in &op.candidate_scope {
+            batch.bound()?;
+            batch.removed.push(candidate_current_key(nf, &row.tx)?);
+        }
+        batch.bound()?;
+        batch.removed.push(current_key(b"active/", &row.tx)?);
+        batch.bound()?;
+        batch.removed.push(current_key(b"original/", &row.tx)?);
+        batch.metadata.active_ordinary = batch
+            .metadata
+            .active_ordinary
+            .checked_sub(1)
+            .ok_or(WalletError::Artifact)?;
+        self.charge_credit(&mut batch, row.tx, 2, true)?;
+        self.commit(batch)?;
+        Ok(true)
+    }
+    /// The proof worker may have run without returning a retainable result.
+    /// Authenticate target terminality and still-unspent funding in WalletV2;
+    /// retain that observation without inventing a contribution identity.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn retire_prepared_conditional(
+        &mut self,
+        command: Id,
+        data: &ConditionalRetirementData,
+    ) -> Result<bool> {
+        self.check_native_writable()?;
+        if self.pndr_outbox(&command)?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let operation = self
+            .pndr_workflow_native_operation(command)?
+            .ok_or(WalletError::Artifact)?;
+        let approval = operation.contribution().ok_or(WalletError::Request)?;
+        let target = approval
+            .request
+            .target()?
+            .identity()
+            .map_err(|_| WalletError::Artifact)?;
+        if target != data.target
+            || data.observed_state == [0; 32]
+            || data.observed_height == 0
+            || data.invalidating_winner == Some([0; 32])
+            || data.included_height.is_some() == data.invalidating_winner.is_some()
+            || data
+                .included_height
+                .is_some_and(|h| h > data.observed_height)
+        {
+            return Err(WalletError::History);
+        }
+        if let Some(old) = self.conditional_retirement(command)? {
+            return if old.target == data.target {
+                Ok(false)
+            } else {
+                Err(WalletError::History)
+            };
+        }
+        let mut batch = self.batch();
+        if let Some(state) = self.intent_state(&command)? {
+            if !matches!(state, IntentState::Prepared) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let intent = self.intent_data(&command)?;
+            let request = self
+                .pndr_send_request(&command)?
+                .ok_or(WalletError::Artifact)?;
+            if intent.original.is_some()
+                || !request.matches_intent(&intent)?
+                || intent.inputs.is_empty()
+                || request.contribution.as_ref() != Some(approval)
+                || self.optional::<Id>(current_key(b"active-intent/", &command)?.as_bytes())?
+                    != Some(command)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            for nf in &intent.inputs {
+                if self
+                    .lock_data(nf)?
+                    .is_none_or(|l| l.original != command || l.current_child.is_some())
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                batch.bound()?;
+                batch.removed.push(lock_key(nf)?);
+            }
+            batch.bound()?;
+            batch
+                .removed
+                .push(current_key(b"active-intent/", &command)?);
+            self.charge_credit(&mut batch, command, 2, true)?;
+            batch.metadata.active_ordinary = batch
+                .metadata
+                .active_ordinary
+                .checked_sub(1)
+                .ok_or(WalletError::Artifact)?;
+        } else if self.pndr_send_request(&command)?.is_some()
+            || self.pndr_workflow_proof_dispatched(&command)?
+        {
+            return Err(WalletError::Artifact);
+        }
+        batch.retained(key(b"p/nam-send-retired/", &command), data)?;
+        self.commit(batch)?;
+        Ok(true)
+    }
+    /// Structural retirement binding only. The recovery caller must separately
+    /// authenticate its target result and unspent-at-observation funding through
+    /// the selected complete native history before granting any writer.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn prepared_conditional_retired_binding(&mut self, command: Id) -> Result<bool> {
+        let Some(terminal) = self.conditional_retirement(command)? else {
+            return Ok(false);
+        };
+        let request = self
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let approval = request.contribution.as_ref().ok_or(WalletError::History)?;
+        let operation = self
+            .pndr_workflow_native_operation(command)?
+            .ok_or(WalletError::Artifact)?;
+        let intent = self.intent_data(&command)?;
+        let approved_funding = approval
+            .request
+            .funding
+            .iter()
+            .map(|nf| {
+                hex::decode(nf)
+                    .map_err(|_| WalletError::Artifact)?
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)
+            })
+            .collect::<Result<Vec<Id>>>()?;
+        if operation.contribution() != Some(approval)
+            || intent.original.is_some()
+            || intent.inputs.is_empty()
+            || intent.inputs != approved_funding
+            || !request.matches_intent(&intent)?
+            || self.pndr_outbox(&command)?.is_some()
+            || !matches!(self.intent_state(&command)?, Some(IntentState::Prepared))
+            || self
+                .optional::<Id>(current_key(b"active-intent/", &command)?.as_bytes())?
+                .is_some()
+            || approval
+                .request
+                .target()?
+                .identity()
+                .map_err(|_| WalletError::History)?
+                != terminal.target
+            || terminal.observed_height == 0
+            || terminal.observed_state == [0; 32]
+            || terminal.included_height.is_some() == terminal.invalidating_winner.is_some()
+            || terminal
+                .included_height
+                .is_some_and(|h| h > terminal.observed_height)
+            || terminal.invalidating_winner == Some([0; 32])
+        {
+            return Err(WalletError::History);
+        }
+        for nf in &intent.inputs {
+            if self.lock_data(nf)?.is_some_and(|l| l.original == command) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(true)
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn conditional_retirement(
+        &mut self,
+        command: Id,
+    ) -> Result<Option<ConditionalRetirementData>> {
+        self.optional(&key(b"p/nam-send-retired/", &command))
+    }
     pub(crate) fn retire_included(
         &mut self,
         tx: Id,
@@ -5680,8 +5946,8 @@ fn audit_blob_engine(engine: &mut IndexedStore, blob: &BlobRef) -> Result<()> {
     Ok(())
 }
 
-/// Same calculation used by Receipt::decode, preserving ordinary two-slot
-/// framing and recovery's repeated identical certificate slot.
+/// Bound both current explicit receipt grammars before blob allocation:
+/// ordinary/recovery certificates and complete target-first conditional groups.
 pub(crate) fn receipt_parser_max(roster: &cec_core::certificate::Roster) -> Result<usize> {
     let certificate =
         cec_core::certificate::Certificate::max_size(roster).map_err(|_| WalletError::Receipt)?;
@@ -5692,7 +5958,11 @@ pub(crate) fn receipt_parser_max(roster: &cec_core::certificate::Roster) -> Resu
                 .ok_or(WalletError::Receipt)?,
         )
         .and_then(|bytes| bytes.checked_add(12))
-        .map(|bytes| bytes.min(MAX_BLOB as usize))
+        .map(|bytes| {
+            bytes
+                .max(cec_core::conditional::MAX_GROUP_BYTES)
+                .min(MAX_BLOB as usize)
+        })
         .ok_or(WalletError::Receipt)
 }
 

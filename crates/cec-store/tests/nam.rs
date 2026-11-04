@@ -197,7 +197,9 @@ impl Fixture {
             "profile_id":hex::encode(artifacts.identity()),"roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,
                 "max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
-            "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,
+            "resource_policy":{"weights":[policy.weights.public_bytes,policy.weights.decode_items,
+                policy.weights.monetary_proofs,policy.weights.auth_signatures,policy.weights.state_queries,
+                policy.weights.nullifier_writes,policy.weights.output_appends],"max_public_bytes":policy.max_public_bytes,
                 "max_work":policy.max_work.to_string()}
         })).unwrap();
         let trust = InitializationTrust {
@@ -2442,3 +2444,9 @@ mod financial_handover;
 mod dpos_prefix;
 #[path = "nam/dpos_reserve.rs"]
 mod dpos_reserve;
+
+#[path = "nam/conditional.rs"]
+mod conditional;
+
+#[path = "nam/funded_supply.rs"]
+mod funded_supply;

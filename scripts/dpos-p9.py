@@ -279,7 +279,7 @@ def execute(args,lab,before,store,build,workers,prepared_run=None):
             result['terminal_duplicate']=terminal['result'];operations.append(result)
             return result,confirmed
         for attempt in range(MAX_CAPTURES):
-            h,_=journey.prefix();prepared=journey.phase(command=dict(op='capture_reserve',pool=pool),height=h)
+            h,_=journey.prefix();prepared=journey.phase(command=dict(op='capture_reserve',fee=0,pool=pool),height=h)
             h=prepared['height'];prepared_tip=min(journey.health()[1])
             plan_id=prepared['result']['plan'];proved=journey.phase(command=dict(op='prove',plan=plan_id));candidate=shared.exact_candidate(proved,plan_id)
             need(candidate['action']==11 and candidate['outputs']==0 and candidate['output_commitment'] is None,'GENUINE_NO_OUTPUT_CAPTURE')
@@ -297,7 +297,7 @@ def execute(args,lab,before,store,build,workers,prepared_run=None):
         reopened=journey.phase('reopen');retained=[r for r in reopened['reserve_results'] if r['identity']==frozen['identity']]
         need(len(retained)==1 and retained[0]==frozen and reopened['claims']==[],'SAME_ORIGINAL_PENDING_RESULT_REOPEN')
         journey.record('pending-original-owner-reopened',reopened)
-        prepared=journey.phase(command=dict(op='realize_reserve',result=frozen['identity']))
+        prepared=journey.phase(command=dict(op='realize_reserve',fee=0,result=frozen['identity']))
         realization_plan=prepared['result']['plan'];proved=journey.phase(command=dict(op='prove',plan=realization_plan));candidate=shared.exact_candidate(proved,realization_plan)
         need(candidate['action']==12 and candidate['outputs']==1 and candidate['source']==frozen['identity'],'GENUINE_FROZEN_RESULT_REALIZATION')
         journey.record('protected-realization-opening',dict(candidate=candidate,protected_selection=proved['protected_selection'],private_generation=proved['private_generation']))

@@ -58,10 +58,13 @@ impl Config {
             || self.native_financial()
     }
     pub fn reserve_capture(self) -> bool {
-        self.local_profile == reserve_core_profile() || self.native_reserve_capture()
+        self.local_profile == reserve_core_profile()
+            || self.native_reserve_capture()
+            || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
     }
     pub fn native_financial(self) -> bool {
-        self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
+        self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
             || self.native_commission_shares()
             || self.native_reserve_capture()
@@ -360,6 +363,45 @@ impl State {
     }
     pub fn seconds(&self) -> u64 {
         self.seconds
+    }
+    /// Prospective mandatory scheduler/accountant reserve, independent of any
+    /// user offer. Count the canonical logical records inspected by complete
+    /// state validation and destination updates; physical page/cache layout is
+    /// intentionally not an input. This reserves the worst current completion
+    /// branch (all retained requests), including a snapshot/handover record.
+    pub fn mandatory_fee_resources(&self) -> Result<cec_nam::fees::ResourceUsage> {
+        let records = self
+            .pools
+            .len()
+            .checked_add(self.requests.len())
+            .and_then(|n| n.checked_add(self.commitments.len()))
+            .and_then(|n| n.checked_add(self.spent.len()))
+            .and_then(|n| n.checked_add(self.consumed.len()))
+            .and_then(|n| n.checked_add(self.blocks.len()))
+            .and_then(|n| n.checked_add(self.schedules.len()))
+            .and_then(|n| n.checked_add(self.history.len()))
+            .and_then(|n| n.checked_add(self.evidence.len()))
+            .ok_or(Reject::Bounds)?;
+        let pools = u64::try_from(self.pools.len()).map_err(|_| Reject::Bounds)?;
+        let requests = u64::try_from(self.requests.len()).map_err(|_| Reject::Bounds)?;
+        let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
+        Ok(cec_nam::fees::ResourceUsage {
+            // Fixed checkpoint framing is added by the common caller. These
+            // are mandatory native authority/evidence records, not tx bytes.
+            decode_items: 4u64
+                .checked_add(2 * pools)
+                .and_then(|n| n.checked_add(requests))
+                .ok_or(Reject::Bounds)?,
+            // Complete state checks plus pool read/modify/write, scheduled
+            // request/result updates and source/holding/snapshot records.
+            state_queries: records
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(4 * pools))
+                .and_then(|n| n.checked_add(4 * requests))
+                .and_then(|n| n.checked_add(12))
+                .ok_or(Reject::Bounds)?,
+            ..Default::default()
+        })
     }
     pub fn pool_ids(&self) -> Vec<Id> {
         self.pools.keys().copied().collect()

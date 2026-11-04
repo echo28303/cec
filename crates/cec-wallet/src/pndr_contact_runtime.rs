@@ -459,9 +459,20 @@ impl ContactRuntime {
         quote: &Quote,
         now: u64,
     ) -> Result<(WorkflowOperation, bool)> {
+        self.confirm_payment(wallet, view, command_id, quote, now, false)
+    }
+    pub(crate) fn confirm_payment(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        command_id: &str,
+        quote: &Quote,
+        now: u64,
+        reserve_only: bool,
+    ) -> Result<(WorkflowOperation, bool)> {
         let command = id(command_id)?;
         if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
-            if old.payment_quote()? != quote {
+            if old.payment_quote()? != quote || old.reserve_only() != reserve_only {
                 return Err(WalletError::Request);
             }
             return Ok((old, false));
@@ -473,9 +484,12 @@ impl ContactRuntime {
         hash.update(self.context.genesis);
         hash.update(self.own_root);
         hash.update(command);
-        wallet
-            .store
-            .pndr_workflow_confirm(command, quote, hash.finalize().into())
+        wallet.store.pndr_workflow_confirm_payment(
+            command,
+            quote,
+            hash.finalize().into(),
+            reserve_only,
+        )
     }
     pub(crate) fn supply_authority(
         &self,
@@ -555,6 +569,72 @@ impl ContactRuntime {
         wallet
             .store
             .pndr_workflow_confirm_supply(command, &approval, hash.finalize().into())
+    }
+    pub(crate) fn confirm_contribution(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        command_id: &str,
+        request: &ContributionRequest,
+        now: u64,
+    ) -> Result<(WorkflowOperation, bool)> {
+        let command = id(command_id)?;
+        if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
+            if old.contribution().is_none_or(|s| s.request != *request) {
+                return Err(WalletError::Request);
+            }
+            return Ok((old, false));
+        }
+        wallet.pndr_preflight_contribution_funding(view, request)?;
+        let (delivery, _, _) =
+            self.delivery_with_policies(wallet, view, &[], request.fee, "", None, now, true)?;
+        let approval = ContributionApproval {
+            request: request.clone(),
+            delivery,
+        };
+        if !approval.valid() {
+            return Err(WalletError::Artifact);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-PNDR-NAM-CONTRIBUTION-COMMAND\x01");
+        hash.update(self.context.network);
+        hash.update(self.context.genesis);
+        hash.update(self.own_root);
+        hash.update(command);
+        wallet
+            .store
+            .pndr_workflow_confirm_contribution(command, &approval, hash.finalize().into())
+    }
+    pub(crate) fn contribution_policy(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        approval: &ContributionApproval,
+        now: u64,
+    ) -> Result<CheckedReceivingPolicy> {
+        if !approval.valid() || digest_quote(&approval.delivery)? != approval.delivery.quote_id {
+            return Err(WalletError::Artifact);
+        }
+        WalletV2::pndr_check_contribution_target(view, &approval.request)?;
+        let (mut current, _, sender) = self.delivery_with_policies(
+            wallet,
+            view,
+            &[],
+            approval.request.fee,
+            "",
+            None,
+            now,
+            true,
+        )?;
+        if approval.delivery.valid_until > current.valid_until {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        current.valid_until = approval.delivery.valid_until;
+        current.quote_id = digest_quote(&current)?;
+        if current != approval.delivery {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(sender)
     }
     pub(crate) fn supply_policies(
         &self,
@@ -709,7 +789,14 @@ impl ContactRuntime {
         operation: &WorkflowOperation,
     ) -> Result<ActivityItem> {
         let outbox = wallet.store.pndr_outbox(&operation.native_command)?;
-        let finality = if outbox.is_some() {
+        if operation.contribution().is_some() {
+            wallet.pndr_reconcile_contribution(view, operation.native_command)?;
+        }
+        let retired = wallet
+            .store
+            .conditional_retirement(operation.native_command)?
+            .is_some();
+        let finality = if outbox.is_some() && !retired {
             match wallet.pndr_inspect_inclusion(view, crypto, operation.native_command) {
                 Ok(_) => true,
                 Err(WalletError::NotSynchronized) => false,
@@ -726,7 +813,9 @@ impl ContactRuntime {
         } else {
             InitialProtection::NotEstablished
         };
-        let financial = if finality {
+        let financial = if retired {
+            FinancialState::RetiredUncollected
+        } else if finality {
             FinancialState::VerifiedFinal
         } else if outbox.is_some() {
             FinancialState::OutcomeUncertain
@@ -747,6 +836,8 @@ impl ContactRuntime {
             transaction_id_hex: outbox.map(|o| hex::encode(o.tx)),
             legs: operation.delivery().payments(),
             supply: operation.supply().map(|s| s.request.clone()),
+            contribution: operation.contribution().map(|s| s.request.clone()),
+            reserve_only: operation.reserve_only(),
             fee: Some(operation.delivery().fee),
             request_id: operation.delivery().request_id.clone(),
             financial,

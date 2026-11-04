@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 #[path = "protocol_handover.rs"]
 mod handover_state;
 use handover_state::SealedHandover;
+#[path = "protocol_conditional.rs"]
+mod conditional_state;
 
 pub const NATIVE_TREE_CAPACITY: u64 = 1 << 32;
 /// Current monetary proof shape, shared by exclusion and signing obligations.
@@ -63,13 +65,6 @@ impl PaymentFacts {
             || self.output_count > MAX_OUTPUT_LEAVES
         {
             return Err(Error::LimitExceeded);
-        }
-        if matches!(
-            self.authority,
-            Some(AuthorityClaim::Admission { .. } | AuthorityClaim::Entitlement { .. })
-        ) && (!self.nullifiers.is_empty() || self.output_count != 0)
-        {
-            return Err(Error::InvalidState);
         }
         let mut seen = BTreeSet::new();
         if self.nullifiers.iter().any(|nf| !seen.insert(*nf)) {
@@ -146,6 +141,9 @@ pub struct LocalState {
     checkpoint_spends: OrdMap<Id, Id>,
     checkpoint_tx: OrdSet<Id>,
     facts: OrdMap<Id, PaymentFacts>,
+    conditional: OrdMap<Id, crate::conditional::ConditionalBinding>,
+    conditional_by_contribution: OrdMap<Id, Id>,
+    conditional_slots: OrdMap<(Id, u8), Id>,
     halted: bool,
 }
 
@@ -199,6 +197,9 @@ impl LocalState {
             checkpoint_spends: OrdMap::new(),
             checkpoint_tx: OrdSet::new(),
             facts: OrdMap::new(),
+            conditional: OrdMap::new(),
+            conditional_by_contribution: OrdMap::new(),
+            conditional_slots: OrdMap::new(),
             halted: false,
         })
     }
@@ -371,7 +372,9 @@ impl LocalState {
     /// complete bounded input scope is bounded. Missing facts remain an exclusion.
     /// Only recovery-enabled networks retire committed-invalidated owners.
     fn owner_active(&self, owner: Id) -> bool {
-        !self.recovery_enabled() || self.facts.get(&owner).is_none_or(|p| !self.invalidated(p))
+        !self.conditional_retired(&owner)
+            && (!self.recovery_enabled()
+                || self.facts.get(&owner).is_none_or(|p| !self.invalidated(p)))
     }
     fn active_owner(&self, owners: &OrdMap<Id, Id>, nf: &Id) -> bool {
         owners
@@ -454,10 +457,14 @@ impl LocalState {
         if self.halted {
             return false;
         }
+        if phase == Phase::ConditionalPublish {
+            return self.conditional_signing_safe(tx);
+        }
         let known = match phase {
             Phase::Reserve => self.reserved.contains(&tx),
             Phase::Publish => self.published.contains(&tx),
             Phase::Recover => self.recovering.contains(&tx),
+            Phase::ConditionalPublish => unreachable!(),
         };
         if !known {
             return false;
@@ -499,14 +506,16 @@ impl LocalState {
                 self.local_recovery_owner.get(nf) == Some(&tx)
                     && self.recovery_owner.get(nf) == Some(&tx)
             }
-            Phase::Reserve | Phase::Publish => !self.active_owner(&self.recovery_owner, nf),
+            Phase::Reserve | Phase::Publish | Phase::ConditionalPublish => {
+                !self.active_owner(&self.recovery_owner, nf)
+            }
         })
     }
     pub fn reserve(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
         self.reserve_inner(payment, false)
     }
     /// Complete a previously prepaid, ledger-authenticated entitlement or exact
-    /// one-claim continuation obligation (at most one ordinary payout leaf).
+    /// claim continuation, including its genuinely verified liquid fee funding.
     /// The durable caller must verify the genuine operation, current ownership,
     /// exact source and prepaid completion status before selecting this path.
     /// This bypasses only optional admission after the last handover; readiness,

@@ -77,6 +77,8 @@ pub struct BlockEvidence {
     pub validator_hash: Id,
     pub result_hash: Id,
     pub state_hash: Id,
+    pub resource_usage: [u64; 7],
+    pub fee_rates: Vec<[u128; 2]>,
 }
 
 /// Counters from genuine paged tree operations. None from a failed candidate
@@ -559,7 +561,8 @@ fn native_powers(keys: &BTreeSet<Id>, powers: &[u64]) -> Result<Vec<NativePower>
 // otherwise correctly signed RPC-supplied voting-power vector.
 fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
     let profile = staking.config().local_profile;
-    profile == cec_core::pndr_s28_capacity::DposI5Local::identity()
+    profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
+        || profile == cec_core::pndr_s28_capacity::DposI5Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
@@ -766,7 +769,13 @@ pub(crate) fn replay_batch_controlled(
     end_height: u64,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
-    mut apply: impl FnMut(BlockContext, Id, &[Vec<u8>], &NativeBlockInput) -> Result<Id, ReplayError>,
+    mut apply: impl FnMut(
+        BlockContext,
+        Id,
+        &[Vec<u8>],
+        &NativeBlockInput,
+    )
+        -> Result<(Id, cec_nam::fees::ResourceUsage, Vec<[u128; 2]>), ReplayError>,
 ) -> Result<CompletedBatch, ReplayError> {
     let mut work = ReplayWork::default();
     let result = (|| {
@@ -928,7 +937,8 @@ pub(crate) fn replay_batch_controlled(
                     Vec::new()
                 },
             };
-            let state_hash = apply(context, last_header_app_hash, &entries, &native)?;
+            let (state_hash, resource_usage, fee_rates) =
+                apply(context, last_header_app_hash, &entries, &native)?;
             let item = BlockEvidence {
                 height,
                 consensus_time,
@@ -939,6 +949,8 @@ pub(crate) fn replay_batch_controlled(
                 validator_hash: id(&block.native_validators_hash_hex)?,
                 result_hash: id(&block.native_post_results_hash_hex)?,
                 state_hash,
+                resource_usage: resource_usage.terms(),
+                fee_rates,
             };
             work.add(&ReplayWork {
                 native_files: 2 + u64::from(block.validator_bytes > 0),
@@ -1055,7 +1067,11 @@ impl VerifiedReplay {
                         ledger.prepare_with_context(&crypto, context, entries)?
                     };
                     ledger.activate(&prepared)?;
-                    Ok(ledger.state_hash())
+                    Ok((
+                        ledger.state_hash(),
+                        prepared.resource_usage(),
+                        prepared.fee_rates().to_vec(),
+                    ))
                 },
             )?;
             work.add(&batch.work)?;
@@ -1194,7 +1210,11 @@ impl VerifiedReplay {
                         ledger.prepare_with_context(&crypto, context, entries)?
                     };
                     ledger.activate(&prepared)?;
-                    Ok(ledger.state_hash())
+                    Ok((
+                        ledger.state_hash(),
+                        prepared.resource_usage(),
+                        prepared.fee_rates().to_vec(),
+                    ))
                 },
             )?;
             work.add(&batch.work)?;

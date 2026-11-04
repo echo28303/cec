@@ -551,6 +551,8 @@ mod tests {
             validator_hash: [7; 32],
             result_hash: [8; 32],
             state_hash: [9; 32],
+            resource_usage: [0; 7],
+            fee_rates: vec![],
         }
     }
     fn evidence_root(path: &Path, item: &BlockEvidence) -> Vec<u8> {

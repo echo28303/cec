@@ -2,6 +2,7 @@
 
 pub mod block_context;
 pub mod certificate;
+pub mod conditional;
 mod certificate_cache;
 pub mod cj;
 pub mod handover;
@@ -11,6 +12,7 @@ pub mod pndr_arrangement;
 pub mod pndr_authority_renewal;
 pub mod pndr_directory;
 pub mod pndr_nam_binding;
+pub mod pndr_nam_s10_binding;
 pub mod pndr_p10_binding;
 pub mod pndr_p11_binding;
 pub mod pndr_p6_binding;

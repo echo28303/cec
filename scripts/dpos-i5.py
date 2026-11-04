@@ -872,8 +872,8 @@ class Journey:
         entitlements = [row for row in generated['genesis_entitlements']
                         if row['owner_hex'] == owners['carol'] and row['role'] == 'delegation']
         need(len(entitlements) == 1, 'EXACT_GENESIS_DELEGATOR_ENTITLEMENT')
-        adoption = self.operation(config, {'op': 'adopt', 'entitlement': entitlements[0]['identity_hex']})
-        request = self.operation(config, {'op': 'request', 'claim': adoption['planned']['outputs'][0],
+        adoption = self.operation(config, {'op': 'adopt', 'fee': 0, 'entitlement': entitlements[0]['identity_hex']})
+        request = self.operation(config, {'op': 'request', 'fee': 0, 'claim': adoption['planned']['outputs'][0],
                                          'units': 2048000000000001}, confirm=False)
         parameters = read_json(ROOT/'prospective-plan.json')['native']
         initial, epoch = parameters['initial_height'], parameters['epoch_blocks']
@@ -911,15 +911,15 @@ class Journey:
         need(result is not None and result['effective_height'] == effective
              and result['requested_units'] == 2048000000000001
              and result['reserve_quanta'] % 4096 != 0, 'AUTHENTICATED_FRACTIONAL_EXIT')
-        realization = self.operation(restored_config, {'op': 'realize', 'claim': request['planned']['outputs'][-1]})
+        realization = self.operation(restored_config, {'op': 'realize', 'fee': 0, 'claim': request['planned']['outputs'][-1]})
         maturity = int(result['maturity_seconds'])
         self.until(self.time_hint, lambda seconds: seconds >= maturity, 'NATIVE_MATURITY_OBSERVATION', 7200)
         self.owner(restored_config, {'op': 'sync', 'height': self.current()})
         mature, _ = self.phase('status', restored=True, request=request_id)
         need(mature['native_seconds'] >= maturity and mature['exit_result'] == result,
              'AUTHENTICATED_ORIGINAL_MATURITY_AND_RESULT')
-        closure = self.operation(restored_config, {'op': 'close', 'claim': realization['planned']['outputs'][0]})
-        redemption = self.operation(restored_config, {'op': 'redeem', 'claim': closure['planned']['outputs'][0]})
+        closure = self.operation(restored_config, {'op': 'close', 'fee': 0, 'claim': realization['planned']['outputs'][0]})
+        redemption = self.operation(restored_config, {'op': 'redeem', 'fee': 0, 'claim': closure['planned']['outputs'][0]})
         return self.finish_after_redemption(adoption, request, recovered_request, request_id,
             snapshot, effective, offline, result, realization, closure, redemption)
 

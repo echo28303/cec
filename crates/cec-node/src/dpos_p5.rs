@@ -114,6 +114,22 @@ pub(crate) async fn control(
     .await
 }
 
+/// Same nonfinancial H01 controls under the exact fresh S10 permit. This API
+/// cannot vote, fabricate a receipt or assert readiness by caller declaration.
+pub(crate) async fn control_nam_s10(
+    node: Arc<Node>,
+    action: cec_api::dpos_p6::Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    control_for_profile(
+        node,
+        action.into(),
+        authorization,
+        cec_core::pndr_s28_capacity::NamS10Local::identity(),
+    )
+    .await
+}
+
 pub(crate) async fn control_p6(
     node: Arc<Node>,
     action: cec_api::dpos_p6::Action,

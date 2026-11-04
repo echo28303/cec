@@ -211,6 +211,7 @@ impl RootMembership for PreloadedRoot {
 #[derive(Clone)]
 pub struct CheckedEntry {
     pub(crate) id: Id,
+    pub(crate) fee_group: Option<cec_core::conditional::FeeGroup>,
     pub(crate) payments: Vec<VerifiedPayment>,
     pub(crate) control: Option<Control>,
     pub(crate) seal_payment: Option<VerifiedPayment>,
@@ -262,6 +263,8 @@ pub struct Overlay {
     pub(crate) fee_holding: Option<crate::FeeHolding>,
 }
 pub struct Evaluation {
+    pub(crate) resource_usage: cec_nam::fees::ResourceUsage,
+    pub(crate) fee_rates: Vec<[u128; 2]>,
     pub(crate) block_context: crate::BlockContext,
     pub(crate) height: u64,
     pub(crate) input_hash: Id,
@@ -298,6 +301,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         self.native = Some(native.clone());
         self
     }
+    pub(crate) fn context_for_fees(&self) -> Context {
+        self.context
+    }
     pub fn payment_context(&self) -> PaymentContext {
         PaymentContext {
             network_id: self.context.network,
@@ -306,7 +312,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             fee: self.descriptor.fee(),
         }
     }
-    fn decode_receipt<'b>(&self, framed: &'b [u8]) -> Result<Receipt<'b>> {
+    pub(crate) fn decode_receipt<'b>(&self, framed: &'b [u8]) -> Result<Receipt<'b>> {
         let state = self.view.staking();
         let height = self
             .view
@@ -377,7 +383,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             self.descriptor.limits().max_checkpoint_bytes,
         )?))
     }
-    fn verify(&mut self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
+    pub(crate) fn verify(&mut self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
         if self.descriptor.dpos_reward_only() {
             return Err(LedgerError::UnsupportedKind);
         }
@@ -386,6 +392,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         if !matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::Transfer
+                | cec_nam::operation::Kind::FeeContribution { .. }
                 | cec_nam::operation::Kind::Register { .. }
                 | cec_nam::operation::Kind::Mint { .. }
                 | cec_nam::operation::Kind::Burn { .. }
@@ -404,7 +411,16 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let root = candidate.body.root.bytes();
         let present = self.view.accepted_root(&root)?;
         let registry = self.view.registry()?;
-        Ok(crypto.verify_nam_operation(
+        let verify = if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::FeeContribution { .. }
+        ) {
+            NativeCrypto::verify_nam_conditional_operation::<PreloadedRoot>
+        } else {
+            NativeCrypto::verify_nam_operation::<PreloadedRoot>
+        };
+        Ok(verify(
+            crypto,
             raw,
             self.descriptor.nam_context(),
             self.descriptor.nam_artifacts(),
@@ -437,7 +453,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         self.validate_candidate_inner(crypto, bytes)
             .map(|payment| *payment.tx_id())
     }
-    fn validate_candidate_inner(
+    pub(crate) fn validate_candidate_inner(
         &mut self,
         crypto: &NativeCrypto,
         bytes: &[u8],
@@ -572,6 +588,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         {
             return Err(cec_core::Error::InvalidState.into());
         }
+        if cec_core::conditional::FeeGroup::is_group(body) {
+            return self.validate_fee_group(crypto, body);
+        }
         if body.starts_with(cec_core::swap::ENTRY_PREFIX) {
             let control = cec_core::swap::Control::decode_entry(
                 raw,
@@ -587,6 +606,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             let p = self.validate_payment(crypto, raw)?;
             return Ok(CheckedEntry {
                 id: *p.tx_id(),
+                fee_group: None,
                 payments: vec![p],
                 control: None,
                 seal_payment: None,
@@ -638,6 +658,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         Ok(CheckedEntry {
             id,
+            fee_group: None,
             payments,
             control: Some(control),
             seal_payment,
@@ -853,12 +874,8 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut cms = BTreeSet::new();
         // One checkpoint framing item; fee holding lookup/write and current root
         // history/membership writes. These logical inputs are cache independent.
-        let mut resources = cec_nam::fees::ResourceUsage {
-            public_bytes: 4, // Canonical checkpoint list count; entries include their own frames.
-            decode_items: 1,
-            state_queries: 6, // Shared registry read plus authenticated registry write/digest.
-            ..Default::default()
-        };
+        let mut resources = crate::fee_market::checkpoint_resources(self.view.staking().as_ref())?;
+        let mut fee_rates = Vec::new();
         let mut offered = 0u128;
         let mut input = Sha256::new();
         input.update(b"CEC-PREPARED-v0\0");
@@ -882,13 +899,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update(entry);
             let checked = check(self, i, entry)?;
             // Immutable checked evidence never substitutes for mutable eligibility.
-            for p in checked.payments() {
+            for (component_index, p) in checked.payments().iter().enumerate() {
                 let candidate = p.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
-                let control = matches!(
-                    candidate.body.kind,
-                    cec_nam::operation::Kind::Register { .. }
-                        | cec_nam::operation::Kind::Rotate { .. }
-                );
+                let control = !candidate.body.needs_proof();
                 let claim = p.nam().and_then(|p| p.dpos_claim());
                 if (!control && claim.is_none() && !self.view.accepted_root(p.anchor())?)
                     || !self.unspent(p)?
@@ -953,7 +966,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         staking
                             .apply_checked_at_operation(
                                 claim,
-                                i.try_into().map_err(|_| LedgerError::Arithmetic)?,
+                                effects
+                                    .payments
+                                    .len()
+                                    .checked_add(component_index)
+                                    .ok_or(LedgerError::Arithmetic)?
+                                    .try_into()
+                                    .map_err(|_| LedgerError::Arithmetic)?,
                             )
                             .map_err(LedgerError::Staking)?;
                     }
@@ -972,38 +991,24 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 offered = offered
                     .checked_add(p.fee() as u128)
                     .ok_or(LedgerError::Arithmetic)?;
-                let candidate =
-                    cec_nam::operation::Candidate::decode(p.bytes()).map_err(LedgerError::Nam)?;
-                let mut usage =
-                    cec_nam::fees::candidate_resources(&candidate).map_err(LedgerError::Nam)?;
-                // Enclosing canonical receipt bytes and both actual quorum signature sets.
-                let mut r = Reader::new(entry, self.descriptor.limits().max_checkpoint_bytes)?;
-                let framed = r.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
-                r.finish()?;
-                let receipt = self.decode_receipt(framed)?;
-                usage.state_queries = usage
-                    .state_queries
-                    .checked_add(1 + 2 * p.commitments().len() as u64)
-                    .ok_or(LedgerError::Arithmetic)?;
-                usage.public_bytes =
-                    u64::try_from(entry.len()).map_err(|_| LedgerError::Arithmetic)?;
-                let signatures = (receipt.reserve.certificate().signature_count()
-                    + receipt.publish.certificate().signature_count())
-                    as u64;
-                usage.auth_signatures = usage
-                    .auth_signatures
-                    .checked_add(signatures)
-                    .ok_or(LedgerError::Arithmetic)?;
-                usage.decode_items = usage
-                    .decode_items
-                    .checked_add(signatures + 6)
-                    .ok_or(LedgerError::Arithmetic)?;
-                resources = resources.checked_add(usage).map_err(LedgerError::Nam)?;
-                self.descriptor
-                    .resource_policy()
-                    .check_capacity(resources)
-                    .map_err(LedgerError::Nam)?;
             }
+            let entry_usage = self.entry_resources(entry, &checked)?;
+            if !checked.payments().is_empty() {
+                fee_rates.push([
+                    checked.offered_fee()?,
+                    self.descriptor
+                        .resource_policy()
+                        .work(entry_usage)
+                        .map_err(LedgerError::Nam)?,
+                ]);
+            }
+            resources = resources
+                .checked_add(entry_usage)
+                .map_err(LedgerError::Nam)?;
+            self.descriptor
+                .resource_policy()
+                .check_capacity(resources)
+                .map_err(LedgerError::Nam)?;
             let id = checked.entry_id();
             if previous.is_some_and(|p| p >= id) {
                 return Err(LedgerError::Order);
@@ -1026,6 +1031,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         }
                     }
                 }
+            }
+            if effects
+                .payments
+                .len()
+                .checked_add(checked.payments().len())
+                .is_none_or(|n| n > self.descriptor.limits().max_checkpoint_transactions)
+            {
+                return Err(LedgerError::Capacity);
             }
             for p in checked.payments() {
                 if !monetary.insert(*p.tx_id()) {
@@ -1114,6 +1127,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             .resource_policy()
             .check_capacity(resources)
             .map_err(LedgerError::Nam)?;
+        self.check_fee_source(offered)?;
         let _checked_total = base
             .fees
             .checked_add(offered)
@@ -1215,6 +1229,8 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         let history = hash("HISTORY", &[&base.history, &height.to_le_bytes(), &ids])?;
         Ok(Evaluation {
+            resource_usage: resources,
+            fee_rates,
             block_context: if self.descriptor.swaps_enabled() || self.block_context.height == height
             {
                 self.block_context

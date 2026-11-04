@@ -168,7 +168,7 @@ fn efficiency_03_genuine_stale_parent_rechecks_state() {
             .get(&changed, 2, &entries)
             .is_none()
     );
-    app.writer = TestApplicationWriter::PublicSnapshot(changed.clone());
+    app.writer = TestApplicationWriter::PublicSnapshot(changed.clone(),0);
     for kind in [CheckTxType::New, CheckTxType::Recheck] {
         assert_ne!(
             app.check_tx(RequestCheckTx {

@@ -5,6 +5,7 @@ mod collector;
 mod dpos_p5;
 pub mod engine;
 mod error;
+mod fee_market;
 mod health;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;
@@ -524,7 +525,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if p11 {
+        let expected_profile = if descriptor.nam_s10_local() {
+            cec_core::pndr_s28_capacity::NamS10Local::identity()
+        } else if p11 {
             cec_core::pndr_s28_capacity::DposP11Local::identity()
         } else if p10 {
             cec_core::pndr_s28_capacity::DposP10Local::identity()
@@ -570,18 +573,28 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        native_validators_members_source(
-            permit.manifest(),
-            &self.engine,
-            &keys,
-            p3,
-            p5,
-            p6,
-            p7,
-            p9,
-            p10,
-            p11,
-        )?;
+        if descriptor.nam_s10_local() {
+            native_validators_exact_source(
+                permit.manifest(),
+                &self.engine,
+                &keys,
+                "cec-nam-s10-local-network-authorization-v1",
+                4,
+            )?;
+        } else {
+            native_validators_members_source(
+                permit.manifest(),
+                &self.engine,
+                &keys,
+                p3,
+                p5,
+                p6,
+                p7,
+                p9,
+                p10,
+                p11,
+            )?;
+        }
         if self.engine.expected_chain_id != original.chain_id() {
             return Err(Code::WrongNetwork);
         }
@@ -627,6 +640,13 @@ impl Node {
         }
         match request {
             Request::DposP5Control { action } => dpos_p5::control(self.clone(), action, authorization.as_deref()).await,
+            Request::NamS10FeeWindow {height} => {
+                if !self.descriptor.nam_s10_local() {return Err(Code::FastPathDisabled);}
+                if authorization.as_deref()!=Some(self.metrics_authorization.as_str()) {return Err(Code::LocalAuthRequired);}
+                self.writer.set_nam_s10_fee_window(height).map_err(error::store)?;
+                Ok(json!({"status":"LOCAL_OPTIONAL_WINDOW","height":height,"head":self.writer.committed_head().map_err(error::store)?.height}))
+            },
+            Request::NamS10Control { action } => dpos_p5::control_nam_s10(self.clone(),action,authorization.as_deref()).await,
             Request::DposP6Control { action } => dpos_p5::control_p6(self.clone(), action, authorization.as_deref()).await,
             Request::DposP7Control { action } => dpos_p5::control_p7(self.clone(), action, authorization.as_deref()).await,
             Request::DposP9Control { action } => dpos_p5::control_p9(self.clone(), action, authorization.as_deref()).await,
@@ -653,6 +673,10 @@ impl Node {
                 Ok(json!({"tx_id_hex":hex::encode(tx),"status":"VALID_NOT_RESERVED"}))
             }
             Request::SubmitPayment { payment_b64 } => self.submit_payment(payment_b64).await,
+            Request::ReservePayment { payment_b64 } => fee_market::reserve(self.clone(),payment_b64).await,
+            Request::SubmitFeeContribution { target_b64,reserve_b64,payment_b64,slot } => fee_market::contribute(self.clone(),target_b64,reserve_b64,payment_b64,slot,true).await,
+            Request::CertifyFeeContribution { target_b64,reserve_b64,payment_b64,slot } => fee_market::contribute(self.clone(),target_b64,reserve_b64,payment_b64,slot,false).await,
+            Request::SubmitFeeGroup { group_b64 } => fee_market::submit(self.clone(),group_b64).await,
             Request::SubmitRecovery { payment_b64 } => {
                 if self.descriptor.recovery_v2_enabled() {
                     recovery::submit_seal(self.clone(), payment_b64).await
@@ -666,6 +690,14 @@ impl Node {
                 recovery::work(self.clone(), after, limit).await
             }
             Request::GetRecoveryReport { seal_id_hex } => recovery::report(self.clone(), cec_api::id(&seal_id_hex)?).await,
+            Request::GetFeeContribution {tx_id_hex} => {
+                let id=cec_api::id(&tx_id_hex)?;
+                self.read(move |node|fee_market::query(node,"fee_contribution",id)).await
+            },
+            Request::GetFeeGroup {target_id_hex} => {
+                let id=cec_api::id(&target_id_hex)?;
+                self.read(move |node|fee_market::query(node,"fee_group",id)).await
+            },
             Request::GetPaymentStatus { tx_id_hex } => {
                 let tx = cec_api::id(&tx_id_hex)?;
                 self.read(move |node| node.local_status(tx)).await
@@ -850,14 +882,27 @@ fn native_validators_members_source(
     } else {
         "cec-dpos-i5-local-network-authorization-v1"
     };
-    if manifest["schema_version"] != schema
-        || keys.len()
-            != if p3 || p5 || p6 || p7 || p9 || p10 || p11 {
-                4
-            } else {
-                1
-            }
-    {
+    native_validators_exact_source(
+        manifest,
+        engine,
+        keys,
+        schema,
+        if p3 || p5 || p6 || p7 || p9 || p10 || p11 {
+            4
+        } else {
+            1
+        },
+    )
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+fn native_validators_exact_source(
+    manifest: &Value,
+    engine: &engine::Engine,
+    keys: &[Id],
+    schema: &str,
+    members: usize,
+) -> Result<()> {
+    if manifest["schema_version"] != schema || keys.len() != members {
         return Err(Code::WrongProfile);
     }
     let nodes = manifest["nodes"]
@@ -1313,5 +1358,46 @@ fn p9_native_history_route_refuses_prior_profiles_and_incomplete_members() {
             &permit, &engine, &keys, false, true, false, false, true, false, false
         ),
         Err(Code::WrongNetwork)
+    );
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn s10_native_history_source_requires_exact_permit_and_complete_roster() {
+    let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let engine = engine::Engine {
+        address: "127.0.0.1:26657".parse().unwrap(),
+        max_response: cec_api::MAX_NATIVE_VALIDATORS,
+        expected_chain_id: "s10-component".into(),
+        expected_node_id: "node-0".into(),
+    };
+    let nodes=keys.iter().enumerate().map(|(i,key)|json!({"engine_node_id":format!("node-{i}"),"engine_rpc":format!("127.0.0.1:{}",26657+i),"comet_public_key_hex":hex::encode(key)})).collect::<Vec<_>>();
+    let mut permit =
+        json!({"schema_version":"cec-nam-s10-local-network-authorization-v1","nodes":nodes});
+    let check = |v: &Value| {
+        native_validators_exact_source(
+            v,
+            &engine,
+            &keys,
+            "cec-nam-s10-local-network-authorization-v1",
+            4,
+        )
+    };
+    assert_eq!(check(&permit), Ok(()));
+    permit["schema_version"] = json!("cec-dpos-s05-p6-local-network-authorization-v1");
+    assert_eq!(check(&permit), Err(Code::WrongProfile));
+    permit["schema_version"] = json!("cec-nam-s10-local-network-authorization-v1");
+    permit["nodes"][3] = permit["nodes"][2].clone();
+    assert_eq!(check(&permit), Err(Code::WrongNetwork));
+    assert!(serde_json::from_value::<Request>(json!({"operation":"nam_s10_control","action":{"kind":"vote","phase":"reserve","payment_b64":"AA==","reservation_b64":null,"continuation":false}})).is_err());
+    assert!(
+        serde_json::from_value::<Request>(json!({"operation":"nam_s10_fee_window","height":"1"}))
+            .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Request>(
+            json!({"operation":"nam_s10_fee_window","height":1,"cancel":true})
+        )
+        .is_err()
     );
 }

@@ -6,20 +6,29 @@ use cec_core::certificate::Roster;
 use cec_ledger::{ConsensusTime, NativeBlockInput, NativePower};
 use cec_store::VoteOutcome;
 
-fn fixture(public: &[Id; 4]) -> Fixture {
-    fixture_with_commission(public, false, 1)
+pub(super) fn fixture(public: &[Id; 4]) -> Fixture {
+    fixture_with_commission(public, false, 1, false, None)
 }
 /// Same authenticated fixed-four core fixture, with rates selected prospectively.
 pub(super) fn commissioned_fixture(public: &[Id; 4]) -> Fixture {
-    fixture_with_commission(public, true, 1)
+    fixture_with_commission(public, true, 1, false, None)
 }
 /// P8-only monetary scale, selected prospectively in genuine genesis instructions.
 /// Existing P4/P7 fixtures retain scale one and their original allocations.
 pub(super) fn commissioned_fixture_scaled(public: &[Id; 4], scale: u64) -> Fixture {
     assert!(scale > 0);
-    fixture_with_commission(public, true, scale)
+    fixture_with_commission(public, true, scale, false, None)
 }
-fn fixture_with_commission(public: &[Id; 4], commissioned: bool, scale: u64) -> Fixture {
+pub(super) fn fee_fixture(public: &[Id; 4], policy: ResourcePolicy) -> Fixture {
+    fixture_with_commission(public, false, 1, true, Some(policy))
+}
+fn fixture_with_commission(
+    public: &[Id; 4],
+    commissioned: bool,
+    scale: u64,
+    selector_extra: bool,
+    selected_policy: Option<ResourcePolicy>,
+) -> Fixture {
     let base = Fixture::new(public[0]);
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
@@ -39,41 +48,24 @@ fn fixture_with_commission(public: &[Id; 4], commissioned: bool, scale: u64) -> 
         amount: 50 * gp::TRILLION,
         owner: owner(44),
     });
+    if selector_extra {
+        let reserve = allocations
+            .iter_mut()
+            .find(|a| a.asset == NATIVE && a.ordinal == 2)
+            .unwrap();
+        reserve.amount = reserve.amount.checked_sub(30).unwrap();
+        allocations.push(Allocation {
+            asset: NATIVE,
+            ordinal: 4,
+            amount: 30,
+            owner: owner(99),
+        });
+    }
     allocations.sort_by_key(|a| (a.asset, a.ordinal));
     let bootstrap = original.bootstrap().encode().unwrap();
     let registry = supply::encode_registry(original.native(), original.tokens()).unwrap();
     let allocation_bytes = supply::encode_allocations(&allocations).unwrap();
-    let ordinary = genesis::build(
-        &GenesisConfig {
-            bootstrap: &bootstrap,
-            registry: &registry,
-            allocations: &allocation_bytes,
-        },
-        base.artifacts.identity(),
-        base.genesis.context().policy,
-    )
-    .unwrap();
-    let base = Fixture::complete(
-        public[0],
-        base.artifacts,
-        base.prover,
-        ordinary,
-        ResourcePolicy {
-            weights: ResourceUsage {
-                public_bytes: 1,
-                decode_items: 1,
-                monetary_proofs: 1,
-                auth_signatures: 1,
-                state_queries: 1,
-                nullifier_writes: 1,
-                output_appends: 1,
-            },
-            max_public_bytes: 1_048_576,
-            max_work: 2_000_000,
-        },
-    );
-    let state = base.genesis.allocations();
-    let policy = ResourcePolicy {
+    let policy = selected_policy.unwrap_or(ResourcePolicy {
         weights: ResourceUsage {
             public_bytes: 1,
             decode_items: 1,
@@ -85,7 +77,19 @@ fn fixture_with_commission(public: &[Id; 4], commissioned: bool, scale: u64) -> 
         },
         max_public_bytes: 1_048_576,
         max_work: 2_000_000,
-    };
+    });
+    let ordinary = genesis::build(
+        &GenesisConfig {
+            bootstrap: &bootstrap,
+            registry: &registry,
+            allocations: &allocation_bytes,
+        },
+        base.artifacts.identity(),
+        policy.id().unwrap(),
+    )
+    .unwrap();
+    let base = Fixture::complete(public[0], base.artifacts, base.prover, ordinary, policy);
+    let state = base.genesis.allocations();
     let finalizer = SigningKey::from_bytes(&[41; 32]);
     let mut plan = gp::Plan {
         config: gp::Config {
@@ -239,7 +243,7 @@ fn fixture_with_commission(public: &[Id; 4], commissioned: bool, scale: u64) -> 
     f
 }
 
-fn context(height: u64) -> BlockContext {
+pub(super) fn context(height: u64) -> BlockContext {
     BlockContext {
         time: Some(ConsensusTime {
             seconds: height as i64,
@@ -248,7 +252,7 @@ fn context(height: u64) -> BlockContext {
         ..block(height)
     }
 }
-fn native(ledger: &Ledger, height: u64) -> NativeBlockInput {
+pub(super) fn native(ledger: &Ledger, height: u64) -> NativeBlockInput {
     let powers = |h| {
         let mut ps = ledger
             .staking()
@@ -271,25 +275,30 @@ fn native(ledger: &Ledger, height: u64) -> NativeBlockInput {
         evidence: vec![],
     }
 }
-fn config(root: &std::path::Path, i: usize) -> WriterConfig {
+pub(super) fn config(root: &std::path::Path, i: usize) -> WriterConfig {
     WriterConfig {
         database: root.join(format!("db-{i}")),
         identity: root.join(format!("identity-{i}")),
     }
 }
-fn limits() -> cec_store::WriterResourceLimits {
+pub(super) fn limits() -> cec_store::WriterResourceLimits {
     cec_store::WriterResourceLimits {
         max_journal_bytes: 64 * 1024 * 1024 * 1024,
         ..Default::default()
     }
 }
-fn vote(outcome: VoteOutcome) -> Vote {
+pub(super) fn vote(outcome: VoteOutcome) -> Vote {
     match outcome {
         VoteOutcome::Vote(pending) => pending.vote,
         other => panic!("expected durable vote, got {other:?}"),
     }
 }
-fn certificate(ledger: &Ledger, roster: &Roster, phase: Phase, votes: &[Vote]) -> Certificate {
+pub(super) fn certificate(
+    ledger: &Ledger,
+    roster: &Roster,
+    phase: Phase,
+    votes: &[Vote],
+) -> Certificate {
     assert!(!votes.is_empty());
     Certificate::collect(&ledger.context(), roster, phase, votes[0].tx, votes).unwrap()
 }
@@ -299,7 +308,10 @@ fn entry(payment: &[u8], reserve: &Certificate, publish: &Certificate) -> Vec<u8
     put_bytes(&mut framed, &receipt).unwrap();
     framed
 }
-fn advance(writers: &[DurableWriter], entries: &[Vec<u8>]) -> (BlockContext, NativeBlockInput) {
+pub(super) fn advance(
+    writers: &[DurableWriter],
+    entries: &[Vec<u8>],
+) -> (BlockContext, NativeBlockInput) {
     let before = writers[0].snapshot().unwrap();
     let h = before.height() + 1;
     let ctx = context(h);

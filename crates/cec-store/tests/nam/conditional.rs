@@ -1,0 +1,747 @@
+//! COMPONENT DATA: genuine funded NAM proofs/certificates and guarded databases;
+//! synthetic native block inputs, never a native-network qualification claim.
+use super::financial_handover::{advance, certificate, config, context, limits, native, vote};
+use super::*;
+use cec_core::{
+    conditional::{ConditionalBinding, ConditionalEntry, FeeGroup},
+    handover::{Completion, Manifest},
+};
+use cec_store::VoteOutcome;
+
+fn fixture(public: &[Id; 4]) -> Fixture {
+    fee_profile(super::financial_handover::fixture(public))
+}
+fn fee_profile(mut f: Fixture) -> Fixture {
+    let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
+    descriptor["schema_version"] = json!("cec-network-nam-s10-local-v1");
+    descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
+        cec_core::pndr_s28_capacity::NamS10Local::identity()
+    ));
+    f.descriptor = cj::encode(&descriptor).unwrap();
+    f.trust.descriptor = cec_ledger::descriptor_digest(&f.descriptor);
+    f
+}
+
+fn spend(f: &Fixture, ledger: &Ledger, position: usize, secret: u64) -> SpendWitness {
+    SpendWitness::new(
+        f.genesis.opening(position).unwrap(),
+        field(secret).field(),
+        ledger.tree().nam_witness(position as u64).unwrap(),
+    )
+    .unwrap()
+}
+fn source(f: &Fixture, secret: u64) -> usize {
+    f.genesis
+        .commitments()
+        .iter()
+        .enumerate()
+        .find_map(|(i, _)| {
+            let note = f.genesis.opening(i).unwrap();
+            (note.asset == NATIVE && note.owner == owner(secret)).then_some(i)
+        })
+        .unwrap()
+}
+fn pins(f: &Fixture) -> String {
+    [
+        f.trust.genesis.artifact,
+        f.trust.genesis.proof,
+        f.trust.genesis.policy,
+        f.trust.descriptor,
+    ]
+    .into_iter()
+    .map(hex::encode)
+    .collect::<Vec<_>>()
+    .join(",")
+}
+fn interruption_child() {
+    let root = PathBuf::from(std::env::var("CEC_NAM_S10_STAGE_CHILD").unwrap());
+    let pins = std::env::var("CEC_NAM_S10_PINS")
+        .unwrap()
+        .split(',')
+        .map(|v| hex::decode(v).unwrap().try_into().unwrap())
+        .collect::<Vec<Id>>();
+    let trust = InitializationTrust {
+        genesis: Trust {
+            artifact: pins[0],
+            proof: pins[1],
+            policy: pins[2],
+        },
+        descriptor: pins[3],
+    };
+    let crypto = NativeCrypto::new();
+    let ledger = Ledger::initialize_nam(
+        &crypto,
+        Arc::new(Artifacts::derive().unwrap()),
+        &std::fs::read(root.join("descriptor.json")).unwrap(),
+        &std::fs::read(root.join("genesis.bin")).unwrap(),
+        &trust,
+    )
+    .unwrap();
+    let writer = DurableWriter::open_nam_with_limits(config(&root, 0), ledger, limits()).unwrap();
+    let ledger = writer.snapshot().unwrap();
+    let h = ledger.height() + 1;
+    let ctx = context(h);
+    let n = native(&ledger, h);
+    let entry = std::fs::read(root.join("group-entry.bin")).unwrap();
+    writer
+        .prepare_checkpoint_with_native_context(ctx, &[entry], ctx.engine_hash.unwrap(), &n)
+        .unwrap();
+    // Abrupt exit after the genuine atomic Stage and before activation or reply.
+    // No Rust/RocksDB destructor runs; parent reopens the SAME stores.
+    std::process::exit(74);
+}
+
+#[test]
+#[ignore = "S10 genuine conditional proofs, four guarded writers, H01 and Stage process interruption"]
+fn genuine_conditional_group_handover_stage_reopen_and_retired_funding_reuse() {
+    if std::env::var_os("CEC_NAM_S10_STAGE_CHILD").is_some() {
+        interruption_child();
+    }
+    let directory = Directory::new();
+    let identities = (0..4)
+        .map(|i| ProvisionedIdentity::provision(&config(&directory.0, i).identity).unwrap())
+        .collect::<Vec<_>>();
+    let public: [Id; 4] = identities
+        .iter()
+        .map(ProvisionedIdentity::public_key)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let f = fixture(&public);
+    let crypto = NativeCrypto::new();
+    let initial = f.ledger(&crypto);
+    std::fs::write(directory.0.join("descriptor.json"), &f.descriptor).unwrap();
+    std::fs::write(directory.0.join("genesis.bin"), &f.genesis_bytes).unwrap();
+    std::fs::write(directory.0.join("pins.txt"), pins(&f)).unwrap();
+    eprintln!("S10 COMPONENT: fresh four-writer fixture constructed");
+    assert!(!initial.descriptor().network_admission_allowed());
+    let mut writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            DurableWriter::create_nam_with_limits(
+                config(&directory.0, i),
+                id,
+                f.ledger(&crypto),
+                limits(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let pos_t = source(&f, 11);
+    let pos_c = source(&f, 77);
+    let pos_l = source(&f, 88);
+    let target = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Payment,
+            vec![spend(&f, &initial, pos_t, 11)],
+            &[output(
+                NATIVE,
+                f.genesis.opening(pos_t).unwrap().amount - 1,
+                22,
+            )],
+            1,
+        )
+        .unwrap();
+    let target_id = Candidate::decode(&target).unwrap().identity().unwrap();
+    let old = initial.cec_roster_at(1).unwrap();
+    let votes = writers
+        .iter()
+        .map(|w| vote(w.reserve(&target).unwrap()))
+        .collect::<Vec<_>>();
+    let reserve = certificate(&initial, &old, Phase::Reserve, &votes);
+    let reserve_bytes = reserve.encode().unwrap();
+    std::fs::write(directory.0.join("target.bin"), &target).unwrap();
+    std::fs::write(directory.0.join("target-reserve.bin"), &reserve_bytes).unwrap();
+    let exclusion = cec_nam::fees::exclusion_evidence_id(
+        f.genesis.context().identity(),
+        target_id,
+        &reserve_bytes,
+    )
+    .unwrap();
+    let make = |position, secret, fee, slot| {
+        let bytes = f
+            .prover
+            .build(
+                f.genesis.context(),
+                TransferKind::Contribution {
+                    target: target_id,
+                    exclusion,
+                },
+                vec![spend(&f, &initial, position, secret)],
+                &[output(
+                    NATIVE,
+                    f.genesis.opening(position).unwrap().amount - fee,
+                    secret,
+                )],
+                fee,
+            )
+            .unwrap();
+        let id = Candidate::decode(&bytes).unwrap().identity().unwrap();
+        let binding = ConditionalBinding {
+            context: f.genesis.context().identity(),
+            target: target_id,
+            contribution: id,
+            exclusion,
+            slot,
+        };
+        let pending = writers
+            .iter()
+            .map(|w| {
+                match w
+                    .conditional_publish(&target, &bytes, &reserve_bytes, binding)
+                    .unwrap()
+                {
+                    VoteOutcome::Vote(v) => v,
+                    _ => panic!("conditional vote missing"),
+                }
+            })
+            .collect::<Vec<_>>();
+        let votes = pending.iter().map(|v| v.vote.clone()).collect::<Vec<_>>();
+        let cert = certificate(&initial, &old, Phase::ConditionalPublish, &votes);
+        std::fs::write(directory.0.join(format!("contribution-{slot}.bin")), &bytes).unwrap();
+        std::fs::write(
+            directory.0.join(format!("binding-{slot}.bin")),
+            binding.encode().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.0.join(format!("conditional-{slot}.bin")),
+            cert.encode().unwrap(),
+        )
+        .unwrap();
+        (bytes, binding, cert, pending)
+    };
+    let (addition, binding, conditional, original_votes) = make(pos_c, 77, 9, 0);
+    let (late, late_binding, late_certificate, late_votes) = make(pos_l, 88, 5, 1);
+    eprintln!("S10 COMPONENT: original target/C/L proofs and conditional votes retained");
+    let original = writers[0]
+        .conditional_publish(&target, &addition, &reserve_bytes, binding)
+        .unwrap();
+    assert_eq!(original, VoteOutcome::Vote(original_votes[0].clone()));
+    assert!(writers[0].reserve(&addition).is_err());
+    assert!(writers[0].publish(&addition, &reserve_bytes).is_err());
+    let mut wrong = binding;
+    wrong.slot = 1;
+    assert!(
+        writers[0]
+            .conditional_publish(&target, &addition, &reserve_bytes, wrong)
+            .is_err()
+    );
+    let c_nf = Candidate::decode(&addition).unwrap().body.nullifiers[0].bytes();
+    let l_nf = Candidate::decode(&late).unwrap().body.nullifiers[0].bytes();
+    assert!(!initial.spends().contains_key(&c_nf));
+    assert!(!initial.spends().contains_key(&l_nf));
+    // Ordinary own-database reopen retains exact pending signatures and locks.
+    drop(writers.remove(0));
+    writers.insert(
+        0,
+        DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), limits())
+            .unwrap(),
+    );
+    assert_eq!(
+        writers[0]
+            .conditional_publish(&target, &addition, &reserve_bytes, binding)
+            .unwrap(),
+        original
+    );
+    // The maintained deterministic epoch snapshot changes authority even when
+    // powers are unchanged. No new stake claim or membership action is created.
+    while writers[0].snapshot().unwrap().height() < 241 {
+        advance(&writers, &[]);
+    }
+    let before = writers[0].snapshot().unwrap();
+    let current = before.cec_roster_at(before.height() + 1).unwrap();
+    assert_ne!(old.authority_tag(), current.authority_tag());
+    eprintln!("S10 COMPONENT: supported unchanged-power epoch transition reached");
+    let transition = writers[0].handover_transition().unwrap();
+    let reports = writers
+        .iter()
+        .map(|w| w.seal_financial(&transition).unwrap())
+        .collect::<Vec<_>>();
+    for report in &reports {
+        assert!(report.projection.conditional.contains(&binding));
+        assert!(report.projection.conditional.contains(&late_binding));
+        assert!(report.projection.facts.iter().any(|p| p.tx == target_id));
+    }
+    let manifest = Manifest::new(reports, &old, &current).unwrap();
+    let acks = writers
+        .iter()
+        .map(|w| w.install_financial(&manifest).unwrap())
+        .collect::<Vec<_>>();
+    drop(writers.remove(0));
+    writers.insert(
+        0,
+        DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), limits())
+            .unwrap(),
+    );
+    assert!(!writers[0].financial_handover_status().unwrap().ready);
+    let completion = Completion { manifest, acks };
+    for w in &writers {
+        w.release_financial(&completion).unwrap();
+    }
+    let resumed = writers[0]
+        .continue_conditional_publish(&target, &addition, &reserve_bytes, binding)
+        .unwrap();
+    assert_eq!(vote(resumed).tx, binding.statement_id().unwrap());
+    assert!(
+        writers[0]
+            .validate_vote_emission(&original_votes[0])
+            .is_err()
+    );
+    let group = FeeGroup {
+        target: target.clone(),
+        reserve: reserve_bytes.clone(),
+        publish: None,
+        additions: vec![ConditionalEntry {
+            payment: addition.clone(),
+            binding,
+            certificate: conditional.encode().unwrap(),
+        }],
+    };
+    let group_bytes = group.encode().unwrap();
+    let mut framed = vec![];
+    put_bytes(&mut framed, &group_bytes).unwrap();
+    for w in &writers {
+        w.learn_fee_group(&group_bytes).unwrap();
+    }
+    assert_eq!(
+        writers[0].artifact("fee_group", &target_id).unwrap(),
+        Some(group_bytes.clone())
+    );
+    eprintln!("S10 COMPONENT: conditional H01 seal/install/reopen/release completed");
+    let pre_stage = writers[0].snapshot().unwrap();
+    std::fs::write(directory.0.join("descriptor.json"), &f.descriptor).unwrap();
+    std::fs::write(directory.0.join("genesis.bin"), &f.genesis_bytes).unwrap();
+    std::fs::write(directory.0.join("group-entry.bin"), &framed).unwrap();
+    drop(writers.remove(0));
+    let status=std::process::Command::new(std::env::current_exe().unwrap()).arg("conditional::genuine_conditional_group_handover_stage_reopen_and_retired_funding_reuse").arg("--exact").arg("--ignored").arg("--nocapture").env("CEC_NAM_S10_STAGE_CHILD",&directory.0).env("CEC_NAM_S10_PINS",pins(&f)).status().unwrap();
+    assert_eq!(status.code(), Some(74));
+    writers.insert(
+        0,
+        DurableWriter::open_nam_with_limits(config(&directory.0, 0), f.ledger(&crypto), limits())
+            .unwrap(),
+    );
+    assert_eq!(
+        writers[0].snapshot().unwrap().state_hash(),
+        pre_stage.state_hash()
+    );
+    assert!(!writers[0].snapshot().unwrap().spends().contains_key(&c_nf));
+    assert!(!writers[0].snapshot().unwrap().spends().contains_key(&l_nf));
+    let h = pre_stage.height() + 1;
+    let ctx = context(h);
+    let n = native(&pre_stage, h);
+    let mut expected = None;
+    for w in &writers {
+        let stage = w
+            .prepare_checkpoint_with_native_context(
+                ctx,
+                &[framed.clone()],
+                ctx.engine_hash.unwrap(),
+                &n,
+            )
+            .unwrap();
+        let again = w
+            .prepare_checkpoint_with_native_context(
+                ctx,
+                &[framed.clone()],
+                ctx.engine_hash.unwrap(),
+                &n,
+            )
+            .unwrap();
+        assert_eq!(stage.input_hash, again.input_hash);
+        w.commit_checkpoint(h, stage.input_hash).unwrap();
+        w.commit_checkpoint(h, stage.input_hash).unwrap();
+        let ledger = w.snapshot().unwrap();
+        if let Some(hash) = expected {
+            assert_eq!(ledger.state_hash(), hash);
+        } else {
+            expected = Some(ledger.state_hash());
+        }
+        assert_eq!(ledger.collected_fees(), 0);
+        assert_eq!(ledger.tree_size(), initial.tree_size() + 2);
+        assert!(ledger.spends().contains_key(&c_nf));
+        assert!(!ledger.spends().contains_key(&l_nf));
+        let funding = ledger.staking().unwrap().funding_record(h).unwrap();
+        assert_eq!(funding.fee_atoms, 10);
+        assert_eq!(
+            funding
+                .allocations
+                .values()
+                .map(|p| p.allocation_atoms)
+                .sum::<u64>(),
+            funding.reward_atoms + 10
+        );
+        assert!(
+            w.conditional_publish(&target, &late, &reserve_bytes, late_binding)
+                .is_err()
+        );
+        assert!(
+            w.validate_vote_emission(&late_votes[w.signer_index().unwrap() as usize])
+                .is_err()
+        );
+    }
+    eprintln!("S10 COMPONENT: interrupted Stage/reopen/exact commit and fee10 pool join completed");
+    let settled = writers[0].snapshot().unwrap();
+    let reuse = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Payment,
+            vec![spend(&f, &settled, pos_l, 88)],
+            &[
+                output(NATIVE, 10, 22),
+                output(NATIVE, f.genesis.opening(pos_l).unwrap().amount - 10, 88),
+            ],
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        Candidate::decode(&reuse).unwrap().body.nullifiers[0].bytes(),
+        l_nf
+    );
+    let roster = settled.cec_roster_at(settled.height() + 1).unwrap();
+    let rc = certificate(
+        &settled,
+        &roster,
+        Phase::Reserve,
+        &writers
+            .iter()
+            .map(|w| vote(w.reserve(&reuse).unwrap()))
+            .collect::<Vec<_>>(),
+    );
+    let pc = certificate(
+        &settled,
+        &roster,
+        Phase::Publish,
+        &writers
+            .iter()
+            .map(|w| vote(w.publish(&reuse, &rc.encode().unwrap()).unwrap()))
+            .collect::<Vec<_>>(),
+    );
+    let raw = Receipt::encode_selected(&reuse, &rc, &pc, ReceiptProfile::Nam).unwrap();
+    let mut reuse_entry = vec![];
+    put_bytes(&mut reuse_entry, &raw).unwrap();
+    advance(&writers, &[reuse_entry]);
+    let mut late_group = group;
+    late_group.additions = vec![ConditionalEntry {
+        payment: late,
+        binding: late_binding,
+        certificate: late_certificate.encode().unwrap(),
+    }];
+    for (i, w) in writers.iter().enumerate() {
+        let state = w.snapshot().unwrap();
+        assert!(state.spends().contains_key(&l_nf));
+        assert_eq!(state.tree_size(), initial.tree_size() + 4);
+        assert!(w.learn_fee_group(&late_group.encode().unwrap()).is_err());
+        let hash = state.state_hash();
+        assert!(
+            w.conditional_publish(&target, &addition, &reserve_bytes, binding)
+                .is_err()
+        );
+        assert_eq!(w.snapshot().unwrap().state_hash(), hash);
+        drop(
+            DurableWriter::open_nam_with_limits(
+                config(&directory.0, i),
+                f.ledger(&crypto),
+                limits(),
+            )
+            .err()
+            .expect("live identity must remain locked"),
+        );
+    }
+}
+
+/// Separate selector fixture: three genuine proofs and durable quorum evidence,
+/// no H01/Stage or owner journey is repeated merely to obtain candidates.
+#[test]
+#[ignore = "S10 three-proof public candidate fixture for actual ABCI selector callbacks"]
+fn genuine_public_selector_fixture() {
+    export_public_selector_fixture(false);
+}
+
+#[test]
+#[ignore = "S10 four-proof public selector fixture with a genuine low-rate addition"]
+fn genuine_public_selector_fixture_with_low_rate_addition() {
+    export_public_selector_fixture(true);
+}
+
+fn export_public_selector_fixture(include_low_rate: bool) {
+    let export = PathBuf::from(
+        std::env::var_os("CEC_NAM_S10_PUBLIC_FIXTURE_ROOT")
+            .expect("explicit owned public-fixture destination"),
+    );
+    if include_low_rate {
+        std::fs::create_dir_all(export.parent().unwrap()).unwrap();
+        // A new independently signed experiment never overwrites a preceding
+        // successful or failed fixture, nor reconstructs its signing history.
+        std::fs::create_dir(&export).unwrap();
+    }
+    let directory = Directory::new();
+    let identities = (0..4)
+        .map(|i| ProvisionedIdentity::provision(&config(&directory.0, i).identity).unwrap())
+        .collect::<Vec<_>>();
+    let public: [Id; 4] = identities
+        .iter()
+        .map(ProvisionedIdentity::public_key)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    // Primary's measured development policy, selected before this fixture's
+    // genesis, signing authority or monetary candidates exist.
+    let policy = ResourcePolicy {
+        weights: ResourceUsage {
+            public_bytes: 1,
+            decode_items: 63,
+            monetary_proofs: 884499,
+            auth_signatures: 812,
+            state_queries: 1349,
+            nullifier_writes: 84929,
+            output_appends: 134442,
+        },
+        max_public_bytes: 131072,
+        max_work: 40000000,
+    };
+    let f = fee_profile(super::financial_handover::fee_fixture(&public, policy));
+    let crypto = NativeCrypto::new();
+    let initial = f.ledger(&crypto);
+    std::fs::write(directory.0.join("descriptor.json"), &f.descriptor).unwrap();
+    std::fs::write(directory.0.join("genesis.bin"), &f.genesis_bytes).unwrap();
+    std::fs::write(directory.0.join("pins.txt"), pins(&f)).unwrap();
+    let writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            DurableWriter::create_nam_with_limits(
+                config(&directory.0, i),
+                id,
+                f.ledger(&crypto),
+                limits(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let target = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Payment,
+            vec![spend(&f, &initial, source(&f, 11), 11)],
+            &[output(NATIVE, 999, 22)],
+            1,
+        )
+        .unwrap();
+    let u = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Payment,
+            vec![spend(&f, &initial, source(&f, 99), 99)],
+            &[output(NATIVE, 10, 11), output(NATIVE, 18, 99)],
+            2,
+        )
+        .unwrap();
+    let roster = initial.cec_roster_at(1).unwrap();
+    let rc = |bytes: &[u8]| {
+        certificate(
+            &initial,
+            &roster,
+            Phase::Reserve,
+            &writers
+                .iter()
+                .map(|w| vote(w.reserve(bytes).unwrap()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let reserve = rc(&target).encode().unwrap();
+    let u_reserve = rc(&u).encode().unwrap();
+    let target_id = Candidate::decode(&target).unwrap().identity().unwrap();
+    let exclusion =
+        cec_nam::fees::exclusion_evidence_id(f.genesis.context().identity(), target_id, &reserve)
+            .unwrap();
+    let position = source(&f, 77);
+    let addition = f
+        .prover
+        .build(
+            f.genesis.context(),
+            TransferKind::Contribution {
+                target: target_id,
+                exclusion,
+            },
+            vec![spend(&f, &initial, position, 77)],
+            &[output(
+                NATIVE,
+                f.genesis.opening(position).unwrap().amount - 9,
+                77,
+            )],
+            9,
+        )
+        .unwrap();
+    let binding = ConditionalBinding {
+        context: f.genesis.context().identity(),
+        target: target_id,
+        contribution: Candidate::decode(&addition).unwrap().identity().unwrap(),
+        exclusion,
+        slot: 0,
+    };
+    let cert = certificate(
+        &initial,
+        &roster,
+        Phase::ConditionalPublish,
+        &writers
+            .iter()
+            .map(|w| {
+                vote(
+                    w.conditional_publish(&target, &addition, &reserve, binding)
+                        .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .encode()
+    .unwrap();
+    let group = FeeGroup {
+        target: target.clone(),
+        reserve: reserve.clone(),
+        publish: None,
+        additions: vec![ConditionalEntry {
+            payment: addition,
+            binding,
+            certificate: cert,
+        }],
+    };
+    let low_group = if include_low_rate {
+        let u_id = Candidate::decode(&u).unwrap().identity().unwrap();
+        let exclusion =
+            cec_nam::fees::exclusion_evidence_id(f.genesis.context().identity(), u_id, &u_reserve)
+                .unwrap();
+        let position = source(&f, 88);
+        let payment = f
+            .prover
+            .build(
+                f.genesis.context(),
+                TransferKind::Contribution {
+                    target: u_id,
+                    exclusion,
+                },
+                vec![spend(&f, &initial, position, 88)],
+                &[output(
+                    NATIVE,
+                    f.genesis.opening(position).unwrap().amount - 1,
+                    88,
+                )],
+                1,
+            )
+            .unwrap();
+        let binding = ConditionalBinding {
+            context: f.genesis.context().identity(),
+            target: u_id,
+            contribution: Candidate::decode(&payment).unwrap().identity().unwrap(),
+            exclusion,
+            slot: 0,
+        };
+        let cert = certificate(
+            &initial,
+            &roster,
+            Phase::ConditionalPublish,
+            &writers
+                .iter()
+                .map(|w| {
+                    vote(
+                        w.conditional_publish(&u, &payment, &u_reserve, binding)
+                            .unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .encode()
+        .unwrap();
+        Some(FeeGroup {
+            target: u.clone(),
+            reserve: u_reserve.clone(),
+            publish: None,
+            additions: vec![ConditionalEntry {
+                payment,
+                binding,
+                certificate: cert,
+            }],
+        })
+    } else {
+        None
+    };
+    std::fs::create_dir_all(&export).unwrap();
+    std::fs::write(export.join("descriptor.json"), &f.descriptor).unwrap();
+    std::fs::write(export.join("genesis.bin"), &f.genesis_bytes).unwrap();
+    std::fs::write(export.join("pins.txt"), pins(&f)).unwrap();
+    std::fs::write(export.join("trust.json"),serde_json::to_vec_pretty(&json!({"artifact":hex::encode(f.trust.genesis.artifact),"proof":hex::encode(f.trust.genesis.proof),"policy":hex::encode(f.trust.genesis.policy),"descriptor":hex::encode(f.trust.descriptor)})).unwrap()).unwrap();
+    let mut groups = vec![
+        (
+            "target-only-entry.bin",
+            FeeGroup {
+                target,
+                reserve,
+                publish: None,
+                additions: vec![],
+            },
+        ),
+        ("group-entry.bin", group),
+        (
+            "u-only-entry.bin",
+            FeeGroup {
+                target: u,
+                reserve: u_reserve,
+                publish: None,
+                additions: vec![],
+            },
+        ),
+    ];
+    if let Some(low_group) = low_group {
+        groups.push(("low-group-entry.bin", low_group));
+    }
+    for (name, g) in groups {
+        let mut framed = vec![];
+        put_bytes(&mut framed, &g.encode().unwrap()).unwrap();
+        initial
+            .validate_checkpoint_entry_with_context(&crypto, initial.block_context(), &framed)
+            .unwrap();
+        if include_low_rate {
+            // Real quorum data retained by every actual writer must remain
+            // unqueued until the owner explicitly submits the exact group.
+            let raw = g.encode().unwrap();
+            for writer in &writers {
+                writer.learn_fee_group(&raw).unwrap();
+            }
+            for writer in &writers {
+                assert!(
+                    writer
+                        .pending_checkpoint_entries(None, 64)
+                        .unwrap()
+                        .entries
+                        .is_empty()
+                );
+            }
+        }
+        std::fs::write(export.join(name), framed).unwrap();
+    }
+    eprintln!(
+        "S10 COMPONENT: {} genuine candidate proofs/certificates exported; no private openings or keys",
+        if include_low_rate { 4 } else { 3 }
+    );
+    if include_low_rate {
+        eprintln!(
+            "S10 COMPONENT: retaining original private writer state at {}",
+            directory.0.display()
+        );
+        std::fs::write(
+            export
+                .parent()
+                .unwrap()
+                .join("selector-fixture-02-private-location.txt"),
+            directory.0.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        std::mem::forget(directory);
+    }
+}

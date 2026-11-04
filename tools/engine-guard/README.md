@@ -1,7 +1,13 @@
 # Guarded native launcher — source candidate
 
-Current source adds the reviewed local synchronization control and terminal
-lifecycle owner. Candidate `sync-candidate-02` passes build, vet, 34 component
+Current source also admits the separately bound fresh `NamS10Local` fixed-four
+descriptor and genesis-possession statement. It preserves complete original-key
+roster checks, retained signing history and the existing guarded lifecycle. It
+does not migrate old identities or enable public admission. The S10 report
+records its exact candidate and actual native evidence.
+
+The following candidate snapshots are historical. The synchronization control
+and terminal lifecycle owner candidate `sync-candidate-02` passed build, vet, 34 component
 groups, ten owned signing-history crash children and the selected upstream
 signing tests. **Actual daemon shutdown, same-image exec and checkpoint sync for
 this new candidate remain NOT_RUN.** Its separate candidate lock is

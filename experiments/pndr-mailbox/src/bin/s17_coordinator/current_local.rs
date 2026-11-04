@@ -159,9 +159,11 @@ pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
         // takeover. Provider replacement/renewal controls remain closed.
         return !matches!(operation, 40..=43);
     }
-    !l::current_local_root(work)
-        .is_some_and(|root| l::is_dpos_p6_root(&root) || l::is_dpos_original_operator_root(&root))
-        || !matches!(operation, 33 | 36 | 40..=43)
+    !l::current_local_root(work).is_some_and(|root| {
+        l::is_nam_s10_root(&root)
+            || l::is_dpos_p6_root(&root)
+            || l::is_dpos_original_operator_root(&root)
+    }) || !matches!(operation, 33 | 36 | 40..=43)
 }
 pub(super) fn stream_limit(work: &Path) -> u32 {
     if l::is_s28_capacity_path(work) {
@@ -2863,6 +2865,50 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nam_s10_closed_fixtures_select_current_three_owner_routes_and_capacity() {
+        for selected in [l::PRIVATE_NAM_S10_PREFLIGHT, l::PRIVATE_NAM_S10] {
+            let root = Path::new(selected);
+            assert_eq!(capacity(root), w::Capacity::DposI5LocalV1);
+            assert_eq!(stream_limit(root), w::S28Local::SEALED_ARCHIVE_BYTES as u32);
+            assert_eq!(
+                publication_limit(root),
+                w::S28Local::MAX_PUBLICATIONS as u64
+            );
+            for owner in ["p", "q", "r"] {
+                let send = root.join(owner).join("send");
+                let receive = root.join(owner).join("recv");
+                let route = root
+                    .join(owner)
+                    .join("routes")
+                    .join("ab".repeat(32))
+                    .join("recv");
+                assert!(j5(&send) && !j6(&send));
+                assert!(upload_only(&send, &receive) && upload_only(&send, &route));
+                for op in [1, 2, 3, 4, 32, 34, 35, 37, 44, 45, 46] {
+                    assert!(original_operation_allowed(&send, op));
+                }
+                for op in [33, 36, 40, 41, 42, 43] {
+                    assert!(!original_operation_allowed(&send, op));
+                }
+                let foreign = Path::new(if root == Path::new(l::PRIVATE_NAM_S10) {
+                    l::PRIVATE_NAM_S10_PREFLIGHT
+                } else {
+                    l::PRIVATE_NAM_S10
+                });
+                assert!(!upload_only(&send, &foreign.join(owner).join("recv")));
+                assert!(!j5(&root.join("recovery").join(owner).join("send")));
+            }
+        }
+        assert_eq!(
+            capacity(Path::new(l::PRIVATE_NAM_S09)),
+            w::Capacity::S28LocalV1
+        );
+        assert_eq!(
+            capacity(Path::new(l::PRIVATE_DPOS_P6)),
+            w::Capacity::DposI5LocalV1
+        );
+    }
     #[test]
     fn nam_delivery_readmission_is_only_exact_original_or_restored_owner_data_slot() {
         let root = Path::new(l::PRIVATE_NAM_S09);

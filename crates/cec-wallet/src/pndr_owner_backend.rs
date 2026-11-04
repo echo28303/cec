@@ -378,6 +378,8 @@ mod projection_tests {
             activity_id: format!("outgoing:{}", "11".repeat(16)),
             direction: api::ActivityDirection::Outgoing,
             supply: None,
+            contribution: None,
+            reserve_only: false,
             command_id: Some("11".repeat(16)),
             sender_identity: api::SenderIdentity::Unverified,
             transaction_id_hex: Some("22".repeat(32)),
@@ -1095,6 +1097,14 @@ impl PndrOwnerBackend {
             &self.config.crypto,
             operation,
         )?;
+        if item.financial == api::FinancialState::RetiredUncollected
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.operation.command == operation.command)
+        {
+            self.pending = None;
+        }
         if let Some(pending) = self
             .pending
             .as_ref()
@@ -1155,6 +1165,8 @@ impl PndrOwnerBackend {
             activity_id: format!("incoming:{}", hex::encode(nf)),
             direction: api::ActivityDirection::Incoming,
             supply: None,
+            contribution: None,
+            reserve_only: false,
             command_id: None,
             sender_identity: api::SenderIdentity::Unverified,
             transaction_id_hex: Some(hex::encode(note.origin)),
@@ -1302,6 +1314,25 @@ impl PndrOwnerBackend {
         &mut self,
         operation: &WorkflowOperation,
     ) -> Result<ResponseStatus> {
+        if operation.contribution().is_some() {
+            self.wallet
+                .pndr_reconcile_contribution(&mut self.view, operation.native_command)?;
+            if self
+                .wallet
+                .store
+                .conditional_retirement(operation.native_command)?
+                .is_some()
+            {
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.operation.command == operation.command)
+                {
+                    self.pending = None;
+                }
+                return Ok(ResponseStatus::Observed);
+            }
+        }
         let outbox = self.wallet.store.pndr_outbox(&operation.native_command)?;
         let has_outbox = outbox.is_some();
         let proof_dispatched = self
@@ -1482,6 +1513,81 @@ impl PndrOwnerBackend {
                             None,
                         )
                     }
+                    Command::Estimate {
+                        legs,
+                        max_age_seconds,
+                    } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        #[cfg(feature = "pndr-local-network-candidate")]
+                        let allow_local =
+                            matches!(self.config.release, ReleaseTarget::Local { .. });
+                        #[cfg(not(feature = "pndr-local-network-candidate"))]
+                        let allow_local = false;
+                        let estimate = self.services.fee_estimate(
+                            &mut self.view,
+                            &legs,
+                            max_age_seconds,
+                            allow_local,
+                            self.config.observation_deadline,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::Estimate { estimate },
+                            None,
+                        )
+                    }
+                    Command::EstimateSupply {
+                        request,
+                        max_age_seconds,
+                    } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        #[cfg(feature = "pndr-local-network-candidate")]
+                        let allow_local =
+                            matches!(self.config.release, ReleaseTarget::Local { .. });
+                        #[cfg(not(feature = "pndr-local-network-candidate"))]
+                        let allow_local = false;
+                        let estimate = self.services.fee_supply_estimate(
+                            &mut self.view,
+                            &request,
+                            max_age_seconds,
+                            allow_local,
+                            self.config.observation_deadline,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::SupplyEstimate { request, estimate },
+                            None,
+                        )
+                    }
+                    Command::EstimateContribution {
+                        request,
+                        max_age_seconds,
+                    } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        #[cfg(feature = "pndr-local-network-candidate")]
+                        let allow_local =
+                            matches!(self.config.release, ReleaseTarget::Local { .. });
+                        #[cfg(not(feature = "pndr-local-network-candidate"))]
+                        let allow_local = false;
+                        let estimate = self.services.fee_contribution_estimate(
+                            &mut self.view,
+                            &request,
+                            max_age_seconds,
+                            allow_local,
+                            self.config.observation_deadline,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::ContributionEstimate { request, estimate },
+                            None,
+                        )
+                    }
                     Command::Quote {
                         legs,
                         fee,
@@ -1540,6 +1646,66 @@ impl PndrOwnerBackend {
                             crate::NamAuthorityPurpose::Issuer
                         };
                         drop(self.wallet.store.nam_authority_seed(purpose, signer)?);
+                        let status = self.queue_accepted_operation(&operation)?;
+                        let item = self.activity(&operation)?;
+                        self.response(
+                            status,
+                            Response::Operation { operation: item },
+                            Some(command_id),
+                        )
+                    }
+                    Command::FeeEvidence { command_id } => {
+                        let operation = self
+                            .wallet
+                            .store
+                            .pndr_workflow_operation(&local(&command_id)?)?
+                            .ok_or(WalletError::UnknownOperation)?;
+                        let evidence = self
+                            .wallet
+                            .store
+                            .pndr_fee_release_evidence(&operation.native_command)?
+                            .ok_or(WalletError::NotSynchronized)?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::FeeEvidence {
+                                command_id: command_id.clone(),
+                                evidence,
+                            },
+                            Some(command_id),
+                        )
+                    }
+                    Command::Contribute {
+                        command_id,
+                        request,
+                    } => {
+                        let id = local(&command_id)?;
+                        self.check_payment_lane(id)?;
+                        let (operation, _) = self.contact.confirm_contribution(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &command_id,
+                            &request,
+                            now,
+                        )?;
+                        let status = self.queue_accepted_operation(&operation)?;
+                        let item = self.activity(&operation)?;
+                        self.response(
+                            status,
+                            Response::Operation { operation: item },
+                            Some(command_id),
+                        )
+                    }
+                    Command::Reserve { command_id, quote } => {
+                        let id = local(&command_id)?;
+                        self.check_payment_lane(id)?;
+                        let (operation, _) = self.contact.confirm_payment(
+                            &mut self.wallet,
+                            &self.view,
+                            &command_id,
+                            &quote,
+                            now,
+                            true,
+                        )?;
                         let status = self.queue_accepted_operation(&operation)?;
                         let item = self.activity(&operation)?;
                         self.response(
@@ -2093,6 +2259,22 @@ impl Backend for PndrOwnerBackend {
                                 now,
                             )?
                         }
+                    } else if let Some(approval) = pending.operation.contribution() {
+                        if owner_recovery.is_some() {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                        let sender = self.contact.contribution_policy(
+                            &mut self.wallet,
+                            &mut self.view,
+                            approval,
+                            now,
+                        )?;
+                        self.wallet.pndr_begin_contribution(
+                            &mut self.view,
+                            &pending.operation,
+                            &sender,
+                            now,
+                        )?
                     } else {
                         proof_stage("BEGIN_CONFIRMED", || {
                             self.contact.begin_confirmed(

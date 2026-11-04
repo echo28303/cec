@@ -17,7 +17,7 @@ use halo2_proofs::{
         keygen_pk, keygen_vk, verify_proof,
     },
     poly::commitment::Params,
-    transcript::{Blake2bRead, Blake2bWrite, Challenge255},
+    transcript::{Blake2bRead, Blake2bWrite, Challenge255, Transcript},
 };
 use pasta_curves::{Fp, vesta};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -353,8 +353,12 @@ impl Keys {
         params: &Params<vesta::Affine>,
         witness: &Witness,
         fields: &[Fp],
+        authorization: Id,
     ) -> Result<Vec<u8>> {
         let mut transcript = Blake2bWrite::<_, vesta::Affine, Challenge255<_>>::init(vec![]);
+        for limb in note::asset_limbs(authorization) {
+            transcript.common_scalar(limb).map_err(|_| Reject::Proof)?;
+        }
         create_proof(
             params,
             &self.pk,
@@ -389,7 +393,7 @@ pub struct Artifacts {
 impl Artifacts {
     pub fn profile() -> Id {
         digest(b"CEC/DPoS/maintained-private-claim/v1", &[
-            b"Q4096:metadata-v4:move-reserved11:target-lineage256:move-lineage256:statement-v6:request-move16:realize-move17:target64:move-destination256:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action5:valid-actions1-17:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
+            b"Q4096:metadata-v4:move-reserved11:target-lineage256:move-lineage256:statement-v6:request-move16:realize-move17:target64:move-destination256:0x0-K12/0x1-K12/1x1-K14/1x2-K14/2x1-K15:ctx256:nam-context256:profile256:claim-anchor256:native-note-anchor:action5:valid-actions1-17:full-operation-intent256-transcript:payout64:native-self-note:origin256:meta256:reserve-pool256:reserve-predecessor64:private-owner:private-index32:action-independent-NF:first-input-origin:Blake2b-Challenge255",
             include_bytes!("mod.rs"), include_bytes!("claim.rs"), include_bytes!("units.rs"),
             include_bytes!("proof.rs"), include_bytes!("gadget.rs"), include_bytes!("../note.rs"),
             include_bytes!("../supply.rs"), include_bytes!("../genesis_partition.rs"),
@@ -464,7 +468,15 @@ impl Artifacts {
             setup,
         })
     }
+    /// Standalone claim evidence is bound to its exact public statement. It is
+    /// not a NAM candidate proof: NAM requires prove_bound with the full body intent.
     pub fn prove(&self, w: &Witness) -> Result<Evidence> {
+        self.prove_bound(w, standalone_intent(&w.statement)?)
+    }
+    pub fn prove_bound(&self, w: &Witness, authorization: Id) -> Result<Evidence> {
+        if authorization == [0; 32] {
+            return Err(Reject::Context);
+        }
         if w.statement.profile != self.profile {
             return Err(Reject::Context);
         }
@@ -472,17 +484,21 @@ impl Artifacts {
         let proof = match statement_shape(&w.statement)? {
             (0, 0) => self
                 .capture
-                .prove::<0, 0>(&self.adoption_params, w, &fields),
+                .prove::<0, 0>(&self.adoption_params, w, &fields, authorization),
             (0, 1) => self
                 .adoption
-                .prove::<0, 1>(&self.adoption_params, w, &fields),
-            (1, 1) => self
-                .single
-                .prove::<1, 1>(&self.continuation_params, w, &fields),
-            (1, 2) => self
-                .split
-                .prove::<1, 2>(&self.continuation_params, w, &fields),
-            (2, 1) => self.merge.prove::<2, 1>(&self.merge_params, w, &fields),
+                .prove::<0, 1>(&self.adoption_params, w, &fields, authorization),
+            (1, 1) => {
+                self.single
+                    .prove::<1, 1>(&self.continuation_params, w, &fields, authorization)
+            }
+            (1, 2) => {
+                self.split
+                    .prove::<1, 2>(&self.continuation_params, w, &fields, authorization)
+            }
+            (2, 1) => self
+                .merge
+                .prove::<2, 1>(&self.merge_params, w, &fields, authorization),
             _ => Err(Reject::Encoding),
         }?;
         Ok(Evidence {
@@ -491,6 +507,12 @@ impl Artifacts {
         })
     }
     pub fn verify(&self, e: &Evidence) -> Result<CheckedClaim> {
+        self.verify_bound(e, standalone_intent(&e.statement)?)
+    }
+    pub fn verify_bound(&self, e: &Evidence, authorization: Id) -> Result<CheckedClaim> {
+        if authorization == [0; 32] {
+            return Err(Reject::Context);
+        }
         if e.statement.profile != self.profile {
             return Err(Reject::Context);
         }
@@ -508,6 +530,9 @@ impl Artifacts {
         };
         let mut cursor = Cursor::new(e.proof.as_slice());
         let mut transcript = Blake2bRead::<_, vesta::Affine, Challenge255<_>>::init(&mut cursor);
+        for limb in note::asset_limbs(authorization) {
+            transcript.common_scalar(limb).map_err(|_| Reject::Proof)?;
+        }
         verify_proof(
             params,
             &keys.vk,
@@ -525,6 +550,13 @@ impl Artifacts {
             evidence_id: e.identity()?,
         })
     }
+}
+
+fn standalone_intent(statement: &Statement) -> Result<Id> {
+    Ok(digest(
+        b"CEC/DPoS/standalone-claim-intent/v1",
+        &[&statement.encode()?],
+    ))
 }
 
 /// Fixed-shape non-authoritative openings for key generation only. They do not

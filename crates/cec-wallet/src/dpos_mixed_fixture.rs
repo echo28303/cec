@@ -15,7 +15,7 @@ use cec_nam::{
     genesis::{self, Genesis},
     genesis_partition as gp,
     note::{self, FieldBytes, NATIVE},
-    operation::{Body, Candidate, Kind},
+    operation::{Candidate, Kind},
     proof::Artifacts,
     registry::GenesisConfig,
     supply::{self, Allocation, Bootstrap, NativeSupply},
@@ -201,19 +201,22 @@ fn certificate(l: &Ledger, r: &Roster, phase: Phase, votes: &[Vote]) -> Certific
 
 impl Core {
     pub fn new(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
-        Self::new_mode(root, own, foreign, false, false, false, false)
+        Self::new_mode(root, own, foreign, false, false, false, false, false)
     }
     pub fn new_delegation(root: &Path, own: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, own, operator, true, false, false, false)
+        Self::new_mode(root, own, operator, true, false, false, false, false)
     }
     pub fn new_reserve(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true, false, false)
+        Self::new_mode(root, delegator, operator, true, true, false, false, false)
     }
     pub fn new_inactive(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true, true, false)
+        Self::new_mode(root, delegator, operator, true, true, true, false, false)
     }
     pub fn new_move(root: &Path, delegator: FieldBytes, operator: FieldBytes) -> Self {
-        Self::new_mode(root, delegator, operator, true, true, false, true)
+        Self::new_mode(root, delegator, operator, true, true, false, true, false)
+    }
+    pub fn new_funded(root: &Path, own: FieldBytes, foreign: FieldBytes) -> Self {
+        Self::new_mode(root, own, foreign, false, false, false, false, true)
     }
     fn new_mode(
         root: &Path,
@@ -223,6 +226,7 @@ impl Core {
         reserve: bool,
         inactive: bool,
         move_mode: bool,
+        fee_funding: bool,
     ) -> Self {
         let identities = (0..4)
             .map(|i| ProvisionedIdentity::provision(&config(root, i).identity).unwrap())
@@ -246,7 +250,7 @@ impl Core {
             max_work: 2_000_000,
         };
         let mut finalizer_seed = [41; 32];
-        if reserve {
+        if reserve || fee_funding {
             rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut finalizer_seed);
         }
         let finalizer = SigningKey::from_bytes(&finalizer_seed);
@@ -265,8 +269,11 @@ impl Core {
             eligible_rewards: 0,
         };
         let registry = supply::encode_registry(&native, &[]).unwrap();
-        // Exact self-bond allocations leave neither financial owner an ordinary note.
-        let own_amount = if inactive {
+        // Ordinary fixtures fully self-bond these allocations. The funded-fee
+        // case leaves CEC30 liquid from the same conserved partition.
+        let own_amount = if fee_funding {
+            1_200_000_030
+        } else if inactive {
             300
         } else if reserve && !move_mode {
             2
@@ -356,7 +363,7 @@ impl Core {
             .map(|i| {
                 let mut admin_seed = [111 + i; 32];
                 let mut consensus_seed = [121 + i; 32];
-                if reserve {
+                if reserve || fee_funding {
                     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut admin_seed);
                     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut consensus_seed);
                 }
@@ -510,7 +517,7 @@ impl Core {
             genesis: trust,
             descriptor: cec_ledger::descriptor_digest(&descriptor),
         };
-        if delegation {
+        if delegation || fee_funding {
             std::fs::write(root.join("descriptor.json"), &descriptor).unwrap();
             std::fs::write(root.join("genesis.bin"), &bytes).unwrap();
             std::fs::write(
@@ -580,6 +587,142 @@ impl Core {
             state_hashes: BTreeMap::new(),
         }
     }
+    /// Test-only continuation of the current retained two-block component.
+    /// Original signed checkpoint records and all four guarded stores own the
+    /// result. Rebuild only a fresh public view; never issue votes or proofs.
+    pub fn reopen_retained_component(root: &Path) -> Self {
+        let pins: [[u8; 32]; 4] =
+            serde_json::from_slice(&std::fs::read(root.join("pins.json")).unwrap()).unwrap();
+        let trust = InitializationTrust {
+            genesis: genesis::Trust {
+                artifact: pins[0],
+                proof: pins[1],
+                policy: pins[2],
+            },
+            descriptor: pins[3],
+        };
+        let crypto = NativeCrypto::new();
+        let initial = Ledger::initialize_nam(
+            &crypto,
+            Arc::new(Artifacts::derive().unwrap()),
+            &std::fs::read(root.join("descriptor.json")).unwrap(),
+            &std::fs::read(root.join("genesis.bin")).unwrap(),
+            &trust,
+        )
+        .expect("retained current profile/context must match; no conversion");
+        let writers = (0..4)
+            .map(|i| {
+                DurableWriter::open_nam_with_limits(config(root, i), initial.clone(), limits())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let final_snapshot = writers[0].snapshot().unwrap();
+        assert_eq!(
+            final_snapshot.height(),
+            2,
+            "retained prepared-archive fixture cut"
+        );
+        for writer in &writers {
+            assert_eq!(
+                writer.snapshot().unwrap().state_hash(),
+                final_snapshot.state_hash()
+            );
+        }
+        let mut suffix = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut suffix);
+        let pages_root = root.join(format!("retained-public-pages-{}", hex::encode(suffix)));
+        let mut pages = PagedLedger::import_genesis(&pages_root, &initial).unwrap();
+        let mut ledger = initial.clone();
+        let mut journal = Vec::new();
+        let mut state_hashes = BTreeMap::new();
+        for height in 1..=final_snapshot.height() {
+            let record = writers[0].checkpoint_record(height).unwrap().unwrap();
+            assert!(record.committed);
+            assert_eq!(record.height, height);
+            assert_eq!(record.previous_hash, ledger.state_hash());
+            for writer in &writers {
+                assert_eq!(
+                    writer.checkpoint_record(height).unwrap().as_ref(),
+                    Some(&record)
+                );
+            }
+            let context = BlockContext {
+                height,
+                time: record.time,
+                engine_hash: Some(record.engine_block_hash),
+            };
+            let native = record
+                .native_input
+                .clone()
+                .expect("original native component input required");
+            let checked = ledger
+                .prepare_with_native_context(&crypto, context, &record.entries, &native)
+                .unwrap();
+            let paged = pages
+                .prepare_with_native_context(&crypto, context, &record.entries, &native)
+                .unwrap();
+            assert_eq!(checked.input_hash(), record.input_hash);
+            assert_eq!(checked.state_hash(), record.state_hash);
+            assert_eq!(paged.state_hash(), record.state_hash);
+            assert_eq!(paged.root(), record.root);
+            ledger.activate(&checked).unwrap();
+            pages.activate(&paged).unwrap();
+            assert_eq!(pages.tree_size(), record.tree_size);
+            state_hashes.insert(height, record.state_hash);
+            journal.push((context, record.entries, native));
+        }
+        assert_eq!(ledger.state_hash(), final_snapshot.state_hash());
+        assert_eq!(pages.state_hash(), final_snapshot.state_hash());
+        assert_eq!(
+            ledger.staking().unwrap().encode().unwrap(),
+            final_snapshot.staking().unwrap().encode().unwrap()
+        );
+        let initial_backing = initial
+            .staking()
+            .unwrap()
+            .pool_ids()
+            .into_iter()
+            .map(|pool| {
+                (
+                    pool,
+                    initial
+                        .staking()
+                        .unwrap()
+                        .diagnostics_for(pool)
+                        .unwrap()
+                        .backing,
+                )
+            })
+            .collect();
+        let pools = initial.descriptor().nam_genesis().partition().pools();
+        let own_pool = pools
+            .iter()
+            .find(|p| p.registration.commission == 250_000)
+            .unwrap()
+            .registration
+            .pool;
+        let foreign_pool = pools
+            .iter()
+            .find(|p| p.registration.commission == 500_000)
+            .unwrap()
+            .registration
+            .pool;
+        Self {
+            ledger,
+            initial,
+            pages,
+            writers,
+            proofs: dpos::Artifacts::derive().unwrap(),
+            proof_count: 0,
+            own_pool,
+            foreign_pool,
+            crypto,
+            initial_backing,
+            root: root.to_path_buf(),
+            journal,
+            state_hashes,
+        }
+    }
     pub fn share(&self, pool: [u8; 32], secret: FieldBytes) -> Witness {
         let s = self.ledger.staking().unwrap();
         let credit = s
@@ -624,23 +767,19 @@ impl Core {
         .unwrap()
     }
     pub fn prove(&mut self, witness: &Witness) -> Candidate {
-        let evidence = self.proofs.prove(witness).unwrap();
-        self.proofs.verify(&evidence).unwrap();
+        let candidate = cec_nam::proof::Prover::new(self.ledger.descriptor().nam_artifacts())
+            .unwrap()
+            .fund_claim(
+                self.ledger.descriptor().nam_context(),
+                &self.proofs,
+                witness,
+                vec![],
+                &[],
+                0,
+            )
+            .unwrap();
         self.proof_count += 1;
-        Candidate {
-            body: Body {
-                context: self.ledger.descriptor().nam_context().clone(),
-                root: evidence.statement.native_root,
-                nullifiers: evidence.statement.nullifiers.clone(),
-                outputs: evidence.statement.payout_commitment.into_iter().collect(),
-                fee: 0,
-                kind: Kind::DposClaim {
-                    statement: evidence.statement.encode().unwrap(),
-                },
-            },
-            proof: evidence.proof,
-            signature: None,
-        }
+        candidate
     }
     pub fn rejects_candidate(&self, candidate: &Candidate) -> bool {
         match candidate.encode() {

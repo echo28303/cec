@@ -5,7 +5,7 @@ use cec_abci::{cli::NamProfileFiles, genesis::ApplicationGenesis, observer::Veri
 use cec_nam::{
     dpos::{self, Action, Claim, Witness},
     note::{self, Opening},
-    operation::{Body, Candidate, Kind},
+    operation::Candidate,
     proof::{NoteTree, Prover, SpendWitness, TransferKind},
 };
 
@@ -114,29 +114,23 @@ fn candidate(
     genesis: &ApplicationGenesis,
     witness: &Witness,
 ) -> Check<Vec<u8>> {
-    let evidence = ck(
-        ck(dpos::Artifacts::shared(), "DPOS_P5_FIXTURE_RELATION")?.prove(witness),
+    let claim = ck(dpos::Artifacts::shared(), "DPOS_P5_FIXTURE_RELATION")?;
+    let prover = ck(
+        cec_nam::proof::Prover::new(ledger.descriptor().nam_artifacts()),
+        "DPOS_P5_FIXTURE_PROVER",
+    )?;
+    let candidate = ck(
+        prover.fund_claim(
+            ledger.descriptor().nam_context(),
+            &claim,
+            witness,
+            vec![],
+            &[],
+            0,
+        ),
         "DPOS_P5_FIXTURE_PROOF",
     )?;
-    let statement = &evidence.statement;
-    let bytes = ck(
-        Candidate {
-            body: Body {
-                context: ledger.descriptor().nam_context().clone(),
-                root: ck(FieldBytes::new(ledger.root()), "DPOS_P5_FIXTURE_ROOT")?,
-                nullifiers: statement.nullifiers.clone(),
-                outputs: statement.payout_commitment.into_iter().collect(),
-                fee: 0,
-                kind: Kind::DposClaim {
-                    statement: ck(statement.encode(), "DPOS_P5_FIXTURE_STATEMENT")?,
-                },
-            },
-            proof: evidence.proof,
-            signature: None,
-        }
-        .encode(),
-        "DPOS_P5_FIXTURE_CANDIDATE",
-    )?;
+    let bytes = ck(candidate.encode(), "DPOS_P5_FIXTURE_CANDIDATE")?;
     ck(
         ledger.validate_retained_payment(&genesis.crypto(), &bytes),
         "DPOS_P5_FIXTURE_ELIGIBILITY",

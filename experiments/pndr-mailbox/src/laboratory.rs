@@ -28,6 +28,9 @@ pub const PRIVATE_NAM_S07: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CE
 pub const PRIVATE_NAM_S08: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 pub const PRIVATE_NAM_S08_SECOND: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
 pub const PRIVATE_NAM_S09: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
+pub const PRIVATE_NAM_S10_PREFLIGHT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-01";
+pub const PRIVATE_NAM_S10: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/run-01";
 pub const PRIVATE_DPOS_I5: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 pub const PRIVATE_DPOS_P6: &str =
@@ -52,9 +55,19 @@ pub fn is_current_nam_root(path: &Path) -> bool {
         PRIVATE_NAM_S08,
         PRIVATE_NAM_S08_SECOND,
         PRIVATE_NAM_S09,
+        PRIVATE_NAM_S10_PREFLIGHT,
+        PRIVATE_NAM_S10,
     ]
     .into_iter()
     .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+}
+
+/// The two closed S10 fixtures select the existing finite DPoS DATA capacity.
+/// This routing predicate grants no enrollment, signer or service authority.
+pub fn is_nam_s10_root(path: &Path) -> bool {
+    [PRIVATE_NAM_S10_PREFLIGHT, PRIVATE_NAM_S10]
+        .into_iter()
+        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 
 pub fn is_dpos_p6_root(path: &Path) -> bool {
@@ -82,7 +95,10 @@ pub fn is_dpos_original_operator_root(path: &Path) -> bool {
 }
 /// Existing finite 4096 DATA envelope. Original authority is checked separately.
 pub fn uses_dpos_local_capacity(path: &Path) -> bool {
-    is_dpos_i5_root(path) || is_dpos_p6_root(path) || is_dpos_original_operator_root(path)
+    is_nam_s10_root(path)
+        || is_dpos_i5_root(path)
+        || is_dpos_p6_root(path)
+        || is_dpos_original_operator_root(path)
 }
 pub fn is_dpos_i5_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(PRIVATE_DPOS_I5).as_os_str()
@@ -194,6 +210,8 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from(PRIVATE_NAM_S08),
         PathBuf::from(PRIVATE_NAM_S08_SECOND),
         PathBuf::from(PRIVATE_NAM_S09),
+        PathBuf::from(PRIVATE_NAM_S10_PREFLIGHT),
+        PathBuf::from(PRIVATE_NAM_S10),
         PathBuf::from(PRIVATE_DPOS_I5),
         PathBuf::from(PRIVATE_DPOS_P6),
         PathBuf::from(PRIVATE_DPOS_P7),
@@ -208,6 +226,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     ])
     .find(|root| {
         path.starts_with(root)
+            && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
             && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
             && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
             && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
@@ -223,6 +242,8 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from(PRIVATE_NAM_S08),
             PathBuf::from(PRIVATE_NAM_S08_SECOND),
             PathBuf::from(PRIVATE_NAM_S09),
+            PathBuf::from(PRIVATE_NAM_S10_PREFLIGHT),
+            PathBuf::from(PRIVATE_NAM_S10),
             PathBuf::from(PRIVATE_DPOS_I5),
             PathBuf::from(PRIVATE_DPOS_P6),
             PathBuf::from(PRIVATE_DPOS_P7),
@@ -243,6 +264,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
         .iter()
         .any(|root| {
             path.starts_with(root)
+                && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
                 && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
                 && (!is_dpos_p6_root(root) || is_dpos_p6_path(path))
                 && (!is_dpos_p7_root(root) || is_dpos_p7_path(path))
@@ -2744,6 +2766,47 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn nam_s10_selects_only_two_closed_roots_and_current_capacity() {
+        for root in [PRIVATE_NAM_S10_PREFLIGHT, PRIVATE_NAM_S10] {
+            let root = Path::new(root);
+            assert!(is_current_nam_root(root) && is_nam_s10_root(root));
+            assert!(uses_dpos_local_capacity(root));
+            for suffix in [
+                "p/sa",
+                "q/send",
+                "r/routes/recv",
+                "w/p/original",
+                "w/q/recovery-backend",
+                "w/r/change-key.cipher",
+            ] {
+                let path = root.join(suffix);
+                assert_eq!(current_local_root(&path).as_deref(), Some(root));
+                assert!(is_s28_capacity_path(&path));
+            }
+            for text in [
+                format!("{}/p/./sa", root.display()),
+                format!("{}/p/../q/sa", root.display()),
+                format!("{}//p/sa", root.display()),
+                format!("{}-other/p/sa", root.display()),
+            ] {
+                assert!(current_local_root(Path::new(&text)).is_none());
+                assert!(!is_s28_capacity_path(Path::new(&text)));
+            }
+        }
+        for suffix in [
+            "run-02",
+            "preflight-02",
+            "run-01-extra",
+            "preflight-01-extra",
+        ] {
+            let path = Path::new(PRIVATE_NAM_S10).parent().unwrap().join(suffix);
+            assert!(!is_current_nam_root(&path) && !uses_dpos_local_capacity(&path));
+            assert!(current_local_root(&path.join("p/sa")).is_none());
+        }
+        assert!(!uses_dpos_local_capacity(Path::new(PRIVATE_NAM_S09)));
+        assert!(uses_dpos_local_capacity(Path::new(PRIVATE_DPOS_P6)));
+    }
     #[test]
     fn p6_storage_scope_selects_existing_capacity_without_old_authority_roots() {
         let root = Path::new(PRIVATE_DPOS_P6);

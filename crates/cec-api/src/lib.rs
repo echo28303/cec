@@ -166,6 +166,12 @@ pub enum Request {
     DposP6Control {
         action: dpos_p6::Action,
     },
+    NamS10Control {
+        action: dpos_p6::Action,
+    },
+    NamS10FeeWindow {
+        height: Option<u64>,
+    },
     DposP7Control {
         action: dpos_p7::Action,
     },
@@ -181,6 +187,30 @@ pub enum Request {
     GetNetwork,
     SubmitPayment {
         payment_b64: String,
+    },
+    ReservePayment {
+        payment_b64: String,
+    },
+    SubmitFeeContribution {
+        target_b64: String,
+        reserve_b64: String,
+        payment_b64: String,
+        slot: u8,
+    },
+    CertifyFeeContribution {
+        target_b64: String,
+        reserve_b64: String,
+        payment_b64: String,
+        slot: u8,
+    },
+    SubmitFeeGroup {
+        group_b64: String,
+    },
+    GetFeeContribution {
+        tx_id_hex: String,
+    },
+    GetFeeGroup {
+        target_id_hex: String,
     },
     SubmitRecovery {
         payment_b64: String,
@@ -237,6 +267,14 @@ impl Request {
             Self::DposP10Control { .. } => "dpos_p10_control",
             Self::GetNetwork => "get_network",
             Self::SubmitPayment { .. } => "submit_payment",
+            Self::ReservePayment { .. } => "reserve_payment",
+            Self::SubmitFeeContribution { .. } => "submit_fee_contribution",
+            Self::CertifyFeeContribution { .. } => "certify_fee_contribution",
+            Self::SubmitFeeGroup { .. } => "submit_fee_group",
+            Self::GetFeeContribution { .. } => "get_fee_contribution",
+            Self::GetFeeGroup { .. } => "get_fee_group",
+            Self::NamS10Control { .. } => "nam_s10_control",
+            Self::NamS10FeeWindow { .. } => "nam_s10_fee_window",
             Self::SubmitRecovery { .. } => "submit_recovery",
             Self::ResolveRecovery { .. } => "resolve_recovery",
             Self::GetRecoveryWork { .. } => "get_recovery_work",
@@ -288,6 +326,12 @@ enum StrictRequest {
     DposP6Control {
         action: dpos_p6::Action,
     },
+    NamS10Control {
+        action: dpos_p6::Action,
+    },
+    NamS10FeeWindow {
+        height: Option<u64>,
+    },
     DposP7Control {
         action: dpos_p7::Action,
     },
@@ -303,6 +347,30 @@ enum StrictRequest {
     GetNetwork {},
     SubmitPayment {
         payment_b64: String,
+    },
+    ReservePayment {
+        payment_b64: String,
+    },
+    SubmitFeeContribution {
+        target_b64: String,
+        reserve_b64: String,
+        payment_b64: String,
+        slot: u8,
+    },
+    CertifyFeeContribution {
+        target_b64: String,
+        reserve_b64: String,
+        payment_b64: String,
+        slot: u8,
+    },
+    SubmitFeeGroup {
+        group_b64: String,
+    },
+    GetFeeContribution {
+        tx_id_hex: String,
+    },
+    GetFeeGroup {
+        target_id_hex: String,
     },
     SubmitRecovery {
         payment_b64: String,
@@ -366,6 +434,36 @@ impl<'de> Deserialize<'de> for Request {
             StrictRequest::DposP10Control { action } => Self::DposP10Control { action },
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
+            StrictRequest::ReservePayment { payment_b64 } => Self::ReservePayment { payment_b64 },
+            StrictRequest::SubmitFeeContribution {
+                target_b64,
+                reserve_b64,
+                payment_b64,
+                slot,
+            } => Self::SubmitFeeContribution {
+                target_b64,
+                reserve_b64,
+                payment_b64,
+                slot,
+            },
+            StrictRequest::CertifyFeeContribution {
+                target_b64,
+                reserve_b64,
+                payment_b64,
+                slot,
+            } => Self::CertifyFeeContribution {
+                target_b64,
+                reserve_b64,
+                payment_b64,
+                slot,
+            },
+            StrictRequest::SubmitFeeGroup { group_b64 } => Self::SubmitFeeGroup { group_b64 },
+            StrictRequest::GetFeeContribution { tx_id_hex } => {
+                Self::GetFeeContribution { tx_id_hex }
+            }
+            StrictRequest::GetFeeGroup { target_id_hex } => Self::GetFeeGroup { target_id_hex },
+            StrictRequest::NamS10Control { action } => Self::NamS10Control { action },
+            StrictRequest::NamS10FeeWindow { height } => Self::NamS10FeeWindow { height },
             StrictRequest::SubmitRecovery { payment_b64 } => Self::SubmitRecovery { payment_b64 },
             StrictRequest::ResolveRecovery { seal_id_hex } => Self::ResolveRecovery { seal_id_hex },
             StrictRequest::GetRecoveryWork {

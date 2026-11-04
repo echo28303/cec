@@ -381,10 +381,21 @@ impl Circuit<Fp> for Payment {
         {
             l.constrain_instance(cell.cell(), c.instance, 5 + INPUTS + OUTPUTS + i)?;
         }
-        // Mint has no spending slots or fee. Every other monetary mode requires
-        // a real input; transfer and mint require a real output, full burn does not.
-        let mint_fee = c.mac(&mut l, &mint, &fee, &zero)?;
-        c.equal(&mut l, &mint_fee, &zero)?;
+        // Mint may consume independently owned CEC solely to fund its fee.
+        // Fee-free mint remains genuinely input-free. Every other proof-bearing
+        // mode requires a real input; CEC-only controls may consume their full fee.
+        let fee_positive = c.load(
+            &mut l,
+            fee.value()
+                .map(|f| if *f == Fp::ZERO { Fp::ZERO } else { Fp::ONE }),
+        )?;
+        c.bool(&mut l, &fee_positive, &zero)?;
+        let fee_inverse = c.load(&mut l, fee.value().map(|f| f.invert().unwrap_or(Fp::ZERO)))?;
+        let nonzero_fee = c.mac(&mut l, &fee, &fee_inverse, &zero)?;
+        c.equal(&mut l, &fee_positive, &nonzero_fee)?;
+        let fee_missing = c.mac(&mut l, &fee_positive, &minus, &one)?;
+        let disabled_fee = c.mac(&mut l, &fee, &fee_missing, &zero)?;
+        c.equal(&mut l, &disabled_fee, &zero)?;
         let mut input_effects = vec![];
         let mut output_effects = vec![];
         let mut notes = vec![];
@@ -407,10 +418,13 @@ impl Circuit<Fp> for Payment {
             let nf = c.hash(&mut l, [tag, secret, n.cm.clone()])?;
             self.expose_effect(&c, &mut l, &nf, &n.active, &zero, 2 + i)?;
             input_effects.push(c.mac(&mut l, &nf, &n.active, &zero)?);
-            let mint_input = c.mac(&mut l, &mint, &n.active, &zero)?;
-            c.equal(&mut l, &mint_input, &zero)?;
+            for limb in &n.asset {
+                let token_mint_input = c.mac(&mut l, &mint, limb, &zero)?;
+                c.equal(&mut l, &token_mint_input, &zero)?;
+            }
             if i == 0 {
-                let need_input = c.mac(&mut l, &mint, &minus, &one)?;
+                let no_mint_input = c.mac(&mut l, &mint, &fee_missing, &zero)?;
+                let need_input = c.mac(&mut l, &no_mint_input, &minus, &one)?;
                 c.equal(&mut l, &n.active, &need_input)?;
             }
             let mut node = n.cm.clone();

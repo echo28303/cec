@@ -121,6 +121,7 @@ fn local_api_endpoint(
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
                     | "cec-dpos-s05-p10-local-network-authorization-v1"
                     | "cec-dpos-s05-p11-local-network-authorization-v1"
+                    | "cec-nam-s10-local-network-authorization-v1"
             )
         ) {
             nodes.len() != 4
@@ -182,7 +183,11 @@ impl CheckedLocalSelection {
             }
             let raw: serde_json::Value =
                 serde_json::from_slice(descriptor.bytes()).map_err(|_| Error::Configuration)?;
-            if raw["schema_version"] == "cec-network-dpos-s05-p11-local-v1" {
+            if raw["schema_version"] == "cec-network-nam-s10-local-v1" {
+                cec_core::pndr_nam_s10_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| Error::Configuration)?;
+                "cec-nam-s10-local-network-authorization-v1"
+            } else if raw["schema_version"] == "cec-network-dpos-s05-p11-local-v1" {
                 cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
                 "cec-dpos-s05-p11-local-network-authorization-v1"
@@ -267,7 +272,13 @@ impl CheckedLocalSelection {
         timeout: Duration,
         mut guard: F,
     ) -> cec_api::Result<cec_api::Response> {
-        if !matches!(request, cec_api::Request::SubmitPayment { .. }) {
+        if !matches!(
+            request,
+            cec_api::Request::SubmitPayment { .. }
+                | cec_api::Request::ReservePayment { .. }
+                | cec_api::Request::SubmitFeeContribution { .. }
+                | cec_api::Request::CertifyFeeContribution { .. }
+        ) {
             return Err(cec_api::Code::Malformed);
         }
         if (self.native_ready.is_some() || self.native_response.is_some())
@@ -561,18 +572,26 @@ pub(crate) fn check_selected_runtime_workers(
         }
         return Ok(());
     }
+    let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
     let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
     let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
     let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
     let recovery = p10 || p11;
-    if !p7 && !p9 && !recovery && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1" {
+    if !s10
+        && !p7
+        && !p9
+        && !recovery
+        && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1"
+    {
         return Ok(());
     }
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = if p11 {
+    let binding = if s10 {
+        cec_core::pndr_nam_s10_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if p11 {
         cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
     } else if p10 {
         cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
@@ -957,34 +976,37 @@ impl OwnerRuntimeHandle {
                     authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
-                let load = if manifest["schema_version"]
-                    == "cec-dpos-s05-p11-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p11_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p10-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p10_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p9-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p9_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p6-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p6_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p7-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p7_local_with_cancel
-                } else if matches!(
-                    config.services.archive_codec,
-                    ArchiveCodecSettings::DposI5LocalV1
-                ) {
-                    ApplicationGenesis::load_dpos_i5_local_with_cancel
-                } else {
-                    ApplicationGenesis::load_nam_local_with_cancel
-                };
+                let load =
+                    if manifest["schema_version"] == "cec-nam-s10-local-network-authorization-v1" {
+                        ApplicationGenesis::load_nam_s10_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p11-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p11_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p10-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p10_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p9-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p9_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p6-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p6_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p7-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p7_local_with_cancel
+                    } else if matches!(
+                        config.services.archive_codec,
+                        ArchiveCodecSettings::DposI5LocalV1
+                    ) {
+                        ApplicationGenesis::load_dpos_i5_local_with_cancel
+                    } else {
+                        ApplicationGenesis::load_nam_local_with_cancel
+                    };
                 load(
                     &helper.path,
                     &config.engine_genesis.path,

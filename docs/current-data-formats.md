@@ -5,6 +5,24 @@ obsolete implementations and migrate current callers together. Backward
 compatibility requires an explicit later user request; it is not supplied by a
 fallback, feature flag, alternate executable or silent state conversion.
 
+## NAM funded operations and fee groups
+
+The current body grammar is `NAM2`; obsolete `NAM1` bodies are refused without
+conversion. Body-level proof requirements distinguish genuinely inputless
+zero-fee Register/Rotate from their CEC-funded forms. A current DPoS candidate
+frames its genuine claim proof and any liquid CEC funding proof, both bound
+to its complete body intent. A standalone claim proof is not a NAM candidate.
+There is one current proof/artifact identity; retained historical runs are not
+converted to it.
+
+A native conditional fee group retains the exact target candidate and Reserve
+certificate, optional ordinary Publish evidence, and at most eight canonical
+conditional additions in full contribution-ID order. Its outer identity is the
+original target ID. The distinct conditional statement binds the NAM context,
+target, contribution, exclusion evidence and target slot. Group framing does
+not turn a bare contribution into an ordinary Publish receipt. See the
+[fee contract](nam-fees.md) for live authority, atomicity and terminal guards.
+
 ## Checkpoint API
 
 `POST /v0` keeps its small JSON request envelope and the `GetCheckpoint` and

@@ -19,6 +19,21 @@ pub enum Command {
     Contact {
         root_hex: String,
     },
+    /// Advisory work/fee context for an ordinary Send with these payment legs.
+    Estimate {
+        legs: Vec<PaymentLeg>,
+        max_age_seconds: u64,
+    },
+    /// Kind-specific supply advice; the echoed request retains its exact offer.
+    EstimateSupply {
+        request: SupplyRequest,
+        max_age_seconds: u64,
+    },
+    /// Complete target-plus-contribution work; advice covers only an added fee.
+    EstimateContribution {
+        request: ContributionRequest,
+        max_age_seconds: u64,
+    },
     Quote {
         legs: Vec<PaymentLeg>,
         memo: String,
@@ -34,11 +49,23 @@ pub enum Command {
         command_id: String,
         request: SupplyRequest,
     },
+    Reserve {
+        command_id: String,
+        quote: Quote,
+    },
+    /// A manual exact offer using only public target/evidence and this owner's CEC.
+    Contribute {
+        command_id: String,
+        request: ContributionRequest,
+    },
     /// Explicitly continue an already authenticated, accepted payment.
     Continue {
         command_id: String,
     },
     Query {
+        command_id: String,
+    },
+    FeeEvidence {
         command_id: String,
     },
     Activity {
@@ -103,6 +130,9 @@ impl Command {
         match self {
             Self::Confirm { command_id, .. }
             | Self::Supply { command_id, .. }
+            | Self::Contribute { command_id, .. }
+            | Self::Reserve { command_id, .. }
+            | Self::FeeEvidence { command_id }
             | Self::Continue { command_id }
             | Self::CreateRequest { command_id, .. }
             | Self::Query { command_id } => Some(command_id),
@@ -142,12 +172,42 @@ impl Command {
                     && request_id_valid(request_id)
                     && (request_id.is_none() || legs.len() == 1)
             }
-            Self::Confirm { command_id, quote } => hex_id(command_id, 32) && quote.valid(),
+            Self::Estimate {
+                legs,
+                max_age_seconds,
+            } => {
+                legs_valid(legs)
+                    && debit_totals(legs, 0).is_some()
+                    && (1..=crate::fee_estimator::MAX_AGE_SECONDS).contains(max_age_seconds)
+            }
+            Self::EstimateSupply {
+                request,
+                max_age_seconds,
+            } => {
+                request.valid()
+                    && (1..=crate::fee_estimator::MAX_AGE_SECONDS).contains(max_age_seconds)
+            }
+            Self::EstimateContribution {
+                request,
+                max_age_seconds,
+            } => {
+                request.valid()
+                    && (1..=crate::fee_estimator::MAX_AGE_SECONDS).contains(max_age_seconds)
+            }
+            Self::Confirm { command_id, quote } | Self::Reserve { command_id, quote } => {
+                hex_id(command_id, 32) && quote.valid()
+            }
             Self::Supply {
                 command_id,
                 request,
             } => hex_id(command_id, 32) && request.valid(),
-            Self::Query { command_id } | Self::Continue { command_id } => hex_id(command_id, 32),
+            Self::Contribute {
+                command_id,
+                request,
+            } => hex_id(command_id, 32) && request.valid(),
+            Self::Query { command_id }
+            | Self::Continue { command_id }
+            | Self::FeeEvidence { command_id } => hex_id(command_id, 32),
             Self::Activity { after, limit } => {
                 *limit > 0
                     && *limit <= MAX_ACTIVITY
@@ -205,10 +265,14 @@ pub enum SupplyRequest {
         precision: u8,
         policy: SupplyPolicy,
         issuer_hex: String,
+        #[serde(with = "atomic_fee")]
+        fee: u64,
     },
     Mint {
         asset_hex: String,
         legs: Vec<PaymentLeg>,
+        #[serde(with = "atomic_fee")]
+        fee: u64,
     },
     Burn {
         asset_hex: String,
@@ -220,6 +284,8 @@ pub enum SupplyRequest {
     Rotate {
         asset_hex: String,
         new_issuer_hex: String,
+        #[serde(with = "atomic_fee")]
+        fee: u64,
     },
 }
 impl SupplyRequest {
@@ -239,8 +305,10 @@ impl SupplyRequest {
     }
     pub fn fee(&self) -> u64 {
         match self {
-            Self::Burn { fee, .. } => *fee,
-            _ => 0,
+            Self::Register { fee, .. }
+            | Self::Mint { fee, .. }
+            | Self::Burn { fee, .. }
+            | Self::Rotate { fee, .. } => *fee,
         }
     }
     pub fn amount(&self) -> Option<u128> {
@@ -250,6 +318,27 @@ impl SupplyRequest {
                 .try_fold(0u128, |n, l| n.checked_add(u128::from(l.amount))),
             Self::Burn { amount, .. } => Some(*amount),
             _ => Some(0),
+        }
+    }
+    pub(crate) fn estimate_amounts(&self) -> Option<Vec<crate::fee_estimator::AssetAmount>> {
+        if !self.valid() {
+            return None;
+        }
+        match self {
+            Self::Burn {
+                asset_hex, amount, ..
+            } => Some(vec![crate::fee_estimator::AssetAmount {
+                asset_hex: asset_hex.clone(),
+                amount: amount.to_string(),
+            }]),
+            _ => debit_totals(&self.payments(), 0).map(|rows| {
+                rows.into_iter()
+                    .map(|(asset_hex, amount)| crate::fee_estimator::AssetAmount {
+                        asset_hex,
+                        amount: amount.to_string(),
+                    })
+                    .collect()
+            }),
         }
     }
     pub fn valid(&self) -> bool {
@@ -274,7 +363,9 @@ impl SupplyRequest {
                     && policy.to_native().validate().is_ok()
                     && key_valid(issuer_hex)
             }
-            Self::Mint { asset_hex, legs } => {
+            Self::Mint {
+                asset_hex, legs, ..
+            } => {
                 legs_valid(legs)
                     && legs.iter().all(|l| l.asset_hex == *asset_hex)
                     && self.amount().is_some_and(|n| n > 0)
@@ -325,6 +416,110 @@ impl SupplyRequest {
         })
     }
 }
+/// Public independently funded addition. Neither these bytes nor a valid shape
+/// establish live Reserve eligibility; the native evaluator must authenticate it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionRequest {
+    pub target_b64: String,
+    pub reserve_b64: String,
+    pub slot: u8,
+    pub certify_only: bool,
+    pub funding: Vec<String>,
+    #[serde(with = "atomic_fee")]
+    pub fee: u64,
+}
+impl ContributionRequest {
+    pub(crate) fn target(&self) -> crate::Result<cec_nam::operation::Candidate> {
+        let raw = cec_api::decode(&self.target_b64, cec_nam::operation::MAX_CANDIDATE)
+            .map_err(|_| crate::WalletError::Request)?;
+        if cec_api::encode(&raw) != self.target_b64 {
+            return Err(crate::WalletError::Request);
+        }
+        cec_nam::operation::Candidate::decode(&raw).map_err(|_| crate::WalletError::Request)
+    }
+    pub(crate) fn reserve(&self) -> crate::Result<Vec<u8>> {
+        let raw = cec_api::decode(
+            &self.reserve_b64,
+            cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES,
+        )
+        .map_err(|_| crate::WalletError::Request)?;
+        if raw.is_empty() || cec_api::encode(&raw) != self.reserve_b64 {
+            return Err(crate::WalletError::Request);
+        }
+        Ok(raw)
+    }
+    pub fn valid(&self) -> bool {
+        self.fee > 0
+            && !self.funding.is_empty()
+            && self.funding.len() <= cec_nam::note::INPUTS
+            && self.funding.iter().all(|nf| hex_id(nf, 64))
+            && self.funding.windows(2).all(|w| w[0] < w[1])
+            && usize::from(self.slot) < cec_nam::fees::MAX_CONTRIBUTIONS
+            && self.reserve().is_ok()
+            && self.target().is_ok_and(|c| {
+                matches!(c.body.kind, cec_nam::operation::Kind::Transfer)
+                    && !c.body.nullifiers.is_empty()
+            })
+    }
+    pub(crate) fn kind(&self) -> crate::Result<cec_nam::operation::Kind> {
+        if !self.valid() {
+            return Err(crate::WalletError::Request);
+        }
+        let target = self.target()?;
+        let target_id = target.identity().map_err(|_| crate::WalletError::Request)?;
+        Ok(cec_nam::operation::Kind::FeeContribution {
+            target: target_id,
+            exclusion: cec_nam::fees::exclusion_evidence_id(
+                target.body.context.identity(),
+                target_id,
+                &self.reserve()?,
+            )
+            .map_err(|_| crate::WalletError::Request)?,
+        })
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContributionApproval {
+    pub request: ContributionRequest,
+    pub delivery: Quote,
+}
+impl ContributionApproval {
+    pub(crate) fn valid(&self) -> bool {
+        self.request.valid()
+            && self.delivery.valid_context()
+            && self.delivery.legs.is_empty()
+            && self.delivery.fee == self.request.fee
+            && self.delivery.memo.is_empty()
+            && self.delivery.request_id.is_none()
+    }
+}
+
+/// Retained public certificate bytes, never finality or a spending capability.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeReleaseEvidence {
+    pub transaction_id_hex: String,
+    pub reserve_b64: Option<String>,
+    pub group_b64: Option<String>,
+}
+impl FeeReleaseEvidence {
+    pub fn valid(&self) -> bool {
+        hex_id(&self.transaction_id_hex, 64)
+            && self.reserve_b64.as_ref().is_none_or(|v| {
+                cec_api::decode(v, cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES)
+                    .is_ok_and(|b| !b.is_empty() && cec_api::encode(&b) == *v)
+            })
+            && self.group_b64.as_ref().is_none_or(|v| {
+                cec_api::decode(v, cec_core::conditional::MAX_GROUP_BYTES).is_ok_and(|b| {
+                    cec_core::conditional::FeeGroup::decode(&b).is_ok() && cec_api::encode(&b) == *v
+                })
+            })
+            && (self.reserve_b64.is_some() || self.group_b64.is_some())
+    }
+}
+
 /// Exact durable approval, including authenticated authority sequence and contact policies.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -375,7 +570,7 @@ fn legs_valid(legs: &[PaymentLeg]) -> bool {
 }
 /// Checked per-asset funding projection, including the common CEC fee once.
 /// The ordered legs remain the sole retained intent representation.
-fn debit_totals(legs: &[PaymentLeg], fee: u64) -> Option<Vec<(String, u128)>> {
+pub(crate) fn debit_totals(legs: &[PaymentLeg], fee: u64) -> Option<Vec<(String, u128)>> {
     let mut totals = std::collections::BTreeMap::<String, u128>::new();
     for leg in legs {
         let value = totals.entry(leg.asset_hex.clone()).or_default();
@@ -476,6 +671,7 @@ pub enum FinancialState {
     Preparing,
     OutcomeUncertain,
     VerifiedFinal,
+    RetiredUncollected,
     OwnedAwaitingEligibility,
     Available,
     OwnedReserved,
@@ -513,6 +709,7 @@ pub enum DisplayState {
     Available,
     Reserved,
     Spent,
+    RetiredUncollected,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -529,6 +726,7 @@ pub fn project_display(financial: FinancialState, initial: InitialProtection) ->
         FinancialState::IntentRetained => DisplayState::WaitingToConnect,
         FinancialState::Preparing => DisplayState::Sending,
         FinancialState::OutcomeUncertain => DisplayState::CheckingPayment,
+        FinancialState::RetiredUncollected => DisplayState::RetiredUncollected,
         FinancialState::VerifiedFinal if initial == InitialProtection::Established => {
             DisplayState::Sent
         }
@@ -560,6 +758,8 @@ pub struct ActivityItem {
     pub transaction_id_hex: Option<String>,
     pub legs: Vec<PaymentLeg>,
     pub supply: Option<SupplyRequest>,
+    pub contribution: Option<ContributionRequest>,
+    pub reserve_only: bool,
     #[serde(with = "optional_fee")]
     pub fee: Option<u64>,
     pub request_id: Option<String>,
@@ -610,8 +810,22 @@ impl ActivityItem {
                     && self.fee == Some(request.fee())
                     && self.request_id.is_none()
             }
-            None => legs_valid(&self.legs),
-        } && (self.direction != ActivityDirection::Incoming || self.legs.len() == 1)
+            None => match &self.contribution {
+                Some(request) => {
+                    self.direction == ActivityDirection::Outgoing
+                        && request.valid()
+                        && self.legs.is_empty()
+                        && self.fee == Some(request.fee)
+                        && self.request_id.is_none()
+                }
+                None => legs_valid(&self.legs),
+            },
+        } && !(self.supply.is_some() && self.contribution.is_some())
+            && (!self.reserve_only
+                || self.direction == ActivityDirection::Outgoing
+                    && self.supply.is_none()
+                    && self.contribution.is_none())
+            && (self.direction != ActivityDirection::Incoming || self.legs.len() == 1)
             && self
                 .transaction_id_hex
                 .as_ref()
@@ -662,11 +876,26 @@ pub enum Response {
     Contact {
         contact: ContactView,
     },
+    Estimate {
+        estimate: crate::fee_estimator::FeeEstimate,
+    },
+    SupplyEstimate {
+        request: SupplyRequest,
+        estimate: crate::fee_estimator::FeeEstimate,
+    },
+    ContributionEstimate {
+        request: ContributionRequest,
+        estimate: crate::fee_estimator::FeeEstimate,
+    },
     Quote {
         quote: Quote,
     },
     Operation {
         operation: ActivityItem,
+    },
+    FeeEvidence {
+        command_id: String,
+        evidence: FeeReleaseEvidence,
     },
     Activity {
         items: Vec<ActivityItem>,
@@ -692,6 +921,61 @@ impl Response {
                     Command::Contact { root_hex } | Command::VerifyContact { root_hex, .. },
                 ) => &contact.root_hex == root_hex,
                 (
+                    Self::Estimate { estimate },
+                    Command::Estimate {
+                        legs,
+                        max_age_seconds,
+                    },
+                ) => {
+                    let amounts = debit_totals(legs, 0).map(|v| {
+                        v.into_iter()
+                            .map(|(asset_hex, n)| crate::fee_estimator::AssetAmount {
+                                asset_hex,
+                                amount: n.to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    amounts.as_ref() == Some(&estimate.amounts)
+                        && estimate
+                            .fresh_until
+                            .checked_sub(estimate.estimated_at)
+                            .is_some_and(|n| n <= *max_age_seconds)
+                }
+                (
+                    Self::SupplyEstimate {
+                        request: observed,
+                        estimate,
+                    },
+                    Command::EstimateSupply {
+                        request,
+                        max_age_seconds,
+                    },
+                ) => {
+                    observed == request
+                        && request.estimate_amounts().as_ref() == Some(&estimate.amounts)
+                        && estimate
+                            .fresh_until
+                            .checked_sub(estimate.estimated_at)
+                            .is_some_and(|n| n <= *max_age_seconds)
+                }
+                (
+                    Self::ContributionEstimate {
+                        request: observed,
+                        estimate,
+                    },
+                    Command::EstimateContribution {
+                        request,
+                        max_age_seconds,
+                    },
+                ) => {
+                    observed == request
+                        && estimate.amounts.is_empty()
+                        && estimate
+                            .fresh_until
+                            .checked_sub(estimate.estimated_at)
+                            .is_some_and(|n| n <= *max_age_seconds)
+                }
+                (
                     Self::Quote { quote },
                     Command::Quote {
                         legs,
@@ -709,9 +993,14 @@ impl Response {
                     Self::Operation { operation },
                     Command::Query { command_id } | Command::Continue { command_id },
                 ) => operation.command_id.as_ref() == Some(command_id),
-                (Self::Operation { operation }, Command::Confirm { command_id, quote }) => {
+                (
+                    Self::Operation { operation },
+                    Command::Confirm { command_id, quote } | Command::Reserve { command_id, quote },
+                ) => {
                     operation.command_id.as_ref() == Some(command_id)
                         && operation.supply.is_none()
+                        && operation.contribution.is_none()
+                        && operation.reserve_only == matches!(command, Command::Reserve { .. })
                         && operation.legs == quote.payments()
                         && operation.fee == Some(quote.fee)
                         && operation.request_id == quote.request_id
@@ -726,6 +1015,23 @@ impl Response {
                     operation.command_id.as_ref() == Some(command_id)
                         && operation.supply.as_ref() == Some(request)
                 }
+                (
+                    Self::Operation { operation },
+                    Command::Contribute {
+                        command_id,
+                        request,
+                    },
+                ) => {
+                    operation.command_id.as_ref() == Some(command_id)
+                        && operation.contribution.as_ref() == Some(request)
+                }
+                (
+                    Self::FeeEvidence {
+                        command_id: observed,
+                        ..
+                    },
+                    Command::FeeEvidence { command_id },
+                ) => observed == command_id,
                 (Self::Activity { items, .. }, Command::Activity { limit, .. }) => {
                     items.len() <= usize::from(*limit)
                 }
@@ -778,7 +1084,20 @@ impl Response {
                     && c.valid_until > 0
             }
             Self::Quote { quote } => quote.valid(),
+            Self::Estimate { estimate } => estimate.valid(),
+            Self::SupplyEstimate { request, estimate } => {
+                request.valid()
+                    && estimate.valid()
+                    && request.estimate_amounts().as_ref() == Some(&estimate.amounts)
+            }
+            Self::ContributionEstimate { request, estimate } => {
+                request.valid() && estimate.valid() && estimate.amounts.is_empty()
+            }
             Self::Operation { operation } => operation.valid(),
+            Self::FeeEvidence {
+                command_id,
+                evidence,
+            } => hex_id(command_id, 32) && evidence.valid(),
             Self::Activity { items, next_after } => {
                 items.len() <= usize::from(MAX_ACTIVITY)
                     && items.iter().all(ActivityItem::valid)
@@ -850,6 +1169,8 @@ mod tests {
             activity_id: format!("incoming:{}", "12".repeat(32)),
             direction: ActivityDirection::Incoming,
             supply: None,
+            contribution: None,
+            reserve_only: false,
             command_id: None,
             sender_identity: SenderIdentity::Unverified,
             transaction_id_hex: Some("34".repeat(32)),
@@ -1171,6 +1492,18 @@ enum CommandWire {
     Contact {
         root_hex: String,
     },
+    Estimate {
+        legs: Vec<PaymentLeg>,
+        max_age_seconds: u64,
+    },
+    EstimateSupply {
+        request: SupplyRequest,
+        max_age_seconds: u64,
+    },
+    EstimateContribution {
+        request: ContributionRequest,
+        max_age_seconds: u64,
+    },
     Quote {
         legs: Vec<PaymentLeg>,
         memo: String,
@@ -1186,10 +1519,21 @@ enum CommandWire {
         command_id: String,
         request: SupplyRequest,
     },
+    Reserve {
+        command_id: String,
+        quote: Quote,
+    },
+    Contribute {
+        command_id: String,
+        request: ContributionRequest,
+    },
     Continue {
         command_id: String,
     },
     Query {
+        command_id: String,
+    },
+    FeeEvidence {
         command_id: String,
     },
     Activity {
@@ -1232,6 +1576,27 @@ impl<'de> Deserialize<'de> for Command {
                 history_b64,
             },
             CommandWire::Contact { root_hex } => Self::Contact { root_hex },
+            CommandWire::Estimate {
+                legs,
+                max_age_seconds,
+            } => Self::Estimate {
+                legs,
+                max_age_seconds,
+            },
+            CommandWire::EstimateSupply {
+                request,
+                max_age_seconds,
+            } => Self::EstimateSupply {
+                request,
+                max_age_seconds,
+            },
+            CommandWire::EstimateContribution {
+                request,
+                max_age_seconds,
+            } => Self::EstimateContribution {
+                request,
+                max_age_seconds,
+            },
             CommandWire::Quote {
                 legs,
                 memo,
@@ -1251,8 +1616,17 @@ impl<'de> Deserialize<'de> for Command {
                 command_id,
                 request,
             },
+            CommandWire::Contribute {
+                command_id,
+                request,
+            } => Self::Contribute {
+                command_id,
+                request,
+            },
+            CommandWire::Reserve { command_id, quote } => Self::Reserve { command_id, quote },
             CommandWire::Continue { command_id } => Self::Continue { command_id },
             CommandWire::Query { command_id } => Self::Query { command_id },
+            CommandWire::FeeEvidence { command_id } => Self::FeeEvidence { command_id },
             CommandWire::Activity { after, limit } => Self::Activity { after, limit },
             CommandWire::CreateRequest {
                 command_id,
@@ -1362,6 +1736,7 @@ mod supply_tests {
                 asset_hex: "aa".repeat(32),
                 amount: 80,
             }],
+            fee: 2,
         };
         assert!(mint.valid());
         if let SupplyRequest::Mint { legs, .. } = &mut mint {

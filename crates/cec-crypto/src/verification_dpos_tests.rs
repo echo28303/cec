@@ -5,7 +5,7 @@ use cec_nam::{
     dpos::{self, Class, Metadata, Units},
     genesis_partition::Role,
     note::FieldBytes,
-    operation::{Body, Candidate, Context, Kind},
+    operation::{Context, Kind},
     registry::{AllocationState, GenesisConfig},
     supply::{self, Allocation, Bootstrap, NativeSupply},
 };
@@ -125,26 +125,15 @@ fn genuine_claim_dispatch_cache_and_context_rebinding_refusals() {
     )
     .unwrap();
     let claim_artifacts = dpos::Artifacts::shared().unwrap();
-    let evidence = claim_artifacts.prove(&witness).unwrap();
+    let prover = cec_nam::proof::Prover::new(artifacts.clone()).unwrap();
     assert!(Arc::ptr_eq(
         &claim_artifacts,
         &dpos::Artifacts::shared().unwrap()
     ));
     let root = field(9).bytes();
-    let candidate = Candidate {
-        body: Body {
-            context: context.clone(),
-            root: field(9),
-            nullifiers: vec![],
-            outputs: vec![],
-            fee: 0,
-            kind: Kind::DposClaim {
-                statement: evidence.statement.encode().unwrap(),
-            },
-        },
-        proof: evidence.proof,
-        signature: None,
-    };
+    let candidate = prover
+        .fund_claim(&context, &claim_artifacts, &witness, vec![], &[], 0)
+        .unwrap();
     let bytes = candidate.encode().unwrap();
     let crypto = NativeCrypto::new();
     let first = crypto
@@ -178,7 +167,7 @@ fn genuine_claim_dispatch_cache_and_context_rebinding_refusals() {
         Err(crate::CryptoError::UnknownAnchor)
     ));
     let mut rebound_root = candidate.clone();
-    let mut root_statement = evidence.statement.clone();
+    let mut root_statement = witness.statement.clone();
     root_statement.native_root = field(10);
     rebound_root.body.root = field(10);
     rebound_root.body.kind = Kind::DposClaim {
@@ -191,7 +180,7 @@ fn genuine_claim_dispatch_cache_and_context_rebinding_refusals() {
     assert!(changed.encode().is_err());
     // Even changing BOTH outer context and the canonical public claim context
     // cannot reuse proof bytes under another authenticated verifier context.
-    let mut statement = evidence.statement;
+    let mut statement = witness.statement;
     statement.nam_context = changed.body.context.identity();
     changed.body.kind = Kind::DposClaim {
         statement: statement.encode().unwrap(),

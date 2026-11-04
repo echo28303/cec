@@ -36,6 +36,10 @@ pub(crate) struct PlanData {
     pub paths: Vec<PathData>,
     pub outputs: Vec<String>,
     pub payout: Option<String>,
+    pub fee: u64,
+    pub funding: Vec<Id>,
+    pub funding_paths: Vec<PathData>,
+    pub fee_change: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +50,7 @@ pub(crate) struct CandidateData {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StatusData {
+    pub proof_started: bool,
     pub tx: Option<Id>,
     pub confirmed: Option<(u64, u32)>,
 }
@@ -142,9 +147,9 @@ impl PlanData {
             return Err(WalletError::History);
         }
         let statement = w.statement.encode().map_err(|_| WalletError::Artifact)?;
-        let id = cec_nam::digest(b"CEC/DPoS/owner-plan/v1", &[&statement, &native_root]);
+        let id = Self::plan_identity(&statement, native_root, 0, &[], &[], None)?;
         Ok(Self {
-            schema: "cec-dpos-owner-plan-v1".into(),
+            schema: "cec-dpos-owner-plan-v2".into(),
             id,
             statement: cec_api::encode(&statement),
             native_root,
@@ -174,6 +179,10 @@ impl PlanData {
                         .map_err(|_| WalletError::Artifact)
                 })
                 .collect::<Result<_>>()?,
+            fee: 0,
+            funding: vec![],
+            funding_paths: vec![],
+            fee_change: None,
             payout: w
                 .payout_opening()
                 .map(|p| {
@@ -183,6 +192,157 @@ impl PlanData {
                 })
                 .transpose()?,
         })
+    }
+    fn plan_identity(
+        statement: &[u8],
+        root: Id,
+        fee: u64,
+        funding: &[Id],
+        paths: &[PathData],
+        change: Option<&str>,
+    ) -> Result<Id> {
+        let mut bytes = Vec::new();
+        bytes.extend(fee.to_le_bytes());
+        bytes.push(u8::try_from(funding.len()).map_err(|_| WalletError::Limit)?);
+        for (nf, path) in funding.iter().zip(paths) {
+            bytes.extend(nf);
+            bytes.extend(path.position.to_le_bytes());
+            for sibling in &path.siblings {
+                bytes.extend(sibling);
+            }
+        }
+        let change = change.map(|c| decode_bytes(c, 104)).transpose()?;
+        if let Some(change) = change {
+            bytes.extend(change.as_slice());
+        }
+        Ok(cec_nam::digest(
+            b"CEC/DPoS/owner-plan/v2",
+            &[statement, &root, &bytes],
+        ))
+    }
+    /// Complete exact fee approval and independently selected liquid funding.
+    /// The unchanged claim opening can never provide this CEC source.
+    pub(crate) fn with_funding(
+        mut self,
+        fee: u64,
+        intent: &IntentData,
+        change: Option<&cec_nam::note::Opening>,
+    ) -> Result<Self> {
+        let statement = self.public()?;
+        self.fee = fee;
+        self.funding = intent.inputs.clone();
+        self.funding_paths = intent
+            .witnesses
+            .iter()
+            .map(|w| PathData {
+                position: w.position,
+                siblings: w.siblings.clone(),
+            })
+            .collect();
+        self.fee_change = change
+            .map(|o| {
+                o.encode()
+                    .map(|b| cec_api::encode(&b))
+                    .map_err(|_| WalletError::Note)
+            })
+            .transpose()?;
+        if intent.anchor != self.native_root
+            || (fee == 0 && (!self.funding.is_empty() || change.is_some()))
+            || (fee > 0 && self.funding.is_empty())
+            || statement.nullifiers.len() + self.funding.len() > cec_nam::operation::MAX_INPUTS
+            || change.is_some_and(|o| o.asset != cec_nam::note::NATIVE)
+        {
+            return Err(WalletError::Request);
+        }
+        self.id = Self::plan_identity(
+            &statement.encode().map_err(|_| WalletError::Artifact)?,
+            self.native_root,
+            fee,
+            &self.funding,
+            &self.funding_paths,
+            self.fee_change.as_deref(),
+        )?;
+        Ok(self)
+    }
+    pub(crate) fn fee_change_opening(&self) -> Result<Option<cec_nam::note::Opening>> {
+        self.fee_change
+            .as_deref()
+            .map(|s| {
+                cec_nam::note::Opening::decode(&decode_bytes(s, 104)?)
+                    .map_err(|_| WalletError::Note)
+            })
+            .transpose()
+    }
+    fn candidate_body(
+        &self,
+        context: &cec_nam::operation::Context,
+    ) -> Result<cec_nam::operation::Body> {
+        let s = self.public()?;
+        let mut nullifiers = s
+            .nullifiers
+            .iter()
+            .map(|n| n.bytes())
+            .chain(self.funding.iter().copied())
+            .collect::<Vec<_>>();
+        nullifiers.sort();
+        let nullifiers = nullifiers
+            .into_iter()
+            .map(|n| cec_nam::note::FieldBytes::new(n).map_err(|_| WalletError::Artifact))
+            .collect::<Result<Vec<_>>>()?;
+        let mut outputs = s.payout_commitment.into_iter().collect::<Vec<_>>();
+        if let Some(change) = self.fee_change_opening()? {
+            outputs.push(change.commitment().map_err(|_| WalletError::Note)?);
+        }
+        let body = cec_nam::operation::Body {
+            context: context.clone(),
+            root: cec_nam::note::FieldBytes::new(self.native_root)
+                .map_err(|_| WalletError::Artifact)?,
+            nullifiers,
+            outputs,
+            fee: self.fee,
+            kind: cec_nam::operation::Kind::DposClaim {
+                statement: s.encode().map_err(|_| WalletError::Artifact)?,
+            },
+        };
+        body.validate().map_err(|_| WalletError::Artifact)?;
+        Ok(body)
+    }
+    pub(crate) fn check_candidate(&self, candidate: &cec_nam::operation::Candidate) -> Result<()> {
+        if candidate.body != self.candidate_body(&candidate.body.context)? {
+            return Err(WalletError::Artifact);
+        }
+        Ok(())
+    }
+    /// Advisory pre-proof bound derived from the current body/codec and common
+    /// resource mapper. The short synthetic proof framing establishes only the
+    /// canonical class count, never a valid proof or monetary candidate.
+    pub(crate) fn resource_bound(
+        &self,
+        descriptor: &cec_ledger::NetworkDescriptor,
+    ) -> Result<cec_nam::fees::ResourceUsage> {
+        let body = self.candidate_body(descriptor.nam_context())?;
+        let proof =
+            cec_nam::proof::encode_claim_proofs(&[1], if self.fee > 0 { &[1] } else { &[] })
+                .map_err(|_| WalletError::Artifact)?;
+        let candidate = cec_nam::operation::Candidate {
+            body,
+            proof,
+            signature: None,
+        };
+        let local =
+            cec_nam::fees::candidate_resources(&candidate).map_err(|_| WalletError::Artifact)?;
+        let full = cec_ledger::fee_market::conservative_transfer_resources(descriptor)
+            .map_err(|_| WalletError::Limit)?;
+        // The common maximum already covers the full MAX_CANDIDATE proof and
+        // both full current quorum certificates. Treating its native-framed
+        // byte ceiling as an entry ceiling adds at most one conservative frame.
+        cec_ledger::fee_market::enclose_resources(
+            &[(local, candidate.body.outputs.len() as u64)],
+            usize::try_from(full.public_bytes).map_err(|_| WalletError::Limit)?,
+            full.auth_signatures,
+            6,
+        )
+        .map_err(|_| WalletError::Limit)
     }
     pub(crate) fn public(&self) -> Result<Statement> {
         Statement::decode(&decode_bytes(
@@ -196,16 +356,27 @@ impl PlanData {
         if statement.native_root.bytes() != self.native_root {
             return Err(WalletError::Artifact);
         }
-        if self.schema != "cec-dpos-owner-plan-v1"
+        if self.schema != "cec-dpos-owner-plan-v2"
             || self.id
-                != cec_nam::digest(
-                    b"CEC/DPoS/owner-plan/v1",
-                    &[
-                        &statement.encode().map_err(|_| WalletError::Artifact)?,
-                        &self.native_root,
-                    ],
-                )
+                != Self::plan_identity(
+                    &statement.encode().map_err(|_| WalletError::Artifact)?,
+                    self.native_root,
+                    self.fee,
+                    &self.funding,
+                    &self.funding_paths,
+                    self.fee_change.as_deref(),
+                )?
             || self.paths.len() > 2
+            || self.funding.len() != self.funding_paths.len()
+            || self.funding.len() + statement.nullifiers.len() > cec_nam::operation::MAX_INPUTS
+            || self.funding_paths.iter().any(|p| p.siblings.len() != 32)
+            || self.funding.windows(2).any(|p| p[0] >= p[1])
+            || self
+                .funding
+                .iter()
+                .any(|n| statement.nullifiers.iter().any(|c| c.bytes() == *n))
+            || (self.fee == 0 && (!self.funding.is_empty() || self.fee_change.is_some()))
+            || (self.fee > 0 && self.funding.is_empty())
         {
             return Err(WalletError::Artifact);
         }
@@ -692,6 +863,55 @@ impl WalletStore {
         }
         page.rows.into_iter().map(|(_, raw)| decode(&raw)).collect()
     }
+    pub(crate) fn dpos_funding_witnesses(
+        &mut self,
+        plan: &PlanData,
+    ) -> Result<Vec<cec_nam::proof::SpendWitness>> {
+        let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
+        let mut total = 0u128;
+        let mut witnesses = Vec::new();
+        for (nf, path) in plan.funding.iter().zip(&plan.funding_paths) {
+            let note = self.nam_note(nf)?.ok_or(WalletError::Note)?;
+            let opening = note.opening()?;
+            if opening.asset != cec_nam::note::NATIVE || note.position != u64::from(path.position) {
+                return Err(WalletError::Note);
+            }
+            let membership = cec_nam::proof::Membership {
+                position: path.position,
+                siblings: path
+                    .siblings
+                    .iter()
+                    .map(|s| cec_nam::note::FieldBytes::new(*s).map_err(|_| WalletError::Note))
+                    .collect::<Result<Vec<_>>>()?
+                    .try_into()
+                    .map_err(|_| WalletError::Note)?,
+            };
+            let witness =
+                cec_nam::proof::SpendWitness::new(opening.clone(), secret.field(), membership)
+                    .map_err(|_| WalletError::Note)?;
+            if witness.nullifier().map_err(|_| WalletError::Note)?.bytes() != *nf
+                || witness.root().map_err(|_| WalletError::Note)?.bytes() != plan.native_root
+            {
+                return Err(WalletError::Note);
+            }
+            total = total
+                .checked_add(u128::from(opening.amount))
+                .ok_or(WalletError::Arithmetic)?;
+            witnesses.push(witness);
+        }
+        let change = plan.fee_change_opening()?;
+        let owner = cec_nam::note::FieldBytes::from_field(
+            cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Note)?,
+        );
+        if change
+            .as_ref()
+            .is_some_and(|o| o.owner != owner || o.asset != cec_nam::note::NATIVE)
+            || total != u128::from(plan.fee) + u128::from(change.map(|o| o.amount).unwrap_or(0))
+        {
+            return Err(WalletError::Note);
+        }
+        Ok(witnesses)
+    }
     pub(crate) fn dpos_reserve(&mut self, plan: &PlanData) -> Result<()> {
         self.ensure_committed()?;
         self.check_native_writable()?;
@@ -704,6 +924,7 @@ impl WalletStore {
         }
         let plans = self.dpos_plans()?;
         let statement = plan.public()?;
+        self.dpos_funding_witnesses(plan)?;
         if plans.len() >= MAX_PLANS {
             return Err(WalletError::Limit);
         }
@@ -956,11 +1177,26 @@ impl WalletStore {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        for nf in &plan.funding {
+            if self.lock_data(nf)?.is_some() || self.nam_note(nf)?.is_none() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
         let mut batch = self.batch();
+        for nf in &plan.funding {
+            batch.current(
+                lock_key(nf)?,
+                &LockData {
+                    original: plan.id,
+                    current_child: None,
+                },
+            )?;
+        }
         batch.retained(key(PLAN, &plan.id), plan)?;
         batch.current(
             current_key(STATUS, &plan.id)?,
             &StatusData {
+                proof_started: false,
                 tx: None,
                 confirmed: None,
             },
@@ -973,12 +1209,34 @@ impl WalletStore {
         }
         self.commit(batch)
     }
+    /// Once a worker may have produced authorization bytes, absence of its
+    /// reply is not permission to produce a different randomized proof.
+    pub(crate) fn dpos_begin_proof(&mut self, plan: Id) -> Result<()> {
+        self.ensure_committed()?;
+        self.check_native_writable()?;
+        self.dpos_plan(&plan)?;
+        let status = self.dpos_status(&plan)?;
+        if status.proof_started || status.tx.is_some() || status.confirmed.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut batch = self.batch();
+        batch.current(
+            current_key(STATUS, &plan)?,
+            &StatusData {
+                proof_started: true,
+                tx: None,
+                confirmed: None,
+            },
+        )?;
+        self.commit(batch)
+    }
     pub(crate) fn dpos_retain_candidate(
         &mut self,
         plan: &PlanData,
         candidate: &cec_nam::operation::Candidate,
     ) -> Result<()> {
         let retained = self.dpos_plan(&plan.id)?;
+        plan.check_candidate(candidate)?;
         let statement = retained.public()?;
         if retained.statement != plan.statement
             || !matches!(&candidate.body.kind,cec_nam::operation::Kind::DposClaim{statement:bytes} if *bytes==statement.encode().map_err(|_|WalletError::Artifact)?)
@@ -1010,6 +1268,7 @@ impl WalletStore {
         batch.current(
             current_key(STATUS, &plan.id)?,
             &StatusData {
+                proof_started: true,
                 tx: Some(tx),
                 confirmed: None,
             },
@@ -1022,6 +1281,17 @@ impl WalletStore {
         tx: Id,
         inclusion: (u64, u32),
         note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
+        result: Option<&ResultData>,
+    ) -> Result<()> {
+        self.dpos_confirm_funded_rows(plan, tx, inclusion, note, None, result)
+    }
+    pub(crate) fn dpos_confirm_funded_rows(
+        &mut self,
+        plan: &PlanData,
+        tx: Id,
+        inclusion: (u64, u32),
+        note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
+        fee_note: Option<(&NamNoteData, &pndr_import::ImportAssociation)>,
         result: Option<&ResultData>,
     ) -> Result<()> {
         if self.dpos_plan(&plan.id)? != *plan {
@@ -1076,6 +1346,36 @@ impl WalletStore {
             (None, None) => (),
             _ => return Err(WalletError::Note),
         }
+        let expected_change = plan.fee_change_opening()?;
+        match (expected_change.as_ref(), fee_note) {
+            (Some(opening), Some((change, association))) => {
+                let index = u16::from(witness.payout_opening().is_some());
+                let metadata = self.metadata()?;
+                if change.origin != tx
+                    || change.output_index != index
+                    || !change.internal
+                    || change.opening()? != *opening
+                    || change.nullifier
+                        != opening
+                            .nullifier(secret.field())
+                            .map_err(|_| WalletError::Note)?
+                            .bytes()
+                    || association.tid != tx
+                    || association.output_index != index
+                    || association.nullifier != change.nullifier
+                    || association.commitment != change.commitment
+                    || association.position != change.position
+                    || association.accepted_height != inclusion.0
+                    || association.network != metadata.network
+                    || association.profile != metadata.profile
+                    || Some(association.genesis) != metadata.binding.as_ref().map(|b| b.genesis)
+                {
+                    return Err(WalletError::Note);
+                }
+            }
+            (None, None) => (),
+            _ => return Err(WalletError::Note),
+        }
         if let Some(old) = status.confirmed {
             if old != inclusion {
                 return Err(WalletError::History);
@@ -1101,9 +1401,35 @@ impl WalletStore {
             {
                 return Err(WalletError::Note);
             }
+            if let Some((change, association)) = fee_note {
+                if self.nam_note(&change.nullifier)?.as_ref() != Some(change)
+                    || self.pndr_association(&change.nullifier)?.as_ref() != Some(association)
+                {
+                    return Err(WalletError::Note);
+                }
+            }
+            for nf in &plan.funding {
+                if self.lock_data(nf)?.is_some() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
             return Ok(());
         }
+        for nf in &plan.funding {
+            if self
+                .lock_data(nf)?
+                .is_none_or(|l| l.original != plan.id || l.current_child.is_some())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
         let mut batch = self.batch();
+        for nf in &plan.funding {
+            batch.removed.push(lock_key(nf)?);
+        }
+        if let Some((change, association)) = fee_note {
+            self.nam_append_owned_note(&mut batch, change, association)?;
+        }
         if let Some(result) = result {
             batch.retained(key(RESULT, &result.identity), result)?;
         }
@@ -1124,6 +1450,7 @@ impl WalletStore {
         batch.current(
             current_key(STATUS, &plan.id)?,
             &StatusData {
+                proof_started: true,
                 tx: Some(tx),
                 confirmed: Some(inclusion),
             },
@@ -1168,8 +1495,20 @@ impl WalletStore {
             expect(PLAN, &plan.id, false)?;
             expect(STATUS, &plan.id, true)?;
             let witness = plan.witness(secret)?;
+            self.dpos_funding_witnesses(&plan)?;
             let s = &witness.statement;
             let status = self.dpos_status(&plan.id)?;
+            for nf in &plan.funding {
+                match (status.confirmed, self.lock_data(nf)?) {
+                    (None, Some(lock))
+                        if lock.original == plan.id && lock.current_child.is_none() =>
+                    {
+                        ()
+                    }
+                    (Some(_), None) => (),
+                    _ => return Err(WalletError::RecoveryGuarded),
+                }
+            }
             for nf in &s.nullifiers {
                 expect(LOCK, &nf.bytes(), true)?;
                 let lock: Id = self
@@ -1195,7 +1534,9 @@ impl WalletStore {
                     cec_nam::operation::MAX_CANDIDATE,
                 )?)
                 .map_err(|_| WalletError::Artifact)?;
+                plan.check_candidate(&c)?;
                 if candidate.id != c.identity().map_err(|_| WalletError::Artifact)?
+                    || !status.proof_started
                     || status.tx != Some(candidate.id)
                     || !matches!(&c.body.kind,cec_nam::operation::Kind::DposClaim{statement} if *statement==s.encode().map_err(|_|WalletError::Artifact)?)
                 {
@@ -1232,6 +1573,27 @@ impl WalletStore {
                         || association.commitment != note.commitment
                         || association.nullifier != nf
                         || association.position != note.position
+                    {
+                        return Err(WalletError::Note);
+                    }
+                }
+                if let Some(change) = plan.fee_change_opening()? {
+                    let nf = change
+                        .nullifier(secret.field())
+                        .map_err(|_| WalletError::Note)?
+                        .bytes();
+                    let row = self.nam_note(&nf)?.ok_or(WalletError::Note)?;
+                    let association = self.pndr_association(&nf)?.ok_or(WalletError::Note)?;
+                    let index = u16::from(witness.payout_opening().is_some());
+                    if Some(row.origin) != status.tx
+                        || row.output_index != index
+                        || row.opening()? != change
+                        || association.tid != row.origin
+                        || association.output_index != index
+                        || association.commitment != row.commitment
+                        || association.nullifier != nf
+                        || association.position != row.position
+                        || Some(association.accepted_height) != status.confirmed.map(|at| at.0)
                     {
                         return Err(WalletError::Note);
                     }
@@ -1356,6 +1718,12 @@ impl Drop for PlanData {
         self.inputs.zeroize();
         self.outputs.zeroize();
         self.payout.zeroize();
+        self.fee_change.zeroize();
+        self.funding.zeroize();
+        for path in &mut self.funding_paths {
+            path.siblings.zeroize();
+            path.position.zeroize();
+        }
         for path in &mut self.paths {
             path.siblings.zeroize();
             path.position.zeroize();
@@ -1912,6 +2280,7 @@ mod target_capacity_tests {
             .current(
                 current_key(STATUS, &p.id).unwrap(),
                 &StatusData {
+                    proof_started: true,
                     tx: Some([42; 32]),
                     confirmed: Some((2, 0)),
                 },
@@ -2013,6 +2382,7 @@ mod target_capacity_tests {
                 .current(
                     current_key(STATUS, &realized.id).unwrap(),
                     &StatusData {
+                        proof_started: true,
                         tx: Some([41; 32]),
                         confirmed: None,
                     },

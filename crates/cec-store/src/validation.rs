@@ -15,6 +15,8 @@ pub(crate) struct Validated {
     pub event: Event,
     pub context: Context,
     pub payment: Option<CheckedPayment>,
+    pub target: Option<CheckedPayment>,
+    pub group: Option<(cec_ledger::ValidatedEntry, cec_core::Id)>,
     pub reserve: Option<VerifiedCertificate>,
     pub final_certificate: Option<VerifiedCertificate>,
     pub prepared: Option<PreparedCheckpoint>,
@@ -68,6 +70,8 @@ impl Validated {
             event: event.clone(),
             context: ledger.context(),
             payment: None,
+            target: None,
+            group: None,
             reserve: None,
             final_certificate: None,
             prepared: None,
@@ -95,6 +99,14 @@ impl Validated {
         match event {
             Event::Reserve(raw) | Event::Recover(raw) => {
                 let payment = native(raw)?;
+                if payment.nam_candidate().is_some_and(|p| {
+                    matches!(
+                        p.body.kind,
+                        cec_nam::operation::Kind::FeeContribution { .. }
+                    )
+                }) {
+                    return Err(StoreError::Configuration);
+                }
                 let recovery = matches!(event, Event::Recover(_));
                 if recovery != (payment.kind() == PaymentKind::Recovery)
                     || (recovery
@@ -105,9 +117,71 @@ impl Validated {
                 }
                 v.payment = Some(payment);
             }
+            Event::FeeGroup(raw) => {
+                cec_core::conditional::FeeGroup::decode(raw)?;
+                let mut framed = vec![];
+                cec_core::wire::put_bytes(&mut framed, raw)?;
+                let checked = ledger.validate_checkpoint_entry_with_context(
+                    crypto,
+                    ledger.block_context(),
+                    &framed,
+                )?;
+                v.group = Some((checked, ledger.state_hash()));
+            }
+            Event::ConditionalPublish {
+                target,
+                payment,
+                rc,
+                binding,
+                authority,
+            } => {
+                if authority.is_some() && !ledger.descriptor().financial_handover_enabled() {
+                    return Err(StoreError::FastPathDisabled);
+                }
+                let t = native(target)?;
+                let p = if admission {
+                    ledger.verify_conditional_payment_admission(crypto, payment)?
+                } else {
+                    ledger.verify_conditional_payment(crypto, payment)?
+                };
+                let tc = t.nam_candidate().ok_or(StoreError::Configuration)?;
+                let pc = p.nam_candidate().ok_or(StoreError::Configuration)?;
+                if !matches!(tc.body.kind, cec_nam::operation::Kind::Transfer)
+                    || tc.body.nullifiers.is_empty()
+                    || binding.target != *t.tx_id()
+                    || binding.contribution != *p.tx_id()
+                    || binding.context != tc.body.context.identity()
+                    || pc.body.context != tc.body.context
+                    || !matches!(pc.body.kind, cec_nam::operation::Kind::FeeContribution { target, exclusion } if target==binding.target && exclusion==binding.exclusion)
+                    || cec_nam::fees::exclusion_evidence_id(binding.context, binding.target, rc)
+                        .map_err(|_| StoreError::Configuration)?
+                        != binding.exclusion
+                {
+                    return Err(StoreError::Configuration);
+                }
+                let roster = crate::writer::certificate_roster(ledger, rc)?;
+                let cert = Certificate::decode(rc, &roster)?;
+                if cert.encode()? != *rc {
+                    return Err(StoreError::Configuration);
+                }
+                let cert = cert.verify(&ledger.context(), &roster)?;
+                if cert.phase() != Phase::Reserve || cert.tx_id() != binding.target {
+                    return Err(StoreError::Core(cec_core::Error::InvalidCertificate));
+                }
+                v.target = Some(t);
+                v.payment = Some(p);
+                v.reserve = Some(cert);
+            }
             Event::Publish { payment, rc } => {
                 let p = native(payment)?;
-                if p.kind() != PaymentKind::Ordinary {
+                if p.kind() != PaymentKind::Ordinary
+                    || p.nam_candidate().is_some_and(|p| {
+                        matches!(
+                            p.body.kind,
+                            cec_nam::operation::Kind::FeeContribution { .. }
+                        )
+                    })
+                {
                     return Err(StoreError::Configuration);
                 }
                 let roster = crate::writer::certificate_roster(ledger, rc)?;
@@ -169,20 +243,43 @@ impl Validated {
             event,
             context: prepared.context(),
             payment: None,
+            target: None,
+            group: None,
             reserve: None,
             final_certificate: None,
             prepared: Some(prepared),
         }
     }
     pub fn check_current(&self, ledger: &Ledger, event: &Event) -> Result<(), StoreError> {
-        if self.context != ledger.context() || self.event != *event {
+        if self.context != ledger.context()
+            || self.event != *event
+            || self
+                .group
+                .as_ref()
+                .is_some_and(|(_, source)| *source != ledger.state_hash())
+        {
             return Err(StoreError::Integrity);
         }
         if self.payment.as_ref().is_some_and(|p| {
-            p.nam_candidate().is_some_and(|c| c.body.kind.needs_proof())
+            p.nam_candidate().is_some_and(|c| c.body.needs_proof())
                 && !ledger.accepted_roots().contains(p.anchor())
         }) {
             return Err(StoreError::Configuration);
+        }
+        if let Some(target) = &self.target {
+            if ledger.applied().contains_key(target.tx_id())
+                || !ledger.accepted_roots().contains(target.anchor())
+                || target
+                    .nullifiers()
+                    .iter()
+                    .any(|nf| ledger.spends().contains_key(nf))
+            {
+                return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
+            }
+            ledger.check_conditional_capacity(
+                target,
+                self.payment.as_ref().ok_or(StoreError::Integrity)?,
+            )?;
         }
         if let Some(candidate) = self.payment.as_ref().and_then(|p| p.nam_candidate()) {
             if !ledger

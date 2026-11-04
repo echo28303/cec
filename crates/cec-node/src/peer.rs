@@ -41,6 +41,9 @@ pub fn status(node: &Node, tx: Id) -> Result<(u16, Vec<u8>)> {
         .map_err(error::store)?
         .pop()
     {
+        if cec_core::conditional::FeeGroup::is_group(&receipt) {
+            return Ok((PENDING, Vec::new()));
+        }
         return Ok((FINAL, receipt));
     }
     if !node
@@ -98,6 +101,13 @@ pub(crate) fn validate_response_emission(
         2 => Some(ArtifactKind::ReserveVote),
         4 => Some(ArtifactKind::PublishVote),
         12 => Some(ArtifactKind::RecoverVote),
+        16 => {
+            let vote = cec_core::certificate::Vote::decode(body).map_err(error::core)?;
+            if vote.phase != Phase::ConditionalPublish {
+                return Err(Code::InvalidCertificate);
+            }
+            return validate(&vote);
+        }
         _ => None,
     };
     if let Some(selected) = direct {
@@ -211,6 +221,7 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
     }
     let mut r = Reader::new(frame.body, limits.max_frame_bytes).map_err(error::core)?;
     match frame.message_type {
+        15 => crate::fee_market::peer_vote(&node, frame.body),
         1 => {
             let payment = r.bytes(limits.max_transaction_bytes).map_err(error::core)?;
             r.finish().map_err(error::core)?;
@@ -250,7 +261,11 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
             let receipt = compact.unwrap_or(frame.body);
             // Verification and durable storage complete before either ACK.
             crate::receipt_relay::retain_then_ack(receipt, compact.is_some(), |receipt| {
-                node.writer.learn_receipt(receipt).map_err(error::store)
+                if cec_core::conditional::FeeGroup::is_group(receipt) {
+                    node.writer.learn_fee_group(receipt).map_err(error::store)
+                } else {
+                    node.writer.learn_receipt(receipt).map_err(error::store)
+                }
             })
         }
         6 => {
@@ -396,6 +411,7 @@ fn vote_response_kind(phase: Phase) -> u8 {
         Phase::Reserve => 2,
         Phase::Publish => 4,
         Phase::Recover => 12,
+        Phase::ConditionalPublish => 16,
     }
 }
 

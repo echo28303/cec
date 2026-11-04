@@ -26,11 +26,12 @@ pub struct CecApplication {
     #[cfg(test)]
     writer: TestApplicationWriter,
     genesis: Arc<ApplicationGenesis>,
-    selected_commit: Arc<Mutex<Option<(u64, Id)>>>,
+    selected_commit: Arc<Mutex<Option<(u64, Id, bool)>>>,
     candidates: Arc<Mutex<crate::candidate_cache::CandidateCache>>,
     crypto: Arc<cec_crypto::NativeCrypto>,
     handshake_observed: Arc<AtomicBool>,
     native_source: Option<Arc<FinalizedNativeSource>>,
+    optional_selection: Option<(u64, u128)>,
 }
 
 struct FinalizedNativeSource {
@@ -46,7 +47,7 @@ struct FinalizedNativeSource {
 #[derive(Clone)]
 enum TestApplicationWriter {
     Durable(Arc<DurableWriter>),
-    PublicSnapshot(Ledger),
+    PublicSnapshot(Ledger, u64),
 }
 
 #[cfg(test)]
@@ -54,7 +55,7 @@ impl TestApplicationWriter {
     fn durable(&self) -> &DurableWriter {
         match self {
             Self::Durable(writer) => writer,
-            Self::PublicSnapshot(_) => {
+            Self::PublicSnapshot(_, _) => {
                 panic!("CEC_TEST_PUBLIC_SNAPSHOT_DURABLE_CALLBACK_REFUSED")
             }
         }
@@ -62,8 +63,17 @@ impl TestApplicationWriter {
     fn snapshot(&self) -> Result<Ledger, cec_store::StoreError> {
         match self {
             Self::Durable(writer) => writer.snapshot(),
-            Self::PublicSnapshot(snapshot) => Ok(snapshot.clone()),
+            Self::PublicSnapshot(snapshot, _) => Ok(snapshot.clone()),
         }
+    }
+    fn nam_s10_fee_window(&self) -> Result<u64, cec_store::StoreError> {
+        match self {
+            Self::Durable(writer) => writer.nam_s10_fee_window(),
+            Self::PublicSnapshot(_, window) => Ok(*window),
+        }
+    }
+    fn close_nam_s10_fee_window(&self, height: u64) -> Result<(), cec_store::StoreError> {
+        self.durable().close_nam_s10_fee_window(height)
     }
     fn committed_head(&self) -> Result<cec_store::CommittedHead, cec_store::StoreError> {
         self.durable().committed_head()
@@ -272,6 +282,41 @@ impl CecApplication {
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
     }
+    pub fn new_nam_s10(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().nam_s10_local() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let permit = genesis
+                .ledger()
+                .descriptor()
+                .local_pndr_authorization()
+                .ok_or(cec_store::StoreError::Configuration)?
+                .manifest();
+            let selection = &permit["optional_selection"];
+            let bytes = selection["max_public_bytes"]
+                .as_u64()
+                .ok_or(cec_store::StoreError::Configuration)?;
+            let work = selection["max_work"]
+                .as_str()
+                .and_then(|v| v.parse::<u128>().ok())
+                .ok_or(cec_store::StoreError::Configuration)?;
+            let mut app = Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)?;
+            app.optional_selection = Some((bytes, work));
+            Ok(app)
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            let _ = (writer, genesis, engine_genesis, engine_rpc);
+            Err(cec_store::StoreError::Configuration)
+        }
+    }
     /// P6 ordinary owner payments retain the same authenticated native writer.
     pub fn new_dpos_p6(
         writer: Arc<DurableWriter>,
@@ -377,7 +422,8 @@ impl CecApplication {
         if let Some(staking) = genesis.ledger().staking() {
             // Each supported local profile retains its own authorization.
             let profile = staking.config().local_profile;
-            if (profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
+            if (profile != cec_core::pndr_s28_capacity::NamS10Local::identity()
+                && profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP3Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP5Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP6Local::identity()
@@ -414,6 +460,7 @@ impl CecApplication {
             crypto,
             handshake_observed: Arc::new(AtomicBool::new(false)),
             native_source,
+            optional_selection: None,
         })
     }
 
@@ -435,13 +482,14 @@ impl CecApplication {
             return Err(cec_store::StoreError::Configuration);
         }
         Ok(Self {
-            writer: TestApplicationWriter::PublicSnapshot(snapshot),
+            writer: TestApplicationWriter::PublicSnapshot(snapshot, 0),
             genesis,
             selected_commit: Arc::new(Mutex::new(None)),
             candidates: Arc::new(Mutex::new(crate::candidate_cache::CandidateCache::default())),
             crypto,
             handshake_observed: Arc::new(AtomicBool::new(false)),
             native_source: None,
+            optional_selection: None,
         })
     }
 
@@ -549,11 +597,27 @@ impl Application for CecApplication {
             .into_iter()
             .map(|entry| entry.to_vec())
             .collect::<Vec<_>>();
-        let checked = snapshot.proposal_candidates_with_context(&crypto, context, raw);
+        let checked = require(
+            snapshot
+                .proposal_candidates_with_context(&crypto, context, raw)
+                .with_fee_options(request.max_tx_bytes as u64, self.optional_selection),
+        );
         let mut candidates = checked
             .iter()
             .filter_map(|(index, bytes, result)| match result {
-                Ok(entry) => Some((entry.entry_id(), bytes, entry, index)),
+                Ok(entry) => {
+                    let usage = require(snapshot.checkpoint_entry_resources(bytes, entry));
+                    let work = require(snapshot.descriptor().resource_policy().work(usage));
+                    Some((
+                        entry.entry_id(),
+                        bytes,
+                        entry,
+                        index,
+                        usage,
+                        work,
+                        require(entry.offered_fee()),
+                    ))
+                }
                 Err(error) => {
                     reject_or_stop(error);
                     None
@@ -561,29 +625,96 @@ impl Application for CecApplication {
             })
             .collect::<Vec<_>>();
         candidates.sort_unstable_by(|a, b| {
-            terminal_priority(a.2.swap_control())
-                .cmp(&terminal_priority(b.2.swap_control()))
+            (!a.2.mandatory())
+                .cmp(&(!b.2.mandatory()))
+                .then(
+                    terminal_priority(a.2.swap_control())
+                        .cmp(&terminal_priority(b.2.swap_control())),
+                )
+                .then_with(|| {
+                    if !a.2.mandatory() && !b.2.mandatory() {
+                        require(cec_nam::fee_selection::compare_rates(b.6, b.5, a.6, a.5))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then(a.0.cmp(&b.0))
                 .then(a.1.cmp(b.1))
         });
+        let selection_observed = if snapshot.descriptor().nam_s10_local() {
+            Some(candidates.iter().map(|c|serde_json::json!({
+            "target":hex::encode(c.0),"members":c.2.payments().iter().map(|p|hex::encode(p.tx_id())).collect::<Vec<_>>(),
+            "mandatory":c.2.mandatory(),"fee":c.6.to_string(),"work":c.5.to_string(),"usage":c.4.terms()
+        })).collect::<Vec<_>>())
+        } else {
+            None
+        };
         let mut ids = BTreeSet::new();
         let mut nullifiers = BTreeSet::new();
         let mut monetary_ids = BTreeSet::new();
         let mut work_ids = BTreeSet::new();
         let mut monetary_count = 0usize;
+        let mut output_count = 0usize;
         let mut new_lock_count = 0usize;
         let mut ordinary_count = 0u64;
         let mut includes_recovery = false;
         let mut bytes = 0_usize;
         let mut native_bytes = 0_usize;
         let mut selected = Vec::new();
-        for (id, entry, checked, index) in candidates {
+        // Shared checkpoint work is reserved once, before optional groups.
+        let mut resources = require(cec_ledger::fee_market::checkpoint_resources(
+            snapshot.staking(),
+        ));
+        let mut total_fee = 0u128;
+        let mut optional_usage = cec_nam::fees::ResourceUsage::default();
+        let optional_open = !snapshot.descriptor().nam_s10_local()
+            || require(self.writer.nam_s10_fee_window()) == request.height as u64;
+        for (id, entry, checked, index, usage, _, fee) in candidates {
+            if !checked.mandatory() && !optional_open {
+                continue;
+            }
             if selected.len() == limits.max_checkpoint_transactions {
                 break;
             }
             if ids.contains(&id) {
                 continue;
             }
+            let Ok(next_resources) = resources.checked_add(usage) else {
+                continue;
+            };
+            if snapshot
+                .descriptor()
+                .resource_policy()
+                .check_capacity(next_resources)
+                .is_err()
+            {
+                continue;
+            }
+            let Some(next_fee) = total_fee.checked_add(fee) else {
+                continue;
+            };
+            if snapshot.descriptor().dpos_enabled() && next_fee > u64::MAX as u128 {
+                continue;
+            }
+            let next_optional = if !checked.mandatory() {
+                let Ok(next) = optional_usage.checked_add(usage) else {
+                    continue;
+                };
+                if self.optional_selection.is_some_and(|(bytes, work)| {
+                    next.public_bytes > bytes
+                        || snapshot
+                            .descriptor()
+                            .resource_policy()
+                            .work(next)
+                            .ok()
+                            .is_none_or(|n| n > work)
+                }) {
+                    continue;
+                }
+                next
+            } else {
+                optional_usage
+            };
             let Some(next_bytes) = bytes.checked_add(entry.len()) else {
                 continue;
             };
@@ -626,6 +757,16 @@ impl Application for CecApplication {
             else {
                 continue;
             };
+            if next_monetary_count > limits.max_checkpoint_transactions {
+                continue;
+            }
+            let Some(next_output_count) = checked
+                .payments()
+                .iter()
+                .try_fold(output_count, |n, p| n.checked_add(p.commitments().len()))
+            else {
+                continue;
+            };
             let Some(next_lock_count) = new_lock_count.checked_add(new_locks) else {
                 continue;
             };
@@ -644,7 +785,7 @@ impl Application for CecApplication {
                     .any(|p| p.kind() == cec_crypto::PaymentKind::Recovery);
             if snapshot
                 .checkpoint_capacity_with_swap_locks(
-                    next_monetary_count,
+                    next_output_count,
                     next_ordinary_count,
                     next_includes_recovery,
                     next_lock_count,
@@ -664,16 +805,26 @@ impl Application for CecApplication {
                 work_ids.insert(id);
             }
             monetary_count = next_monetary_count;
+            output_count = next_output_count;
             new_lock_count = next_lock_count;
             ordinary_count = next_ordinary_count;
             includes_recovery = next_includes_recovery;
             ids.insert(id);
             bytes = next_bytes;
             native_bytes = next_native;
+            resources = next_resources;
+            total_fee = next_fee;
+            optional_usage = next_optional;
             selected.push((id, entry, index));
         }
         // Priority controls admission only. Consensus retains canonical ID order.
         selected.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+        if let Some(eligible) = selection_observed {
+            eprintln!(
+                "CEC_NAM_S10_SELECTION {}",
+                serde_json::json!({"height":request.height,"window_open":optional_open,"optional_budget":self.optional_selection.map(|(b,w)|(b,w.to_string())),"eligible":eligible,"selected_targets":selected.iter().map(|e|hex::encode(e.0)).collect::<Vec<_>>(),"total_usage":resources.terms(),"optional_usage":optional_usage.terms()})
+            );
+        }
         let indices = selected.iter().map(|entry| entry.2).collect::<Vec<_>>();
         // Copy only the selected response bytes; trust remains inside the batch.
         let selected = selected
@@ -839,7 +990,22 @@ impl Application for CecApplication {
             self.selected_commit
                 .lock()
                 .map_err(|_| "ABCI lifecycle lock poisoned"),
-        ) = Some((record.height, record.input_hash));
+        ) = Some((
+            record.height,
+            record.input_hash,
+            snapshot.descriptor().nam_s10_local()
+                && request.txs.iter().any(|tx| {
+                    let mut r = match cec_core::wire::Reader::new(tx, tx.len()) {
+                        Ok(r) => r,
+                        Err(_) => return false,
+                    };
+                    let body = match r.bytes(tx.len()) {
+                        Ok(b) => b,
+                        Err(_) => return false,
+                    };
+                    cec_core::conditional::FeeGroup::decode(body).is_ok_and(|g| g.publish.is_none())
+                }),
+        ));
         let validator_updates = record
             .validator_update
             .clone()
@@ -873,8 +1039,12 @@ impl Application for CecApplication {
                 .lock()
                 .map_err(|_| "ABCI lifecycle lock poisoned"),
         );
-        let (height, input_hash) = require(selected.ok_or("Commit without selected FinalizeBlock"));
+        let (height, input_hash, optional) =
+            require(selected.ok_or("Commit without selected FinalizeBlock"));
         require(self.writer.commit_checkpoint(height, input_hash));
+        if optional {
+            require(self.writer.close_nam_s10_fee_window(height));
+        }
         require(
             self.candidates
                 .lock()
@@ -927,6 +1097,10 @@ impl Application for CecApplication {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "application/fee_proposal_tests.rs"]
+mod fee_proposal_tests;
 
 #[cfg(test)]
 mod tests {

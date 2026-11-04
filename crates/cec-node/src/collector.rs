@@ -169,7 +169,7 @@ async fn retained(node: Arc<Node>, tx: Id, kind: u8) -> Option<Vec<u8>> {
     ));
     None
 }
-async fn phase(
+pub(crate) async fn phase(
     node: Arc<Node>,
     payment: Arc<Vec<u8>>,
     rc: Option<Arc<Vec<u8>>>,
@@ -184,6 +184,7 @@ async fn phase(
         Phase::Reserve => Stage::Reserve,
         Phase::Publish => Stage::Publish,
         Phase::Recover => Stage::Recover,
+        Phase::ConditionalPublish => return Err(Code::Malformed),
     };
     peer::cheap_payment_for(&node, &payment, if phase == Phase::Recover { 2 } else { 1 })?;
     if (phase == Phase::Publish) != rc.is_some() {
@@ -249,6 +250,7 @@ async fn phase(
                                     }
                                 }
                                 Phase::Reserve => writer.reserve(&payment),
+                                Phase::ConditionalPublish => return Err(Code::Malformed),
                             }
                             .map_err(error::store);
                             Ok(admission.anchor_result(&payment, result))
@@ -298,6 +300,7 @@ async fn phase(
                             Phase::Reserve => 1,
                             Phase::Publish => 3,
                             Phase::Recover => 11,
+                            Phase::ConditionalPublish => return Err(Code::Malformed),
                         },
                         reference_body.as_deref().unwrap_or(&body),
                         reference,

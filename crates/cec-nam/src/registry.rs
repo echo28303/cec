@@ -116,27 +116,21 @@ impl Registry {
                     self.tokens.get(&asset).ok_or(Reject::Authorization)?,
                 )?;
             }
-            Kind::Transfer | Kind::DposClaim { .. } => {}
+            Kind::Transfer | Kind::FeeContribution { .. } | Kind::DposClaim { .. } => {}
             _ => return Err(Reject::Authorization),
         }
         Ok(())
     }
     /// Join exact proof bytes and current signature/state checks before mutation.
-    /// Controls have no monetary proof; mint/burn cannot apply from syntax alone.
+    /// Every funded control/supply/payment requires its exact immutable proof.
     pub fn apply(
         &mut self,
         candidate: &Candidate,
         proof: Option<&crate::proof::VerifiedOperation>,
     ) -> Result<Id> {
-        if matches!(candidate.body.kind, Kind::Register { .. }) {
-            return self.register(candidate);
-        }
         self.check(candidate)?;
         let id = candidate.identity()?;
-        if matches!(
-            candidate.body.kind,
-            Kind::Mint { .. } | Kind::Burn { .. } | Kind::DposClaim { .. }
-        ) {
+        if candidate.body.needs_proof() {
             let bytes = candidate.encode()?;
             if proof.is_none_or(|p| {
                 p.bytes() != bytes
@@ -147,7 +141,7 @@ impl Registry {
             }
         }
         match candidate.body.kind {
-            Kind::Register { .. } => unreachable!("handled above"),
+            Kind::Register { .. } => self.register_checked(candidate),
             Kind::Mint {
                 asset,
                 amount,
@@ -184,7 +178,7 @@ impl Registry {
                 self.tokens.insert(asset, token);
                 Ok(id)
             }
-            Kind::Transfer | Kind::DposClaim { .. } => Ok(id),
+            Kind::Transfer | Kind::FeeContribution { .. } | Kind::DposClaim { .. } => Ok(id),
             _ => Err(Reject::Authorization),
         }
     }
@@ -294,6 +288,12 @@ impl Registry {
     /// The common ledger stages this reducer and commits it with monetary state;
     /// registration itself has no note or supply delta.
     pub fn register(&mut self, candidate: &Candidate) -> Result<Id> {
+        if candidate.body.needs_proof() {
+            return Err(Reject::Proof);
+        }
+        self.register_checked(candidate)
+    }
+    fn register_checked(&mut self, candidate: &Candidate) -> Result<Id> {
         candidate.check_registration(&self.context, self.admission_key)?;
         let Kind::Register {
             asset,
@@ -370,13 +370,17 @@ mod live_tests {
         )
     }
     fn signed(registry: &Registry, key: &SigningKey, kind: Kind) -> Candidate {
-        let proof = if kind.needs_proof() { vec![1] } else { vec![] };
+        let proof = if !matches!(kind, Kind::Register { .. } | Kind::Rotate { .. }) {
+            vec![1]
+        } else {
+            vec![]
+        };
         let field = |value| {
             let mut b = [0; 32];
             b[0] = value;
             FieldBytes::new(b).unwrap()
         };
-        let outputs = if kind.needs_proof() {
+        let outputs = if !matches!(kind, Kind::Register { .. } | Kind::Rotate { .. }) {
             vec![field(1)]
         } else {
             vec![]
@@ -384,7 +388,10 @@ mod live_tests {
         let mut c = Candidate {
             body: Body {
                 context: registry.context.clone(),
-                root: field(u8::from(kind.needs_proof())),
+                root: field(u8::from(!matches!(
+                    kind,
+                    Kind::Register { .. } | Kind::Rotate { .. }
+                ))),
                 nullifiers: vec![],
                 outputs,
                 fee: 0,

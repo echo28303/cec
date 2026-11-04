@@ -60,6 +60,7 @@ fn current_candidate(raw: &[u8]) -> Result<cec_nam::operation::Candidate> {
     if !matches!(
         candidate.body.kind,
         cec_nam::operation::Kind::Transfer
+            | cec_nam::operation::Kind::FeeContribution { .. }
             | cec_nam::operation::Kind::DposClaim { .. }
             | cec_nam::operation::Kind::Register { .. }
             | cec_nam::operation::Kind::Mint { .. }
@@ -73,7 +74,17 @@ fn current_candidate(raw: &[u8]) -> Result<cec_nam::operation::Candidate> {
 
 pub(super) fn decode(raw: &[u8], descriptor: &NetworkDescriptor) -> Result<PublicPaymentRow> {
     let row = decode_current(raw)?;
-    if descriptor.payment_id(&row.payment)? != row.tx {
+    let candidate = current_candidate(&row.payment)?;
+    let id = if matches!(
+        candidate.body.kind,
+        cec_nam::operation::Kind::FeeContribution { .. }
+    ) && descriptor.nam_s10_local()
+    {
+        candidate.identity().map_err(LedgerError::Nam)?
+    } else {
+        descriptor.payment_id(&row.payment)?
+    };
+    if id != row.tx {
         return corrupt();
     }
     Ok(row)

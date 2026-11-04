@@ -19,6 +19,9 @@ const NAM_S07_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S
 const NAM_S08_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01";
 const NAM_S08_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
 const NAM_S09_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
+const NAM_S10_PREFLIGHT_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-01";
+const NAM_S10_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/run-01";
 const DPOS_I5_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 const DPOS_P6_ROOT: &str =
@@ -31,7 +34,7 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 28] = [
+const ROOTS: [&str; 30] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -43,6 +46,8 @@ const ROOTS: [&str; 28] = [
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
     NAM_S09_ROOT,
+    NAM_S10_PREFLIGHT_ROOT,
+    NAM_S10_ROOT,
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
@@ -103,6 +108,8 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         NAM_S08_ROOT,
         NAM_S08_SECOND_ROOT,
         NAM_S09_ROOT,
+        NAM_S10_PREFLIGHT_ROOT,
+        NAM_S10_ROOT,
         DPOS_I5_ROOT,
         DPOS_P6_ROOT,
         DPOS_P7_ROOT,
@@ -354,7 +361,9 @@ fn run(raw: &[u8]) -> Result<u8> {
     let backend_path = r.path()?;
     if local {
         need(
-            i5 == (original_path.starts_with(DPOS_I5_ROOT)
+            i5 == (original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
+                || original_path.starts_with(NAM_S10_ROOT)
+                || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
                 || original_path.starts_with(DPOS_P9_ROOT)
@@ -762,6 +771,44 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn nam_s10_archive_scope_binds_exact_fixture_and_current_capacity() {
+        for root in [NAM_S10_PREFLIGHT_ROOT, NAM_S10_ROOT] {
+            let root = Path::new(root);
+            for owner in ["p", "q", "r"] {
+                let original = root.join("w").join(owner).join("original");
+                let backend = root.join("w").join(owner).join("recovery-backend");
+                let enrollment = root.join(owner).join("enrollment");
+                assert!(s28_scope(&[&original, &backend, &enrollment]).is_ok());
+                assert!(j4_scope(&[&original]).is_err());
+                let foreign = Path::new(if root == Path::new(NAM_S10_ROOT) {
+                    NAM_S10_PREFLIGHT_ROOT
+                } else {
+                    NAM_S10_ROOT
+                })
+                .join("w/p/original");
+                assert!(s28_scope(&[&original, &foreign]).is_err());
+                // A predecessor S28 tag cannot select I5 capacity by path alone.
+                let mut request = S28_LOCAL_TAG.to_vec();
+                request.push(2);
+                for path in [&original, &backend] {
+                    let bytes = path.as_os_str().as_encoded_bytes();
+                    request.extend((bytes.len() as u32).to_be_bytes());
+                    request.extend(bytes);
+                }
+                assert!(matches!(run(&request), Err(Error::Context)));
+            }
+            for path in [
+                root.join("w/p/../q/original"),
+                PathBuf::from(format!("{}-other/w/p/original", root.display())),
+                root.parent().unwrap().join("run-02/w/p/original"),
+                root.parent().unwrap().join("preflight-02/w/p/original"),
+            ] {
+                assert!(inside(&path).is_err());
+                assert!(s28_scope(&[&path]).is_err());
+            }
+        }
+    }
+    #[test]
     fn i5_shared_control_primitive_requires_distinct_plaintext_profile() {
         let selected = pndr_private::s28_capacity::DposI5Local::identity();
         let old = pndr_private::s28_capacity::S28Local::identity();
@@ -1155,6 +1202,8 @@ mod tests {
             NAM_S08_ROOT,
             NAM_S08_SECOND_ROOT,
             NAM_S09_ROOT,
+            NAM_S10_PREFLIGHT_ROOT,
+            NAM_S10_ROOT,
             DPOS_I5_ROOT,
             DPOS_P6_ROOT,
             DPOS_P7_ROOT,

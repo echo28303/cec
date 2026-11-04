@@ -2,7 +2,7 @@
 //! These rows retain trust events, exact confirmations and replay associations;
 //! they never establish monetary finality, recipient retrieval or spendability.
 use super::*;
-use crate::pndr_api::{Quote, SupplyApproval};
+use crate::pndr_api::{ContributionApproval, Quote, SupplyApproval};
 use cec_crypto::pndr_contacts::{PaymentRequestBody, RequestContext, SignedPaymentRequest};
 
 const CONTACT: &[u8] = b"s25-contact/";
@@ -66,18 +66,21 @@ pub(crate) struct WorkflowOperation {
 )]
 pub(crate) enum WorkflowIntent {
     Payment(Quote),
+    ReservedPayment(Quote),
     Supply(SupplyApproval),
+    Contribution(ContributionApproval),
 }
 impl WorkflowOperation {
     pub(crate) fn delivery(&self) -> &Quote {
         match &self.intent {
-            WorkflowIntent::Payment(q) => q,
+            WorkflowIntent::Payment(q) | WorkflowIntent::ReservedPayment(q) => q,
             WorkflowIntent::Supply(s) => &s.delivery,
+            WorkflowIntent::Contribution(s) => &s.delivery,
         }
     }
     pub(crate) fn payment_quote(&self) -> Result<&Quote> {
         match &self.intent {
-            WorkflowIntent::Payment(q) => Ok(q),
+            WorkflowIntent::Payment(q) | WorkflowIntent::ReservedPayment(q) => Ok(q),
             _ => Err(WalletError::Request),
         }
     }
@@ -87,10 +90,20 @@ impl WorkflowOperation {
             _ => None,
         }
     }
+    pub(crate) fn reserve_only(&self) -> bool {
+        matches!(self.intent, WorkflowIntent::ReservedPayment(_))
+    }
+    pub(crate) fn contribution(&self) -> Option<&ContributionApproval> {
+        match &self.intent {
+            WorkflowIntent::Contribution(s) => Some(s),
+            _ => None,
+        }
+    }
     pub(crate) fn valid(&self) -> bool {
         match &self.intent {
-            WorkflowIntent::Payment(q) => q.valid(),
+            WorkflowIntent::Payment(q) | WorkflowIntent::ReservedPayment(q) => q.valid(),
             WorkflowIntent::Supply(s) => s.valid(),
+            WorkflowIntent::Contribution(s) => s.valid(),
         }
     }
 }
@@ -503,6 +516,18 @@ impl WalletStore {
             }
         }
         Ok(value)
+    }
+    pub(crate) fn pndr_workflow_native_operation(
+        &mut self,
+        native: Id,
+    ) -> Result<Option<WorkflowOperation>> {
+        let command: Option<[u8; 16]> = self.optional(current_key(NATIVE, &native)?.as_bytes())?;
+        command
+            .map(|c| {
+                self.pndr_workflow_operation(&c)?
+                    .ok_or(WalletError::Artifact)
+            })
+            .transpose()
     }
     /// Selected, retained signing history, included in the ordinary financial
     /// archive. Existence is conservative even if worker delivery was lost.
@@ -946,10 +971,23 @@ impl WalletStore {
         quote: &Quote,
         native_command: Id,
     ) -> Result<(WorkflowOperation, bool)> {
+        self.pndr_workflow_confirm_payment(command, quote, native_command, false)
+    }
+    pub(crate) fn pndr_workflow_confirm_payment(
+        &mut self,
+        command: [u8; 16],
+        quote: &Quote,
+        native_command: Id,
+        reserve_only: bool,
+    ) -> Result<(WorkflowOperation, bool)> {
         self.ensure_committed()?;
         let value = WorkflowOperation {
             command,
-            intent: WorkflowIntent::Payment(quote.clone()),
+            intent: if reserve_only {
+                WorkflowIntent::ReservedPayment(quote.clone())
+            } else {
+                WorkflowIntent::Payment(quote.clone())
+            },
             native_command,
         };
         self.check_workflow_operation(&value)?;
@@ -1045,6 +1083,43 @@ impl WalletStore {
         }
         let mut batch = self.batch();
         batch.retained(sequence_key, &native_command)?;
+        put(&mut batch, command_key(OPERATION, &command)?, &value)?;
+        put(&mut batch, current_key(NATIVE, &native_command)?, &command)?;
+        self.commit(batch)?;
+        Ok((value, true))
+    }
+    pub(crate) fn pndr_workflow_confirm_contribution(
+        &mut self,
+        command: [u8; 16],
+        approval: &ContributionApproval,
+        native_command: Id,
+    ) -> Result<(WorkflowOperation, bool)> {
+        self.ensure_committed()?;
+        let value = WorkflowOperation {
+            command,
+            native_command,
+            intent: WorkflowIntent::Contribution(approval.clone()),
+        };
+        self.check_workflow_operation(&value)?;
+        if let Some(old) = self.pndr_workflow_operation(&command)? {
+            return if old == value {
+                Ok((old, false))
+            } else {
+                Err(WalletError::Request)
+            };
+        }
+        if self
+            .engine
+            .read(command_key(CREATION, &command)?.as_bytes())?
+            .is_some()
+            || self
+                .engine
+                .read(current_key(NATIVE, &native_command)?.as_bytes())?
+                .is_some()
+        {
+            return Err(WalletError::Request);
+        }
+        let mut batch = self.batch();
         put(&mut batch, command_key(OPERATION, &command)?, &value)?;
         put(&mut batch, current_key(NATIVE, &native_command)?, &command)?;
         self.commit(batch)?;
@@ -2087,6 +2162,7 @@ pub(crate) mod tests {
             request: SupplyRequest::Mint {
                 asset_hex: payment.asset_hex.clone(),
                 legs: vec![payment.clone()],
+                fee: 0,
             },
             signer_hex: "44".repeat(32),
             nonce: 1,
@@ -2120,6 +2196,7 @@ pub(crate) mod tests {
                         .verifying_key()
                         .to_bytes(),
                 ),
+                fee: 0,
             };
             approval.delivery.legs.clear();
         }
@@ -2149,6 +2226,8 @@ pub(crate) mod tests {
                 recipient: recipient.clone(),
             }],
             supply: Some(approval.clone()),
+            contribution: None,
+            reserve_only: false,
             sender_policy: recipient.policy.clone(),
             change_context: recipient.context.clone(),
             sender_key: recipient.key.clone(),

@@ -736,6 +736,10 @@ impl State {
                 | Event::FinancialAck(_)
                 | Event::FinancialRelease(_)
                 | Event::Continue { .. }
+                | Event::ConditionalPublish {
+                    authority: Some(_),
+                    ..
+                }
                 | Event::ContinuationSigned { .. }
                 | Event::Signed(_)
                 | Event::Delivered(_)
@@ -765,7 +769,28 @@ impl State {
                 }
             }
             self.merge_dependency(tx, dependency)?;
-            if matches!(event, Event::Reserve(_) | Event::Publish { .. }) {
+            if let Some(target) = checked.and_then(|v| v.target.as_ref()) {
+                let mut certs = BTreeMap::new();
+                if let Some(reserve) = checked.and_then(|v| v.reserve.as_ref()) {
+                    certs.insert(Phase::Reserve, reserve.certificate().encode()?);
+                }
+                self.merge_dependency(
+                    *target.tx_id(),
+                    Dependency {
+                        payment: target.bytes().to_vec(),
+                        certificates: certs,
+                    },
+                )?;
+            }
+            if matches!(
+                event,
+                Event::Reserve(_)
+                    | Event::Publish { .. }
+                    | Event::ConditionalPublish {
+                        authority: None,
+                        ..
+                    }
+            ) {
                 let carried = self.financial.installs.values().any(|manifest| {
                     manifest
                         .reports
@@ -779,6 +804,41 @@ impl State {
                     self.financial.completing = true;
                 }
             }
+        }
+        if let (Event::FeeGroup(raw), Some((checked, _))) =
+            (event, checked.and_then(|v| v.group.as_ref()))
+        {
+            let group = cec_core::conditional::FeeGroup::decode(raw)?;
+            let target = checked.payments().first().ok_or(StoreError::Integrity)?;
+            let mut certs = BTreeMap::new();
+            certs.insert(Phase::Reserve, group.reserve.clone());
+            if let Some(publish) = group.publish {
+                certs.insert(Phase::Publish, publish);
+            }
+            self.merge_dependency(
+                *target.tx_id(),
+                Dependency {
+                    payment: target.bytes().to_vec(),
+                    certificates: certs,
+                },
+            )?;
+            for (addition, payment) in group
+                .additions
+                .iter()
+                .zip(checked.payments().iter().skip(1))
+            {
+                let mut certificates = BTreeMap::new();
+                certificates.insert(Phase::Reserve, group.reserve.clone());
+                certificates.insert(Phase::ConditionalPublish, addition.certificate.clone());
+                self.merge_dependency(
+                    *payment.tx_id(),
+                    Dependency {
+                        payment: payment.bytes().to_vec(),
+                        certificates,
+                    },
+                )?;
+            }
+            self.financial.completing = true;
         }
         if let Event::Stage { .. } = event {
             self.financial.completing = true;
@@ -862,7 +922,19 @@ impl State {
         {
             sum = sum.checked_add(raw.len()).ok_or(StoreError::Limit)?;
             let dependency = Dependency::decode(raw)?;
-            let payment = self.ledger.verify_payment(crypto, &dependency.payment)?;
+            let conditional =
+                cec_nam::operation::Candidate::decode(&dependency.payment).is_ok_and(|c| {
+                    matches!(
+                        c.body.kind,
+                        cec_nam::operation::Kind::FeeContribution { .. }
+                    )
+                });
+            let payment = if conditional {
+                self.ledger
+                    .verify_conditional_payment(crypto, &dependency.payment)?
+            } else {
+                self.ledger.verify_payment(crypto, &dependency.payment)?
+            };
             if facts(&payment) != *fact {
                 return Err(StoreError::Integrity);
             }
@@ -875,7 +947,33 @@ impl State {
                 let roster = certificate_roster(&self.ledger, raw)?;
                 let cert =
                     Certificate::decode(raw, &roster)?.verify(&self.ledger.context(), &roster)?;
-                if cert.phase() != *phase || cert.tx_id() != fact.tx {
+                let conditional = report
+                    .projection
+                    .conditional
+                    .iter()
+                    .find(|b| b.contribution == fact.tx);
+                let expected = if let Some(binding) = conditional {
+                    match phase {
+                        Phase::Reserve => {
+                            if cec_nam::fees::exclusion_evidence_id(
+                                binding.context,
+                                binding.target,
+                                raw,
+                            )
+                            .map_err(|_| StoreError::Integrity)?
+                                != binding.exclusion
+                            {
+                                return Err(StoreError::Integrity);
+                            }
+                            binding.target
+                        }
+                        Phase::ConditionalPublish => binding.statement_id()?,
+                        _ => return Err(StoreError::Integrity),
+                    }
+                } else {
+                    fact.tx
+                };
+                if cert.phase() != *phase || cert.tx_id() != expected {
                     return Err(StoreError::Integrity);
                 }
             }
@@ -888,6 +986,29 @@ impl State {
                 }
             }
             checked.push((fact.tx, dependency));
+        }
+        for binding in &report.projection.conditional {
+            let target = checked
+                .iter()
+                .find(|(id, _)| *id == binding.target)
+                .ok_or(StoreError::HistoryUnavailable)?;
+            let contribution = checked
+                .iter()
+                .find(|(id, _)| *id == binding.contribution)
+                .ok_or(StoreError::HistoryUnavailable)?;
+            let t = cec_nam::operation::Candidate::decode(&target.1.payment)
+                .map_err(|_| StoreError::Integrity)?;
+            let c = cec_nam::operation::Candidate::decode(&contribution.1.payment)
+                .map_err(|_| StoreError::Integrity)?;
+            if !matches!(t.body.kind, cec_nam::operation::Kind::Transfer)
+                || t.body.nullifiers.is_empty()
+                || t.body.context.identity() != binding.context
+                || c.body.context != t.body.context
+                || !matches!(c.body.kind,cec_nam::operation::Kind::FeeContribution { target,exclusion } if target==binding.target && exclusion==binding.exclusion)
+                || !contribution.1.certificates.contains_key(&Phase::Reserve)
+            {
+                return Err(StoreError::Integrity);
+            }
         }
         for intent in &report.projection.intents {
             if intent.authority.effective_height > report.transition.old.tag.effective_height {
@@ -927,6 +1048,88 @@ impl State {
                 .ok_or(StoreError::Busy)?;
         }
         Ok(())
+    }
+    pub(super) fn apply_conditional(
+        &mut self,
+        event: &Event,
+        checked: Option<&Validated>,
+        records: &mut Vec<Record>,
+    ) -> Result<Option<Outcome>, StoreError> {
+        self.require_fast_path()?;
+        let Event::ConditionalPublish {
+            target,
+            payment,
+            rc,
+            binding,
+            authority,
+        } = event
+        else {
+            return Err(StoreError::Integrity);
+        };
+        let v = checked.ok_or(StoreError::Integrity)?;
+        let t = v.target.as_ref().ok_or(StoreError::Integrity)?;
+        let p = v.payment.as_ref().ok_or(StoreError::Integrity)?;
+        let reserve = v.reserve.as_ref().ok_or(StoreError::Integrity)?;
+        let statement = binding.statement_id()?;
+        let outcome = if let Some(tag) = authority {
+            self.require_handover()?;
+            if Some(*tag) != self.local.authority_tag() {
+                return Err(StoreError::Configuration);
+            }
+            self.local
+                .continue_conditional_publish(&facts(t), &facts(p), *binding, reserve)?
+        } else {
+            self.local
+                .conditional_publish(&facts(t), &facts(p), *binding, reserve)?
+        };
+        if matches!(outcome, Outcome::NewIntent | Outcome::ExistingIntent) {
+            records.push(Record::new("tx", binding.target, target.clone()));
+            records.push(Record::new("tx", binding.contribution, payment.clone()));
+            records.push(Record::new(
+                "rc",
+                keyed_variant(binding.target, rc),
+                rc.clone(),
+            ));
+            let mut binding_key = b"nam/conditional-binding/".to_vec();
+            binding_key.extend(statement);
+            records.push(Record::new("meta", binding_key, binding.encode()?));
+            for nf in p.nullifiers() {
+                records.push(Record::new(
+                    "reserve_history",
+                    *nf,
+                    *self
+                        .local
+                        .reserve_history()
+                        .get(nf)
+                        .ok_or(StoreError::Integrity)?,
+                ));
+            }
+            if let Some(tag) = authority {
+                self.financial
+                    .continuations
+                    .insert((Phase::ConditionalPublish, statement, *tag));
+                records.push(Record::new(
+                    "meta",
+                    continuation_key(Phase::ConditionalPublish, statement, *tag),
+                    continuation_intent(self, Phase::ConditionalPublish, statement, *tag)?,
+                ));
+            } else {
+                self.add_intent((Phase::ConditionalPublish, statement))?;
+                let (family, key) = vote_location(Phase::ConditionalPublish, statement);
+                if !self
+                    .votes
+                    .contains_key(&(Phase::ConditionalPublish, statement))
+                {
+                    records.push(Record::new(
+                        family,
+                        key,
+                        intent_value(self, Phase::ConditionalPublish, statement)?,
+                    ));
+                }
+            }
+            records.extend(counter_records(self));
+        }
+        Ok(Some(outcome))
     }
     pub(super) fn apply_financial(
         &mut self,

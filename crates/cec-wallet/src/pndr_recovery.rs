@@ -685,6 +685,16 @@ pub(crate) fn audit_joint_keys(store: &mut WalletStore) -> Result<()> {
         if matches!(store.intent_state(&id)?, Some(IntentState::Prepared))
             && store.terminal_prepared(&id)?.is_none()
             && store.terminal_prepared_parent(&id)?.is_none()
+            && {
+                #[cfg(feature = "pndr-send-candidate")]
+                {
+                    !store.prepared_conditional_retired_binding(id)?
+                }
+                #[cfg(not(feature = "pndr-send-candidate"))]
+                {
+                    true
+                }
+            }
         {
             for nf in &intent.inputs {
                 let lock = store.lock_data(nf)?.ok_or(WalletError::RecoveryGuarded)?;
@@ -735,7 +745,35 @@ fn audit_joint_financial_history(
                 };
                 let mut bytes = Zeroizing::new(Vec::new());
                 store.stream_blob(&blob, &mut *bytes)?;
-                let raw = if matches!(kind, HistoryKind::Receipts) {
+                let raw = if matches!(kind, HistoryKind::Receipts)
+                    && cec_core::conditional::FeeGroup::is_group(&bytes)
+                {
+                    replay
+                        .verify_fee_group_evidence(&bytes)
+                        .map_err(|_| WalletError::History)?;
+                    let group = cec_core::conditional::FeeGroup::decode(&bytes)
+                        .map_err(|_| WalletError::Receipt)?;
+                    let target = cec_nam::operation::Candidate::decode(&group.target)
+                        .map_err(|_| WalletError::Receipt)?;
+                    if target.identity().map_err(|_| WalletError::Receipt)? == tx {
+                        group.target
+                    } else {
+                        let entry = group
+                            .additions
+                            .into_iter()
+                            .find(|e| e.binding.contribution == tx)
+                            .ok_or(WalletError::Receipt)?;
+                        if cec_nam::operation::Candidate::decode(&entry.payment)
+                            .map_err(|_| WalletError::Receipt)?
+                            .identity()
+                            .map_err(|_| WalletError::Receipt)?
+                            != tx
+                        {
+                            return Err(WalletError::Receipt);
+                        }
+                        entry.payment
+                    }
+                } else if matches!(kind, HistoryKind::Receipts) {
                     cec_core::certificate::Receipt::decode_selected(
                         &bytes,
                         &genesis.ledger().context(),
@@ -781,7 +819,7 @@ fn audit_joint_financial_history(
                     registry
                         .check(&candidate)
                         .map_err(|_| WalletError::Crypto)?;
-                    if candidate.body.kind.needs_proof() {
+                    if candidate.body.needs_proof() {
                         if !replay
                             .accepted_root(&candidate.body.root.bytes())
                             .map_err(|_| WalletError::History)?
@@ -824,6 +862,8 @@ fn audit_joint_financial_history(
     }
     #[cfg(feature = "pndr-send-candidate")]
     audit_joint_dpos_history(store, replay, genesis)?;
+    #[cfg(feature = "pndr-send-candidate")]
+    audit_conditional_send_history(store, replay)?;
     history_stage(71);
     #[cfg(feature = "pndr-local-network-candidate")]
     if descriptor.dpos_reserve_recovery() || descriptor.dpos_share_recovery() {
@@ -1040,9 +1080,18 @@ pub(crate) trait DposRecoveryView {
     fn applied(&mut self, transaction: &Id) -> Result<Option<(u64, u32)>>;
     fn payment_count(&self) -> Result<u64>;
     fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow>;
+    fn verify_fee_group_evidence(&mut self, _group: &[u8]) -> Result<()> {
+        Err(WalletError::History)
+    }
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
+    fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<()> {
+        cec_abci::incremental::GuardedRecoveryReplay::verify_fee_group_evidence(self, group)
+            .map(|_| ())
+            .map_err(|_| WalletError::History)
+    }
+
     fn note_tree(&mut self) -> Result<(Id, u64)> {
         cec_abci::incremental::GuardedRecoveryReplay::note_tree(self)
             .map_err(|_| WalletError::History)
@@ -1074,6 +1123,12 @@ impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
+    fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<()> {
+        cec_abci::incremental::VerifiedIncremental::verify_fee_group_evidence(self, group)
+            .map(|_| ())
+            .map_err(|_| WalletError::History)
+    }
+
     fn note_tree(&mut self) -> Result<(Id, u64)> {
         Ok((self.root(), self.tree_size()))
     }
@@ -1221,6 +1276,103 @@ fn audit_transfer_free_dpos_native_positions(
 /// or claim output. Authenticate that ownership against the exact native replay
 /// before recovery can acquire a writable successor.
 #[cfg(feature = "pndr-send-candidate")]
+fn audit_conditional_send_history(
+    store: &mut WalletStore,
+    replay: &mut impl DposRecoveryView,
+) -> Result<()> {
+    for command in store.pndr_send_commands(256)? {
+        let request = store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let Some(approval) = &request.contribution else {
+            continue;
+        };
+        let outbox = store.pndr_outbox(&command)?;
+        let state = outbox
+            .as_ref()
+            .map(|o| store.state_data(&o.tx)?.ok_or(WalletError::Artifact))
+            .transpose()?;
+        if let Some(evidence) = store.pndr_fee_release_evidence(&command)? {
+            let bytes = cec_api::decode(
+                evidence.group_b64.as_deref().ok_or(WalletError::Artifact)?,
+                cec_core::conditional::MAX_GROUP_BYTES,
+            )
+            .map_err(|_| WalletError::Artifact)?;
+            replay.verify_fee_group_evidence(&bytes)?;
+        }
+        let target = approval.request.target()?;
+        let target_id = target.identity().map_err(|_| WalletError::Artifact)?;
+        let terminal = store.conditional_retirement(command)?;
+        if let Some(terminal) = terminal {
+            if let Some(outbox) = &outbox {
+                if replay.applied(&outbox.tx)?.is_some() {
+                    return Err(WalletError::History);
+                }
+            }
+            if terminal.target != target_id
+                || replay.state_hash_at(terminal.observed_height)? != terminal.observed_state
+                || state
+                    .as_ref()
+                    .is_some_and(|s| s.state != CurrentState::ConditionalRetired)
+            {
+                return Err(WalletError::History);
+            }
+            if let Some(height) = terminal.included_height {
+                if replay.applied(&target_id)?.is_none_or(|at| at.0 != height) {
+                    return Err(WalletError::History);
+                }
+            } else if let Some(winner) = terminal.invalidating_winner {
+                if replay
+                    .applied(&winner)?
+                    .is_none_or(|at| at.0 > terminal.observed_height)
+                {
+                    return Err(WalletError::History);
+                }
+                let mut authenticated = false;
+                for nf in &target.body.nullifiers {
+                    authenticated |= replay.spend(&nf.bytes())? == Some(winner);
+                }
+                if !authenticated {
+                    return Err(WalletError::History);
+                }
+            } else {
+                return Err(WalletError::History);
+            }
+            if outbox.is_none() {
+                for nf in &store.intent_data(&command)?.inputs {
+                    if let Some(winner) = replay.spend(nf)? {
+                        if replay
+                            .applied(&winner)?
+                            .is_none_or(|at| at.0 <= terminal.observed_height)
+                        {
+                            return Err(WalletError::History);
+                        }
+                    }
+                }
+            }
+        } else if state.is_some_and(|s| s.state == CurrentState::ConditionalRetired) {
+            return Err(WalletError::History);
+        }
+        // A recovered old pending copy is deliberately left locked even when a
+        // later target result is visible. Only ordinary current reconciliation
+        // may write the terminal tombstone and release its own guards.
+    }
+    Ok(())
+}
+
+/// Exercise the same complete private-domain audit and conditional native
+/// semantic audit on encrypted component imports. Component block inputs do not
+/// create a native replay token or a writable recovery capability.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn audit_conditional_archive_component(
+    store: &mut WalletStore,
+    replay: &mut impl DposRecoveryView,
+) -> Result<()> {
+    audit_joint_runtime(store)?;
+    audit_conditional_send_history(store, replay)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
 fn audit_joint_dpos_history(
     store: &mut WalletStore,
     replay: &mut impl DposRecoveryView,
@@ -1260,6 +1412,23 @@ fn audit_joint_dpos_history(
             let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE)
                 .map_err(|_| WalletError::Artifact)?;
             let checked = verifier.verify(&bytes).map_err(|_| WalletError::Crypto)?;
+            let parsed =
+                cec_nam::operation::Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
+            plan.check_candidate(&parsed)?;
+            for nf in &plan.funding {
+                let spent = replay.spend(nf)?;
+                if status.confirmed.is_some() {
+                    if spent != Some(candidate.id) {
+                        return Err(WalletError::History);
+                    }
+                } else if spent.is_some_and(|tx| tx != candidate.id)
+                    || store
+                        .lock_data(nf)?
+                        .is_none_or(|l| l.original != plan.id || l.current_child.is_some())
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
             if checked.identity() != candidate.id
                 || checked
                     .dpos_claim()
@@ -2965,6 +3134,111 @@ pub(crate) fn audit_settled_pending_nam_archive(
         "height":current.height(), "all_original_inputs_authentically_spent_by_exact_candidate":true,
         "original_private_locks_retained":true, "guarded_writer_refused":true,
         "no_credit_or_writer_created":true}),
+    )
+}
+
+/// Reopen an original pending addition after authenticated target terminality.
+/// This old private copy keeps its original locks and never acquires a writer.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn audit_retired_pending_nam_archive(
+    original: &Original,
+    native_command: &Id,
+    root: &Path,
+    current: &mut cec_abci::incremental::VerifiedIncremental,
+) -> Result<serde_json::Value> {
+    let descriptor = crate::secret_store::read_private(&root.join("descriptor"), DESCRIPTOR_CAP)?;
+    let mut guarded = reopen_guarded_joint(
+        original,
+        &descriptor,
+        &root.join("archive"),
+        &root.join("guarded"),
+    )?;
+    let request = guarded
+        .store
+        .pndr_send_request(native_command)?
+        .ok_or(WalletError::Artifact)?;
+    let approval = request.contribution.as_ref().ok_or(WalletError::Request)?;
+    let target = cec_api::decode(
+        &approval.request.target_b64,
+        cec_nam::operation::MAX_CANDIDATE,
+    )
+    .map_err(|_| WalletError::Artifact)?;
+    let outbox = guarded
+        .store
+        .pndr_outbox(native_command)?
+        .ok_or(WalletError::Artifact)?;
+    let intent = guarded.store.intent_data(native_command)?;
+    if current
+        .applied(&outbox.tx)
+        .map_err(|_| WalletError::History)?
+        .is_some()
+        || matches!(
+            current
+                .fee_target_state(&target)
+                .map_err(|_| WalletError::History)?,
+            cec_ledger::fee_market::TargetState::Pending
+        )
+        || intent.inputs.is_empty()
+        || guarded
+            .store
+            .conditional_retirement(*native_command)?
+            .is_some()
+    {
+        return Err(WalletError::History);
+    }
+    for nf in &intent.inputs {
+        if current
+            .spend(nf)
+            .map_err(|_| WalletError::History)?
+            .is_some()
+            || guarded
+                .store
+                .lock_data(nf)?
+                .is_none_or(|lock| lock.original != outbox.tx || lock.current_child.is_some())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
+    let evidence = guarded.store.pndr_fee_release_evidence(native_command)?;
+    if let Some(e) = &evidence {
+        let group = cec_api::decode(
+            e.group_b64.as_deref().ok_or(WalletError::Artifact)?,
+            cec_core::conditional::MAX_GROUP_BYTES,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        current
+            .verify_fee_group_evidence(&group)
+            .map_err(|_| WalletError::History)?;
+    }
+    let candidate =
+        cec_nam::operation::Candidate::decode(&outbox.bytes).map_err(|_| WalletError::Artifact)?;
+    if current.tree_size() > 4096 {
+        return Err(WalletError::Limit);
+    }
+    for index in 0..current.tree_size() {
+        let committed = current
+            .commitment(index)
+            .map_err(|_| WalletError::History)?;
+        if candidate
+            .body
+            .outputs
+            .iter()
+            .any(|cm| committed == cm.bytes())
+        {
+            return Err(WalletError::History);
+        }
+    }
+    if !matches!(
+        guarded.store.check_native_writable(),
+        Err(WalletError::PersistenceUncertain)
+    ) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(
+        serde_json::json!({"scope":"same-stale-pending-addition-after-target-terminal", "status":"PASS", "height":current.height(),
+        "addition_unapplied":true,"all_original_funding_unspent":true,"retired_change_absent":true,
+        "original_private_locks_retained":true,"conditional_certificate_retained":evidence.is_some(),
+        "guarded_writer_refused":true,"no_credit_or_writer_created":true}),
     )
 }
 

@@ -1795,6 +1795,9 @@ impl Journey {
                         ck(owner.view.applied(tx), "I5_PREPARATION_INCLUSION")?.is_some();
                     let spender = ck(owner.view.spend(&payout), "I5_PREPARATION_SPEND")?;
                     match current.state {
+                        CurrentState::ConditionalRetired => {
+                            return Err("I5_NOT_A_CONDITIONAL_OPERATION".into());
+                        }
                         CurrentState::Checkpointed => {
                             need(
                                 verified_inclusion && spender == Some(*tx) && lock.is_none(),
@@ -1940,6 +1943,7 @@ impl Journey {
             Some(CurrentState::Guarded) => "guarded",
             Some(CurrentState::Checkpointed) => "checkpointed",
             Some(CurrentState::Recovered) => "recovered",
+            Some(CurrentState::ConditionalRetired) => "conditional_retired",
         }
         .into();
         report["verified_inclusion"] = verified_inclusion.into();

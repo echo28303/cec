@@ -39,6 +39,9 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Discover { .. }
                     | crate::pndr_api::Command::Quote { .. }
+                    | crate::pndr_api::Command::Estimate { .. }
+                    | crate::pndr_api::Command::EstimateSupply { .. }
+                    | crate::pndr_api::Command::EstimateContribution { .. }
             }
         );
     // Status, discovery and quotes perform current authenticated provider and
@@ -399,6 +402,7 @@ pub enum HistoryCurrentState {
     Guarded,
     Checkpointed,
     Recovered,
+    ConditionalRetired,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

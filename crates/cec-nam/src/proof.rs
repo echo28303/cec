@@ -21,7 +21,7 @@ use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
 /// One fixed public-input interpretation; changes select a new compiled profile.
-pub const LAYOUT: &[u8] = b"NAM/monetary:depth32:in3:out7:u64:asset128x2:delta128;root,fee,nf3,cm7,intent128x2,contribution,mint,burn,supply_asset128x2,supply_delta;prefix-zero:unique-effects;Blake2b-Challenge255";
+pub const LAYOUT: &[u8] = b"NAM/monetary:depth32:in3:out7:u64:asset128x2:delta128;root,fee,nf3,cm7,intent128x2,cec_only,mint,burn,supply_asset128x2,supply_delta;prefix-zero:unique-effects:funded-controls-mint-claim-v2;Blake2b-Challenge255";
 
 /// Deterministically derived public parameters and verifier for the compiled path.
 /// No external material can appoint a different relation. Share this object and
@@ -232,6 +232,104 @@ impl Prover {
         let (body, payment) = prepare(context, kind, inputs, outputs, fee)?;
         self.prove(body, payment)?.encode()
     }
+    /// One joined funded operation. Supply authority is deliberately separate:
+    /// the caller signs the completed body AND proof before publication.
+    pub fn funded(
+        &self,
+        context: &Context,
+        kind: Kind,
+        inputs: Vec<SpendWitness>,
+        outputs: &[Opening],
+        fee: u64,
+        root: FieldBytes,
+    ) -> Result<Candidate> {
+        if !matches!(
+            kind,
+            Kind::Register { .. } | Kind::Rotate { .. } | Kind::Mint { .. } | Kind::Burn { .. }
+        ) {
+            return Err(Reject::Shape);
+        }
+        if context.proof != self.artifacts.identity() {
+            return Err(Reject::Artifact);
+        }
+        if matches!(kind, Kind::Register { .. } | Kind::Rotate { .. }) && fee == 0 {
+            let body = Body {
+                context: context.clone(),
+                root: FieldBytes::from_field(Fp::ZERO),
+                nullifiers: vec![],
+                outputs: vec![],
+                fee,
+                kind,
+            };
+            if !inputs.is_empty() || !outputs.is_empty() {
+                return Err(Reject::Shape);
+            }
+            body.validate()?;
+            return Ok(Candidate {
+                body,
+                proof: vec![],
+                signature: None,
+            });
+        }
+        let (body, payment) = prepare_monetary(context, kind, inputs, outputs, fee, Some(root))?;
+        self.prove(body, payment)
+    }
+    /// Bind the actual claim effect and independent liquid CEC funding to one
+    /// completed intent. Claim backing/payout is never a funding input.
+    pub fn fund_claim(
+        &self,
+        context: &Context,
+        claim_artifacts: &crate::dpos::Artifacts,
+        witness: &crate::dpos::Witness,
+        inputs: Vec<SpendWitness>,
+        change: &[Opening],
+        fee: u64,
+    ) -> Result<Candidate> {
+        let statement = &witness.statement;
+        if context.proof != self.artifacts.identity() || statement.nam_context != context.identity()
+        {
+            return Err(Reject::Context);
+        }
+        let kind = Kind::DposClaim {
+            statement: statement.encode().map_err(|_| Reject::Encoding)?,
+        };
+        let (body, funding) = if fee == 0 {
+            if !inputs.is_empty() || !change.is_empty() {
+                return Err(Reject::Shape);
+            }
+            let mut nullifiers = statement.nullifiers.clone();
+            nullifiers.sort_by_key(|n| n.bytes());
+            let body = Body {
+                context: context.clone(),
+                root: statement.native_root,
+                nullifiers,
+                outputs: statement.payout_commitment.into_iter().collect(),
+                fee,
+                kind,
+            };
+            body.validate()?;
+            (body, vec![])
+        } else {
+            let (body, payment) = prepare_monetary(
+                context,
+                kind,
+                inputs,
+                change,
+                fee,
+                Some(statement.native_root),
+            )?;
+            let candidate = self.prove(body, payment)?;
+            (candidate.body, candidate.proof)
+        };
+        let evidence = claim_artifacts
+            .prove_bound(witness, body.intent()?)
+            .map_err(|_| Reject::Proof)?;
+        Ok(Candidate {
+            body,
+            proof: encode_claim_proofs(&evidence.proof, &funding)?,
+            signature: None,
+        })
+    }
     /// Build an unsigned proof-bearing mint. `root` is the current canonical
     /// anchor, even though mint has no inputs. Caller must authorize the final
     /// proof with the current issuer before Candidate::encode can succeed.
@@ -361,15 +459,20 @@ fn prepare_monetary(
             let value = &mut balances.entry(*asset).or_default().1;
             *value = value.checked_add(*amount).ok_or(Reject::Overflow)?;
         }
-        Kind::Transfer | Kind::FeeContribution { .. } => {}
+        Kind::Transfer
+        | Kind::FeeContribution { .. }
+        | Kind::Register { .. }
+        | Kind::Rotate { .. }
+        | Kind::DposClaim { .. } => {}
         _ => return Err(Reject::Shape),
     }
-    if balances.iter().any(|(asset, (i, o))| {
-        i != o || (matches!(kind, Kind::FeeContribution { .. }) && *asset != note::NATIVE)
-    }) {
+    if balances
+        .iter()
+        .any(|(asset, (i, o))| i != o || (cec_only(&kind) && *asset != note::NATIVE))
+    {
         return Err(Reject::Bounds);
     }
-    let body = Body {
+    let mut body = Body {
         context: context.clone(),
         root,
         nullifiers: inputs
@@ -383,6 +486,14 @@ fn prepare_monetary(
         fee,
         kind,
     };
+    if let Kind::DposClaim { statement } = &body.kind {
+        let claim = crate::dpos::Statement::decode(statement).map_err(|_| Reject::Encoding)?;
+        body.nullifiers.extend(&claim.nullifiers);
+        body.nullifiers.sort_by_key(|n| n.bytes());
+        if let Some(payout) = claim.payout_commitment {
+            body.outputs.insert(0, payout);
+        }
+    }
     body.validate()?;
     let mut payment = empty();
     for (i, input) in inputs.iter().enumerate() {
@@ -402,7 +513,7 @@ fn prepare_monetary(
     payment.root = root.field();
     payment.fee = Fp::from(fee);
     payment.intent = note::asset_limbs(body.intent()?);
-    payment.contribution = Fp::from(u64::from(matches!(body.kind, Kind::FeeContribution { .. })));
+    payment.contribution = Fp::from(u64::from(cec_only(&body.kind)));
     match body.kind {
         Kind::Mint { asset, amount, .. } => {
             payment.mint = Fp::ONE;
@@ -451,18 +562,76 @@ fn empty() -> Payment {
         unknown: true,
     }
 }
+fn cec_only(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::FeeContribution { .. }
+            | Kind::Register { .. }
+            | Kind::Rotate { .. }
+            | Kind::DposClaim { .. }
+    )
+}
+
+/// Current canonical claim proof frame, including the (possibly absent) separate
+/// liquid-funding proof. No raw predecessor claim-proof reader is accepted.
+pub fn encode_claim_proofs(claim: &[u8], funding: &[u8]) -> Result<Vec<u8>> {
+    if claim.is_empty() {
+        return Err(Reject::Proof);
+    }
+    let mut bytes = b"NAM-claim-proof2".to_vec();
+    crate::put_bytes(&mut bytes, claim)?;
+    crate::put_bytes(&mut bytes, funding)?;
+    if bytes.len() > crate::operation::MAX_PROOF {
+        return Err(Reject::Bounds);
+    }
+    Ok(bytes)
+}
+pub fn decode_claim_proofs(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    if bytes.len() > crate::operation::MAX_PROOF {
+        return Err(Reject::Bounds);
+    }
+    let mut r = crate::Reader::new(bytes);
+    if r.array::<16>()? != *b"NAM-claim-proof2" {
+        return Err(Reject::Encoding);
+    }
+    let claim = r.bytes(crate::operation::MAX_PROOF)?;
+    let funding = r.bytes(crate::operation::MAX_PROOF)?;
+    r.end()?;
+    if encode_claim_proofs(&claim, &funding)? != bytes {
+        return Err(Reject::Encoding);
+    }
+    Ok((claim, funding))
+}
 fn statement(body: &Body) -> Result<Vec<Fp>> {
     body.validate()?;
     let (contribution, mint, burn, asset, delta) = match body.kind {
         Kind::Transfer => (0, 0, 0, note::NATIVE, 0),
-        Kind::FeeContribution { .. } => (1, 0, 0, note::NATIVE, 0),
+        Kind::FeeContribution { .. }
+        | Kind::Register { .. }
+        | Kind::Rotate { .. }
+        | Kind::DposClaim { .. } => (1, 0, 0, note::NATIVE, 0),
         Kind::Mint { asset, amount, .. } => (0, 1, 0, asset, amount),
         Kind::Burn { asset, amount, .. } => (0, 0, 1, asset, amount),
         _ => return Err(Reject::Shape),
     };
+    let claim = if let Kind::DposClaim { statement } = &body.kind {
+        Some(crate::dpos::Statement::decode(statement).map_err(|_| Reject::Encoding)?)
+    } else {
+        None
+    };
+    let funding_nullifiers;
+    let (nullifiers, outputs) = if let Some(claim) = &claim {
+        funding_nullifiers = body.claim_funding_nullifiers(claim)?;
+        (
+            funding_nullifiers.as_slice(),
+            body.claim_funding_outputs(claim)?,
+        )
+    } else {
+        (body.nullifiers.as_slice(), body.outputs.as_slice())
+    };
     let mut public = vec![body.root.field(), Fp::from(body.fee)];
-    public.extend((0..INPUTS).map(|i| body.nullifiers.get(i).map_or(Fp::ZERO, |n| n.field())));
-    public.extend((0..OUTPUTS).map(|i| body.outputs.get(i).map_or(Fp::ZERO, |n| n.field())));
+    public.extend((0..INPUTS).map(|i| nullifiers.get(i).map_or(Fp::ZERO, |n| n.field())));
+    public.extend((0..OUTPUTS).map(|i| outputs.get(i).map_or(Fp::ZERO, |n| n.field())));
     public.extend(note::asset_limbs(body.intent()?));
     public.extend([Fp::from(contribution), Fp::from(mint), Fp::from(burn)]);
     public.extend(note::asset_limbs(asset));
@@ -508,6 +677,11 @@ impl VerifiedOperation {
                     payout: claim.statement().payout_commitment.as_ref(),
                 }
             }
+            Kind::Register { .. } | Kind::Rotate { .. } => Effects::Control {
+                nullifiers: &self.0.body.nullifiers,
+                outputs: &self.0.body.outputs,
+                fee: self.0.body.fee,
+            },
             Kind::Transfer => Effects::Payment {
                 nullifiers: &self.0.body.nullifiers,
                 outputs: &self.0.body.outputs,
@@ -529,6 +703,8 @@ impl VerifiedOperation {
                 amount: *amount,
                 nonce: *nonce,
                 outputs: &self.0.body.outputs,
+                nullifiers: &self.0.body.nullifiers,
+                fee: self.0.body.fee,
             },
             Kind::Burn {
                 asset,
@@ -552,7 +728,14 @@ pub enum Effects<'a> {
         claim: &'a crate::dpos::CheckedClaim,
         payout: Option<&'a FieldBytes>,
     },
+    Control {
+        nullifiers: &'a [FieldBytes],
+        outputs: &'a [FieldBytes],
+        fee: u64,
+    },
     Mint {
+        nullifiers: &'a [FieldBytes],
+        fee: u64,
         asset: Id,
         amount: u128,
         nonce: u64,
@@ -594,6 +777,25 @@ impl Verifier {
         }
         Ok(Self { context, artifacts })
     }
+    fn verify_joined(&self, body: &Body, proof: &[u8]) -> Result<()> {
+        let public = statement(body)?;
+        let mut reader = Cursor::new(proof);
+        {
+            let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&mut reader);
+            verify_proof(
+                &self.artifacts.params,
+                &self.artifacts.vk,
+                SingleVerifier::new(&self.artifacts.params),
+                &[&[&public]],
+                &mut transcript,
+            )
+            .map_err(|_| Reject::Proof)?;
+        }
+        if reader.position() as usize != proof.len() {
+            return Err(Reject::Proof);
+        }
+        Ok(())
+    }
     pub fn verify(&self, bytes: &[u8]) -> Result<VerifiedOperation> {
         let candidate = Candidate::decode(bytes)?;
         if candidate.body.context != self.context {
@@ -604,33 +806,25 @@ impl Verifier {
             if statement.nam_context != self.context.identity() {
                 return Err(Reject::Context);
             }
+            let (claim_proof, funding_proof) = decode_claim_proofs(&candidate.proof)?;
+            if (candidate.body.fee == 0) != funding_proof.is_empty() {
+                return Err(Reject::Shape);
+            }
+            if !funding_proof.is_empty() {
+                self.verify_joined(&candidate.body, &funding_proof)?;
+            }
             let evidence = crate::dpos::Evidence {
                 statement,
-                proof: candidate.proof.clone(),
+                proof: claim_proof,
             };
             Some(
                 crate::dpos::Artifacts::shared()
                     .map_err(|_| Reject::Artifact)?
-                    .verify(&evidence)
+                    .verify_bound(&evidence, candidate.body.intent()?)
                     .map_err(|_| Reject::Proof)?,
             )
         } else {
-            let public = statement(&candidate.body)?;
-            let mut reader = Cursor::new(candidate.proof.as_slice());
-            {
-                let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&mut reader);
-                verify_proof(
-                    &self.artifacts.params,
-                    &self.artifacts.vk,
-                    SingleVerifier::new(&self.artifacts.params),
-                    &[&[&public]],
-                    &mut transcript,
-                )
-                .map_err(|_| Reject::Proof)?;
-            }
-            if reader.position() as usize != candidate.proof.len() {
-                return Err(Reject::Proof);
-            }
+            self.verify_joined(&candidate.body, &candidate.proof)?;
             None
         };
         Ok(VerifiedOperation(Arc::new(VerifiedInner {

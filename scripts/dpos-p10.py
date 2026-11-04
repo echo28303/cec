@@ -306,7 +306,7 @@ def complete(journey, run, lab):
     journey.wait(lambda: min(journey.health()[1]) >= BUDGETS['funding_warmup_height'], 'ORDINARY_FUNDED_RESERVE', 300)
     operations = []
     for attempt in range(MAX_CAPTURES):
-        prepared = journey.phase(command=dict(op='capture_reserve', pool=pool))
+        prepared = journey.phase(command=dict(op='capture_reserve',fee=0, pool=pool))
         plan_id = prepared['result']['plan']
         proved = journey.phase(command=dict(op='prove', plan=plan_id))
         candidate = shared.exact_candidate(proved, plan_id)
@@ -341,7 +341,7 @@ def finish_recovered(journey, run, lab, capture, operations, kit_hashes, loss, r
     matching = [r for r in recovered['reserve_results'] if r['identity'] == frozen['identity']]
     need(len(matching) == 1 and prior.immutable_result(matching[0]) == prior.immutable_result(frozen)
          and recovered['claims'] == [], 'INDEPENDENT_SAME_PENDING_RESULT_WITHOUT_OPENING')
-    prepared = journey.phase(command=dict(op='realize_reserve', result=matching[0]['identity']))
+    prepared = journey.phase(command=dict(op='realize_reserve',fee=0, result=matching[0]['identity']))
     realization_plan = prepared['result']['plan']
     proved = journey.phase(command=dict(op='prove', plan=realization_plan))
     candidate = shared.exact_candidate(proved, realization_plan)
@@ -529,7 +529,7 @@ def recovered_preflight(args, lab, artifacts):
     capture, observed = retained_capture_operation()
     failed = one('restore-control/*-restored-command-input.json')
     command = read(failed)['command']
-    need(command == dict(op='realize_reserve', result=capture['confirmed']['reserve_result']['identity'])
+    need(command == dict(op='realize_reserve',fee=0, result=capture['confirmed']['reserve_result']['identity'])
          and not failed.with_name(failed.name.replace('-input.json', '-output.json')).exists(),
          'SOLE_FAILED_FIRST_REALIZATION_WITHOUT_RESULT')
     failure = one('captures/*-restored-command')

@@ -251,6 +251,7 @@ impl Metrics {
                 Phase::Reserve => &self.reserve_us,
                 Phase::Publish => &self.publish_us,
                 Phase::Recover => &self.recover_us,
+                Phase::ConditionalPublish => return,
             },
             d,
         );

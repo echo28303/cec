@@ -116,7 +116,23 @@ fn check_context(
 /// Selected authenticated view. Its owned opaque lease keeps the SAME wallet
 /// writer lock alive without borrowing the actor's mutable private store. Every query rechecks the exact selected head before
 /// interpreting rooted public data; missing/corrupt pages remain hard errors.
+#[derive(Clone, Debug)]
+pub struct FeeObservation {
+    pub context: Id,
+    pub policy: Id,
+    pub block: Id,
+    pub block_file_sha256: Id,
+    pub commit_file_sha256: Id,
+    pub height: u64,
+    pub time: cec_core::block_context::ConsensusTime,
+    pub usage: cec_nam::fees::ResourceUsage,
+    pub work: u128,
+    pub byte_capacity: u64,
+    pub work_capacity: u128,
+    pub rates: Vec<[u128; 2]>,
+}
 pub struct VerifiedIncremental {
+    crypto: Arc<cec_crypto::NativeCrypto>,
     lease: ProtectedReadLease,
     source_public_record_hash: Id,
     source_selection_hash: Id,
@@ -160,6 +176,7 @@ impl VerifiedIncremental {
             .check_current()
             .map_err(|_| ReplayError::ProtectedState)?;
         Ok(Self {
+            crypto: genesis.crypto(),
             lease,
             source_public_record_hash,
             source_selection_hash,
@@ -311,12 +328,105 @@ impl VerifiedIncremental {
     /// Recheck exact retained candidate bytes against this protected selection.
     /// The identity is a read-only verdict, never an application capability.
     pub fn validate_retained_payment(&mut self, bytes: &[u8]) -> Result<Id, ReplayError> {
+        let crypto = self.crypto.clone();
         self.read(|ledger| {
             let descriptor = ledger.network_descriptor().clone();
             let context = ledger.context();
             cec_ledger::state_view::Evaluator::new(ledger, &descriptor, context)
-                .validate_candidate(&cec_crypto::NativeCrypto::new(), bytes)
+                .validate_candidate(&crypto, bytes)
         })
+    }
+    /// Public Reserve eligibility under this exact protected history selection.
+    pub fn validate_fee_target(
+        &mut self,
+        target: &[u8],
+        reserve: &[u8],
+    ) -> Result<Id, ReplayError> {
+        let crypto = self.crypto.clone();
+        self.read(|ledger| {
+            let descriptor = ledger.network_descriptor().clone();
+            let context = ledger.context();
+            cec_ledger::state_view::Evaluator::new(ledger, &descriptor, context)
+                .validate_fee_target(&crypto, target, reserve)
+        })
+    }
+    pub fn validate_fee_group(&mut self, group: &[u8]) -> Result<Id, ReplayError> {
+        let crypto = self.crypto.clone();
+        self.read(|ledger| {
+            let descriptor = ledger.network_descriptor().clone();
+            let context = ledger.context();
+            cec_ledger::state_view::Evaluator::new(ledger, &descriptor, context)
+                .validate_fee_group(&crypto, group)
+                .map(|entry| entry.entry_id())
+        })
+    }
+    /// Cryptographic association remains available after settlement/retirement;
+    /// callers separately authenticate target terminal history before release.
+    pub fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<Id, ReplayError> {
+        let crypto = self.crypto.clone();
+        self.read(|ledger| {
+            let descriptor = ledger.network_descriptor().clone();
+            let context = ledger.context();
+            cec_ledger::state_view::Evaluator::new(ledger, &descriptor, context)
+                .verify_fee_group_evidence(&crypto, group)
+                .map(|entry| entry.entry_id())
+        })
+    }
+    /// Only authenticated committed target records can retire an addition.
+    pub fn fee_target_state(
+        &mut self,
+        target: &[u8],
+    ) -> Result<cec_ledger::fee_market::TargetState, ReplayError> {
+        self.read(|ledger| {
+            let descriptor = ledger.network_descriptor().clone();
+            let context = ledger.context();
+            cec_ledger::state_view::Evaluator::new(ledger, &descriptor, context)
+                .fee_target_state(target)
+        })
+    }
+    /// Bounded authenticated included-rate history. Rows were derived by the
+    /// common evaluator during this signed replay, never supplied by a peer's
+    /// quote. Exact block identities permit corroboration and deduplication.
+    pub fn fee_observations(&mut self, window: u8) -> Result<Vec<FeeObservation>, ReplayError> {
+        if window == 0 || window > 8 {
+            return Err(ReplayError::Evidence);
+        }
+        self.check_current()?;
+        let height = self.height();
+        let start = height.saturating_sub(u64::from(window) - 1).max(1);
+        let descriptor = self.ledger.network_descriptor();
+        let policy = descriptor.resource_policy();
+        let context = descriptor.nam_context().identity();
+        let policy_id = descriptor.nam_context().policy;
+        let mut result = Vec::new();
+        let mut entries = 0usize;
+        for h in start..=height {
+            let row = evidence_at(&mut self.evidence, &self.evidence_root, h)?;
+            entries = entries
+                .checked_add(row.fee_rates.len())
+                .ok_or(ReplayError::Evidence)?;
+            if entries > 128 || row.fee_rates.iter().any(|rate| rate[1] == 0) {
+                return Err(ReplayError::Evidence);
+            }
+            let usage = cec_nam::fees::ResourceUsage::from_terms(row.resource_usage);
+            let work = policy.work(usage).map_err(|_| ReplayError::Evidence)?;
+            result.push(FeeObservation {
+                context,
+                policy: policy_id,
+                block: row.block_hash,
+                block_file_sha256: row.block_file_sha256,
+                commit_file_sha256: row.commit_file_sha256,
+                height: h,
+                time: row.consensus_time.ok_or(ReplayError::Evidence)?,
+                usage,
+                work,
+                byte_capacity: policy.max_public_bytes,
+                work_capacity: policy.max_work,
+                rates: row.fee_rates,
+            });
+        }
+        self.check_current()?;
+        Ok(result)
     }
     pub fn context(&self) -> Context {
         self.ledger.context()
@@ -628,6 +738,7 @@ pub fn begin_suffix(
 /// It intentionally has no Clone, Deserialize, public trusted-root constructor,
 /// or conversion to a selected VerifiedIncremental view.
 pub struct CompletedReplay {
+    crypto: Arc<cec_crypto::NativeCrypto>,
     basis: ReplayBasis,
     ledger: PagedLedger,
     prefix: NativePrefix,
@@ -642,6 +753,14 @@ pub struct CompletedReplay {
     history_sources: Vec<(crate::recovery_history::Object, PathBuf)>,
 }
 impl CompletedReplay {
+    pub fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<Id, ReplayError> {
+        let descriptor = self.ledger.network_descriptor().clone();
+        let context = self.ledger.context();
+        cec_ledger::state_view::Evaluator::new(&mut self.ledger, &descriptor, context)
+            .verify_fee_group_evidence(&self.crypto, group)
+            .map(|entry| entry.entry_id())
+            .map_err(ReplayError::from)
+    }
     pub fn authenticated_native_cursor(&mut self) -> Result<(Id, Id), ReplayError> {
         let block = self.prefix.block_hash()?;
         let parent = if self.height() <= 1 {
@@ -907,7 +1026,11 @@ fn complete(
                         selected_tree_work_unknown_attempts: ledger
                             .selected_tree_work_unknown_attempts(),
                     })?;
-                Ok(ledger.state_hash())
+                Ok((
+                    ledger.state_hash(),
+                    prepared.resource_usage(),
+                    prepared.fee_rates().to_vec(),
+                ))
             },
         )?;
         captured
@@ -951,6 +1074,7 @@ fn complete(
     storage(evidence.page(&evidence_root, &[], None, 1))?;
     crate::native::check_control(&cancel, deadline)?;
     Ok(CompletedReplay {
+        crypto: genesis.crypto(),
         basis,
         ledger,
         prefix,
@@ -1495,6 +1619,16 @@ pub struct GuardedRecoveryReplay {
     lease: ProtectedReadLease,
 }
 impl GuardedRecoveryReplay {
+    pub fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<Id, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let id = self.completed.verify_fee_group_evidence(group)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(id)
+    }
     pub fn height(&self) -> u64 {
         self.completed.height()
     }

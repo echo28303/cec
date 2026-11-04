@@ -379,6 +379,7 @@ fn linked_exits_capacity(role: Role) {
                 .to_vec(),
             wrapped(
                 serde_json::to_value(dpos_owner_store::StatusData {
+                    proof_started: true,
                     tx: Some(frozen.transaction),
                     confirmed: Some((frozen.applied_height, frozen.index)),
                 })

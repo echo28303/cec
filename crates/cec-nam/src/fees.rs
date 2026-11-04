@@ -42,7 +42,7 @@ pub struct ResourceUsage {
 }
 
 impl ResourceUsage {
-    fn terms(self) -> [u64; 7] {
+    pub fn terms(self) -> [u64; 7] {
         [
             self.public_bytes,
             self.decode_items,
@@ -64,7 +64,7 @@ impl ResourceUsage {
         Ok(Self::from_terms(terms))
     }
 
-    fn from_terms(t: [u64; 7]) -> Self {
+    pub fn from_terms(t: [u64; 7]) -> Self {
         Self {
             public_bytes: t[0],
             decode_items: t[1],
@@ -84,7 +84,12 @@ pub fn candidate_resources(candidate: &Candidate) -> Result<ResourceUsage> {
     let public_bytes = u64::try_from(candidate.encode()?.len()).map_err(|_| Reject::Bounds)?;
     let inputs = u64::try_from(candidate.body.nullifiers.len()).map_err(|_| Reject::Bounds)?;
     let outputs = u64::try_from(candidate.body.outputs.len()).map_err(|_| Reject::Bounds)?;
-    let monetary_proofs = u64::from(!candidate.proof.is_empty());
+    let monetary_proofs = if matches!(candidate.body.kind, Kind::DposClaim { .. }) {
+        let (_, funding) = crate::proof::decode_claim_proofs(&candidate.proof)?;
+        1 + u64::from(!funding.is_empty())
+    } else {
+        u64::from(!candidate.proof.is_empty())
+    };
     let auth_signatures = u64::from(candidate.signature.is_some());
     let kind_queries = match &candidate.body.kind {
         Kind::Transfer => 0,
@@ -104,7 +109,7 @@ pub fn candidate_resources(candidate: &Candidate) -> Result<ResourceUsage> {
         decode_items: inputs + outputs + 1 + auth_signatures,
         monetary_proofs,
         auth_signatures,
-        state_queries: 1 + monetary_proofs + 2 * inputs + kind_queries,
+        state_queries: 1 + u64::from(candidate.body.needs_proof()) + 2 * inputs + kind_queries,
         nullifier_writes: inputs,
         output_appends: outputs,
     })

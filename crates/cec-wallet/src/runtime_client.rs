@@ -462,6 +462,8 @@ impl RuntimeClient {
                 operation:
                     operation @ (crate::pndr_api::Command::Confirm { .. }
                     | crate::pndr_api::Command::Supply { .. }
+                    | crate::pndr_api::Command::Contribute { .. }
+                    | crate::pndr_api::Command::Reserve { .. }
                     | crate::pndr_api::Command::CreateRequest { .. }),
             } => operation.command_id(),
             _ => None,
@@ -680,6 +682,8 @@ impl RuntimeClient {
             operation,
             crate::pndr_api::Command::Confirm { .. }
                 | crate::pndr_api::Command::Supply { .. }
+                | crate::pndr_api::Command::Contribute { .. }
+                | crate::pndr_api::Command::Reserve { .. }
                 | crate::pndr_api::Command::Continue { .. }
                 | crate::pndr_api::Command::CreateRequest { .. }
                 | crate::pndr_api::Command::Discover { .. }
@@ -748,7 +752,9 @@ impl RuntimeClient {
         let TypedRuntimeCommand::ContactPayment {
             operation:
                 original @ (crate::pndr_api::Command::Confirm { command_id, .. }
-                | crate::pndr_api::Command::Supply { command_id, .. }),
+                | crate::pndr_api::Command::Supply { command_id, .. }
+                | crate::pndr_api::Command::Contribute { command_id, .. }
+                | crate::pndr_api::Command::Reserve { command_id, .. }),
         } = approval
         else {
             return Err(ClientError::Invalid);
@@ -846,6 +852,8 @@ impl RuntimeClient {
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Confirm { .. }
                     | crate::pndr_api::Command::Supply { .. }
+                    | crate::pndr_api::Command::Contribute { .. }
+                    | crate::pndr_api::Command::Reserve { .. }
                     | crate::pndr_api::Command::CreateRequest { .. }
             }
         ) {

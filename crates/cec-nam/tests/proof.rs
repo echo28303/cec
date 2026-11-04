@@ -564,7 +564,7 @@ fn complete_supply_forms() {
     let mint_bytes = mint.encode().unwrap();
     let verified = verifier.verify(&mint_bytes).unwrap();
     assert!(
-        matches!(verified.effects(), Effects::Mint { asset: a, amount: 80, nonce: 1, outputs } if a == asset && outputs.len() == 1)
+        matches!(verified.effects(), Effects::Mint { asset: a, amount: 80, nonce: 1, outputs, .. } if a == asset && outputs.len() == 1)
     );
     assert!(mint.body.nullifiers.is_empty());
     let minted_tree = NoteTree::new(&mint.body.outputs).unwrap();

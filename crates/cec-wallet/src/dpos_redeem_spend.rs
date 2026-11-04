@@ -265,6 +265,8 @@ fn run_shared(
             },
         }],
         supply: None,
+        contribution: None,
+        reserve_only: false,
         sender_policy: component_policy(owner.bytes()),
         change_context: component_context(core, 2).encode().to_vec(),
         sender_key: sender_key.clone(),

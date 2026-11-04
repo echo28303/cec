@@ -21,6 +21,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import urllib.error
 
 C = Path(__file__).resolve().parents[1]
 MAIN = Path('/media/echo/WD4TB1/privacy_coin/cec')
@@ -29,6 +31,9 @@ SUPPLY_ROOT = C / '.local/CEC-NAM/S08/integration-run-01'
 FRESH_SUPPLY_ROOT = C / '.local/CEC-NAM/S08/integration-run-02'
 SUPPLY_ROOTS = (SUPPLY_ROOT, FRESH_SUPPLY_ROOT)
 RECOVERY_ROOT = MAIN / '.local/CEC-NAM/S09/run-01'
+FEE_ROOT = MAIN / '.local/CEC-NAM/S10/run-01'
+FEE_PREFLIGHT_ROOT = MAIN / '.local/CEC-NAM/S10/preflight-01'
+FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
 SELECTOR = 'nam_payments_native::native_two_payment_phase'
@@ -148,8 +153,8 @@ def validate_resume_clock(root):
         funding_origin = int.from_bytes(funding, 'big')
     else:
         require_pre_provider_enrollment(root)
-        funding_origin = 100
-    now = 100+int(time.time()-origin)
+        funding_origin = origin if root in FEE_ROOTS else 100
+    now = int(time.time()) if root in FEE_ROOTS else 100+int(time.time()-origin)
     need(now >= previous, 'CLOCK_REWIND')
     need(now < funding_origin+read(root/'limits.json')['funded_seconds'], 'FINITE_SERVICE_HORIZON')
     return origin, previous
@@ -337,10 +342,10 @@ class Capture:
 
     def call(self, label, argv, env=None, timeout=300, native_ready=None, native_ready_deadline_ns=None, completed_without_ready=False):
         parent = child = None
-        parent_seconds = 7200 if ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT) else 1800
+        parent_seconds = 7200 if ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS) else 1800
         if native_ready and native_ready_deadline_ns is None and ROOT != RECOVERY_ROOT:
             native_ready_deadline_ns = self.retained_native_ready_parent(label)
-        if ROOT == RECOVERY_ROOT and hasattr(self, 'deadline_ns'):
+        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS) and hasattr(self, 'deadline_ns'):
             remaining = (self.deadline_ns-time.monotonic_ns())/1_000_000_000
             need(remaining > 0, 'ORIGINAL_RECOVERY_CONTROLLER_PARENT_EXPIRED')
             timeout = min(timeout, remaining)
@@ -559,7 +564,7 @@ def phase(capture, roles, name, height=1, current_discovery_selection=None, nati
     env.pop('CEC_NAM_ROTATION_RECOVERY_ATTEMPT', None)
     env.pop('CEC_NAM_ROTATION_STARTUP_REISSUE_ATTEMPT', None)
     env.pop('CEC_NAM_PHASE_DEADLINE_NS', None)
-    if ROOT == RECOVERY_ROOT:
+    if ROOT in (RECOVERY_ROOT, *FEE_ROOTS):
         phase_deadline = time.monotonic_ns()+7200*1_000_000_000
         if hasattr(capture, 'deadline_ns'):
             phase_deadline = min(phase_deadline, capture.deadline_ns)
@@ -589,7 +594,7 @@ def phase(capture, roles, name, height=1, current_discovery_selection=None, nati
     if argv_wrapper is not None:
         argv = argv_wrapper(argv)
     folder = capture.call(name, argv, env,
-                          7200 if ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT) else 2400, native_ready=native_ready,
+                          7200 if ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS) else 2400, native_ready=native_ready,
                           native_ready_deadline_ns=native_ready_deadline_ns,
                           completed_without_ready=ROOT == RECOVERY_ROOT and name in (
                               'recovery-continue-i', 'recovery-continue-m', 'recovery-continue-o',
@@ -867,7 +872,7 @@ def select_current_discovery(runtime, roles, build_id=None):
 
 def select_controller(runtime, build_id):
     if build_id is None:
-        if ROOT != RECOVERY_ROOT:
+        if ROOT not in (RECOVERY_ROOT, *FEE_ROOTS):
             return None, None, None
         # Authenticate the original frozen driver before executing its module.
         # This actual Store.select result is cached only in this startup, while
@@ -884,7 +889,7 @@ def select_controller(runtime, build_id):
              and sha(C/'scripts/cec_artifacts.py') == original['roles']['artifact_helper']['sha256'],
              'ORIGINAL_EXECUTING_CONTROLLER_SOURCE_REQUIRED')
         return None, None, store.object(row['sha256'])
-    need(ROOT in SUPPLY_ROOTS and len(build_id) == 64
+    need(ROOT in (*SUPPLY_ROOTS, *FEE_ROOTS) and len(build_id) == 64
          and all(c in '0123456789abcdef' for c in build_id), 'EXACT_CONTROLLER_BUILD_REQUIRED')
     artifact = module('nam_payments_controller_artifacts', C/'scripts/cec_artifacts.py')
     store = artifact.Store()
@@ -1016,6 +1021,117 @@ def select_owner_authorized_mint_c_recovery_attempt(args):
     return record
 
 
+def fee_worker_abis():
+    return dict(provider='pndr-s17-provider-request-file-v1',archive='pndr-s17-archive-request-file-v1',
+        envelope='pndr-nd1-open-stdio-v1',seal='pndr-nd1-seal-stdio-v1',
+        contact='pndr-contact-history-stdio-v1',verifier='pndr-native-archive-private-root-stdio-v1',
+        current_discovery='pndr-current-discovery-request-file-v1')
+
+
+def validate_fee_preflight(paths, policy):
+    """Reuse actual frozen execution, exact captures and stopped process evidence."""
+    checks = MAIN/'.local/CEC-NAM/S10/checks/preflight.json'
+    result = read(checks)
+    runtime = read(FEE_PREFLIGHT_ROOT/'runtime.json')
+    need(result.get('schema') == 'cec-nam-s10-frozen-preflight-v1' and result.get('status') == 'PASS'
+         and result.get('runtime_sha256') == sha(FEE_PREFLIGHT_ROOT/'runtime.json')
+         and result.get('manifest_sha256') == sha(FEE_PREFLIGHT_ROOT/'native/manifest.json')
+         and runtime.get('fee_policy') == policy, 'ACTUAL_FROZEN_FEE_PREFLIGHT_REQUIRED')
+    actual = {name:sha(path) for name,path in paths.items()}
+    need(result.get('roles_sha256') == actual, 'FROZEN_PREFLIGHT_ROLE_CHANGE_REQUIRES_RECHECK')
+    replay = FEE_PREFLIGHT_ROOT/result['replay_capture']
+    wait = read(replay/'wait.json')
+    stdout = (replay/'stdout').read_bytes()
+    native = json.loads(stdout)
+    need(wait.get('actual_exit') == 0 and sha(replay/'stdout') == result['replay_stdout_sha256']
+         and native.get('status') == 'VERIFIED_SIGNED_FULL_REPLAY'
+         and native.get('operation_count') == 2 and native.get('spent_count') == 4
+         and native.get('staking',{}).get('funded_fee_atoms') == '41',
+         'PREFLIGHT_REAL_CONDITIONAL_ACCOUNTING_REQUIRED')
+    need(sha(FEE_PREFLIGHT_ROOT/result['cleanup_path']) == result['cleanup_sha256']
+         and result.get('controller_sha256') == sha(C/'scripts/nam-payments.py')
+         and read(FEE_PREFLIGHT_ROOT/result['cleanup_path']).get('status') == 'PASS',
+         'PREFLIGHT_CLEANUP_REQUIRED')
+    for path in (FEE_PREFLIGHT_ROOT/'captures').glob('*/process.json'):
+        need(not retained_handle_live(read(path)), 'PREFLIGHT_OWNED_CHILD_STILL_LIVE')
+    for row in read(FEE_PREFLIGHT_ROOT/'native/processes.json')['processes']:
+        need(not retained_handle_live(row), 'PREFLIGHT_NATIVE_STILL_LIVE')
+
+
+def reconcile_fee_cut(summary, snapshots, stages, initial_pools, preflight=False):
+    """Read-only oracle over authenticated replay and ordinary owner observations."""
+    expected_fees=41 if preflight else 15
+    expected_outputs=6 if preflight else 14
+    expected_spends=4 if preflight else 8
+    records=summary['monetary_records']; by_tx={row['transaction']:row for row in records}
+    need(len(records)==len(stages)==(2 if preflight else 6)
+         and summary['operation_count']==len(stages) and summary['spent_count']==expected_spends
+         and sum(row['fee'] for row in records)==expected_fees,'FEE_EXACT_FINALIZED_OPERATIONS')
+    need(sum(len(row['outputs']) for row in records)==expected_outputs
+         and len(set(nf for row in records for nf in row['nullifiers']))==expected_spends,
+         'FEE_EXACT_OUTPUT_AND_SPEND_COUNTS')
+    for stage,snapshot in stages.items():
+        observation=snapshot['observation']; tx=observation['transaction']; row=by_tx[tx]
+        need(row['nullifiers']==[item['nullifier'] for item in observation['inputs']]
+             and row['outputs']==[output['commitment'] for output in snapshot['outputs']],
+             'FEE_NATIVE_EXACT_ORIGINAL_EFFECTS_'+stage)
+    t,c=(by_tx[stages[key]['observation']['transaction']] for key in ('t','c'))
+    need(t['height']==c['height'] and t['index']<c['index'],'FEE_NATIVE_ATOMIC_TARGET_FIRST')
+    notes=[]
+    for name,snapshot in snapshots.items():
+        need(snapshot['height']==summary['height'] and snapshot['state_hash']==summary['state_hash_hex']
+             and snapshot['tree_root']==summary['root_hex'] and snapshot['tree_size']==summary['tree_size'],
+             'FEE_ORDINARY_OWNER_AUTHENTICATED_CUT')
+        need(all(not note['locked'] for note in snapshot['notes']),'FEE_NO_REMAINING_OWNED_LOCKS')
+        notes += snapshot['notes']
+    included=set(by_tx)
+    associated=[note for note in notes if note['origin'] in included]
+    need(len(associated)==expected_outputs and len({note['commitment'] for note in associated})==expected_outputs,
+         'FEE_ALL_OUTPUTS_ORDINARY_IMPORTED_ONCE')
+    for note in associated:
+        need(summary['commitments_hex'][note['position']]==note['commitment']
+             and by_tx[note['origin']]['outputs'][note['index']]==note['commitment'],'FEE_EXACT_ORDERED_OUTPUT_POSITION')
+    if not preflight:
+        oracle={'alice':[906,500,800,0],'bob':[128,200,100,80],'carol':[51,0,0,0]}
+        for name,amounts in oracle.items():
+            actual=[int(snapshots[name]['balances'].get(asset,'0')) for asset in ('00'*32,'01'*32,'02'*32,'03'*32)]
+            need(actual==amounts,'FEE_FINAL_OWNER_AMOUNTS_'+name)
+        token=next(token for token in snapshots['alice']['supplies']['tokens'] if token['asset']=='03'*32)
+        need(token['policy']=='lifetime_cap' and token['lifetime_cap']=='100' and token['lifetime_issued']=='80'
+             and token['burned']=='0' and token['outstanding']=='80' and token['authority_nonce']=='1','FEE_AUTHORIZED_X_SUPPLY')
+    staking=summary['staking']; funding=staking['funding_records']
+    subsidy=sum(row['reward_atoms'] for row in funding); fees=sum(row['fee_atoms'] for row in funding)
+    need(fees==expected_fees and int(staking['funded_fee_atoms'])==fees
+         and int(staking['funded_subsidy_atoms'])==subsidy
+         and int(summary['collected_fees_atomic'])==int(summary['outstanding_fee_holdings_atomic'])==0,
+         'FEE_ACTUAL_CONSUMER_SOURCE_ONCE')
+    need(summary['native_supply']['genesis_issued']=='200000000000000'
+         and int(summary['native_supply']['future_issued'])==subsidy
+         and int(summary['issued_atomic'])==200000000000000+subsidy
+         and summary['native_supply']['burned']=='0','FEE_NO_CEC_ISSUANCE_FROM_FEES')
+    for row in funding:
+        powers={pool['pool_id_hex']:pool['power'] for pool in row['effective']}; total=sum(powers.values())
+        amount=row['reward_atoms']+row['fee_atoms'];quotas={key:divmod(amount*power,total) for key,power in powers.items()}
+        wanted={key:value[0] for key,value in quotas.items()}
+        for key in sorted(quotas,key=lambda key:(-quotas[key][1],bytes.fromhex(key)))[:amount-sum(wanted.values())]:wanted[key]+=1
+        need({pool['pool_id_hex']:pool['allocation_atoms'] for pool in row['allocations']}==wanted,'FEE_ACTUAL_COMBINED_S_F_ROUNDING')
+    pooled=0
+    for pool in staking['pools']:
+        gross=int(pool['cumulative_gross_atoms'])*4096
+        commission,carry=divmod(gross*pool['commission_rate'],1000000)
+        need(int(pool['cumulative_commission_quanta'])==commission and pool['commission_rate_carry']==carry,
+             'FEE_POOL_COMMISSION_CARRY')
+        assets=sum(int(pool[key]) for key in ('backing_quanta','commission_reserve_quanta','held_reserve_quanta','paid_native_quanta'))
+        need(assets==initial_pools[pool['pool_id_hex']]*4096+gross,'FEE_ALL_POOL_CONSERVATION');pooled+=assets
+        need(int(pool['operator_units'])+int(pool['delegator_units'])==int(pool['supply_units']),'FEE_POOL_UNIT_CONSERVATION')
+    need(sum(int(pool['cumulative_gross_atoms']) for pool in staking['pools'])==subsidy+fees
+         and pooled%4096==0 and 151000000000000-fees+45000000000000+pooled//4096==int(summary['issued_atomic']),
+         'FEE_FULL_NATIVE_PARTITION_CONSERVATION')
+    return dict(status='PASS',height=summary['height'],fees_atoms=fees,subsidy_atoms=str(subsidy),
+        finalized_operations=len(stages),real_outputs=expected_outputs,distinct_spends=expected_spends,
+        full_native_conservation=True,actual_pool_sources_and_combined_rounding=True)
+
+
 def prepare(args):
     need(not ROOT.exists(), 'FRESH_ABSENT_SELECTED_RUN_REQUIRED')
     roles_input = read(args.roles)
@@ -1028,6 +1144,8 @@ def prepare(args):
     worker_names = {'wallet_test', 'provider', 'archive', 'envelope', 'seal', 'contact', 'verifier'}
     if ROOT == RECOVERY_ROOT:
         worker_names |= {'history', 'current_discovery'}
+    if ROOT in FEE_ROOTS:
+        worker_names |= {'current_discovery'}
     need(set(paths) == runtime_names | worker_names, 'EXACT_CURRENT_ROLE_SET')
     need(paths['driver'] == C / 'scripts/cec-lab'
          and paths['artifact_helper'] == C / 'scripts/cec_artifacts.py',
@@ -1042,6 +1160,8 @@ def prepare(args):
         'crates/cec-wallet/src/nam_payments_checks.rs',
         'crates/cec-wallet/src/nam_payments_native.rs',
         'crates/cec-wallet/src/nam_recovery_native.rs',
+        'crates/cec-wallet/src/nam_fees_native.rs',
+        'crates/cec-core/src/pndr_nam_s10_binding.rs',
         'crates/cec-core/src/pndr_nam_binding.rs',
         'experiments/pndr-mailbox/src/bin/s17_coordinator/multi_routes.rs',
         'scripts/nam-payments.py',
@@ -1054,7 +1174,7 @@ def prepare(args):
         need(path.is_file() and not path.is_symlink() and path.resolve() == path,
              'EXACT_CURRENT_NEW_SOURCE_REQUIRED')
         new_source_files[name] = {'sha256': sha(path), 'bytes': path.stat().st_size}
-    provenance = {'scope': 'NAM current isolated synthetic '+('recovery' if ROOT == RECOVERY_ROOT else 'supply' if ROOT in SUPPLY_ROOTS else 'mixed payment')+' development journey',
+    provenance = {'scope': 'NAM current isolated synthetic '+('shared fees' if ROOT in FEE_ROOTS else 'recovery' if ROOT == RECOVERY_ROOT else 'supply' if ROOT in SUPPLY_ROOTS else 'mixed payment')+' development journey',
                   'source_head': git(['rev-parse', 'HEAD']).decode().strip(),
                   'tracked_diff_sha256': hashlib.sha256(git(['diff', '--binary', 'HEAD'])).hexdigest(),
                   'new_source_files': new_source_files,
@@ -1064,8 +1184,17 @@ def prepare(args):
                   'build_metadata': build_metadata}
     runtime_build = store.publish_build({name: paths[name] for name in runtime_names}, provenance)
     worker_build = store.publish_build({name: paths[name] for name in worker_names}, provenance)
-    _, runtime = store.select(runtime_build)
-    _, workers = store.select(worker_build)
+    _, runtime = validated_build_selection(store, runtime_build)
+    _, workers = validated_build_selection(store, worker_build)
+    if ROOT in FEE_ROOTS:
+        need(args.fee_policy is not None, 'MEASURED_FEE_POLICY_REQUIRED')
+        fee_policy = read(args.fee_policy)
+        need(fee_policy.get('schema') == 'cec-nam-s10-measured-policy-v1'
+             and isinstance(fee_policy.get('resource_policy'), dict)
+             and isinstance(fee_policy.get('optional_selection'), dict),
+             'MEASURED_FEE_POLICY_SCHEMA')
+        if ROOT == FEE_ROOT:
+            validate_fee_preflight(paths, fee_policy)
     # The two selections above verified their real immutable objects in this
     # startup. Reuse those in-memory results when constructing launch paths.
     roles = {name: {'path': str(store.object(row['sha256'])),
@@ -1081,7 +1210,7 @@ def prepare(args):
     for name in ['captures', 'history', 'surfaces']:
         private_dir(ROOT/name)
     native_directory = ROOT/'native'
-    runtime_input = {'schema': 'cec-nam-payments-runtime-v1', 'journey': 'recovery' if ROOT == RECOVERY_ROOT else 'supply' if ROOT in SUPPLY_ROOTS else 'mixed', 'roles': roles,
+    runtime_input = {'schema': 'cec-nam-payments-runtime-v1', 'journey': 'fees' if ROOT in FEE_ROOTS else 'recovery' if ROOT == RECOVERY_ROOT else 'supply' if ROOT in SUPPLY_ROOTS else 'mixed', 'roles': roles,
                               'native_directory': str(native_directory),
                               'coordinator': roles['provider'],
                               'token_hex': '01'*32, 'token_b_hex': '02'*32, 'token_c_hex': '03'*32, 'token_d_hex': '04'*32, 'runtime_build': runtime_build,
@@ -1090,9 +1219,13 @@ def prepare(args):
         with socket.socket() as address_probe:
             address_probe.bind(('127.0.0.1', 0))
             runtime_input['history_address'] = '127.0.0.1:'+str(address_probe.getsockname()[1])
-    if ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT):
+    if ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS):
         runtime_input['proof_timeout_seconds'] = 1800
         runtime_input['native_ready_parent_seconds'] = 7200
+    if ROOT in FEE_ROOTS:
+        runtime_input['fee_contribution_offer'] = 40 if ROOT == FEE_PREFLIGHT_ROOT else 9
+        runtime_input['current_discovery'] = roles['current_discovery']
+        runtime_input['fee_policy'] = fee_policy
     save(ROOT/'runtime.json', runtime_input)
     save(ROOT/'artifact-bindings.json', {'runtime': runtime, 'workers': workers,
                                        'provenance': provenance})
@@ -1107,27 +1240,53 @@ def prepare(args):
             'controller_seconds': 86400, 'funded_seconds': 604800,
             'max_native_height': 48, 'history_source_bytes': 67108864,
             'rationale': 'Paused native production; retained setup can take tens of minutes; real proof/protection and restore have bounded two-hour parents.'})
+    if ROOT in FEE_ROOTS:
+        save(ROOT/'forecast.json', {
+            'schema':'cec-nam-s10-finite-forecast-v1','before_identity':True,
+            'scope':'disposable frozen-role preflight' if ROOT==FEE_PREFLIGHT_ROOT else 'shared fee primary journey',
+            'original_candidates':2 if ROOT==FEE_PREFLIGHT_ROOT else 7,
+            'finalized_operations':2 if ROOT==FEE_PREFLIGHT_ROOT else 6,
+            'real_outputs':6 if ROOT==FEE_PREFLIGHT_ROOT else 14,
+            'consumed_inputs':4 if ROOT==FEE_PREFLIGHT_ROOT else 8,
+            'retired_candidates':0 if ROOT==FEE_PREFLIGHT_ROOT else 1,
+            'phase_seconds':7200,'native_start_seconds':900,'controller_seconds':86400,
+            'funded_seconds':604800,'max_native_height':128,'history_source_bytes':67108864,
+            'proof_seconds':1800,'pause_during_private_work':True,
+            'trust_seconds':86400,'evidence_seconds':103680,'unbonding_seconds':120960,
+            'initializer_rayon_threads':8,'runtime_owner_rayon_threads':4,'node_proof_threads':4,
+            'node_verification_workers':1,'collector_workers':1,'engine_workers':1,'declared_aggregate_workers':32,
+            'rationale':'Current bounded proof/private stage parents plus conservative setup/import/archive room inside original seven-day service terms.'})
     capture = Capture(ROOT/'captures')
     try:
         phase(capture, roles, 'identity')
         plan = read(C/'crates/cec-lab/examples/local-plan.json')
         plan.update(wallets=['alice', 'bob', 'carol'], validator_count=4,
                     nam_owners=read(ROOT/'owners.json'), pndr_local_authorization=True)
-        if ROOT in (*SUPPLY_ROOTS, RECOVERY_ROOT):
+        if ROOT in (*SUPPLY_ROOTS, RECOVERY_ROOT, *FEE_ROOTS):
             authorities = read(ROOT/'supply-authorities.json')
             plan['nam_admission_key_hex'] = authorities['issuer_k0' if ROOT == RECOVERY_ROOT else 'admission']
+        if ROOT in FEE_ROOTS:
+            plan['nam_s10'] = dict(initial_height=1,protocol_minimum=1000000,trust_seconds=86400,evidence_seconds=103680,unbonding_seconds=120960,local_profile_hex=fee_policy['local_profile_id_hex'])
+            plan['resource_policy'] = fee_policy['resource_policy']
+            plan['local']['optional_selection'] = fee_policy['optional_selection']
+            plan['nam_s10_binding'] = dict(capacity_id_hex=fee_policy['private_capacity_id_hex'],
+                owners=[dict(owner=owner,owner_key_hex=plan['nam_owners'][owner],owner_root=str(ROOT/'w'/role),endpoint_root=str(ROOT/role)) for owner,role in [('alice','p'),('bob','q'),('carol','r')]],
+                workers={role:{**roles[role],'abi':abi} for role,abi in fee_worker_abis().items()})
         plan['consensus_limits'].update(max_transaction_bytes=67000, max_frame_bytes=131072,
                                        max_checkpoint_bytes=1048576, max_checkpoint_transactions=64)
         plan['local'].update(initializer_proof_threads=4)
+        if ROOT in FEE_ROOTS:
+            plan['local'].update(initializer_proof_threads=8,node_proof_threads=4,proof_workers=4,
+                verification_workers=1,collector_workers=1,engine_workers=1,aggregate_worker_budget=32,request_timeout_ms=30000)
         # Finite selected local timing, prospectively bound before validator identities.
         plan['local']['checkpoint_interval_ms'] = 60000
         save(ROOT/'plan.json', plan)
         capture.call('initialize', [sys.executable, '-B', C/'scripts/cec-lab', 'init',
                                    '--artifact-build', runtime_build, '--input', ROOT/'plan.json',
-                                   '--run', native_directory], {**os.environ, 'CEC_LAB_REPOSITORY': str(C)}, 300)
+                                   '--run', native_directory, *(['--engine-guard-candidate', C/'.local/engine-guard-builds/nam-s10-fees-01/evidence/candidate-lock.json'] if ROOT in FEE_ROOTS else [])], {**os.environ, 'CEC_LAB_REPOSITORY': str(C)}, 1800 if ROOT in FEE_ROOTS else 300)
     finally:
         save(ROOT/'prepare-cleanup.json', capture.stop())
-    print('NAM_S09_PREPARED' if ROOT == RECOVERY_ROOT else 'NAM_S07_PREPARED', flush=True)
+    print('NAM_S10_PREPARED' if ROOT in FEE_ROOTS else 'NAM_S09_PREPARED' if ROOT == RECOVERY_ROOT else 'NAM_S07_PREPARED', flush=True)
 
 
 class Journey:
@@ -1208,13 +1367,14 @@ class Journey:
             need(not os.path.lexists(ROOT/'clock'), 'FRESH_CLOCK_REQUIRED')
             origin = int(time.time())
             save(ROOT/'clock-origin.json', {'unix_seconds': origin})
-            put(ROOT/'clock', (100).to_bytes(8, 'big'))
-            previous = 100
+            initial_clock = origin if ROOT in FEE_ROOTS else 100
+            put(ROOT/'clock', initial_clock.to_bytes(8, 'big'))
+            previous = initial_clock
         def advance():
             nonlocal previous
-            now = 100+int(time.time()-origin)
+            now = int(time.time()) if ROOT in FEE_ROOTS else 100+int(time.time()-origin)
             need(now >= previous, 'CLOCK_REWIND')
-            funding_origin = int.from_bytes((ROOT/'funding-origin').read_bytes(), 'big') if (ROOT/'funding-origin').exists() else 100
+            funding_origin = int.from_bytes((ROOT/'funding-origin').read_bytes(), 'big') if (ROOT/'funding-origin').exists() else (origin if ROOT in FEE_ROOTS else 100)
             need(now < funding_origin+read(ROOT/'limits.json')['funded_seconds'], 'FINITE_SERVICE_HORIZON')
             if ROOT == RECOVERY_ROOT:
                 with (ROOT/'clock').open('r+b', buffering=0) as stream:
@@ -1241,6 +1401,24 @@ class Journey:
         self.clock_thread = threading.Thread(target=tick, daemon=True)
         self.clock_thread.start()
 
+    def fee_capture_validator_vector(self,height,block_raw):
+        if ROOT not in FEE_ROOTS:return
+        block=json.loads(block_raw,object_pairs_hook=self.lab.pairs)
+        header=block.get('result',block)['block']['header']
+        if header['next_validators_hash']==header['validators_hash']:return
+        path=ROOT/'history'/f'validators-{height+1}.json'
+        if path.exists():return
+        node=self.run.manifest['validators'][0]
+        request=urllib.request.Request(f"http://{node['engine_rpc']}/validators?height={height+1}&per_page=100")
+        left=(self.capture.deadline_ns-time.monotonic_ns())/1_000_000_000
+        need(left>0,'FEE_VALIDATOR_CAPTURE_PARENT')
+        with self.lab.OPENER.open(request,timeout=min(left,30)) as response:raw=response.read(1048577)
+        need(0<len(raw)<=1048576,'FEE_FULL_VALIDATOR_VECTOR_BOUND')
+        value=json.loads(raw,object_pairs_hook=self.lab.pairs).get('result')
+        need(isinstance(value,dict) and int(value['block_height'])==height+1
+             and int(value['count'])==int(value['total'])==len(value['validators'])==4,'FEE_COMPLETE_ACTUAL_VALIDATOR_VECTOR')
+        exact(path,raw)
+
     def history(self, through):
         limit = read(ROOT/'limits.json')['max_native_height']
         if ROOT == RECOVERY_ROOT:
@@ -1262,6 +1440,7 @@ class Journey:
                 if ROOT == RECOVERY_ROOT:
                     need((ROOT/'history'/f'replay-{height}.json').is_file(),
                          'ORIGINAL_CHECKPOINT_REPLAY_METADATA_REQUIRED')
+                self.fee_capture_validator_vector(height,retained[0][0].read_bytes())
                 continue
             checkpoint = self.api(0, 'get_checkpoint', height=height)
             need(type(checkpoint) is self.lab.checkpoints.Checkpoint
@@ -1270,6 +1449,7 @@ class Journey:
                                      (checkpoint.commit, 'commit', self.lab.checkpoints.MAX_COMMIT)]:
                 need(0 < len(raw) <= bound, 'SIGNED_HISTORY_CAPTURE_BOUND')
                 exact(ROOT/'history'/f'{stem}-{height}.json', raw)
+            self.fee_capture_validator_vector(height,checkpoint.block)
             if ROOT == RECOVERY_ROOT:
                 replay = checkpoint.replay
                 exact(ROOT/'history'/f'replay-{height}.json', encoded({
@@ -1955,6 +2135,346 @@ class Journey:
              'COMPLETE_ORIGINAL_RECOVERY_SIGNED_PREFIX_REQUIRED')
         return through
 
+    def fee_record(self, label, value):
+        count = 0
+        while (ROOT/f'fee-{label}-{count}.json').exists():count += 1
+        save(ROOT/f'fee-{label}-{count}.json', value)
+        return value
+
+    def fee_control(self, node, kind, **fields):
+        token = (self.native_directory/f"validators/{node['operator_id']}/metrics-token").read_text().strip()
+        request = urllib.request.Request('http://'+node['api_address']+'/v0',
+            data=encoded(dict(operation='nam_s10_control',action=dict(kind=kind,**fields))),
+            headers={'Content-Type':'application/json','Authorization':'Bearer '+token},method='POST')
+        left = (self.capture.deadline_ns-time.monotonic_ns())/1_000_000_000
+        need(left > 0, 'FEE_CONTROL_PARENT_EXPIRED')
+        try:
+            with self.lab.OPENER.open(request,timeout=min(120,left)) as response:raw=response.read(self.lab.MAX_RESPONSE+1)
+        except urllib.error.HTTPError as error:raw=error.read(self.lab.MAX_RESPONSE+1)
+        need(len(raw)<=self.lab.MAX_RESPONSE,'FEE_CONTROL_BOUND')
+        value=json.loads(raw)
+        if kind != 'status':
+            self.fee_record('control-'+node['operator_id']+'-'+kind,value)
+        else:
+            cache=getattr(self,'_fee_status_cache',{})
+            if cache.get(node['operator_id']) != value:
+                self.fee_record('control-'+node['operator_id']+'-'+kind,value)
+                cache[node['operator_id']]=value
+                self._fee_status_cache=cache
+        need(value.get('ok') is True and isinstance(value.get('data'),dict),'FEE_CURRENT_CONTROL_REFUSED')
+        return value['data']
+
+    def fee_window(self):
+        # The gate is closed while exact original groups enter the mempool.
+        # Observe a new native commit before arming the next height, so every
+        # opportunity uses the prospectively selected full commit-wait window.
+        before=min(self.api(i,'get_health')['height'] for i in range(4))
+        self.until(lambda:[self.api(i,'get_health')['height'] for i in range(4)],
+            lambda heights:len(set(heights))==1 and heights[0]>before,
+            'FEE_REAL_EMPTY_COMMIT_WINDOW',seconds=180)
+        heights=[self.api(i,'get_health')['height'] for i in range(4)]
+        need(len(set(heights))==1,'FEE_WINDOW_COMMON_NATIVE_HEAD')
+        height=heights[0]+1
+        started=time.monotonic_ns()
+        replies=[]
+        for node in self.run.manifest['validators']:
+            token=(self.native_directory/f"validators/{node['operator_id']}/metrics-token").read_text().strip()
+            replies.append(self.run._local_public_request(node['api_address'],dict(operation='nam_s10_fee_window',height=height),token=token,timeout=15))
+        need(time.monotonic_ns()-started<30_000_000_000,'FEE_BOUNDED_WINDOW_OPEN')
+        self.fee_record('optional-window',dict(height=height,replies=replies,scope='one exact local optional opportunity; automatic close preserves all retained candidates'))
+
+    def fee_upload(self,node,record,raw):
+        digest=hashlib.sha256(raw).hexdigest()
+        for offset in range(0,len(raw),65536):
+            row=self.fee_control(node,'upload',record=record,sha256_hex=digest,total_bytes=len(raw),offset=offset,
+                chunk_b64=base64.b64encode(raw[offset:offset+65536]).decode())
+            need(row['received_bytes']==min(offset+65536,len(raw)),'FEE_BOUNDED_H01_UPLOAD')
+        return digest
+
+    def fee_assemble(self,request):
+        serial=0
+        while (ROOT/f'fee-assemble-{serial}-input.json').exists():serial+=1
+        source=ROOT/f'fee-assemble-{serial}-input.json'; target=ROOT/f'fee-assemble-{serial}-output.json'
+        save(source,request)
+        self.capture.call('fee-assemble',[self.run.binary('generator'),'__p5_assemble',self.native_directory,ROOT/'history',
+            self.fee_height,source,target],{**os.environ,'RAYON_NUM_THREADS':'4'},1800)
+        return read(target)
+
+    def fee_ready(self):
+        nodes=self.run.manifest['validators']; states=[self.fee_control(node,'status') for node in nodes]
+        if all(row['financial_ready'] for row in states):return
+        reports=[self.fee_control(node,'seal')['report_b64'] for node in nodes]
+        manifest=self.fee_assemble(dict(operation='manifest',reports_hex=[base64.b64decode(row,validate=True).hex() for row in reports]))
+        acks=[]
+        for node in nodes:
+            digest=self.fee_upload(node,'manifest',bytes.fromhex(manifest['manifest_hex']))
+            acks.append(self.fee_control(node,'install',sha256_hex=digest)['ack_b64'])
+        complete=self.fee_assemble(dict(operation='completion',manifest_hex=manifest['manifest_hex'],acks_hex=[base64.b64decode(row,validate=True).hex() for row in acks]))
+        for node in nodes:
+            digest=self.fee_upload(node,'completion',bytes.fromhex(complete['completion_hex']))
+            self.fee_control(node,'release',sha256_hex=digest)
+        need(all(self.fee_control(node,'status')['financial_ready'] for node in nodes),'FEE_CURRENT_H01_READY')
+
+    def fee_tx(self,stage):
+        paths=list(ROOT.glob(f'fee-{stage}-*-snapshot.json'))
+        values={read(path)['observation'].get('transaction') for path in paths}
+        values.discard(None);need(len(values)==1,'FEE_ONE_ORIGINAL_ID_'+stage)
+        return next(iter(values))
+
+    def fee_known_settlement(self,stages):
+        known={}
+        for stage in stages:
+            paths=list(ROOT.glob(f'fee-{stage}-*-snapshot.json'))
+            if not paths and (ROOT/f'fee-operation-{stage}.json').exists():
+                self.fee_phase('fee-capture-'+stage)
+                paths=list(ROOT.glob(f'fee-{stage}-*-snapshot.json'))
+            transactions={read(path)['observation'].get('transaction') for path in paths};transactions.discard(None)
+            if not transactions:return None
+            need(len(transactions)==1,'FEE_ONE_ORIGINAL_ID_'+stage)
+            tx=next(iter(transactions))
+            rows=[self.api(index,'get_payment_status',tx_id_hex=tx) for index in range(4)]
+            included=[row.get('status')=='CHECKPOINTED' for row in rows]
+            need(all(included) or not any(included),'FEE_CURRENT_NODES_MUST_RECONCILE_BEFORE_DISPATCH')
+            if all(included):
+                heights={row['checkpoint_height'] for row in rows}
+                need(len(heights)==1,'FEE_CURRENT_COMMON_INCLUSION')
+                known[stage]=(tx,next(iter(heights)))
+        need(not known or len(known)==len(stages),'FEE_NO_PARTIAL_ATOMIC_GROUP')
+        return known or None
+
+    def fee_settlement(self,stages,ready=None):
+        cut=ROOT/('fee-cut-'+'-'.join(stages)+'.json')
+        known=self.fee_known_settlement(stages)
+        if cut.exists():
+            retained=read(cut)
+            need(known is not None and retained['transactions']=={stage:row[0] for stage,row in known.items()}
+                 and retained['checkpoints']=={stage:row[1] for stage,row in known.items()},'FEE_EXACT_RETAINED_FINALITY_CUT')
+            through=retained['through']
+            need(all((ROOT/'history'/f'{kind}-{height}.json').is_file() for height in range(1,through+2) for kind in ('block','commit')),
+                 'FEE_RETAINED_SIGNED_PREFIX_COMPLETE')
+            self.fee_height=max(self.fee_height,through);return through
+        if known is None:
+            if ready is not None:ready()
+            def current():
+                self.fee_ready()
+                return self.fee_known_settlement(stages)
+            known=self.until(current,lambda row:row is not None,'FEE_NATIVE_FINALITY',seconds=240)
+        heights={row[1] for row in known.values()}
+        if len(stages)>1:need(len(heights)==1,'FEE_ATOMIC_SAME_CHECKPOINT')
+        through=max(heights)+1
+        complete=all((ROOT/'history'/f'{kind}-{height}.json').is_file() for height in range(1,through+2) for kind in ('block','commit'))
+        if not complete:
+            if ready is not None:ready()
+            self.until(lambda:min(self.api(index,'get_health')['height'] for index in range(4)),lambda height:height>=through+1,'FEE_SIGNED_FOLLOW_ON',seconds=240)
+            self.history(through+1)
+        self.fee_height=max(self.fee_height,through)
+        save(cut,dict(transactions={stage:row[0] for stage,row in known.items()},checkpoints={stage:row[1] for stage,row in known.items()},through=through))
+        return through
+
+    def fee_phase(self,name,height=None,ready=None):
+        return phase(self.capture,self.roles,name,self.fee_height if height is None else height,
+            self.current_discovery_selection,native_ready=ready)
+
+    def fee_group(self,stage):
+        if stage in ('t','u'):
+            self.fee_phase('fee-target-group-'+stage)
+            return read(ROOT/f'fee-{stage}-group.json')['group_b64']
+        return read(ROOT/f'fee-{stage}-reserved.json')['evidence']['group_b64']
+
+    def fee_public_refusal(self,body):
+        request=urllib.request.Request('http://'+self.run.manifest['validators'][0]['api_address']+'/v0',
+            data=encoded(body),headers={'Content-Type':'application/json'},method='POST')
+        try:
+            with self.lab.OPENER.open(request,timeout=30) as response:raw=response.read(self.lab.MAX_RESPONSE+1)
+        except urllib.error.HTTPError as error:raw=error.read(self.lab.MAX_RESPONSE+1)
+        need(len(raw)<=self.lab.MAX_RESPONSE,'FEE_REFUSAL_RESPONSE_BOUND')
+        value=json.loads(raw);need(value.get('ok') is False and value.get('code') == 'ALREADY_CHECKPOINTED','FEE_AUTHENTICATED_TERMINAL_REFUSAL_REQUIRED')
+        return value
+
+    def fee_finish(self,height):
+        for owner in ('alice','bob','carol'):self.fee_phase('fee-observe-'+owner,height)
+        snapshots={}
+        for owner in ('alice','bob','carol'):
+            paths=list(ROOT.glob(f'fee-{owner}-{height}-v*-snapshot.json'))
+            need(paths,'FEE_OWNER_FINAL_SNAPSHOT')
+            selected=max(paths,key=lambda path:int(path.name.split('-v')[-1].split('-')[0]))
+            snapshots[owner]=read(selected)
+        retained=read(ROOT/'result.json') if (ROOT/'result.json').exists() else None
+        if retained is not None:
+            need(retained.get('status')=='PASS' and retained.get('F')==height,'FEE_RETAINED_FINAL_REPLAY_CUT')
+            folder=ROOT/retained['replay_capture']
+            need(read(folder/'wait.json').get('actual_exit')==0 and sha(folder/'stdout')==retained['replay_stdout_sha256'],
+                 'FEE_RETAINED_EXACT_REPLAY_BYTES')
+            summary=json.loads((folder/'stdout').read_bytes())
+            need(summary==retained['native_summary'],'FEE_RETAINED_REPLAY_SUMMARY_IDENTITY')
+        else:
+            folder=self.capture.call('fee-final-replay',[self.run.binary('generator'),'__replay',self.native_directory,ROOT/'history',height],
+                {**os.environ,'RAYON_NUM_THREADS':'4'},1800)
+            summary=json.loads((folder/'stdout').read_bytes())
+        need(summary.get('status')=='VERIFIED_SIGNED_FULL_REPLAY'
+             and summary['signed_state_checkpoint']['signed_follow_on_height']==height+1,'FEE_EXACT_SIGNED_FULL_REPLAY')
+        stage_names=('t','c') if ROOT==FEE_PREFLIGHT_ROOT else ('t','c','u','r','g','i')
+        stages={stage:read(ROOT/f'fee-{stage}-terminal-snapshot.json') for stage in stage_names}
+        initial={pool['pool_id_hex']:pool['initial_power'] for pool in read(self.native_directory/'generated-public.json')['native_genesis_pools']}
+        accounting=reconcile_fee_cut(summary,snapshots,stages,initial,ROOT==FEE_PREFLIGHT_ROOT)
+        if ROOT==FEE_ROOT:
+            l=read(ROOT/'fee-l-terminal-snapshot.json');r=stages['r']
+            need(l['observation']['inputs'][0]['nullifier']==r['observation']['inputs'][0]['nullifier']
+                 and l['observation']['transaction'] not in {row['transaction'] for row in summary['applied_transactions']}
+                 and all(output['commitment'] not in summary['commitments_hex'] for output in l['outputs']),
+                 'FEE_RETIRED_UNCHARGED_ORIGINAL_FUNDING_REUSED')
+            traces=[]
+            for path in (self.native_directory/'logs').glob('*-node-*.log'):
+                for line in path.read_text(errors='replace').splitlines():
+                    marker='CEC_NAM_S10_SELECTION '
+                    if marker in line:
+                        try:traces.append(json.loads(line.split(marker,1)[1]))
+                        except ValueError:raise RuntimeError('FEE_NATIVE_TRACE_MALFORMED')
+            wanted={self.fee_tx('t'),self.fee_tx('u')}
+            witnesses=[row for row in traces if wanted<={entry['target'] for entry in row['eligible']}
+                and self.fee_tx('t') in row['selected_targets'] and self.fee_tx('u') not in row['selected_targets']]
+            need(witnesses,'FEE_ACTUAL_NATIVE_OBSERVED_SET_AND_SELECTION_REQUIRED')
+            accounting['selection_witnesses']=witnesses
+        bindings=read(ROOT/'artifact-bindings.json')
+        role_hashes={role:row['sha256'] for role,row in bindings['runtime']['roles'].items()}
+        role_hashes.update({role:row['sha256_hex'] for role,row in self.runtime['roles'].items() if role!='helper'})
+        if retained is not None:return
+        save(ROOT/'result.json',dict(status='PASS',scope='disposable frozen-role preflight' if ROOT==FEE_PREFLIGHT_ROOT else 'primary shared native fee journey',
+            accounting=accounting,F=height,replay_capture=str(folder.relative_to(ROOT)),replay_stdout_sha256=sha(folder/'stdout'),
+            roles_sha256=role_hashes,controller_sha256=sha(C/'scripts/nam-payments.py'),native_summary=summary,
+            original_candidates=2 if ROOT==FEE_PREFLIGHT_ROOT else 7,finalized_operations=len(stage_names)))
+
+    def execute_fees(self,resume=False):
+        need(ROOT in FEE_ROOTS and self.runtime.get('journey')=='fees','EXACT_FEE_JOURNEY')
+        if resume:stopped_owned_handles(self.run)
+        else:need(not any(ROOT.glob('execution-outcome*.json')),'EXPLICIT_RETAINED_CONTINUATION_REQUIRED')
+        ordinal=0
+        while (ROOT/f'execution-outcome-{ordinal}.json').exists():ordinal+=1
+        parent={'schema':'cec-nam-s10-controller-parent-v1','action':'resume' if resume else 'run',
+            'runtime_sha256':sha(ROOT/'runtime.json'),'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            'deadline_monotonic_ns':time.monotonic_ns()+read(ROOT/'forecast.json')['controller_seconds']*1_000_000_000}
+        save(ROOT/f'controller-parent-{ordinal}.json',parent)
+        self.capture.deadline_ns=parent['deadline_monotonic_ns'];self.recovery_deadline_ns=self.capture.deadline_ns
+        self.fee_height=max([2]+[read(path)['through'] for path in ROOT.glob('fee-cut-*.json')])
+        native_live=False;success=False;error=None;cleanup=[]
+        def start(deadline=None):
+            nonlocal native_live
+            if native_live:return
+            bound=min(self.capture.deadline_ns,time.monotonic_ns()+900_000_000_000)
+            if deadline is not None:bound=min(bound,int(deadline*1_000_000_000))
+            self.lifecycle('fee-native-resume','start',deadline_ns=bound);native_live=True
+            self.fee_ready()
+        def pause():
+            nonlocal native_live
+            if native_live:
+                need(self.lifecycle('fee-native-pause','pause_native')['status']=='NATIVE_PAUSED','FEE_NATIVE_PAUSE')
+                native_live=False
+        def operation(stage):
+            # A durable candidate always gets a current native reconciliation
+            # before another dispatch. Terminal local markers grant no retries.
+            if self.fee_known_settlement((stage,)) is not None:return
+            if not (ROOT/f'fee-{stage}-terminal.json').exists():
+                self.fee_phase('fee-continue-'+stage if (ROOT/f'fee-operation-{stage}.json').exists() else 'fee-submit-'+stage,ready=start)
+        def observe():
+            for owner in ('alice','bob','carol'):self.fee_phase('fee-observe-'+owner)
+        def archive(stage,terminal):
+            marker=ROOT/f"pending-{stage}-archive-{'terminal' if terminal else 'pending'}-result.json"
+            if not marker.exists():self.fee_phase('fee-archive-'+('terminal-' if terminal else 'pending-')+stage)
+        try:
+            if not (ROOT/'history/block-2.json').exists():
+                start();self.until(lambda:min(self.api(i,'get_health')['height'] for i in range(4)),lambda h:h>=2,'FEE_INITIAL_SIGNED_HISTORY',seconds=240)
+                self.history(2);pause()
+            elif resume:
+                # Receipt-only continuation never launches native consensus.
+                self.lifecycle('fee-node-readback','start_nodes',deadline_ns=min(self.capture.deadline_ns,time.monotonic_ns()+900_000_000_000))
+            self.clock(resume=(ROOT/'clock').exists())
+            if not (ROOT/'fee-history-forecast.json').exists():
+                sample=sum(path.stat().st_size for path in (ROOT/'history').glob('*.json'))
+                forecast=read(ROOT/'forecast.json')
+                financial=2*forecast['original_candidates']*read(ROOT/'plan.json')['consensus_limits']['max_transaction_bytes']
+                upper=sample*forecast['max_native_height']+financial
+                need(upper<=forecast['history_source_bytes'],'FEE_PUBLIC_SOURCE_CAPACITY_BEFORE_ENROLLMENT')
+                save(ROOT/'fee-history-forecast.json',dict(before_enrollment=not (ROOT/'setup-result.json').exists(),
+                    actual_two_checkpoint_bytes=sample,source_bytes_upper=upper,source_bytes_limit=forecast['history_source_bytes'],
+                    financial_raw_bytes_upper=financial,max_native_height=forecast['max_native_height'],
+                    future_checkpoint_files_upper=2*forecast['max_native_height'],future_validator_files_upper=forecast['max_native_height']))
+            if not (ROOT/'fee-private-capacity.json').exists():self.fee_phase('fee-capacity',1)
+            if not (ROOT/'create-result.json').exists():self.fee_phase('fee-create',1)
+            self.start_providers()
+            if not (ROOT/'setup-result.json').exists():self.fee_phase('fee-protect',1)
+            if not (ROOT/'contacts-result.json').exists():self.fee_phase('fee-contacts',1)
+            if not (ROOT/'supply-provisioned.json').exists():self.fee_phase('fee-provision',1)
+            if not (ROOT/'fee-operation-t.json').exists():
+                for owner in ('alice','bob','carol'):self.fee_phase('fee-observe-'+owner,1)
+            tc_done=self.fee_known_settlement(('t','c')) is not None
+            if not tc_done:
+                operation('t');pause()
+                if ROOT==FEE_ROOT:operation('u');pause()
+                if not (ROOT/'fee-c-cut.json').exists():operation('c');pause()
+                if not (ROOT/'fee-c-reserved.json').exists():self.fee_phase('fee-continue-c',ready=start);pause()
+                archive('c',False)
+                tc=self.fee_group('c')
+                start()
+                if ROOT==FEE_ROOT:
+                    ug=self.fee_group('u')
+                    opened=time.monotonic_ns()
+                    queued=[self.api(0,'submit_fee_group',group_b64=raw) for raw in (ug,tc)]
+                    need(time.monotonic_ns()-opened<30_000_000_000,'FEE_FINITE_ORDINARY_QUEUE_WINDOW')
+                    self.fee_record('selection-queue-window',dict(opened_monotonic_ns=opened,closed_monotonic_ns=time.monotonic_ns(),responses=queued,
+                        targets=[self.fee_tx('u'),self.fee_tx('t')],scope='ordinary exact native submissions while optional gate closed; proposal trace proves eligible set'))
+                else:self.api(0,'submit_fee_group',group_b64=tc)
+                self.fee_window()
+            self.fee_settlement(('t','c'),ready=start);pause()
+            need((ROOT/'pending-c-archive-pending-result.json').exists(),'FEE_ORIGINAL_PENDING_ARCHIVE_MUST_EXIST')
+            observe()
+            for stage in ('t','c'):self.fee_phase('fee-query-'+stage)
+            archive('c',True)
+            if ROOT==FEE_ROOT:
+                u_done=self.fee_known_settlement(('u',)) is not None
+                if not u_done:
+                    operation('l');pause();archive('l',False)
+                    ug=self.fee_group('u');start()
+                    self.api(0,'submit_fee_group',group_b64=ug);self.fee_window()
+                else:need((ROOT/'fee-operation-l.json').exists() and (ROOT/'pending-l-archive-pending-result.json').exists(),'FEE_ORIGINAL_L_RACE_REQUIRED')
+                self.fee_settlement(('u',),ready=start);pause()
+                archive('l',True);self.fee_phase('fee-query-l')
+                if not list(ROOT.glob('fee-late-l-*.json')):
+                    start();self.fee_record('late-l',self.fee_public_refusal(dict(operation='submit_fee_group',group_b64=self.fee_group('l'))));pause()
+                self.fee_phase('fee-query-u');observe()
+                for stage in ('r','g','i'):
+                    operation(stage)
+                    self.fee_settlement((stage,),ready=start)
+                    if stage=='r' and not list(ROOT.glob('fee-late-l-after-r-*.json')):
+                        start();self.fee_record('late-l-after-r',self.fee_public_refusal(dict(operation='submit_fee_group',group_b64=self.fee_group('l'))))
+                    pause();observe();self.fee_phase('fee-query-'+stage)
+            self.fee_finish(self.fee_height);success=True
+        except BaseException as problem:
+            error=type(problem).__name__+':'+str(problem);raise
+        finally:
+            try:
+                self.lifecycle('fee-final-stop','stop');native_live=False
+                signers={node['operator_id']:self.run.native_preflight(node) for node in self.run.manifest['validators']}
+                save(ROOT/f'terminal-signers-{ordinal}.json',dict(accounting_cut=self.fee_height,signers=signers,
+                    scope='actual original stopped signing stores; highwater is separate from selected accounting cut'))
+            except BaseException as problem:cleanup.append(str(problem))
+            self.stop_clock.set()
+            if self.clock_thread is not None:self.clock_thread.join(timeout=5)
+            if self.clock_thread is not None and self.clock_thread.is_alive():cleanup.append('OWNED_CLOCK_THREAD_STILL_LIVE')
+            stopped=self.capture.stop()
+            try:stopped_owned_handles(self.run)
+            except BaseException as problem:cleanup.append(str(problem))
+            cleanup_path=ROOT/f'cleanup-{ordinal}.json'
+            save(cleanup_path,dict(status='PASS' if not cleanup and not native_live and self.clock_error is None else 'FAIL',
+                owned_stop=stopped,errors=cleanup,clock_error=self.clock_error))
+            save(ROOT/f'execution-outcome-{ordinal}.json',dict(success=success and not cleanup,primary_error=error,native_stopped=not native_live,cleanup=str(cleanup_path.relative_to(ROOT))))
+        if ROOT==FEE_PREFLIGHT_ROOT:
+            record=read(ROOT/'result.json');checks=MAIN/'.local/CEC-NAM/S10/checks';private_dir(checks)
+            save(checks/'preflight.json',dict(schema='cec-nam-s10-frozen-preflight-v1',status='PASS',runtime_sha256=sha(ROOT/'runtime.json'),
+                manifest_sha256=sha(self.native_directory/'manifest.json'),cleanup_path=str(cleanup_path.relative_to(ROOT)),cleanup_sha256=sha(cleanup_path),
+                roles_sha256=record['roles_sha256'],controller_sha256=record['controller_sha256'],replay_capture=record['replay_capture'],replay_stdout_sha256=record['replay_stdout_sha256'],
+                proof_profile_id_hex=self.run.manifest['profile_id_hex'],policy_id_hex=self.runtime['fee_policy']['policy_id_hex'],
+                native_operations=2,original_proofs=2,scope='actual disposable frozen owner/provider cold start, protected conditional fee-only settlement and archive/reopen'))
+
     def execute_recovery(self, resume=False, preflight_only=False):
         need(ROOT == RECOVERY_ROOT and self.runtime.get('journey') == 'recovery',
              'EXACT_RECOVERY_JOURNEY')
@@ -2278,8 +2798,9 @@ class Journey:
 def main():
     global ROOT
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['prepare', 'run', 'resume', 'phase'])
+    parser.add_argument('action', choices=['prepare', 'preflight', 'run', 'resume', 'phase'])
     parser.add_argument('--roles', type=Path)
+    parser.add_argument('--fee-policy', type=Path, help='measured S10 policy plus prospectively selected optional budget')
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--phase', help='explicit retained phase; send refuses a retained operation')
     parser.add_argument('--height', type=int, default=1)
@@ -2296,7 +2817,7 @@ def main():
     parser.add_argument('--current-discovery-build', help='exact immutable worker for the maintained read-only current-discovery seam')
     parser.add_argument('--provider-daemon-build', help='exact one-role daemon server repair, resume only; enrolled client pins stay unchanged')
     args = parser.parse_args()
-    need(args.root in (MIXED_ROOT, *SUPPLY_ROOTS, RECOVERY_ROOT) and args.root.is_absolute()
+    need(args.root in (MIXED_ROOT, *SUPPLY_ROOTS, RECOVERY_ROOT, *FEE_ROOTS) and args.root.is_absolute()
          and not args.root.is_symlink(), 'EXPLICIT_CANONICAL_NAM_FIXTURE_ROOT_REQUIRED')
     ROOT = args.root
     need(not args.recovery_preflight_only or (ROOT == RECOVERY_ROOT and args.action == 'resume'),
@@ -2324,12 +2845,17 @@ def main():
     recovery_attempt = select_owner_authorized_mint_c_recovery_attempt(args)
     need(args.action != 'phase' or args.phase != 'supply-recover-2',
          'OWNER_AUTHORIZED_RECOVERY_REQUIRES_EXPLICIT_RESUME_ONLY')
-    if args.action == 'prepare':
+    if args.action in ('prepare','preflight'):
         need(args.roles is not None, 'CURRENT_ROLES_REQUIRED')
+        need(args.action != 'preflight' or ROOT == FEE_PREFLIGHT_ROOT, 'DISPOSABLE_PREFLIGHT_EXACT_ROOT')
         prepare(args)
+        if args.action == 'preflight':
+            Journey().execute_fees(resume=False)
     elif args.action in ('run', 'resume'):
         journey = Journey(owner_build=args.owner_build, provider_daemon_build=args.provider_daemon_build, pre_enrollment_build=args.pre_enrollment_build, current_discovery_build=args.current_discovery_build, controller_build=args.controller_build, recovery_attempt=recovery_attempt, archive_verifier_build=args.archive_verifier_build, owner_recovery_artifact_correction=args.owner_recovery_artifact_correction)
-        if ROOT == RECOVERY_ROOT:
+        if ROOT in FEE_ROOTS:
+            journey.execute_fees(resume=args.action == 'resume')
+        elif ROOT == RECOVERY_ROOT:
             journey.execute_recovery(resume=args.action == 'resume', preflight_only=args.recovery_preflight_only)
         elif ROOT in SUPPLY_ROOTS:
             journey.execute_supply(resume=args.action == 'resume')

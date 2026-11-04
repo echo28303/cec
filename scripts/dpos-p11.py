@@ -295,7 +295,7 @@ def complete(journey, run, lab):
     journey.native_live = True
     journey.ready()
     h1, _ = journey.prefix()
-    prepared = journey.phase(command=dict(op='commission', pool=pool, through_height=h1), height=h1)
+    prepared = journey.phase(command=dict(op='commission',fee=0, pool=pool, through_height=h1), height=h1)
     plan1 = prepared['result']['plan']
     proved = journey.phase(command=dict(op='prove', plan=plan1))
     candidate1 = shared.exact_candidate(proved, plan1)
@@ -326,7 +326,7 @@ def complete(journey, run, lab):
     journey.record('recovered-exact-C1-before-any-C2', recovered)
     h2, _ = journey.prefix()
     need(h2 > h1, 'LATER_AUTHENTICATED_C2_CUTOFF')
-    prepared2 = journey.phase(command=dict(op='commission', pool=pool, through_height=h2), height=h2)
+    prepared2 = journey.phase(command=dict(op='commission',fee=0, pool=pool, through_height=h2), height=h2)
     plan2 = prepared2['result']['plan']
     proved2 = journey.phase(command=dict(op='prove', plan=plan2))
     candidate2 = shared.exact_candidate(proved2, plan2)

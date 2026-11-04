@@ -300,9 +300,12 @@ Dependent controls must finalize before their successor is admitted: admission
 checks committed current state, so unsupported same-block dependencies refuse
 before any promise. The canonical proposal fold still uses evolving registry
 state and rejects same-nonce/cap/rotation races atomically. All supply, notes,
-spends, outcomes and CEC fee holding share one durable transition. Register,
-mint and rotate currently require fee0; their future atomic CEC-funding
-extension is an S10 dependency, not a permanent exemption. See nam-fees.md.
+spends, outcomes and CEC fee holding share one durable transition. The S10
+current funded grammar preserves inputless zero-fee Register/Rotate and
+no-input zero-fee Mint. A positive offer uses real CEC inputs/change in the
+same operation, with the full control/issuance intent bound by the note proof
+and completed issuer/admission signature. See [nam-fees.md](nam-fees.md) for
+the shared conditional market, resource and pool-consumption contract.
 
 S04 consumes `AllocationState::{bootstrap,native,tokens,allocations}` and the
 actual `Allocation` asset/ordinal/owner/amount records through

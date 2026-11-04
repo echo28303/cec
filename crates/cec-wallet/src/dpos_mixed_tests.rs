@@ -1121,3 +1121,320 @@ fn genuine_mixed_inventory_archive_import_and_recovered_continuation() {
 
 #[path = "dpos_exit_tests.rs"]
 mod exit_tests;
+
+/// COMPONENT DATA: real joined claim/liquid proofs, guarded four-writer
+/// certificates and the common economic accountant; no native activation.
+#[test]
+#[ignore = "S10 funded claim genuine proofs and guarded writer/archive join"]
+fn s10_funded_claim_liquid_fee_atomic_writer_and_archive() {
+    use cec_nam::{
+        note::{NATIVE, Opening},
+        proof::{NoteTree, Prover, SpendWitness},
+    };
+    use pndr_import::ImportAssociation;
+    let root = crate::tests::scratch();
+    eprintln!("S10_FUNDED_CLAIM_COMPONENT {}", root.display());
+    let mut seed = [0; 32];
+    let mut foreign_seed = [0; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut foreign_seed);
+    let secret = crate::nam_spending_secret(&seed).unwrap();
+    let foreign = crate::nam_spending_secret(&foreign_seed).unwrap();
+    let mut core = Core::new_funded(&root, secret, foreign);
+    let genesis = core.initial.clone();
+    let mut store = fresh(&root.join("wallet"), &genesis, seed);
+    let owner =
+        cec_nam::note::FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap());
+    let native = genesis.descriptor().nam_genesis();
+    let (index, opening) = (0..genesis.tree_size())
+        .map(|i| (i, native.opening(i as usize).unwrap()))
+        .find(|(_, o)| o.owner == owner)
+        .unwrap();
+    assert_eq!(opening.asset, NATIVE);
+    assert_eq!(opening.amount, 30);
+    let nf = opening.nullifier(secret.field()).unwrap().bytes();
+    let cm = opening.commitment().unwrap().bytes();
+    let note = NamNoteData {
+        origin: genesis.genesis_hash(),
+        output_index: index as u16,
+        nullifier: nf,
+        commitment: cm,
+        opening: opening.encode().unwrap().to_vec(),
+        internal: false,
+        position: index,
+    };
+    let association = ImportAssociation {
+        network: genesis.context().network,
+        genesis: genesis.genesis_hash(),
+        profile: genesis.context().profile,
+        tid: genesis.genesis_hash(),
+        output_index: index as u16,
+        commitment: cm,
+        nullifier: nf,
+        position: index,
+        accepted_height: 0,
+        accepted_state: genesis.state_hash(),
+    };
+    let mut batch = store.batch();
+    store
+        .nam_append_owned_note(&mut batch, &note, &association)
+        .unwrap();
+    store.commit(batch).unwrap();
+    let entitlement = native
+        .partition()
+        .entitlements()
+        .iter()
+        .find(|e| e.owner == owner)
+        .unwrap();
+    let state = core.ledger.staking().unwrap();
+    let witness = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        entitlement.identity,
+        secret.field(),
+        state.initial_metadata(entitlement.identity).unwrap(),
+        genesis.descriptor().nam_context().identity(),
+        cec_nam::note::FieldBytes::new(genesis.root()).unwrap(),
+    )
+    .unwrap();
+    let tree = NoteTree::new(native.commitments()).unwrap();
+    let membership = tree.membership(index as u32).unwrap();
+    let change = Opening::new(NATIVE, 27, owner).unwrap();
+    let intent = IntentData {
+        id: [91; 32],
+        original: None,
+        snapshot: CursorData {
+            height: 0,
+            state_hash: genesis.state_hash(),
+        },
+        anchor: genesis.root(),
+        inputs: vec![nf],
+        receiver: vec![0; 32],
+        amount: 0,
+        change: 0,
+        change_index: None,
+        sequence: 0,
+        witnesses: vec![WitnessData {
+            position: index as u32,
+            siblings: membership.siblings.iter().map(|s| s.bytes()).collect(),
+        }],
+        selection_hash: [92; 32],
+    };
+    let plan = PlanData::from_witness(&witness, genesis.root())
+        .unwrap()
+        .with_funding(3, &intent, Some(&change))
+        .unwrap();
+    let bound = plan.resource_bound(genesis.descriptor()).unwrap();
+    assert_eq!(bound.monetary_proofs, 2);
+    let zero_plan = PlanData::from_witness(&witness, genesis.root()).unwrap();
+    assert_eq!(
+        zero_plan
+            .resource_bound(genesis.descriptor())
+            .unwrap()
+            .monetary_proofs,
+        1
+    );
+    let estimate = crate::fee_estimator::manual_current_for_usage(
+        genesis.descriptor().nam_context().identity(),
+        &genesis.descriptor().resource_policy(),
+        bound,
+        vec![],
+        1000,
+        60,
+    )
+    .unwrap();
+    assert!(estimate.valid());
+    assert_eq!(estimate.resource_upper_bound[2], 2);
+    assert_eq!(
+        estimate.policy_id_hex,
+        hex::encode(genesis.descriptor().nam_context().policy)
+    );
+    assert!(matches!(
+        estimate.advice,
+        crate::fee_estimator::Advice::Manual {
+            reason: crate::fee_estimator::ManualReason::NoAuthenticatedHistory
+        }
+    ));
+    let bad_change = Opening::new(NATIVE, 28, owner).unwrap();
+    let bad_plan = PlanData::from_witness(&witness, genesis.root())
+        .unwrap()
+        .with_funding(3, &intent, Some(&bad_change))
+        .unwrap();
+    let before_reservation = store.generation();
+    assert!(store.dpos_reserve(&bad_plan).is_err());
+    assert_eq!(store.generation(), before_reservation);
+    assert!(store.lock_data(&nf).unwrap().is_none());
+    let foreign_change = Opening::new(
+        NATIVE,
+        27,
+        cec_nam::note::FieldBytes::from_field(cec_nam::note::owner(foreign.field()).unwrap()),
+    )
+    .unwrap();
+    let bad_plan = PlanData::from_witness(&witness, genesis.root())
+        .unwrap()
+        .with_funding(3, &intent, Some(&foreign_change))
+        .unwrap();
+    assert!(store.dpos_reserve(&bad_plan).is_err());
+    assert_eq!(store.generation(), before_reservation);
+    store.dpos_reserve(&plan).unwrap();
+    assert_eq!(store.lock_data(&nf).unwrap().unwrap().original, plan.id);
+    store.dpos_begin_proof(plan.id).unwrap();
+    assert!(store.dpos_begin_proof(plan.id).is_err());
+    assert!(store.dpos_status(&plan.id).unwrap().proof_started);
+    let reconstructed = store.dpos_funding_witnesses(&plan).unwrap();
+    let prover = Prover::new(genesis.descriptor().nam_artifacts()).unwrap();
+    let candidate = prover
+        .fund_claim(
+            genesis.descriptor().nam_context(),
+            &core.proofs,
+            &witness,
+            reconstructed,
+            std::slice::from_ref(&change),
+            3,
+        )
+        .unwrap();
+    plan.check_candidate(&candidate).unwrap();
+    store.dpos_retain_candidate(&plan, &candidate).unwrap();
+    let tx = candidate.identity().unwrap();
+    let verifier = cec_nam::proof::Verifier::new(
+        genesis.descriptor().nam_context().clone(),
+        genesis.descriptor().nam_artifacts(),
+    )
+    .unwrap();
+    let checked = verifier.verify(&candidate.encode().unwrap()).unwrap();
+    assert_eq!(candidate.body.fee, 3);
+    assert!(candidate.body.nullifiers.iter().any(|n| n.bytes() == nf));
+    let (claim_proof, funding_proof) =
+        cec_nam::proof::decode_claim_proofs(&candidate.proof).unwrap();
+    let change2 = Opening::new(NATIVE, 26, owner).unwrap();
+    let alternative = prover
+        .fund_claim(
+            genesis.descriptor().nam_context(),
+            &core.proofs,
+            &witness,
+            vec![SpendWitness::new(opening.clone(), secret.field(), membership).unwrap()],
+            &[change2],
+            4,
+        )
+        .unwrap();
+    let (claim2, _) = cec_nam::proof::decode_claim_proofs(&alternative.proof).unwrap();
+    let mut mixed = candidate.clone();
+    mixed.proof = cec_nam::proof::encode_claim_proofs(&claim2, &funding_proof).unwrap();
+    assert!(verifier.verify(&mixed.encode().unwrap()).is_err());
+    mixed = alternative.clone();
+    let (_, funding2) = cec_nam::proof::decode_claim_proofs(&alternative.proof).unwrap();
+    mixed.proof = cec_nam::proof::encode_claim_proofs(&claim_proof, &funding2).unwrap();
+    assert!(verifier.verify(&mixed.encode().unwrap()).is_err());
+    let archive = root.join("funded-pending.archive");
+    let selection = store
+        .engine
+        .component_export(&archive, &core.pages.descriptor())
+        .unwrap();
+    let mut pending = from_engine(
+        IndexedStore::component_import(
+            &root.join("pending-copy"),
+            &archive,
+            &selection,
+            context(&genesis),
+        )
+        .unwrap(),
+    );
+    assert!(pending.check_native_writable().is_err());
+    assert!(pending.dpos_plan(&plan.id).unwrap() == plan);
+    assert!(pending.lock_data(&nf).unwrap().is_some());
+    assert_eq!(
+        pending.dpos_candidate(&plan.id).unwrap().unwrap().bytes,
+        cec_api::encode(&candidate.encode().unwrap())
+    );
+    core.apply_with_stage_interruption(&candidate);
+    let at = core.ledger.applied()[&tx];
+    assert_eq!(core.ledger.spends().get(&nf), Some(&tx));
+    assert_eq!(core.ledger.fees(), 0);
+    assert_eq!(
+        core.ledger
+            .staking()
+            .unwrap()
+            .funding_record(at.0)
+            .unwrap()
+            .fee_atoms,
+        3
+    );
+    assert_eq!(core.pages.state_hash(), core.ledger.state_hash());
+    core.replay_and_reopen();
+    assert_eq!(core.ledger.staking().unwrap().funded_fee_atoms(), 3);
+    let (change_note, change_association) = crate::dpos_owner::confirmed_liquid_note(
+        &mut core,
+        secret,
+        genesis.context().network,
+        genesis.genesis_hash(),
+        &change,
+        0,
+        &checked,
+        at,
+    )
+    .unwrap();
+    store
+        .dpos_confirm_funded_rows(
+            &plan,
+            tx,
+            at,
+            None,
+            Some((&change_note, &change_association)),
+            None,
+        )
+        .unwrap();
+    assert!(store.lock_data(&nf).unwrap().is_none());
+    assert_eq!(
+        store
+            .nam_note(&change_note.nullifier)
+            .unwrap()
+            .unwrap()
+            .opening()
+            .unwrap()
+            .amount,
+        27
+    );
+    let generation = store.generation();
+    store
+        .dpos_confirm_funded_rows(
+            &plan,
+            tx,
+            at,
+            None,
+            Some((&change_note, &change_association)),
+            None,
+        )
+        .unwrap();
+    assert_eq!(store.generation(), generation);
+    public_positions(&mut store, &mut core);
+    store.audit_dpos_owner().unwrap();
+    audit(&mut store, &mut core, InventoryCompletion::Complete);
+    // An old guarded pending copy retains its original lock even after public
+    // finality; only ordinary authenticated confirmation may update that copy.
+    assert!(pending.lock_data(&nf).unwrap().is_some());
+    assert!(pending.check_native_writable().is_err());
+    let terminal = root.join("funded-terminal.archive");
+    let terminal_selection = store
+        .engine
+        .component_export(&terminal, &core.pages.descriptor())
+        .unwrap();
+    let mut reopened = from_engine(
+        IndexedStore::component_import(
+            &root.join("terminal-copy"),
+            &terminal,
+            &terminal_selection,
+            context(&genesis),
+        )
+        .unwrap(),
+    );
+    reopened.audit_dpos_owner().unwrap();
+    assert!(reopened.lock_data(&nf).unwrap().is_none());
+    assert!(reopened.check_native_writable().is_err());
+    assert_eq!(reopened.dpos_candidate(&plan.id).unwrap().unwrap().id, tx);
+    eprintln!(
+        "S10 funded claim PASS: two distinct candidates/four proofs, original-only exact retry, swapped linked proofs refused, fee3/change27, guarded Stage/reopen and pending/terminal encrypted archive; synthetic block input, native claim finality NOT_RUN"
+    );
+}
+
+#[path = "pndr_fee_prepared_test.rs"]
+mod fee_prepared;

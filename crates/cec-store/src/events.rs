@@ -19,6 +19,14 @@ pub(crate) enum Event {
         payment: Vec<u8>,
         rc: Vec<u8>,
     },
+    ConditionalPublish {
+        target: Vec<u8>,
+        payment: Vec<u8>,
+        rc: Vec<u8>,
+        binding: cec_core::conditional::ConditionalBinding,
+        authority: Option<AuthorityTag>,
+    },
+    FeeGroup(Vec<u8>),
     Receipt(Vec<u8>),
     Signed(Vec<u8>),
     Delivered(u64),
@@ -83,6 +91,27 @@ impl Event {
                 b.push(2);
                 codec::bytes(&mut b, payment)?;
                 codec::bytes(&mut b, rc)?;
+            }
+            Self::ConditionalPublish {
+                target,
+                payment,
+                rc,
+                binding,
+                authority,
+            } => {
+                b.push(23);
+                codec::bytes(&mut b, target)?;
+                codec::bytes(&mut b, payment)?;
+                codec::bytes(&mut b, rc)?;
+                b.extend(binding.encode()?);
+                b.push(u8::from(authority.is_some()));
+                if let Some(tag) = authority {
+                    b.extend(tag.encode());
+                }
+            }
+            Self::FeeGroup(v) => {
+                b.push(24);
+                codec::bytes(&mut b, v)?;
             }
             Self::Receipt(v) => {
                 b.push(3);
@@ -333,6 +362,20 @@ impl Event {
             22 => Self::ContinuationSigned {
                 authority: AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?,
                 vote: r.bytes(cec_core::certificate::Vote::SIZE)?.to_vec(),
+            },
+            24 => Self::FeeGroup(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            23 => Self::ConditionalPublish {
+                target: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+                payment: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+                rc: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+                binding: cec_core::conditional::ConditionalBinding::decode(
+                    r.take(cec_core::conditional::ConditionalBinding::SIZE)?,
+                )?,
+                authority: match r.u8()? {
+                    0 => None,
+                    1 => Some(AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?),
+                    _ => return Err(StoreError::Integrity),
+                },
             },
             _ => return Err(StoreError::Integrity),
         };

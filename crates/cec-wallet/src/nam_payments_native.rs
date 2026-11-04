@@ -157,8 +157,12 @@ fn supply_root(root: &Path) -> bool {
         .into_iter()
         .any(|selected| root == Path::new(selected))
 }
+#[path = "nam_fees_native.rs"]
+mod fees;
 #[path = "nam_recovery_native.rs"]
 mod recovery;
+const FEE_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
+const FEE_PREFLIGHT_ROOT: &str = cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT;
 const RECOVERY_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
 const NAMES: [&str; 3] = ["p", "q", "r"];
 fn selected_root() -> Check<PathBuf> {
@@ -166,9 +170,16 @@ fn selected_root() -> Check<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(ROOT));
     need(
-        [ROOT, SUPPLY_ROOT, FRESH_SUPPLY_ROOT, RECOVERY_ROOT]
-            .into_iter()
-            .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
+        [
+            ROOT,
+            SUPPLY_ROOT,
+            FRESH_SUPPLY_ROOT,
+            RECOVERY_ROOT,
+            FEE_ROOT,
+            FEE_PREFLIGHT_ROOT,
+        ]
+        .into_iter()
+        .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
         "EXPLICIT_CANONICAL_NAM_ROOT_REQUIRED",
     )?;
     ck(setup::private_directory(&root), "ROOT_PRIVATE")?;
@@ -505,8 +516,13 @@ impl Run {
             "CURRENT_PROFILE",
         )?;
         let engine = native.join("engine-genesis.json");
+        let load = if cec_core::pndr_nam_s10_binding::is_fixture_root(&root) {
+            ApplicationGenesis::load_nam_s10_local
+        } else {
+            ApplicationGenesis::load_nam_local
+        };
         let genesis = ck(
-            ApplicationGenesis::load_nam_local(
+            load(
                 &helper.path,
                 &engine,
                 hash(
@@ -692,7 +708,7 @@ impl Run {
         } else {
             "own-receive-original"
         });
-        let mut settings = json!({"archive_codec":"s28_local_v1","current_local_plan":pin(&self.root.join("provider-setup-plan"))?,
+        let mut settings = json!({"archive_codec":if self.fee_journey(){"dpos_i5_local_v1"}else{"s28_local_v1"},"current_local_plan":pin(&self.root.join("provider-setup-plan"))?,
             "endpoint_root":endpoint,"enrollment":pin(&endpoint.join("enrollment"))?,"receive_enrollment":pin(&endpoint.join("own-receive-enrollment"))?,"writer_context":pin(&endpoint.join("writer-context"))?,
             "original":pin(&owner.join("original"))?,"recovery_backend":pin(&owner.join("recovery-backend"))?,"clock":self.root.join("clock"),
             "recipients":recipients,
@@ -717,7 +733,7 @@ impl Run {
     }
     fn protect(&self) -> Check {
         need(
-            self.recovery_journey(),
+            self.recovery_journey() || self.fee_journey(),
             "RETAINED_S07_S08_NEW_KIT_EXPORT_UNSUPPORTED",
         )?;
         let helper = self.input_helper();
@@ -747,8 +763,30 @@ impl Run {
                     "API_ADDRESS",
                 )?,
             };
-            let history_trust = self.recovery_history_source_path(n)?;
-            {
+            let history_trust = if self.fee_journey() {
+                self.owner(n).join("history-trust")
+            } else {
+                self.recovery_history_source_path(n)?
+            };
+            if self.fee_journey() {
+                let trust = self.genesis.initialization_trust();
+                save(
+                    &history_trust,
+                    &crate::pndr_owner_restore::CurrentHistorySourceV2 {
+                        schema: crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA.into(),
+                        profile: "nam-s10-local-v1".into(),
+                        source,
+                        genesis_artifact_hex: hex::encode(trust.genesis.artifact),
+                        proof_hex: hex::encode(trust.genesis.proof),
+                        policy_hex: hex::encode(trust.genesis.policy),
+                        descriptor_hex: hex::encode(trust.descriptor),
+                        local_authorization_b64: cec_api::encode(&read(
+                            &self.native.join("pndr-local-authorization.json"),
+                            262144,
+                        )?),
+                    },
+                )?;
+            } else {
                 let mut source = source;
                 source.address = ck(
                     self.input["history_address"]
@@ -830,24 +868,26 @@ impl Run {
         }
         let owner = self.owner(n);
         let c = self.genesis.ledger().context();
-        let proof_timeout_seconds =
-            if self.root == Path::new(FRESH_SUPPLY_ROOT) || self.recovery_journey() {
-                need(
-                    self.input["proof_timeout_seconds"].as_u64() == Some(1800)
-                        && self.input["native_ready_parent_seconds"].as_u64() == Some(7200),
-                    "FRESH_PROSPECTIVE_PROOF_TIMEOUT_REQUIRED",
-                )?;
-                1800
-            } else {
-                180
-            };
+        let proof_timeout_seconds = if self.root == Path::new(FRESH_SUPPLY_ROOT)
+            || self.recovery_journey()
+            || self.fee_journey()
+        {
+            need(
+                self.input["proof_timeout_seconds"].as_u64() == Some(1800)
+                    && self.input["native_ready_parent_seconds"].as_u64() == Some(7200),
+                "FRESH_PROSPECTIVE_PROOF_TIMEOUT_REQUIRED",
+            )?;
+            1800
+        } else {
+            180
+        };
         Ok(
             json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),"socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][n]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
-            "requests":null,"startup_timeout_seconds":180,"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
+            "requests":null,"startup_timeout_seconds":if self.fee_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
         )
     }
     pub(super) fn services(&self, config: &Value) -> Check<PndrOwnerServices> {
@@ -926,7 +966,15 @@ impl Run {
             .transpose()
     }
     pub(super) fn published(&self, n: usize, config: &Value) -> Check<Owner> {
-        self.published_until(n, config, None)
+        self.published_until(
+            n,
+            config,
+            if self.fee_journey() {
+                Some(fees::phase_deadline()?)
+            } else {
+                None
+            },
+        )
     }
     fn published_until(&self, n: usize, config: &Value, parent: Option<Instant>) -> Check<Owner> {
         let services = self.services(config)?;
@@ -964,7 +1012,19 @@ impl Run {
         label: &str,
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
-        self.actor_until(n, target, change, label, None, None, action)
+        self.actor_until(
+            n,
+            target,
+            change,
+            label,
+            if self.fee_journey() {
+                Some(fees::phase_deadline()?)
+            } else {
+                None
+            },
+            None,
+            action,
+        )
     }
     fn actor_until<T>(
         &self,
@@ -1957,7 +2017,11 @@ impl Run {
             };
         // Startup, history reconciliation, import and duplicate discovery all
         // consume this one original observation window without renewing it.
-        let end = Instant::now() + Duration::from_secs(observation_seconds);
+        let end = if self.fee_journey() {
+            fees::phase_deadline()?
+        } else {
+            Instant::now() + Duration::from_secs(observation_seconds)
+        };
         self.actor_until(
             n,
             target,
@@ -2038,7 +2102,7 @@ impl Run {
             None
         };
         let registry = ck(owner.view.nam_registry(), "AUTHENTICATED_CURRENT_REGISTRY")?;
-        if !self.supply_journey() {
+        if !self.supply_journey() && !self.fee_journey() {
             need(
                 &registry == self.genesis.ledger().registry(),
                 "AUTHENTICATED_REGISTRY_UNCHANGED",
@@ -2654,7 +2718,10 @@ impl Run {
         )
     }
     fn supply_accounting(&self, target: u64) -> Check {
-        need(self.supply_journey(), "SUPPLY_FIXTURE_REQUIRED")?;
+        need(
+            self.supply_journey() || self.fee_journey(),
+            "SUPPLY_FIXTURE_REQUIRED",
+        )?;
         let mut snapshots = Vec::new();
         for n in 0..3 {
             self.snapshot(n, target, &format!("final-{n}"))?;
@@ -3001,6 +3068,7 @@ impl Run {
         };
         let mint = |asset_hex: String, amount| -> Check<_> {
             Ok(api::SupplyRequest::Mint {
+                fee: 0,
                 legs: vec![api::PaymentLeg {
                     root_hex: self.card(1, false)?.0,
                     asset_hex: asset_hex.clone(),
@@ -3011,12 +3079,14 @@ impl Run {
         };
         Ok(Some(match stage {
             0 => api::SupplyRequest::Register {
+                fee: 0,
                 asset_hex: c,
                 precision: 0,
                 policy: api::SupplyPolicy::LifetimeCap { cap: 100 },
                 issuer_hex: key("issuer_k0")?,
             },
             1 => api::SupplyRequest::Register {
+                fee: 0,
                 asset_hex: d,
                 precision: 0,
                 policy: api::SupplyPolicy::IssuerManaged,
@@ -3036,6 +3106,7 @@ impl Run {
                 fee: 0,
             },
             7 => api::SupplyRequest::Rotate {
+                fee: 0,
                 asset_hex: c,
                 new_issuer_hex: key("issuer_k1")?,
             },
@@ -4987,6 +5058,9 @@ fn supply_fixture_preflight(root: &Path) -> Check<Value> {
 // Existing retained random setup master, distinct authority domains and key types.
 // Only public keys leave this trusted adapter; the owner runtime never sees seeds.
 fn supply_authority_seed(root: &Path, role: &str) -> Check<zeroize::Zeroizing<Id>> {
+    if cec_core::pndr_nam_s10_binding::is_fixture_root(&root) {
+        return fees::authority_seed(root, role);
+    }
     need(
         ["admission", "issuer_k0", "issuer_k1"].contains(&role),
         "AUTHORITY_PURPOSE",
@@ -5002,6 +5076,9 @@ fn supply_authority_seed(root: &Path, role: &str) -> Check<zeroize::Zeroizing<Id
 
 fn identities() -> Check {
     let root = selected_root()?;
+    if cec_core::pndr_nam_s10_binding::is_fixture_root(&root) {
+        return fees::identities(&root);
+    }
     if root == Path::new(RECOVERY_ROOT) {
         save(
             &root.join("recovery-capacity-preflight.json"),
@@ -5104,6 +5181,9 @@ fn native_two_payment_phase() {
             .unwrap_or_else(|_| "1".into())
             .parse::<u64>()
             .map_err(|_| "HEIGHT")?;
+        if phase.starts_with("fee-") {
+            return run.fee_phase(&phase, target);
+        }
         if phase.starts_with("recovery-") {
             return run.recovery_phase(&phase, target);
         }

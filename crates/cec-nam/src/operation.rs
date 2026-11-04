@@ -92,9 +92,6 @@ impl Kind {
             Self::Register { .. } | Self::Mint { .. } | Self::Burn { .. } | Self::Rotate { .. }
         )
     }
-    pub fn needs_proof(&self) -> bool {
-        !matches!(self, Self::Register { .. } | Self::Rotate { .. })
-    }
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Body {
@@ -108,6 +105,10 @@ pub struct Body {
     pub kind: Kind,
 }
 impl Body {
+    /// The sole current grammar: fee-free controls have no fictitious note proof.
+    pub fn needs_proof(&self) -> bool {
+        !matches!(self.kind, Kind::Register { .. } | Kind::Rotate { .. }) || self.fee != 0
+    }
     pub fn validate(&self) -> Result<()> {
         if self.nullifiers.len() > MAX_INPUTS || self.outputs.len() > MAX_OUTPUTS {
             return Err(Reject::Bounds);
@@ -129,7 +130,7 @@ impl Body {
         {
             return Err(Reject::Shape);
         }
-        if self.kind.needs_proof() && self.root.bytes() == [0; 32] {
+        if self.needs_proof() && self.root.bytes() == [0; 32] {
             return Err(Reject::Shape);
         }
         match &self.kind {
@@ -139,9 +140,19 @@ impl Body {
                 if claim.nam_context != self.context.identity() || claim.native_root != self.root {
                     return Err(Reject::Context);
                 }
-                if self.fee != 0
-                    || self.nullifiers != claim.nullifiers
-                    || self.outputs != claim.payout_commitment.into_iter().collect::<Vec<_>>()
+                // Claim nullifiers and liquid funding are distinct authenticated domains.
+                // The common native conflict set includes their sorted union once.
+                if claim
+                    .nullifiers
+                    .iter()
+                    .any(|n| !self.nullifiers.contains(n))
+                {
+                    return Err(Reject::Shape);
+                }
+                let funding = self.claim_funding_nullifiers(&claim)?;
+                let change = self.claim_funding_outputs(&claim)?;
+                if (self.fee == 0 && (!funding.is_empty() || !change.is_empty()))
+                    || (self.fee > 0 && funding.is_empty())
                 {
                     return Err(Reject::Shape);
                 }
@@ -196,6 +207,9 @@ impl Body {
                 if *eligible_index >= supply::ELIGIBLE_BLOCKS {
                     return Err(Reject::Bounds);
                 }
+                if self.fee != 0 || !self.nullifiers.is_empty() {
+                    return Err(Reject::Shape);
+                }
                 self.issuance_shape(*amount)?;
             }
             Kind::Burn { asset, amount, .. } => {
@@ -213,31 +227,60 @@ impl Body {
         Ok(())
     }
     fn control_shape(&self) -> Result<()> {
-        if !self.nullifiers.is_empty()
-            || !self.outputs.is_empty()
-            || self.fee != 0
-            || self.root.bytes() != [0; 32]
+        if self.fee == 0 {
+            if !self.nullifiers.is_empty() || !self.outputs.is_empty() || !self.root.is_zero() {
+                return Err(Reject::Shape);
+            }
+        } else if self.nullifiers.is_empty() || self.root.is_zero() {
+            return Err(Reject::Shape);
+        }
+        Ok(())
+    }
+    fn issuance_shape(&self, amount: u128) -> Result<()> {
+        if self.outputs.is_empty()
+            || amount == 0
+            || amount > MAX_OUTPUTS as u128 * u64::MAX as u128
+            || (self.fee == 0 && !self.nullifiers.is_empty())
+            || (self.fee > 0 && self.nullifiers.is_empty())
         {
             Err(Reject::Shape)
         } else {
             Ok(())
         }
     }
-    fn issuance_shape(&self, amount: u128) -> Result<()> {
-        if !self.nullifiers.is_empty()
-            || self.outputs.is_empty()
-            || self.fee != 0
-            || amount < self.outputs.len() as u128
-            || amount > self.outputs.len() as u128 * u64::MAX as u128
+    /// CEC note nullifiers only. Claim nullifiers remain owned by the claim verifier.
+    pub fn claim_funding_nullifiers(
+        &self,
+        claim: &crate::dpos::Statement,
+    ) -> Result<Vec<FieldBytes>> {
+        if claim
+            .nullifiers
+            .iter()
+            .any(|n| !self.nullifiers.contains(n))
         {
-            Err(Reject::Shape)
-        } else {
-            Ok(())
+            return Err(Reject::Shape);
+        }
+        Ok(self
+            .nullifiers
+            .iter()
+            .filter(|n| !claim.nullifiers.contains(n))
+            .copied()
+            .collect())
+    }
+    /// The proved claim payout is first; every subsequent native note is CEC change.
+    pub fn claim_funding_outputs<'a>(
+        &'a self,
+        claim: &crate::dpos::Statement,
+    ) -> Result<&'a [FieldBytes]> {
+        match claim.payout_commitment {
+            Some(cm) if self.outputs.first() == Some(&cm) => Ok(&self.outputs[1..]),
+            Some(_) => Err(Reject::Shape),
+            None => Ok(&self.outputs),
         }
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut out = b"NAM1".to_vec();
+        let mut out = b"NAM2".to_vec();
         out.push(self.kind.tag());
         self.context.put(&mut out);
         out.extend(self.root.bytes());
@@ -308,7 +351,7 @@ impl Body {
         Ok(out)
     }
     fn read(r: &mut Reader<'_>) -> Result<Self> {
-        if r.array::<4>()? != *b"NAM1" {
+        if r.array::<4>()? != *b"NAM2" {
             return Err(Reject::Encoding);
         }
         let tag = r.byte()?;
@@ -395,7 +438,7 @@ pub struct Candidate {
 impl Candidate {
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.proof.len() > MAX_PROOF
-            || self.body.kind.needs_proof() == self.proof.is_empty()
+            || self.body.needs_proof() == self.proof.is_empty()
             || self.signature.is_some() != self.body.kind.needs_signature()
         {
             return Err(Reject::Shape);

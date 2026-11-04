@@ -412,7 +412,13 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
                 .map_err(|_| Code::Unavailable)?;
             let stream = GuardedIo {
                 #[cfg(feature = "local-fault-tests")]
-                first_payment_write: matches!(request, Request::SubmitPayment { .. }),
+                first_payment_write: matches!(
+                    request,
+                    Request::SubmitPayment { .. }
+                        | Request::ReservePayment { .. }
+                        | Request::SubmitFeeContribution { .. }
+                        | Request::SubmitFeeGroup { .. }
+                ),
                 stream: guarded_budget::BudgetIo {
                     stream,
                     budget: Some(budget.clone()),
@@ -1426,7 +1432,13 @@ async fn serve_connection_profile<S, F, Fut>(
                 };
                 let operation = Operation::from_request(&request);
                 #[cfg(feature = "local-fault-tests")]
-                let payment = matches!(request, Request::SubmitPayment { .. });
+                let payment = matches!(
+                    request,
+                    Request::SubmitPayment { .. }
+                        | Request::ReservePayment { .. }
+                        | Request::SubmitFeeContribution { .. }
+                        | Request::SubmitFeeGroup { .. }
+                );
                 let handled = handler(request, authorization).await;
                 #[cfg(feature = "local-fault-tests")]
                 if payment {

@@ -398,7 +398,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
                 statement: zero_statement.encode().unwrap(),
             },
         },
-        proof: vec![1],
+        proof: cec_nam::proof::encode_claim_proofs(&[1], &[]).unwrap(),
         signature: None,
     };
     assert_eq!(
@@ -477,6 +477,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
                         .to_vec(),
                     wrapped(
                         serde_json::to_value(dpos_owner_store::StatusData {
+                            proof_started: true,
                             tx: Some(r.transaction),
                             confirmed: Some((r.applied_height, r.index)),
                         })

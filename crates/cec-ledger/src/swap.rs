@@ -398,6 +398,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         let mut checked = CheckedEntry {
             id,
+            fee_group: None,
             payments: vec![],
             control: None,
             seal_payment: None,

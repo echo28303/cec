@@ -502,6 +502,7 @@ impl Run {
                 Some(api::SupplyRequest::Mint {
                     asset_hex: b.clone(),
                     legs: vec![leg(self.card(1, false)?.0, b, 80)],
+                    fee: 0,
                 }),
                 vec![],
                 0,

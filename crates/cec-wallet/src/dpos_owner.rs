@@ -11,7 +11,7 @@ use crate::{
 use cec_nam::{
     dpos::{self, Action, Units, Witness},
     note::{self, FieldBytes, Opening},
-    operation::{Body, Candidate, Kind},
+    operation::{Candidate, Kind},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,51 +22,64 @@ pub const RUN_ROOT: &str =
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Adopt {
+        fee: u64,
         entitlement: String,
     },
     /// Only the requested cutoff is supplied. The verified owner history owns
     /// its financial key, pool, cursor, exact earned units and origin binding.
     Commission {
+        fee: u64,
         pool: String,
         through_height: u64,
     },
     /// ALL_CURRENT_AT_EXECUTION; the pool alone selects the live source lane.
     CaptureReserve {
+        fee: u64,
         pool: String,
     },
     /// Select one authenticated, already protected finalized capture result.
     RealizeReserve {
+        fee: u64,
         result: String,
     },
     Split {
+        fee: u64,
         claim: String,
         units: u64,
     },
     Request {
+        fee: u64,
         claim: String,
         units: u64,
     },
     /// Full withdrawal of one realized captured asset claim; core/archive only.
     WithdrawReserve {
+        fee: u64,
         claim: String,
     },
     WithdrawAboveTarget {
+        fee: u64,
         claim: String,
         target_atoms: u64,
     },
     RealizeTarget {
+        fee: u64,
         claim: String,
     },
     Realize {
+        fee: u64,
         claim: String,
     },
     Close {
+        fee: u64,
         claim: String,
     },
     Redeem {
+        fee: u64,
         claim: String,
     },
     Merge {
+        fee: u64,
         left: String,
         right: String,
     },
@@ -94,6 +107,10 @@ pub struct PlanSummary {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     pub payout_atoms: u64,
+    pub fee: u64,
+    pub policy: String,
+    pub estimate: crate::fee_estimator::FeeEstimate,
+    pub funding_inputs: Vec<String>,
     pub target_atoms: Option<u64>,
     pub commission_selection: Option<CommissionSummary>,
     pub reserve_selection: Option<ReserveSummary>,
@@ -138,7 +155,11 @@ fn result_summary(row: &ResultData, realized_height: Option<u64>) -> Value {
         "amount":row.amount,"units":row.amount,"outcome":if row.amount==0 {"EMPTY"}else{"POSITIVE"},
         "realized_height":realized_height})
 }
-fn summary(plan: &PlanData) -> Result<PlanSummary> {
+fn summary(
+    plan: &PlanData,
+    policy: Id,
+    estimate: crate::fee_estimator::FeeEstimate,
+) -> Result<PlanSummary> {
     let s = plan.public()?;
     Ok(PlanSummary {
         plan: hex::encode(plan.id),
@@ -154,6 +175,10 @@ fn summary(plan: &PlanData) -> Result<PlanSummary> {
             .map(|(c, _)| hex::encode(c.bytes()))
             .collect(),
         payout_atoms: s.payout_atoms,
+        fee: plan.fee,
+        policy: hex::encode(policy),
+        estimate,
+        funding_inputs: plan.funding.iter().map(hex::encode).collect(),
         target_atoms: s.target_atoms,
         commission_selection: s.commission_selection.map(|selection| CommissionSummary {
             pool: hex::encode(s.outputs[0].1.pool),
@@ -224,6 +249,7 @@ fn check_admitted_history(
                 | "cec-network-dpos-s05-p9-local-v1"
                 | "cec-network-dpos-s05-p10-local-v1"
                 | "cec-network-dpos-s05-p11-local-v1"
+                | "cec-network-nam-s10-local-v1"
         )
     ) || !admitted.dpos_enabled()
         || !admitted.network_admission_allowed()
@@ -403,7 +429,26 @@ pub(crate) fn confirmed_payout_note(
     let Some(opening) = witness.payout_opening() else {
         return Ok(None);
     };
+    confirmed_liquid_note(
+        view, secret, network, genesis, opening, 0, verified, inclusion,
+    )
+    .map(Some)
+}
+
+pub(crate) fn confirmed_liquid_note(
+    view: &mut impl crate::wallet_store::pndr_recovery::DposRecoveryView,
+    secret: FieldBytes,
+    network: Id,
+    genesis: Id,
+    opening: &Opening,
+    output_index: u16,
+    verified: &cec_nam::proof::VerifiedOperation,
+    inclusion: (u64, u32),
+) -> Result<(NamNoteData, ImportAssociation)> {
     let tx = verified.identity();
+    if view.applied(&tx)? != Some(inclusion) {
+        return Err(WalletError::History);
+    }
     let mut found = None;
     for index in 0..view.payment_count()? {
         let row = view.payment(index)?;
@@ -416,20 +461,21 @@ pub(crate) fn confirmed_payout_note(
     }
     let row = found.ok_or(WalletError::History)?;
     let cm = opening.commitment().map_err(|_| WalletError::Note)?.bytes();
-    let position = row.first_position;
+    let position = *row
+        .output_positions
+        .get(usize::from(output_index))
+        .ok_or(WalletError::History)?;
     if row.height != inclusion.0
         || row.index != inclusion.1
         || row.payment != verified.bytes()
-        || row.output_positions != vec![position]
+        || row.output_positions.len() != verified.body().outputs.len()
         || verified
             .body()
             .outputs
-            .iter()
+            .get(usize::from(output_index))
             .map(|c| c.bytes())
-            .collect::<Vec<_>>()
-            != vec![cm]
+            != Some(cm)
         || opening.asset != note::NATIVE
-        || opening.amount != witness.statement.payout_atoms
         || view.commitment(position)? != cm
     {
         return Err(WalletError::History);
@@ -440,7 +486,7 @@ pub(crate) fn confirmed_payout_note(
         .bytes();
     let note = NamNoteData {
         origin: tx,
-        output_index: 0,
+        output_index,
         nullifier: nf,
         commitment: cm,
         opening: opening.encode().map_err(|_| WalletError::Note)?.to_vec(),
@@ -452,14 +498,14 @@ pub(crate) fn confirmed_payout_note(
         genesis,
         profile: verified.body().context.proof,
         tid: tx,
-        output_index: 0,
+        output_index,
         commitment: cm,
         nullifier: nf,
         position,
         accepted_height: inclusion.0,
         accepted_state: view.state_hash_at(inclusion.0)?,
     };
-    Ok(Some((note, association)))
+    Ok((note, association))
 }
 
 impl CurrentWallet {
@@ -474,6 +520,7 @@ impl CurrentWallet {
                     | "cec-network-dpos-s05-p9-local-v1"
                     | "cec-network-dpos-s05-p10-local-v1"
                     | "cec-network-dpos-s05-p11-local-v1"
+                    | "cec-network-nam-s10-local-v1"
             )
         ) {
             let permit = descriptor
@@ -481,7 +528,10 @@ impl CurrentWallet {
                 .ok_or(WalletError::Network)?;
             let p10 = raw["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
             let p11 = raw["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-            let binding = if p11 {
+            let s10 = raw["schema_version"] == "cec-network-nam-s10-local-v1";
+            let binding = if s10 {
+                cec_core::pndr_nam_s10_binding::verify(&permit.manifest()["pndr_binding"])
+            } else if p11 {
                 cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
             } else if p10 {
                 cec_core::pndr_p10_binding::verify(&permit.manifest()["pndr_binding"])
@@ -491,8 +541,13 @@ impl CurrentWallet {
                 cec_core::pndr_p7_binding::verify(&permit.manifest()["pndr_binding"])
             }
             .map_err(|_| WalletError::Network)?;
-            let owner = binding.owners.first().ok_or(WalletError::Network)?;
-            if owner.owner_key != self.wallet.nam_owner()?.bytes() {
+            let owner_key = self.wallet.nam_owner()?.bytes();
+            let owner = binding
+                .owners
+                .iter()
+                .find(|o| o.owner_key == owner_key)
+                .ok_or(WalletError::Network)?;
+            if owner.owner_key != owner_key {
                 return Err(WalletError::Network);
             }
             let restored = if p11 {
@@ -567,7 +622,16 @@ impl CurrentWallet {
         services: Option<&crate::pndr_owner_services::PndrOwnerServices>,
     ) -> Result<Value> {
         self.dpos_gate()?;
-        if self.genesis.ledger().descriptor().dpos_reserve_capture()
+        let s10 = self
+            .genesis
+            .ledger()
+            .descriptor()
+            .staking_config()
+            .is_some_and(|c| {
+                c.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
+            });
+        if !s10
+            && self.genesis.ledger().descriptor().dpos_reserve_capture()
             && !matches!(
                 &command,
                 Command::CaptureReserve { .. }
@@ -582,7 +646,8 @@ impl CurrentWallet {
         {
             return Err(WalletError::Network);
         }
-        if self.genesis.ledger().descriptor().dpos_commission_share()
+        if !s10
+            && self.genesis.ledger().descriptor().dpos_commission_share()
             && !matches!(
                 &command,
                 Command::Commission { .. }
@@ -656,6 +721,12 @@ impl CurrentWallet {
             }
             Command::Submit { plan } => {
                 let id = id(&plan)?;
+                if self.wallet.store.dpos_plan(&id)?.fee > 0 {
+                    self.dpos_checked_candidate(id)?;
+                    services
+                        .ok_or(WalletError::RecoveryGuarded)?
+                        .dpos_fee_release_preflight(&mut self.wallet, &mut self.view, id)?;
+                }
                 if self.genesis.ledger().descriptor().dpos_reserve_capture()
                     && self.wallet.store.dpos_plan(&id)?.public()?.action == Action::CaptureReserve
                 {
@@ -698,7 +769,7 @@ impl CurrentWallet {
         for plan in self.wallet.store.dpos_plans()? {
             let status = self.wallet.store.dpos_status(&plan.id)?;
             let statement = plan.public()?;
-            plans.push(json!({"plan":hex::encode(plan.id),"tx":status.tx.map(hex::encode),"confirmed":status.confirmed,"action":statement.action as u8,"source":hex::encode(statement.entitlement),"outputs":statement.outputs.len()}));
+            plans.push(json!({"plan":hex::encode(plan.id),"tx":status.tx.map(hex::encode),"confirmed":status.confirmed,"proof_started":status.proof_started,"action":statement.action as u8,"source":hex::encode(statement.entitlement),"outputs":statement.outputs.len()}));
         }
         let mut results = Vec::new();
         for row in self.wallet.store.dpos_results()? {
@@ -722,6 +793,14 @@ impl CurrentWallet {
         )
     }
     fn dpos_prepare(&mut self, command: Command) -> Result<PlanSummary> {
+        let s10 = self
+            .genesis
+            .ledger()
+            .descriptor()
+            .staking_config()
+            .is_some_and(|c| {
+                c.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
+            });
         let state = self
             .view
             .staking()
@@ -729,9 +808,25 @@ impl CurrentWallet {
             .ok_or(WalletError::Network)?;
         let secret = self.wallet.nam_secret()?;
         let context = self.view.network_descriptor().nam_context().identity();
+        let fee = match &command {
+            Command::Adopt { fee, .. }
+            | Command::Commission { fee, .. }
+            | Command::CaptureReserve { fee, .. }
+            | Command::RealizeReserve { fee, .. }
+            | Command::Split { fee, .. }
+            | Command::Request { fee, .. }
+            | Command::WithdrawReserve { fee, .. }
+            | Command::WithdrawAboveTarget { fee, .. }
+            | Command::RealizeTarget { fee, .. }
+            | Command::Realize { fee, .. }
+            | Command::Close { fee, .. }
+            | Command::Redeem { fee, .. }
+            | Command::Merge { fee, .. } => *fee,
+            _ => return Err(WalletError::Request),
+        };
         let witness = match command {
-            Command::CaptureReserve { pool } => {
-                if !self.genesis.ledger().descriptor().dpos_reserve_capture() {
+            Command::CaptureReserve { pool, .. } => {
+                if !s10 && !self.genesis.ledger().descriptor().dpos_reserve_capture() {
                     return Err(WalletError::Network);
                 }
                 let pool = id(&pool)?;
@@ -756,8 +851,8 @@ impl CurrentWallet {
                     FieldBytes::new(self.view.root()).map_err(|_| WalletError::History)?,
                 ))?
             }
-            Command::RealizeReserve { result } => {
-                if !self.genesis.ledger().descriptor().dpos_reserve_capture() {
+            Command::RealizeReserve { result, .. } => {
+                if !s10 && !self.genesis.ledger().descriptor().dpos_reserve_capture() {
                     return Err(WalletError::Network);
                 }
                 // Live P9/P10 retain their original single-realization scope.
@@ -801,8 +896,9 @@ impl CurrentWallet {
             Command::Commission {
                 pool,
                 through_height,
+                ..
             } => {
-                if !self.genesis.ledger().descriptor().dpos_commission_share() {
+                if !s10 && !self.genesis.ledger().descriptor().dpos_commission_share() {
                     return Err(WalletError::Network);
                 }
                 let pool = id(&pool)?;
@@ -824,7 +920,7 @@ impl CurrentWallet {
                     .with_commission_selection(selection),
                 )?
             }
-            Command::Adopt { entitlement } => {
+            Command::Adopt { entitlement, .. } => {
                 let entitlement = id(&entitlement)?;
                 checked(Witness::adoption(
                     state.binding(),
@@ -840,17 +936,21 @@ impl CurrentWallet {
                 let (ids, action) = match &command {
                     Command::Split { claim, .. } => (vec![id(claim)?], Action::Split),
                     Command::Request { claim, .. } => (vec![id(claim)?], Action::RequestExit),
-                    Command::WithdrawReserve { claim } => {
+                    Command::WithdrawReserve { claim, .. } => {
                         (vec![id(claim)?], Action::RequestReserve)
                     }
                     Command::WithdrawAboveTarget { claim, .. } => {
                         (vec![id(claim)?], Action::RequestTarget)
                     }
-                    Command::RealizeTarget { claim } => (vec![id(claim)?], Action::RealizeTarget),
-                    Command::Realize { claim } => (vec![id(claim)?], Action::RealizeExit),
-                    Command::Close { claim } => (vec![id(claim)?], Action::Settle),
-                    Command::Redeem { claim } => (vec![id(claim)?], Action::Redeem),
-                    Command::Merge { left, right } => (vec![id(left)?, id(right)?], Action::Merge),
+                    Command::RealizeTarget { claim, .. } => {
+                        (vec![id(claim)?], Action::RealizeTarget)
+                    }
+                    Command::Realize { claim, .. } => (vec![id(claim)?], Action::RealizeExit),
+                    Command::Close { claim, .. } => (vec![id(claim)?], Action::Settle),
+                    Command::Redeem { claim, .. } => (vec![id(claim)?], Action::Redeem),
+                    Command::Merge { left, right, .. } => {
+                        (vec![id(left)?, id(right)?], Action::Merge)
+                    }
                     _ => return Err(WalletError::Request),
                 };
                 let mut inputs = Vec::new();
@@ -898,10 +998,45 @@ impl CurrentWallet {
                 })
             })
             .transpose()?;
-        let plan = PlanData::from_witness(&witness, self.view.root())?;
+        let mut plan = PlanData::from_witness(&witness, self.view.root())?;
+        if fee > 0 {
+            let request = crate::NamPaymentRequest {
+                network: self.view.context().network,
+                legs: vec![],
+                fee,
+            };
+            let (intent, _inputs, changes) =
+                self.wallet
+                    .pndr_select_nam_debit(&mut self.view, plan.id, &request, None)?;
+            if changes.len() > 1 || changes.iter().any(|(asset, _)| *asset != note::NATIVE) {
+                return Err(WalletError::Note);
+            }
+            let change = changes
+                .first()
+                .map(|(_, amount)| {
+                    Opening::new(note::NATIVE, *amount, self.wallet.nam_owner()?)
+                        .map_err(|_| WalletError::Note)
+                })
+                .transpose()?;
+            plan = plan.with_funding(fee, &intent, change.as_ref())?;
+        }
+        let bound = plan.resource_bound(self.view.network_descriptor())?;
+        let estimate = crate::fee_estimator::estimate_current_for_usage(
+            &mut self.view,
+            &self.genesis,
+            bound,
+            vec![],
+            crate::fee_estimator::MAX_AGE_SECONDS,
+            true,
+            cec_abci::pndr_transport::current_request_deadline(),
+        )?;
         self.wallet.store.dpos_reserve(&plan)?;
         self.wallet.refresh_view(&mut self.view)?;
-        let mut summary = summary(&plan)?;
+        let mut summary = summary(
+            &plan,
+            self.view.network_descriptor().nam_context().policy,
+            estimate,
+        )?;
         summary.reserve_display = display;
         Ok(summary)
     }
@@ -912,25 +1047,37 @@ impl CurrentWallet {
             return Ok(candidate.id);
         }
         let witness = plan.witness(self.wallet.nam_secret()?)?;
-        let evidence = crate::run_proof_builder(None, || {
-            dpos::Artifacts::shared().and_then(|a| a.prove(&witness))
+        let inputs = self.wallet.store.dpos_funding_witnesses(&plan)?;
+        for nf in &plan.funding {
+            if self
+                .view
+                .spend(nf)
+                .map_err(|_| WalletError::History)?
+                .is_some()
+                || self
+                    .view
+                    .sealed_by(nf)
+                    .map_err(|_| WalletError::History)?
+                    .is_some()
+                || self
+                    .wallet
+                    .store
+                    .lock_data(nf)?
+                    .is_none_or(|l| l.original != plan.id || l.current_child.is_some())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let change = plan.fee_change_opening()?.into_iter().collect::<Vec<_>>();
+        let context = self.view.network_descriptor().nam_context().clone();
+        let artifacts = self.view.network_descriptor().nam_artifacts();
+        self.wallet.store.dpos_begin_proof(plan.id)?;
+        let candidate = crate::run_proof_builder(None, || {
+            let claim = dpos::Artifacts::shared().map_err(|_| cec_nam::Reject::Proof)?;
+            cec_nam::proof::Prover::new(artifacts)?
+                .fund_claim(&context, &claim, &witness, inputs, &change, plan.fee)
         })
         .map_err(|_| WalletError::Crypto)?;
-        let statement = &evidence.statement;
-        let candidate = Candidate {
-            body: Body {
-                context: self.view.network_descriptor().nam_context().clone(),
-                root: FieldBytes::new(plan.native_root).map_err(|_| WalletError::History)?,
-                nullifiers: statement.nullifiers.clone(),
-                outputs: statement.payout_commitment.into_iter().collect(),
-                fee: 0,
-                kind: Kind::DposClaim {
-                    statement: checked(statement.encode())?,
-                },
-            },
-            proof: evidence.proof,
-            signature: None,
-        };
         cec_nam::proof::Verifier::new(
             candidate.body.context.clone(),
             self.view.network_descriptor().nam_artifacts(),
@@ -954,6 +1101,7 @@ impl CurrentWallet {
             .map_err(|_| WalletError::Artifact)?;
         let candidate = Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
         let statement = checked(plan.public()?.encode())?;
+        plan.check_candidate(&candidate)?;
         if candidate.identity().map_err(|_| WalletError::Artifact)? != retained.id
             || candidate.body.root.bytes() != plan.native_root
             || !matches!(&candidate.body.kind, Kind::DposClaim { statement: bytes } if *bytes == statement)
@@ -1036,6 +1184,13 @@ impl CurrentWallet {
         {
             return Err(WalletError::History);
         }
+        let decoded = Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
+        plan.check_candidate(&decoded)?;
+        for nf in &plan.funding {
+            if self.view.spend(nf).map_err(|_| WalletError::History)? != Some(retained.id) {
+                return Err(WalletError::History);
+            }
+        }
         let state = self
             .view
             .staking()
@@ -1094,11 +1249,34 @@ impl CurrentWallet {
             &verified,
             inclusion,
         )?;
-        self.wallet.store.dpos_confirm_rows(
+        let fee_note = plan
+            .fee_change_opening()?
+            .as_ref()
+            .map(|opening| {
+                confirmed_liquid_note(
+                    &mut self.view,
+                    self.wallet.nam_secret()?,
+                    network,
+                    self.wallet
+                        .store
+                        .metadata()?
+                        .binding
+                        .as_ref()
+                        .ok_or(WalletError::Network)?
+                        .genesis,
+                    opening,
+                    u16::from(witness.payout_opening().is_some()),
+                    &verified,
+                    inclusion,
+                )
+            })
+            .transpose()?;
+        self.wallet.store.dpos_confirm_funded_rows(
             &plan,
             retained.id,
             inclusion,
             note.as_ref().map(|(n, a)| (n, a)),
+            fee_note.as_ref().map(|(n, a)| (n, a)),
             reserve_result.as_ref(),
         )?;
         self.wallet.refresh_view(&mut self.view)?;

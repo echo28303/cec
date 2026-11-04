@@ -392,10 +392,16 @@ fn genuine_direct_redelegation_offline_realization_archives_and_exit() {
     // eligibility and the financial writer's one-input exclusion below.
     let mut rebound = dpos::Evidence {
         statement: move_request.statement.clone(),
-        proof: candidate.proof.clone(),
+        proof: cec_nam::proof::decode_claim_proofs(&candidate.proof)
+            .unwrap()
+            .0,
     };
     rebound.statement.move_destination = Some(other_destination);
-    assert!(core.proofs.verify(&rebound).is_err());
+    assert!(
+        core.proofs
+            .verify_bound(&rebound, candidate.body.intent().unwrap())
+            .is_err()
+    );
     let mut competitors = Vec::new();
     for witness in [&full, &alternate, &ordinary] {
         assert!(witness.statement.nullifiers == move_request.statement.nullifiers);

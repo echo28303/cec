@@ -364,6 +364,69 @@ preflight still runs before proof/release and can defer admission. A cached quot
 or request signature never replaces the native proof, durable signing intent,
 two-copy recovery protection or release gate.
 
+## Shared fee offers and conditional additions
+
+`Estimate { legs, max_age_seconds }` provides ordinary Transfer advice: the current immutable policy ID,
+conservative pre-proof byte/work bounds, canonical per-asset amounts and bounded
+recent authenticated included-rate/utilization advice. It compares configured
+local nodes' exact checkpoint files with the already verified history, deduplicates
+identical blocks and refuses stale or foreign evidence. With unavailable evidence
+it reports a manual choice. Advisory freshness uses Unix time; signed PNDR service
+clocks remain separate. The estimate never changes an offer or guarantees inclusion.
+`Quote` and explicit confirmation retain the exact CEC `fee`, including zero.
+
+`EstimateSupply { request, max_age_seconds }` uses the same estimator with the
+current signed supply kind: zero controls have no monetary proof or fake note
+work; funded controls, mint and burn use their actual one-proof class plus issuer
+authorization. `EstimateContribution` authenticates the public target/Reserve
+and estimates the complete target-plus-addition group, including the unchanged
+target once, conditional evidence and the addition's own work. Its suggested fee
+is only the additional offer after subtracting the target's retained offer;
+zero advice means no addition is needed, not a fee-zero contribution. Both responses
+bind the exact supplied request; neither approves or increases its fee. Current
+DPoS PlanSummary advice uses the same estimator with its kind-derived linked
+claim/funding proof count. These bounds remain advice, not eligibility or finality.
+
+Every `SupplyRequest` (`register`, `mint`, `burn`, `rotate`) has a mandatory canonical
+atomic-decimal `fee` string. Positive offers select independently owned eligible CEC
+inputs and protected CEC change in the same signed/proved operation. Zero-fee controls
+remain inputless and proof-free; zero-fee mint remains genuine inputless issuance.
+The current three-input/seven-output bound includes funding and change; oversize or
+unfunded requests refuse without splitting or accepting token deficits as CEC fees.
+
+`Reserve { command_id, quote }` explicitly approves the same payment with Reserve-only
+publication. Its immutable workflow and send request retain that mode before proof.
+After complete ordinary protection it obtains a genuine Reserve certificate without
+an unconditional Publish promise. `FeeEvidence { command_id }` reads the retained public
+Reserve/group bytes. These certificates are evidence of obligations, separately from
+signed native history and finality. Ordinary `Confirm` retains its existing publication
+path.
+
+`Contribute { command_id, request }` takes only public `target_b64`, `reserve_b64`,
+a `slot` from 0 through 7, the contributor's sorted distinct owned `funding` nullifiers,
+an exact positive decimal `fee`, and explicit `certify_only`. The owner authenticates
+the exact Transfer target's live Reserve eligibility, selects only its own CEC and
+binds the whole approval into its ordinary encrypted workflow/intent/outbox. It protects
+any real change and the sender archive before requesting distinct conditional quorum
+authorization. `certify_only` retains that obligation without submitting its group;
+it creates no cancellation or expiry right. Exact continuations reuse the original
+candidate, proof, command, frames, offer and slot; uncertainty keeps funding locked.
+
+A contribution collects only with its target in the same native checkpoint. Ordinary
+Query/Continue reconciles an authenticated terminal target result: an uncollected
+addition becomes `retired_uncollected`, retains its private history/tombstone and
+releases only its own funding guards. No potential change is imported. The still-unspent
+original funding can then fund a separately approved operation. Pending or absent
+responses never establish terminality. If a worker result was lost before outbox
+retention, authenticated target terminality can retire the retained intent only
+when its original funding is still unspent. The dispatch history remains and no
+missing candidate identity or collection result is invented. Recovery binds both
+the terminal target and any invalidating winner to the recorded observation cut.
+Guarded archive copies preserve their old locks
+until normal authenticated reconciliation; restoring DATA never appoints a writer.
+Current group receipt bytes have explicit target-first framing and are verified by the
+same evaluator; a conditional certificate is never read as ordinary Publish.
+
 ## Requests, discovery and activity
 
 Use `retain_payment_request` with one stable creation ID, intended payer contact,

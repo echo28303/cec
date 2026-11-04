@@ -1,0 +1,366 @@
+//! Ordinary bounded fee-market API/peer dispatch. A Reserve response is exclusion
+//! evidence, and an engine submission is availability; neither is native finality.
+use crate::{Node, collector, error, peer, publish_reference, receipt_relay};
+use cec_api::{Code, Result};
+use cec_core::{
+    Id,
+    certificate::{Certificate, Vote},
+    conditional::{ConditionalBinding, ConditionalEntry, FeeGroup},
+    wire::{Phase, Reader, put_bytes},
+};
+use cec_store::VoteOutcome;
+use futures::{StreamExt, stream::FuturesUnordered};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, sync::Arc};
+
+fn enabled(node: &Node) -> Result<()> {
+    node.require_ready()?;
+    if !node.descriptor.nam_s10_local() {
+        return Err(Code::FastPathDisabled);
+    }
+    Ok(())
+}
+pub(crate) fn vote(
+    node: &Node,
+    target: &[u8],
+    payment: &[u8],
+    reserve: &[u8],
+    binding: ConditionalBinding,
+) -> Result<Vote> {
+    enabled(node)?;
+    let outcome = node
+        .writer
+        .conditional_publish(target, payment, reserve, binding)
+        .map_err(error::store)?;
+    match outcome {
+        VoteOutcome::Vote(pending) => {
+            node.writer
+                .validate_vote_emission(&pending)
+                .map_err(error::store)?;
+            node.current_roster()?
+                .verify_vote(&node.context, &pending.vote)
+                .map_err(error::core)?;
+            node.writer
+                .mark_delivered(pending.id)
+                .map_err(error::store)?;
+            Ok(pending.vote)
+        }
+        VoteOutcome::AlreadyCheckpointed => Err(Code::AlreadyCheckpointed),
+        VoteOutcome::SafetyHalt => Err(Code::SafetyHalt),
+    }
+}
+pub(crate) fn peer_vote(node: &Node, body: &[u8]) -> Result<(u8, Vec<u8>)> {
+    enabled(node)?;
+    let mut r = Reader::new(body, node.descriptor.limits().max_frame_bytes).map_err(error::core)?;
+    let target = r
+        .bytes(node.descriptor.limits().max_transaction_bytes)
+        .map_err(error::core)?;
+    let payment = r
+        .bytes(node.descriptor.limits().max_transaction_bytes)
+        .map_err(error::core)?;
+    let reserve = r
+        .bytes(cec_core::conditional::MAX_CERTIFICATE_BYTES)
+        .map_err(error::core)?;
+    let binding =
+        ConditionalBinding::decode(r.take(ConditionalBinding::SIZE).map_err(error::core)?)
+            .map_err(error::core)?;
+    r.finish().map_err(error::core)?;
+    Ok((16, vote(node, target, payment, reserve, binding)?.encode()))
+}
+async fn conditional(
+    node: Arc<Node>,
+    target: Vec<u8>,
+    payment: Vec<u8>,
+    reserve: Vec<u8>,
+    binding: ConditionalBinding,
+) -> Result<Certificate> {
+    let roster = Arc::new(node.current_roster()?);
+    let statement = binding.statement_id().map_err(error::core)?;
+    let mut body = Vec::new();
+    put_bytes(&mut body, &target).map_err(error::core)?;
+    put_bytes(&mut body, &payment).map_err(error::core)?;
+    put_bytes(&mut body, &reserve).map_err(error::core)?;
+    body.extend(binding.encode().map_err(error::core)?);
+    let body = Arc::new(body);
+    let mut jobs = FuturesUnordered::new();
+    for (index, member) in node.descriptor.members().iter().enumerate() {
+        if roster.power(index as u32) == 0 {
+            continue;
+        }
+        let peer = member.transport_peer_id;
+        let node = node.clone();
+        let roster = roster.clone();
+        let body = body.clone();
+        let target = target.clone();
+        let payment = payment.clone();
+        let reserve = reserve.clone();
+        jobs.push(async move {
+            if peer == node.own_peer {
+                let local = node.clone();
+                node.collector_blocking(move || vote(&local, &target, &payment, &reserve, binding))
+                    .await
+            } else {
+                let packet = cec_network::fixed::encode(
+                    &node.context,
+                    15,
+                    collector::request_id()?,
+                    &body,
+                    node.descriptor.limits().max_frame_bytes,
+                )
+                .map_err(error::network)?;
+                let raw = node
+                    .network
+                    .request(peer, packet)
+                    .await
+                    .map_err(error::network)?;
+                peer::parse_vote_with_roster(
+                    &node,
+                    &roster,
+                    &raw,
+                    index as u32,
+                    Phase::ConditionalPublish,
+                    statement,
+                )
+            }
+        });
+    }
+    let mut votes = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(result) = jobs.next().await {
+        if let Ok(v) = result {
+            if seen.insert(v.signer) {
+                votes.push(v);
+            }
+        }
+        if roster.has_quorum(votes.iter().map(|v| v.signer)) {
+            if node.current_roster()?.authority_tag() != roster.authority_tag() {
+                return Err(Code::NotReady);
+            }
+            let certificate = Certificate::collect(
+                &node.context,
+                &roster,
+                Phase::ConditionalPublish,
+                statement,
+                &votes,
+            )
+            .map_err(error::core)?;
+            // Join the original bounded dispatch before exposing a completed
+            // response. Later continuation cannot be confused with a delayed
+            // fourth original signature; it performs no new vote request.
+            while jobs.next().await.is_some() {}
+            if node.current_roster()?.authority_tag() != roster.authority_tag() {
+                return Err(Code::NotReady);
+            }
+            return Ok(certificate);
+        }
+    }
+    Err(Code::Unavailable)
+}
+async fn retain_submit(node: Arc<Node>, group: FeeGroup, submit: bool) -> Result<Vec<u8>> {
+    enabled(&node)?;
+    let raw = group.encode().map_err(error::core)?;
+    let retained = raw.clone();
+    let local = node.clone();
+    node.collector_blocking(move || {
+        local
+            .writer
+            .learn_fee_group(&retained)
+            .map_err(error::store)
+    })
+    .await?;
+    if !submit {
+        return Ok(raw);
+    }
+    let mut entry = Vec::new();
+    put_bytes(&mut entry, &raw).map_err(error::core)?;
+    // Preserve actual exact bytes on every retry; relay verifies full retention.
+    let mut jobs = FuturesUnordered::new();
+    for member in node.descriptor.members() {
+        if member.transport_peer_id == node.own_peer {
+            continue;
+        }
+        let node = node.clone();
+        let raw = raw.clone();
+        let peer = member.transport_peer_id;
+        jobs.push(async move {
+            receipt_relay::relay(
+                &node.network,
+                &node.context,
+                node.descriptor.limits().max_frame_bytes,
+                peer,
+                &raw,
+                |_, _, _| {},
+            )
+            .await
+        });
+    }
+    let (submitted, _) = tokio::join!(node.engine.submit(&entry), async {
+        while jobs.next().await.is_some() {}
+    });
+    submitted?;
+    Ok(raw)
+}
+pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Value> {
+    enabled(&node)?;
+    let _permit = node
+        .recovery_collectors
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::Busy)?;
+    let payment = cec_api::decode(&payment_b64, node.descriptor.limits().max_transaction_bytes)?;
+    let candidate = cec_nam::operation::Candidate::decode(&payment).map_err(|_| Code::Malformed)?;
+    if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer)
+        || candidate.body.nullifiers.is_empty()
+    {
+        return Err(Code::Malformed);
+    }
+    let tx = node.validate(payment.clone()).await?;
+    let cert = collector::phase(
+        node.clone(),
+        Arc::new(payment.clone()),
+        None,
+        Phase::Reserve,
+        0,
+        Arc::new(publish_reference::Preferences::default()),
+    )
+    .await?;
+    let rc = cert.encode().map_err(error::core)?;
+    let group = FeeGroup {
+        target: payment,
+        reserve: rc.clone(),
+        publish: None,
+        additions: vec![],
+    };
+    let raw = group.encode().map_err(error::core)?;
+    let local = node.clone();
+    node.collector_blocking(move || local.writer.learn_fee_group(&raw).map_err(error::store))
+        .await?;
+    Ok(
+        json!({"tx_id_hex":hex::encode(tx),"status":"RESERVED_NOT_PUBLISHED","reserve_b64":cec_api::encode(&rc)}),
+    )
+}
+pub(crate) async fn contribute(
+    node: Arc<Node>,
+    target_b64: String,
+    reserve_b64: String,
+    payment_b64: String,
+    slot: u8,
+    submit: bool,
+) -> Result<Value> {
+    enabled(&node)?;
+    let _permit = node
+        .recovery_collectors
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::Busy)?;
+    let target = cec_api::decode(&target_b64, node.descriptor.limits().max_transaction_bytes)?;
+    let reserve = cec_api::decode(&reserve_b64, cec_core::conditional::MAX_CERTIFICATE_BYTES)?;
+    let payment = cec_api::decode(&payment_b64, node.descriptor.limits().max_transaction_bytes)?;
+    let candidate = cec_nam::operation::Candidate::decode(&payment).map_err(|_| Code::Malformed)?;
+    let (target_id, exclusion) = match candidate.body.kind {
+        cec_nam::operation::Kind::FeeContribution { target, exclusion } => (target, exclusion),
+        _ => return Err(Code::Malformed),
+    };
+    let id = candidate.identity().map_err(|_| Code::Malformed)?;
+    let binding = ConditionalBinding {
+        context: candidate.body.context.identity(),
+        target: target_id,
+        contribution: id,
+        exclusion,
+        slot,
+    };
+    // A complete retained certificate is authoritative retry data. Recollecting
+    // would unnecessarily ask a previously unasked validator to sign again.
+    if let Some(raw) = node
+        .writer
+        .artifact("fee_contribution", &id)
+        .map_err(error::store)?
+    {
+        let old = FeeGroup::decode(&raw).map_err(error::core)?;
+        let addition = old
+            .additions
+            .iter()
+            .find(|a| a.binding.contribution == id)
+            .ok_or(Code::SafetyHalt)?;
+        if old.target != target
+            || old.reserve != reserve
+            || addition.payment != payment
+            || addition.binding != binding
+        {
+            return Err(Code::InvalidCertificate);
+        }
+        let certificate = addition.certificate.clone();
+        let snapshot = node.writer.snapshot().map_err(error::store)?;
+        let terminal = snapshot.applied().contains_key(&target_id);
+        let collected = snapshot.applied().contains_key(&id);
+        if submit && !terminal {
+            retain_submit(node.clone(), old, true).await?;
+        }
+        return Ok(
+            json!({"tx_id_hex":hex::encode(id),"target_id_hex":hex::encode(target_id),
+            "status":if collected {"CHECKPOINTED"} else if terminal {"RETIRED_UNCOLLECTED"} else if submit {"ACCEPTED"} else {"CERTIFIED_NOT_SUBMITTED"},
+            "binding_b64":cec_api::encode(&binding.encode().map_err(error::core)?),"certificate_b64":cec_api::encode(&certificate),"group_b64":cec_api::encode(&raw)}),
+        );
+    }
+    let certificate = conditional(
+        node.clone(),
+        target.clone(),
+        payment.clone(),
+        reserve.clone(),
+        binding,
+    )
+    .await?
+    .encode()
+    .map_err(error::core)?;
+    let group = FeeGroup {
+        target,
+        reserve,
+        publish: None,
+        additions: vec![ConditionalEntry {
+            payment,
+            binding,
+            certificate: certificate.clone(),
+        }],
+    };
+    let raw = retain_submit(node, group, submit).await?;
+    Ok(
+        json!({"tx_id_hex":hex::encode(id),"target_id_hex":hex::encode(target_id),"status":if submit {"ACCEPTED"} else {"CERTIFIED_NOT_SUBMITTED"},"binding_b64":cec_api::encode(&binding.encode().map_err(error::core)?),"certificate_b64":cec_api::encode(&certificate),"group_b64":cec_api::encode(&raw)}),
+    )
+}
+pub(crate) async fn submit(node: Arc<Node>, group_b64: String) -> Result<Value> {
+    enabled(&node)?;
+    let _permit = node
+        .recovery_collectors
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Code::Busy)?;
+    let raw = cec_api::decode(&group_b64, node.descriptor.limits().max_frame_bytes)?;
+    let group = FeeGroup::decode(&raw).map_err(error::core)?;
+    let id = cec_nam::operation::Candidate::decode(&group.target)
+        .map_err(|_| Code::Malformed)?
+        .identity()
+        .map_err(|_| Code::Malformed)?;
+    let exact = retain_submit(node, group, true).await?;
+    Ok(json!({"tx_id_hex":hex::encode(id),"status":"ACCEPTED","group_b64":cec_api::encode(&exact)}))
+}
+
+/// Public immutable evidence remains readable during a financial handover pause.
+pub(crate) fn query(node: &Node, kind: &str, id: Id) -> Result<Value> {
+    node.require_network_admission()?;
+    if !node.descriptor.nam_s10_local() {
+        return Err(Code::FastPathDisabled);
+    }
+    let raw = node
+        .writer
+        .artifact(kind, &id)
+        .map_err(error::store)?
+        .ok_or(Code::NotFound)?;
+    let group = FeeGroup::decode(&raw).map_err(error::core)?;
+    let target = cec_nam::operation::Candidate::decode(&group.target)
+        .map_err(|_| Code::Malformed)?
+        .identity()
+        .map_err(|_| Code::Malformed)?;
+    Ok(
+        json!({"tx_id_hex":hex::encode(id),"target_id_hex":hex::encode(target),"group_b64":cec_api::encode(&raw)}),
+    )
+}

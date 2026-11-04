@@ -767,11 +767,12 @@ pub(crate) fn audit_commission_inventory(
         || m.binding.as_ref().is_none_or(|b| {
             b.genesis != genesis.genesis_hash() || b.config != genesis.context().config
         })
-        || d.nam_genesis()
-            .partition()
-            .liquid_allocations()
-            .iter()
-            .any(|a| a.owner == owner)
+        || (!matches!(domain, Domain::MixedCore)
+            && d.nam_genesis()
+                .partition()
+                .liquid_allocations()
+                .iter()
+                .any(|a| a.owner == owner))
     {
         return Err(WalletError::Network);
     }
@@ -862,15 +863,23 @@ pub(crate) fn audit_commission_inventory(
         let s = Statement::decode(statement).map_err(|_| WalletError::Artifact)?;
         let pool = common(&s, &state, d, domain)?;
         if c.body.root != s.native_root
-            || c.body.fee != 0
-            || c.body.outputs != s.payout_commitment.into_iter().collect::<Vec<_>>()
-            || c.body.nullifiers != s.nullifiers
             || (s.action.owner_association() && !public_sources.insert(s.entitlement))
             || public
                 .insert(row.tx, (s.clone(), (row.height, row.index)))
                 .is_some()
         {
             return Err(WalletError::History);
+        }
+        let funding = c
+            .body
+            .claim_funding_nullifiers(&s)
+            .map_err(|_| WalletError::History)?;
+        for nf in funding {
+            if view.spend(&nf.bytes())? != Some(row.tx)
+                || ordinary_spends.insert(nf.bytes(), row.tx).is_some()
+            {
+                return Err(WalletError::History);
+            }
         }
         included(&s, &state, pool, row.height, row.index)?;
         if matches!(s.action, Action::Redeem | Action::Merge) {
@@ -1062,6 +1071,9 @@ pub(crate) fn audit_commission_inventory(
                         .map_err(|_| WalletError::Artifact)?,
                 )
                 .map_err(|_| WalletError::Crypto)?;
+            let decoded = cec_nam::operation::Candidate::decode(checked.bytes())
+                .map_err(|_| WalletError::Artifact)?;
+            plan.check_candidate(&decoded)?;
             if checked.identity() != c.id || checked.dpos_claim().is_none_or(|v| v.statement() != s)
             {
                 return Err(WalletError::History);
@@ -1088,6 +1100,15 @@ pub(crate) fn audit_commission_inventory(
                 actual,
                 candidate.as_ref().map(|c| c.id),
             ));
+        }
+        for nf in &plan.funding {
+            match view.spend(nf)? {
+                Some(tx) if candidate.as_ref().is_some_and(|c| c.id == tx) && actual.is_some() => {
+                    ()
+                }
+                None if actual.is_none() => (),
+                _ => return Err(WalletError::History),
+            }
         }
         let Some(at) = actual else {
             if status.confirmed.is_some() {
@@ -1122,6 +1143,26 @@ pub(crate) fn audit_commission_inventory(
                 .is_some()
         {
             return Err(WalletError::History);
+        }
+        if status.confirmed.is_some()
+            && let Some(opening) = plan.fee_change_opening()?
+        {
+            let (note, association) = crate::dpos_owner::confirmed_liquid_note(
+                view,
+                secret,
+                m.network,
+                genesis.genesis_hash(),
+                &opening,
+                u16::from(witness.payout_opening().is_some()),
+                checked_candidate.as_ref().ok_or(WalletError::Artifact)?,
+                at,
+            )?;
+            if owned_notes
+                .insert(note.nullifier, (note, association))
+                .is_some()
+            {
+                return Err(WalletError::History);
+            }
         }
         match s.action {
             Action::Adopt if s.commission_selection.is_some() => {
@@ -1344,7 +1385,7 @@ pub(crate) fn audit_commission_inventory(
     {
         return Err(WalletError::History);
     }
-    if matches!(domain, Domain::MixedCore) {
+    {
         audit_ordinary_inventory(
             store,
             view,
@@ -1531,6 +1572,50 @@ fn audit_ordinary_inventory(
     let mut operations = BTreeMap::new();
     let mut expected_locks = BTreeSet::new();
     let mut pending_count = 0u64;
+    let mut claim_funding = BTreeMap::new();
+    let mut all_claim_funding = Vec::new();
+    for plan in store.dpos_plans()? {
+        let status = store.dpos_status(&plan.id)?;
+        all_claim_funding.extend(plan.funding.iter().copied());
+        if status.confirmed.is_none() {
+            expected_locks.extend(plan.funding.iter().copied());
+        }
+        if let Some(tx) = status.tx {
+            claim_funding.insert(tx, plan.funding.clone());
+        }
+    }
+    // Genuine own liquid genesis notes are independently authenticated funding,
+    // never claim-unit projections or caller-supplied balances.
+    for index in 0..genesis.tree_size() {
+        let opening = d
+            .nam_genesis()
+            .opening(usize::try_from(index).map_err(|_| WalletError::Limit)?)
+            .map_err(|_| WalletError::History)?;
+        if opening.owner != owner {
+            continue;
+        }
+        let nf = opening
+            .nullifier(secret.field())
+            .map_err(|_| WalletError::Note)?
+            .bytes();
+        let Some(note) = store.nam_note(&nf)? else {
+            continue;
+        };
+        let association = store.pndr_association(&nf)?.ok_or(WalletError::Note)?;
+        if note.origin != genesis.genesis_hash()
+            || note.position != index
+            || note.opening()? != opening
+            || association.tid != genesis.genesis_hash()
+            || association.position != index
+            || association.accepted_height != 0
+            || association.accepted_state != genesis.state_hash()
+        {
+            return Err(WalletError::History);
+        }
+        if owned.insert(nf, (note, association)).is_some() {
+            return Err(WalletError::History);
+        }
+    }
     let mut after = None;
     loop {
         let page = store.engine.prefix(
@@ -1678,11 +1763,13 @@ fn audit_ordinary_inventory(
         }
         if let Some(tx) = view.spend(nf)? {
             if public_spends.get(nf) != Some(&tx)
-                || operations
+                || !operations
                     .get(&tx)
-                    .is_none_or(|inputs| !inputs.contains(nf))
-                || view.applied(&tx)?.ok_or(WalletError::History)?
-                    <= view.applied(&note.origin)?.ok_or(WalletError::History)?
+                    .or_else(|| claim_funding.get(&tx))
+                    .is_some_and(|inputs| inputs.contains(nf))
+                || (note.origin != genesis.genesis_hash()
+                    && view.applied(&tx)?.ok_or(WalletError::History)?
+                        <= view.applied(&note.origin)?.ok_or(WalletError::History)?)
             {
                 return Err(WalletError::History);
             }
@@ -1698,10 +1785,13 @@ fn audit_ordinary_inventory(
         );
     }
     // Private inputs cannot introduce an independently funded or orphaned note.
-    for inputs in operations.values() {
+    for inputs in operations.values().chain(claim_funding.values()) {
         if inputs.iter().any(|nf| !owned.contains_key(nf)) {
             return Err(WalletError::History);
         }
+    }
+    if all_claim_funding.iter().any(|nf| !owned.contains_key(nf)) {
+        return Err(WalletError::History);
     }
     for prefix in [b"p/nam-note".as_slice(), b"p/nam-commitment/"] {
         exact_rows(store, prefix, &expected_rows)?;

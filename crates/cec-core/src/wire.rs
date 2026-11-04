@@ -59,6 +59,7 @@ pub enum Phase {
     Reserve = 1,
     Publish = 2,
     Recover = 3,
+    ConditionalPublish = 4,
 }
 
 impl TryFrom<u8> for Phase {
@@ -68,6 +69,7 @@ impl TryFrom<u8> for Phase {
             1 => Ok(Self::Reserve),
             2 => Ok(Self::Publish),
             3 => Ok(Self::Recover),
+            4 => Ok(Self::ConditionalPublish),
             _ => Err(Error::Malformed),
         }
     }
@@ -204,7 +206,7 @@ impl<'a> Frame<'a> {
             return Err(Error::Malformed);
         }
         let message_type = r.u8()?;
-        if !(1..=14).contains(&message_type) {
+        if !(1..=16).contains(&message_type) {
             return Err(Error::Malformed);
         }
         if r.fixed::<32>()? != context.network || r.fixed::<32>()? != context.config {

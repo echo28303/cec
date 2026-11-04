@@ -265,6 +265,21 @@ impl DposP11Local {
     }
 }
 
+/// Fresh fixed-four NAM shared-fee integration. This identity grants no public
+/// admission and preserves the existing native financial/handover bounds.
+pub struct NamS10Local;
+impl NamS10Local {
+    pub const MEMBERS: usize = DposP5Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP5Local::MAX_NATIVE_HEIGHT;
+
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-NAM-S10-LOCAL-SHARED-FEES-v1\0");
+        hash.update(DposP5Local::identity());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;

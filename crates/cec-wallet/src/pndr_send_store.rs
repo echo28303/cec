@@ -63,6 +63,8 @@ pub(crate) struct SendRequestData {
     pub local_command: [u8; 16],
     pub legs: Vec<SendLegData>,
     pub supply: Option<crate::pndr_api::SupplyApproval>,
+    pub contribution: Option<crate::pndr_api::ContributionApproval>,
+    pub reserve_only: bool,
     #[serde(with = "native_bytes")]
     pub sender_policy: Vec<u8>,
     #[serde(with = "native_bytes")]
@@ -89,7 +91,9 @@ impl SendRequestData {
             .iter()
             .map(|l| l.recipient.until)
             .min()
-            .or_else(|| self.supply.as_ref().map(|_| self.sender_until))
+            .or_else(|| {
+                (self.supply.is_some() || self.contribution.is_some()).then_some(self.sender_until)
+            })
             .ok_or(WalletError::Artifact)
     }
     /// Generic reservation fields bind the ordered intent; they are never a
@@ -107,29 +111,52 @@ impl SendRequestData {
             h.update(payment);
             h.update(serde_json::to_vec(supply).map_err(|_| WalletError::Artifact)?);
             Ok(h.finalize().into())
+        } else if let Some(contribution) = &self.contribution {
+            let mut h = Sha256::new();
+            h.update(b"CEC-NAM-CONTRIBUTION-INTENT-v1");
+            h.update(payment);
+            h.update(serde_json::to_vec(contribution).map_err(|_| WalletError::Artifact)?);
+            Ok(h.finalize().into())
+        } else if self.reserve_only {
+            let mut h = Sha256::new();
+            h.update(b"CEC-NAM-RESERVED-PAYMENT-INTENT-v1");
+            h.update(payment);
+            Ok(h.finalize().into())
         } else {
             Ok(payment)
         }
     }
     pub(crate) fn allows_no_inputs(&self) -> bool {
-        matches!(
-            self.kind(),
-            Ok(cec_nam::operation::Kind::Register { .. }
-                | cec_nam::operation::Kind::Mint { .. }
-                | cec_nam::operation::Kind::Rotate { .. })
-        )
+        self.fee == 0
+            && matches!(
+                self.kind(),
+                Ok(cec_nam::operation::Kind::Register { .. }
+                    | cec_nam::operation::Kind::Mint { .. }
+                    | cec_nam::operation::Kind::Rotate { .. })
+            )
+    }
+    pub(crate) fn needs_proof(&self) -> Result<bool> {
+        Ok(self.fee > 0
+            || !matches!(
+                self.kind()?,
+                cec_nam::operation::Kind::Register { .. } | cec_nam::operation::Kind::Rotate { .. }
+            ))
     }
     pub(crate) fn kind(&self) -> Result<cec_nam::operation::Kind> {
         match &self.supply {
             Some(supply) => supply.request.kind(supply.nonce),
-            None => Ok(cec_nam::operation::Kind::Transfer),
+            None => match &self.contribution {
+                Some(c) => c.request.kind(),
+                None => Ok(cec_nam::operation::Kind::Transfer),
+            },
         }
     }
     pub(crate) fn matches_intent(&self, intent: &IntentData) -> Result<bool> {
-        Ok(
-            intent.amount == (self.legs.len() as u64).max(u64::from(self.supply.is_some()))
-                && intent.receiver.as_slice() == self.intent_commitment()?.as_slice(),
-        )
+        Ok(intent.amount
+            == (self.legs.len() as u64).max(u64::from(
+                self.supply.is_some() || self.contribution.is_some(),
+            ))
+            && intent.receiver.as_slice() == self.intent_commitment()?.as_slice())
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -180,6 +207,93 @@ const OUTBOX: &[u8] = b"p/nam-send-outbox/";
 const FRAMES: &[u8] = b"p/nam-send-frames/";
 
 impl WalletStore {
+    pub(crate) fn pndr_fee_release_evidence(
+        &mut self,
+        command: &Id,
+    ) -> Result<Option<crate::pndr_api::FeeReleaseEvidence>> {
+        let evidence: Option<crate::pndr_api::FeeReleaseEvidence> =
+            self.optional(&key(b"p/nam-send-evidence/", command))?;
+        if let Some(e) = &evidence {
+            self.pndr_check_fee_release_evidence(command, e)?;
+        }
+        Ok(evidence)
+    }
+    fn pndr_check_fee_release_evidence(
+        &mut self,
+        command: &Id,
+        e: &crate::pndr_api::FeeReleaseEvidence,
+    ) -> Result<()> {
+        let outbox = self.pndr_outbox(command)?.ok_or(WalletError::Artifact)?;
+        if !e.valid() || e.transaction_id_hex != hex::encode(outbox.tx) {
+            return Err(WalletError::Artifact);
+        }
+        let request = self
+            .pndr_send_request(command)?
+            .ok_or(WalletError::Artifact)?;
+        if let Some(approval) = &request.contribution {
+            let raw = cec_api::decode(
+                e.group_b64.as_deref().ok_or(WalletError::Artifact)?,
+                cec_core::conditional::MAX_GROUP_BYTES,
+            )
+            .map_err(|_| WalletError::Artifact)?;
+            let group =
+                cec_core::conditional::FeeGroup::decode(&raw).map_err(|_| WalletError::Artifact)?;
+            let target = cec_api::decode(
+                &approval.request.target_b64,
+                cec_nam::operation::MAX_CANDIDATE,
+            )
+            .map_err(|_| WalletError::Artifact)?;
+            let entry = group
+                .additions
+                .iter()
+                .find(|a| a.binding.contribution == outbox.tx)
+                .ok_or(WalletError::Artifact)?;
+            let candidate = cec_nam::operation::Candidate::decode(&outbox.bytes)
+                .map_err(|_| WalletError::Artifact)?;
+            let cec_nam::operation::Kind::FeeContribution {
+                target: target_id,
+                exclusion,
+            } = candidate.body.kind
+            else {
+                return Err(WalletError::Artifact);
+            };
+            if group.target != target
+                || group.reserve != approval.request.reserve()?
+                || entry.payment != outbox.bytes
+                || entry.binding.context != candidate.body.context.identity()
+                || entry.binding.target != target_id
+                || entry.binding.exclusion != exclusion
+                || entry.binding.slot != approval.request.slot
+            {
+                return Err(WalletError::Artifact);
+            }
+        } else if request.reserve_only {
+            if e.reserve_b64.is_none() || e.group_b64.is_some() {
+                return Err(WalletError::Artifact);
+            }
+        } else {
+            return Err(WalletError::Artifact);
+        }
+        Ok(())
+    }
+    pub(crate) fn pndr_retain_fee_release_evidence(
+        &mut self,
+        command: Id,
+        evidence: &crate::pndr_api::FeeReleaseEvidence,
+    ) -> Result<()> {
+        self.check_native_writable()?;
+        self.pndr_check_fee_release_evidence(&command, evidence)?;
+        if let Some(old) = self.pndr_fee_release_evidence(&command)? {
+            return if old == *evidence {
+                Ok(())
+            } else {
+                Err(WalletError::History)
+            };
+        }
+        let mut batch = self.batch();
+        batch.retained(key(b"p/nam-send-evidence/", &command), evidence)?;
+        self.commit(batch)
+    }
     /// Enumerate the recovered journal itself. A restorer is not supplied the
     /// lost device's command identifiers as an out-of-band recovery input.
     pub(crate) fn pndr_send_commands(&mut self, limit: usize) -> Result<Vec<Id>> {
@@ -220,11 +334,17 @@ impl WalletStore {
         receipt_limit: u64,
     ) -> Result<IntentData> {
         if request.supply.as_ref().is_some_and(|s| !s.valid())
+            || request.contribution.as_ref().is_some_and(|s| !s.valid())
+            || (request.supply.is_some() && request.contribution.is_some())
+            || (request.reserve_only
+                && (request.supply.is_some() || request.contribution.is_some()))
             || intent.original.is_some()
             || request.command != intent.id
             || request.local_command == [0; 16]
             || !request.matches_intent(&intent)?
-            || (request.legs.is_empty() && request.supply.is_none())
+            || (request.legs.is_empty()
+                && request.supply.is_none()
+                && request.contribution.is_none())
             || intent.receiver.len() != 32
             || request.changes.len() + request.legs.len() > cec_nam::note::OUTPUTS
             || request.changes.iter().any(|(_, amount)| *amount == 0)
@@ -570,7 +690,10 @@ impl WalletStore {
                         return Err(WalletError::Artifact);
                     }
                     let state = self.state_data(&row.tx)?.ok_or(WalletError::Artifact)?;
-                    if state.state != CurrentState::Checkpointed {
+                    if !matches!(
+                        state.state,
+                        CurrentState::Checkpointed | CurrentState::ConditionalRetired
+                    ) {
                         for nf in &intent.inputs {
                             if self
                                 .lock_data(nf)?
@@ -580,8 +703,27 @@ impl WalletStore {
                             }
                         }
                     }
+                    if state.state == CurrentState::ConditionalRetired {
+                        let terminal = self
+                            .conditional_retirement(request.command)?
+                            .ok_or(WalletError::History)?;
+                        let approval = request.contribution.as_ref().ok_or(WalletError::History)?;
+                        if approval
+                            .request
+                            .target()?
+                            .identity()
+                            .map_err(|_| WalletError::History)?
+                            != terminal.target
+                        {
+                            return Err(WalletError::History);
+                        }
+                    }
                     self.pndr_frames(&request.command)?;
+                    self.pndr_fee_release_evidence(&request.command)?;
                 } else {
+                    if self.prepared_conditional_retired_binding(request.command)? {
+                        continue;
+                    }
                     for nf in &intent.inputs {
                         if self
                             .lock_data(nf)?
