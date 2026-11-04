@@ -3639,6 +3639,7 @@ impl CurrentHistorySourceV2 {
             || !matches!(
                 self.profile.as_str(),
                 "nam-local-v1"
+                    | "nam-s10-local-v1"
                     | "dpos-i5-local-v1"
                     | "dpos-p6-local-v1"
                     | "dpos-p7-local-v1"
@@ -3661,6 +3662,7 @@ impl CurrentHistorySourceV2 {
         let permit = cec_core::cj::parse(&authorization, MAX_HISTORY_SOURCE_BYTES)
             .map_err(|_| WalletError::Artifact)?;
         let nam = self.profile == "nam-local-v1";
+        let s10 = self.profile == "nam-s10-local-v1";
         let p6 = self.profile == "dpos-p6-local-v1";
         let p7 = self.profile == "dpos-p7-local-v1";
         let p9 = self.profile == "dpos-p9-local-v1";
@@ -3668,6 +3670,8 @@ impl CurrentHistorySourceV2 {
         let p11 = self.profile == "dpos-p11-local-v1";
         let expected_schema = if nam {
             "cec-nam-local-network-authorization-v1"
+        } else if s10 {
+            "cec-nam-s10-local-network-authorization-v1"
         } else if p11 {
             "cec-dpos-s05-p11-local-network-authorization-v1"
         } else if p10 {
@@ -3684,7 +3688,7 @@ impl CurrentHistorySourceV2 {
         if permit["schema_version"] != expected_schema
             || permit["nodes"].as_array().is_none_or(|nodes| {
                 nodes.len()
-                    != if nam || p6 || p7 || p9 || p10 || p11 {
+                    != if nam || s10 || p6 || p7 || p9 || p10 || p11 {
                         4
                     } else {
                         1
@@ -3693,7 +3697,10 @@ impl CurrentHistorySourceV2 {
         {
             return Err(WalletError::Network);
         }
-        if p11 {
+        if s10 {
+            cec_core::pndr_nam_s10_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+        } else if p11 {
             cec_core::pndr_p11_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
         } else if p10 {

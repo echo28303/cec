@@ -1010,6 +1010,136 @@ impl SoftwareRecoveryKitV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    #[ignore = "offline retained S10 history and original saved-kit factor readback"]
+    fn retained_s10_saved_kit_authenticates_current_history_and_frozen_factors() {
+        use crate::pndr_owner_restore::CurrentHistorySourceV2;
+        let root = PathBuf::from(
+            std::env::var("CEC_S10_KIT_READBACK_ROOT").expect("explicit retained root"),
+        );
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT)
+        );
+        let owner = root.join("w/p");
+        let original: [u8; 160] = read(&owner.join("original"), 160)
+            .unwrap()
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let history = read(&owner.join("history-trust"), 262144).unwrap();
+        CurrentHistorySourceV2::decode(&history, &original)
+            .unwrap_or_else(|error| panic!("S10_HISTORY_READBACK class={error:?}"));
+        let baseline: serde_json::Value = serde_json::from_slice(&history).unwrap();
+        for change in 0..4 {
+            let mut altered = baseline.clone();
+            if change == 0 {
+                altered["profile"] = "dpos-i5-local-v1".into();
+            } else {
+                let mut permit = cec_core::cj::parse(
+                    &cec_api::decode(altered["local_authorization_b64"].as_str().unwrap(), 262144)
+                        .unwrap(),
+                    262144,
+                )
+                .unwrap();
+                match change {
+                    1 => {
+                        permit["nodes"].as_array_mut().unwrap().pop();
+                    }
+                    2 => {
+                        permit["pndr_binding"]["owners"][0]["owner_root"] = format!(
+                            "{}/w/p",
+                            root.parent().unwrap().join("preflight-02").display()
+                        )
+                        .into()
+                    }
+                    3 => permit["network_id_hex"] = hex::encode([0; 32]).into(),
+                    _ => unreachable!(),
+                }
+                altered["local_authorization_b64"] =
+                    cec_api::encode(&cec_core::cj::encode(&permit).unwrap()).into();
+            }
+            assert!(
+                CurrentHistorySourceV2::decode(&serde_json::to_vec(&altered).unwrap(), &original)
+                    .is_err()
+            );
+        }
+        let preserved = [
+            "original",
+            "setup-command",
+            "protection-context",
+            "protection-ready",
+            "saved-kit-exported",
+            "original-kit",
+            "owner-authorities",
+            "recovery-backend",
+            "keyring/current-head",
+        ];
+        let fingerprints = || {
+            preserved.map(|name| {
+                <[u8; 32]>::from(Sha256::digest(
+                    read(&owner.join(name), MAX_KIT).unwrap().as_slice(),
+                ))
+            })
+        };
+        let before = fingerprints();
+        let mut nonce = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+        let diagnostic = owner.join(format!("saved-kit-readback-{}", hex::encode(nonce)));
+        new_directory(&diagnostic).unwrap();
+        let runtime: serde_json::Value =
+            serde_json::from_slice(&read(&root.join("runtime.json"), MAX_KIT).unwrap()).unwrap();
+        let archive = &runtime["roles"]["archive"];
+        let pin = ArchiveWorkerPin {
+            path: PathBuf::from(archive["path"].as_str().unwrap()),
+            sha256: hex::decode(archive["sha256_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        };
+        let worker = PinnedArchiveWorker::pin(&pin.path, pin.sha256).unwrap();
+        // Original setup authority is independent of the kit being checked.
+        // Decrypt/import its existing contact material; generate no keys or signatures.
+        let plain = worker
+            .open_owner_record(
+                &Original(original),
+                &owner.join("recovery-backend"),
+                &read(&owner.join("owner-authorities"), 65536).unwrap(),
+                &diagnostic,
+            )
+            .unwrap();
+        let issuers =
+            crate::pndr_owner_setup::contact_issuers(&Original(original), &plain).unwrap();
+        let origin = u64::from_be_bytes(
+            read(&root.join("funding-origin"), 8)
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        );
+        let report = SoftwareRecoveryKitV1::self_check(&KitCheckRequest {
+            trust: KitTrust {
+                original,
+                receive_root: issuers[0].public_key().contact_exchange_bytes(),
+                change_root: issuers[1].public_key().contact_exchange_bytes(),
+                required_until: origin
+                    .checked_add(cec_core::pndr_publication::S28Local::FUNDED_SECONDS)
+                    .unwrap()
+                    - 1,
+                transport: TransportMode::Off,
+            },
+            factor: RecoveryFactor::SoftwareRecoveryKitV1,
+            kit: owner.join("original-kit"),
+            worker: pin,
+            workspace: diagnostic.join("self-check"),
+        })
+        .unwrap_or_else(|error| panic!("S10_SAVED_KIT_SELF_CHECK class={error:?}"));
+        assert!(report.read_back_authenticated);
+        assert_eq!(report.original_files, 8);
+        assert_eq!(fingerprints(), before);
+        assert!(!owner.join("saved-kit-checked").exists());
+    }
     #[test]
     fn i5_catalog_capability_requires_its_signed_v4_profile() {
         use cec_core::pndr_publication::Capacity;
