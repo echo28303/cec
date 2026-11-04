@@ -423,6 +423,8 @@ class Capture:
                     need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
                     parent.settimeout(deadline-time.monotonic())
                     parent.sendall(b'G')
+                else:
+                    need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
             code = process.wait(timeout=timeout if deadline is None else max(.001, deadline-time.monotonic()))
         except BaseException as error:
             if parent is not None:
@@ -596,9 +598,11 @@ def phase(capture, roles, name, height=1, current_discovery_selection=None, nati
     folder = capture.call(name, argv, env,
                           7200 if ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS) else 2400, native_ready=native_ready,
                           native_ready_deadline_ns=native_ready_deadline_ns,
-                          completed_without_ready=ROOT == RECOVERY_ROOT and name in (
+                          completed_without_ready=(ROOT == RECOVERY_ROOT and name in (
                               'recovery-continue-i', 'recovery-continue-m', 'recovery-continue-o',
-                              'recovery-capture-cut-o'))
+                              'recovery-capture-cut-o')) or (ROOT in FEE_ROOTS and name in (
+                              'fee-continue-t','fee-continue-u','fee-continue-c','fee-continue-l',
+                              'fee-continue-r','fee-continue-g','fee-continue-i')))
     stdout = (folder / 'stdout').read_bytes()
     need(b'1 passed; 0 failed; 0 ignored' in stdout and b'NAM_S07_PHASE_PASS' in stdout,
          'NONZERO_CURRENT_PHASE_REQUIRED')

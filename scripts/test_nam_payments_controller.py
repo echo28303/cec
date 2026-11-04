@@ -45,6 +45,38 @@ class ControllerChecks(unittest.TestCase):
             self.assertEqual(controller.read(root/'captures/failed/wait.json')['actual_exit'], 2)
             capture.stop()
 
+    def test_fee_continue_can_finish_without_handoff_only_with_current_phase_pass(self):
+        for name,output,exit_code,error in (
+            ('fee-continue-c','1 passed; 0 failed; 0 ignored\nNAM_S07_PHASE_PASS',0,None),
+            ('fee-submit-c','1 passed; 0 failed; 0 ignored\nNAM_S07_PHASE_PASS',0,'NATIVE_READY'),
+            ('fee-continue-t','1 passed; 0 failed; 0 ignored\nNAM_S07_PHASE_PASS',2,'NATIVE_READY'),
+            ('fee-continue-l','1 passed; 0 failed; 0 ignored',0,'NONZERO_CURRENT_PHASE_REQUIRED'),
+        ):
+            with self.subTest(name=name,exit_code=exit_code),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);worker=root/'worker'
+                worker.write_text('#!'+sys.executable+'\nprint('+repr(output)+')\nraise SystemExit('+str(exit_code)+')\n')
+                worker.chmod(0o700)
+                capture=controller.Capture(root/'captures')
+                with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOTS',(root,)):
+                    run=lambda:controller.phase(capture,{'wallet_test':{'path':str(worker)}},name,
+                        native_ready=lambda _:self.fail('retained local evidence must not start native'))
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError,error):run()
+                    else:
+                        folder=run()
+                        self.assertTrue(controller.read(folder/'wait.json')['completed_without_native_ready'])
+                capture.stop()
+
+    def test_expired_fee_continue_parent_refuses_before_child_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);capture=controller.Capture(root/'captures')
+            capture.deadline_ns=time.monotonic_ns()-1
+            with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOTS',(root,)):
+                with self.assertRaisesRegex(RuntimeError,'INHERITED_NAM_PHASE_PARENT_EXPIRED'):
+                    controller.phase(capture,{'wallet_test':{'path':'/must-not-execute'}},'fee-continue-c',
+                        native_ready=lambda _:self.fail('expired continuation started native'))
+            self.assertEqual(capture.children,[])
+
     def test_ready_handoff_still_requires_actual_go(self):
         script = ('import os,socket; assert "CEC_NAM_NATIVE_READY_LAUNCHER" not in os.environ; '
                   's=socket.socket(fileno=int(os.environ["CEC_NAM_NATIVE_READY_FD"])); '
