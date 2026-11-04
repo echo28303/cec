@@ -1315,6 +1315,10 @@ impl PndrOwnerBackend {
         operation: &WorkflowOperation,
     ) -> Result<ResponseStatus> {
         if operation.contribution().is_some() {
+            // Confirmation can just have committed a private workflow head.
+            // Rebind the existing authenticated view before reconciliation
+            // checks that exact selection, on admission and continuation alike.
+            self.wallet.refresh_view(&mut self.view)?;
             self.wallet
                 .pndr_reconcile_contribution(&mut self.view, operation.native_command)?;
             if self
