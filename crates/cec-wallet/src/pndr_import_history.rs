@@ -951,8 +951,8 @@ fn stage_public_effect_rows(
         // CompletedReplay already authenticated the operation's authority at
         // its historical position. Bind the exact supported kind/context/ID
         // here without checking an old issuer against the final registry.
-        let identity = descriptor
-            .payment_id(&row.payment)
+        let identity = row
+            .checked_identity(&descriptor)
             .map_err(|_| WalletError::Crypto)?;
         let payment =
             cec_nam::operation::Candidate::decode(&row.payment).map_err(|_| WalletError::Crypto)?;

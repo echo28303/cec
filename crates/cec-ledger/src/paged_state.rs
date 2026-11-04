@@ -2001,9 +2001,6 @@ impl PagedLedger {
             .lookup(PAYMENTS, &key_u64(index))?
             .ok_or(LedgerError::PublicStateCorrupt)?;
         let row = payment_row::decode(&raw, &self.descriptor)?;
-        if self.descriptor.payment_id(&row.payment)? != row.tx {
-            return corrupt();
-        }
         if row.height == 0
             || row.height > self.height()
             || row.first_position < self.head.summary.genesis_leaves

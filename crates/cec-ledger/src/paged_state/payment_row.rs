@@ -72,21 +72,34 @@ fn current_candidate(raw: &[u8]) -> Result<cec_nam::operation::Candidate> {
     Ok(candidate)
 }
 
+impl PublicPaymentRow {
+    /// Bind rooted historical DATA to its current network and exact identity.
+    /// A contribution row is readable after atomic group application; this
+    /// check supplies no standalone admission or application authority.
+    pub fn checked_identity(&self, descriptor: &NetworkDescriptor) -> Result<Id> {
+        let candidate = current_candidate(&self.payment)?;
+        let id = if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::FeeContribution { .. }
+        ) && descriptor.nam_s10_local()
+        {
+            if candidate.body.context != *descriptor.nam_context() {
+                return corrupt();
+            }
+            candidate.identity().map_err(LedgerError::Nam)?
+        } else {
+            descriptor.payment_id(&self.payment)?
+        };
+        if id != self.tx {
+            return corrupt();
+        }
+        Ok(id)
+    }
+}
+
 pub(super) fn decode(raw: &[u8], descriptor: &NetworkDescriptor) -> Result<PublicPaymentRow> {
     let row = decode_current(raw)?;
-    let candidate = current_candidate(&row.payment)?;
-    let id = if matches!(
-        candidate.body.kind,
-        cec_nam::operation::Kind::FeeContribution { .. }
-    ) && descriptor.nam_s10_local()
-    {
-        candidate.identity().map_err(LedgerError::Nam)?
-    } else {
-        descriptor.payment_id(&row.payment)?
-    };
-    if id != row.tx {
-        return corrupt();
-    }
+    row.checked_identity(descriptor)?;
     Ok(row)
 }
 
@@ -231,5 +244,139 @@ mod tests {
         };
         let payment = c.encode().unwrap();
         assert!(encode_parts(1, 0, 0, &c.identity().unwrap(), &payment).is_err());
+    }
+
+    #[test]
+    #[ignore = "explicit retained public S10 group; no new proofs or native services"]
+    fn retained_atomic_group_rows_keep_conditional_admission_separate() {
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from(std::env::var("CEC_S10_PAYMENT_ROW_ROOT").unwrap());
+        let group_path = PathBuf::from(std::env::var("CEC_S10_PAYMENT_ROW_GROUP").unwrap());
+        let read = |path: &std::path::Path| std::fs::read(path).unwrap();
+        let profile = root.join("native/profile");
+        let pins: serde_json::Value =
+            serde_json::from_slice(&read(&profile.join("initialization-trust.json"))).unwrap();
+        let id = |name: &str| -> Id {
+            hex::decode(pins[name].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let artifacts = Arc::new(cec_nam::proof::Artifacts::derive().unwrap());
+        artifacts
+            .check_material(
+                &read(&profile.join("nam-parameters.bin")),
+                &read(&profile.join("nam-verifier.bin")),
+            )
+            .unwrap();
+        let trust = crate::InitializationTrust {
+            genesis: cec_nam::genesis::Trust {
+                artifact: id("genesis_artifact"),
+                proof: id("proof"),
+                policy: id("policy"),
+            },
+            descriptor: id("descriptor"),
+        };
+        let crypto = cec_crypto::NativeCrypto::new();
+        let genesis = crate::Ledger::initialize_nam(
+            &crypto,
+            artifacts,
+            &read(&root.join("native/network-descriptor.json")),
+            &read(&root.join("native/nam-genesis.bin")),
+            &trust,
+        )
+        .unwrap();
+        let entry = read(&group_path);
+        let mut reader =
+            cec_core::wire::Reader::new(&entry, cec_core::conditional::MAX_GROUP_BYTES + 4)
+                .unwrap();
+        let group = cec_core::conditional::FeeGroup::decode(
+            reader
+                .bytes(cec_core::conditional::MAX_GROUP_BYTES)
+                .unwrap(),
+        )
+        .unwrap();
+        reader.finish().unwrap();
+        assert_eq!(group.additions.len(), 1);
+        let target = cec_nam::operation::Candidate::decode(&group.target).unwrap();
+        let contribution =
+            cec_nam::operation::Candidate::decode(&group.additions[0].payment).unwrap();
+        assert_eq!(target.body.outputs.len(), 6);
+        assert_eq!(contribution.body.outputs.len(), 0);
+        assert!(
+            genesis
+                .descriptor()
+                .payment_id(&group.additions[0].payment)
+                .is_err()
+        );
+        let mut powers = genesis
+            .staking()
+            .unwrap()
+            .current()
+            .into_iter()
+            .map(|p| crate::NativePower {
+                consensus: p.consensus,
+                power: p.power,
+            })
+            .collect::<Vec<_>>();
+        powers.sort_by_key(|p| p.consensus);
+        let native = crate::NativeBlockInput {
+            current: powers.clone(),
+            next: powers,
+            evidence_hash: [32; 32],
+            evidence: vec![],
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "cec-s10-rooted-payment-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let mut paged = PagedLedger::import_genesis(&directory, &genesis).unwrap();
+        // Only the engine input/height is synthetic. The common evaluator
+        // verifies the exact retained target, contribution and certificates.
+        let prepared = paged
+            .prepare_with_native_context(
+                &crypto,
+                crate::BlockContext {
+                    height: 1,
+                    time: Some(crate::ConsensusTime {
+                        seconds: 100,
+                        nanos: 0,
+                    }),
+                    engine_hash: Some([31; 32]),
+                },
+                &[entry],
+                &native,
+            )
+            .unwrap();
+        paged.activate(&prepared).unwrap();
+        let t = paged.payment(0).unwrap();
+        let mut c = paged.payment(1).unwrap();
+        assert_eq!(t.payment, group.target);
+        assert_eq!(c.payment, group.additions[0].payment);
+        assert_eq!(t.output_positions.len(), 6);
+        assert!(c.output_positions.is_empty());
+        assert_eq!(
+            t.checked_identity(genesis.descriptor()).unwrap(),
+            target.identity().unwrap()
+        );
+        assert_eq!(
+            c.checked_identity(genesis.descriptor()).unwrap(),
+            contribution.identity().unwrap()
+        );
+        c.tx[0] ^= 1;
+        assert!(c.checked_identity(genesis.descriptor()).is_err());
+        let mut foreign = contribution;
+        foreign.body.context.genesis[0] ^= 1;
+        c.payment = foreign.encode().unwrap();
+        c.tx = foreign.identity().unwrap();
+        assert!(c.checked_identity(genesis.descriptor()).is_err());
+        eprintln!(
+            "S10 rooted payment rows PASS_COMPONENT: actual retained T6/C0 group, fresh public genesis/pages, exact IDs/context, standalone C still refused; synthetic engine input, no native finality claim; pages={}",
+            directory.display()
+        );
     }
 }

@@ -2,6 +2,7 @@
 """Focused supervisor checks; no financial worker or native network is launched."""
 import importlib.util
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -557,6 +558,104 @@ class FeeContinuationChecks(unittest.TestCase):
             with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOTS',(root,)):
                 with self.assertRaisesRegex(RuntimeError,'FEE_COMPLETED_RESULT_RETAINED_NO_NATIVE_RESTART'):
                     journey.execute_fees(resume=True)
+
+    def settled_fee_fixture(self,root,primary=False):
+        import threading
+        native=root/'native';native.mkdir();(root/'history').mkdir()
+        (root/'.local/CEC-NAM/S10').mkdir(parents=True)
+        runtime=dict(journey='fees',native_directory=str(native),fee_policy=dict(policy_id_hex='policy'))
+        controller.save(root/'runtime.json',runtime)
+        controller.save(root/'forecast.json',dict(controller_seconds=86400,history_source_bytes=67108864))
+        controller.save(root/'limits.json',dict(max_native_height=4096))
+        manifest=dict(profile_id_hex='profile',validators=[dict(operator_id=f'v{i:03}') for i in range(4)])
+        controller.save(native/'manifest.json',manifest);controller.save(native/'engine-genesis.json',dict(chain_id='original-chain'))
+        groups=[(('t','c'),12)]+([(('u',),16),(('r',),20),(('g',),24),(('i',),28)] if primary else [])
+        stages=[stage for group,_ in groups for stage in group]
+        ids={stage:format(i+1,'x')*64 for i,stage in enumerate(stages+(['l'] if primary else []))}
+        for group,at in groups:
+            controller.save(root/('fee-cut-'+'-'.join(group)+'.json'),dict(
+                transactions={stage:ids[stage] for stage in group},checkpoints={stage:at for stage in group},through=at+1))
+        height=groups[-1][1]+1
+        for stage,tx in ids.items():
+            original=dict(stage=stage,command='original-'+stage)
+            controller.save(root/f'fee-operation-{stage}.json',original)
+            candidate=('public-candidate-'+stage).encode()
+            controller.save(root/f'fee-{stage}-continued-snapshot.json',dict(stage=stage,command=original['command'],
+                original_approval=original,native_command='b'*64,candidate_b64=base64.b64encode(candidate).decode(),
+                proof_sha256='a'*64,frames_sha256=[],outputs=[],observation=dict(transaction=tx,
+                    candidate_sha256=hashlib.sha256(candidate).hexdigest(),proof_dispatch_marker=True)))
+        controller.save(root/'pending-c-archive-pending-result.json',dict(status='PASS'))
+        if primary:
+            controller.save(root/'fee-l-reserved.json',dict(evidence=dict(transaction_id_hex=ids['l'])))
+            for phase_name in ('pending','terminal'):
+                controller.save(root/f'pending-l-archive-{phase_name}-result.json',dict(status='PASS',height=17))
+            for label in ('late-l','late-l-after-r'):
+                controller.save(root/f'fee-{label}-0.json',dict(ok=False,code='ALREADY_CHECKPOINTED'))
+        for at in range(1,height+2):
+            header=dict(height=str(at),chain_id='original-chain',validators_hash='same',next_validators_hash='same')
+            controller.save(root/'history'/f'block-{at}.json',dict(result=dict(block=dict(header=header))))
+            controller.save(root/'history'/f'commit-{at}.json',dict(result=dict(signed_header=dict(header=header))))
+        journey=object.__new__(controller.Journey);journey.runtime=runtime;journey.native_directory=native
+        journey.run=SimpleNamespace(manifest=manifest,manifest_hash=controller.sha(native/'manifest.json'),
+            native_preflight=lambda node:dict(height=height+1,engine_may_have_signed=False))
+        journey.lab=SimpleNamespace(checkpoints=SimpleNamespace(MAX_BLOCK=67108864,MAX_COMMIT=16777216))
+        journey.capture=SimpleNamespace(stop=lambda:[]);journey.stop_clock=threading.Event()
+        journey.clock_thread=None;journey.clock_error=None
+        return journey,height,stages
+
+    def test_complete_fee_cut_continues_receipts_without_nodes_or_financial_actions(self):
+        for primary in (False,True):
+            with self.subTest(primary=primary),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);journey,height,stages=self.settled_fee_fixture(root,primary);events=[]
+                journey.lifecycle=lambda *a,**k:self.fail('receipt-only lifecycle must not launch native')
+                journey.api=lambda *a,**k:self.fail('receipt-only must not query node API')
+                journey.fee_window=lambda:self.fail('receipt-only must not open a selection window')
+                journey.clock=lambda **k:events.append('clock');journey.start_providers=lambda:events.append('providers')
+                def phase(name,*args,**kwargs):
+                    self.assertTrue(name.startswith(('fee-observe-','fee-query-')) or name=='fee-archive-terminal-c')
+                    self.assertIsNone(kwargs.get('ready'));events.append(name)
+                journey.fee_phase=phase
+                def finish(at):
+                    self.assertEqual(at,height);events.append('one-final-replay')
+                    controller.save(root/'result.json',dict(status='PASS',roles_sha256={},controller_sha256='controller',
+                        replay_capture='captures/replay',replay_stdout_sha256='replay'))
+                journey.fee_finish=finish
+                with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOT',root if primary else root/'primary'), \
+                     patch.object(controller,'FEE_PREFLIGHT_ROOT',root/'preflight' if primary else root), \
+                     patch.object(controller,'FEE_ROOTS',(root,)),patch.object(controller,'MAIN',root), \
+                     patch.object(controller,'stopped_owned_handles',lambda run:None):
+                    journey.execute_fees(resume=True)
+                self.assertEqual(events[:5],['clock','providers','fee-observe-alice','fee-observe-bob','fee-observe-carol'])
+                self.assertEqual([event for event in events if event.startswith('fee-query-')],
+                    ['fee-query-'+stage for stage in stages]+(['fee-query-l'] if primary else []))
+                self.assertEqual(events[-2:],['fee-archive-terminal-c','one-final-replay'])
+                self.assertNotIn('fee-archive-terminal-l',events)
+                self.assertTrue(controller.read(root/'execution-outcome-0.json')['success'])
+
+    def test_invalid_complete_fee_cut_cannot_fall_back_to_native(self):
+        for changed in ('identity','prefix','capture'):
+            with self.subTest(changed=changed),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);journey,_,_=self.settled_fee_fixture(root)
+                if changed=='prefix':(root/'history/block-14.json').unlink()
+                else:
+                    path=root/('fee-cut-t-c.json' if changed=='identity' else 'fee-t-continued-snapshot.json')
+                    record=controller.read(path)
+                    if changed=='identity':record['transactions']['t']='f'*64
+                    else:record['candidate_b64']=base64.b64encode(b'changed').decode()
+                    path.write_bytes(controller.encoded(record))
+                journey.lifecycle=lambda *a,**k:self.fail('invalid completed evidence started native')
+                journey.start_providers=lambda:self.fail('invalid completed evidence started providers')
+                with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_PREFLIGHT_ROOT',root), \
+                     patch.object(controller,'FEE_ROOTS',(root,)),patch.object(controller,'stopped_owned_handles',lambda run:None):
+                    with self.assertRaises((RuntimeError,FileNotFoundError)):journey.execute_fees(resume=True)
+
+    def test_receipt_only_primary_requires_all_six_settlement_cuts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);journey,height,stages=self.settled_fee_fixture(root,True)
+            with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOT',root):
+                self.assertEqual(journey.fee_retained_complete_cut(),(height,tuple(stages)))
+                (root/'fee-cut-i.json').unlink()
+                self.assertIsNone(journey.fee_retained_complete_cut())
 
     def test_retained_reserve_skips_owner_after_node_queries_but_uncertified_c_still_runs(self):
         import threading
