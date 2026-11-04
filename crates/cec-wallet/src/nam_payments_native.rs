@@ -3027,7 +3027,10 @@ impl Run {
         )
     }
     fn supply_provision(&self) -> Check {
-        need(self.supply_journey(), "SUPPLY_FIXTURE_REQUIRED")?;
+        need(
+            self.supply_journey() || self.fee_journey(),
+            "SUPPLY_FIXTURE_REQUIRED",
+        )?;
         let keys = self.supply_keys()?;
         need(
             self.genesis.ledger().registry().admission_key()
