@@ -2544,11 +2544,11 @@ class Journey:
                         ug=self.fee_group('u');start()
                         self.api(0,'submit_fee_group',group_b64=ug);self.fee_window()
                     else:need((ROOT/'fee-operation-l.json').exists() and (ROOT/'pending-l-archive-pending-result.json').exists(),'FEE_ORIGINAL_L_RACE_REQUIRED')
-                    self.fee_settlement(('u',),ready=start);pause()
+                    self.fee_settlement(('u',),ready=start);pause();observe()
                     archive('l',True);self.fee_phase('fee-query-l')
                     if not list(ROOT.glob('fee-late-l-*.json')):
                         start();self.fee_record('late-l',self.fee_public_refusal(dict(operation='submit_fee_group',group_b64=self.fee_group('l'))));pause()
-                    self.fee_phase('fee-query-u');observe()
+                    self.fee_phase('fee-query-u')
                     for stage in ('r','g','i'):
                         operation(stage)
                         self.fee_settlement((stage,),ready=start)

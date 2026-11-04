@@ -527,7 +527,7 @@ class FeeContinuationChecks(unittest.TestCase):
             for marker in ('create-result.json','setup-result.json','contacts-result.json','supply-provisioned.json',
                            'fee-operation-t.json','fee-operation-l.json','fee-history-forecast.json','fee-private-capacity.json','pending-c-archive-pending-result.json',
                            'pending-c-archive-terminal-result.json','pending-l-archive-pending-result.json',
-                           'pending-l-archive-terminal-result.json','fee-late-l-0.json','fee-late-l-after-r-0.json'):
+                           'fee-late-l-0.json','fee-late-l-after-r-0.json'):
                 controller.save(root/marker,dict(retained=True))
             journey=object.__new__(controller.Journey);journey.runtime=dict(journey='fees')
             journey.run=SimpleNamespace(manifest=dict(validators=[dict(operator_id=f'v{i:03}') for i in range(4)]),native_preflight=lambda node:dict(height=21,engine_may_have_signed=False))
@@ -547,6 +547,11 @@ class FeeContinuationChecks(unittest.TestCase):
                 journey.execute_fees(resume=True)
             self.assertEqual(lifecycle,['start','pause_native','stop'])
             self.assertFalse(any('submit' in name or 'continue' in name for name in phases))
+            retired=phases.index('fee-archive-terminal-l')
+            self.assertEqual(phases[retired-3:retired],['fee-observe-alice','fee-observe-bob','fee-observe-carol'])
+            self.assertEqual(phases[retired+1],'fee-query-l')
+            self.assertLess(phases.index('fee-query-u'),phases.index('fee-query-r'))
+            self.assertEqual(sum(name.startswith('fee-observe-') for name in phases),15)
             self.assertEqual(finished,[20])
             self.assertTrue(controller.read(root/'execution-outcome-0.json')['success'])
 
