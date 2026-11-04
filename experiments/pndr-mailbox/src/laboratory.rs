@@ -29,7 +29,7 @@ pub const PRIVATE_NAM_S08: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents
 pub const PRIVATE_NAM_S08_SECOND: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
 pub const PRIVATE_NAM_S09: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
 pub const PRIVATE_NAM_S10_PREFLIGHT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-01";
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-02";
 pub const PRIVATE_NAM_S10: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/run-01";
 pub const PRIVATE_DPOS_I5: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
@@ -2796,9 +2796,10 @@ mod current_local_policy_tests {
         }
         for suffix in [
             "run-02",
-            "preflight-02",
+            "preflight-01",
+            "preflight-03",
             "run-01-extra",
-            "preflight-01-extra",
+            "preflight-02-extra",
         ] {
             let path = Path::new(PRIVATE_NAM_S10).parent().unwrap().join(suffix);
             assert!(!is_current_nam_root(&path) && !uses_dpos_local_capacity(&path));

@@ -928,7 +928,13 @@ mod p3 {
                         gp::AllocationClass::PublicRecipient,
                     ];
                     if is_s10 {
-                        classes.extend([gp::AllocationClass::PublicRecipient; 9]);
+                        // The reserve owns the unchanged 50T PeerLync partition;
+                        // its 45T lock is separate from each pool owner's bond.
+                        classes[1] = gp::AllocationClass::PeerLync;
+                        classes[2] = gp::AllocationClass::PublicRecipient;
+                        classes.push(gp::AllocationClass::PublicInventory);
+                        classes.extend([gp::AllocationClass::PublicRecipient; 4]);
+                        classes.extend([gp::AllocationClass::Token; 4]);
                     } else if is_p6 || is_p7 || is_p9 || is_p10 || is_p11 {
                         classes.push(gp::AllocationClass::PublicRecipient);
                     } else if is_p5 {
@@ -955,11 +961,11 @@ mod p3 {
             // allocation is divided into the approved three-owner fixture.
             let mut allocations = vec![
                 (NATIVE, 0, BONDS[0], owners[0]),
-                (NATIVE, 1, 48_000_000_000_000, reserve),
+                (NATIVE, 1, 50_000_000_000_000, reserve),
                 (NATIVE, 2, BONDS[1], owners[1]),
                 (NATIVE, 3, BONDS[2], owners[2]),
                 (NATIVE, 4, BONDS[3], owners[3]),
-                (NATIVE, 5, 148_000_000_000_000 - 1100, reserve),
+                (NATIVE, 5, 146_000_000_000_000 - 1100, reserve),
                 (NATIVE, 6, 1000, owners[0]),
                 (NATIVE, 7, 30, owners[1]),
                 (NATIVE, 8, 40, owners[2]),
@@ -1707,6 +1713,72 @@ mod p3 {
             assert_eq!(selected.config.classes.len(), allocations.len());
             assert_ne!(selected.config.campaign, prior.config.campaign);
             assert_eq!(selected.config.schedule.interval_blocks, 1_000_000);
+            // Exercise the actual initializer boundary, including allocation
+            // classes. Counts and total supply alone cannot establish this.
+            let bootstrap = hex::decode(&value.bootstrap_hex).unwrap();
+            let admission = Bootstrap::decode(&bootstrap).unwrap().admission_key;
+            let registry = supply::encode_registry(
+                &NativeSupply {
+                    precision: 0,
+                    genesis_issued: supply::GENESIS_CEC,
+                    future_issued: 0,
+                    burned: 0,
+                    eligible_rewards: 0,
+                },
+                &[
+                    TokenRecord {
+                        asset: [1; 32],
+                        precision: 0,
+                        issuer: admission,
+                        policy: SupplyPolicy::LifetimeCap(2000),
+                        lifetime_issued: 1400,
+                        burned: 0,
+                        authority_nonce: 0,
+                    },
+                    TokenRecord {
+                        asset: [2; 32],
+                        precision: 0,
+                        issuer: admission,
+                        policy: SupplyPolicy::IssuerManaged,
+                        lifetime_issued: 1800,
+                        burned: 0,
+                        authority_nonce: 0,
+                    },
+                ],
+            )
+            .unwrap();
+            let declarations = supply::encode_allocations(&allocations).unwrap();
+            let config = GenesisConfig {
+                bootstrap: &bootstrap,
+                registry: &registry,
+                allocations: &declarations,
+            };
+            let state = AllocationState::initialize(&config, &config).unwrap();
+            assert!(selected.registration_context(&state, [1; 32], [2; 32]).is_ok());
+            let peer = allocations
+                .iter()
+                .zip(&selected.config.classes)
+                .filter(|(_, class)| **class == gp::AllocationClass::PeerLync)
+                .collect::<Vec<_>>();
+            assert_eq!(peer.len(), 1);
+            assert_eq!(peer[0].0.amount, 50_000_000_000_000);
+            assert_eq!(peer[0].0.owner.bytes(), owner(5).bytes());
+            assert_eq!(
+                allocations
+                    .iter()
+                    .filter(|a| a.asset == NATIVE && a.owner == owner(5))
+                    .map(|a| a.amount)
+                    .sum::<u64>()
+                    - 45_000_000_000_000,
+                151_000_000_000_000 - 1100
+            );
+            let mut malformed = genesis_plan(&value, [1; 32]).unwrap();
+            malformed.config.classes[10] = gp::AllocationClass::PublicRecipient;
+            assert!(malformed.registration_context(&state, [1; 32], [2; 32]).is_err());
+            let mut malformed = genesis_plan(&value, [1; 32]).unwrap();
+            malformed.config.classes[1] = gp::AllocationClass::PublicInventory;
+            malformed.config.classes[2] = gp::AllocationClass::PeerLync;
+            assert!(malformed.registration_context(&state, [1; 32], [2; 32]).is_err());
             assert!(
                 allocation_plan(
                     Path::new(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT),

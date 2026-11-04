@@ -32,7 +32,7 @@ FRESH_SUPPLY_ROOT = C / '.local/CEC-NAM/S08/integration-run-02'
 SUPPLY_ROOTS = (SUPPLY_ROOT, FRESH_SUPPLY_ROOT)
 RECOVERY_ROOT = MAIN / '.local/CEC-NAM/S09/run-01'
 FEE_ROOT = MAIN / '.local/CEC-NAM/S10/run-01'
-FEE_PREFLIGHT_ROOT = MAIN / '.local/CEC-NAM/S10/preflight-01'
+FEE_PREFLIGHT_ROOT = MAIN / '.local/CEC-NAM/S10/preflight-02'
 FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))

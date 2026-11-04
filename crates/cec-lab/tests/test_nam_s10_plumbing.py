@@ -22,8 +22,9 @@ class NamS10Startup(unittest.TestCase):
         for profile in ('dpos_i5','dpos_p3','dpos_p5','dpos_p6','dpos_p7','dpos_p9','dpos_p10','dpos_p11'):
             self.assertFalse(lab._current_local_topology(dict(selected,**{profile:{}})))
         self.assertTrue(lab.nam_s10_run_path(ROOT/'.local/CEC-NAM/S10/run-01/native'))
-        self.assertTrue(lab.nam_s10_run_path(ROOT/'.local/CEC-NAM/S10/preflight-01/native'))
-        for path in (ROOT/'.local/CEC-NAM/S09/run-01/native',ROOT/'.local/CEC-NAM/S10/run-02/native'):
+        self.assertTrue(lab.nam_s10_run_path(ROOT/'.local/CEC-NAM/S10/preflight-02/native'))
+        for path in (ROOT/'.local/CEC-NAM/S09/run-01/native',ROOT/'.local/CEC-NAM/S10/run-02/native',
+                     ROOT/'.local/CEC-NAM/S10/preflight-01/native',ROOT/'.local/CEC-NAM/S10/preflight-03/native'):
             self.assertFalse(lab.nam_s10_run_path(path))
 
     def test_actual_guard_selection_and_distinct_prior_profile(self):
