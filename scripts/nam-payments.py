@@ -2337,7 +2337,7 @@ class Journey:
             accounting['selection_witnesses']=witnesses
         bindings=read(ROOT/'artifact-bindings.json')
         role_hashes={role:row['sha256'] for role,row in bindings['runtime']['roles'].items()}
-        role_hashes.update({role:row['sha256_hex'] for role,row in self.runtime['roles'].items() if role!='helper'})
+        role_hashes.update({role:row['sha256_hex'] for role,row in self.roles.items() if role!='helper'})
         if retained is not None:return
         save(ROOT/'result.json',dict(status='PASS',scope='disposable frozen-role preflight' if ROOT==FEE_PREFLIGHT_ROOT else 'primary shared native fee journey',
             accounting=accounting,F=height,replay_capture=str(folder.relative_to(ROOT)),replay_stdout_sha256=sha(folder/'stdout'),

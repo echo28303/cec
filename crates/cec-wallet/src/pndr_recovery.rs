@@ -4617,6 +4617,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_p10_binding::RUN_ROOT,
         cec_core::pndr_p11_binding::RUN_ROOT,
         cec_core::pndr_nam_binding::RUN_ROOT,
+        cec_core::pndr_nam_s10_binding::RUN_ROOT,
+        cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4644,6 +4646,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
+            || cec_core::pndr_nam_s10_binding::is_fixture_root(&run)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -4825,6 +4828,59 @@ fn archive_reader_tag(
 #[cfg(test)]
 mod archive_reader_codec_tests {
     use super::*;
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn nam_s10_archive_scope_selects_only_current_roots_and_dpos_capacity() {
+        use cec_core::pndr_publication::Capacity;
+        for selected in [
+            cec_core::pndr_nam_s10_binding::RUN_ROOT,
+            cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT,
+        ] {
+            let root = Path::new(selected);
+            for child in ["p/c.sock", "q/c.sock", "r/c.sock", "w/p/original"] {
+                let path = root.join(child);
+                assert_eq!(s28_archive_run(&path).unwrap(), root);
+                assert_eq!(
+                    local_archive_capacity(&path).unwrap(),
+                    Capacity::DposI5LocalV1
+                );
+            }
+            assert_eq!(s28_archive_roles(root, false), &["p", "q", "r"]);
+            assert!(!replacement_archive_projection(root));
+            for invalid in [
+                std::path::PathBuf::from(format!("{selected}-other/p/c.sock")),
+                root.join("../foreign/p/c.sock"),
+            ] {
+                assert!(s28_archive_run(&invalid).is_err());
+            }
+        }
+        for name in ["preflight-01", "preflight-03", "run-02"] {
+            assert!(
+                local_archive_capacity(
+                    &Path::new(cec_core::pndr_nam_s10_binding::RUN_ROOT)
+                        .parent()
+                        .unwrap()
+                        .join(name)
+                        .join("p/c.sock")
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    #[ignore = "read-only verification of explicitly selected retained S10 enrollment/grants"]
+    fn nam_s10_retained_enrollment_authority_files_verify() {
+        let root = std::path::PathBuf::from(
+            std::env::var("CEC_S10_AUTHORITY_READBACK_ROOT").expect("explicit retained root"),
+        );
+        assert!(cec_core::pndr_nam_s10_binding::is_fixture_root(&root));
+        for role in ["p", "q", "r"] {
+            verify_s28_endpoint_authority(&root.join(role).join("c.sock")).unwrap();
+        }
+    }
+
     #[cfg(feature = "pndr-send-candidate")]
     #[test]
     fn current_nam_archive_root_selection_is_exact_and_does_not_mix_runs() {
