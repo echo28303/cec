@@ -2348,6 +2348,7 @@ class Journey:
 
     def execute_fees(self,resume=False):
         need(ROOT in FEE_ROOTS and self.runtime.get('journey')=='fees','EXACT_FEE_JOURNEY')
+        need(not (ROOT/'result.json').exists(),'FEE_COMPLETED_RESULT_RETAINED_NO_NATIVE_RESTART')
         if resume:stopped_owned_handles(self.run)
         else:need(not any(ROOT.glob('execution-outcome*.json')),'EXPLICIT_RETAINED_CONTINUATION_REQUIRED')
         ordinal=0
@@ -2387,8 +2388,9 @@ class Journey:
                 start();self.until(lambda:min(self.api(i,'get_health')['height'] for i in range(4)),lambda h:h>=2,'FEE_INITIAL_SIGNED_HISTORY',seconds=240)
                 self.history(2);pause()
             elif resume:
-                # Receipt-only continuation never launches native consensus.
-                self.lifecycle('fee-node-readback','start_nodes',deadline_ns=min(self.capture.deadline_ns,time.monotonic_ns()+900_000_000_000))
+                # Cold nodes expose their API only after original-engine sync.
+                # Keep the original signing stores, then pause for private work.
+                start();pause()
             self.clock(resume=(ROOT/'clock').exists())
             if not (ROOT/'fee-history-forecast.json').exists():
                 sample=sum(path.stat().st_size for path in (ROOT/'history').glob('*.json'))

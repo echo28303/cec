@@ -1,6 +1,5 @@
 """Closed S10 startup selection; no identities, grants or native consensus."""
 import copy
-import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -66,70 +65,6 @@ class NamS10Startup(unittest.TestCase):
         run._nam_s10=False;terminated.clear()
         with self.assertRaises(lab.LabError):run.pause_native()
         self.assertEqual(terminated,[])
-
-    def node_only_run(self):
-        run=object.__new__(lab.Run);run._nam_s10=True;run._context=None
-        for profile in ('i5','p3','p5','p6','p7','p9','p10','p11'):
-            setattr(run,'_dpos_'+profile,False)
-        run.path=ROOT/'.local/CEC-NAM/S10/preflight-02/native'
-        run.manifest=dict(run_id='component',config_hash_hex='config',profile_id_hex='profile',
-            validators=[dict(operator_id=f'v{i:03}',abci_address=f'127.0.0.1:{100+i}',api_address=f'127.0.0.1:{200+i}') for i in range(4)])
-        records=[];now=[0.0]
-        run.lock=lambda:contextlib.nullcontext();run.processes=lambda:records
-        run.require_reference_signing=lambda:None;run.enforce_workload_envelope=lambda:None
-        run._prepare_s28_node=lambda rows:None;run._prepare_p7_node=lambda rows:None
-        run.native_preflight=lambda operator:None
-        run.check_process=lambda row:row['alive']
-        run.latest=lambda rows,name,kind:next((row for row in rows if row['operator']==name and row['kind']==kind),None)
-        def spawn(operator,kind,rows):
-            self.assertEqual(kind,'node')
-            record=dict(operator=operator['operator_id'],kind=kind,pid=len(rows)+1,alive=True)
-            rows.append(record);return record
-        run.spawn=spawn;run.terminate=lambda row:row.update(alive=False);run.save_processes=lambda rows:None
-        def sleep(seconds):now[0]+=seconds
-        stack=contextlib.ExitStack()
-        stack.enter_context(patch.object(lab,'read_json',return_value=dict(selected_cpus=[])))
-        stack.enter_context(patch.object(lab.socket,'create_connection',return_value=contextlib.nullcontext()))
-        stack.enter_context(patch.object(lab.time,'monotonic',side_effect=lambda:now[0]))
-        stack.enter_context(patch.object(lab.time,'sleep',side_effect=sleep))
-        return run,records,now,stack
-
-    def test_node_only_waits_for_api_after_abci_without_starting_engines(self):
-        run,records,now,stack=self.node_only_run();calls=[]
-        def request(address,body,timeout):
-            calls.append((address,timeout))
-            if len(calls)==1:raise lab.urllib.error.URLError(ConnectionRefusedError(111,'not listening yet'))
-            return dict(config_hash_hex='config',profile_id_hex='profile')
-        run.public_request=request
-        with stack:result=run.start_nodes()
-        self.assertEqual(result['status'],'NODES_READY');self.assertEqual(result['engine_launches'],0)
-        self.assertEqual(len(calls),5);self.assertEqual(len(result['health']),4)
-        self.assertTrue(all(row['alive'] and row['kind']=='node' for row in records))
-
-    def test_node_only_refuses_context_and_process_failure_without_retry(self):
-        for mode,error in [('context','NAM_S10_NODE_ONLY_CONTEXT'),('process','NODE_STARTUP_FAILED')]:
-            run,records,now,stack=self.node_only_run();calls=[]
-            def request(address,body,timeout):
-                calls.append(address)
-                if mode=='process':
-                    records[-1]['alive']=False
-                    raise lab.urllib.error.URLError(ConnectionRefusedError())
-                return dict(config_hash_hex='foreign',profile_id_hex='profile')
-            run.public_request=request
-            with stack,self.assertRaisesRegex(lab.LabError,error):run.start_nodes()
-            self.assertTrue(all(not row['alive'] for row in records))
-            if mode=='context':self.assertEqual(len(calls),1)
-
-    def test_node_only_api_wait_uses_original_startup_deadline(self):
-        run,records,now,stack=self.node_only_run();timeouts=[]
-        def request(address,body,timeout):
-            timeouts.append(timeout);now[0]+=100
-            raise lab.urllib.error.URLError(ConnectionRefusedError())
-        run.public_request=request
-        with stack,self.assertRaisesRegex(lab.LabError,'NAM_S10_NODE_ONLY_API_TIMEOUT'):run.start_nodes()
-        self.assertEqual(len(timeouts),3)
-        self.assertLess(now[0],301)
-        self.assertTrue(all(not row['alive'] for row in records))
 
     def test_bound_s10_controller_retains_original_context_gate(self):
         run=object.__new__(lab.Run);run._nam_s10=True;run._context=None

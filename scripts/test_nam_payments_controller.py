@@ -456,7 +456,7 @@ class FeeContinuationChecks(unittest.TestCase):
                 journey.fee_known_settlement=lambda stages:{'t':('11'*32,4),'c':('22'*32,5)}
                 with self.assertRaisesRegex(RuntimeError,'RETAINED_FINALITY_CUT'):journey.fee_settlement(('t','c'))
 
-    def test_terminal_primary_resume_never_redispatches_or_opens_a_window(self):
+    def test_retained_resume_starts_original_then_pauses_without_redispatch(self):
         import threading
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);(root/'history').mkdir();(root/'history/block-2.json').write_bytes(b'original')
@@ -471,9 +471,9 @@ class FeeContinuationChecks(unittest.TestCase):
             journey=object.__new__(controller.Journey);journey.runtime=dict(journey='fees')
             journey.run=SimpleNamespace(manifest=dict(validators=[dict(operator_id=f'v{i:03}') for i in range(4)]),native_preflight=lambda node:dict(height=21,engine_may_have_signed=False))
             journey.capture=SimpleNamespace(stop=lambda:[]);journey.stop_clock=threading.Event();journey.clock_thread=None;journey.clock_error=None
-            journey.clock=lambda **kwargs:None;journey.start_providers=lambda:None
+            journey.clock=lambda **kwargs:None;journey.start_providers=lambda:None;journey.fee_ready=lambda:None
             lifecycle=[];phases=[];finished=[]
-            journey.lifecycle=lambda label,operation,**kwargs:lifecycle.append(operation) or dict(status='NODES_READY' if operation=='start_nodes' else 'STOPPED')
+            journey.lifecycle=lambda label,operation,**kwargs:lifecycle.append(operation) or dict(status='NATIVE_PAUSED' if operation=='pause_native' else 'STOPPED')
             journey.fee_phase=lambda name,*args,**kwargs:phases.append(name)
             journey.fee_known_settlement=lambda stages:{stage:(stage,12) for stage in stages}
             journey.fee_settlement=lambda stages,**kwargs:20
@@ -484,10 +484,19 @@ class FeeContinuationChecks(unittest.TestCase):
             with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOT',root), \
                  patch.object(controller,'FEE_ROOTS',(root,root/'preflight')),patch.object(controller,'stopped_owned_handles',lambda run:None):
                 journey.execute_fees(resume=True)
-            self.assertEqual(lifecycle,['start_nodes','stop'])
+            self.assertEqual(lifecycle,['start','pause_native','stop'])
             self.assertFalse(any('submit' in name or 'continue' in name for name in phases))
             self.assertEqual(finished,[20])
             self.assertTrue(controller.read(root/'execution-outcome-0.json')['success'])
+
+    def test_completed_fee_result_never_starts_native_for_reporting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);controller.save(root/'result.json',dict(status='PASS'))
+            journey=object.__new__(controller.Journey);journey.runtime=dict(journey='fees')
+            journey.lifecycle=lambda *args,**kwargs:self.fail('completed result cannot start native')
+            with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOTS',(root,)):
+                with self.assertRaisesRegex(RuntimeError,'FEE_COMPLETED_RESULT_RETAINED_NO_NATIVE_RESTART'):
+                    journey.execute_fees(resume=True)
 
     def test_every_optional_window_waits_for_an_actual_new_common_commit(self):
         with tempfile.TemporaryDirectory() as temporary:

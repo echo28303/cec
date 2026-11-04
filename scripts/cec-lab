@@ -2331,8 +2331,7 @@ class Run:
             if self.check_process(row):
                 envelope_process_tasks(Path("/proc") / str(row["pid"]), selected, start_ticks=row["start_ticks"])
 
-    def start(self, *, native: bool = True) -> dict:
-        require(type(native) is bool and (native or self._nam_s10), "NAM_S10_NODE_ONLY_SCOPE")
+    def start(self) -> dict:
         require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         with self.lock():
             self.require_reference_signing()
@@ -2371,36 +2370,6 @@ class Run:
                             pass
                     time.sleep(0.1)
                 require(not pending, "ABCI_STARTUP_TIMEOUT")
-                if not native:
-                    observed = {}
-                    pending = list(self.manifest["validators"])
-                    while pending and time.monotonic() < deadline:
-                        for operator in pending[:]:
-                            record = self.latest(processes, operator["operator_id"], "node")
-                            require(record is not None and self.check_process(record), "NODE_STARTUP_FAILED")
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                break
-                            try:
-                                row = self.public_request(operator["api_address"], {"operation":"get_health"},
-                                                          timeout=min(5, remaining))
-                            except urllib.error.HTTPError:
-                                raise
-                            except (urllib.error.URLError, ConnectionError, TimeoutError):
-                                continue
-                            require(row.get("config_hash_hex") == self.manifest["config_hash_hex"]
-                                    and row.get("profile_id_hex") == self.manifest["profile_id_hex"],
-                                    "NAM_S10_NODE_ONLY_CONTEXT")
-                            observed[operator["operator_id"]] = row
-                            pending.remove(operator)
-                        if pending:
-                            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-                    require(not pending, "NAM_S10_NODE_ONLY_API_TIMEOUT")
-                    require(all(self.check_process(self.latest(processes, operator["operator_id"], "node"))
-                                for operator in self.manifest["validators"]), "NODE_STARTUP_FAILED")
-                    return {"status":"NODES_READY", "run_id":self.manifest["run_id"],
-                            "engine_launches":0, "native_signing_state_unchanged":True,
-                            "health":[observed[operator["operator_id"]] for operator in self.manifest["validators"]]}
                 for operator in self.manifest["validators"]:
                     record = self.spawn(operator, "engine", processes)
                     if record["pid"] not in initial_ids:
@@ -2420,9 +2389,6 @@ class Run:
                     self.terminate(record)
                 self.save_processes(processes)
                 raise
-
-    def start_nodes(self) -> dict:
-        return self.start(native=False)
 
     def pause_native(self) -> dict:
         """Stop owned S10 engines durably while retaining ordinary node APIs.
