@@ -8,6 +8,126 @@ use cec_nam::{
 };
 use ed25519_dalek::SigningKey;
 
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+#[ignore = "actual retained S10 target/Reserve verification; no new proof or financial dispatch"]
+fn retained_reserve_reuse_validates_original_bytes_without_recollection() {
+    use std::{cell::Cell, path::PathBuf};
+    let root = PathBuf::from(
+        std::env::var("CEC_S10_RESERVE_READBACK_ROOT").expect("explicit retained root"),
+    );
+    assert_eq!(
+        root,
+        std::path::Path::new(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT)
+    );
+    let read =
+        |name: &str| crate::pndr_owner_setup::read(&root.join(name), 3 * 1024 * 1024).unwrap();
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&read("fee-t-captured-snapshot.json")).unwrap();
+    let payment = cec_api::decode(
+        snapshot["candidate_b64"].as_str().unwrap(),
+        cec_nam::operation::MAX_CANDIDATE,
+    )
+    .unwrap();
+    let response: crate::pndr_api::Response =
+        serde_json::from_slice(&read("fee-t-reserved.json")).unwrap();
+    let crate::pndr_api::Response::FeeEvidence { evidence, .. } = response else {
+        panic!("S10_ORIGINAL_RESERVE_EVIDENCE")
+    };
+    let original_rc = cec_api::decode(
+        evidence.reserve_b64.as_ref().unwrap(),
+        cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES,
+    )
+    .unwrap();
+    let candidate = cec_nam::operation::Candidate::decode(&payment).unwrap();
+    let tx = candidate.identity().unwrap();
+    assert_eq!(evidence.transaction_id_hex, hex::encode(tx));
+    let profile = cec_abci::cli::NamProfileFiles::load(&root.join("native/profile")).unwrap();
+    let crypto = NativeCrypto::new();
+    let ledger = cec_ledger::Ledger::initialize_nam(
+        &crypto,
+        profile.artifacts(),
+        &read("native/network-descriptor.json"),
+        &read("native/nam-genesis.bin"),
+        profile.trust(),
+    )
+    .unwrap();
+    // Genuine original public genesis, with the same unspent monetary root.
+    // This component check creates no current-history lease or finality token.
+    assert_eq!(candidate.body.root.bytes(), ledger.root());
+    let validations = Cell::new(0);
+    let rpc_calls = Cell::new(0);
+    let validate = |payment: &[u8], rc: &[u8]| -> Result<Id> {
+        validations.set(validations.get() + 1);
+        let group = cec_core::conditional::FeeGroup {
+            target: payment.to_vec(),
+            reserve: rc.to_vec(),
+            publish: None,
+            additions: vec![],
+        };
+        let mut entry = Vec::new();
+        cec_core::wire::put_bytes(
+            &mut entry,
+            &group.encode().map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::History)?;
+        let checked = ledger
+            .validate_checkpoint_entry(&crypto, &entry)
+            .map_err(|_| WalletError::History)?;
+        Ok(*checked
+            .payments()
+            .first()
+            .ok_or(WalletError::History)?
+            .tx_id())
+    };
+    // The fake callback is only a dispatch counter. The shared evaluator above
+    // supplies real retained proof/signature verification, not this callback.
+    let dispatch =
+        |known: Option<&crate::pndr_api::FeeReleaseEvidence>| -> Result<cec_api::Response> {
+            if let Some(known) = known {
+                return retained_reserve_result(&payment, known, validate);
+            }
+            rpc_calls.set(rpc_calls.get() + 1);
+            Err(WalletError::Io)
+        };
+    let reused = dispatch(Some(&evidence)).unwrap();
+    let data = reused.data.unwrap();
+    assert!(reused.ok);
+    assert_eq!(data["tx_id_hex"], evidence.transaction_id_hex);
+    assert_eq!(
+        data["reserve_b64"],
+        evidence.reserve_b64.as_ref().unwrap().as_str()
+    );
+    assert_eq!(data["status"], "RESERVED_NOT_PUBLISHED");
+    assert_eq!(rpc_calls.get(), 0);
+    for wrong_target in [true, false] {
+        let mut bytes = original_rc.clone();
+        let target_offset =
+            1 + if cec_core::certificate::Certificate::authority_tag_from_bytes(&bytes)
+                .unwrap()
+                .is_some()
+            {
+                cec_core::certificate::AuthorityTag::SIZE
+            } else {
+                0
+            };
+        let offset = if wrong_target {
+            target_offset
+        } else {
+            bytes.len() - 1
+        };
+        bytes[offset] ^= 1;
+        let mut bad = evidence.clone();
+        bad.reserve_b64 = Some(cec_api::encode(&bytes));
+        assert!(matches!(dispatch(Some(&bad)), Err(WalletError::History)));
+        assert_eq!(rpc_calls.get(), 0);
+    }
+    assert_eq!(validations.get(), 3);
+    eprintln!(
+        "S10 retained Reserve PASS_COMPONENT: actual original target/proof/Reserve verified at unchanged public genesis root; wrong target and corrupt signature refuse; zero financial RPC/proof/signature generation; current protected-view eligibility remains owned by ordinary continuation"
+    );
+}
+
 fn quote(fee: u64) -> crate::pndr_api::Quote {
     crate::pndr_api::Quote {
         quote_id: "11".repeat(32),

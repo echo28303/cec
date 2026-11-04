@@ -54,6 +54,36 @@ impl SubmissionTransport<'_> {
     }
 }
 
+/// A previously obtained Reserve is immutable owner evidence. Validate its
+/// original bytes against the current view before returning that result;
+/// failure never authorizes another collector attempt.
+fn retained_reserve_result(
+    payment: &[u8],
+    evidence: &crate::pndr_api::FeeReleaseEvidence,
+    validate: impl FnOnce(&[u8], &[u8]) -> Result<Id>,
+) -> Result<cec_api::Response> {
+    let candidate =
+        cec_nam::operation::Candidate::decode(payment).map_err(|_| WalletError::Artifact)?;
+    let tx = candidate.identity().map_err(|_| WalletError::Artifact)?;
+    if !evidence.valid()
+        || evidence.transaction_id_hex != hex::encode(tx)
+        || evidence.group_b64.is_some()
+    {
+        return Err(WalletError::History);
+    }
+    let reserve = evidence.reserve_b64.as_ref().ok_or(WalletError::History)?;
+    let raw = cec_api::decode(reserve, cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES)
+        .map_err(|_| WalletError::History)?;
+    if validate(payment, &raw)? != tx {
+        return Err(WalletError::History);
+    }
+    Ok(cec_api::Response::success(serde_json::json!({
+        "tx_id_hex": evidence.transaction_id_hex,
+        "status": "RESERVED_NOT_PUBLISHED",
+        "reserve_b64": reserve,
+    })))
+}
+
 pub(crate) enum PndrBegin {
     Proof(PndrProofIntent),
     Retained,
@@ -1542,6 +1572,19 @@ impl WalletV2 {
             .store
             .pndr_send_request(&command)?
             .ok_or(WalletError::Artifact)?;
+        if saved.reserve_only
+            && let Some(evidence) = self.store.pndr_fee_release_evidence(&command)?
+        {
+            let response = retained_reserve_result(&released.bytes, &evidence, |payment, rc| {
+                view.validate_fee_target(payment, rc).map_err(history)
+            })?;
+            // Keep the same fresh selection, protection and escape-authority
+            // fence used at every actual HTTP write, even though this path
+            // reuses evidence and makes no financial HTTP/collector request.
+            self.pndr_recheck_release(view, &released, protection, &mut authority)?;
+            eprintln!("PNDR_SUBMIT stage=RETAINED_RESERVE returned");
+            return Ok(response);
+        }
         let request = if let Some(c) = &saved.contribution {
             Self::pndr_check_contribution_target(view, &c.request)?;
             if c.request.certify_only {

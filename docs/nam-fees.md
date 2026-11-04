@@ -237,6 +237,11 @@ delivery. No second node-side private recovery verifier is introduced.
 Uncertainty queries/reconciles exact retained bytes before further dispatch;
 no new proof, fee, candidate or financial signature is authorized by a missing
 reply. Completed conditional evidence is retrieved before recollection. Ordinary
+Reserve-only continuation revalidates its already retained original certificate
+and target under the current protected view and the unchanged release fence,
+then returns those exact bytes without another Reserve RPC or quorum collection.
+Invalid known evidence refuses; it never falls back to recollection or replaces
+the immutable certificate with another valid signer subset. Ordinary
 reopen and encrypted pending/terminal archives preserve the same exact mapping.
 A recovered pending copy stays guarded until authenticated reconciliation;
 retired-uncollected differs from collected and unobservable. S09's unchanged
