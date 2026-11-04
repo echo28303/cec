@@ -493,7 +493,9 @@ impl Run {
             "FEE_EXPLICIT_ORIGINAL_CONTINUATION",
         )?;
         let deadline = phase_deadline()?;
-        let cut = stage == "c" && !continuation;
+        // The original C reply cut remains due on exact continuation until an
+        // actual suppressed reply has durably recorded its marker.
+        let cut = stage == "c" && !self.root.join("fee-c-cut.json").exists();
         let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready: NativeReadyHook = match native_ready_handoff()? {
             Some((_, ready)) => ready,
@@ -544,8 +546,8 @@ impl Run {
                 Err(error)=>return Err(format!("FEE_ADMISSION_{error}")),
             }
             loop {
-                need(!actor.is_finished()&&Instant::now()<deadline,"FEE_OPERATION_PARENT")?;
                 if cut&&seen.load(std::sync::atomic::Ordering::SeqCst){return Ok(())}
+                need(!actor.is_finished()&&Instant::now()<deadline,"FEE_OPERATION_PARENT")?;
                 if let Ok(reply)=client.query_original(&retained) {
                     if let Some(Response::Operation{operation})=reply.contact_payment {
                         need(operation.command_id.as_deref()==Some(command.as_str()),"FEE_WHOLE_ORIGINAL_OPERATION")?;

@@ -352,8 +352,11 @@ impl CheckedLocalSelection {
             }
         };
         check_deadline()?;
-        let cec_api::Request::SubmitPayment { payment_b64 } = request else {
-            return Err(cec_api::Code::Malformed);
+        let payment_b64 = match request {
+            cec_api::Request::SubmitPayment { payment_b64 }
+            | cec_api::Request::SubmitFeeContribution { payment_b64, .. }
+            | cec_api::Request::CertifyFeeContribution { payment_b64, .. } => payment_b64,
+            _ => return Err(cec_api::Code::Malformed),
         };
         let payment = Zeroizing::new(cec_api::decode(
             payment_b64,
@@ -361,11 +364,87 @@ impl CheckedLocalSelection {
         )?);
         let candidate = cec_nam::operation::Candidate::decode(&payment)
             .map_err(|_| cec_api::Code::Malformed)?;
-        let expected = serde_json::json!({
-            "tx_id_hex":hex::encode(candidate.identity().map_err(|_| cec_api::Code::Malformed)?),
-            "status":"PENDING_UNKNOWN"
-        });
-        if response.clone().into_result()? != expected {
+        let id = candidate.identity().map_err(|_| cec_api::Code::Malformed)?;
+        let data = response.clone().into_result()?;
+        let expected = match request {
+            cec_api::Request::SubmitPayment { .. } => serde_json::json!({
+                "tx_id_hex":hex::encode(id),"status":"PENDING_UNKNOWN"
+            }),
+            cec_api::Request::SubmitFeeContribution {
+                target_b64,
+                reserve_b64,
+                slot,
+                ..
+            }
+            | cec_api::Request::CertifyFeeContribution {
+                target_b64,
+                reserve_b64,
+                slot,
+                ..
+            } => {
+                let target = cec_api::decode(target_b64, cec_nam::operation::MAX_CANDIDATE)?;
+                let reserve =
+                    cec_api::decode(reserve_b64, cec_core::conditional::MAX_CERTIFICATE_BYTES)?;
+                let target_candidate = cec_nam::operation::Candidate::decode(&target)
+                    .map_err(|_| cec_api::Code::Malformed)?;
+                cec_nam::fees::check_group_shape(
+                    &target_candidate,
+                    std::slice::from_ref(&candidate),
+                )
+                .map_err(|_| cec_api::Code::Malformed)?;
+                let cec_nam::operation::Kind::FeeContribution {
+                    target: target_id,
+                    exclusion,
+                } = candidate.body.kind
+                else {
+                    return Err(cec_api::Code::Malformed);
+                };
+                if cec_nam::fees::exclusion_evidence_id(
+                    candidate.body.context.identity(),
+                    target_id,
+                    &reserve,
+                )
+                .map_err(|_| cec_api::Code::Malformed)?
+                    != exclusion
+                {
+                    return Err(cec_api::Code::Malformed);
+                }
+                let binding = cec_core::conditional::ConditionalBinding {
+                    context: candidate.body.context.identity(),
+                    target: target_id,
+                    contribution: id,
+                    exclusion,
+                    slot: *slot,
+                };
+                let group_b64 = data
+                    .get("group_b64")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(cec_api::Code::Malformed)?;
+                let raw = cec_api::decode(group_b64, cec_core::conditional::MAX_GROUP_BYTES)?;
+                let group = cec_core::conditional::FeeGroup::decode(&raw)
+                    .map_err(|_| cec_api::Code::Malformed)?;
+                if group.target != target
+                    || group.reserve != reserve
+                    || group.publish.is_some()
+                    || group.additions.len() != 1
+                    || group.additions[0].payment != *payment
+                    || group.additions[0].binding != binding
+                {
+                    return Err(cec_api::Code::Malformed);
+                }
+                // Exact response association only. Quorum/current eligibility
+                // remain the ordinary wallet/native verifier's responsibility.
+                serde_json::json!({
+                    "tx_id_hex":hex::encode(id),"target_id_hex":hex::encode(target_id),
+                    "status":if matches!(request,cec_api::Request::SubmitFeeContribution { .. }) {"ACCEPTED"} else {"CERTIFIED_NOT_SUBMITTED"},
+                    "binding_b64":cec_api::encode(&binding.encode().map_err(|_| cec_api::Code::Malformed)?),
+                    "certificate_b64":cec_api::encode(&group.additions[0].certificate),
+                    "group_b64":group_b64
+                })
+            }
+            _ => unreachable!(),
+        };
+        if data != expected {
             return Err(cec_api::Code::Malformed);
         }
         // Availability scheduling only, after the actual decoded queue reply.
@@ -1747,6 +1826,172 @@ mod archive_codec_settings_tests {
             selected.observe_native_response(&request, &response, selected.deadline),
             Err(cec_api::Code::Unavailable)
         );
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn native_response_hook_binds_conditional_reply_before_deliberate_loss() {
+        use cec_core::conditional::{ConditionalBinding, ConditionalEntry, FeeGroup};
+        use cec_nam::{
+            note::FieldBytes,
+            operation::{Body, Candidate, Context, Kind},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Response-association fixture only: no proof/certificate verification,
+        // financial dispatch, native finality or private wallet writes claimed.
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let target = Candidate {
+            body: Body {
+                context: context.clone(),
+                kind: Kind::Transfer,
+                root: FieldBytes::new([1; 32]).unwrap(),
+                nullifiers: vec![FieldBytes::new([2; 32]).unwrap()],
+                outputs: vec![FieldBytes::new([3; 32]).unwrap()],
+                fee: 0,
+            },
+            proof: vec![1],
+            signature: None,
+        };
+        let target_id = target.identity().unwrap();
+        let reserve = vec![7];
+        let exclusion =
+            cec_nam::fees::exclusion_evidence_id(context.identity(), target_id, &reserve).unwrap();
+        let contribution = Candidate {
+            body: Body {
+                context: context.clone(),
+                kind: Kind::FeeContribution {
+                    target: target_id,
+                    exclusion,
+                },
+                root: FieldBytes::new([1; 32]).unwrap(),
+                nullifiers: vec![FieldBytes::new([4; 32]).unwrap()],
+                outputs: vec![],
+                fee: 1,
+            },
+            proof: vec![1],
+            signature: None,
+        };
+        let binding = ConditionalBinding {
+            context: context.identity(),
+            target: target_id,
+            contribution: contribution.identity().unwrap(),
+            exclusion,
+            slot: 0,
+        };
+        let group = FeeGroup {
+            target: target.encode().unwrap(),
+            reserve: reserve.clone(),
+            publish: None,
+            additions: vec![ConditionalEntry {
+                payment: contribution.encode().unwrap(),
+                binding,
+                certificate: vec![8],
+            }],
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let selected = CheckedLocalSelection {
+            context: cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            genesis: [4; 32],
+            engine: [5; 32],
+            authorization: [6; 32],
+            address: "127.0.0.1:1".parse().unwrap(),
+            pin: vec![],
+            deadline: Some(Instant::now() + Duration::from_secs(30)),
+            native_ready: None,
+            native_response: Some(Arc::new(move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Err(cec_api::Code::Unavailable)
+            })),
+        };
+        for submit in [false, true] {
+            let request = if submit {
+                cec_api::Request::SubmitFeeContribution {
+                    target_b64: cec_api::encode(&group.target),
+                    reserve_b64: cec_api::encode(&reserve),
+                    payment_b64: cec_api::encode(&group.additions[0].payment),
+                    slot: 0,
+                }
+            } else {
+                cec_api::Request::CertifyFeeContribution {
+                    target_b64: cec_api::encode(&group.target),
+                    reserve_b64: cec_api::encode(&reserve),
+                    payment_b64: cec_api::encode(&group.additions[0].payment),
+                    slot: 0,
+                }
+            };
+            let data = serde_json::json!({"tx_id_hex":hex::encode(binding.contribution),"target_id_hex":hex::encode(target_id),
+                "status":if submit {"ACCEPTED"} else {"CERTIFIED_NOT_SUBMITTED"},"binding_b64":cec_api::encode(&binding.encode().unwrap()),
+                "certificate_b64":cec_api::encode(&group.additions[0].certificate),"group_b64":cec_api::encode(&group.encode().unwrap())});
+            let response = cec_api::Response::success(data.clone());
+            let before = calls.load(Ordering::SeqCst);
+            assert_eq!(
+                selected.observe_native_response(&request, &response, selected.deadline),
+                Err(cec_api::Code::Unavailable)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+            for field in [
+                "tx_id_hex",
+                "target_id_hex",
+                "status",
+                "binding_b64",
+                "certificate_b64",
+                "group_b64",
+            ] {
+                let mut wrong = data.clone();
+                wrong[field] = serde_json::json!("foreign");
+                assert_eq!(
+                    selected.observe_native_response(
+                        &request,
+                        &cec_api::Response::success(wrong),
+                        selected.deadline
+                    ),
+                    Err(cec_api::Code::Malformed)
+                );
+            }
+            for change in 0..4 {
+                let mut wrong = group.clone();
+                match change {
+                    0 => wrong.target[0] ^= 1,
+                    1 => wrong.reserve.push(1),
+                    2 => wrong.additions[0].binding.slot = 1,
+                    _ => wrong.additions[0].payment[0] ^= 1,
+                }
+                let mut wrong_data = data.clone();
+                wrong_data["group_b64"] =
+                    serde_json::json!(cec_api::encode(&wrong.encode().unwrap()));
+                assert_eq!(
+                    selected.observe_native_response(
+                        &request,
+                        &cec_api::Response::success(wrong_data),
+                        selected.deadline
+                    ),
+                    Err(cec_api::Code::Malformed)
+                );
+            }
+            assert_eq!(
+                selected.observe_native_response(
+                    &request,
+                    &cec_api::Response::error(cec_api::Code::Busy),
+                    selected.deadline
+                ),
+                Err(cec_api::Code::Busy)
+            );
+            assert_eq!(
+                selected.observe_native_response(&request, &response, Some(Instant::now())),
+                Err(cec_api::Code::Unavailable)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        }
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
