@@ -20,7 +20,7 @@ const NAM_S08_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s0
 const NAM_S08_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02";
 const NAM_S09_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
 const NAM_S10_PREFLIGHT_ROOT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-02";
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-03";
 const NAM_S10_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/run-01";
 const DPOS_I5_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
@@ -802,7 +802,8 @@ mod tests {
                 PathBuf::from(format!("{}-other/w/p/original", root.display())),
                 root.parent().unwrap().join("run-02/w/p/original"),
                 root.parent().unwrap().join("preflight-01/w/p/original"),
-                root.parent().unwrap().join("preflight-03/w/p/original"),
+                root.parent().unwrap().join("preflight-02/w/p/original"),
+                root.parent().unwrap().join("preflight-04/w/p/original"),
             ] {
                 assert!(inside(&path).is_err());
                 assert!(s28_scope(&[&path]).is_err());

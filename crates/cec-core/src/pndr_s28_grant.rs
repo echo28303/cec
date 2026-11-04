@@ -20,6 +20,11 @@ const P11_ROOT: &str =
 
 const NAM_S09_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S09/run-01";
 
+const NAM_S10_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/run-01",
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-03",
+];
+
 type Id = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -752,7 +757,15 @@ pub fn verify_local_endpoint_files(
     let p11 = root
         .parent()
         .is_some_and(|parent| parent.as_os_str() == std::path::Path::new(P11_ROOT).as_os_str());
-    need((i5 || p6 || p7 || p9 || p10 || p11) == (expected_capacity == DposI5Local::identity()))?;
+    let nam_s10 = root.parent().is_some_and(|parent| {
+        NAM_S10_ROOTS
+            .iter()
+            .any(|run| parent.as_os_str() == std::path::Path::new(run).as_os_str())
+    });
+    need(
+        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10)
+            == (expected_capacity == DposI5Local::identity()),
+    )?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
     let mut current = R::new(&enrollment);
     current.tag(b"PNDRS17EN\x01")?;
@@ -765,6 +778,14 @@ pub fn verify_local_endpoint_files(
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     // These exact names select DATA routing only. The caller still verifies
     // original enrollment, recovery material and both signed configurations.
+    for run in NAM_S10_ROOTS {
+        for role in ["p", "q", "r"] {
+            let root = std::path::Path::new(run).join(role);
+            if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+                return Ok(root);
+            }
+        }
+    }
     for role in ["p", "q", "r", "recovery/q"] {
         let root = std::path::Path::new(NAM_S09_ROOT).join(role);
         if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
@@ -898,6 +919,41 @@ fn read_endpoint_authority(_: &std::path::Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nam_s10_transport_endpoint_scope_is_exact_current_original_three() {
+        for selected in NAM_S10_ROOTS {
+            let run = std::path::Path::new(selected);
+            for role in ["p", "q", "r"] {
+                let root = run.join(role);
+                let endpoint = root.join("c.sock");
+                assert_eq!(s28_endpoint_root(&endpoint).unwrap(), root);
+                assert!(matches!(
+                    verify_local_endpoint_files(&endpoint, L::identity()),
+                    Err(Error::Context)
+                ));
+            }
+            for tail in [
+                "s/c.sock",
+                "w/p/c.sock",
+                "recovery/q/c.sock",
+                "p/./c.sock",
+                "p/../p/c.sock",
+                "p/c.sock/extra",
+            ] {
+                assert!(s28_endpoint_root(&run.join(tail)).is_err());
+            }
+            assert!(
+                s28_endpoint_root(&std::path::PathBuf::from(format!(
+                    "{selected}-other/p/c.sock"
+                )))
+                .is_err()
+            );
+        }
+        let parent = std::path::Path::new(NAM_S10_ROOTS[0]).parent().unwrap();
+        for sibling in ["preflight-01", "preflight-02", "preflight-04", "run-02"] {
+            assert!(s28_endpoint_root(&parent.join(sibling).join("p/c.sock")).is_err());
+        }
+    }
     #[test]
     fn p7_endpoint_scope_is_exact_original_p_only() {
         let run = std::path::Path::new(P7_ROOT);

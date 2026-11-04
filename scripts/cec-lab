@@ -2621,7 +2621,7 @@ def p11_run_path(path):
 
 
 def nam_s10_run_path(path):
-    return Path(path) in (ROOT / ".local/CEC-NAM/S10/run-01/native", ROOT / ".local/CEC-NAM/S10/preflight-02/native")
+    return Path(path) in (ROOT / ".local/CEC-NAM/S10/run-01/native", ROOT / ".local/CEC-NAM/S10/preflight-03/native")
 
 
 def _current_local_topology(plan):

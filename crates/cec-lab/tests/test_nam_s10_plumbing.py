@@ -25,9 +25,10 @@ class NamS10Startup(unittest.TestCase):
         for profile in ('dpos_i5','dpos_p3','dpos_p5','dpos_p6','dpos_p7','dpos_p9','dpos_p10','dpos_p11'):
             self.assertFalse(lab._current_local_topology(dict(selected,**{profile:{}})))
         self.assertTrue(lab.nam_s10_run_path(ROOT/'.local/CEC-NAM/S10/run-01/native'))
-        self.assertTrue(lab.nam_s10_run_path(ROOT/'.local/CEC-NAM/S10/preflight-02/native'))
+        self.assertTrue(lab.nam_s10_run_path(ROOT/'.local/CEC-NAM/S10/preflight-03/native'))
         for path in (ROOT/'.local/CEC-NAM/S09/run-01/native',ROOT/'.local/CEC-NAM/S10/run-02/native',
-                     ROOT/'.local/CEC-NAM/S10/preflight-01/native',ROOT/'.local/CEC-NAM/S10/preflight-03/native'):
+                     ROOT/'.local/CEC-NAM/S10/preflight-01/native',ROOT/'.local/CEC-NAM/S10/preflight-02/native',
+                     ROOT/'.local/CEC-NAM/S10/preflight-04/native'):
             self.assertFalse(lab.nam_s10_run_path(path))
 
     def test_actual_guard_selection_and_distinct_prior_profile(self):
@@ -76,12 +77,13 @@ class NamS10Startup(unittest.TestCase):
                 original_generator_sha256='generator',original_driver_sha256='driver',original_runtime_sha256='foreign'))
         run._nam_supply_controller=(hashlib.sha256((json.dumps(build,sort_keys=True,separators=(',',':'))+'\n').encode()).hexdigest(),build)
         with patch.object(lab,'digest',side_effect=lambda path:'runtime' if path.name=='runtime.json' else 'manifest'):
-            for suffix in ('preflight-02','run-01'):
+            for suffix in ('preflight-03','run-01'):
                 run.path=ROOT/'.local/CEC-NAM/S10'/suffix/'native'
                 with self.assertRaisesRegex(lab.LabError,'NAM_SUPPLY_CONTROLLER_ORIGINAL_CONTEXT'):
                     run._check_nam_supply_controller()
-            run.path=ROOT/'.local/CEC-NAM/S10/preflight-01/native'
-            with self.assertRaisesRegex(lab.LabError,'NAM_SUPPLY_CONTROLLER_SCOPE'):
-                run._check_nam_supply_controller()
+            for suffix in ('preflight-01','preflight-02','preflight-04'):
+                run.path=ROOT/'.local/CEC-NAM/S10'/suffix/'native'
+                with self.assertRaisesRegex(lab.LabError,'NAM_SUPPLY_CONTROLLER_SCOPE'):
+                    run._check_nam_supply_controller()
 
 if __name__ == '__main__':unittest.main()

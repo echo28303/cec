@@ -4854,7 +4854,7 @@ mod archive_reader_codec_tests {
                 assert!(s28_archive_run(&invalid).is_err());
             }
         }
-        for name in ["preflight-01", "preflight-03", "run-02"] {
+        for name in ["preflight-01", "preflight-02", "preflight-04", "run-02"] {
             assert!(
                 local_archive_capacity(
                     &Path::new(cec_core::pndr_nam_s10_binding::RUN_ROOT)
@@ -4878,6 +4878,31 @@ mod archive_reader_codec_tests {
         assert!(cec_core::pndr_nam_s10_binding::is_fixture_root(&root));
         for role in ["p", "q", "r"] {
             verify_s28_endpoint_authority(&root.join(role).join("c.sock")).unwrap();
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    #[ignore = "read-only signed authority verification at the shared transport boundary"]
+    fn nam_s10_transport_retained_authority_files_verify() {
+        let root = std::path::PathBuf::from(
+            std::env::var("CEC_S10_AUTHORITY_READBACK_ROOT").expect("explicit retained root"),
+        );
+        assert!(cec_core::pndr_nam_s10_binding::is_fixture_root(&root));
+        for role in ["p", "q", "r"] {
+            let endpoint = root.join(role).join("c.sock");
+            cec_core::pndr_s28_grant::verify_local_endpoint_files(
+                &endpoint,
+                cec_core::pndr_publication::Capacity::DposI5LocalV1.identity(),
+            )
+            .unwrap();
+            assert!(
+                cec_core::pndr_s28_grant::verify_local_endpoint_files(
+                    &endpoint,
+                    cec_core::pndr_publication::Capacity::S28LocalV1.identity(),
+                )
+                .is_err()
+            );
         }
     }
 

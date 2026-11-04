@@ -7,7 +7,7 @@ use serde_json::Value;
 pub const RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/run-01";
 
 pub const PREFLIGHT_ROOT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-02";
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-03";
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     [RUN_ROOT, PREFLIGHT_ROOT]
         .into_iter()
@@ -60,7 +60,7 @@ mod tests {
             assert!(verify(&foreign).is_err());
         }
         assert!(verify(&binding(crate::pndr_nam_binding::RUN_ROOT)).is_err());
-        for suffix in ["preflight-01", "preflight-03"] {
+        for suffix in ["preflight-01", "preflight-02", "preflight-04"] {
             let rejected = format!("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/{suffix}");
             assert!(verify(&binding(&rejected)).is_err());
             assert!(!is_fixture_root(std::path::Path::new(&rejected)));
