@@ -1207,7 +1207,8 @@ class Run:
                                     ROOT / ".local/CEC-NAM/S08/integration-run-02/native"))
                  or (ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source")
                      and self.path == ROOT / ".local/CEC-DPoS/S04-I5/run-r3-01/native"
-                     and getattr(self, "_dpos_i5", False) is True))
+                     and getattr(self, "_dpos_i5", False) is True)
+                 or (getattr(self, "_nam_s10", False) is True and nam_s10_run_path(self.path)))
                 and getattr(self, "_context", None) is None and self.runtime_selection is None
                 and getattr(self, "_s28_node_selection", None) is None,
                 "NAM_SUPPLY_CONTROLLER_SCOPE")
@@ -2371,13 +2372,35 @@ class Run:
                     time.sleep(0.1)
                 require(not pending, "ABCI_STARTUP_TIMEOUT")
                 if not native:
-                    observed = [self.public_request(operator["api_address"], {"operation":"get_health"}, timeout=5)
-                                for operator in self.manifest["validators"]]
-                    require(all(row.get("config_hash_hex") == self.manifest["config_hash_hex"]
-                                and row.get("profile_id_hex") == self.manifest["profile_id_hex"] for row in observed),
-                            "NAM_S10_NODE_ONLY_CONTEXT")
+                    observed = {}
+                    pending = list(self.manifest["validators"])
+                    while pending and time.monotonic() < deadline:
+                        for operator in pending[:]:
+                            record = self.latest(processes, operator["operator_id"], "node")
+                            require(record is not None and self.check_process(record), "NODE_STARTUP_FAILED")
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            try:
+                                row = self.public_request(operator["api_address"], {"operation":"get_health"},
+                                                          timeout=min(5, remaining))
+                            except urllib.error.HTTPError:
+                                raise
+                            except (urllib.error.URLError, ConnectionError, TimeoutError):
+                                continue
+                            require(row.get("config_hash_hex") == self.manifest["config_hash_hex"]
+                                    and row.get("profile_id_hex") == self.manifest["profile_id_hex"],
+                                    "NAM_S10_NODE_ONLY_CONTEXT")
+                            observed[operator["operator_id"]] = row
+                            pending.remove(operator)
+                        if pending:
+                            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+                    require(not pending, "NAM_S10_NODE_ONLY_API_TIMEOUT")
+                    require(all(self.check_process(self.latest(processes, operator["operator_id"], "node"))
+                                for operator in self.manifest["validators"]), "NODE_STARTUP_FAILED")
                     return {"status":"NODES_READY", "run_id":self.manifest["run_id"],
-                            "engine_launches":0, "native_signing_state_unchanged":True, "health":observed}
+                            "engine_launches":0, "native_signing_state_unchanged":True,
+                            "health":[observed[operator["operator_id"]] for operator in self.manifest["validators"]]}
                 for operator in self.manifest["validators"]:
                     record = self.spawn(operator, "engine", processes)
                     if record["pid"] not in initial_ids:

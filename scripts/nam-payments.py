@@ -1310,6 +1310,7 @@ class Journey:
         self.coordinator = select_provider_daemon(effective_runtime, provider_daemon_build)
         need(set(self.coordinator) == {'path', 'sha256_hex'}, 'COORDINATOR_PIN_REQUIRED')
         controller_id, controller_metadata, controller_path = select_controller(self.runtime, controller_build)
+        self.controller_sha256 = None if controller_path is None else sha(controller_path)
         previous_repository = os.environ.get('CEC_LAB_REPOSITORY')
         os.environ['CEC_LAB_REPOSITORY'] = str(C)
         try:
@@ -2338,6 +2339,7 @@ class Journey:
         bindings=read(ROOT/'artifact-bindings.json')
         role_hashes={role:row['sha256'] for role,row in bindings['runtime']['roles'].items()}
         role_hashes.update({role:row['sha256_hex'] for role,row in self.roles.items() if role!='helper'})
+        role_hashes['driver'] = self.controller_sha256
         if retained is not None:return
         save(ROOT/'result.json',dict(status='PASS',scope='disposable frozen-role preflight' if ROOT==FEE_PREFLIGHT_ROOT else 'primary shared native fee journey',
             accounting=accounting,F=height,replay_capture=str(folder.relative_to(ROOT)),replay_stdout_sha256=sha(folder/'stdout'),
