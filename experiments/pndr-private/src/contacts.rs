@@ -1,5 +1,4 @@
 //! Inactive contact planning. No financial release, directory transport or active writer.
-use super::authority_vault as vault;
 use crate::nd1::{Context, Purpose};
 use cec_crypto::pndr_contacts as sig;
 use hpke::{Deserializable, Kem, Serializable, kem::XWing};
@@ -31,9 +30,7 @@ pub enum Error {
     Future,
     NeedsAuthenticatedRefresh,
     ClockRollback,
-    Guarded,
     MissingState,
-    Vault,
     Association,
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -80,12 +77,6 @@ impl TrustedContext {
             generation,
         )
         .map_err(|_| Error::Context)
-    }
-    fn matches_enrollment(&self, e: &vault::Enrollment) -> bool {
-        self.network == e.network
-            && self.config == e.config
-            && self.profile == e.profile
-            && self.genesis == e.genesis
     }
 }
 /// An issuer-side body. Its public fields do not constitute an authenticated selection.
@@ -673,81 +664,6 @@ fn decode_state(b: &[u8]) -> Result<DecodedState> {
         pending,
     })
 }
-fn writer_state(grant: vault::DomainGrant) -> Result<DecodedState> {
-    let raw = grant.writer_record().map_err(|_| Error::Vault)?;
-    let (_, state) = vault::writer_parts(&raw).map_err(|_| Error::Vault)?;
-    let decoded = decode_state(state)?;
-    if !decoded
-        .contact
-        .context
-        .matches_enrollment(&grant.enrollment)
-    {
-        return Err(Error::Context);
-    }
-    Ok(decoded)
-}
-/// Ordinary unlock requires the original local backend through the actual S07 Owner.
-pub struct UnlockedContactState(DecodedState);
-impl UnlockedContactState {
-    pub fn from_owner(owner: &vault::Owner) -> Result<Self> {
-        Ok(Self(writer_state(owner.grant(vault::Domain::Writer))?))
-    }
-    pub fn contact(&self) -> &ContactState {
-        &self.0.contact
-    }
-    pub fn exact_pending(&self) -> &[u8] {
-        &self.0.pending
-    }
-}
-/// Owns the actual GuardedRecovered. No contact getter, raw decode, unguard or
-/// new-send material API. Signatures cannot upgrade S07 recovery into a writer.
-pub struct GuardedContactState {
-    recovered: vault::GuardedRecovered,
-    state: DecodedState,
-}
-impl GuardedContactState {
-    pub fn attach(recovered: vault::GuardedRecovered) -> Result<Self> {
-        let state = writer_state(recovered.grant(vault::Domain::Writer))?;
-        Ok(Self { recovered, state })
-    }
-    pub fn attach_with_floor(
-        recovered: vault::GuardedRecovered,
-        independent_floor: &ContactFloor,
-    ) -> Result<Self> {
-        let guarded = Self::attach(recovered)?;
-        independent_floor.check(&guarded.state.contact)?;
-        Ok(guarded)
-    }
-    pub fn generation(&self) -> u64 {
-        self.state.contact.generation
-    }
-    pub fn accepted_time_highwater(&self) -> u64 {
-        self.state.contact.highwater
-    }
-    pub fn conflicted(&self) -> bool {
-        self.state.contact.conflict
-    }
-    pub fn pending_len(&self) -> usize {
-        self.state.pending.len()
-    }
-    /// Observation only; even an acceptable signed record emits no selection.
-    pub fn observe_record(&self, record: &[u8], trusted_now: u64) -> Result<()> {
-        match self.state.contact.plan_update(record, trusted_now)? {
-            PlannedUpdate::Accepted(_) => Ok(()),
-            PlannedUpdate::Conflict(_) => Err(Error::Conflict),
-        }
-    }
-    pub fn request_new_send(&self) -> Result<()> {
-        Err(Error::Guarded)
-    }
-    pub fn request_live_writer(&self) -> Result<()> {
-        self.recovered
-            .grant(vault::Domain::Writer)
-            .request_live_writer()
-            .map_err(|_| Error::Guarded)
-    }
-}
-
 /// Private associations only; never an S06 header or chain projection.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NoticeAssociations {

@@ -126,8 +126,6 @@ version = "0.1.0"
 dependencies = [
  "cec-nam",
  "hex",
- "incrementalmerkletree",
- "nonempty",
  "orchard",
  "rand",
  "rand_core 0.10.1",
@@ -510,12 +508,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "halo2_legacy_pdqsort"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47716fe1ae67969c5e0b2ef826f32db8c3be72be325e1aa3c1951d06b5575ec5"
-
-[[package]]
 name = "halo2_poseidon"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -536,7 +528,6 @@ dependencies = [
  "blake2b_simd",
  "ff",
  "group",
- "halo2_legacy_pdqsort",
  "indexmap",
  "maybe-rayon",
  "pasta_curves",
@@ -811,9 +802,7 @@ dependencies = [
  "fpe",
  "getset",
  "group",
- "halo2_gadgets",
  "halo2_poseidon",
- "halo2_proofs",
  "hex",
  "incrementalmerkletree",
  "lazy_static",
@@ -826,7 +815,6 @@ dependencies = [
  "serde",
  "sinsemilla",
  "subtle",
- "tracing",
  "visibility",
  "zcash_note_encryption",
  "zcash_spec",

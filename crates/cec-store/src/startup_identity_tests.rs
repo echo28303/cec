@@ -7,8 +7,8 @@ use crate::{
     guard::{Guard, write_new_private},
 };
 use cec_core::{Id, cj};
-use cec_crypto::{NativeCrypto, ProfileArtifacts};
-use cec_ledger::{Ledger, NetworkDescriptor, generate_genesis};
+use cec_crypto::NativeCrypto;
+use cec_ledger::Ledger;
 use ed25519_dalek::SigningKey;
 use libp2p_identity::Keypair;
 use serde_json::json;
@@ -216,31 +216,104 @@ fn unbound_identity_requires_exact_pristine_bytes() {
 }
 
 fn empty_genesis(crypto: &NativeCrypto, key: Id, nonce: u8) -> Ledger {
+    use cec_nam::{
+        fees::{ResourcePolicy, ResourceUsage},
+        genesis::{self, Trust},
+        note::{FieldBytes, NATIVE},
+        proof::Artifacts,
+        registry::GenesisConfig,
+        supply::{self, Allocation, Bootstrap, NativeSupply},
+    };
+    use std::sync::{Arc, OnceLock};
+    static ARTIFACTS: OnceLock<Arc<Artifacts>> = OnceLock::new();
+    let artifacts = ARTIFACTS
+        .get_or_init(|| Arc::new(Artifacts::derive().unwrap()))
+        .clone();
+    let policy = ResourcePolicy {
+        weights: ResourceUsage {
+            public_bytes: 1,
+            decode_items: 1,
+            monetary_proofs: 1,
+            auth_signatures: 1,
+            state_queries: 1,
+            nullifier_writes: 1,
+            output_appends: 1,
+        },
+        max_public_bytes: 1_048_576,
+        max_work: 2_000_000,
+    };
+    let bootstrap = Bootstrap {
+        network: [nonce; 32],
+        native_precision: 0,
+        admission_key: SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes(),
+    }
+    .encode()
+    .unwrap();
+    let registry = supply::encode_registry(
+        &NativeSupply {
+            precision: 0,
+            genesis_issued: supply::GENESIS_CEC,
+            future_issued: 0,
+            burned: 0,
+            eligible_rewards: 0,
+        },
+        &[],
+    )
+    .unwrap();
+    let mut owner = [0; 32];
+    owner[0] = 1;
+    let allocations = supply::encode_allocations(&[Allocation {
+        asset: NATIVE,
+        ordinal: 0,
+        amount: supply::GENESIS_CEC.try_into().unwrap(),
+        owner: FieldBytes::new(owner).unwrap(),
+    }])
+    .unwrap();
+    let genesis_bytes = genesis::build(
+        &GenesisConfig {
+            bootstrap: &bootstrap,
+            registry: &registry,
+            allocations: &allocations,
+        },
+        artifacts.identity(),
+        policy.id().unwrap(),
+    )
+    .unwrap();
+    let trust = Trust {
+        artifact: genesis::artifact_identity(&genesis_bytes),
+        proof: artifacts.identity(),
+        policy: policy.id().unwrap(),
+    };
     let comet = SigningKey::from_bytes(&[17; 32]).verifying_key().to_bytes();
-    let peer = Keypair::generate_ed25519()
+    let peer = Keypair::ed25519_from_bytes([18; 32])
+        .unwrap()
         .public()
         .to_peer_id()
         .to_string();
-    let raw = cj::encode(&json!({
-        "schema_version": "cec-network-descriptor-v0", "protocol_version": 0, "epoch": 0,
-        "network_nonce_hex": hex::encode([nonce; 32]), "mode": "cec",
-        "profile_id_hex": hex::encode(cec_crypto::reference_profile_id()),
-        "roster": [{"cec_public_key_hex": hex::encode(key), "comet_public_key_hex": hex::encode(comet),
-                    "transport_peer_id": peer}],
-        "fixed_fee_atomic": "1",
-        "consensus_limits": {"max_transaction_bytes": 65536, "max_frame_bytes": 65536,
-                             "max_checkpoint_bytes": 1048576, "max_checkpoint_transactions": 64}
-    }))
-    .unwrap();
-    let descriptor = NetworkDescriptor::parse(&raw).unwrap();
-    let genesis = generate_genesis(crypto, &descriptor, &[]).unwrap();
-    Ledger::initialize(crypto, &raw, &genesis.metadata, &genesis.bundles).unwrap()
+    let descriptor = cj::encode(&json!({
+        "schema_version":"cec-network-nam-v1", "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()),
+        "roster":[{"cec_public_key_hex":hex::encode(key),"comet_public_key_hex":hex::encode(comet),"transport_peer_id":peer}],
+        "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
+        "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()}
+    })).unwrap();
+    let initialization = cec_ledger::InitializationTrust {
+        genesis: trust,
+        descriptor: cec_ledger::descriptor_digest(&descriptor),
+    };
+    Ledger::initialize_nam(
+        crypto,
+        artifacts,
+        &descriptor,
+        &genesis_bytes,
+        &initialization,
+    )
+    .unwrap()
 }
 
 #[test]
-#[ignore = "genuine active-profile KAT and new private disk fixtures; requires qualified artifacts"]
+#[ignore = "current NAM artifacts and fresh private disk fixtures; no network"]
 fn writer_context_refusal_precedes_tail_and_pending_recovery() {
-    let crypto = NativeCrypto::checked_new().unwrap();
+    let crypto = NativeCrypto::new();
     for (pending, torn) in [(false, false), (true, false), (false, true), (true, true)] {
         let root = directory("writer-context-refusal");
         let cfg = config(&root);
@@ -248,13 +321,7 @@ fn writer_context_refusal_precedes_tail_and_pending_recovery() {
         let genesis = empty_genesis(&crypto, identity.public_key(), 1);
         let foreign = empty_genesis(&crypto, identity.public_key(), 2);
         assert_ne!(genesis.context(), foreign.context());
-        let writer = DurableWriter::create(
-            cfg.clone(),
-            identity,
-            genesis.clone(),
-            ProfileArtifacts::embedded(),
-        )
-        .unwrap();
+        let writer = DurableWriter::create_nam(cfg.clone(), identity, genesis.clone()).unwrap();
         if pending {
             writer.inject(crate::tests::Fault {
                 point: crate::tests::Point::AfterPrepare,
@@ -271,12 +338,12 @@ fn writer_context_refusal_precedes_tail_and_pending_recovery() {
         }
         let before = image(&root);
         assert!(matches!(
-            DurableWriter::open(cfg.clone(), foreign, ProfileArtifacts::embedded()),
+            DurableWriter::open_nam(cfg.clone(), foreign),
             Err(StoreError::HistoryUnavailable)
         ));
         assert_eq!(image(&root), before);
         // The same retained history remains recoverable only in its exact context.
-        let recovered = DurableWriter::open(cfg, genesis, ProfileArtifacts::embedded()).unwrap();
+        let recovered = DurableWriter::open_nam(cfg, genesis).unwrap();
         assert_eq!(recovered.committed_head().unwrap().height, 0);
         assert_eq!(
             recovered.status().unwrap().durable_sequence,
@@ -287,23 +354,15 @@ fn writer_context_refusal_precedes_tail_and_pending_recovery() {
 }
 
 #[test]
-#[ignore = "genuine active-profile KAT and new private disk fixtures; requires qualified artifacts"]
+#[ignore = "current NAM artifacts and fresh private disk fixtures; no network"]
 fn interrupted_initialization_requires_exact_context_before_db_creation() {
-    let crypto = NativeCrypto::checked_new().unwrap();
+    let crypto = NativeCrypto::new();
     let root = directory("pending-initialization");
     let cfg = config(&root);
     let identity = ProvisionedIdentity::provision(&cfg.identity).unwrap();
     let genesis = empty_genesis(&crypto, identity.public_key(), 1);
     let foreign = empty_genesis(&crypto, identity.public_key(), 2);
-    drop(
-        DurableWriter::create(
-            cfg.clone(),
-            identity,
-            genesis.clone(),
-            ProfileArtifacts::embedded(),
-        )
-        .unwrap(),
-    );
+    drop(DurableWriter::create_nam(cfg.clone(), identity, genesis.clone()).unwrap());
     let path = cfg.identity.join("cec-continuity.bin");
     let raw = fs::read(&path).unwrap();
     write_new_private(&root.join("retained-complete-initialization.bin"), &raw).unwrap();
@@ -321,20 +380,20 @@ fn interrupted_initialization_requires_exact_context_before_db_creation() {
     append_torn_frame(&path);
     let before = image(&root);
     assert!(matches!(
-        DurableWriter::open(cfg.clone(), foreign, ProfileArtifacts::embedded()),
+        DurableWriter::open_nam(cfg.clone(), foreign),
         Err(StoreError::HistoryUnavailable)
     ));
     assert!(!cfg.database.exists());
     assert_eq!(image(&root), before);
-    let recovered = DurableWriter::open(cfg, genesis, ProfileArtifacts::embedded()).unwrap();
+    let recovered = DurableWriter::open_nam(cfg, genesis).unwrap();
     assert_eq!(recovered.status().unwrap().durable_sequence, 1);
     assert_eq!(recovered.committed_head().unwrap().height, 0);
 }
 
 #[test]
-#[ignore = "genuine active-profile KAT and new private disk fixtures; requires qualified artifacts"]
+#[ignore = "current NAM artifacts and fresh private disk fixtures; no network"]
 fn create_and_open_refuse_initless_or_torn_identity_without_mutation() {
-    let crypto = NativeCrypto::checked_new().unwrap();
+    let crypto = NativeCrypto::new();
     for incomplete in [false, true] {
         let root = directory("initless-refusal");
         let cfg = config(&root);
@@ -345,13 +404,13 @@ fn create_and_open_refuse_initless_or_torn_identity_without_mutation() {
         }
         let before = image(&root);
         assert!(matches!(
-            DurableWriter::open(cfg.clone(), genesis.clone(), ProfileArtifacts::embedded()),
+            DurableWriter::open_nam(cfg.clone(), genesis.clone()),
             Err(StoreError::HistoryUnavailable)
         ));
         assert_eq!(image(&root), before);
         if incomplete {
             assert!(matches!(
-                DurableWriter::create(cfg.clone(), identity, genesis, ProfileArtifacts::embedded()),
+                DurableWriter::create_nam(cfg.clone(), identity, genesis),
                 Err(StoreError::HistoryUnavailable)
             ));
             assert!(!cfg.database.exists());

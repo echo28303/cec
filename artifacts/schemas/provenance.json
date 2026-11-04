@@ -1,6 +1,0 @@
-{
-  "source": "../CEC-v0-Specification-Pack/schemas/crypto-lock.schema.json",
-  "destination": "artifacts/schemas/crypto-lock.schema.json",
-  "sha256": "937fabe7b032ee7e3c02b49d2e64ed3c12dab340e09eeecaf2c7e0ea590db736",
-  "purpose": "validate required P0 crypto lock without modifying the original schema"
-}

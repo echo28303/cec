@@ -152,11 +152,7 @@ impl SendRequestData {
         }
     }
     pub(crate) fn matches_intent(&self, intent: &IntentData) -> Result<bool> {
-        Ok(intent.amount
-            == (self.legs.len() as u64).max(u64::from(
-                self.supply.is_some() || self.contribution.is_some(),
-            ))
-            && intent.receiver.as_slice() == self.intent_commitment()?.as_slice())
+        Ok(intent.receiver.as_slice() == self.intent_commitment()?.as_slice())
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,7 +334,6 @@ impl WalletStore {
             || (request.supply.is_some() && request.contribution.is_some())
             || (request.reserve_only
                 && (request.supply.is_some() || request.contribution.is_some()))
-            || intent.original.is_some()
             || request.command != intent.id
             || request.local_command == [0; 16]
             || !request.matches_intent(&intent)?
@@ -497,7 +492,7 @@ impl WalletStore {
             .pndr_send_request(&row.command)?
             .ok_or(WalletError::Artifact)?;
         let intent = self.intent_data(&row.command)?;
-        if intent.original.is_some() || !request.matches_intent(&intent)? {
+        if !request.matches_intent(&intent)? {
             return Err(WalletError::Artifact);
         }
         if let Some(old) = self.pndr_outbox(&row.command)? {
@@ -508,10 +503,7 @@ impl WalletStore {
             };
         }
         for nf in &intent.inputs {
-            if self
-                .lock_data(nf)?
-                .is_none_or(|l| l.original != intent.id || l.current_child.is_some())
-            {
+            if self.lock_data(nf)?.is_none_or(|l| l.original != intent.id) {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
@@ -520,9 +512,7 @@ impl WalletStore {
             &row.bytes,
             &intent.inputs,
             scope,
-            None,
-            true,
-            Some(row.command),
+            row.command,
             Some((key(OUTBOX, &row.command), encode(row)?)),
         )?;
         Ok(())
@@ -676,10 +666,7 @@ impl WalletStore {
                     return Err(WalletError::Artifact);
                 }
                 let intent = self.intent_data(&request.command)?;
-                if !request.matches_intent(&intent)?
-                    || intent.original.is_some()
-                    || request.memo.len() > 512
-                {
+                if !request.matches_intent(&intent)? || request.memo.len() > 512 {
                     return Err(WalletError::Artifact);
                 }
                 if let Some(row) = self.pndr_outbox(&request.command)? {
@@ -695,10 +682,7 @@ impl WalletStore {
                         CurrentState::Checkpointed | CurrentState::ConditionalRetired
                     ) {
                         for nf in &intent.inputs {
-                            if self
-                                .lock_data(nf)?
-                                .is_none_or(|l| l.original != row.tx || l.current_child.is_some())
-                            {
+                            if self.lock_data(nf)?.is_none_or(|l| l.original != row.tx) {
                                 return Err(WalletError::RecoveryGuarded);
                             }
                         }
@@ -725,10 +709,7 @@ impl WalletStore {
                         continue;
                     }
                     for nf in &intent.inputs {
-                        if self
-                            .lock_data(nf)?
-                            .is_none_or(|l| l.original != intent.id || l.current_child.is_some())
-                        {
+                        if self.lock_data(nf)?.is_none_or(|l| l.original != intent.id) {
                             return Err(WalletError::RecoveryGuarded);
                         }
                     }
@@ -839,7 +820,6 @@ mod audit_tests {
             bytes: blob.clone(),
             owned_real_inputs: Vec::new(),
             candidate_scope: Vec::new(),
-            original: None,
             sequence: 1,
         };
         let mut rows = vec![

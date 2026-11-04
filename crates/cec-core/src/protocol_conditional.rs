@@ -35,10 +35,8 @@ impl LocalState {
             && !self.checkpoint_tx.contains(&payment.tx)
             && !self.invalidated(payment)
             && payment.nullifiers.iter().all(|nf| {
-                !self.sealed.contains(nf)
-                    && !self.active_conflict(&self.certified_owner, nf, payment.tx)
+                !self.active_conflict(&self.certified_owner, nf, payment.tx)
                     && !self.active_conflict(&self.active_reservations, nf, payment.tx)
-                    && !self.active_owner(&self.recovery_owner, nf)
             })
     }
     /// Learn an authenticated Reserve exclusion without manufacturing an
@@ -56,11 +54,11 @@ impl LocalState {
             return Err(Error::AlreadyCheckpointed);
         }
         self.check_learned(target, true)?;
-        if target.nullifiers.iter().any(|nf| {
-            self.sealed.contains(nf)
-                || self.active_conflict(&self.certified_owner, nf, target.tx)
-                || self.active_owner(&self.recovery_owner, nf)
-        }) {
+        if target
+            .nullifiers
+            .iter()
+            .any(|nf| self.active_conflict(&self.certified_owner, nf, target.tx))
+        {
             return Err(Error::CertifiedConflict);
         }
         let known = self.facts.contains_key(&target.tx);
@@ -213,9 +211,7 @@ impl LocalState {
         let mut union = BTreeSet::new();
         for nf in &target.nullifiers {
             if !union.insert(*nf)
-                || self.sealed.contains(nf)
                 || self.active_conflict(&self.certified_owner, nf, target.tx)
-                || self.active_owner(&self.recovery_owner, nf)
                 || self
                     .finalized_owner
                     .get(nf)
@@ -226,10 +222,8 @@ impl LocalState {
         }
         for nf in &contribution.nullifiers {
             if !union.insert(*nf)
-                || self.sealed.contains(nf)
                 || self.active_conflict(&self.certified_owner, nf, contribution.tx)
                 || self.active_conflict(&self.active_reservations, nf, contribution.tx)
-                || self.active_owner(&self.recovery_owner, nf)
                 || self
                     .finalized_owner
                     .get(nf)

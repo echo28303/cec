@@ -1544,13 +1544,7 @@ fn audit_ordinary_inventory(
     owned: &mut OwnedNotes,
 ) -> Result<()> {
     let metadata = store.metadata()?.clone();
-    if metadata.active_recovery != 0
-        || metadata.swap_count != 0
-        || metadata.native_control_count != 0
-        || metadata.seed_only_guard
-        || metadata.contradiction_guard
-        || metadata.completion.recovery_open != 0
-    {
+    if metadata.seed_only_guard || metadata.contradiction_guard {
         return Err(WalletError::RecoveryGuarded);
     }
     let progress = store.pndr_progress()?;
@@ -1649,7 +1643,6 @@ fn audit_ordinary_inventory(
                 || checked.body().kind != cec_nam::operation::Kind::Transfer
                 || checked.body().context != *d.nam_context()
                 || !view.accepted_root(&checked.body().root.bytes())?
-                || op.original.is_some()
                 || op.owned_real_inputs != intent.inputs
                 || op.candidate_scope
                     != checked

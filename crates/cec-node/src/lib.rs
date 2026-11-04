@@ -14,27 +14,19 @@ mod peer;
 mod publication;
 mod publish_reference;
 mod receipt_relay;
-mod recovery;
 pub mod runtime;
-mod swap;
 mod work;
 
 #[cfg(test)]
 mod low_disk_tests;
 #[cfg(test)]
-mod never_committed_root_tests;
-#[cfg(test)]
 mod p1_native_fault_tests;
-#[cfg(test)]
-mod private_output_tests;
-#[cfg(test)]
-mod publish_reference_genuine_tests;
 
 pub use cec_api::Request as ApiRequest;
 
 use cec_api::{Code, Request, Response, Result};
 use cec_core::{Id, wire::Context};
-use cec_ledger::{Mode, NetworkDescriptor};
+use cec_ledger::NetworkDescriptor;
 use cec_store::{ArtifactKind, DurableWriter};
 use metrics::{Diagnostic, Origin, Outcome, Stage};
 use serde_json::{Value, json};
@@ -59,7 +51,7 @@ pub struct Node {
     ready: AtomicBool,
     workers: Arc<Semaphore>,
     readers: Arc<Semaphore>,
-    recovery_collectors: Arc<Semaphore>,
+    fee_collectors: Arc<Semaphore>,
     queue: mpsc::Sender<Vec<u8>>,
     collecting: Mutex<BTreeSet<Id>>,
     failures: Mutex<BTreeMap<Id, Code>>,
@@ -230,17 +222,15 @@ impl Node {
         work::wait_and_run(self.workers.clone(), Duration::from_secs(30), f).await
     }
     async fn validate(self: &Arc<Self>, payment: Vec<u8>) -> Result<Id> {
-        let kind = peer::payment_kind(self, &payment)?;
-        self.validate_observed_for(payment, kind)
+        self.validate_observed_for(payment)
             .await
             .map_err(|(code, _)| code)
     }
     async fn validate_observed_for(
         self: &Arc<Self>,
         payment: Vec<u8>,
-        kind: u8,
     ) -> std::result::Result<Id, (Code, Origin)> {
-        peer::cheap_payment_for(self, &payment, kind).map_err(|code| (code, Origin::Validation))?;
+        peer::cheap_payment(self, &payment).map_err(|code| (code, Origin::Validation))?;
         let node = self.clone();
         let started = Instant::now();
         let observation = self.metrics.bench_enabled().then(|| {
@@ -284,9 +274,6 @@ impl Node {
                     {
                         return Err(Code::AlreadyCheckpointed);
                     }
-                    if kind == 1 && verified.nullifiers().iter().any(|nf| ledger.is_sealed(nf)) {
-                        return Err(Code::RecoveryGuarded);
-                    }
                     Ok(*verified.tx_id())
                 })();
                 if let Some(event) = observation {
@@ -310,9 +297,6 @@ impl Node {
             .map_err(|code| (code, origin))
     }
     async fn submit_payment(self: &Arc<Self>, payment_b64: String) -> Result<Value> {
-        self.submit_kind(payment_b64, 1).await
-    }
-    async fn submit_kind(self: &Arc<Self>, payment_b64: String, kind: u8) -> Result<Value> {
         self.require_network_admission()?;
         let request_started = self.metrics.bench_timestamp();
         let mut tx = None;
@@ -338,8 +322,7 @@ impl Node {
             );
             request.tx_bytes = tx_bytes;
             self.metrics.bench_event_at(request, request_started);
-            peer::cheap_payment_for(self, &payment, kind)
-                .map_err(|code| (code, Origin::Validation))?;
+            peer::cheap_payment(self, &payment).map_err(|code| (code, Origin::Validation))?;
             // Nested result keeps permit rejection distinct from the closure's storage error.
             let checkpointed = self
                 .read(move |node| {
@@ -377,7 +360,7 @@ impl Node {
                     })?
                     .map_err(|code| (code, Origin::StorageRead));
             }
-            self.validate_observed_for(payment.clone(), kind).await?;
+            self.validate_observed_for(payment.clone()).await?;
             let mut pending = self
                 .collecting
                 .lock()
@@ -652,18 +635,8 @@ impl Node {
             Request::DposP9Control { action } => dpos_p5::control_p9(self.clone(), action, authorization.as_deref()).await,
             Request::DposP11Control { action } => dpos_p5::control_p11(self.clone(), action, authorization.as_deref()).await,
             Request::DposP10Control { action } => dpos_p5::control_p10(self.clone(), action, authorization.as_deref()).await,
-            Request::GetSwapCapabilities => Ok(swap::capabilities(self)),
-            Request::SubmitSwapSeal { lock_b64 } => swap::seal(self.clone(), lock_b64).await,
-            Request::FundSwap { seal_id_hex } => swap::fund(self.clone(), cec_api::id(&seal_id_hex)?).await,
-            Request::ClaimSwap { lock_id_hex, secret_b64 } => {
-                let secret: [u8; 32] = cec_api::decode(&secret_b64, 32)?.try_into().map_err(|_| Code::Malformed)?;
-                swap::release(self.clone(), cec_api::id(&lock_id_hex)?, Some(secret)).await
-            },
-            Request::RefundSwap { lock_id_hex } => swap::release(self.clone(), cec_api::id(&lock_id_hex)?, None).await,
-            Request::GetSwap { lock_id_hex } => swap::status(self.clone(), cec_api::id(&lock_id_hex)?).await,
-            Request::GetSwapReport { seal_id_hex } => swap::report(self.clone(), cec_api::id(&seal_id_hex)?).await,
             Request::GetNetwork => Ok(
-                json!({"network_descriptor_b64":cec_api::encode(self.descriptor.bytes()),"crypto_profile_b64":cec_api::encode(include_bytes!("../../../artifacts/crypto-profile.json")),"network_id_hex":hex::encode(self.context.network),"config_hash_hex":hex::encode(self.context.config),"profile_id_hex":hex::encode(self.context.profile),"genesis_hash_hex":hex::encode(self.genesis.ledger().genesis_hash()),"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"mode":if self.descriptor.mode()==Mode::Cec{"cec"}else{"bft-control"}}),
+                json!({"network_descriptor_b64":cec_api::encode(self.descriptor.bytes()),"network_id_hex":hex::encode(self.context.network),"config_hash_hex":hex::encode(self.context.config),"profile_id_hex":hex::encode(self.context.profile),"genesis_hash_hex":hex::encode(self.genesis.ledger().genesis_hash()),"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"mode":"cec"}),
             ),
             Request::GetNativeValidators { height } => self.native_validators(height).await,
             Request::DryRun { payment_b64 } => {
@@ -677,19 +650,6 @@ impl Node {
             Request::SubmitFeeContribution { target_b64,reserve_b64,payment_b64,slot } => fee_market::contribute(self.clone(),target_b64,reserve_b64,payment_b64,slot,true).await,
             Request::CertifyFeeContribution { target_b64,reserve_b64,payment_b64,slot } => fee_market::contribute(self.clone(),target_b64,reserve_b64,payment_b64,slot,false).await,
             Request::SubmitFeeGroup { group_b64 } => fee_market::submit(self.clone(),group_b64).await,
-            Request::SubmitRecovery { payment_b64 } => {
-                if self.descriptor.recovery_v2_enabled() {
-                    recovery::submit_seal(self.clone(), payment_b64).await
-                } else {
-                    self.submit_kind(payment_b64, 2).await
-                }
-            }
-            Request::ResolveRecovery { seal_id_hex } => recovery::resolve(self.clone(), cec_api::id(&seal_id_hex)?).await,
-            Request::GetRecoveryWork { after_seal_id_hex, limit } => {
-                let after = after_seal_id_hex.map(|value| cec_api::id(&value)).transpose()?;
-                recovery::work(self.clone(), after, limit).await
-            }
-            Request::GetRecoveryReport { seal_id_hex } => recovery::report(self.clone(), cec_api::id(&seal_id_hex)?).await,
             Request::GetFeeContribution {tx_id_hex} => {
                 let id=cec_api::id(&tx_id_hex)?;
                 self.read(move |node|fee_market::query(node,"fee_contribution",id)).await
@@ -710,7 +670,6 @@ impl Node {
                         ArtifactKind::ReservationCertificate
                     }
                     cec_api::ArtifactKind::PublishVote => ArtifactKind::PublishVote,
-                    cec_api::ArtifactKind::RecoverVote => ArtifactKind::RecoverVote,
                     cec_api::ArtifactKind::Receipt => ArtifactKind::Receipt,
                 };
                 let artifact = self.read(move |node| node.writer.artifacts(selected, tx, 1).map_err(error::store)?.pop().ok_or(Code::NotFound)).await?;
@@ -735,7 +694,7 @@ impl Node {
                     json!({"ready":status.ready,"sealed":status.sealed,"installed_root_hex":status.installed.map(hex::encode)})
                 } else { Value::Null };
                 Ok(
-                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire),"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"recovery_count":writer.recovery_count,"recovery_budget":writer.recovery_budget,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire),"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {
@@ -780,7 +739,7 @@ impl Node {
                     let mut storage = metrics::storage(snapshot)?;
                     storage["context"] = json!({
                         "run_id":node.run_id,
-                        "mode":if node.descriptor.mode() == Mode::Cec { "cec" } else { "bft-control" },
+                        "mode":"cec",
                         "network_id_hex":hex::encode(node.descriptor.network_id()),
                         "config_hash_hex":hex::encode(node.context.config),
                         "profile_id_hex":hex::encode(node.context.profile),
@@ -968,25 +927,6 @@ fn dpos_p3_client_admission_is_read_only_before_candidate_decode() {
         Request::SubmitPayment {
             payment_b64: "invalid".into(),
         },
-        Request::SubmitRecovery {
-            payment_b64: "invalid".into(),
-        },
-        Request::ResolveRecovery {
-            seal_id_hex: "invalid".into(),
-        },
-        Request::SubmitSwapSeal {
-            lock_b64: "invalid".into(),
-        },
-        Request::FundSwap {
-            seal_id_hex: "invalid".into(),
-        },
-        Request::ClaimSwap {
-            lock_id_hex: "invalid".into(),
-            secret_b64: "invalid".into(),
-        },
-        Request::RefundSwap {
-            lock_id_hex: "invalid".into(),
-        },
     ] {
         assert!(!reward_only_read_request(&request));
     }
@@ -1002,13 +942,7 @@ pub fn require_network_admission(descriptor: &NetworkDescriptor) -> Result<()> {
 
 #[cfg(test)]
 #[test]
-fn predecessor_descriptors_and_private_lookup_routes_refuse() {
-    assert!(
-        NetworkDescriptor::parse(include_bytes!(
-            "../../../artifacts/ledger-vectors/network-descriptor.json"
-        ))
-        .is_err()
-    );
+fn private_lookup_routes_refuse() {
     // These unsupported routes are refused by the actual strict API parser,
     // before an operation or owned-note/ciphertext lookup can be constructed.
     for raw in [

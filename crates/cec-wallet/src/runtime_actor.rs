@@ -800,7 +800,7 @@ fn run<B: Backend>(
                             | TypedRuntimeCommand::Sync
                             | TypedRuntimeCommand::Pause
                             | TypedRuntimeCommand::Resume
-                            | TypedRuntimeCommand::Policy { .. } => lane == 1,
+                            => lane == 1,
                             _ => lane == 0,
                         };
                         if !valid_lane {
@@ -1674,8 +1674,6 @@ mod late_read_tests {
             verified_height: 7,
             private_scan_height: 7,
             pending_commands: 0,
-            active_recovery_roots: 0,
-            policy_enabled: false,
             paused: false,
             sync_phase: SyncPhase::VerifiedTarget,
             seed_only_guard: false,
@@ -2089,11 +2087,20 @@ mod late_read_tests {
         let command = |operation| TypedRuntimeCommand::ContactPayment { operation };
         let late = || {
             slow.store(true, Ordering::SeqCst);
-            let socket = socket.clone();
-            let request = command(request.clone());
-            let call = thread::spawn(move || runtime_ipc::call(&socket, request).unwrap());
+            let (reply, receiver) = mpsc::sync_channel(1);
+            drop(receiver);
+            actor
+                .channels()
+                .normal
+                .try_send(ActorMessage {
+                    command: command(request.clone()),
+                    reply,
+                })
+                .unwrap_or_else(|_| panic!("LATE_QUOTE_DELIVERY"));
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(call.join().unwrap().status == ResponseStatus::Unknown);
+            // Model the lost receiver directly, as the Status case does. The
+            // production observational budget exceeds this test-owned gate;
+            // exact one-shot cache retrieval below still crosses real IPC.
             let turn = turns.load(Ordering::SeqCst);
             release.try_send(()).unwrap();
             let end = Instant::now() + Duration::from_secs(5);
@@ -2463,9 +2470,9 @@ mod late_read_tests {
         response.status = ResponseStatus::Accepted;
         assert!(LateObservation::capture(LateReadKey::Discover(2), response.clone()).is_none());
         response.status = ResponseStatus::Observed;
-        response.receive_address = Some("unexpected".into());
+        response.payload = status(1).payload;
         assert!(LateObservation::capture(LateReadKey::Discover(2), response.clone()).is_none());
-        response.receive_address = None;
+        response.payload = None;
         response.error_code = Some(ResponseCode::RuntimeRefused);
         assert!(LateObservation::capture(LateReadKey::Discover(2), response.clone()).is_none());
         response.error_code = None;
@@ -2481,7 +2488,13 @@ mod late_read_tests {
         let cached = LateObservation::capture(LateReadKey::Status, guarded).unwrap();
         assert!(cached.response.payload.unwrap().sync_phase == SyncPhase::Guarded);
         let mut malformed = status(1);
-        malformed.receive_address = Some("unexpected".into());
+        malformed.received_spendability = Some(crate::runtime_ipc::ReceivedSpendabilityPayload {
+            included: true,
+            owned_output_count: 1,
+            witness_verified_output_count: 1,
+            verified_height: 1,
+            private_scan_height: 1,
+        });
         assert!(LateObservation::capture(LateReadKey::Status, malformed).is_none());
     }
     #[cfg(feature = "pndr-send-candidate")]

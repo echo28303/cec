@@ -21,7 +21,6 @@ fn claim_cache_binding_separates_compiled_profile_exact_bytes_and_context() {
         network_id: [1; 32],
         config_hash: [2; 32],
         profile_id: [3; 32],
-        fee: 0,
     };
     let artifact = |profile: [u8; 32]| {
         cec_nam::digest(
@@ -180,7 +179,7 @@ fn genuine_claim_dispatch_cache_and_context_rebinding_refusals() {
     assert!(changed.encode().is_err());
     // Even changing BOTH outer context and the canonical public claim context
     // cannot reuse proof bytes under another authenticated verifier context.
-    let mut statement = witness.statement;
+    let mut statement = witness.statement.clone();
     statement.nam_context = changed.body.context.identity();
     changed.body.kind = Kind::DposClaim {
         statement: statement.encode().unwrap(),

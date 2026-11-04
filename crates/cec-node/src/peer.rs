@@ -62,7 +62,6 @@ pub fn artifact_kind(kind: u8) -> Result<ArtifactKind> {
         2 => ArtifactKind::ReservationCertificate,
         3 => ArtifactKind::PublishVote,
         4 => ArtifactKind::Receipt,
-        5 => ArtifactKind::RecoverVote,
         _ => return Err(Code::Malformed),
     })
 }
@@ -76,7 +75,6 @@ pub(crate) fn validate_artifact_emission(
     let phase = match kind {
         ArtifactKind::ReserveVote => Phase::Reserve,
         ArtifactKind::PublishVote => Phase::Publish,
-        ArtifactKind::RecoverVote => Phase::Recover,
         _ => return Ok(()),
     };
     let vote = cec_core::certificate::Vote::decode(bytes).map_err(error::core)?;
@@ -100,7 +98,6 @@ pub(crate) fn validate_response_emission(
     let direct = match kind {
         2 => Some(ArtifactKind::ReserveVote),
         4 => Some(ArtifactKind::PublishVote),
-        12 => Some(ArtifactKind::RecoverVote),
         16 => {
             let vote = cec_core::certificate::Vote::decode(body).map_err(error::core)?;
             if vote.phase != Phase::ConditionalPublish {
@@ -124,7 +121,6 @@ pub(crate) fn validate_response_emission(
     let tx: Id = r.fixed().map_err(error::core)?;
     let selected = match r.u8().map_err(error::core)? {
         3 => Some(ArtifactKind::PublishVote),
-        5 => Some(ArtifactKind::RecoverVote),
         _ => None,
     };
     r.finish().map_err(error::core)?;
@@ -147,20 +143,8 @@ pub(crate) fn validate_response_emission(
     }
 }
 pub fn cheap_payment(node: &Node, raw: &[u8]) -> Result<()> {
-    cheap_payment_for(node, raw, 1)
-}
-/// Public header kinds choose a protocol path only; native verification still
-/// authenticates the complete bytes before signing or ledger acceptance.
-pub fn payment_kind(node: &Node, raw: &[u8]) -> Result<u8> {
-    cheap_payment_for(node, raw, 1)?;
-    Ok(1)
-}
-pub fn cheap_payment_for(node: &Node, raw: &[u8], kind: u8) -> Result<()> {
     node.require_network_admission()?;
     if node.descriptor.dpos_reward_only() {
-        return Err(Code::FastPathDisabled);
-    }
-    if kind != 1 {
         return Err(Code::FastPathDisabled);
     }
     if raw.len() > node.descriptor.limits().max_transaction_bytes {
@@ -214,11 +198,6 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
     }
     let limits = node.descriptor.limits();
     let frame = Frame::decode(bytes, &node.context, limits.max_frame_bytes).map_err(error::core)?;
-    if node.descriptor.mode() == cec_ledger::Mode::BftControl
-        && matches!(frame.message_type, 1 | 3 | 5 | 11)
-    {
-        return Err(Code::FastPathDisabled);
-    }
     let mut r = Reader::new(frame.body, limits.max_frame_bytes).map_err(error::core)?;
     match frame.message_type {
         15 => crate::fee_market::peer_vote(&node, frame.body),
@@ -240,21 +219,6 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
             r.finish().map_err(error::core)?;
             vote(&node, payment, Some(rc))
         }
-        11 => {
-            if !node.descriptor.recovery_enabled() {
-                return Err(Code::FastPathDisabled);
-            }
-            node.require_ready()?;
-            let payment = r.bytes(limits.max_transaction_bytes).map_err(error::core)?;
-            r.finish().map_err(error::core)?;
-            cheap_payment_for(&node, payment, 2)?;
-            node.reservation_space()?;
-            match node.writer.recover(payment).map_err(error::store)? {
-                VoteOutcome::Vote(pending) => Ok((12, pending.vote.encode())),
-                VoteOutcome::AlreadyCheckpointed => Err(Code::AlreadyCheckpointed),
-                VoteOutcome::SafetyHalt => Err(Code::SafetyHalt),
-            }
-        }
         5 => {
             node.require_network_admission()?;
             let compact = crate::receipt_relay::receipt(frame.body)?;
@@ -272,12 +236,6 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
             let tx = r.fixed().map_err(error::core)?;
             let kind_byte = r.u8().map_err(error::core)?;
             r.finish().map_err(error::core)?;
-            if kind_byte == crate::recovery::REPORT_ARTIFACT_KIND {
-                crate::recovery::enabled(&node)?;
-                let artifact = node.writer.recovery_report(tx).map_err(error::store)?;
-                let encoded = crate::recovery::encode_report_artifact(&node, &artifact)?;
-                return Ok((7, response_body(1, &encoded)?));
-            }
             let kind = artifact_kind(kind_byte)?;
             let found = node
                 .writer
@@ -316,7 +274,7 @@ pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
     };
     let payment = match frame.message_type {
         3 if resolved.is_some() => resolved.as_ref()?.0.as_slice(),
-        1 | 3 | 11 => {
+        1 | 3 => {
             let payment = reader.bytes(limits.max_transaction_bytes).ok()?;
             if frame.message_type == 3 {
                 reader
@@ -334,15 +292,16 @@ pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
         }
         _ => return None,
     };
-    node.writer
-        .crypto()
-        .selected_anchor_hint(
-            payment,
-            &node.genesis.ledger().payment_context(),
-            &node.genesis.ledger().genesis_hash(),
-            node.descriptor.payment_profile(),
-        )
-        .ok()
+    // Reuse the descriptor's public ordinary-kind/context gate; a hint does
+    // not need access to any internal verification constructor.
+    node.descriptor.payment_id(payment).ok()?;
+    let candidate = cec_nam::operation::Candidate::decode(payment).ok()?;
+    if candidate.body.context != *node.descriptor.nam_context() || !candidate.body.needs_proof() {
+        return None;
+    }
+    // Unauthenticated DATA from an already rejected request, never proof,
+    // inclusion, eligibility or authority to retry financial signing.
+    Some(candidate.body.root.bytes())
 }
 pub fn parse_vote(
     node: &Node,
@@ -410,18 +369,14 @@ fn vote_response_kind(phase: Phase) -> u8 {
     match phase {
         Phase::Reserve => 2,
         Phase::Publish => 4,
-        Phase::Recover => 12,
         Phase::ConditionalPublish => 16,
     }
 }
 
 #[cfg(test)]
-mod recovery_tests {
+mod emission_tests {
     use super::*;
-    use cec_core::{
-        certificate::{Roster, Vote},
-        wire::Context,
-    };
+    use cec_core::{certificate::Vote, wire::Context};
     use cec_network::fixed;
     use libp2p::identity;
 
@@ -449,10 +404,9 @@ mod recovery_tests {
         let context = context();
         let tx = [5; 32];
         let key = identity::Keypair::generate_ed25519();
-        for (selected, phase, selector, response_kind) in [
-            (ArtifactKind::PublishVote, Phase::Publish, 3, 4),
-            (ArtifactKind::RecoverVote, Phase::Recover, 5, 12),
-        ] {
+        for (selected, phase, selector, response_kind) in
+            [(ArtifactKind::PublishVote, Phase::Publish, 3, 4)]
+        {
             let signed = vote(&key, &context, tx, 0, phase);
             let raw = signed.encode();
             // This is the HTTP cached-artifact dispatch after its read await.
@@ -555,127 +509,6 @@ mod recovery_tests {
                 "status reached signing gate"
             )),
             Ok(())
-        );
-    }
-    #[test]
-    fn recovery_votes_reject_substitutions_and_require_unique_quorum() {
-        let context = context();
-        let tx = [5; 32];
-        let keys = (0..4)
-            .map(|_| identity::Keypair::generate_ed25519())
-            .collect::<Vec<_>>();
-        let roster = Roster::from_keys(
-            &keys
-                .iter()
-                .map(|k| k.public().try_into_ed25519().unwrap().to_bytes())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let mut votes = Vec::new();
-        for (signer, key) in keys.iter().take(3).enumerate() {
-            let signed = vote(key, &context, tx, signer as u32, Phase::Recover);
-            let raw = fixed::encode(&context, 12, [4; 16], &signed.encode(), 65536).unwrap();
-            votes.push(
-                parse_vote_context(
-                    &context,
-                    &roster,
-                    65536,
-                    &raw,
-                    signer as u32,
-                    Phase::Recover,
-                    tx,
-                )
-                .unwrap(),
-            );
-            assert_eq!(
-                parse_vote_context(
-                    &context,
-                    &roster,
-                    65536,
-                    &raw,
-                    (signer + 1) as u32,
-                    Phase::Recover,
-                    tx
-                ),
-                Err(Code::InvalidCertificate)
-            );
-            assert_eq!(
-                parse_vote_context(
-                    &context,
-                    &roster,
-                    65536,
-                    &raw,
-                    signer as u32,
-                    Phase::Recover,
-                    [6; 32]
-                ),
-                Err(Code::InvalidCertificate)
-            );
-            assert_eq!(
-                parse_vote_context(
-                    &context,
-                    &roster,
-                    65536,
-                    &raw,
-                    signer as u32,
-                    Phase::Publish,
-                    tx
-                ),
-                Err(Code::Malformed)
-            );
-            let wrong_type = fixed::encode(&context, 4, [4; 16], &signed.encode(), 65536).unwrap();
-            assert_eq!(
-                parse_vote_context(
-                    &context,
-                    &roster,
-                    65536,
-                    &wrong_type,
-                    signer as u32,
-                    Phase::Recover,
-                    tx
-                ),
-                Err(Code::Malformed)
-            );
-        }
-        assert!(Certificate::collect(&context, &roster, Phase::Recover, tx, &votes[..2]).is_err());
-        assert!(
-            Certificate::collect(
-                &context,
-                &roster,
-                Phase::Recover,
-                tx,
-                &[votes[0].clone(), votes[1].clone(), votes[1].clone()]
-            )
-            .is_err()
-        );
-        let certificate =
-            Certificate::collect(&context, &roster, Phase::Recover, tx, &votes).unwrap();
-        assert_eq!(certificate.phase(), Phase::Recover);
-        let mut wrong = context;
-        wrong.config[0] ^= 1;
-        let signed = vote(&keys[0], &wrong, tx, 0, Phase::Recover);
-        let raw = fixed::encode(&context, 12, [4; 16], &signed.encode(), 65536).unwrap();
-        assert_eq!(
-            parse_vote_context(&context, &roster, 65536, &raw, 0, Phase::Recover, tx),
-            Err(Code::InvalidCertificate)
-        );
-        let ordinary_vote = vote(&keys[0], &context, tx, 0, Phase::Publish);
-        let raw = fixed::encode(&context, 12, [4; 16], &ordinary_vote.encode(), 65536).unwrap();
-        assert_eq!(
-            parse_vote_context(&context, &roster, 65536, &raw, 0, Phase::Recover, tx),
-            Err(Code::InvalidCertificate)
-        );
-        let guarded = fixed::encode(
-            &context,
-            10,
-            [4; 16],
-            &(Code::RecoveryGuarded as u16).to_le_bytes(),
-            65536,
-        )
-        .unwrap();
-        assert_eq!(
-            parse_vote_context(&context, &roster, 65536, &guarded, 0, Phase::Recover, tx),
-            Err(Code::RecoveryGuarded)
         );
     }
 }

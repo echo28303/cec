@@ -304,6 +304,65 @@ fn genuine_conditional_group_handover_stage_reopen_and_retired_funding_reuse() {
     let group_bytes = group.encode().unwrap();
     let mut framed = vec![];
     put_bytes(&mut framed, &group_bytes).unwrap();
+    assert!(initial.verify_payment(&crypto, &addition).is_err());
+    assert!(
+        initial
+            .verify_payment_admission(&crypto, &addition)
+            .is_err()
+    );
+    assert!(
+        initial
+            .validate_retained_payment(&crypto, &addition)
+            .is_err()
+    );
+    // Historical contribution DATA must not gain ordinary receipt/checkpoint
+    // authority, even when paired with genuine conditional evidence.
+    let mut ordinary = Vec::new();
+    put_bytes(&mut ordinary, &addition).unwrap();
+    put_bytes(&mut ordinary, &reserve_bytes).unwrap();
+    put_bytes(&mut ordinary, &conditional.encode().unwrap()).unwrap();
+    let mut orphan = Vec::new();
+    put_bytes(&mut orphan, &ordinary).unwrap();
+    assert!(initial.validate_entry(&crypto, &orphan).is_err());
+    // Reuse this fixture's real proofs/certificates with a fresh public paged
+    // prestate. Engine inputs are synthetic component data, not native replay.
+    let mut pages =
+        PagedLedger::import_genesis(&directory.0.join("row-boundary"), &initial).unwrap();
+    let before = pages.public_root_descriptor().unwrap();
+    let row_context = context(1);
+    let row_native = native(&initial, 1);
+    assert!(
+        pages
+            .prepare_with_native_context(&crypto, row_context, &[orphan], &row_native)
+            .is_err()
+    );
+    assert_eq!(pages.public_root_descriptor().unwrap(), before);
+    let rows = pages
+        .prepare_with_native_context(&crypto, row_context, &[framed.clone()], &row_native)
+        .unwrap();
+    pages.activate(&rows).unwrap();
+    let settled_summary = pages.public_root_descriptor().unwrap();
+    assert!(pages.audit_public_storage(0).is_err());
+    assert_eq!(pages.public_root_descriptor().unwrap(), settled_summary);
+    pages.audit_public_storage(10_000).unwrap();
+    let t = pages.payment(0).unwrap();
+    let mut c = pages.payment(1).unwrap();
+    assert_eq!(t.payment, target);
+    assert_eq!(c.payment, addition);
+    assert_eq!(t.checked_identity(initial.descriptor()).unwrap(), target_id);
+    assert_eq!(
+        c.checked_identity(initial.descriptor()).unwrap(),
+        binding.contribution
+    );
+    assert_eq!(t.output_positions.len(), 1);
+    assert_eq!(c.output_positions.len(), 1);
+    c.tx[0] ^= 1;
+    assert!(c.checked_identity(initial.descriptor()).is_err());
+    let mut foreign = Candidate::decode(&addition).unwrap();
+    foreign.body.context.genesis[0] ^= 1;
+    c.payment = foreign.encode().unwrap();
+    c.tx = foreign.identity().unwrap();
+    assert!(c.checked_identity(initial.descriptor()).is_err());
     for w in &writers {
         w.learn_fee_group(&group_bytes).unwrap();
     }
@@ -364,6 +423,15 @@ fn genuine_conditional_group_handover_stage_reopen_and_retired_funding_reuse() {
         assert_eq!(ledger.tree_size(), initial.tree_size() + 2);
         assert!(ledger.spends().contains_key(&c_nf));
         assert!(!ledger.spends().contains_key(&l_nf));
+        // A valid group has populated the committed-payment cache. Ordinary
+        // verification must still refuse its contribution before consulting it.
+        assert!(ledger.verify_payment(&crypto, &addition).is_err());
+        assert!(ledger.verify_payment_admission(&crypto, &addition).is_err());
+        assert!(
+            ledger
+                .validate_retained_payment(&crypto, &addition)
+                .is_err()
+        );
         let funding = ledger.staking().unwrap().funding_record(h).unwrap();
         assert_eq!(funding.fee_atoms, 10);
         assert_eq!(

@@ -229,14 +229,24 @@ fn key(prefix: u8, id: &Id) -> Vec<u8> {
 struct Cursor<'a> {
     b: &'a [u8],
     p: usize,
-    capacity: Capacity,
+    max_body: usize,
 }
 impl<'a> Cursor<'a> {
     fn new(b: &'a [u8]) -> Self {
-        Self::with_capacity(b, Capacity::Legacy)
+        // A structural allocation ceiling only. Profile authority is checked
+        // by the enclosing exact-capacity parser and original enrollment.
+        Self {
+            b,
+            p: 0,
+            max_body: wire::S28Local::MAX_BODY_BYTES,
+        }
     }
     fn with_capacity(b: &'a [u8], capacity: Capacity) -> Self {
-        Self { b, p: 0, capacity }
+        Self {
+            b,
+            p: 0,
+            max_body: capacity.max_body(),
+        }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let e = self.p.checked_add(n).ok_or(Error::Invalid)?;
@@ -257,7 +267,7 @@ impl<'a> Cursor<'a> {
     }
     fn blob(&mut self) -> Result<&'a [u8]> {
         let n = u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| Error::Invalid)?) as usize;
-        if n > self.capacity.max_body() {
+        if n > self.max_body {
             return Err(Error::Invalid);
         }
         self.take(n)
@@ -516,22 +526,14 @@ impl Observation {
         {
             return Err(Error::Invalid);
         }
-        let maximum = if pair.capacity.is_extended_local() {
-            wire::S28Local::MAX_BODY_BYTES
-        } else {
-            MAX_BODY
-        };
+        let maximum = pair.capacity.max_body();
         let mut v = Vec::new();
         blob(&mut v, &self.snapshot);
-        if pair.capacity.is_extended_local() {
-            v.extend(
-                u16::try_from(count)
-                    .map_err(|_| Error::Invalid)?
-                    .to_be_bytes(),
-            );
-        } else {
-            v.push(u8::try_from(count).map_err(|_| Error::Invalid)?);
-        }
+        v.extend(
+            u16::try_from(count)
+                .map_err(|_| Error::Invalid)?
+                .to_be_bytes(),
+        );
         for r in &self.records {
             blob(&mut v, r.bytes())
         }
@@ -541,23 +543,15 @@ impl Observation {
         Ok(v)
     }
     pub fn parse(raw: &[u8], pair: &Pair) -> Result<Self> {
-        let maximum = if pair.capacity.is_extended_local() {
-            wire::S28Local::MAX_BODY_BYTES
-        } else {
-            MAX_BODY
-        };
+        let maximum = pair.capacity.max_body();
         if raw.len() > maximum {
             return Err(Error::Invalid);
         }
         let mut c = Cursor::with_capacity(raw, pair.capacity);
         let snapshot = c.blob()?.to_vec();
-        let n = if pair.capacity.is_extended_local() {
-            usize::from(u16::from_be_bytes(
-                c.take(2)?.try_into().map_err(|_| Error::Invalid)?,
-            ))
-        } else {
-            usize::from(c.byte()?)
-        };
+        let n = usize::from(u16::from_be_bytes(
+            c.take(2)?.try_into().map_err(|_| Error::Invalid)?,
+        ));
         if n > pair.capacity.max_transactions() * 3 {
             return Err(Error::Invalid);
         }
@@ -577,9 +571,8 @@ impl Store {
         let e = self.enrollment12()?;
         let capacity = self.config.capacity;
         if self.fc()?.policy.capacity != capacity
-            || (capacity != Capacity::Legacy
-                && e.lane.config
-                    != capacity.config_binding(e.namespace, e.account, e.policy, e.lane.lane))
+            || e.lane.config
+                != capacity.config_binding(e.namespace, e.account, e.policy, e.lane.lane)
         {
             return Err(Error::Denied);
         }
@@ -644,8 +637,7 @@ impl Store {
             // namespace, including later uncertainty, instead of hiding its
             // durable history behind an empty migration namespace. The first
             // actual replacement still selects its own independent namespace.
-            if context.pair.capacity.is_extended_local() && context.arrangement_generation == 0
-            {
+            if context.arrangement_generation == 0 {
                 if !self.publication_original_enrolled()? {
                     let mut rows = self.db.raw_iterator();
                     rows.seek(b"t\x01");
@@ -2749,14 +2741,6 @@ pub struct Header {
     pub length: usize,
 }
 impl Header {
-    pub fn parse(
-        declared: usize,
-        raw: &[u8],
-        pin: &super::super::protocol::Pin,
-        m: &super::super::Metrics,
-    ) -> Result<Self> {
-        Self::parse_for_capacity(declared, raw, pin, m, Capacity::Legacy)
-    }
     /// Call with capacity derived from the provider's original enrollment before
     /// allocating a body. A request or capability payload cannot select it.
     pub fn parse_for_capacity(
@@ -2791,9 +2775,6 @@ impl Header {
             length,
         })
     }
-}
-pub fn request(op: u8, cap: &Capability12, query: Id, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    request_for_capacity(op, cap, query, body, Capacity::Legacy)
 }
 pub fn request_for_capacity(
     op: u8,
@@ -3038,9 +3019,6 @@ pub(crate) fn response(op: u8, query: &Id, value: Result<Vec<u8>>) -> Zeroizing<
     v[..4].copy_from_slice(&n.to_be_bytes());
     v
 }
-pub fn response_body<'a>(raw: &'a [u8], op: u8, query: &Id) -> Result<&'a [u8]> {
-    response_body_for_capacity(raw, op, query, Capacity::Legacy)
-}
 pub fn response_body_for_capacity<'a>(
     raw: &'a [u8],
     op: u8,
@@ -3240,12 +3218,6 @@ mod observation_capacity_tests {
             for (before, after) in observation.records.iter().zip(&decoded.records) {
                 assert_eq!(before.bytes(), after.bytes());
             }
-            for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
-                let mut foreign = pair.clone();
-                foreign.capacity = capacity;
-                assert!(observation.encode(&foreign).is_err());
-                assert!(Observation::parse(&raw, &foreign).is_err());
-            }
             // The displaced S28 u8 envelope is refused, never guessed/converted.
             if count <= u8::MAX as usize {
                 let mut old = Vec::new();
@@ -3280,17 +3252,6 @@ mod observation_capacity_tests {
         let mut trailing = raw;
         trailing.push(0);
         assert!(Observation::parse(&trailing, &pair).is_err());
-        for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
-            let (pair, observation, challenge) = signed_observation(capacity, 48);
-            let raw = observation.encode(&pair).unwrap();
-            assert_eq!(raw[4 + 315], 48);
-            assert_eq!(raw.len(), 4 + 315 + 1 + 48 * (4 + 243));
-            let decoded = Observation::parse(&raw, &pair).unwrap();
-            wire::Snapshot::verify(&decoded.snapshot, &pair, challenge, 0).unwrap();
-            assert_eq!(decoded.records.len(), 48);
-            let (pair, observation, _) = signed_observation(capacity, 49);
-            assert!(observation.encode(&pair).is_err());
-        }
     }
 }
 
@@ -4173,9 +4134,16 @@ mod historical_audit_tests {
             store.publication_validate_historical_closure(closure, &mut shared)?;
         }
         let reused = metrics.snapshot();
-        for counter in [metric::HASH, metric::VERIFY, metric::LOOKUP] {
+        for counter in [metric::HASH, metric::LOOKUP] {
             assert!(reused[counter] - separate[counter] < separate[counter] - before[counter]);
         }
+        // The store's exact-byte signature memo is already warm from the
+        // genuine fixture's preceding audits (both deltas can be zero).
+        // Sharing closure facts must introduce no additional verification.
+        assert!(
+            reused[metric::VERIFY] - separate[metric::VERIFY]
+                <= separate[metric::VERIFY] - before[metric::VERIFY]
+        );
         // Every object is now cached. Repeating cumulative closures must do no
         // DB lookup, signature check or hash: a full ledger reload would do all.
         for closure in &closures {

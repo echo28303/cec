@@ -591,36 +591,3 @@ fn admission_and_same_nonce_checkpoint_conflicts_are_atomic() {
     );
     assert_eq!(state.authority_checkpoint_owner().len(), 2);
 }
-
-#[test]
-fn recovery_retires_burn_authority_only_after_authenticated_committed_input_conflict() {
-    let mut state = LocalState::new(context(), 0, &roster()).unwrap();
-    state.enable_recovery(8).unwrap();
-    let burn = authority_payment(10, issuer(0), &[1], 0);
-    let later_rotation = authority_payment(11, issuer(1), &[], 0);
-    let replacement = authority_payment(12, issuer(0), &[], 1);
-    let recovery = payment(13, 1, 2);
-    state.reserve(&burn).unwrap();
-    assert_eq!(state.recover(&burn), Err(Error::InvalidState));
-    state.recover(&recovery).unwrap();
-    assert_eq!(
-        state.reserve(&later_rotation),
-        Err(Error::CertifiedConflict)
-    );
-    assert_eq!(state.reserve(&replacement), Err(Error::ReservationConflict));
-    // This entry point requires independent authenticated committed validation;
-    // selecting a recovery or learning its certificate alone never frees claims.
-    state
-        .checkpoint_with_recovery(&[recovery.clone()], &[recovery.tx])
-        .unwrap();
-    assert_eq!(state.reserve(&replacement), Ok(Outcome::NewIntent));
-    assert_eq!(
-        state.authority_reserve_history().get(&issuer(0)),
-        Some(&burn.tx)
-    );
-    assert!(!state.signing_permitted(Phase::Reserve, burn.tx));
-    assert_eq!(
-        state.learn_final(&burn, &certificate(Phase::Publish, &burn, &[0, 1, 2])),
-        Ok(Outcome::SafetyHalt)
-    );
-}

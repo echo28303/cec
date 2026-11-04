@@ -5,11 +5,11 @@
   "wallets": [
     "alice",
     "bob",
-    "recipient"
+    "carol"
   ],
   "consensus_limits": {
-    "max_transaction_bytes": 10000,
-    "max_frame_bytes": 65536,
+    "max_transaction_bytes": 67000,
+    "max_frame_bytes": 131072,
     "max_checkpoint_bytes": 16777216,
     "max_checkpoint_transactions": 1024
   },

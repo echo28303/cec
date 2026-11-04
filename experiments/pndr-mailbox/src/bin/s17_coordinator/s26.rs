@@ -1,110 +1,12 @@
-//! Prospective S26 local provider adapter. No Tor carrier, private wallet input,
-//! verifier result or administrative service signing key is exported to owners.
-//!
-//! PNDRS26D\x01 role1/create or role4/reopen, followed by u32BE UTF8 paths:
-//! p-root, A-original160, B-original160, clock, A-backend, immutable archive
-//! worker, its SHA256[32], A-change-key, B-receive-key, B-backend, B-change-key.
-//! q-root is the fixed sibling q. p owns A archives and B delivery; q owns B
-//! archives and shares the same B delivery namespaces under independent grants.
-//! p selects existing J5; q selects existing J6. These choices never fall back.
-//! Role4 may relocate only B's four original inputs to the fixed owner-private
-//! service-originals directory; the original canonical plan and exact factor
-//! bytes remain bound. It never reopens the lost working wallet or unlock key.
+//! Current provider inventory, exact original-pair takeover and key protection.
+//! S28 and the distinct DPoS profile retain their independently authenticated
+//! grants, original factors, signed history and current writer/FENCE checks.
 use super::*;
 use std::{os::unix::fs::DirBuilderExt, thread::JoinHandle};
 
-pub(super) const TAG: &[u8] = b"PNDRS26D\x01";
-#[derive(Clone, PartialEq, Eq)]
-struct SetupPlan {
-    role: u8,
-    root: PathBuf,
-    alice: PathBuf,
-    bob: PathBuf,
-    clock: PathBuf,
-    a_backend: PathBuf,
-    worker: PathBuf,
-    worker_hash: p::Id,
-    a_key: PathBuf,
-    b_key: PathBuf,
-    b_backend: PathBuf,
-    b_change: PathBuf,
-}
-impl SetupPlan {
-    fn parse(raw: &[u8]) -> Result<Self> {
-        let mut r = l::Cursor::new(raw);
-        r.tag(TAG)?;
-        let plan = Self {
-            role: r.byte()?,
-            root: r.path()?,
-            alice: r.path()?,
-            bob: r.path()?,
-            clock: r.path()?,
-            a_backend: r.path()?,
-            worker: PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?),
-            worker_hash: r.array()?,
-            a_key: r.path()?,
-            b_key: r.path()?,
-            b_backend: r.path()?,
-            b_change: r.path()?,
-        };
-        r.end()?;
-        l::need(matches!(plan.role, 1 | 4) && plan.root == Path::new(l::PRIVATE_S26).join("p"))?;
-        for path in [
-            &plan.alice,
-            &plan.bob,
-            &plan.clock,
-            &plan.a_backend,
-            &plan.a_key,
-            &plan.b_key,
-            &plan.b_backend,
-            &plan.b_change,
-        ] {
-            l::need(l::is_s26_path(path))?;
-        }
-        Ok(plan)
-    }
-    fn check_reopen(&self, retained: &Self) -> Result<()> {
-        l::need(self.role == 4 && retained.role == 1)?;
-        let changed = self.bob != retained.bob
-            || self.b_backend != retained.b_backend
-            || self.b_key != retained.b_key
-            || self.b_change != retained.b_change;
-        if changed {
-            let factors = Path::new(l::PRIVATE_S26).join("service-originals");
-            l::need(
-                self.bob == factors.join("original")
-                    && self.b_backend == factors.join("software-backend")
-                    && self.b_key == factors.join("receive-key-cipher")
-                    && self.b_change == factors.join("change-key-cipher"),
-            )?;
-        }
-        let mut normalized = self.clone();
-        normalized.role = 1;
-        normalized.bob = retained.bob.clone();
-        normalized.b_backend = retained.b_backend.clone();
-        normalized.b_key = retained.b_key.clone();
-        normalized.b_change = retained.b_change.clone();
-        l::need(normalized == *retained)
-    }
-}
-pub(super) fn j5(work: &Path) -> bool {
-    work == Path::new(l::PRIVATE_S26).join("p/send") || super::current_local::j5(work)
-}
-pub(super) fn j6(work: &Path) -> bool {
-    work == Path::new(l::PRIVATE_S26).join("q/send") || super::current_local::j6(work)
-}
 type Association = [u8; 140];
 type NativeObjectMap = std::collections::BTreeMap<Association, Vec<u8>>;
-/// Parse one root under the already selected reader's existing compatibility
-/// contract. A recognized unsupported native family refuses; no retry selects
-/// another codec. Other opaque delivery roots remain ordinary catalog data.
-fn native_capsule(bytes: &[u8], maximum_version: u8) -> Result<bool> {
-    if !bytes.starts_with(b"PNDRS12R") {
-        return Ok(false);
-    }
-    l::need(bytes.len() > 9 && (3..=maximum_version).contains(&bytes[8]))?;
-    Ok(true)
-}
+
 /// Reconstruct the provider's runtime inventory from authenticated statement
 /// DATA only. The caller has independently verified each complete certificate.
 /// Signed settlement order and native parent/selection links must agree before
@@ -123,12 +25,7 @@ pub(super) fn native_inventory(
 ) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
     l::need(
         !statements.is_empty()
-            && statements.len()
-                <= if pair.capacity.is_extended_local() {
-                    w::S28Local::MAX_PUBLICATIONS
-                } else {
-                    64
-                }
+            && statements.len() <= { w::S28Local::MAX_PUBLICATIONS }
             && pair.capacity == current.capacity,
     )?;
     let entries = statements
@@ -168,25 +65,9 @@ fn native_inventory_entries(
     entries: &[NativeHistoryEntry<'_>],
     objects: &[NativeObjectMap; 2],
 ) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
-    let (version, stream_limit, publication_limit) = if l::is_s28_capacity_path(work) {
-        (
-            0x28,
-            w::S28Local::SEALED_ARCHIVE_BYTES as usize,
-            w::S28Local::MAX_PUBLICATIONS,
-        )
-    } else if super::current_local::j5(work) || super::current_local::j6(work) {
-        (
-            if super::current_local::j6(work) { 6 } else { 5 },
-            super::current_local::STREAM_LIMIT as usize,
-            super::current_local::PUBLICATION_LIMIT as usize,
-        )
-    } else if j5(work) {
-        (5, 1_572_864usize, 6usize)
-    } else if j6(work) {
-        (6, 1_638_400usize, 5usize)
-    } else {
-        return Err(Error::Denied);
-    };
+    l::need(l::is_s28_capacity_path(work))?;
+    let stream_limit = w::S28Local::SEALED_ARCHIVE_BYTES as usize;
+    let publication_limit = w::S28Local::MAX_PUBLICATIONS;
     l::need(
         current.capacity == super::current_local::capacity(work)
             && !entries.is_empty()
@@ -225,11 +106,7 @@ fn native_inventory_entries(
         let mut archive = [false; 2];
         for domain in 0..2 {
             let closure = &statement.closure[domain];
-            let capsule = if current.capacity.is_extended_local() {
-                object(domain, &closure.root)?.starts_with(b"PNDRS12R\x28")
-            } else {
-                native_capsule(object(domain, &closure.root)?, version)?
-            };
+            let capsule = { object(domain, &closure.root)?.starts_with(b"PNDRS12R\x28") };
             for member in &closure.members {
                 object(domain, member)?;
             }
@@ -309,42 +186,10 @@ fn native_inventory_entries(
     )?;
     Ok((copies, heads.len() as u64))
 }
-pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
-    l::need(j5(&driver.sender.work))?;
-    // Initial recipient-key admission is complete, but any later attempted
-    // object/transaction can reserve capacity before a catalog row appears.
-    // Keep those uncertain attempts outside this prospective fresh projection.
-    for (work, recipient) in [(&driver.sender.work, false), (&driver.recipient.work, true)] {
-        for entry in std::fs::read_dir(work).map_err(|_| Error::StorageUnavailable)? {
-            let entry = entry.map_err(|_| Error::StorageUnavailable)?;
-            l::need(entry.file_name() == "admitted-delivery")?;
-            pndr_mailbox::private_root(&entry.path())?;
-            let allowed: std::collections::BTreeSet<String> = (0..2)
-                .flat_map(|domain| {
-                    [
-                        format!("request-{domain}-00"),
-                        format!("receipt-{domain}-00"),
-                        format!("admission-{domain}-00"),
-                        format!("set-{domain}-0"),
-                        format!("set-time-{domain}-0"),
-                        format!("expected-{domain}-0"),
-                        format!("protected-{domain}-0"),
-                    ]
-                })
-                .collect();
-            for leaf in std::fs::read_dir(entry.path()).map_err(|_| Error::StorageUnavailable)? {
-                let leaf = leaf.map_err(|_| Error::StorageUnavailable)?;
-                let name = leaf.file_name();
-                l::need(recipient && name.to_str().is_some_and(|name| allowed.contains(name)))?;
-                l::read(&leaf.path(), a::MAX_PROTECTED)?;
-            }
-        }
-    }
-    preflight::s26_workflow(driver, body)
-}
+
 pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
     let imported = current_local::i5_recovery_inputs(driver)?;
-    l::need(j6(&driver.sender.work) || imported.is_some())?;
+    l::need(imported.is_some())?;
     if let Some([original, backend, _]) = imported {
         l::need(driver.sender.original == original && driver.owner_backend == backend)?;
     }
@@ -359,7 +204,7 @@ pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
 }
 pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let imported = current_local::i5_recovery_inputs(driver)?;
-    l::need(j6(&driver.sender.work) || imported.is_some())?;
+    l::need(imported.is_some())?;
     let mut request = l::Cursor::new(body);
     let original = request.path()?;
     let backend = request.path()?;
@@ -369,15 +214,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     if let Some(expected) = &imported {
         l::need([&original, &backend, &kit] == expected.each_ref())?;
     } else {
-        l::need(
-            l::is_s26_path(inputs)
-                && inputs
-                    .file_name()
-                    .is_some_and(|name| name == "original-inputs")
-                && original.file_name().is_some_and(|name| name == "original")
-                && backend == inputs.join("software-backend")
-                && kit == inputs.join("service-recovery"),
-        )?;
+        return Err(Error::Denied);
     }
     l::need(l::read(&original, 160)?.as_slice() == driver.sender.pair.original)?;
     let root = driver.sender.work.parent().ok_or(Error::Denied)?;
@@ -387,12 +224,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         root == if let Some(recovery_root) = recovery_root {
             recovery_root.join("p")
         } else {
-            Path::new(if imported.is_some() {
-                l::PRIVATE_DPOS_I5
-            } else {
-                l::PRIVATE_S26
-            })
-            .join(if imported.is_some() { "r" } else { "q" })
+            Path::new(l::PRIVATE_DPOS_I5).join("r")
         },
     )?;
     let pin = l::read(&root.join("archive-worker-pin"), 2048)?;
@@ -450,7 +282,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     Ok(b"PNDRS26REBIND\x01".to_vec())
 }
 pub(super) fn directory(path: &Path) -> Result<()> {
-    l::need(l::is_s26_path(path) || l::is_s28_path(path))?;
+    l::need(l::is_s28_path(path))?;
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {
             pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?
@@ -494,11 +326,7 @@ pub(super) fn domain(
         .is_some_and(|run| super::s30::is_root(&run) && run != Path::new(l::PRIVATE_NAM_S09));
     if root.try_exists().map_err(|_| Error::StorageUnavailable)? {
         // Never reprovision a partially written or uncertain namespace.
-        let original = if l::is_s28_path(root) {
-            l::reopen_s28_domain(root, clock)?
-        } else {
-            l::reopen_s26_domain(root, clock)?
-        };
+        let original = l::reopen_s28_domain(root, clock)?;
         // Retained original three-object grants are immutable. Fresh S30
         // receivers instead use the existing funded S28 profile, so their
         // initial key cannot consume one of the three onward upload slots.
@@ -588,7 +416,7 @@ pub(super) fn domain(
         )?;
         Ok(original)
     } else {
-        l::provision_s18_capacity_domain(
+        l::provision_current_domain(
             root,
             network,
             session,
@@ -601,7 +429,7 @@ pub(super) fn domain(
 }
 pub(super) fn stale_socket(path: &Path) -> Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    l::need(l::is_s26_path(path) || l::is_s28_path(path))?;
+    l::need(l::is_s28_path(path))?;
     pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?;
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -657,89 +485,17 @@ impl Drop for Listener {
         }
     }
 }
-struct Providers {
-    stop: Arc<AtomicBool>,
-    children: Vec<JoinHandle<Result<()>>>,
-}
-impl Providers {
-    fn start(roots: &[PathBuf], clock: &Path) -> Result<Self> {
-        let mut nodes = Vec::new();
-        let mut opened_sockets = Vec::new();
-        for root in roots {
-            let socket = root.join("m.sock");
-            let result = stale_socket(&socket).and_then(|()| {
-                Node::open_with_clock(
-                    root,
-                    Arc::new(Metrics::default()),
-                    Arc::new(l::LogicalClock(clock.to_owned())),
-                )
-            });
-            match result {
-                Ok(node) => {
-                    nodes.push(node);
-                    opened_sockets.push(socket);
-                }
-                Err(error) => {
-                    drop(nodes);
-                    for socket in opened_sockets {
-                        stale_socket(&socket)?;
-                    }
-                    // A constructor can fail after binding but before returning.
-                    // Remove only an authenticated owner socket with no listener.
-                    if !matches!(error, Error::Busy) {
-                        let _ = stale_socket(&socket);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let children = nodes
-            .into_iter()
-            .map(|node| {
-                let stop = stop.clone();
-                std::thread::spawn(move || node.serve(stop))
-            })
-            .collect();
-        Ok(Self { stop, children })
-    }
-    fn check(&self) -> Result<()> {
-        l::need(self.children.iter().all(|child| !child.is_finished()))
-    }
-    fn finish(mut self) -> Result<()> {
-        self.stop.store(true, Ordering::SeqCst);
-        let mut good = true;
-        for child in self.children.drain(..) {
-            good &= matches!(child.join(), Ok(Ok(())));
-        }
-        l::need(good)
-    }
-}
-impl Drop for Providers {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        for child in self.children.drain(..) {
-            if !matches!(child.join(), Ok(Ok(()))) {
-                eprintln!("S26_PROVIDER_CLOSE_FAILED");
-            }
-        }
-    }
-}
-pub(super) fn restore_inventory(driver: &mut Driver) -> Result<()> {
-    restore_inventory_mode(driver, false, false)
-}
+
 pub(super) fn restore_current_startup_inventory(driver: &mut Driver) -> Result<()> {
     l::need(
-        driver.sender.pair.capacity.is_extended_local()
-            && driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
+        driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
             && l::is_s28_capacity_path(&driver.sender.work),
     )?;
     restore_inventory_mode(driver, true, true)
 }
 pub(super) fn restore_current_complete_inventory(driver: &mut Driver) -> Result<()> {
     l::need(
-        driver.sender.pair.capacity.is_extended_local()
-            && driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
+        driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
             && l::is_s28_capacity_path(&driver.sender.work),
     )?;
     restore_inventory_mode(driver, false, true)
@@ -818,106 +574,25 @@ fn restore_inventory_mode(
     }
     Ok(())
 }
-fn resume_successor_writer(driver: &mut Driver) -> Result<()> {
-    l::need(j6(&driver.sender.work))?;
-    let fence_path = driver.sender.work.join("fence/committed");
-    if driver.publication_serial == 0 {
-        // Authenticated catalog reconstruction found no native publication.
-        // A fresh enrollment may reopen, but retained takeover evidence must
-        // never be discarded to return to its initial writer.
-        for path in [
-            fence_path,
-            driver.sender.work.join("recovered-writer-0"),
-            driver.sender.work.join("recovered-writer-1"),
-        ] {
-            l::need(!path.try_exists().map_err(|_| Error::StorageUnavailable)?)?;
-        }
-        return Ok(());
-    }
-    let current = driver.sender.current()?;
-    let current_proof = certificate(&driver.sender.pair, &current)?;
-    if current.statement.kind == w::PUBLISH && current.statement.generation == 1 {
-        // A never-fenced initial enrollment keeps its original writer. A
-        // retained FENCE cannot be ignored merely because an older head exists.
-        for path in [
-            fence_path,
-            driver.sender.work.join("recovered-writer-0"),
-            driver.sender.work.join("recovered-writer-1"),
-        ] {
-            l::need(!path.try_exists().map_err(|_| Error::StorageUnavailable)?)?;
-        }
-        return Ok(());
-    }
-    let retained = v::Transaction::parse(
-        &l::read(&fence_path, driver.sender.pair.capacity.max_body())?,
-        &driver.sender.pair,
-    )?;
-    let proof = certificate(&driver.sender.pair, &retained)?;
-    let fence = proof.statement();
-    l::need(fence.kind == w::FENCE)?;
-    let (generation, session) = if current_proof.statement().kind == w::FENCE {
-        l::need(current_proof.statement() == fence)?;
-        (
-            fence.generation.checked_add(1).ok_or(Error::Invalid)?,
-            fence.next_session,
-        )
-    } else {
-        (current.statement.generation, current.statement.session)
-    };
-    let mut writers = [(0, [0; 32], [0; 32]); 2];
-    for (domain, service) in driver.sender.services.iter().enumerate() {
-        // These credentials were issued by the existing successful takeover;
-        // absence refuses rather than creating a replacement or another FENCE.
-        let raw = l::read(
-            &driver
-                .sender
-                .work
-                .join(format!("recovered-writer-{domain}")),
-            j::CAP_LEN12,
-        )?;
-        let writer = j::Capability12::parse(&raw, &service.enrollment.pin, &driver.sender.m)?;
-        let fields = writer.fields();
-        l::need(
-            fields.right == j::WRITER
-                && fields.generation == generation
-                && fields.session == session,
-        )?;
-        writers[domain] = (fields.generation, fields.session, fields.grant);
-    }
-    l::need(publication::s26_successor_fence_matches(
-        &driver.sender.work,
-        &proof,
-        fence.native.head,
-        writers,
-    ))?;
-    // install_writer authenticates the full original namespace/lane fields and
-    // reuses the retained credentials/scope. It does not create a new grant.
-    driver.sender.install_writer(&proof)?;
-    Ok(())
-}
+
 pub(super) fn key_upload_body(
     capacity: w::Capacity,
     receive: Option<&[u8]>,
     change: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let expanded = capacity.is_extended_local();
     let count = u8::from(receive.is_some()) + u8::from(change.is_some());
-    let mut objects = if expanded {
+    let mut objects = {
         let mut bytes = b"PNDRS28UP\x01".to_vec();
         bytes.extend(capacity.identity());
         bytes.extend(u32::from(count).to_be_bytes());
         bytes
-    } else {
-        vec![count]
     };
     for (scope, bytes) in [(0u8, receive), (1, change)] {
         if let Some(bytes) = bytes {
             l::need(!bytes.is_empty() && bytes.len() <= 65536)?;
             objects.push(scope);
-            if expanded {
+            {
                 objects.extend(0u32.to_be_bytes());
-            } else {
-                objects.push(0);
             }
             l::blob(&mut objects, bytes)?;
         }
@@ -1201,10 +876,7 @@ pub(super) fn protect_keys(
         }
     }
     if quarantined {
-        l::need(
-            driver.sender.pair.capacity.is_extended_local()
-                && l::is_s28_capacity_path(&driver.sender.work),
-        )?;
+        l::need(l::is_s28_capacity_path(&driver.sender.work))?;
     } else {
         if (!present[0] && receive.is_some()) || (!present[1] && change.is_some()) {
             let objects = key_upload_body(
@@ -1293,358 +965,6 @@ pub(super) fn peer_allowed(stream: &UnixStream) -> bool {
         ) == 0
             && len as usize == std::mem::size_of::<libc::ucred>()
             && credentials.uid == libc::geteuid()
-    }
-}
-pub(super) fn run(raw: &[u8]) -> Result<()> {
-    let mut stage = "arguments";
-    let result = run_at(raw, &mut stage);
-    if let Err(error) = &result {
-        eprintln!(
-            "S26_PROVIDER_SETUP_FAIL stage={stage} class={}",
-            *error as u8
-        );
-    }
-    result
-}
-fn run_at(raw: &[u8], stage: &mut &'static str) -> Result<()> {
-    let plan = SetupPlan::parse(raw)?;
-    let retained_plan = if plan.role == 4 {
-        *stage = "retained-reopen-request";
-        let retained = l::read(&plan.root.join("setup-plan"), 8192)?;
-        plan.check_reopen(&SetupPlan::parse(&retained)?)?;
-        // Keep the original canonical path-bearing request in the byte binding.
-        // Only the actual imported B factor bytes below replace filesystem inputs.
-        retained
-    } else {
-        let retained = Zeroizing::new(raw.to_vec());
-        if plan
-            .root
-            .join("setup-plan")
-            .try_exists()
-            .map_err(|_| Error::StorageUnavailable)?
-        {
-            l::need(
-                l::read(&plan.root.join("setup-plan"), 8192)?.as_slice() == retained.as_slice(),
-            )?;
-        }
-        retained
-    };
-    let SetupPlan {
-        role,
-        root,
-        alice,
-        bob,
-        clock,
-        a_backend,
-        worker,
-        worker_hash,
-        a_key,
-        b_key,
-        b_backend,
-        b_change,
-    } = plan;
-    let q = Path::new(l::PRIVATE_S26).join("q");
-    if role == 4 {
-        // Reopening never fills missing operator identity or provider grants.
-        // A partial initial creation must use its original role1 transition.
-        for name in [
-            "setup-inputs",
-            "operator-service-a",
-            "operator-service-b",
-            "operator-session-a",
-            "operator-session-b",
-            "domain-a",
-            "domain-b",
-        ] {
-            l::read(&root.join(name), 32)?;
-        }
-        for domain in [
-            root.join("sa"),
-            root.join("sb"),
-            root.join("ra"),
-            root.join("rb"),
-            q.join("sa"),
-            q.join("sb"),
-        ] {
-            pndr_mailbox::private_root(&domain)?;
-        }
-        for endpoint in [&root, &q] {
-            for name in [
-                "original-recovery-kit",
-                "original-kit-binding",
-                "enrollment",
-                "writer-context",
-            ] {
-                l::read(&endpoint.join(name), 16384)?;
-            }
-        }
-        l::read(&q.join("archive-worker-pin"), 2048)?;
-    }
-    *stage = "input-pins";
-    l::need(immutable_executable_hash(&worker)? == worker_hash)?;
-    let originals = [l::read(&alice, 160)?.to_vec(), l::read(&bob, 160)?.to_vec()];
-    l::need(
-        originals.iter().all(|o| o.len() == 160)
-            && originals[0][..128] == originals[1][..128]
-            && originals[0] != originals[1],
-    )?;
-    let network = originals[0][..32].try_into().map_err(|_| Error::Invalid)?;
-    let a_key = l::read(&a_key, 65536)?;
-    let b_key = l::read(&b_key, 65536)?;
-    let b_change = l::read(&b_change, 65536)?;
-    *stage = "retained-setup-binding";
-    directory(&root)?;
-    directory(&q)?;
-    stable(&root.join("setup-plan"), &retained_plan)?;
-    // Bind original identity and immutable factor/cipher inputs before signing
-    // service grants. Same-path changed material cannot reuse this setup ID.
-    let mut inputs = Zeroizing::new(retained_plan.to_vec());
-    for input in [
-        &originals[0][..],
-        &originals[1][..],
-        a_key.as_slice(),
-        b_key.as_slice(),
-        b_change.as_slice(),
-    ] {
-        l::blob(&mut inputs, input)?;
-    }
-    for backend in [&a_backend, &b_backend] {
-        l::blob(&mut inputs, &l::read(backend, 16384)?)?;
-    }
-    stable(
-        &root.join("setup-inputs"),
-        &p::hash(&inputs, &Metrics::default()),
-    )?;
-    *stage = "operator-identity";
-    let seed_a = retained_random(&root.join("operator-service-a"))?;
-    let seed_b = retained_random(&root.join("operator-service-b"))?;
-    let session_a = retained_random(&root.join("operator-session-a"))?;
-    let session_b = retained_random(&root.join("operator-session-b"))?;
-    let (seed_a, seed_b) = if ed25519_dalek::SigningKey::from_bytes(&seed_a)
-        .verifying_key()
-        .to_bytes()
-        < ed25519_dalek::SigningKey::from_bytes(&seed_b)
-            .verifying_key()
-            .to_bytes()
-    {
-        (seed_a, seed_b)
-    } else {
-        (seed_b, seed_a)
-    };
-    *stage = "sender-domain-a";
-    let a = domain(
-        &root.join("sa"),
-        network,
-        *session_a,
-        &clock,
-        &seed_a,
-        false,
-    )?;
-    *stage = "recipient-domain-a";
-    let ar = domain(&root.join("ra"), network, *session_b, &clock, &seed_a, true)?;
-    *stage = "sender-domain-b";
-    let b = domain(
-        &root.join("sb"),
-        network,
-        *session_a,
-        &clock,
-        &seed_b,
-        false,
-    )?;
-    *stage = "recipient-domain-b";
-    let br = domain(&root.join("rb"), network, *session_b, &clock, &seed_b, true)?;
-    *stage = "receiver-archive-domain-a";
-    let qa = domain(&q.join("sa"), network, *session_b, &clock, &seed_a, false)?;
-    *stage = "receiver-archive-domain-b";
-    let qb = domain(&q.join("sb"), network, *session_b, &clock, &seed_b, false)?;
-    let domains = [
-        *retained_random(&root.join("domain-a"))?,
-        *retained_random(&root.join("domain-b"))?,
-    ];
-    l::need(domains[0] != domains[1])?;
-    *stage = "assemble-sender";
-    let mut p = assemble_driver(
-        &root,
-        alice,
-        clock.clone(),
-        a_backend,
-        worker.clone(),
-        worker_hash,
-        originals.clone(),
-        a,
-        ar,
-        b,
-        br,
-        domains,
-    )?;
-    let mut worker_pin = Vec::new();
-    path_blob(&mut worker_pin, &worker)?;
-    worker_pin.extend(worker_hash);
-    stable(&q.join("archive-worker-pin"), &worker_pin)?;
-    *stage = "assemble-recipient";
-    let mut q_driver = assemble_driver(
-        &q,
-        bob,
-        clock.clone(),
-        b_backend,
-        worker.clone(),
-        worker_hash,
-        [originals[1].clone(), originals[1].clone()],
-        qa,
-        l::reopen_s26_domain(&root.join("ra"), &clock)?,
-        qb,
-        l::reopen_s26_domain(&root.join("rb"), &clock)?,
-        domains,
-    )?;
-    for driver in [&p, &q_driver] {
-        *stage = if j6(&driver.sender.work) {
-            "retain-recipient-kit"
-        } else {
-            "retain-sender-kit"
-        };
-        let work = driver.sender.work.parent().ok_or(Error::Denied)?;
-        let kit = s19::encode_original(driver)?;
-        stable(&work.join("original-recovery-kit"), &kit)?;
-        stable(
-            &work.join("original-kit-binding"),
-            &p::hash(&kit, &driver.sender.m),
-        )?;
-        // Authenticate every original nested capability during enrollment;
-        // sealed-kit readback later authenticates these exact accepted bytes.
-        *stage = if j6(&driver.sender.work) {
-            "validate-recipient-kit"
-        } else {
-            "validate-sender-kit"
-        };
-        let checked = s19::load_original_bytes(
-            &kit,
-            work,
-            driver.owner_backend.clone(),
-            clock.clone(),
-            &worker,
-            worker_hash,
-            true,
-        )?;
-        l::need(
-            checked.sender.pair == driver.sender.pair
-                && checked.recipient.pair == driver.recipient.pair,
-        )?;
-    }
-    let roots = [
-        root.join("sa"),
-        root.join("ra"),
-        root.join("sb"),
-        root.join("rb"),
-        q.join("sa"),
-        q.join("sb"),
-    ];
-    *stage = "provider-node-start";
-    let providers = Providers::start(&roots, &clock)?;
-    *stage = "sender-initial-inventory";
-    restore_inventory(&mut p)?;
-    *stage = "receiving-key-protection";
-    protect_keys(&mut p, Some(&b_key), None)?;
-    *stage = "recipient-initial-inventory";
-    restore_inventory(&mut q_driver)?;
-    if role == 4 {
-        *stage = "restore-current-writer";
-        resume_successor_writer(&mut q_driver)?;
-    }
-    *stage = "change-key-protection";
-    protect_keys(&mut q_driver, None, Some(&b_change))?;
-    *stage = "coordinator-listeners";
-    let p_listener = listener(&root)?;
-    let q_listener = listener(&q)?;
-    *stage = "ready-marker";
-    stable(
-        &root.join("bootstrap-ready"),
-        b"S26_REAL_KEY_PROTECTION_READY_NOT_NATIVE_AUTHORITY\n",
-    )?;
-    stable(
-        &q.join("bootstrap-ready"),
-        b"S26_REAL_KEY_PROTECTION_READY_NOT_NATIVE_AUTHORITY\n",
-    )?;
-    unsafe {
-        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-    }
-    *stage = "coordinator-service";
-    let outcome = (|| {
-        while !STOP.load(Ordering::SeqCst) {
-            providers.check()?;
-            s18::serve_request(
-                p_listener
-                    .listener
-                    .as_ref()
-                    .ok_or(Error::IntegrityFailure)?,
-                &mut p,
-                true,
-                false,
-            )?;
-            s18::serve_request(
-                q_listener
-                    .listener
-                    .as_ref()
-                    .ok_or(Error::IntegrityFailure)?,
-                &mut q_driver,
-                true,
-                false,
-            )?;
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
-    })();
-    let p_closed = p_listener.close();
-    let q_closed = q_listener.close();
-    let closed = providers.finish();
-    outcome.and(p_closed).and(q_closed).and(closed)
-}
-
-#[cfg(test)]
-mod reopen_tests {
-    use super::*;
-    #[test]
-    fn original_factor_relocation_keeps_operational_and_path_authority_bound() {
-        let base = Path::new(l::PRIVATE_S26);
-        let retained = SetupPlan {
-            role: 1,
-            root: base.join("p"),
-            alice: base.join("alice/original"),
-            bob: base.join("bob/original"),
-            clock: base.join("clock"),
-            a_backend: base.join("alice/recovery-backend"),
-            worker: PathBuf::from("/immutable/archive-worker"),
-            worker_hash: [1; 32],
-            a_key: base.join("alice/change-key"),
-            b_key: base.join("bob/receive-key"),
-            b_backend: base.join("bob/recovery-backend"),
-            b_change: base.join("bob/change-key"),
-        };
-        let mut reopen = retained.clone();
-        reopen.role = 4;
-        assert!(reopen.check_reopen(&retained).is_ok());
-        let original_reopen = reopen.clone();
-        let imported = base.join("service-originals");
-        reopen.bob = imported.join("original");
-        reopen.b_backend = imported.join("software-backend");
-        reopen.b_key = imported.join("receive-key-cipher");
-        reopen.b_change = imported.join("change-key-cipher");
-        assert!(reopen.check_reopen(&retained).is_ok());
-        let mut changed = reopen.clone();
-        changed.a_key = base.join("other-a-key");
-        assert!(changed.check_reopen(&retained).is_err());
-        let mut changed = reopen.clone();
-        changed.clock = base.join("other-clock");
-        assert!(changed.check_reopen(&retained).is_err());
-        let mut changed = reopen.clone();
-        changed.worker_hash = [2; 32];
-        assert!(changed.check_reopen(&retained).is_err());
-        let mut changed = reopen.clone();
-        changed.b_backend = original_reopen.b_backend;
-        assert!(changed.check_reopen(&retained).is_err());
-        let mut changed = reopen;
-        changed.bob = base.join("arbitrary-inputs/original");
-        assert!(changed.check_reopen(&retained).is_err());
     }
 }
 
@@ -1961,7 +1281,7 @@ mod inventory_tests {
     // cases grant no public-history, archive-decryption or monetary authority.
     fn fixture_pair() -> w::Pair {
         w::Pair {
-            capacity: w::Capacity::S18LabV1,
+            capacity: w::Capacity::DposI5LocalV1,
             original: [9; 160],
             domains: std::array::from_fn(|domain| w::Domain {
                 service: [domain as u8 + 1; 32],
@@ -1988,9 +1308,12 @@ mod inventory_tests {
     ) -> w::Statement {
         let mut capsule = b"PNDRS12R".to_vec();
         capsule.extend([version, number, 17]);
-        let mut control = b"PNDRS12V\x03".to_vec();
+        let mut control = b"PNDRS12V\x28".to_vec();
         control.extend([number, 29]);
-        let chunks = [vec![number; 65536], vec![number + 40; 13]];
+        let chunks = [
+            vec![number; w::S28Local::ARCHIVE_CHUNK_BYTES],
+            vec![number + 40; 13],
+        ];
         let mut intents = [[0; 140]; 2];
         let closure = std::array::from_fn(|domain| {
             let mut members = previous.map_or(Vec::new(), |s| s.closure[domain].members.clone());
@@ -2040,10 +1363,10 @@ mod inventory_tests {
     #[test]
     fn selected_codec_inventory_keeps_authenticated_publication_and_chunk_order() {
         let pair = fixture_pair();
-        let work = Path::new(l::PRIVATE_S26).join("p/send");
+        let work = Path::new(l::PRIVATE_NAM_S10).join("p/send");
         let mut objects = std::array::from_fn(|_| NativeObjectMap::new());
-        let first = native_statement(&pair, 1, 4, None, &mut objects);
-        let second = native_statement(&pair, 2, 5, Some(&first), &mut objects);
+        let first = native_statement(&pair, 1, 0x28, None, &mut objects);
+        let second = native_statement(&pair, 2, 0x28, Some(&first), &mut objects);
         // Deliberately reverse discovery order. Signed settlement revisions and
         // parent selection, not ciphertext digests, determine the inventory.
         let rows = [(6, second.clone()), (3, first.clone())];
@@ -2053,17 +1376,17 @@ mod inventory_tests {
             copies.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
             vec![0, 1, 1, 2, 0, 1, 1, 2]
         );
-        assert_eq!(copies[1].1, vec![1; 65536]);
+        assert_eq!(copies[1].1, vec![1; w::S28Local::ARCHIVE_CHUNK_BYTES]);
         assert_eq!(copies[2].1, vec![41; 13]);
-        assert_eq!(copies[5].1, vec![2; 65536]);
+        assert_eq!(copies[5].1, vec![2; w::S28Local::ARCHIVE_CHUNK_BYTES]);
         assert_eq!(copies[6].1, vec![42; 13]);
-        assert_eq!(&copies[0].1[..9], b"PNDRS12R\x04");
-        assert_eq!(&copies[4].1[..9], b"PNDRS12R\x05");
+        assert_eq!(&copies[0].1[..9], b"PNDRS12R\x28");
+        assert_eq!(&copies[4].1[..9], b"PNDRS12R\x28");
         let mut fenced = second.clone();
         fenced.kind = w::FENCE;
         fenced.request = [99; 32];
         fenced.native.parent = fenced.native.head;
-        let control = b"PNDRS12V\x03same-head-fence".to_vec();
+        let control = b"PNDRS12V\x28same-head-fence".to_vec();
         let mut fenced_objects = objects.clone();
         for domain in 0..2 {
             let a = association(domain, 99, &control);
@@ -2107,8 +1430,8 @@ mod inventory_tests {
         let mut v6_objects = std::array::from_fn(|_| NativeObjectMap::new());
         let v6 = native_statement(&pair, 1, 6, None, &mut v6_objects);
         assert!(native_inventory(&work, &pair, &v6, &[(3, v6.clone())], &v6_objects).is_err());
-        let q = Path::new(l::PRIVATE_S26).join("q/send");
-        assert!(native_inventory(&q, &pair, &v6, &[(3, v6.clone())], &v6_objects).is_ok());
+        let q = Path::new(l::PRIVATE_NAM_S10).join("q/send");
+        assert!(native_inventory(&q, &pair, &v6, &[(3, v6.clone())], &v6_objects).is_err());
     }
     #[test]
     fn epoch_inventory_keeps_prior_archives_when_signed_revisions_restart() {
@@ -2117,10 +1440,10 @@ mod inventory_tests {
         let first_pair = fixture_pair();
         let mut next_pair = first_pair.clone();
         next_pair.domains.swap(0, 1);
-        let work = Path::new(l::PRIVATE_S26).join("p/send");
+        let work = Path::new(l::PRIVATE_NAM_S10).join("p/send");
         let mut objects = std::array::from_fn(|_| NativeObjectMap::new());
-        let first = native_statement(&first_pair, 1, 4, None, &mut objects);
-        let next = native_statement(&next_pair, 2, 5, Some(&first), &mut objects);
+        let first = native_statement(&first_pair, 1, 0x28, None, &mut objects);
+        let next = native_statement(&next_pair, 2, 0x28, Some(&first), &mut objects);
         let entries = [
             NativeHistoryEntry {
                 position: (1, 3),
@@ -2136,8 +1459,8 @@ mod inventory_tests {
         let (copies, serial) = native_inventory_entries(&work, &next, &entries, &objects).unwrap();
         assert_eq!(serial, 2);
         assert_eq!(copies.len(), 8);
-        assert_eq!(copies[1].1, vec![1; 65536]);
-        assert_eq!(copies[5].1, vec![2; 65536]);
+        assert_eq!(copies[1].1, vec![1; w::S28Local::ARCHIVE_CHUNK_BYTES]);
+        assert_eq!(copies[5].1, vec![2; w::S28Local::ARCHIVE_CHUNK_BYTES]);
         assert!(
             native_inventory(
                 &work,

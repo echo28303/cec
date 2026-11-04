@@ -125,7 +125,7 @@ fn preparation_active_lock_matches(
         }
         _ => return false,
     };
-    lock.is_some_and(|lock| lock.original == expected && lock.current_child.is_none())
+    lock.is_some_and(|lock| lock.original == expected)
 }
 
 fn preparation_probe_report(
@@ -344,13 +344,11 @@ fn preparation_fingerprint(
                 wallet,
                 status.network,
                 status.profile,
-                status.fee,
                 status.observed_floor,
                 status.private_floor,
                 status.seed_only_guard,
                 status.contradiction_guard,
                 status.active_ordinary,
-                status.active_recovery,
                 status.operation_count,
                 status.receipt_count,
                 status.intent_count,
@@ -1746,7 +1744,6 @@ impl Journey {
                         request.matches_intent(&intent),
                         "I5_PREPARATION_INTENT_BINDING",
                     )?
-                    && intent.original.is_none()
                     && intent.inputs == [payout],
                 "I5_PREPARATION_INPUT_BINDING",
             )?;
@@ -1784,7 +1781,6 @@ impl Journey {
                     )?;
                     need(
                         operation.tx == *tx
-                            && operation.original.is_none()
                             && operation.owned_real_inputs == intent.inputs
                             && operation_bytes.as_slice() == row.bytes.as_slice(),
                         "I5_PREPARATION_OPERATION_BINDING",
@@ -1804,46 +1800,17 @@ impl Journey {
                                 "I5_PREPARATION_CHECKPOINTED_BINDING",
                             )?;
                         }
-                        CurrentState::Recovered => {
-                            let child = ck(
-                                owner.wallet.store.recovered_child(tx),
-                                "I5_PREPARATION_RECOVERED",
-                            )?
-                            .ok_or("I5_PREPARATION_RECOVERED_MISSING")?;
-                            need(
-                                !verified_inclusion
-                                    && child.owned_real_inputs == intent.inputs
-                                    && ck(
-                                        owner.view.applied(&child.tx),
-                                        "I5_PREPARATION_RECOVERED_INCLUSION",
-                                    )?
-                                    .is_some()
-                                    && spender == Some(child.tx)
-                                    && lock.is_none(),
-                                "I5_PREPARATION_RECOVERED_BINDING",
-                            )?;
-                        }
                         CurrentState::Conflicted if lock.is_none() => {
-                            let terminal = ck(
-                                owner.wallet.store.terminal_conflict(tx),
-                                "I5_PREPARATION_CONFLICT",
-                            )?
-                            .ok_or("I5_PREPARATION_CONFLICT_MISSING")?;
-                            need(
-                                terminal.consumed.len() == 1,
-                                "I5_PREPARATION_CONFLICT_INPUT",
-                            )?;
-                            let spent = &terminal.consumed[0];
-                            let winner = ck(
-                                owner.view.applied(&spent.spending_tx),
-                                "I5_PREPARATION_CONFLICT_INCLUSION",
-                            )?;
+                            let winner = spender.ok_or("I5_PREPARATION_CONFLICT_SPENDER")?;
                             need(
                                 !verified_inclusion
-                                    && spent.nullifier == payout
-                                    && spent.spending_tx != *tx
-                                    && spender == Some(spent.spending_tx)
-                                    && winner.is_some_and(|(height, _)| height == spent.height),
+                                    && winner != *tx
+                                    && operation.owned_real_inputs == vec![payout]
+                                    && ck(
+                                        owner.view.applied(&winner),
+                                        "I5_PREPARATION_CONFLICT_INCLUSION",
+                                    )?
+                                    .is_some(),
                                 "I5_PREPARATION_CONFLICT_BINDING",
                             )?;
                         }
@@ -1942,7 +1909,6 @@ impl Journey {
             Some(CurrentState::Conflicted) => "conflicted",
             Some(CurrentState::Guarded) => "guarded",
             Some(CurrentState::Checkpointed) => "checkpointed",
-            Some(CurrentState::Recovered) => "recovered",
             Some(CurrentState::ConditionalRetired) => "conditional_retired",
         }
         .into();
@@ -2094,7 +2060,6 @@ impl Journey {
                 && request.legs[0].asset == cec_nam::note::NATIVE
                 && request.legs[0].amount == 100
                 && ck(request.matches_intent(&intent), "I5_CAPTURED_STATUS_INTENT")?
-                && intent.original.is_none()
                 && intent.inputs == [payout]
                 && outbox.command == native
                 && outbox.tx == tx
@@ -2947,9 +2912,8 @@ fn retained_client_fingerprint_reads_real_private_files_and_refuses_public_permi
     // The absent runtime retains an actual attempted/Unknown receipt. This
     // tests private file reading only; no actor, wallet or recovery runs.
     let retained = client
-        .retain(crate::runtime_ipc::TypedRuntimeCommand::Recover {
+        .retain(crate::runtime_ipc::TypedRuntimeCommand::CommandStatus {
             command_id: "51".repeat(16),
-            original_tx_id_hex: "52".repeat(32),
         })
         .unwrap();
     let response = client.deliver_once(&retained).unwrap();
@@ -3234,14 +3198,8 @@ fn onward_preparation_phase_lock_binding_refuses_missing_or_changed_outbox() {
     // obtains the outbox pair from the maintained authenticated row reader.
     let native = [1; 32];
     let tx = [2; 32];
-    let reserved = LockData {
-        original: native,
-        current_child: None,
-    };
-    let retained = LockData {
-        original: tx,
-        current_child: None,
-    };
+    let reserved = LockData { original: native };
+    let retained = LockData { original: tx };
     assert!(preparation_active_lock_matches(
         native,
         &IntentState::Prepared,
@@ -3280,16 +3238,6 @@ fn onward_preparation_phase_lock_binding_refuses_missing_or_changed_outbox() {
         &proved,
         Some((native, tx)),
         None
-    ));
-    let child = LockData {
-        original: tx,
-        current_child: Some([5; 32]),
-    };
-    assert!(!preparation_active_lock_matches(
-        native,
-        &proved,
-        Some((native, tx)),
-        Some(&child)
     ));
 }
 

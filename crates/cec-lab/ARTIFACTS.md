@@ -143,6 +143,12 @@ The maintained current role map contains exactly eight roles: engine, helper,
 engine_guard, generator, node, wallet, driver and artifact_helper. The retired
 indexed-wallet scenario is neither frozen nor dispatched by a current lab run.
 Historical manifests retain their original role maps and immutable objects.
+S11 removes the obsolete Ironwood builders and standalone qualification launchers.
+Current recovery descriptors are strictly `P4-JOINT-DATA-v2` and contain no fixed
+network fee; the current wallet store uses its matched current schema. Original
+source-bound executables and historical private stores remain retained evidence.
+A changed source-included worker or driver requires new matching artifact pins;
+replacing an executable does not convert existing state or authorize a restart.
 
 Use matched current binaries built with `pndr-local-network-candidate`; the
 feature alone grants no admission. [The lab guide](README.md) describes the

@@ -8,21 +8,14 @@ use std::{
     process::{Child, Command, Stdio},
     sync::Arc,
 };
-mod closure_snapshot;
 mod controls;
 pub(super) mod current_local;
 pub(super) mod delivery;
 mod multi_routes;
-#[cfg(test)]
-mod native_batch_tests;
-#[cfg(test)]
-mod pre_native_driver_tests;
 pub(super) mod preflight;
 mod publication;
 mod s18;
 mod s19;
-#[path = "../../s23_coordinator.rs"]
-mod s23;
 mod s26;
 mod s30;
 use delivery::RecipientDelivery;
@@ -35,69 +28,11 @@ pub(super) fn deposit_stage<T>(
     stage: &'static str,
     action: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    #[cfg(test)]
-    if !pre_native_driver_tests::route_active() {
-        return action();
-    }
-    #[cfg(test)]
-    let started = Instant::now();
-    let result = action();
-    if let Err(error) = &result {
-        #[cfg(test)]
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "S23_PRE_NATIVE_DEPOSIT_FAIL domain={domain} ordinal={ordinal} stage={stage} error={error:?} elapsed_ms={}",
-            started.elapsed().as_millis(),
-            domain = _domain,
-            ordinal = _ordinal,
-        );
-        #[cfg(not(test))]
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "S23_DEPOSIT_FAILURE stage={stage} class={error:?}",
-        );
-    }
-    result
-}
-#[cfg(test)]
-pub(super) fn deposit_ten(
-    coordinator: &Coordinator,
-    domain: usize,
-    ordinal: usize,
-    op: u8,
-    cap: &a::Permission,
-    request: p::Id,
-    body: &[u8],
-) -> Result<Vec<u8>> {
-    if !pre_native_driver_tests::route_active() {
-        return coordinator.ten(domain, op, cap, request, body);
-    }
-    let (framing, transport, response) = match op {
-        1 => ("reserve_request", "reserve_transport", "reserve_response"),
-        2 => (
-            "materialize_request",
-            "materialize_transport",
-            "materialize_response",
-        ),
-        _ => return Err(Error::Invalid),
-    };
-    let wire = deposit_stage(domain, ordinal, framing, || {
-        a::request(op, cap, request, body)
-    })?;
-    if coordinator.s13.is_some() {
-        return deposit_stage(domain, ordinal, transport, || {
-            s13::admission(coordinator, domain, &wire)
-        });
-    }
-    let raw = deposit_stage(domain, ordinal, transport, || {
-        l::exchange(&coordinator.services[domain].endpoint, &wire, 65536)
-    })?;
-    deposit_stage(domain, ordinal, response, || {
-        Ok(a::response_body(&raw, op, &request)?.to_vec())
+    action().inspect_err(|error| {
+        eprintln!("PNDR_DEPOSIT_FAILURE stage={stage} class={error:?}");
     })
 }
 
-const TAG: &[u8] = b"PNDRS17D\x01";
 #[derive(Clone)]
 struct Upload {
     members: Vec<a::Association>,
@@ -162,25 +97,10 @@ fn merge_native_uploads(target: &mut [Upload; 2], added: &[Upload; 2]) -> Result
     Ok(())
 }
 
-fn native_publication_serial_allowed(
-    capacity: w::Capacity,
-    serial: u64,
-    selected4: bool,
-    work: &Path,
-) -> bool {
-    if current_local::j5(work) || current_local::j6(work) {
-        capacity == current_local::capacity(work)
-            && !selected4
-            && serial <= current_local::publication_limit(work)
-    } else if s26::j6(work) {
-        capacity == w::Capacity::S18LabV1 && !selected4 && serial <= 5
-    } else if selected4 {
-        capacity == w::Capacity::S18LabV1
-            && work == Path::new(l::PRIVATE_S23).join("rescue-01/p/send")
-            && serial <= 7
-    } else {
-        capacity != w::Capacity::S18LabV1 || serial <= 6
-    }
+fn native_publication_serial_allowed(capacity: w::Capacity, serial: u64, work: &Path) -> bool {
+    (current_local::j5(work) || current_local::j6(work))
+        && capacity == current_local::capacity(work)
+        && serial <= current_local::publication_limit(work)
 }
 
 fn s25_upload_only_allowed(
@@ -189,156 +109,9 @@ fn s25_upload_only_allowed(
     sender_work: &Path,
     recipient_work: &Path,
 ) -> bool {
-    if current_local::upload_only(sender_work, recipient_work) {
-        return sender_capacity == current_local::capacity(sender_work)
-            && recipient_capacity == sender_capacity;
-    }
-    sender_capacity == w::Capacity::S18LabV1
-        && recipient_capacity == w::Capacity::S18LabV1
-        && ([l::PRIVATE_S25, l::PRIVATE_S26].iter().any(|root| {
-            sender_work == Path::new(root).join("p/send")
-                && recipient_work == Path::new(root).join("p/recv")
-        }) || {
-            let root = Path::new(l::PRIVATE_S18_NEXT).join("reentry-01/hop-0");
-            sender_work == root.join("send") && recipient_work == root.join("recv")
-        })
-}
-
-#[cfg(test)]
-mod s25_upload_only_scope_tests {
-    use super::*;
-
-    #[test]
-    fn upload_only_requires_both_exact_s25_work_paths_and_capacities() {
-        let sender = Path::new(l::PRIVATE_S25).join("p/send");
-        let recipient = Path::new(l::PRIVATE_S25).join("p/recv");
-        let allowed = |sender_capacity, recipient_capacity, sender: &Path, recipient: &Path| {
-            s25_upload_only_allowed(sender_capacity, recipient_capacity, sender, recipient)
-        };
-        assert!(allowed(
-            w::Capacity::S18LabV1,
-            w::Capacity::S18LabV1,
-            &sender,
-            &recipient,
-        ));
-        let s26_sender = Path::new(l::PRIVATE_S26).join("p/send");
-        let s26_recipient = Path::new(l::PRIVATE_S26).join("p/recv");
-        assert!(allowed(
-            w::Capacity::S18LabV1,
-            w::Capacity::S18LabV1,
-            &s26_sender,
-            &s26_recipient
-        ));
-        let fixture = Path::new(l::PRIVATE_S18_NEXT).join("reentry-01/hop-0");
-        let fixture_sender = fixture.join("send");
-        let fixture_recipient = fixture.join("recv");
-        assert!(allowed(
-            w::Capacity::S18LabV1,
-            w::Capacity::S18LabV1,
-            &fixture_sender,
-            &fixture_recipient
-        ));
-        for (a, b) in [
-            (&fixture_sender, &recipient),
-            (&sender, &fixture_recipient),
-            (&fixture.join("foreign/send"), &fixture_recipient),
-            (
-                &fixture_sender,
-                &Path::new(l::PRIVATE_S18_NEXT).join("reentry-01/hop-1/recv"),
-            ),
-        ] {
-            assert!(!allowed(w::Capacity::S18LabV1, w::Capacity::S18LabV1, a, b));
-        }
-        for (a, b) in [
-            (w::Capacity::Legacy, w::Capacity::S18LabV1),
-            (w::Capacity::S18LabV1, w::Capacity::S28LocalV1),
-        ] {
-            assert!(!allowed(a, b, &fixture_sender, &fixture_recipient));
-        }
-        for (a, b) in [
-            (&sender, &s26_recipient),
-            (&s26_sender, &recipient),
-            (&Path::new(l::PRIVATE_S26).join("q/send"), &s26_recipient),
-            (&s26_sender, &Path::new(l::PRIVATE_S26).join("q/recv")),
-        ] {
-            assert!(!allowed(w::Capacity::S18LabV1, w::Capacity::S18LabV1, a, b));
-        }
-        for (a, b) in [
-            (w::Capacity::Legacy, w::Capacity::Legacy),
-            (w::Capacity::Legacy, w::Capacity::S18LabV1),
-            (w::Capacity::S18LabV1, w::Capacity::Legacy),
-        ] {
-            assert!(!allowed(a, b, &sender, &recipient));
-        }
-        for root in [
-            Path::new(l::PRIVATE_S23).to_owned(),
-            Path::new(l::PRIVATE_S25).join("other"),
-        ] {
-            let wrong_sender = root.join("p/send");
-            let wrong_recipient = root.join("p/recv");
-            for (a, b) in [
-                (wrong_sender.as_path(), recipient.as_path()),
-                (sender.as_path(), wrong_recipient.as_path()),
-                (wrong_sender.as_path(), wrong_recipient.as_path()),
-            ] {
-                assert!(!allowed(w::Capacity::S18LabV1, w::Capacity::S18LabV1, a, b));
-            }
-        }
-        for (a, b) in [
-            (recipient.as_path(), sender.as_path()),
-            (sender.as_path(), sender.as_path()),
-            (recipient.as_path(), recipient.as_path()),
-        ] {
-            assert!(!allowed(w::Capacity::S18LabV1, w::Capacity::S18LabV1, a, b));
-        }
-    }
-}
-
-#[cfg(test)]
-mod selected_publication_cap_tests {
-    use super::*;
-    #[test]
-    fn seventh_native_publication_requires_selected4_exact_profile_and_work() {
-        let work = Path::new(l::PRIVATE_S23).join("rescue-01/p/send");
-        assert!(native_publication_serial_allowed(
-            w::Capacity::S18LabV1,
-            6,
-            false,
-            &work
-        ));
-        assert!(!native_publication_serial_allowed(
-            w::Capacity::S18LabV1,
-            7,
-            false,
-            &work
-        ));
-        assert!(native_publication_serial_allowed(
-            w::Capacity::S18LabV1,
-            7,
-            true,
-            &work
-        ));
-        assert!(!native_publication_serial_allowed(
-            w::Capacity::S18LabV1,
-            8,
-            true,
-            &work
-        ));
-        assert!(!native_publication_serial_allowed(
-            w::Capacity::Legacy,
-            7,
-            true,
-            &work
-        ));
-        for wrong in ["p/send", "rescue-01/s/send", "rescue-01/j3/send"] {
-            assert!(!native_publication_serial_allowed(
-                w::Capacity::S18LabV1,
-                7,
-                true,
-                &Path::new(l::PRIVATE_S23).join(wrong)
-            ));
-        }
-    }
+    current_local::upload_only(sender_work, recipient_work)
+        && sender_capacity == current_local::capacity(sender_work)
+        && recipient_capacity == sender_capacity
 }
 
 // Catalog receipts are lifetime consumption, including expired protection.
@@ -417,11 +190,7 @@ fn native_archive_slot(
             )
         })
     })?;
-    let slots: &[usize] = if capacity != w::Capacity::Legacy {
-        &[1, 0]
-    } else {
-        &[1, 0, 2]
-    };
+    let slots: &[usize] = &[1, 0];
     for &slot in slots {
         let grant = puts[slot].grant();
         let reserved_objects = u64::from(slot == 2);
@@ -463,10 +232,7 @@ fn native_archive_slot(
 // A request cannot negotiate capacity through its body or declared length.
 fn upload_object_limit(capacity: w::Capacity) -> usize {
     match capacity {
-        w::Capacity::Legacy => 54,
-        w::Capacity::S18LabV1 | w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
-            3 + capacity.max_members()
-        }
+        w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => 3 + capacity.max_members(),
     }
 }
 fn upload_object_count_allowed(capacity: w::Capacity, count: usize) -> bool {
@@ -478,13 +244,10 @@ fn parse_upload_objects(
 ) -> Result<[std::collections::BTreeMap<usize, Vec<u8>>; 2]> {
     l::need(coordinator_request_length_allowed(capacity, body.len()))?;
     let mut r = l::Cursor::new(body);
-    let expanded = capacity.is_extended_local();
-    let count = if expanded {
+    let count = {
         r.tag(b"PNDRS28UP\x01")?;
         l::need(r.array::<32>()? == capacity.identity())?;
         u32::from_be_bytes(r.array()?) as usize
-    } else {
-        r.byte()? as usize
     };
     l::need(upload_object_count_allowed(capacity, count))?;
     let mut objects: [std::collections::BTreeMap<usize, Vec<u8>>; 2] =
@@ -492,21 +255,17 @@ fn parse_upload_objects(
     let mut aggregate = 0usize;
     for _ in 0..count {
         let scope = r.byte()? as usize;
-        let slot = if expanded {
-            u32::from_be_bytes(r.array()?) as usize
-        } else {
-            r.byte()? as usize
-        };
+        let slot = { u32::from_be_bytes(r.array()?) as usize };
         l::need(
             scope < 2
                 && slot
-                    < if scope == 0 && !expanded {
+                    < if scope == 0 && false {
                         3
                     } else {
                         capacity.max_members()
                     },
         )?;
-        let maximum = if expanded && scope == 1 {
+        let maximum = if scope == 1 {
             capacity.max_object()
         } else {
             65536
@@ -539,75 +298,18 @@ mod s28_upload_wire_tests {
         raw.extend((bytes.len() as u32).to_be_bytes());
         raw.extend(bytes);
     }
-    #[test]
-    fn s28_upload_wide_slots_large_sender_and_refusals_are_profile_bound() -> Result<()> {
-        let cap = w::Capacity::S28LocalV1;
-        let receive = [0x31; 100];
-        let change = [0x32; 120];
-        let initial = s26::key_upload_body(cap, Some(&receive), Some(&change))?;
-        let initial = parse_upload_objects(&initial, cap)?;
-        assert_eq!(initial[0][&0], receive);
-        assert_eq!(initial[1][&0], change);
-        let old_initial =
-            s26::key_upload_body(w::Capacity::S18LabV1, Some(&receive), Some(&change))?;
-        assert!(parse_upload_objects(&old_initial, w::Capacity::S18LabV1).is_ok());
-        assert!(parse_upload_objects(&old_initial, cap).is_err());
-        let mut raw = header(300);
-        for slot in 0..299 {
-            object(&mut raw, 1, slot, &[slot as u8]);
-        }
-        let large = vec![0x52; w::S28Local::ARCHIVE_CHUNK_BYTES];
-        object(&mut raw, 1, 299, &large);
-        let parsed = parse_upload_objects(&raw, cap)?;
-        assert!(parsed[0].is_empty() && parsed[1].len() == 300);
-        assert_eq!(parsed[1][&299], large);
-        assert!(parse_upload_objects(&raw, w::Capacity::S18LabV1).is_err());
-        let mut wrong_profile = raw.clone();
-        wrong_profile[b"PNDRS28UP\x01".len()] ^= 1;
-        assert!(parse_upload_objects(&wrong_profile, cap).is_err());
-        assert!(parse_upload_objects(&header(upload_object_limit(cap) as u32 + 1), cap).is_err());
-        let mut invalid_slot = header(1);
-        object(&mut invalid_slot, 1, cap.max_members() as u32, &[1]);
-        assert!(parse_upload_objects(&invalid_slot, cap).is_err());
-        let mut oversized_recipient = header(1);
-        object(&mut oversized_recipient, 0, 0, &vec![1; 65537]);
-        assert!(parse_upload_objects(&oversized_recipient, cap).is_err());
-        let mut oversized_sender = header(1);
-        oversized_sender.push(1);
-        oversized_sender.extend(0u32.to_be_bytes());
-        oversized_sender.extend((cap.max_object() as u32 + 1).to_be_bytes());
-        assert!(parse_upload_objects(&oversized_sender, cap).is_err());
-        let mut old = vec![1, 1, 0];
-        l::blob(&mut old, &[7])?;
-        assert_eq!(
-            parse_upload_objects(&old, w::Capacity::S18LabV1)?[1][&0],
-            [7]
-        );
-        assert!(parse_upload_objects(&old, cap).is_err());
-        Ok(())
-    }
 }
 
-fn coordinator_request_limit(capacity: w::Capacity) -> usize {
-    if capacity.is_extended_local() {
-        w::S28Local::MAX_INVENTORY_BYTES
-    } else {
-        (1 + upload_object_limit(capacity) * (65536 + 6)).max(8 * 1024 * 1024)
-    }
+fn coordinator_request_limit(_capacity: w::Capacity) -> usize {
+    w::S28Local::MAX_INVENTORY_BYTES
 }
 fn coordinator_request_length_allowed(capacity: w::Capacity, length: usize) -> bool {
     length <= coordinator_request_limit(capacity)
 }
-fn coordinator_response_limit(capacity: w::Capacity) -> usize {
-    if capacity.is_extended_local() {
-        return w::S28Local::MAX_INVENTORY_BYTES;
-    }
-    // Two providers, each with recipient triplet and complete sender closure.
-    // Four bounded authenticated catalogs and protection-receipt sections.
-    (2 * (3 + capacity.max_members()) * (65536 + 144)
-        + 4 * (4096 + 256 * (c::MAX_EVENT + 4) + capacity.max_sets() * 3130))
-        .max(16 * 1024 * 1024)
+fn coordinator_response_limit(_capacity: w::Capacity) -> usize {
+    w::S28Local::MAX_INVENTORY_BYTES
 }
+
 fn coordinator_response_length_allowed(capacity: w::Capacity, length: usize) -> bool {
     length <= coordinator_response_limit(capacity)
 }
@@ -624,8 +326,6 @@ fn bounded_native_response(capacity: w::Capacity, result: Result<Vec<u8>>) -> Ve
 
 fn control_bytes(capacity: w::Capacity) -> u64 {
     match capacity {
-        w::Capacity::Legacy => 38980,
-        w::Capacity::S18LabV1 => 61129,
         w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
             w::S28Local::CONTROL_SEALED_BYTES as u64
         }
@@ -634,8 +334,6 @@ fn control_bytes(capacity: w::Capacity) -> u64 {
 
 fn control_plain_bytes(capacity: w::Capacity) -> usize {
     match capacity {
-        w::Capacity::Legacy => 32768,
-        w::Capacity::S18LabV1 => 51200,
         w::Capacity::S28LocalV1 | w::Capacity::DposI5LocalV1 => {
             w::S28Local::CONTROL_PLAINTEXT_BYTES
         }
@@ -667,21 +365,9 @@ fn coordinator(
         services,
         work,
         original,
-        backend: PathBuf::new(),
-        kit: PathBuf::new(),
-        owner: PathBuf::new(),
-        state: PathBuf::new(),
-        local: None,
+
         clock,
         m: Metrics::default(),
-        serial: 0,
-        native_worker: None,
-        pause_endpoint: None,
-        pause_mask: 0,
-        fault_root: false,
-        expiry_subset: false,
-        fork_initial: None,
-        data_enabled: false,
     }
 }
 fn pair(original: [u8; 160], a: &l::Original, b: &l::Original, m: &Metrics) -> w::Pair {
@@ -780,25 +466,16 @@ fn assemble_driver_with_endpoints(
         Store::open_with_clock(&o.root, m.clone(), Arc::new(l::LogicalClock(clock.clone())))?
             .enroll_publication(&sender_pair, i as u8, [0; 32])?;
     }
-    let mut sender = coordinator(
+    let sender = coordinator(
         sender_pair,
         [service(a), service(b)],
         root.join("send"),
         alice,
         clock.clone(),
     );
-    let mut recipient =
+    let recipient =
         RecipientDelivery::new(recipient_pair, [ar, br], root.join("recv"), clock.clone())?;
-    if let Some(endpoints) = endpoints {
-        l::need(
-            (l::is_s23_path(root) && endpoints.iter().all(|path| l::is_s23_path(path)))
-                || (l::is_s25_path(root) && endpoints.iter().all(|path| l::is_s25_path(path))),
-        )?;
-        sender.services[0].endpoint = endpoints[0].clone();
-        recipient.services[0].endpoint = endpoints[1].clone();
-        sender.services[1].endpoint = endpoints[2].clone();
-        recipient.services[1].endpoint = endpoints[3].clone();
-    }
+    l::need(endpoints.is_none())?;
     sender.private_dir(&sender.work)?;
     delivery::save_original(
         &root.join("sender-original"),
@@ -874,7 +551,7 @@ fn assemble_driver_with_endpoints(
             driver.domains[i],
         )?;
     }
-    if l::is_s26_path(root) || l::is_s28_path(root) {
+    if l::is_s28_path(root) {
         driver.sender.stable(&root.join("enrollment"), &enrolled)?;
     } else {
         l::write(&root.join("enrollment"), &enrolled)?;
@@ -886,146 +563,16 @@ fn assemble_driver_with_endpoints(
         .fields();
     let mut writer_context = writer.generation.to_be_bytes().to_vec();
     writer_context.extend(writer.session);
-    if l::is_s26_path(root) || l::is_s28_path(root) {
+    if l::is_s28_path(root) {
         driver
             .sender
             .stable(&root.join("writer-context"), &writer_context)?;
     } else {
         l::write(&root.join("writer-context"), &writer_context)?;
     }
-    if l::is_s19_path(root) {
-        s19::save_original(&root.join("original-recovery-kit"), &driver)?;
-    }
     Ok(driver)
 }
-// Exact disposable fixture allocation at creation only. No retained/original
-// path, runtime selection, grant limit or serial allowance is changed.
-fn recovery_closure_capacity_fixture(root: &Path) -> bool {
-    root.file_name().is_some_and(|n| n == "f") && l::is_recovery_closure_fixture(root)
-}
-#[cfg(test)]
-#[test]
-fn closure_fixture_capacity_is_exact_and_fresh_only() {
-    let root = Path::new(l::PRIVATE_S17_RESUMPTION);
-    assert!(recovery_closure_capacity_fixture(&root.join("i23c02/f")));
-    for name in ["i23c01/f", "i23c02", "i23c02/f/send", "i23c02/f/../f"] {
-        assert!(!recovery_closure_capacity_fixture(&root.join(name)));
-    }
-    assert!(!recovery_closure_capacity_fixture(
-        &Path::new(l::PRIVATE_S23).join("rescue-01/p/send")
-    ));
-}
-fn provision(
-    root: &Path,
-    alice: PathBuf,
-    bob: PathBuf,
-    clock: PathBuf,
-    exe: &Path,
-    owner_backend: PathBuf,
-    owner_worker_path: PathBuf,
-    owner_worker_hash: p::Id,
-) -> Result<Driver> {
-    l::need(l::is_s17_path(root) || l::is_s19_path(root))?;
-    pndr_mailbox::private_root(root)?;
-    let originals: [Vec<u8>; 2] = [l::read(&alice, 160)?.to_vec(), l::read(&bob, 160)?.to_vec()];
-    let network: [u8; 32] = originals[0][..32].try_into().map_err(|_| Error::Invalid)?;
-    // Both enrolled owners refer to the same offline native network.
-    l::need(originals[1][..32] == network)?;
-    let sessions = [l::random()?, l::random()?];
-    let seeds = [
-        zeroize::Zeroizing::new(l::random()?),
-        zeroize::Zeroizing::new(l::random()?),
-    ];
-    let roots = [
-        root.join("sa"),
-        root.join("ra"),
-        root.join("sb"),
-        root.join("rb"),
-    ];
-    let domain = |path: &Path, session, seed: &[u8; 32], delivery| {
-        if l::is_s19_path(root) || recovery_closure_capacity_fixture(root) {
-            l::provision_s18_capacity_domain(
-                path,
-                network,
-                session,
-                &clock,
-                seed,
-                delivery,
-                w::Capacity::S18LabV1,
-            )
-        } else {
-            l::provision_s17_domain(path, network, session, &clock, seed, delivery)
-        }
-    };
-    let mut a = domain(&roots[0], sessions[0], &seeds[0], false)?;
-    let mut ar = domain(&roots[1], sessions[1], &seeds[0], true)?;
-    let mut b = domain(&roots[2], sessions[0], &seeds[1], false)?;
-    let mut br = domain(&roots[3], sessions[1], &seeds[1], true)?;
-    if a.enrollment.pin.public_key() > b.enrollment.pin.public_key() {
-        std::mem::swap(&mut a, &mut b);
-        std::mem::swap(&mut ar, &mut br);
-    }
-    let groups = [
-        [a.root.clone(), ar.root.clone()],
-        [b.root.clone(), br.root.clone()],
-    ];
-    let mut driver = assemble_driver(
-        root,
-        alice,
-        clock.clone(),
-        owner_backend,
-        owner_worker_path,
-        owner_worker_hash,
-        originals,
-        a,
-        ar,
-        b,
-        br,
-        [l::random()?, l::random()?],
-    )?;
-    for (i, group) in groups.iter().enumerate() {
-        let plan = root.join(format!("provider-{i}.plan"));
-        let mut bytes = TAG.to_vec();
-        bytes.push(2);
-        for path in [group[0].as_path(), group[1].as_path(), clock.as_path()] {
-            path_blob(&mut bytes, path)?;
-        }
-        l::write(&plan, &bytes)?;
-        let logs = |name: &str| {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(root.join(name))
-                .map_err(|_| Error::StorageUnavailable)
-        };
-        let child = Command::new(exe)
-            .arg(&plan)
-            .stdin(Stdio::null())
-            .stdout(logs(&format!("provider-{i}.stdout"))?)
-            .stderr(logs(&format!("provider-{i}.stderr"))?)
-            .spawn()
-            .map_err(|_| Error::StorageUnavailable)?;
-        driver.children.push(child);
-    }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if driver.sender.services.iter().all(|s| s.endpoint.exists())
-            && driver
-                .recipient
-                .services
-                .iter()
-                .all(|s| s.endpoint.exists())
-        {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::StorageUnavailable);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(driver)
-}
+
 /// Read-only view used by both the live Driver and retained service proof.
 struct ReadEvidenceScope<'a> {
     index: usize,
@@ -1072,10 +619,7 @@ impl EvidenceDiagnostic {
             started,
             // The active local_request scope always wins; this fallback is
             // merely the same op21 handler allowance, never an extension.
-            deadline: l::s23_scoped_deadline(
-                started + l::s23_selected_coordinator_budget(21, true, false)
-                    - Duration::from_secs(120),
-            ),
+            deadline: l::s23_scoped_deadline(started + Duration::from_secs(1680)),
         }
     }
     fn exchange(
@@ -1091,35 +635,7 @@ impl EvidenceDiagnostic {
         // A refused observation proves that exchange's first admission cannot
         // pass as time advances. A later internal refusal remains a read-stage
         // PersistenceUncertain; it is never relabelled from elapsed time alone.
-        let refused = self.enabled && Self::gateway_budget_lacked(endpoint);
-        let result = l::exchange(endpoint, request, maximum);
-        if refused && result.as_ref().err() == Some(&Error::PersistenceUncertain) {
-            self.stage = EvidenceStage::GatewayAdmission;
-        }
-        result
-    }
-    fn gateway_budget_lacked(endpoint: &Path) -> bool {
-        // Same closed endpoint selector and190+10 allowance as laboratory's
-        // crate-private guard. This is diagnostic-only: it never admits or
-        // refuses a request, and exchange still executes that actual guard.
-        let canonical = endpoint.to_str().is_some_and(|text| {
-            text.split('/')
-                .skip(1)
-                .all(|part| !matches!(part, "" | "." | ".."))
-        });
-        let gateway = l::is_s23_path(endpoint)
-            && canonical
-            && endpoint.as_os_str().len() <= 100
-            && endpoint.file_name().is_some_and(|name| name == "m.sock")
-            && endpoint
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| matches!(name.to_str(), Some("g0" | "g1" | "g2" | "g3")));
-        let now = Instant::now();
-        gateway
-            && l::s23_scoped_deadline(now + Duration::from_secs(200))
-                .checked_duration_since(now)
-                .is_none_or(|left| left < Duration::from_secs(200))
+        l::exchange(endpoint, request, maximum)
     }
     fn line(&self, error: Error, at: Instant) -> String {
         let class = match error {
@@ -1144,76 +660,6 @@ impl EvidenceDiagnostic {
     }
 }
 
-#[cfg(test)]
-mod evidence_diagnostic_tests {
-    use super::*;
-    #[test]
-    fn scoped_evidence_diagnostic_preserves_real_local_refusal_and_closed_fields() {
-        let endpoint = Path::new(l::PRIVATE_S23).join("rescue-01/p/g0/m.sock");
-        assert!(!EvidenceDiagnostic::gateway_budget_lacked(&endpoint));
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(199);
-        let _scope = l::s23_request_scope(deadline);
-        let mut diagnostic = EvidenceDiagnostic::new(true);
-        diagnostic.scope = 1;
-        assert!(!EvidenceDiagnostic::gateway_budget_lacked(
-            &Path::new(l::PRIVATE_S23).join("rescue-01/p/g4/m.sock")
-        ));
-        assert!(!EvidenceDiagnostic::gateway_budget_lacked(
-            &Path::new(l::PRIVATE_S23).join("rescue-01/p/g0//m.sock")
-        ));
-        // The existing exchange refuses at admission before filesystem/socket
-        // access. No provider, private file or listener is used by this case.
-        let result = diagnostic.exchange(EvidenceStage::ObjectRead, &endpoint, &[], 8);
-        assert_eq!(result.as_ref().err(), Some(&Error::PersistenceUncertain));
-        assert_eq!(
-            diagnostic.stage as u8,
-            EvidenceStage::GatewayAdmission as u8
-        );
-        assert_eq!(diagnostic.deadline, deadline);
-        diagnostic.started = started;
-        assert_eq!(
-            diagnostic.line(
-                Error::PersistenceUncertain,
-                started + Duration::from_secs(1)
-            ),
-            "S23_OP21_EVIDENCE_FAILURE scope=1 stage=2 class=PERSISTENCE_UNCERTAIN elapsed_ms=1000 remaining_ms=198000"
-        );
-        for (stage, error, class) in [
-            (EvidenceStage::Bounds, Error::Busy, "BUSY"),
-            (
-                EvidenceStage::ProtectionParse,
-                Error::MissingObject,
-                "MISSING_OBJECT",
-            ),
-            (
-                EvidenceStage::HeadRead,
-                Error::StorageUnavailable,
-                "STORAGE_UNAVAILABLE",
-            ),
-            (EvidenceStage::PageVerify, Error::Denied, "DENIED"),
-            (EvidenceStage::ProtectionCurrent, Error::Stale, "STALE"),
-            (
-                EvidenceStage::ObjectVerify,
-                Error::IntegrityFailure,
-                "INTEGRITY_FAILURE",
-            ),
-            (EvidenceStage::ResponseEncode, Error::Invalid, "INVALID"),
-            (
-                EvidenceStage::ResponseBound,
-                Error::ImmutableConflict,
-                "IMMUTABLE_CONFLICT",
-            ),
-        ] {
-            diagnostic.stage = stage;
-            let line = diagnostic.line(error, deadline + Duration::from_secs(1));
-            assert!(line.contains(&format!("stage={} class={class}", stage as u8)));
-            assert!(line.ends_with("remaining_ms=0"));
-            assert_eq!(line.split_whitespace().count(), 6);
-        }
-    }
-}
-
 fn read_evidence(
     pair: &w::Pair,
     scopes: &[ReadEvidenceScope<'_>],
@@ -1231,13 +677,8 @@ fn read_evidence(
     )
 }
 
-fn evidence_scope_members_allowed(capacity: w::Capacity, recipient: bool, count: usize) -> bool {
-    count
-        <= if recipient && capacity == w::Capacity::S18LabV1 {
-            3
-        } else {
-            capacity.max_members()
-        }
+fn evidence_scope_members_allowed(capacity: w::Capacity, _recipient: bool, count: usize) -> bool {
+    count <= capacity.max_members()
 }
 
 fn evidence_response_growth(
@@ -1276,64 +717,6 @@ fn evidence_member_response_bound(
         size = size.checked_add(additional).ok_or(Error::Invalid)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod evidence_profile_tests {
-    use super::*;
-
-    #[test]
-    fn retained_recipient_evidence_uses_profile_and_prechecks_response_growth() -> Result<()> {
-        let capacity = w::Capacity::S28LocalV1;
-        let bytes = b"component retained ciphertext";
-        let members: Vec<_> = (1..=4)
-            .map(|id| a::Association {
-                object: [id; 32],
-                length: bytes.len() as u32,
-                digest: p::hash(bytes, &Metrics::default()),
-                grant: [id + 10; 32],
-                generation: 1,
-                request: [id + 20; 32],
-            })
-            .collect();
-        assert!(evidence_scope_members_allowed(
-            capacity,
-            true,
-            members.len()
-        ));
-        assert!(!evidence_scope_members_allowed(
-            w::Capacity::S18LabV1,
-            true,
-            members.len()
-        ));
-        assert!(evidence_scope_members_allowed(
-            w::Capacity::Legacy,
-            true,
-            members.len()
-        ));
-        assert!(!evidence_scope_members_allowed(
-            capacity,
-            true,
-            capacity.max_members() + 1
-        ));
-        let encoded = members.len() * (140 + 4 + bytes.len());
-        let limit = coordinator_response_limit(capacity);
-        evidence_member_response_bound(capacity, limit - encoded, &members)?;
-        assert!(evidence_member_response_bound(capacity, limit - encoded + 1, &members).is_err());
-        assert!(evidence_member_response_bound(capacity, usize::MAX, &members).is_err());
-        let mut oversized = members[0].clone();
-        oversized.length = capacity.max_object() as u32 + 1;
-        assert!(evidence_member_response_bound(capacity, 0, &[oversized]).is_err());
-        let mut output = vec![0; 16];
-        let before = output.clone();
-        // Refusal is decided from lengths without constructing a profile-sized
-        // ciphertext or changing the existing response buffer.
-        assert!(evidence_response_growth(capacity, output.len(), limit).is_err());
-        assert_eq!(output, before);
-        evidence_blob(capacity, &mut output, bytes)?;
-        assert_eq!(output.len(), before.len() + 4 + bytes.len());
-        Ok(())
-    }
 }
 
 fn evidence_member_batch_end(members: &[a::Association], first: usize, enabled: bool) -> usize {
@@ -1386,8 +769,8 @@ fn s28_evidence_batch_selection_keeps_exact_order_and_original_bounds() {
     );
 }
 
-fn evidence_indices_allowed(capacity: w::Capacity, indices: &[usize]) -> bool {
-    indices == [0, 1, 2, 3] || (capacity.is_extended_local() && indices == [1, 3])
+fn evidence_indices_allowed(_capacity: w::Capacity, indices: &[usize]) -> bool {
+    indices == [0, 1, 2, 3] || (indices == [1, 3])
 }
 
 fn append_evidence_page(
@@ -1725,19 +1108,6 @@ mod evidence_page_tests {
     }
 }
 
-#[test]
-fn sender_evidence_keeps_both_exact_domains_without_recipient_placeholders() {
-    assert!(evidence_indices_allowed(w::Capacity::S28LocalV1, &[1, 3]));
-    assert!(evidence_indices_allowed(
-        w::Capacity::S28LocalV1,
-        &[0, 1, 2, 3]
-    ));
-    for indices in [&[][..], &[1][..], &[3, 1][..], &[1, 1][..], &[0, 3][..]] {
-        assert!(!evidence_indices_allowed(w::Capacity::S28LocalV1, indices));
-    }
-    assert!(!evidence_indices_allowed(w::Capacity::S18LabV1, &[1, 3]));
-}
-
 fn read_evidence_at(
     pair: &w::Pair,
     scopes: &[ReadEvidenceScope<'_>],
@@ -1751,13 +1121,10 @@ fn read_evidence_at(
         &scopes.iter().map(|scope| scope.index).collect::<Vec<_>>(),
     ))?;
     diagnostic.stage = EvidenceStage::ResponseEncode;
-    let expanded = pair.capacity.is_extended_local();
-    let mut out = if expanded {
+    let mut out = {
         let mut b = b"PNDRS17CV\x02".to_vec();
         b.extend(pair.capacity.identity());
         b
-    } else {
-        b"PNDRS17CV\x01".to_vec()
     };
     evidence_blob(pair.capacity, &mut out, &checked(pair.encode())?)?;
     for read in scopes {
@@ -1875,11 +1242,9 @@ fn read_evidence_at(
         }
         diagnostic.stage = EvidenceStage::CatalogFinish;
         verifier.finish().map_err(|_| Error::Denied)?;
-        evidence_response_growth(pair.capacity, out.len(), if expanded { 2 } else { 1 })?;
-        if expanded {
+        evidence_response_growth(pair.capacity, out.len(), { 2 })?;
+        {
             out.extend((u.receipts.len() as u16).to_be_bytes());
-        } else {
-            out.push(u.receipts.len() as u8);
         }
         for (expected, receipt) in &u.receipts {
             diagnostic.stage = EvidenceStage::ProtectionParse;
@@ -1892,21 +1257,15 @@ fn read_evidence_at(
             evidence_blob(pair.capacity, &mut out, expected)?;
             evidence_blob(pair.capacity, &mut out, receipt)?;
         }
-        evidence_response_growth(pair.capacity, out.len(), if expanded { 2 } else { 1 })?;
-        if expanded {
+        evidence_response_growth(pair.capacity, out.len(), { 2 })?;
+        {
             out.extend((u.members.len() as u16).to_be_bytes());
-        } else {
-            out.push(u.members.len() as u8);
         }
         let mut member_index = 0;
         while member_index < u.members.len() {
             // Select BEFORE dispatch; failed batches never fall back to a
             // second request. Large singles retain the original GET path.
-            let end = evidence_member_batch_end(
-                &u.members,
-                member_index,
-                expanded && l::is_s28_path(endpoint),
-            );
+            let end = evidence_member_batch_end(&u.members, member_index, l::is_s28_path(endpoint));
             let members = &u.members[member_index..end];
             // Refuse the declared response before fetching this bounded batch,
             // then check actual encoded bytes again before growing the output.
@@ -1979,9 +1338,6 @@ fn read_evidence_at(
 }
 
 impl Driver {
-    fn declared_domain(&self, domain: usize) -> p::Id {
-        self.domains[if self.same_failure_domain { 0 } else { domain }]
-    }
     fn declared_catalog_domain(&self, domain: usize, catalog: &c::Enrollment) -> p::Id {
         if self.same_failure_domain {
             self.domains[0]
@@ -2012,7 +1368,7 @@ impl Driver {
         certificate(&self.sender.pair, &current)?;
         let intent = self.draft(&current.statement.native.encode(), true)?;
         let dir = self.sender.work.join("fence");
-        if l::is_s19_path(&self.sender.work) {
+        if false {
             for (role, input, output) in [
                 (4, dir.join("intent"), dir.join("control")),
                 (5, dir.join("control"), dir.join("control-restored")),
@@ -2051,32 +1407,14 @@ impl Driver {
     }
     fn invoke_owner(&self, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
-        let selected_j6 = matches!(role, 2 | 3)
-            && (s26::j6(&self.sender.work) || self.s25_j6_worker_selected()?);
-        let selected_j5 = matches!(role, 2 | 3)
-            && (s26::j5(&self.sender.work) || self.s25_j5_worker_selected()?);
-        let selected_j4 = matches!(role, 2 | 3) && self.s25_j4_worker_selected()?;
-        let capture = self.s25_j4_owner_capture(dir, role)?;
-        let dir = capture.as_path();
-        let mut plan = if self.sender.pair.capacity == w::Capacity::DposI5LocalV1 {
-            b"PNDRS17A\x07".to_vec()
-        } else if self.sender.pair.capacity.is_extended_local() {
-            b"PNDRS17A\x06".to_vec()
-        } else if selected_j6 {
-            b"PNDRS17A\x05".to_vec()
-        } else if selected_j5 {
-            b"PNDRS17A\x04".to_vec()
-        } else if selected_j4 {
-            b"PNDRS17A\x03".to_vec()
-        } else if self.sender.pair.capacity == w::Capacity::S18LabV1 {
-            b"PNDRS17A\x02".to_vec()
-        } else {
-            b"PNDRS17A\x01".to_vec()
+        let mut plan = match self.sender.pair.capacity {
+            w::Capacity::DposI5LocalV1 => b"PNDRS17A\x07".to_vec(),
+            w::Capacity::S28LocalV1 => b"PNDRS17A\x06".to_vec(),
         };
         plan.push(role);
         path_blob(&mut plan, &self.sender.original)?;
         path_blob(&mut plan, &self.owner_backend)?;
-        if self.sender.pair.capacity.is_extended_local() {
+        {
             let root = self.sender.work.parent().ok_or(Error::Invalid)?;
             for leaf in [
                 "enrollment",
@@ -2169,24 +1507,9 @@ impl Driver {
         merge_native_uploads(&mut self.native_upload, &missing)
     }
     fn native_publish(&mut self, body: &[u8]) -> Result<Vec<u8>> {
-        #[cfg(test)]
-        pre_native_driver_tests::check_archive_bound(body)?;
-        #[cfg(test)]
-        if pre_native_driver_tests::selected4_route(self)? {
-            let response = self.native_publish_selected4(body)?;
-            pre_native_driver_tests::after_publication(self, body, &response)?;
-            return Ok(response);
-        }
-        self.native_publish_selected(body, false)
+        self.native_publish_selected(body)
     }
-    fn native_publish_selected4(&mut self, body: &[u8]) -> Result<Vec<u8>> {
-        l::need(
-            self.sender.pair.capacity == w::Capacity::S18LabV1
-                && self.sender.work == Path::new(l::PRIVATE_S23).join("rescue-01/p/send"),
-        )?;
-        self.native_publish_selected(body, true)
-    }
-    fn native_publish_selected(&mut self, body: &[u8], selected4: bool) -> Result<Vec<u8>> {
+    fn native_publish_selected(&mut self, body: &[u8]) -> Result<Vec<u8>> {
         let mut stage = "PARSE";
         let result = (|| {
             let mut r = l::Cursor::new(body);
@@ -2196,27 +1519,11 @@ impl Driver {
             l::need(n > 0 && n <= current_local::raw_limit(self.sender.pair.capacity))?;
             let archive = r.take(n)?;
             r.end()?;
-            if selected4 && !self.has_prospective_native_operation(&binding)? {
-                if let Some(result) =
-                    self.resume_retained_selected_native(&binding, descriptor, archive)
-                {
-                    return result;
-                }
-            }
-            if !self.has_prospective_native_operation(&binding)? {
-                if let Some(result) =
-                    s23::resume_retained_native2(self, &binding, descriptor, archive)
-                {
-                    return result;
-                }
-            }
             stage = "SERIAL";
             let serial = self.native_operation_serial(&binding, descriptor, archive)?;
-            self.check_j6_private_publication(&binding, serial)?;
             l::need(native_publication_serial_allowed(
                 self.sender.pair.capacity,
                 serial,
-                selected4,
                 &self.sender.work,
             ))?;
             let dir = self.sender.work.join(format!("native-{serial}"));
@@ -2258,9 +1565,7 @@ impl Driver {
                 current_local::sealed_limit(self.sender.pair.capacity),
             )?;
             l::need(
-                self.sender.pair.capacity == w::Capacity::Legacy
-                    || (stream.len() <= self.native_stream_limit()? as usize
-                        && blobs[0].len() <= 5623),
+                stream.len() <= self.native_stream_limit()? as usize && blobs[0].len() <= 5623,
             )?;
             for chunk in stream.chunks(current_local::chunk_bytes(self.sender.pair.capacity)) {
                 blobs.push(chunk.to_vec());
@@ -2326,11 +1631,7 @@ impl Driver {
                         {
                             let raw = l::read(&slot_path, 1)?;
                             let slot = usize::from(*raw.first().ok_or(Error::Denied)?);
-                            l::need(
-                                slot < 2
-                                    || self.sender.pair.capacity == w::Capacity::Legacy
-                                        && slot == 2,
-                            )?;
+                            l::need(slot < 2)?;
                             slot
                         } else {
                             // A pre-repair partial request without a durable slot has an
@@ -2942,7 +2243,7 @@ impl Driver {
                 self.sender.now()
             });
         }
-        if challenges.is_some() && l::is_s23_path(&self.sender.work) {
+        if false {
             let mut diagnostic = EvidenceDiagnostic::new(true);
             let result = (|| {
                 let scopes = self.evidence_scopes()?;
@@ -2971,13 +2272,8 @@ impl Driver {
     fn coverage_digest(&self, obligation: p::Id, until: u64) -> Result<p::Id> {
         let raw = self.evidence(None)?;
         let mut r = l::Cursor::new(&raw);
-        let expanded = self.sender.pair.capacity.is_extended_local();
-        r.tag(if expanded {
-            b"PNDRS17CV\x02"
-        } else {
-            b"PNDRS17CV\x01"
-        })?;
-        if expanded {
+        r.tag({ b"PNDRS17CV\x02" })?;
+        {
             l::need(r.array::<32>()? == self.sender.pair.capacity.identity())?;
         }
         r.blob(4096)?;
@@ -3002,11 +2298,7 @@ impl Driver {
                 for _ in 0..count {
                     r.blob(c::MAX_EVENT)?;
                 }
-                let count = if expanded {
-                    u16::from_be_bytes(r.array()?) as usize
-                } else {
-                    r.byte()? as usize
-                };
+                let count = { u16::from_be_bytes(r.array()?) as usize };
                 for _ in 0..count {
                     r.blob(a::MAX_PROTECTED)?;
                     let receipt = r.blob(a::MAX_PROTECTED)?;
@@ -3025,11 +2317,7 @@ impl Driver {
                     l::need(receipt[43..75] == *e.pin().service())?;
                     coverage.extend(p::hash(receipt, &self.sender.m));
                 }
-                let count = if expanded {
-                    u16::from_be_bytes(r.array()?) as usize
-                } else {
-                    r.byte()? as usize
-                };
+                let count = { u16::from_be_bytes(r.array()?) as usize };
                 for _ in 0..count {
                     r.take(140)?;
                     r.blob(self.sender.pair.capacity.max_object())?;
@@ -3040,7 +2328,7 @@ impl Driver {
         Ok(p::hash(&coverage, &self.sender.m))
     }
     fn draft(&mut self, body: &[u8], fence: bool) -> Result<Vec<u8>> {
-        if fence && l::is_s19_path(&self.sender.work) {
+        if false {
             let saved = self.sender.work.join("fence/intent");
             if saved.try_exists().map_err(|_| Error::StorageUnavailable)? {
                 let raw = l::read(&saved, self.sender.pair.capacity.max_statement())?;
@@ -3341,17 +2629,6 @@ impl Driver {
         if l::is_s28_path(&self.sender.work) && matches!(op, 33 | 36) {
             return Err(Error::Denied);
         }
-        if publication::final_observation_context(&self.sender.work, &self.child_receipt_root)
-            && !publication::final_observation_operation_allowed(op)
-        {
-            return Err(Error::Denied);
-        }
-        // Retained J6 completion permits only observations and the two private
-        // publication/barrier steps. New upload, escape, history and fences
-        // cannot use this finite continuation as another monetary workflow.
-        if self.s25_j6_worker_selected()? && !publication::j6_service_operation_allowed(op) {
-            return Err(Error::Denied);
-        }
         match op {
             45 => multi_routes::handle(self, body),
             46 => multi_routes::register(self, body),
@@ -3374,29 +2651,10 @@ impl Driver {
                 l::need(body.is_empty())?;
                 current_local::prefix_capacity(self)
             }
-            36 if s26::j6(&self.sender.work) => s26::rebind(self, body),
             35 if l::is_s28_path(&self.sender.work) => current_local::workflow(self, body),
-            35 if l::is_s26_path(&self.sender.work) => s26::workflow(self, body),
-            35 => preflight::s25_workflow(self, body),
-            32 if l::is_s19_path(&self.sender.work)
-                || l::is_s23_path(&self.sender.work)
-                || l::is_s26_path(&self.sender.work)
-                || l::is_s28_path(&self.sender.work) =>
-            {
+            32 if l::is_s28_path(&self.sender.work) => {
                 l::need(body.is_empty())?;
                 s19::discover(self)
-            }
-            33 if s26::j6(&self.sender.work) => {
-                l::need(body.is_empty())?;
-                s26::takeover(self)
-            }
-            33 if l::is_s19_path(&self.sender.work)
-                || l::is_s23_path(&self.sender.work)
-                || l::is_s26_path(&self.sender.work)
-                || l::is_s28_path(&self.sender.work) =>
-            {
-                l::need(body.is_empty())?;
-                s19::takeover(self)
             }
             1 => {
                 let diagnostic = self.sender.pair.capacity == w::Capacity::S28LocalV1;
@@ -3464,12 +2722,10 @@ impl Driver {
             24 => {
                 l::need(body.is_empty())?;
                 l::need(self.native_copies.len() <= self.sender.pair.capacity.max_members())?;
-                let mut out = if self.sender.pair.capacity.is_extended_local() {
+                let mut out = {
                     let mut b = b"PNDRS28IN\x01".to_vec();
                     b.extend((self.native_copies.len() as u32).to_be_bytes());
                     b
-                } else {
-                    vec![self.native_copies.len() as u8]
                 };
                 for (kind, bytes) in &self.native_copies {
                     out.push(*kind);
@@ -3534,22 +2790,6 @@ impl Driver {
                 l::need(body.is_empty())?;
                 self.fence_current()
             }
-            28 => {
-                // Run capacity negatives before any candidate delivery upload.
-                // The result is fixture DATA and never a protection/escape grant.
-                l::need(self.upload.is_none())?;
-                let result = controls::capacity_controls(
-                    &self.sender.work.join("capacity-profiles"),
-                    self.sender.pair.original[..32]
-                        .try_into()
-                        .map_err(|_| Error::Invalid)?,
-                    body,
-                )?;
-                // Fresh dedicated16 configuration: actual recipient assurance
-                // expires before the unchanged native publication proof.
-                self.recipient.configure_capacity_expiry()?;
-                Ok(result)
-            }
             _ => Err(Error::Denied),
         }
     }
@@ -3582,34 +2822,7 @@ impl Drop for Driver {
         }
     }
 }
-fn provider(r: &mut l::Cursor<'_>) -> Result<()> {
-    let roots = [r.path()?, r.path()?];
-    let clock = r.path()?;
-    r.end()?;
-    unsafe {
-        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-    }
-    let flag = Arc::new(AtomicBool::new(false));
-    let mut threads = Vec::new();
-    for root in roots {
-        let n = Node::open_with_clock(
-            &root,
-            Arc::new(Metrics::default()),
-            Arc::new(l::LogicalClock(clock.clone())),
-        )?;
-        let f = flag.clone();
-        threads.push(std::thread::spawn(move || n.serve(f)));
-    }
-    while !STOP.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    flag.store(true, Ordering::SeqCst);
-    for t in threads {
-        t.join().map_err(|_| Error::StorageUnavailable)??;
-    }
-    Ok(())
-}
+
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 3
@@ -3626,9 +2839,6 @@ fn run() -> Result<()> {
     {
         return s30::run(&l::read(Path::new(&args[2]), 32768)?);
     }
-    if args.len() == 4 && args[1] == "--closure-snapshot" {
-        return closure_snapshot::capture(Path::new(&args[2]), Path::new(&args[3]));
-    }
     if args.len() == 3 && args[1] == "--local-renewal-audit" {
         return current_local::renewal_audit(Path::new(&args[2]));
     }
@@ -3643,109 +2853,7 @@ fn run() -> Result<()> {
     if raw.starts_with(b"PNDRS30PLAN\x01") {
         return s30::run(&raw);
     }
-    if raw.starts_with(s26::TAG) {
-        return s26::run(&raw);
-    }
-    if raw.starts_with(b"PNDRS25D\x01") {
-        return s18::run_s25(&raw);
-    }
-    if raw.starts_with(s23::TAG) {
-        return s23::run(&raw);
-    }
-    if raw.starts_with(s19::TAG) {
-        return s19::run(&raw);
-    }
-    if raw.starts_with(s18::TAG) || raw.starts_with(s18::CAPACITY_TAG) {
-        return s18::run(&raw);
-    }
-    let mut r = l::Cursor::new(&raw);
-    r.tag(TAG)?;
-    let role = r.byte()?;
-    if role == 2 {
-        return provider(&mut r);
-    }
-    if role == 3 {
-        return delivery::retrieve_original(&mut r);
-    }
-    l::need(role == 1)?;
-    let root = r.path()?;
-    let alice = r.path()?;
-    let bob = r.path()?;
-    let clock = r.path()?;
-    let owner_backend = r.path()?;
-    let owner_worker_path =
-        PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
-    let owner_worker_hash = r.array()?;
-    r.end()?;
-    let exe = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
-    let mut d = provision(
-        &root,
-        alice,
-        bob,
-        clock,
-        &exe,
-        owner_backend,
-        owner_worker_path,
-        owner_worker_hash,
-    )?;
-    let socket = root.join("c.sock");
-    l::need(socket.as_os_str().len() <= 100)?;
-    let listener = UnixListener::bind(&socket).map_err(|_| Error::StorageUnavailable)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-        .map_err(|_| Error::StorageUnavailable)?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|_| Error::StorageUnavailable)?;
-    unsafe {
-        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-    }
-    while !STOP.load(Ordering::SeqCst) {
-        let (mut stream, _) = match listener.accept() {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            _ => return Err(Error::StorageUnavailable),
-        };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(120)))
-            .map_err(|_| Error::StorageUnavailable)?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(120)))
-            .map_err(|_| Error::StorageUnavailable)?;
-        let mut magic = [0; b"PNDR-NATIVE-COORD-v1\n".len()];
-        stream
-            .read_exact(&mut magic)
-            .map_err(|_| Error::StorageUnavailable)?;
-        l::need(&magic == b"PNDR-NATIVE-COORD-v1\n")?;
-        let mut op = [0];
-        let mut len = [0; 8];
-        stream
-            .read_exact(&mut op)
-            .and_then(|_| stream.read_exact(&mut len))
-            .map_err(|_| Error::StorageUnavailable)?;
-        let n = u64::from_be_bytes(len) as usize;
-        l::need(coordinator_request_length_allowed(
-            d.sender.pair.capacity,
-            n,
-        ))?;
-        let mut body = zeroize::Zeroizing::new(vec![0; n]);
-        stream
-            .read_exact(&mut body)
-            .map_err(|_| Error::StorageUnavailable)?;
-        let result = d.handle(op[0], &body);
-        if d.omit_reply {
-            d.omit_reply = false;
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            continue;
-        }
-        let out = bounded_native_response(d.sender.pair.capacity, result);
-        s18::write_response(&mut stream, &out)?;
-    }
-    drop(listener);
-    std::fs::remove_file(&socket).map_err(|_| Error::StorageUnavailable)?;
-    Ok(())
+    Err(Error::Denied)
 }
 pub(super) fn main() {
     match run() {

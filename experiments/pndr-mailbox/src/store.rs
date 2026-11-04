@@ -35,18 +35,12 @@ use publication::wire::Capacity;
 /// This is structural DATA; Config also checks funded policy and journal binding.
 pub(crate) fn namespace_config_capacity(raw: &[u8]) -> Result<(Capacity, usize)> {
     match raw.get(..9) {
-        Some(b"PNDRS09N\x01" | b"PNDRS10N\x01") => Ok((Capacity::Legacy, 9)),
-        Some(b"PNDRS09N\x02" | b"PNDRS10N\x02")
-            if raw.get(9..41) == Some(Capacity::S18LabV1.identity().as_slice()) =>
-        {
-            Ok((Capacity::S18LabV1, 41))
-        }
-        Some(b"PNDRS09N\x03" | b"PNDRS10N\x03")
+        Some(b"PNDRS09N\x03")
             if raw.get(9..41) == Some(Capacity::S28LocalV1.identity().as_slice()) =>
         {
             Ok((Capacity::S28LocalV1, 41))
         }
-        Some(b"PNDRS09N\x04" | b"PNDRS10N\x04")
+        Some(b"PNDRS09N\x04")
             if raw.get(9..41) == Some(Capacity::DposI5LocalV1.identity().as_slice()) =>
         {
             Ok((Capacity::DposI5LocalV1, 41))
@@ -118,22 +112,14 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    fn validate(self) -> Result<()> {
-        self.validate_for_capacity(Capacity::Legacy)
-    }
     pub(crate) fn validate_for_capacity(self, capacity: Capacity) -> Result<()> {
         let maximum = match capacity {
-            Capacity::Legacy => 4 * 1024 * 1024,
-            Capacity::S18LabV1 => 17 * 1024 * 1024,
-            Capacity::S28LocalV1 | Capacity::DposI5LocalV1 => super::publication::wire::S28Local::NAMESPACE_BYTES,
+            Capacity::S28LocalV1 | Capacity::DposI5LocalV1 => {
+                super::publication::wire::S28Local::NAMESPACE_BYTES
+            }
         };
         if self.objects == 0
-            || self.objects
-                > if capacity.is_extended_local() {
-                    super::publication::wire::S28Local::NAMESPACE_OBJECTS
-                } else {
-                    256
-                }
+            || self.objects > super::publication::wire::S28Local::NAMESPACE_OBJECTS
             || self.bytes == 0
             || self.bytes > maximum
         {
@@ -198,22 +184,17 @@ impl Config {
         if let Some(journal) = &parsed.journal {
             let funded = parsed.funded.as_ref().ok_or(Error::IntegrityFailure)?;
             let e = &journal.enrollment;
-            // The explicit namespace and signed policy/grant versions select
-            // capacity. Legacy lane.config is opaque, including any value that
-            // happens to equal a later profile's forward binding.
+            // The original namespace, policy and signed journal must agree on
+            // the exact current capacity; no opaque predecessor lane exists.
             if funded.policy.capacity != parsed.capacity
-                || (parsed.capacity != Capacity::Legacy
-                    && e.lane.config
-                        != parsed.capacity.config_binding(
-                            e.namespace,
-                            e.account,
-                            e.policy,
-                            e.lane.lane,
-                        ))
+                || e.lane.config
+                    != parsed
+                        .capacity
+                        .config_binding(e.namespace, e.account, e.policy, e.lane.lane)
             {
                 return Err(Error::IntegrityFailure);
             }
-        } else if parsed.capacity != Capacity::Legacy {
+        } else {
             return Err(Error::IntegrityFailure);
         }
         Ok(parsed)
@@ -286,9 +267,8 @@ impl Config {
             .validate_for_capacity(capacity)
             .map_err(|_| Error::IntegrityFailure)?;
         let n = raw[117 + offset] as usize;
-        let funded_mode = &raw[..8] == b"PNDRS10N";
         let base = 118 + offset + n * CAP_LEN;
-        if !(2..=8).contains(&n) || raw.len() < base || (!funded_mode && raw.len() != base) {
+        if !(2..=8).contains(&n) || raw.len() < base || raw.len() != base {
             return Err(Error::IntegrityFailure);
         }
         let mut grants = Vec::new();
@@ -306,27 +286,13 @@ impl Config {
         if rights != [true, true] {
             return Err(Error::IntegrityFailure);
         }
-        let funded = if funded_mode {
-            Some(
-                admission::FundedConfig::parse(&raw[base..], signer, &grants, limits, metrics)
-                    .map_err(|_| Error::IntegrityFailure)?,
-            )
-        } else {
-            None
-        };
-        if funded
-            .as_ref()
-            .is_some_and(|f| f.policy.capacity != capacity)
-        {
-            return Err(Error::IntegrityFailure);
-        }
         Ok(Self {
             capacity,
             raw,
             namespace,
             limits,
             grants,
-            funded,
+            funded: None,
             catalog: None,
             journal: None,
         })
@@ -351,44 +317,6 @@ pub struct Store {
     pub(crate) hook: Option<super::Hook>,
 }
 impl Store {
-    /// Owner-only, once, at a fresh path. No wire provisioning endpoint exists.
-    pub fn provision(
-        root: &Path,
-        network: Id,
-        namespace: Id,
-        limits: Limits,
-        grants: Vec<Grant>,
-        metrics: Arc<Metrics>,
-    ) -> Result<Provisioned> {
-        Self::provision_inner(root, network, namespace, limits, grants, None, metrics).map(|x| x.0)
-    }
-    fn provision_inner(
-        root: &Path,
-        network: Id,
-        namespace: Id,
-        limits: Limits,
-        grants: Vec<Grant>,
-        funding: Option<(admission::Policy, Vec<admission::PermissionFields>)>,
-        metrics: Arc<Metrics>,
-    ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
-        Self::provision_inner_catalog(
-            root, network, namespace, limits, grants, funding, None, metrics,
-        )
-    }
-    fn provision_inner_catalog(
-        root: &Path,
-        network: Id,
-        namespace: Id,
-        limits: Limits,
-        grants: Vec<Grant>,
-        funding: Option<(admission::Policy, Vec<admission::PermissionFields>)>,
-        discovery: Option<(catalog::DiscoverFields, u64)>,
-        metrics: Arc<Metrics>,
-    ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
-        Self::provision_inner_all(
-            root, network, namespace, limits, grants, funding, discovery, None, None, metrics,
-        )
-    }
     fn provision_inner_all(
         root: &Path,
         network: Id,
@@ -401,19 +329,15 @@ impl Store {
         service_seed: Option<&[u8; 32]>,
         metrics: Arc<Metrics>,
     ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
-        let capacity = funding.as_ref().map_or(Capacity::Legacy, |f| f.0.capacity);
-        if capacity == Capacity::Legacy {
-            limits.validate()?;
-        } else {
-            limits.validate_for_capacity(capacity)?;
-            let policy = &funding.as_ref().ok_or(Error::Invalid)?.0;
-            let lane = journal_lane.as_ref().ok_or(Error::Invalid)?;
-            if discovery.is_none()
-                || lane.config
-                    != capacity.config_binding(namespace, policy.account, policy.id, lane.lane)
-            {
-                return Err(Error::Invalid);
-            }
+        let policy = &funding.as_ref().ok_or(Error::Invalid)?.0;
+        let capacity = policy.capacity;
+        limits.validate_for_capacity(capacity)?;
+        let lane = journal_lane.as_ref().ok_or(Error::Invalid)?;
+        if discovery.is_none()
+            || lane.config
+                != capacity.config_binding(namespace, policy.account, policy.id, lane.lane)
+        {
+            return Err(Error::Invalid);
         }
         if !(2..=8).contains(&grants.len()) || grants.iter().any(|grant| grant.capacity != capacity)
         {
@@ -440,24 +364,11 @@ impl Store {
             metrics.add(metric::KEY_GENERATION, 1);
         }
         let signer = ServiceSigner::from_seed(&seed, network, metrics.clone())?;
-        let mut raw = Zeroizing::new(
-            if funding.is_some() && discovery.is_none() {
-                b"PNDRS10N\x01"
-            } else {
-                b"PNDRS09N\x01"
-            }
-            .to_vec(),
-        );
-        if capacity != Capacity::Legacy {
-            raw[8] = if capacity == Capacity::DposI5LocalV1 {
-                4
-            } else if capacity == Capacity::S28LocalV1 {
-                3
-            } else {
-                2
-            };
-            raw.extend(capacity.identity());
-        }
+        let mut raw = Zeroizing::new(match capacity {
+            Capacity::S28LocalV1 => b"PNDRS09N\x03".to_vec(),
+            Capacity::DposI5LocalV1 => b"PNDRS09N\x04".to_vec(),
+        });
+        raw.extend(capacity.identity());
         raw.extend_from_slice(&network);
         raw.extend_from_slice(&namespace);
         raw.extend_from_slice(signer.pin.public_key());
@@ -679,7 +590,7 @@ impl Store {
         }
         Ok(())
     }
-    pub fn authorize_legacy_header(&self, h: &super::protocol::Header) -> Result<()> {
+    pub fn authorize_object_header(&self, h: &super::protocol::Header) -> Result<()> {
         self.authorize(&h.capability, h.op)?;
         if self.funded() && h.op == 1 {
             let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
@@ -921,19 +832,10 @@ impl Store {
             self.association(&object)
         })())
     }
-    /// Only the explicitly enabled current-local wire path calls this helper.
-    /// No checked state survives this fresh lock/audit or the returned response.
-    pub(crate) fn authorize_get_batch_profile(&self) -> Result<()> {
-        if !self.config.capacity.is_extended_local() {
-            return Err(Error::Denied);
-        }
-        Ok(())
-    }
     pub fn get_batch(
         &self,
         requests: &[super::protocol::Header],
     ) -> Result<Vec<(Receipt, Vec<u8>)>> {
-        self.authorize_get_batch_profile()?;
         if requests.is_empty() || requests.len() > super::protocol::GET_BATCH_MAX_COUNT {
             return Err(Error::Invalid);
         }
@@ -1239,96 +1141,24 @@ pub fn corrupt_stopped(root: &Path, namespace: &Id, corruption: Corruption) -> R
 mod get_batch_tests;
 
 #[cfg(test)]
-mod historical_signature_tests {
+mod current_config_tests {
     use super::*;
-    use std::os::unix::fs::DirBuilderExt;
-
-    struct Temp(std::path::PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
-    fn store_signature_memo_reopens_cold_exports_uncached_and_rereads_objects() -> Result<()> {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).map_err(|_| Error::StorageUnavailable)?;
-        let temp = Temp(std::env::temp_dir().join(format!(
-            "pndr-signature-memo-{}-{}",
-            std::process::id(),
-            u64::from_be_bytes(random)
-        )));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&temp.0)
-            .map_err(|_| Error::StorageUnavailable)?;
-        let root = temp.0.join("namespace");
-        let metrics = Arc::new(Metrics::default());
-        let namespace = [2; 32];
-        let provisioned = Store::provision(
-            &root,
-            [1; 32],
-            namespace,
-            Limits::default(),
-            [(1, [3; 32]), (2, [4; 32])]
-                .into_iter()
-                .map(|(right, id)| Grant {
-                    capacity: super::super::protocol::Capacity::Legacy,
-                    namespace,
-                    id,
-                    right,
-                    max_object: 65536,
-                    max_bytes: 1048576,
-                    max_objects: 64,
-                    generation: 1,
-                })
-                .collect(),
-            metrics,
-        )?;
-        let metrics = Arc::new(Metrics::default());
-        let store = Store::open(&root, metrics.clone())?;
-        let empty_open_verifies = metrics.snapshot()[metric::VERIFY];
-        let object = [5; 32];
-        let record = store.put(
-            &provisioned.capabilities[0],
-            [6; 32],
-            object,
-            b"retained bytes",
-        )?;
-        let before = metrics.snapshot();
-        store.audit()?;
-        store.audit()?;
-        let after = metrics.snapshot();
-        assert_eq!(after[metric::VERIFY], before[metric::VERIFY]);
-        assert_eq!(after[metric::READBACK] - before[metric::READBACK], 2);
-        assert_eq!(after[metric::HASH] - before[metric::HASH], 2);
-        let exported = store.pin();
-        for _ in 0..2 {
-            Receipt::verify(record.bytes(), &exported, &namespace, &object, &metrics)?;
+    fn namespace_profile_is_exact_and_predecessors_have_no_reader() {
+        for (version, capacity) in [(3, Capacity::S28LocalV1), (4, Capacity::DposI5LocalV1)] {
+            let mut raw = b"PNDRS09N\0".to_vec();
+            raw[8] = version;
+            raw.extend(capacity.identity());
+            assert_eq!(namespace_config_capacity(&raw).unwrap(), (capacity, 41));
+            let mut substituted = raw.clone();
+            substituted[9] ^= 1;
+            assert!(namespace_config_capacity(&substituted).is_err());
+            for old in [1, 2] {
+                let mut predecessor = raw.clone();
+                predecessor[8] = old;
+                assert!(namespace_config_capacity(&predecessor).is_err());
+            }
         }
-        assert_eq!(
-            metrics.snapshot()[metric::VERIFY] - after[metric::VERIFY],
-            2
-        );
-        drop(store);
-
-        let metrics = Arc::new(Metrics::default());
-        let reopened = Store::open(&root, metrics.clone())?;
-        assert_eq!(metrics.snapshot()[metric::VERIFY], empty_open_verifies + 1);
-        let before = metrics.snapshot()[metric::VERIFY];
-        reopened.audit()?;
-        assert_eq!(metrics.snapshot()[metric::VERIFY], before);
-        reopened
-            .db
-            .put_opt(
-                key(b'O', &[&namespace, &object]),
-                b"changed bytes!",
-                &durability(),
-            )
-            .map_err(|_| Error::PersistenceUncertain)?;
-        assert!(matches!(reopened.audit(), Err(Error::IntegrityFailure)));
-        assert!(matches!(reopened.audit(), Err(Error::StorageUnavailable)));
-        Ok(())
     }
 }

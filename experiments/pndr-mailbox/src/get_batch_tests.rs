@@ -429,65 +429,6 @@ fn get_batch_denied_missing_duplicate_and_aggregate_refuse_whole_response() -> R
         Err(Error::MissingObject)
     ));
     assert_eq!(store.test_oracle()?, oracle);
-    // A real independently provisioned legacy namespace cannot opt into the
-    // new helper, even with its own valid registered READ capability.
-    let legacy_root = f.root.join("legacy");
-    let legacy = Store::provision(
-        &legacy_root,
-        [1; 32],
-        [3; 32],
-        Limits::default(),
-        [(1, [4; 32]), (2, [5; 32])]
-            .into_iter()
-            .map(|(right, id)| Grant {
-                capacity: Capacity::Legacy,
-                namespace: [3; 32],
-                id,
-                right,
-                max_object: 65536,
-                max_bytes: 1048576,
-                max_objects: 64,
-                generation: 1,
-            })
-            .collect(),
-        f.metrics.clone(),
-    )?;
-    let legacy_store = Store::open(&legacy_root, f.metrics.clone())?;
-    let lookups = f.metrics.snapshot()[metric::LOOKUP];
-    assert!(matches!(
-        legacy_store.get_batch(&[p::Header {
-            op: 2,
-            capability: legacy.capabilities[1].clone(),
-            request: [5; 32],
-            object: [6; 32],
-            length: 0
-        }]),
-        Err(Error::Denied)
-    ));
-    assert_eq!(f.metrics.snapshot()[metric::LOOKUP], lookups);
-    // Serving-mode opt-in alone cannot move a legacy signed GET onto the
-    // current-S28 reply boundary.
-    legacy_store.put(&legacy.capabilities[0], [71; 32], [72; 32], b"legacy")?;
-    drop(legacy_store);
-    let mut node = Node::open(&legacy_root, f.metrics.clone())?;
-    node.set_hook(Arc::new(|stage| {
-        if stage == crate::Stage::BeforeWork {
-            thread::sleep(Duration::from_millis(2100));
-        }
-        Ok(())
-    }));
-    let stop = Arc::new(AtomicBool::new(false));
-    let run = stop.clone();
-    let child = thread::spawn(move || node.serve_current_s28_batches(run));
-    let deadlines = f.metrics.snapshot()[metric::DEADLINE];
-    let result = exchange(
-        &legacy_root.join("m.sock"),
-        &p::request(2, &legacy.capabilities[1], [73; 32], [72; 32], &[])?,
-    );
-    stop.store(true, Ordering::SeqCst);
-    child.join().map_err(|_| Error::Invalid)??;
-    assert_eq!(result, Err(Error::StorageUnavailable));
-    assert!(f.metrics.snapshot()[metric::DEADLINE] > deadlines);
     assert!(p::get_batch_response_length(&[p::MAX_OBJECT as u32]).is_err());
     assert!(p::get_batch_response_length(&[1; 9]).is_err());
     let (large, large_store) = Fixture::new(&[4 * 1024 * 1024, 4 * 1024 * 1024])?;

@@ -55,7 +55,7 @@ pub struct PaymentFacts {
     pub nullifiers: Vec<Id>,
     pub authority: Option<AuthorityClaim>,
     /// Exact appended leaves, including any actual tree padding. Zero is only
-    /// meaningful for authenticated controls, full burns, or input-only swap locks.
+    /// meaningful for authenticated controls, full burns, or no-output contributions.
     pub output_count: u8,
 }
 impl PaymentFacts {
@@ -127,17 +127,6 @@ pub struct LocalState {
     authority_checkpoint_owner: OrdMap<AuthorityClaim, Id>,
     // One unresolved effective sequence per asset; terminal history stays above.
     authority_pending: OrdMap<Id, Id>,
-    recovery_limit: Option<u64>,
-    recovery_v2: bool,
-    sealed: OrdSet<Id>,
-    recovery_count: u64,
-    recovering: OrdSet<Id>,
-    // Local signing fences never change merely because another quorum's
-    // candidate is learned. Only committed invalidation of the entire old
-    // atomic payment permits reindexing; recovering/facts retain its history.
-    local_recovery_owner: OrdMap<Id, Id>,
-    recovery_owner: OrdMap<Id, Id>,
-    certified_recovery_owner: OrdMap<Id, Id>,
     checkpoint_spends: OrdMap<Id, Id>,
     checkpoint_tx: OrdSet<Id>,
     facts: OrdMap<Id, PaymentFacts>,
@@ -186,14 +175,6 @@ impl LocalState {
             authority_certified_owner: OrdMap::new(),
             authority_checkpoint_owner: OrdMap::new(),
             authority_pending: OrdMap::new(),
-            recovery_limit: None,
-            recovery_v2: false,
-            sealed: OrdSet::new(),
-            recovery_count: 0,
-            recovering: OrdSet::new(),
-            local_recovery_owner: OrdMap::new(),
-            recovery_owner: OrdMap::new(),
-            certified_recovery_owner: OrdMap::new(),
             checkpoint_spends: OrdMap::new(),
             checkpoint_tx: OrdSet::new(),
             facts: OrdMap::new(),
@@ -247,78 +228,6 @@ impl LocalState {
     pub fn active_reservations(&self) -> &OrdMap<Id, Id> {
         &self.active_reservations
     }
-    /// Opt-in must be descriptor-bound by the caller. Repeated enablement may
-    /// confirm the same limit, never reset counters or change authority.
-    pub fn enable_recovery(&mut self, max_lifetime: u64) -> Result<()> {
-        if self.recovery_v2
-            || max_lifetime == 0
-            || self.recovery_limit.is_some_and(|old| old != max_lifetime)
-        {
-            return Err(Error::InvalidState);
-        }
-        if self.recovery_limit.is_none()
-            && (!self.reserved.is_empty() || !self.published.is_empty())
-        {
-            return Err(Error::InvalidState);
-        }
-        self.recovery_limit = Some(max_lifetime);
-        Ok(())
-    }
-    /// Descriptor-bound v2 authority is checkpoint-only; it never enables Recover votes.
-    pub fn enable_recovery_v2(&mut self) -> Result<()> {
-        if self.recovery_limit.is_some() || !self.reserved.is_empty() || !self.published.is_empty()
-        {
-            return Err(Error::InvalidState);
-        }
-        self.recovery_v2 = true;
-        Ok(())
-    }
-    /// Apply only authenticated committed Seal scope; the fence is permanent.
-    pub fn apply_committed_seal(&mut self, scope: impl AsRef<[Id]>) -> Result<()> {
-        let scope = scope.as_ref();
-        if !self.recovery_v2
-            || scope.is_empty()
-            || scope.len() > MAX_INPUT_NULLIFIERS
-            || scope.windows(2).any(|pair| pair[0] >= pair[1])
-        {
-            return Err(Error::InvalidState);
-        }
-        self.sealed.extend(scope.iter().copied());
-        Ok(())
-    }
-    /// Apply only a genuinely verified, authenticated committed swap funding
-    /// effect. This records exclusions; it does not create a payment receipt or
-    /// authorize deferred output release. Signing history is retained intact.
-    pub fn apply_committed_swap_lock(
-        &mut self,
-        lock_id: Id,
-        scope: impl AsRef<[Id]>,
-    ) -> Result<CheckpointOutcome> {
-        let scope = scope.as_ref();
-        if !self.recovery_v2
-            || scope.is_empty()
-            || scope.len() > MAX_INPUT_NULLIFIERS
-            || scope.windows(2).any(|pair| pair[0] >= pair[1])
-            || scope.iter().any(|nf| !self.sealed.contains(nf))
-        {
-            return Err(Error::InvalidState);
-        }
-        self.checkpoint(&[PaymentFacts {
-            tx: lock_id,
-            nullifiers: scope.to_vec(),
-            output_count: 0,
-            authority: None,
-        }])
-    }
-    fn recovery_enabled(&self) -> bool {
-        self.recovery_limit.is_some() || self.recovery_v2
-    }
-    pub fn recovery_count(&self) -> u64 {
-        self.recovery_count
-    }
-    pub fn recovery_owner(&self) -> &OrdMap<Id, Id> {
-        &self.recovery_owner
-    }
     pub fn certified_owner(&self) -> &OrdMap<Id, Id> {
         &self.certified_owner
     }
@@ -370,11 +279,8 @@ impl LocalState {
     }
     /// Every effective index retains the owner transaction, so evaluating its
     /// complete bounded input scope is bounded. Missing facts remain an exclusion.
-    /// Only recovery-enabled networks retire committed-invalidated owners.
     fn owner_active(&self, owner: Id) -> bool {
         !self.conditional_retired(&owner)
-            && (!self.recovery_enabled()
-                || self.facts.get(&owner).is_none_or(|p| !self.invalidated(p)))
     }
     fn active_owner(&self, owners: &OrdMap<Id, Id>, nf: &Id) -> bool {
         owners
@@ -438,7 +344,7 @@ impl LocalState {
             }
     }
     /// Historical signatures remain evidence. Settled authority intents and
-    /// fenced or terminal recovery-network intents cannot be signed or delivered again.
+    /// terminal or conflicting authority intents cannot be signed again.
     pub fn signing_permitted(&self, phase: Phase, tx: Id) -> bool {
         if !self.financial_ready()
             || (self.handover_enabled
@@ -463,7 +369,6 @@ impl LocalState {
         let known = match phase {
             Phase::Reserve => self.reserved.contains(&tx),
             Phase::Publish => self.published.contains(&tx),
-            Phase::Recover => self.recovering.contains(&tx),
             Phase::ConditionalPublish => unreachable!(),
         };
         if !known {
@@ -478,38 +383,7 @@ impl LocalState {
         {
             return false;
         }
-        if !self.recovery_enabled() {
-            return phase != Phase::Recover;
-        }
-        if self.recovery_v2
-            && (phase == Phase::Recover
-                || payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)))
-        {
-            return false;
-        }
-        if self.checkpoint_tx.contains(&tx) || self.invalidated(payment) {
-            return false;
-        }
-        if payment.nullifiers.iter().any(|nf| {
-            self.finalized_owner
-                .get(nf)
-                .is_some_and(|owner| *owner != tx)
-                || self
-                    .certified_recovery_owner
-                    .get(nf)
-                    .is_some_and(|owner| *owner != tx)
-        }) {
-            return false;
-        }
-        payment.nullifiers.iter().all(|nf| match phase {
-            Phase::Recover => {
-                self.local_recovery_owner.get(nf) == Some(&tx)
-                    && self.recovery_owner.get(nf) == Some(&tx)
-            }
-            Phase::Reserve | Phase::Publish | Phase::ConditionalPublish => {
-                !self.active_owner(&self.recovery_owner, nf)
-            }
-        })
+        true
     }
     pub fn reserve(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
         self.reserve_inner(payment, false)
@@ -531,33 +405,14 @@ impl LocalState {
         self.financial_request(payment, prepaid_completion)?;
         self.common(payment)?;
         self.check_learned(payment, false)?;
-        if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
-            return Err(Error::CertifiedConflict);
-        }
         if self.checkpoint_tx.contains(&payment.tx) {
             return Ok(Outcome::AlreadyCheckpointed);
-        }
-        if self.recovery_enabled() {
-            if self.invalidated(payment) {
-                return Err(Error::AlreadyCheckpointed);
-            }
-            if payment
-                .nullifiers
-                .iter()
-                .any(|nf| self.active_owner(&self.recovery_owner, nf))
-            {
-                return Err(Error::CertifiedConflict);
-            }
         }
         if self.authority_sequence_pending(payment) || self.authority_certified_conflict(payment) {
             return Err(Error::CertifiedConflict);
         }
         if let Some(claim) = payment.authority {
-            let exclusions = if self.recovery_enabled() {
-                &self.authority_active_reservations
-            } else {
-                &self.authority_reserve_history
-            };
+            let exclusions = &self.authority_reserve_history;
             if self.authority_conflict(exclusions, claim, payment.tx) {
                 return Err(Error::ReservationConflict);
             }
@@ -581,11 +436,7 @@ impl LocalState {
             if self.active_conflict(&self.certified_owner, &nf, payment.tx) {
                 return Err(Error::CertifiedConflict);
             }
-            let exclusions = if self.recovery_enabled() {
-                &self.active_reservations
-            } else {
-                &self.reserve_history
-            };
+            let exclusions = &self.reserve_history;
             if self.active_conflict(exclusions, &nf, payment.tx) {
                 return Err(Error::ReservationConflict);
             }
@@ -645,30 +496,12 @@ impl LocalState {
             }
             result => result?,
         }
-        if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
-            return Err(Error::CertifiedConflict);
-        }
         if self.authority_certified_conflict(payment) {
             self.halted = true;
             return Ok(Outcome::SafetyHalt);
         }
         if payment.authority.is_some() && self.checkpoint_tx.contains(&payment.tx) {
             return Ok(Outcome::AlreadyCheckpointed);
-        }
-        if self.recovery_enabled() {
-            if self.checkpoint_tx.contains(&payment.tx) {
-                return Ok(Outcome::AlreadyCheckpointed);
-            }
-            if self.invalidated(payment) {
-                return Err(Error::AlreadyCheckpointed);
-            }
-            if payment
-                .nullifiers
-                .iter()
-                .any(|nf| self.active_owner(&self.recovery_owner, nf))
-            {
-                return Err(Error::CertifiedConflict);
-            }
         }
         if self.authority_sequence_pending(payment) {
             return Err(Error::CertifiedConflict);
@@ -707,118 +540,6 @@ impl LocalState {
         }
     }
 
-    /// Plan an owner-authorized, natively verified recovery payment. All checks
-    /// precede either input fence; the durable adapter persists this plan before
-    /// exposing a Recover signature. Reserve certificates alone do not forbid it.
-    pub fn recover(&mut self, payment: &PaymentFacts) -> Result<Outcome> {
-        self.financial_request(payment, false)?;
-        if self.handover_enabled {
-            return Err(Error::RecoveryGuarded);
-        }
-        self.common(payment)?;
-        if payment.output_count == 0 || payment.authority.is_some() {
-            return Err(Error::InvalidState);
-        }
-        let limit = self.recovery_limit.ok_or(Error::RecoveryGuarded)?;
-        if self.checkpoint_tx.contains(&payment.tx) {
-            return Ok(Outcome::AlreadyCheckpointed);
-        }
-        if self.invalidated(payment) {
-            return Err(Error::AlreadyCheckpointed);
-        }
-        for nf in payment.nullifiers.iter().copied() {
-            if self.active_owner(&self.publication_owner, &nf)
-                || self.finalized_owner.contains_key(&nf)
-            {
-                return Err(Error::RecoveryGuarded);
-            }
-            if self.active_conflict(&self.local_recovery_owner, &nf, payment.tx) {
-                return Err(Error::RecoveryGuarded);
-            }
-            if self.active_conflict(&self.recovery_owner, &nf, payment.tx) {
-                return Err(Error::RecoveryGuarded);
-            }
-        }
-        if self.recovering.contains(&payment.tx) {
-            return Ok(Outcome::ExistingIntent);
-        }
-        if self.recovery_count >= limit {
-            return Err(Error::CapacityExhausted);
-        }
-        let next_leaves = self
-            .obligated_leaves
-            .checked_add(u64::from(payment.output_count))
-            .filter(|n| *n <= self.budget)
-            .ok_or(Error::CapacityExhausted)?;
-        let next = self
-            .recovery_count
-            .checked_add(1)
-            .ok_or(Error::CapacityExhausted)?;
-        for nf in payment.nullifiers.iter().copied() {
-            self.local_recovery_owner.insert(nf, payment.tx);
-            self.recovery_owner.insert(nf, payment.tx);
-        }
-        self.facts.insert(payment.tx, payment.clone());
-        self.recovering.insert(payment.tx);
-        self.signing_authorities
-            .insert((Phase::Recover, payment.tx), self.authority);
-        self.recovery_count = next;
-        self.obligated_leaves = next_leaves;
-        Ok(Outcome::NewIntent)
-    }
-
-    /// The caller verifies the complete genuine kind-2 receipt. A nonsigner's
-    /// old partial Publish or Recover intent cannot defeat quorum authority;
-    /// conflicting authentic final evidence must be retained with a halt.
-    pub fn learn_recovery(
-        &mut self,
-        payment: &PaymentFacts,
-        cert: &VerifiedCertificate,
-    ) -> Result<Outcome> {
-        self.common(payment)?;
-        if self.recovery_limit.is_none() || payment.authority.is_some() {
-            return Err(Error::RecoveryGuarded);
-        }
-        if !self.certificate_matches(payment, cert, Phase::Recover) {
-            return Err(Error::InvalidCertificate);
-        }
-        let mut contradiction = self.invalidated(payment);
-        for nf in payment.nullifiers.iter().copied() {
-            contradiction |= self
-                .finalized_owner
-                .get(&nf)
-                .is_some_and(|old| *old != payment.tx)
-                || self
-                    .certified_recovery_owner
-                    .get(&nf)
-                    .is_some_and(|old| *old != payment.tx);
-        }
-        self.facts.insert(payment.tx, payment.clone());
-        if contradiction {
-            self.halted = true;
-            return Ok(Outcome::SafetyHalt);
-        }
-        if self.checkpoint_tx.contains(&payment.tx) {
-            return Ok(Outcome::AlreadyCheckpointed);
-        }
-        let existing = payment
-            .nullifiers
-            .iter()
-            .all(|nf| self.certified_recovery_owner.get(nf) == Some(&payment.tx));
-        for nf in payment.nullifiers.iter().copied() {
-            self.recovery_owner.insert(nf, payment.tx);
-            self.certified_recovery_owner.insert(nf, payment.tx);
-        }
-        Ok(if existing {
-            Outcome::ExistingIntent
-        } else {
-            Outcome::NewIntent
-        })
-    }
-
-    /// The caller verifies native bytes and the complete ordinary RC/PC receipt.
-    /// The PC token distinguishes genuine final evidence from a Publish intent.
-    /// Learning it is not a request to create a local publication signature.
     pub fn learn_final(
         &mut self,
         payment: &PaymentFacts,
@@ -838,10 +559,6 @@ impl LocalState {
             contradiction |= self.active_conflict(&self.certified_owner, &nf, payment.tx)
                 || self
                     .finalized_owner
-                    .get(&nf)
-                    .is_some_and(|old| *old != payment.tx)
-                || self
-                    .certified_recovery_owner
                     .get(&nf)
                     .is_some_and(|old| *old != payment.tx);
         }
@@ -878,25 +595,6 @@ impl LocalState {
     /// Called only after independent deterministic checkpoint/receipt validation.
     /// Partial local reservations are irrelevant. It never rewrites old votes.
     pub fn checkpoint(&mut self, payments: &[PaymentFacts]) -> Result<CheckpointOutcome> {
-        self.checkpoint_with_recovery(payments, &[])
-    }
-
-    /// `recovery_ids` must identify independently verified Recover receipts.
-    /// It is not sufficient for an untrusted caller to label a payment recovery.
-    pub fn checkpoint_with_recovery(
-        &mut self,
-        payments: &[PaymentFacts],
-        recovery_ids: &[Id],
-    ) -> Result<CheckpointOutcome> {
-        let recovery: BTreeSet<_> = recovery_ids.iter().copied().collect();
-        if recovery.len() != recovery_ids.len()
-            || (!recovery.is_empty() && !self.recovery_enabled())
-            || recovery
-                .iter()
-                .any(|id| !payments.iter().any(|p| p.tx == *id))
-        {
-            return Err(Error::InvalidState);
-        }
         // Validate all effects before changing any committed state.
         let mut pending = BTreeSet::new();
         let mut pending_authorities = BTreeSet::new();
@@ -919,9 +617,6 @@ impl LocalState {
                 return Err(Error::InvalidState);
             }
             if let Some(claim) = payment.authority {
-                if recovery.contains(&payment.tx) {
-                    return Err(Error::InvalidState);
-                }
                 if self.authority_checkpoint_owner.contains_key(&claim)
                     || !pending_authorities.insert(claim)
                 {
@@ -933,18 +628,11 @@ impl LocalState {
                 if self.checkpoint_spends.contains_key(&nf) || !pending.insert(nf) {
                     return Err(Error::AlreadyCheckpointed);
                 }
-                let is_recovery = recovery.contains(&payment.tx);
                 halt |= self
                     .finalized_owner
                     .get(&nf)
-                    .is_some_and(|old| *old != payment.tx)
-                    || self
-                        .certified_recovery_owner
-                        .get(&nf)
-                        .is_some_and(|old| *old != payment.tx);
-                if !is_recovery {
-                    halt |= self.active_conflict(&self.certified_owner, &nf, payment.tx);
-                }
+                    .is_some_and(|old| *old != payment.tx);
+                halt |= self.active_conflict(&self.certified_owner, &nf, payment.tx);
             }
         }
         for payment in payments {
@@ -952,17 +640,10 @@ impl LocalState {
                 self.checkpoint_spends.insert(nf, payment.tx);
                 // A contradictory old certificate remains available to the
                 // durable evidence layer; it cannot invalidate committed bytes.
-                if recovery.contains(&payment.tx) {
-                    self.recovery_owner.insert(nf, payment.tx);
-                    self.certified_recovery_owner
-                        .entry(nf)
-                        .or_insert(payment.tx);
-                } else {
-                    if !self.active_owner(&self.certified_owner, &nf) {
-                        self.certified_owner.insert(nf, payment.tx);
-                    }
-                    self.finalized_owner.entry(nf).or_insert(payment.tx);
+                if !self.active_owner(&self.certified_owner, &nf) {
+                    self.certified_owner.insert(nf, payment.tx);
                 }
+                self.finalized_owner.entry(nf).or_insert(payment.tx);
             }
             if let Some(claim) = payment.authority {
                 self.authority_checkpoint_owner.insert(claim, payment.tx);
@@ -975,43 +656,6 @@ impl LocalState {
             }
             self.checkpoint_tx.insert(payment.tx);
             self.facts.insert(payment.tx, payment.clone());
-        }
-        if self.recovery_enabled() {
-            // At most MAX_INPUT_NULLIFIERS active owners are looked up per newly spent input.
-            // Their complete atomic reservations retire only after a committed
-            // conflict, without scanning or deleting the historical facts.
-            for payment in payments {
-                for nf in payment.nullifiers.iter().copied() {
-                    if let Some(owner) = self.active_reservations.get(&nf).copied() {
-                        let historical =
-                            self.facts.get(&owner).cloned().ok_or(Error::InvalidState)?;
-                        if owner == payment.tx || self.invalidated(&historical) {
-                            for old_nf in historical.nullifiers {
-                                if self.active_reservations.get(&old_nf) == Some(&owner) {
-                                    self.active_reservations.remove(&old_nf);
-                                }
-                            }
-                            if let Some(claim) = historical.authority {
-                                if self.authority_active_reservations.get(&claim) == Some(&owner) {
-                                    self.authority_active_reservations.remove(&claim);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if self.recovery_enabled() {
-            for payment in payments {
-                if let Some(claim) = payment.authority {
-                    if let Some(owner) = self.authority_active_reservations.get(&claim).copied() {
-                        let historical = self.facts.get(&owner).ok_or(Error::InvalidState)?;
-                        if owner == payment.tx || self.invalidated(historical) {
-                            self.authority_active_reservations.remove(&claim);
-                        }
-                    }
-                }
-            }
         }
         self.halted = halt;
         Ok(if halt {
@@ -1097,127 +741,5 @@ mod sharing_tests {
             assert_eq!(next.reserve_count(), history + 1);
             assert_eq!(parent.reserve_history.get(&id(2, 2 * history)), None);
         }
-    }
-}
-
-#[cfg(test)]
-mod recovery_v2_durable_core_tests {
-    use super::*;
-    use crate::certificate::{Certificate, Vote};
-    use ed25519_dalek::{Signer, SigningKey};
-    fn setup() -> (LocalState, Context, SigningKey, Roster) {
-        let key = SigningKey::from_bytes(&[0x73; 32]);
-        let roster = Roster::from_keys(&[key.verifying_key().to_bytes()]).unwrap();
-        let context = Context {
-            network: [1; 32],
-            config: [2; 32],
-            profile: [3; 32],
-        };
-        (
-            LocalState::new(context, 2, &roster).unwrap(),
-            context,
-            key,
-            roster,
-        )
-    }
-    #[test]
-    fn committed_swap_consumption_requires_fence_and_preserves_history() {
-        let (mut state, _, _, _) = setup();
-        state.enable_recovery_v2().unwrap();
-        let payment = PaymentFacts {
-            tx: [44; 32],
-            nullifiers: vec![[45; 32], [46; 32]],
-            output_count: 2,
-            authority: None,
-        };
-        state.reserve(&payment).unwrap();
-        let history = state.reserve_history().clone();
-        assert_eq!(
-            state.apply_committed_swap_lock([47; 32], &payment.nullifiers),
-            Err(Error::InvalidState)
-        );
-        state.apply_committed_seal(&payment.nullifiers).unwrap();
-        assert_eq!(
-            state
-                .apply_committed_swap_lock([47; 32], &payment.nullifiers)
-                .unwrap(),
-            CheckpointOutcome::Applied
-        );
-        assert_eq!(*state.reserve_history(), history);
-        assert!(state.active_reservations().is_empty());
-        for nf in payment.nullifiers.iter().copied() {
-            assert_eq!(state.checkpoint_spends().get(&nf), Some(&[47; 32]));
-        }
-        assert_eq!(
-            state.apply_committed_swap_lock([47; 32], &payment.nullifiers),
-            Err(Error::AlreadyCheckpointed)
-        );
-        assert!(!state.signing_permitted(Phase::Reserve, payment.tx));
-    }
-    #[test]
-    fn mixed_authority_refuses_in_both_enable_orders() {
-        let (mut v2, _, _, _) = setup();
-        v2.enable_recovery_v2().unwrap();
-        assert_eq!(v2.enable_recovery(2048), Err(Error::InvalidState));
-        let (mut v1, _, _, _) = setup();
-        v1.enable_recovery(2048).unwrap();
-        assert_eq!(v1.enable_recovery_v2(), Err(Error::InvalidState));
-    }
-    #[test]
-    fn permanent_committed_scope_fences_exact_and_conflicting_votes() {
-        let (mut state, context, key, roster) = setup();
-        state.enable_recovery_v2().unwrap();
-        let payment = PaymentFacts {
-            tx: [4; 32],
-            nullifiers: vec![[5; 32], [6; 32]],
-            output_count: 2,
-            authority: None,
-        };
-        assert_eq!(state.reserve(&payment).unwrap(), Outcome::NewIntent);
-        let vote = Vote {
-            phase: Phase::Reserve,
-            tx: payment.tx,
-            signer: 0,
-            signature: key
-                .sign(&context.statement(Phase::Reserve, payment.tx))
-                .to_bytes(),
-        };
-        let rc = Certificate::collect(
-            &context,
-            &roster,
-            Phase::Reserve,
-            payment.tx,
-            &[vote.clone()],
-        )
-        .unwrap()
-        .verify(&context, &roster)
-        .unwrap();
-        state.publish(&payment, &rc).unwrap();
-        assert!(state.signing_permitted(Phase::Publish, payment.tx));
-        state.apply_committed_seal(&payment.nullifiers).unwrap();
-        assert!(!state.signing_permitted(Phase::Publish, payment.tx));
-        assert!(!state.signing_permitted(Phase::Reserve, payment.tx));
-        assert_eq!(state.publish(&payment, &rc), Err(Error::CertifiedConflict));
-        assert_eq!(state.reserve(&payment), Err(Error::CertifiedConflict));
-        assert_eq!(state.recover(&payment), Err(Error::RecoveryGuarded));
-        let recovery = PaymentFacts {
-            tx: [7; 32],
-            nullifiers: payment.nullifiers.clone(),
-            output_count: 2,
-            authority: None,
-        };
-        state
-            .checkpoint_with_recovery(&[recovery.clone()], &[recovery.tx])
-            .unwrap();
-        let survivor = PaymentFacts {
-            tx: [8; 32],
-            nullifiers: vec![[6; 32], [9; 32]],
-            output_count: 2,
-            authority: None,
-        };
-        assert_eq!(state.reserve(&survivor), Err(Error::CertifiedConflict));
-        assert_eq!(state.reserve_count(), 1);
-        assert_eq!(state.recovery_count(), 0);
-        assert_eq!(state.reserve_history().get(&[5; 32]), Some(&payment.tx));
     }
 }

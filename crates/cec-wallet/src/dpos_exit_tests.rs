@@ -285,7 +285,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
     let mut seed = [0; 32];
     rand_core::OsRng.fill_bytes(&mut seed);
     let secret = crate::nam_spending_secret(&seed).unwrap();
-    let metadata = metadata_for_context(&c, seed, 0);
+    let metadata = metadata_for_context(&c, seed);
     let mut store = from_engine(
         IndexedStore::component_create(
             &root.join("base"),

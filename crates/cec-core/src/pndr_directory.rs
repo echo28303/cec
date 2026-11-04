@@ -1,4 +1,4 @@
-//! Inactive, public-service-only PNDR S13 directory wire version 1.
+//! Current public-service PNDR directory wire version 2.
 //!
 //! Authentication establishes curated laboratory service eligibility, not actual
 //! capacity, physical operator independence, owner assignment or native authority.
@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 pub type Id = [u8; 32];
 pub const SERVICE_COUNT: usize = 4;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const MAILBOX_PROTOCOL: u16 = 1;
 pub const ED25519_SHA256_SUITE: u16 = 1;
 pub const MAX_LABEL_BYTES: usize = 32;
@@ -96,11 +96,11 @@ pub struct Limits {
 }
 impl Limits {
     fn validate(&self, capacity: Capacity) -> Result<()> {
-        let (max_bytes, max_object) = if capacity == Capacity::S28LocalV1 {
-            (S28Local::PROTECTED_BYTES, S28Local::MAX_OBJECT_BYTES as u64)
-        } else {
-            (MAX_BYTES, MAX_OBJECT_BYTES)
-        };
+        if capacity != Capacity::S28LocalV1 {
+            return Err(Error::Identity);
+        }
+        let (max_bytes, max_object) =
+            (S28Local::PROTECTED_BYTES, S28Local::MAX_OBJECT_BYTES as u64);
         if self.objects == 0
             || self.objects > MAX_OBJECTS
             || self.bytes == 0
@@ -238,7 +238,7 @@ pub struct Roster {
 }
 impl Roster {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.encode_for_capacity(Capacity::Legacy)
+        self.encode_for_capacity(Capacity::S28LocalV1)
     }
     pub fn encode_for_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
         strict_key(&self.directory_key)?;
@@ -263,17 +263,11 @@ impl Roster {
             }
         }
         let mut v = MAGIC.to_vec();
-        v.extend(
-            (if capacity == Capacity::S28LocalV1 {
-                2u16
-            } else {
-                VERSION
-            })
-            .to_be_bytes(),
-        );
-        if capacity == Capacity::S28LocalV1 {
-            v.extend(capacity.identity());
+        if capacity != Capacity::S28LocalV1 {
+            return Err(Error::Identity);
         }
+        v.extend(VERSION.to_be_bytes());
+        v.extend(capacity.identity());
         v.extend(self.network);
         v.extend(self.directory_key);
         v.extend(self.generation.to_be_bytes());
@@ -296,16 +290,13 @@ impl Roster {
         if r.take(MAGIC.len())? != MAGIC {
             return Err(Error::Encoding);
         }
-        let capacity = match r.u16()? {
-            VERSION => Capacity::Legacy,
-            2 => {
-                if r.array::<32>()? != Capacity::S28LocalV1.identity() {
-                    return Err(Error::Identity);
-                }
-                Capacity::S28LocalV1
-            }
-            _ => return Err(Error::Version),
-        };
+        if r.u16()? != VERSION {
+            return Err(Error::Version);
+        }
+        let capacity = Capacity::S28LocalV1;
+        if r.array::<32>()? != capacity.identity() {
+            return Err(Error::Identity);
+        }
         let network = r.array()?;
         let directory_key = r.array()?;
         let generation = r.u64()?;
@@ -388,11 +379,7 @@ pub struct VerifiedDirectory {
 }
 impl VerifiedDirectory {
     pub fn capacity(&self) -> Capacity {
-        if self.raw.get(8..10) == Some(2u16.to_be_bytes().as_slice()) {
-            Capacity::S28LocalV1
-        } else {
-            Capacity::Legacy
-        }
+        Capacity::S28LocalV1
     }
     pub fn generation(&self) -> u64 {
         self.roster.generation
@@ -649,7 +636,7 @@ mod tests {
             descriptor.limits.object_bytes = S28Local::ARCHIVE_CHUNK_BYTES as u64;
             descriptor.limits.bytes = 128 * 1024 * 1024;
         }
-        assert_eq!(current.encode(), Err(Error::Bounds));
+        assert!(current.encode().is_ok());
         let body = current.encode_for_capacity(Capacity::S28LocalV1).unwrap();
         assert_eq!(Roster::parse(&body).unwrap(), current);
         let signed = sign_body(&body, &key(1));
@@ -658,6 +645,9 @@ mod tests {
             trust.verify(&signed, 150).unwrap().capacity(),
             Capacity::S28LocalV1
         );
+        let mut old = body.clone();
+        old[8..10].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(Roster::parse(&old), Err(Error::Version));
         let mut wrong = body;
         wrong[10] ^= 1;
         assert_eq!(Roster::parse(&wrong), Err(Error::Identity));
@@ -760,9 +750,10 @@ mod tests {
         assert_eq!(unsupported.encode(), Err(Error::ProtocolSuite));
         // Authenticate genuinely signed unsupported wire bodies as well as
         // refusing invalid local construction: the rejection is format support.
-        let first_protocol = MAGIC.len() + 2 + 32 + 32 + 8 * 3 + 1 + 1 + 32 + 32;
+        let first_protocol = MAGIC.len() + 2 + 32 + 32 + 32 + 8 * 3 + 1 + 1 + 32 + 32;
         for offset in [first_protocol, first_protocol + 2] {
             let mut body = r.encode().unwrap();
+            assert_eq!(&body[offset..offset + 2], &1u16.to_be_bytes());
             body[offset + 1] = 2;
             assert_eq!(
                 trust().verify(&sign_body(&body, &key(1)), 150),

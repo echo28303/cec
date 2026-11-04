@@ -1,154 +1,57 @@
 # Local CEC wallet
 
-`cec-wallet` provides a persistent Rust runtime with encrypted indexed history,
-bounded active work, and authenticated native checkpoint continuation. Genuine
-native signatures and common CEC replay establish received-note spendability.
-The separate age wrapping identity is plaintext in its owner-only
-keyring directory. A copied wallet without that keyring is encrypted; same-host
-compromise, copied keyring, RAM/swap and rollback of both locations are outside
-this protection.
+Current NAM payments use the enrolled [owner runtime/API](PNDR-OWNER-API.md).
+[Setup and original-kit recovery](PNDR-OWNER-SETUP.md) describe the supported
+software owner flow. The runtime configuration is `cec-pndr-owner-runtime-v3`;
+the encrypted private store is `cec-private-wallet-nam-v4`.
 
-## Indexed runtime
+One serialized actor owns durable approvals, exact proof/outbox bytes, input
+reservations, private delivery and authenticated history. Complete native replay
+and current owned openings establish spendability. Public rows, HPKE decryption,
+provider receipts and status responses establish different parts of that join.
+An uncertain reply preserves the original approval, candidate, locks and command
+association. It never authorizes another payment or releases funding.
 
-Use the runtime commands for long-lived wallets. The single writer retains
-immutable operations, receipts, reservations and recovery lineage in encrypted
-pages. A protected joint head binds private state to the verified public prefix
-and its complete indexes. Intact restarts restore that selection; warm refresh
-verifies only the suffix. Full native/CEC replay remains the repair and comparison
-oracle. Cumulative history is paginated rather than retained in lifetime vectors.
+The CLI is an owner-local command client; it does not open a second monetary
+wallet stack:
 
 ```text
-cec-wallet create --wallet-dir NEW_DIR --keyring-dir NEW_KEYRING --network-id HEX --profile-id HEX
-cec-wallet runtime-initialize --config FILE --offline-height N
-cec-wallet runtime-receiver --config FILE
-cec-wallet runtime-start --config FILE --socket OWNER_PRIVATE_SOCKET
 cec-wallet runtime-command --socket OWNER_PRIVATE_SOCKET --state CLIENT_DIR --request PRIVATE_JSON --out NEW_PRIVATE_JSON
 cec-wallet runtime-command --socket OWNER_PRIVATE_SOCKET --state CLIENT_DIR --query-retained RETAINED_REQUEST --out NEW_PRIVATE_JSON
-cec-wallet runtime-export --config FILE --output NEW_PRIVATE_ARCHIVE
-cec-wallet runtime-restore --config FILE --archive EXACT_PRIVATE_ARCHIVE
-cec-wallet runtime-repair --config FILE --output NEW_PUBLIC_CACHE
 ```
 
-`create` prepares encrypted current key enrollment and a public receiver before
-genesis allocation. It creates no spendable funds or old disk wallet. After the
-reviewed genesis and complete signed offline history exist, `runtime-initialize`
-constructs the current Joint state directly. Existing current wallets reopen
-through `runtime-start`; an old format or changed context refuses before state
-mutation. There is no migration option or decoder fallback.
-
-Before starting the daemon, `runtime-receiver` allocates a receiver through the
-current authenticated store under its sole writer lease. Once the daemon runs,
-use the typed `receive` IPC request.
-
-Socket/client/cache directories must be owner-owned 0700; request, config,
-response and archive files must be 0600. Use canonical absolute paths and a short
-Unix socket path. The runtime authenticates the peer UID and takes the original
-keyring writer lease. Private IPC responses contain owner information and belong
-outside routine logs and Git.
-
-The opt-in PNDR test driver can inspect an existing guarded quarantine without
-activating a writer or dispatching actor/network work. Its forensic `READ_ONLY`
-labels mean that selected native DATA and authority remain unchanged. Maintained
-audits can create scratch markers and retry directory synchronization; these
-labels do not claim zero filesystem writes. Failed imports keep their guarded
-partial destinations and never create a normal writable recovery store.
-
-Runtime requests use `cec-wallet-runtime-ipc-v1`. For example, an owner-local
-status request is:
+Requests use `cec-wallet-runtime-ipc-v1`. Current commands are `status`, `sync`,
+`contact_payment`, `command_status`, `received_spendability`, `pause`,
+`resume` and `stop`. For example:
 
 ```json
 {"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"status"}}
 ```
 
-Other typed commands include `receive`,
-`command_status`, `received_spendability`, `sync`, `history`, `policy`, `pause`,
-`resume`, `export` and `stop`. Generate a local command ID once and retain the
-client's exact request association before delivery. A lost response is queried
-with that retained file. Reusing an ID with changed payload refuses; a timeout
-never authorizes new spend bytes, a new recovery child or a refund.
+Retain each original financial command before dispatch and query that exact
+retained association after uncertainty. Changed IDs/payloads, duplicate/unknown
+fields and unsupported predecessor commands refuse. Owner-local responses may
+contain private owner information; they belong outside routine logs and Git.
+Current development DPoS commands retain their separate explicit profile gates.
 
-Recovery defaults to disabled. Explicit policy selects owned originals and
-finite candidate, active-root and fee bounds. Candidate and fee highwaters
-survive process restart, invalidation and policy changes. Only current verified
-native evidence and retained owned real inputs authorize a child. A receipt or
-Resolve alone does not make successor notes spendable. Status distinguishes
-cached, catching-up, verified-target and guarded state; remote hints are DATA.
+Original-kit recovery retains the saved kit/card, exact protected private
+history, original authenticated public-source bytes and required delivery/service
+dependencies. Public replay cannot recover missing private approvals or signing
+history. Missing or conflicting dependencies keep recovery guarded. Current
+replacement/FENCE and writer checks remain required; FENCE does not revoke a
+copied consensus spending key.
 
-Owner-local command queries distinguish an admitted `queued` command from an
-absent command reported as `unknown`. Queued means a retained request, not a
-proved payment, native acceptance or spendable funds. A known queued recovery
-request may instead report Deferred with `RECOVERY_POLICY_DISABLED`,
-`RECOVERY_SCOPE_EXCLUDED` or `RECOVERY_BUDGET_EXHAUSTED`. That response carries the
-original command ID, without progress or transaction fields. Query the retained
-original request; do not invent another ID to bypass a reason.
+Keep socket/client directories owner-owned 0700 and requests, responses, archives
+and key material 0600. The runtime authenticates peer UID and the protected
+writer lease. The age wrapping identity is plaintext in the owner-only keyring;
+a copied keyring remains sensitive. Same-host compromise and rollback of both
+private locations are outside this encryption protection. Public history replay
+does not provide IP or timing anonymity.
 
-These durable reasons record the last selected scheduler observation. They can
-lag a changed policy, retry backoff or pause state and do not promise current
-eligibility. Disabled policy, excluded scope or exhausted limits do not refund
-fees, unlock original inputs or authorize a new child. Existing reservations and
-outboxes retain their exact bytes, counters, locks and completion duties. Use a
-matching rebuilt CLI and runtime: the IPC schema name and request commands stay
-the same, but a strict older client refuses the added response codes or `queued`
-progress rather than interpreting them as Unknown.
-
-History pages have opaque generation-bound cursors and finite row/byte bounds.
-An active export captures one audited private generation; query its retained ID
-until completion before treating it as a backup. Current restore needs that exact
-archive and the independently retained keyring. Stale or incomplete private
-history refuses. Repair rebuilds only reconstructible public pages against the
-unchanged private anchor. Seed-only restore keeps its spend guard.
-
-Use the current [owner API](PNDR-OWNER-API.md) for enrolled contact payments,
-discovery, stable command associations and original-kit recovery. Historical
-LLWR reports remain evidence for their recorded revisions, not instructions to
-recreate a retired wallet or convert historical private state.
-
-Ordinary NAM payments use the enrolled [owner runtime/API](PNDR-OWNER-API.md),
-with configuration schema `cec-pndr-owner-runtime-v3`, current initialization
-trust/material and encrypted store domain `cec-private-wallet-nam-v3`. The raw
-address `send`/`prepare`/`release` commands, duplicate in-process command wallet and their
-old ordinary-payment benchmark adapters have been removed. Unsupported
-predecessor command/store/profile inputs refuse without conversion or reset.
-Retained swap/recovery-specific primitives keep their authority guards; their
-remaining current-NAM integration belongs to S08/S09 and is not established by
-the ordinary mixed-payment journey.
-
-The actor owns receiver allocation, proof construction, durable pending locks,
-exact outboxes, native history verification and recovery. The CLI sends typed
-requests through owner-local IPC; it does not open a second direct wallet stack.
-Use `receive` to allocate a receiver, `sync` for authenticated continuation,
-the owner API's ordered-leg quote/confirm/query for ordinary payments, and
-`command_status` for retained command observations. `recover` retains its
-explicit policy and authority boundaries; the full NAM recovery journey is S09.
-`received_spendability` remains distinct from a transport reply or receipt.
-Unknown/duplicate fields, changed IDs/payloads and unsupported formats refuse.
-No command accepts a seed, viewing key or witness as an argument.
-
-Current exports capture one audited private generation. Keep the exact archive,
-its independently retained keyring and the original recovery dependencies.
-`runtime-restore` and `runtime-repair` preserve the selected protected anchor;
-they cannot reset pending history or substitute an old head. A seed alone cannot
-restore unknown pending authority. See the owner API for original-kit recovery.
-
-Native swap preparation and adapters use the same current actor and indexed
-store. `cec-wallet swap runtime-command` accepts the retained typed
-`swap_prepare`, `swap_prepared` and `swap_native` requests. Signed quote and
-separate encrypted swap-engine commands remain available. Funding and secret
-exposure require the shared engine's checked permits; ordinary PNDR rejection
-of a swap encoding does not cancel this planned feature or grant activation.
-
-Keep configs, requests, responses, archives and keyrings outside Git and ordinary
-logs. Explicit status/history responses may contain private owner information.
-A copied keyring remains sensitive despite file permissions. Full public history
-verification supplies no IP or timing anonymity. A timeout, missing receipt,
-Busy response or unavailable history never frees an input or authorizes a
-replacement transaction.
-
-The supported command surface is shown by `cec-wallet --help`. Retired direct
-`send`/`scan`/`restore` aliases and `--migrate-legacy` are intentionally rejected.
-Historical benchmarks and their private state remain preserved at their recorded
-revisions. Current qualification must bind the actual current source, features,
-artifacts and configuration. Public/mainnet admission remains disabled.
-
-Supported initialization, refusal and preserved recovery duties are described in
-[Current formats](CURRENT-FORMATS.md).
+The obsolete scalar payment, recovery-child and swap runtimes, address setup,
+profile/KAT readers, duplicate runtime/CLI and their prototype helpers are removed.
+Predecessor stores are unsupported: replacing binaries does not convert retained
+state. Preserve historical private stores, keys, signing histories, failed
+records and their original compatible software. See [Current formats](CURRENT-FORMATS.md)
+for exact supported formats and cutover limits. Public/default activation remains
+disabled.

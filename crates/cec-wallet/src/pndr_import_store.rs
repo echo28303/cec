@@ -590,7 +590,7 @@ impl WalletStore {
             }
             self.nam_append_owned_note(&mut batch, note, association)?;
         }
-        let retired = self.append_included(&mut batch, tx, None, consumed, None)?;
+        let retired = self.append_included(&mut batch, tx, consumed)?;
         if retired || !batch.retained.is_empty() || !batch.current.is_empty() {
             self.commit(batch)?;
         }

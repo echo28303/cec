@@ -8,14 +8,13 @@ CEC focuses on payments, with a dedicated protocol and no general-purpose virtua
 
 > **On-chain settlement with off-chain private note delivery.**
 
-**Current stage: active development toward testnet.** This repository contains the core network, wallet runtime, private delivery services, recovery mechanisms, and atomic-swap components. Several newer features require explicit development settings. This is not yet a production release for real funds.
+**Current stage: active development toward testnet.** This repository contains the core network, wallet runtime, private delivery services and recovery mechanisms. Several newer features require explicit development settings. This is not yet a production release for real funds.
 
 ## What CEC is building
 
 - **Confidential payments.** The network checks that a payment is valid without publishing the private amounts and recipient details carried by its notes.
 - **Private delivery.** Encrypted payment information reaches the recipient separately from the public settlement record, including through services that can hold it while the recipient is offline.
 - **Reliable recovery.** Wallets preserve payment history and track uncertain or interrupted operations so they can resume safely.
-- **Direct exchange.** Atomic-swap components are being developed for exchanging native CEC with BTC, USDC on Base, and native ETH.
 - **Simple wallets.** The planned wallet applications will bring sending, receiving, recovery, staking, and swaps into an approachable interface.
 
 ## How a payment works
@@ -42,15 +41,13 @@ The following components are present in the development code. Local tests and ex
 | **Confidential payments** | Proof-checked payments, change, receipts, signed ledger replay, and spending after verified checkpoint inclusion. |
 | **Private delivery and recovery** | Opt-in PNDR components for encrypted notes, mailbox storage and retrieval, recovery protection, and recovery from retained history. |
 | **Persistent wallets** | A command-line wallet and encrypted runtime with indexed history, incremental synchronization, restart handling, exact payment retries, and backup/restore tools. |
-| **Contention recovery** | Opt-in mechanisms for resolving conflicting or stalled payments, with wallet policies and limits that preserve existing payment obligations. |
-| **Nodes and consensus** | Rust node software, validator networking, APIs, durable storage, and CometBFT integration. Current development networks use configured validator sets with equal voting weight. |
+| **Nodes and consensus** | Rust node software, validator networking, APIs, durable storage, and CometBFT integration. Current isolated profiles include authenticated DPoS power updates. |
 | **Private transport** | Opt-in Tor/SOCKS routing for supported PNDR services, plus optional note-envelope padding and less revealing external error responses. |
-| **Atomic swaps** | Native CEC escrow, a shared swap engine, BTC/Base-USDC/ETH adapters, and local test tools. Each has its own qualification scope; public operation remains disabled. |
 
 Recent efficiency improvements are also merged. They reuse verified tree data, avoid redundant work when retrying an already saved publication, and reuse transaction checks within the same proposed block. These changes reduce repeated work while preserving verification and recovery rules; they are not a published network-throughput guarantee.
 
 This experimental source uses one current checkpoint response and paged payment
-format: CECCHK1, CECPAY02 and `cec-paged-ledger-v4`. Old JSON checkpoint clients
+format: CECCHK1, CECPAY03 and `cec-paged-ledger-nam-v4`. Old JSON checkpoint clients
 and v1/v2/v3 paged stores are unsupported. Replacing executables does not upgrade
 old stores. See [current data formats and cutover](docs/current-data-formats.md)
 for the API/storage contract and preserved recovery guarantees.
@@ -63,9 +60,9 @@ integration with accepted S28 and the focused checks actually run.
 The main planned work includes:
 
 - **Custom delegated proof of stake (DPoS) on CometBFT.** Add stake-based validator selection, delegation, rewards, and the rules for joining, leaving, and validator accountability.
-- **Native assets (NAM).** Add development-team-admitted assets with confidential per-asset accounting and atomic payments involving multiple assets or recipients. Use one current NAM monetary profile and NAM-native initialization, deleting displaced code and supporting files as their last callers move. Existing-note conversion and pre-NAM compatibility are outside scope. Fees are CEC-only with a zero minimum and a shared DPoS market contract; see the [S00 handoff](../cec-support/reports/CEC-NAM/S00/SUMMARY.md), the maintained [NAM cryptographic component](crates/cec-nam/src/proof.rs), and the [current NAM contract](docs/nam-contract.md) with its [shared fee boundary](docs/nam-fees.md). Direct authenticated genesis and the common atomic ledger now support genuine bounded transfers with conserved fees; [S05](../cec-support/reports/CEC-NAM/S05/SUMMARY.md) records the core evidence. Public admission remains disabled. The current [owner API](crates/cec-wallet/PNDR-OWNER-API.md) carries asset/amount/CEC-fee intent through the maintained all-output PNDR path; the S06 report records its executed development scope. General mixed-recipient payments remain S07.
+- **Native assets (NAM).** Current development code supports admitted assets, confidential per-asset accounting, mixed-recipient payments, issuer-managed supply and CEC-only fees. The [NAM contract](docs/nam-contract.md), [shared fee contract](docs/nam-fees.md) and [owner API](crates/cec-wallet/PNDR-OWNER-API.md) describe the supported path. [S10](../cec-support/reports/CEC-NAM/S10/SUMMARY.md) records genuine local settlement, conserved pool fees and guarded recovery evidence; [S11](../cec-support/reports/CEC-NAM/S11/SUMMARY.md) records the assembled review and obsolete-code removal. Public admission remains disabled.
 - **Tauri wallet applications.** Build the user-facing light wallet and desktop node wallet, including payment requests, QR codes, activity, contacts, backups, and guided node operation.
-- **Wallet-integrated swaps.** Build the trading experience and offer discovery around the existing swap components.
+- **Wallet-integrated swaps.** A future NAM-compatible design must establish its funding, settlement and recovery contract before implementation. The superseded pre-NAM escrow/runtime is removed.
 - **Public testnet services.** Prepare validator operations, network deployment, a faucet, an explorer, a website, and clear documentation for users, operators, developers, and agent integrations.
 - **Further hardening and measurement.** Continue privacy review, recovery and failure testing, and realistic network performance measurements as these features are integrated.
 
@@ -80,17 +77,16 @@ Start with the guide closest to what you want to do:
 | Understand or use the wallet runtime | [Wallet guide](crates/cec-wallet/README.md) |
 | Run an isolated development network | [Local network lab](crates/cec-lab/README.md) |
 | Manage local validator and mailbox services | [Hosting guide](crates/cec-lab/HOSTING.md) |
-| Explore the swap implementation | [Swap lab](crates/cec-swap-lab/README.md) and [swap protocol](docs/atomic-swaps-v1-amendment.md) |
-| Understand optional delivery padding | [PNDR metadata controls](experiments/pndr-private/S24-METADATA.md) |
+| Understand delivery metadata | [PNDR metadata controls](experiments/pndr-private/S24-METADATA.md) |
 | Contribute code or work with coding agents | [Engineering instructions](AGENTS.md) |
 
 ### For developers
 
-The core is written in Rust. The current cryptographic implementation uses the Ironwood V3 profile with upstream Orchard 0.16.0, and CometBFT provides checkpoint consensus.
+The core is written in Rust. Current payments use the NAM monetary proof and full per-asset accounting; Orchard 0.16.0 remains for current wallet key derivation and contact primitives. CometBFT provides checkpoint consensus. The former Ironwood payment profile, prover, startup vectors and monetary artifacts are removed.
 
 Use the pinned [Rust toolchain](rust-toolchain.toml) and [dependency lockfile](Cargo.lock). Running the local network also requires the matching native engine, verification helper, and profile artifacts described in the lab guide. The [artifact guide](crates/cec-lab/ARTIFACTS.md) explains how compatible builds are retained and reused.
 
-Most implementation code is under [`crates/`](crates/). External swap contracts are under [`contracts/`](contracts/), and the PNDR delivery experiments are under [`experiments/`](experiments/).
+Most implementation code is under [`crates/`](crates/). PNDR delivery experiments are under [`experiments/`](experiments/).
 
 When contributing, follow the current feature specifications and [engineering instructions](AGENTS.md), keep changes focused, and validate the behavior they affect.
 

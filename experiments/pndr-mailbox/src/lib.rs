@@ -8,8 +8,6 @@ pub mod pndr_s28_capacity;
 #[path = "../../../crates/cec-core/src/pndr_s28_grant.rs"]
 pub mod pndr_s28_grant;
 pub mod protocol;
-pub mod s25_fixture;
-pub mod s25_requests;
 pub mod store;
 pub use store::{admission, catalog, journal, migration, publication};
 
@@ -554,7 +552,7 @@ impl Node {
                     workers.push(thread::spawn(move || {
                         let _permit = WorkerPermit(metrics.clone());
                         let current_s28 =
-                            allow_s28_batch && store.authorize_get_batch_profile().is_ok();
+                            allow_s28_batch;
                         let mut op = 0;
                         let mut query = [0; 32];
                         let mut s28_batch = false;
@@ -594,7 +592,6 @@ impl Node {
                                 if !allow_s28_batch {
                                     return Err(Error::Denied);
                                 }
-                                store.authorize_get_batch_profile()?;
                                 let mut fixed = [0; protocol::GET_BATCH_FIXED];
                                 fixed[..9].copy_from_slice(&tag);
                                 read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
@@ -707,7 +704,7 @@ impl Node {
                                 let mut body = Zeroizing::new(vec![0; header.length]);
                                 read_deadline(&mut stream, &mut body, deadline, &metrics)?;
                                 s28_maintenance_work =
-                                    allow_s28_batch && store.authorize_get_batch_profile().is_ok();
+                                    allow_s28_batch;
                                 #[cfg(test)]
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
@@ -753,7 +750,7 @@ impl Node {
                                 let mut body = Zeroizing::new(vec![0; h.length]);
                                 read_deadline(&mut stream, &mut body, deadline, &metrics)?;
                                 s28_publication_work =
-                                    allow_s28_batch && store.authorize_get_batch_profile().is_ok();
+                                    allow_s28_batch;
                                 #[cfg(test)]
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
@@ -875,7 +872,7 @@ impl Node {
                                 op = fixed[9];
                                 query.copy_from_slice(&fixed[236..268]);
                                 let h = Header::parse(declared, &fixed, &store.pin(), &metrics)?;
-                                store.authorize_legacy_header(&h)?;
+                                store.authorize_object_header(&h)?;
                                 authorized = true;
                                 metrics.add(metric::BODY_LIVE, h.length as u64);
                                 metrics
@@ -1036,22 +1033,6 @@ impl Node {
 
 // Shared inactive S17 wire uses the exact existing publication types.
 pub use store::publication::wire as pndr_publication;
-pub mod private_gateway;
-pub mod s23_bootstrap;
-pub mod s23_migration;
-pub mod s23_provider_observer;
-pub mod s23_public;
-
-// Shared renewal verifier; byte formats and policy are identical in wallet and gateway.
-pub use migration::pndr_directory;
-pub use private_gateway::routes as pndr_private_routes;
-#[path = "../../../crates/cec-core/src/pndr_authority_renewal.rs"]
-pub mod authority_renewal;
-#[path = "../../../crates/cec-wallet/src/private_authority_store.rs"]
-pub mod authority_store;
-
-#[cfg(test)]
-mod s24_metadata_tests;
 
 #[cfg(test)]
 mod s28_admission_reply_tests {

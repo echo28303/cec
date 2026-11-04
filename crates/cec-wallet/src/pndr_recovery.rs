@@ -162,10 +162,9 @@ pub(crate) fn audit_materialized_parent(
     pndr_native::publication_retention(&mut store.engine)
 }
 // Owner-authenticated current Joint DATA protocol.
-const JOINT_TAG: &[u8] = b"P4-JOINT-DATA-v1\0";
+const JOINT_TAG: &[u8] = b"P4-JOINT-DATA-v2\0";
 pub(crate) struct JointDescriptor {
     original: Original,
-    fee: u64,
     selection: Selection,
     inspection: Inspection,
     archive_length: u64,
@@ -211,7 +210,6 @@ impl JointDescriptor {
     pub(crate) fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         let mut b = Zeroizing::new(JOINT_TAG.to_vec());
         b.extend(self.original.0);
-        b.extend(self.fee.to_be_bytes());
         b.extend(self.selection.generation.to_be_bytes());
         b.extend(self.selection.context);
         put(&mut b, &self.selection.head)?;
@@ -240,7 +238,6 @@ impl JointDescriptor {
         if retained != original.0 {
             return Err(WalletError::Network);
         }
-        let fee = r.u64()?;
         let generation = r.u64()?;
         let context = r.array()?;
         if context != joint_context_hash(original)? {
@@ -267,7 +264,6 @@ impl JointDescriptor {
         }
         Ok(Self {
             original: Original(retained),
-            fee,
             selection: Selection {
                 wallet: retained[128..].try_into().expect("fixed enrollment"),
                 context,
@@ -280,7 +276,7 @@ impl JointDescriptor {
         })
     }
     fn check_store(&self, store: &mut WalletStore) -> Result<()> {
-        store.check_recovered_joint_binding(&joint_context(&self.original), self.fee)?;
+        store.check_recovered_joint_binding(&joint_context(&self.original))?;
         if !pndr_native::capture_joint(&mut store.engine)?.same(&self.selection) {
             return Err(WalletError::JournalRollback);
         }
@@ -337,15 +333,8 @@ fn export_joint_staged(
     if !store.runtime_job_active(None, 1)?.is_empty() {
         return Err(WalletError::RecoveryGuarded);
     }
-    *stage = "READ_METADATA_FEE";
-    let fee = store
-        .metadata()?
-        .binding
-        .as_ref()
-        .ok_or(WalletError::Network)?
-        .fee;
     *stage = "CHECK_RECOVERED_BINDING";
-    store.check_recovered_joint_binding(&joint_context(original), fee)?;
+    store.check_recovered_joint_binding(&joint_context(original))?;
     *stage = "CHECK_ORIGINAL_CONTEXT";
     if selected.wallet != original.0[128..] || selected.context != joint_context_hash(original)? {
         return Err(WalletError::Network);
@@ -382,15 +371,8 @@ fn describe_joint_archive_staged(
     store.ensure_committed()?;
     *stage = "DESCRIPTOR_CAPTURE_JOINT";
     let selected = pndr_native::capture_joint(&mut store.engine)?;
-    *stage = "DESCRIPTOR_METADATA_FEE";
-    let fee = store
-        .metadata()?
-        .binding
-        .as_ref()
-        .ok_or(WalletError::Network)?
-        .fee;
     *stage = "DESCRIPTOR_RECOVERED_BINDING";
-    store.check_recovered_joint_binding(&joint_context(original), fee)?;
+    store.check_recovered_joint_binding(&joint_context(original))?;
     *stage = "DESCRIPTOR_ORIGINAL_CONTEXT";
     if selected.wallet != original.0[128..] || selected.context != joint_context_hash(original)? {
         return Err(WalletError::Network);
@@ -405,7 +387,6 @@ fn describe_joint_archive_staged(
     }
     let d = JointDescriptor {
         original: Original(original.0),
-        fee,
         selection: selected,
         inspection: inspected,
         archive_length,
@@ -429,7 +410,10 @@ fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
     audit_joint_keys(store)?;
     #[cfg(feature = "pndr-note-import-candidate")]
     audit_joint_deliveries(store)?;
-    crate::runtime_backend::audit_pndr_recovered_runtime(store)?;
+
+    if !store.runtime_page(None, 1)?.is_empty() {
+        return Err(WalletError::Artifact);
+    }
     #[cfg(feature = "pndr-send-candidate")]
     store.audit_pndr_send()?;
     #[cfg(feature = "pndr-send-candidate")]
@@ -682,25 +666,19 @@ pub(crate) fn audit_joint_keys(store: &mut WalletStore) -> Result<()> {
                 .ok_or(WalletError::Artifact)?,
         )?;
         let intent = store.intent_data(&id)?;
-        if matches!(store.intent_state(&id)?, Some(IntentState::Prepared))
-            && store.terminal_prepared(&id)?.is_none()
-            && store.terminal_prepared_parent(&id)?.is_none()
-            && {
-                #[cfg(feature = "pndr-send-candidate")]
-                {
-                    !store.prepared_conditional_retired_binding(id)?
-                }
-                #[cfg(not(feature = "pndr-send-candidate"))]
-                {
-                    true
-                }
+        if matches!(store.intent_state(&id)?, Some(IntentState::Prepared)) && {
+            #[cfg(feature = "pndr-send-candidate")]
+            {
+                !store.prepared_conditional_retired_binding(id)?
             }
-        {
+            #[cfg(not(feature = "pndr-send-candidate"))]
+            {
+                true
+            }
+        } {
             for nf in &intent.inputs {
                 let lock = store.lock_data(nf)?.ok_or(WalletError::RecoveryGuarded)?;
-                if lock.original != intent.original.unwrap_or(id)
-                    || lock.current_child != intent.original.map(|_| id)
-                {
+                if lock.original != id {
                     return Err(WalletError::RecoveryGuarded);
                 }
             }
@@ -726,19 +704,14 @@ fn audit_joint_financial_history(
         loop {
             let page = store.history(kind, cursor.as_ref(), 32)?;
             for item in page.items {
-                let (tx, scope, blob, original, owned) = match item {
-                    HistoryItem::Operation(op) => (
-                        op.tx,
-                        op.candidate_scope,
-                        op.bytes,
-                        op.original,
-                        op.owned_real_inputs,
-                    ),
+                let (tx, scope, blob, owned) = match item {
+                    HistoryItem::Operation(op) => {
+                        (op.tx, op.candidate_scope, op.bytes, op.owned_real_inputs)
+                    }
                     HistoryItem::Receipt(receipt) => (
                         receipt.tx,
                         receipt.candidate_scope,
                         receipt.bytes,
-                        None,
                         Vec::new(),
                     ),
                     _ => return Err(WalletError::Artifact),
@@ -798,7 +771,6 @@ fn audit_joint_financial_history(
                         .map(|n| n.bytes())
                         .collect::<Vec<_>>()
                         != scope
-                    || original.is_some()
                 {
                     return Err(WalletError::Artifact);
                 }
@@ -839,9 +811,7 @@ fn audit_joint_financial_history(
                     }
                     if store.state_data(&tx)?.is_some_and(|state| {
                         matches!(state.state, CurrentState::Pending | CurrentState::Final)
-                    }) && store
-                        .lock_data(nf)?
-                        .is_none_or(|lock| lock.original != tx || lock.current_child.is_some())
+                    }) && store.lock_data(nf)?.is_none_or(|lock| lock.original != tx)
                     {
                         return Err(WalletError::RecoveryGuarded);
                     }
@@ -1422,9 +1392,7 @@ fn audit_joint_dpos_history(
                         return Err(WalletError::History);
                     }
                 } else if spent.is_some_and(|tx| tx != candidate.id)
-                    || store
-                        .lock_data(nf)?
-                        .is_none_or(|l| l.original != plan.id || l.current_child.is_some())
+                    || store.lock_data(nf)?.is_none_or(|l| l.original != plan.id)
                 {
                     return Err(WalletError::RecoveryGuarded);
                 }
@@ -1494,27 +1462,17 @@ impl WalletStore {
             || metadata.receipt_count != 0
             || metadata.intent_count != 0
             || metadata.active_ordinary != 0
-            || metadata.active_recovery != 0
-            || metadata.swap_count != 0
-            || metadata.native_control_count != 0
             || metadata.seed_only_guard
             || metadata.contradiction_guard
             || metadata.completion.ordinary_open != 0
-            || metadata.completion.recovery_open != 0
         {
             return Err(WalletError::RecoveryGuarded);
         }
         let progress = self.pndr_progress()?;
-        let (notes, next) = self.current_note_page(None, 1)?;
-        let (ordinary_notes, locks) = self.inspection_notes_and_locks()?;
         if progress.delivered != 0
             || progress.reconciled != 0
             || progress.completed != 0
             || !progress.cursor.is_empty()
-            || !notes.is_empty()
-            || next.is_some()
-            || !ordinary_notes.is_empty()
-            || !locks.is_empty()
             || !self.nam_notes(None, 1)?.is_empty()
             || !self.pndr_imported_nullifiers(None, 1)?.is_empty()
             || !self.pndr_send_commands(1)?.is_empty()
@@ -2064,11 +2022,6 @@ impl GuardedJointRecovery {
         history_stage(20);
         let m = self.store.metadata()?;
         history_stage(30);
-        if m.binding.as_ref().ok_or(WalletError::Network)?.fee
-            != genesis.ledger().descriptor().fee()
-        {
-            return Err(WalletError::Network.into());
-        }
         history_stage(40);
         for floor in [&m.private_floor, &m.observed_floor].into_iter().flatten() {
             if floor.height > replay.height()
@@ -3118,7 +3071,7 @@ pub(crate) fn audit_settled_pending_nam_archive(
             || guarded
                 .store
                 .lock_data(nf)?
-                .is_none_or(|lock| lock.original != outbox.tx || lock.current_child.is_some())
+                .is_none_or(|lock| lock.original != outbox.tx)
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -3194,7 +3147,7 @@ pub(crate) fn audit_retired_pending_nam_archive(
             || guarded
                 .store
                 .lock_data(nf)?
-                .is_none_or(|lock| lock.original != outbox.tx || lock.current_child.is_some())
+                .is_none_or(|lock| lock.original != outbox.tx)
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -3443,12 +3396,10 @@ impl PinnedArchiveWorker {
         Ok(Self { executable })
     }
     fn invoke(&self, root: &Path, role: u8, paths: &[&Path]) -> Result<()> {
-        self.invoke_for_capacity(
-            root,
-            role,
-            paths,
-            cec_core::pndr_publication::Capacity::Legacy,
-        )
+        if !matches!(role, 1 | 4 | 5 | 6 | 7 | 8) {
+            return Err(WalletError::Artifact);
+        }
+        self.invoke_with_tag(root, role, paths, b"PNDRS17A\x01")
     }
     fn invoke_for_capacity(
         &self,
@@ -3458,15 +3409,11 @@ impl PinnedArchiveWorker {
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<()> {
         let request = match capacity {
-            cec_core::pndr_publication::Capacity::Legacy => b"PNDRS17A\x01".to_vec(),
             cec_core::pndr_publication::Capacity::S28LocalV1 if matches!(role, 4 | 5) => {
                 b"PNDRS17A\x06".to_vec()
             }
             cec_core::pndr_publication::Capacity::DposI5LocalV1 if matches!(role, 4 | 5) => {
                 b"PNDRS17A\x07".to_vec()
-            }
-            cec_core::pndr_publication::Capacity::S18LabV1 if matches!(role, 4 | 5) => {
-                b"PNDRS17A\x02".to_vec()
             }
             _ => return Err(WalletError::Artifact),
         };
@@ -3664,13 +3611,23 @@ impl PinnedArchiveWorker {
         plain: &[u8],
         private_root: &Path,
     ) -> Result<Vec<u8>> {
-        self.protect_owner_record_for_capacity(
-            original,
-            backend,
-            plain,
-            private_root,
-            cec_core::pndr_publication::Capacity::Legacy,
-        )
+        if plain.is_empty() || plain.len() > 32768 {
+            return Err(WalletError::Limit);
+        }
+        let root = self.new_root(private_root)?;
+        let original_path = root.join("original");
+        self.write_private(&original_path, &original.0)?;
+        let input = root.join("owner-plain");
+        self.write_private(&input, plain)?;
+        let cipher = root.join("owner-cipher");
+        self.invoke(&root, 4, &[&original_path, backend, &input, &cipher])?;
+        let recovered = root.join("owner-recovered");
+        self.invoke(&root, 5, &[&original_path, backend, &cipher, &recovered])?;
+        let reopened = Zeroizing::new(crate::secret_store::read_private(&recovered, 32768)?);
+        if reopened.as_slice() != plain {
+            return Err(WalletError::Artifact);
+        }
+        crate::secret_store::read_private(&cipher, 65536)
     }
     pub(crate) fn protect_owner_record_for_capacity(
         &self,
@@ -3681,8 +3638,6 @@ impl PinnedArchiveWorker {
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<Vec<u8>> {
         let limit = match capacity {
-            cec_core::pndr_publication::Capacity::Legacy => 32768,
-            cec_core::pndr_publication::Capacity::S18LabV1 => capacity.max_statement(),
             cec_core::pndr_publication::Capacity::S28LocalV1
             | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
                 if local_archive_capacity(private_root)? != capacity {
@@ -3727,13 +3682,19 @@ impl PinnedArchiveWorker {
         cipher: &[u8],
         private_root: &Path,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        self.open_owner_record_for_capacity(
-            original,
-            backend,
-            cipher,
-            private_root,
-            cec_core::pndr_publication::Capacity::Legacy,
-        )
+        if cipher.is_empty() || cipher.len() > 65536 {
+            return Err(WalletError::Limit);
+        }
+        let root = self.new_root(private_root)?;
+        let original_path = root.join("original");
+        self.write_private(&original_path, &original.0)?;
+        let input = root.join("owner-cipher");
+        self.write_private(&input, cipher)?;
+        let output = root.join("owner-recovered");
+        self.invoke(&root, 5, &[&original_path, backend, &input, &output])?;
+        Ok(Zeroizing::new(crate::secret_store::read_private(
+            &output, 32768,
+        )?))
     }
     pub(crate) fn open_owner_record_for_capacity(
         &self,
@@ -3743,7 +3704,7 @@ impl PinnedArchiveWorker {
         private_root: &Path,
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if capacity.is_extended_local() {
+        {
             if local_archive_capacity(private_root)? != capacity {
                 return Err(WalletError::Artifact);
             }
@@ -3765,8 +3726,6 @@ impl PinnedArchiveWorker {
             capacity,
         )?;
         let limit = match capacity {
-            cec_core::pndr_publication::Capacity::Legacy => 32768,
-            cec_core::pndr_publication::Capacity::S18LabV1 => capacity.max_statement(),
             cec_core::pndr_publication::Capacity::S28LocalV1
             | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
                 cec_core::pndr_publication::S28Local::CONTROL_PLAINTEXT_BYTES
@@ -3930,214 +3889,8 @@ impl PinnedArchiveWorker {
         }
         Err(WalletError::Io)
     }
-    pub(crate) fn protect_sender_archive(
-        &self,
-        store: &mut WalletStore,
-        original: &Original,
-        backend: &Path,
-        command: Id,
-        private_root: &Path,
-    ) -> Result<CheckedSenderArchive> {
-        let local_state = store.pndr_send_local_state(&command)?;
-        let outbox = store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
-        let request = store
-            .pndr_send_request(&command)?
-            .ok_or(WalletError::Artifact)?;
-        let change_context = cec_crypto::pndr_nd1::Context::decode(&request.change_context)
-            .map_err(|_| WalletError::Artifact)?;
-        // This root is the already accepted immutable request's retained S08
-        // trust anchor; no newly fetched bundle establishes recipient identity.
-        let contact_root = request
-            .sender_policy
-            .get(11..43)
-            .ok_or(WalletError::Artifact)?
-            .try_into()
-            .map_err(|_| WalletError::Artifact)?;
-        let sender = crate::pndr_send_contact::CheckedReceivingPolicy::verify(
-            &request.sender_policy,
-            contact_root,
-            &change_context,
-            request.checked_at,
-        )?;
-        if self
-            .recovery_public_key(original, backend, private_root)?
-            .as_slice()
-            != sender.recovery_key()
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        let root = self.new_root(private_root)?;
-        let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
-        let exported = root.join("native.export");
-        let descriptor = export_joint(store, original, &exported)?.encode()?;
-        // The maintained export uses a verified hard-link publication. The
-        // owner worker deliberately accepts singly owned input files only.
-        let archive = root.join("native.source");
-        let native_bytes = Zeroizing::new(crate::secret_store::read_private(&exported, 1_300_000)?);
-        self.write_private(&archive, &native_bytes)?;
-        let descriptor_path = root.join("descriptor.source");
-        self.write_private(&descriptor_path, &descriptor)?;
-        let capsule = root.join("capsule");
-        let stream = root.join("stream");
-        self.invoke(
-            &root,
-            2,
-            &[
-                &original_path,
-                backend,
-                &descriptor_path,
-                &archive,
-                &capsule,
-                &stream,
-            ],
-        )?;
-        let reopened_archive = root.join("native.recovered");
-        let reopened_descriptor = root.join("descriptor.recovered");
-        self.invoke(
-            &root,
-            3,
-            &[
-                &original_path,
-                backend,
-                &capsule,
-                &stream,
-                &reopened_archive,
-                &reopened_descriptor,
-            ],
-        )?;
-        let recovered_descriptor = Zeroizing::new(crate::secret_store::read_private(
-            &reopened_descriptor,
-            DESCRIPTOR_CAP,
-        )?);
-        if recovered_descriptor.as_slice() != descriptor.as_slice() {
-            return Err(WalletError::Artifact);
-        }
-        let mut recovered = import_joint(
-            original,
-            &recovered_descriptor,
-            &reopened_archive,
-            &root.join("quarantine"),
-            None,
-        )?;
-        if recovered.store.pndr_send_local_state(&command)? != local_state
-            || recovered
-                .store
-                .pndr_outbox(&command)?
-                .is_none_or(|r| r.tx != outbox.tx || r.bytes != outbox.bytes)
-            || store.pndr_send_local_state(&command)? != local_state
-        {
-            return Err(WalletError::JournalRollback);
-        }
-        let mut objects = vec![crate::secret_store::read_private(&capsule, 5623)?];
-        let stream = crate::secret_store::read_private(&stream, 1_500_000)?;
-        objects.extend(stream.chunks(65536).map(|part| part.to_vec()));
-        let digests = objects.iter().map(|b| Sha256::digest(b).into()).collect();
-        Ok(CheckedSenderArchive {
-            command,
-            candidate: Sha256::digest(&outbox.bytes).into(),
-            local_state,
-            objects,
-            digests,
-        })
-    }
-    /// Restore authenticated original-kit DATA through the normal decoder. The
-    /// result remains guarded; callers must complete genuine history recovery
-    /// and reconcile the current publication authority before obtaining a writer.
-    pub(crate) fn recover_existing_sender_archive(
-        &self,
-        original: &Original,
-        backend: &Path,
-        capsule: &[u8],
-        stream_parts: &[Vec<u8>],
-        private_root: &Path,
-        absent_quarantine: &Path,
-    ) -> Result<GuardedJointRecovery> {
-        self.recover_sender_archive_bound(
-            original,
-            backend,
-            capsule,
-            stream_parts,
-            private_root,
-            absent_quarantine,
-            None,
-        )
-    }
 
-    /// Reauthenticate the exact original archive, then reopen only its existing
-    /// guarded quarantine. S23 orchestration cannot reconstruct over an earlier
-    /// partial import or substitute an independently initialized wallet.
-    #[cfg(test)]
-    pub(crate) fn resume_existing_sender_archive(
-        &self,
-        original: &Original,
-        backend: &Path,
-        capsule: &[u8],
-        stream_parts: &[Vec<u8>],
-        private_root: &Path,
-        quarantine: &Path,
-    ) -> Result<GuardedJointRecovery> {
-        self.recover_sender_archive_bound_mode(
-            original,
-            backend,
-            capsule,
-            stream_parts,
-            private_root,
-            quarantine,
-            None,
-            true,
-        )
-    }
-
-    fn recover_sender_archive_bound(
-        &self,
-        original: &Original,
-        backend: &Path,
-        capsule: &[u8],
-        stream_parts: &[Vec<u8>],
-        private_root: &Path,
-        absent_quarantine: &Path,
-        selected: Option<&cec_core::pndr_publication::NativeBinding>,
-    ) -> Result<GuardedJointRecovery> {
-        self.recover_sender_archive_bound_mode(
-            original,
-            backend,
-            capsule,
-            stream_parts,
-            private_root,
-            absent_quarantine,
-            selected,
-            false,
-        )
-    }
-
-    fn recover_sender_archive_bound_mode(
-        &self,
-        original: &Original,
-        backend: &Path,
-        capsule: &[u8],
-        stream_parts: &[Vec<u8>],
-        private_root: &Path,
-        quarantine: &Path,
-        selected: Option<&cec_core::pndr_publication::NativeBinding>,
-        resume_existing: bool,
-    ) -> Result<GuardedJointRecovery> {
-        self.recover_sender_archive_bound_mode_for_codec(
-            original,
-            backend,
-            capsule,
-            stream_parts,
-            private_root,
-            quarantine,
-            selected,
-            resume_existing,
-            cec_core::pndr_publication::Capacity::Legacy,
-            cec_abci::pndr_transport::ArchiveCodec::J3,
-        )
-    }
-
-    /// Explicit original-archive codec selection. Historical callers retain J3;
-    /// a changed codec never triggers fallback or a guessed wider stream bound.
+    /// Current archive selection never falls back after refusal.
     fn recover_sender_archive_bound_mode_for_codec(
         &self,
         original: &Original,
@@ -4156,7 +3909,7 @@ impl PinnedArchiveWorker {
             usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
-        if capacity.is_extended_local() {
+        {
             if local_archive_capacity(private_root)? != capacity {
                 return Err(WalletError::Artifact);
             }
@@ -4261,33 +4014,7 @@ impl PinnedArchiveWorker {
         Ok(guarded)
     }
 
-    /// Audit an already published exact native version instead of generating a
-    /// redundant wrapper. Original-kit opening and equality with the actual
-    /// selected native store remain mandatory even after provider readback.
-    pub(crate) fn audit_existing_sender_archive(
-        &self,
-        store: &mut WalletStore,
-        original: &Original,
-        backend: &Path,
-        command: Id,
-        capsule: &[u8],
-        stream_parts: &[Vec<u8>],
-        private_root: &Path,
-    ) -> Result<CheckedSenderArchive> {
-        self.audit_existing_sender_archive_for_codec(
-            store,
-            original,
-            backend,
-            command,
-            capsule,
-            stream_parts,
-            private_root,
-            cec_core::pndr_publication::Capacity::Legacy,
-            cec_abci::pndr_transport::ArchiveCodec::J3,
-        )
-    }
-    /// Explicitly selected capsule reader; J3 callers retain their original
-    /// grammar. Explicit J4/J5/J6 never infer a profile or retry another codec after failure.
+    /// Explicitly selected current capsule reader; a refusal never selects another codec.
     pub(crate) fn audit_existing_sender_archive_for_codec(
         &self,
         store: &mut WalletStore,
@@ -4314,7 +4041,7 @@ impl PinnedArchiveWorker {
             usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
-        if capacity.is_extended_local() {
+        {
             if local_archive_capacity(private_root)? != capacity {
                 return Err(WalletError::Artifact);
             }
@@ -4508,8 +4235,6 @@ impl PinnedArchiveWorker {
         let mut seen_controls = std::collections::BTreeSet::new();
         for (_, cipher) in providers[0] {
             let control_tag: &[u8] = match pair.capacity {
-                cec_core::pndr_publication::Capacity::Legacy => b"PNDRS12V\x02",
-                cec_core::pndr_publication::Capacity::S18LabV1 => b"PNDRS12V\x03",
                 cec_core::pndr_publication::Capacity::S28LocalV1
                 | cec_core::pndr_publication::Capacity::DposI5LocalV1 => S28_CONTROL_TAG,
             };
@@ -4574,10 +4299,8 @@ impl PinnedArchiveWorker {
             pair.capacity,
             if pair.capacity == cec_core::pndr_publication::Capacity::DposI5LocalV1 {
                 cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
-            } else if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
-                cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
             } else {
-                cec_abci::pndr_transport::ArchiveCodec::J3
+                cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
             },
         )
     }
@@ -4593,8 +4316,184 @@ const S28_CAPSULE_TAG: &[u8] = b"PNDRS12R\x28";
 mod sender_restore;
 
 #[cfg(test)]
-#[path = "pndr_joint_tests.rs"]
-mod joint_tests;
+mod descriptor_tests {
+    use super::*;
+    use age::secrecy::ExposeSecret;
+    use std::fs;
+    fn checked<T, E>(value: std::result::Result<T, E>) -> T {
+        value.unwrap_or_else(|_| panic!("W03_COMPONENT_FAILURE"))
+    }
+    fn descriptor() -> JointDescriptor {
+        let original = Original([7; 160]);
+        let identity = age::x25519::Identity::generate();
+        JointDescriptor {
+            selection: Selection {
+                wallet: [7; 32],
+                context: checked(joint_context_hash(&original)),
+                generation: 9,
+                head: Zeroizing::new(b"synthetic component DATA".to_vec()),
+                identity: Zeroizing::new(identity.to_string().expose_secret().as_bytes().to_vec()),
+            },
+            inspection: Inspection {
+                metadata: [1; 32],
+                rows: [2; 32],
+                archive: [3; 32],
+                generation: 9,
+                row_count: 7,
+            },
+            archive_length: 11,
+            original,
+        }
+    }
+    #[test]
+    fn distinct_joint_descriptor_roundtrip() {
+        let d = descriptor();
+        let raw = checked(d.encode());
+        let decoded = checked(JointDescriptor::decode(&raw, &d.original));
+        assert!(decoded.selection.same(&d.selection));
+        assert!(equal_inspection(&decoded.inspection, &d.inspection));
+        assert!(JointDescriptor::decode(b"PNDRS12N\x01", &d.original).is_err());
+        let mut predecessor = raw.clone();
+        predecessor[JOINT_TAG.len() - 2] = b'1';
+        assert!(JointDescriptor::decode(&predecessor, &d.original).is_err());
+    }
+    #[test]
+    fn outer_rebind_keeps_all_semantic_descriptor_bytes() {
+        let mut d = descriptor();
+        let before = checked(d.encode());
+        let actual = b"structural malformed stream DATA";
+        checked(d.rebind_archive_data(actual));
+        let after = checked(d.encode());
+        assert!(before[..before.len() - 48] == after[..after.len() - 48]);
+        assert!(
+            before[before.len() - 16..before.len() - 8] == after[after.len() - 16..after.len() - 8]
+        );
+        assert!(after[after.len() - 48..after.len() - 16] == Sha256::digest(actual)[..]);
+        assert!(after[after.len() - 8..] == (actual.len() as u64).to_be_bytes());
+    }
+    #[test]
+    fn empty_rebind_refuses_without_descriptor_change() {
+        let mut d = descriptor();
+        let before = checked(d.encode());
+        assert!(matches!(
+            d.rebind_archive_data(&[]),
+            Err(WalletError::Limit)
+        ));
+        assert!(checked(d.encode()) == before);
+    }
+    #[test]
+    fn independent_enrollment_binding() {
+        let d = descriptor();
+        let raw = checked(d.encode());
+        for slot in 0..5 {
+            let mut original = Original(d.original.0);
+            original.0[slot * 32] ^= 1;
+            assert!(matches!(
+                JointDescriptor::decode(&raw, &original),
+                Err(WalletError::Network)
+            ));
+        }
+    }
+    #[test]
+    fn required_identity_refuses_invalid_material() {
+        let mut d = descriptor();
+        d.selection.identity = Zeroizing::new(b"not an age identity".to_vec());
+        assert!(matches!(
+            JointDescriptor::decode(&checked(d.encode()), &d.original),
+            Err(WalletError::Encryption)
+        ));
+    }
+    #[test]
+    fn missing_and_extra_descriptor_bytes_refuse() {
+        let d = descriptor();
+        let mut raw = checked(d.encode());
+        for size in [0, JOINT_TAG.len(), raw.len() - 1] {
+            assert!(JointDescriptor::decode(&raw[..size], &d.original).is_err());
+        }
+        raw.push(0);
+        assert!(JointDescriptor::decode(&raw, &d.original).is_err());
+    }
+    #[test]
+    fn archive_has_no_history_authority() {
+        let mut d = descriptor();
+        // Even a well-shaped descriptor cannot turn a missing history/archive into
+        // a completion. Its hashes are DATA; a genuine worker is separately required.
+        d.archive_length = pndr_native::CAP + 1;
+        assert!(JointDescriptor::decode(&checked(d.encode()), &d.original).is_err());
+        assert!(pndr_native::archive_digest(Path::new("/nonexistent-w03-archive")).is_err());
+    }
+    #[test]
+    fn anti_rewind_and_same_generation_equivocation() {
+        let d = descriptor();
+        let raw = checked(d.encode());
+        for (generation, head) in [
+            (10, d.selection.head.as_slice()),
+            (9, b"other head".as_slice()),
+        ] {
+            assert!(matches!(
+                import_joint(
+                    &d.original,
+                    &raw,
+                    Path::new("/nonexistent-w03-archive"),
+                    Path::new("/nonexistent-w03-quarantine"),
+                    Some((generation, head))
+                ),
+                Err(WalletError::JournalRollback)
+            ));
+        }
+    }
+    #[test]
+    fn missing_archive_never_creates_quarantine() {
+        let d = descriptor();
+        let root = std::env::temp_dir().join(format!("cec-w03-absent-{}", std::process::id()));
+        assert!(!root.exists());
+        assert!(
+            import_joint(
+                &d.original,
+                &checked(d.encode()),
+                Path::new("/nonexistent-w03-archive"),
+                &root,
+                None
+            )
+            .is_err()
+        );
+        assert!(!root.exists());
+    }
+    #[test]
+    fn existing_destination_refuses_before_identity_install() {
+        let d = descriptor();
+        assert!(
+            pndr_native::reconstruct_joint(
+                Path::new("/tmp"),
+                Path::new("/nonexistent-w03-archive"),
+                &d.selection,
+                joint_context(&d.original)
+            )
+            .is_err()
+        );
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!("cec-w03-guard-{}", std::process::id()));
+        checked(fs::DirBuilder::new().mode(0o700).create(&root));
+        let keyring = root.join("keyring");
+        let objects = root.join("objects");
+        checked(fs::DirBuilder::new().mode(0o700).create(&keyring));
+        checked(fs::DirBuilder::new().mode(0o700).create(&objects));
+        checked(cec_abci::joint_head::OpenedJointHead::initialize_recovery_guard(&keyring));
+        // A crash before identity/head publication still leaves a persistent gate.
+        assert!(matches!(
+            cec_abci::joint_head::OpenedJointHead::open(
+                &keyring,
+                &objects,
+                joint_context(&d.original),
+                d.selection.wallet
+            ),
+            Err(cec_abci::joint_head::Error::Poisoned)
+        ));
+        assert!(
+            cec_abci::joint_head::OpenedJointHead::initialize_recovery_guard(&keyring).is_err()
+        );
+    }
+}
 
 /// Select only the maintained local contexts. A root selects candidate DATA;
 /// the shared signature/configuration verifier supplies the parser authority.
@@ -4805,10 +4704,22 @@ fn archive_chunk_bytes(capacity: cec_core::pndr_publication::Capacity) -> usize 
         | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
             cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
         }
-        _ => 65536,
     }
 }
 
+fn current_archive_codec(
+    capacity: cec_core::pndr_publication::Capacity,
+) -> cec_abci::pndr_transport::ArchiveCodec {
+    match capacity {
+        cec_core::pndr_publication::Capacity::S28LocalV1 => {
+            cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
+        }
+        cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
+            cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+        }
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
 fn archive_reader_tag(
     capacity: cec_core::pndr_publication::Capacity,
     codec: cec_abci::pndr_transport::ArchiveCodec,
@@ -4818,10 +4729,6 @@ fn archive_reader_tag(
     match (capacity, codec) {
         (Capacity::S28LocalV1, ArchiveCodec::S28LocalV1) => Ok(b"PNDRS17A\x06"),
         (Capacity::DposI5LocalV1, ArchiveCodec::DposI5LocalV1) => Ok(b"PNDRS17A\x07"),
-        (Capacity::Legacy | Capacity::S18LabV1, ArchiveCodec::J3) => Ok(b"PNDRS17A\x01"),
-        (Capacity::S18LabV1, ArchiveCodec::J4) => Ok(b"PNDRS17A\x03"),
-        (Capacity::S18LabV1, ArchiveCodec::J5) => Ok(b"PNDRS17A\x04"),
-        (Capacity::S18LabV1, ArchiveCodec::J6) => Ok(b"PNDRS17A\x05"),
         _ => Err(WalletError::Artifact),
     }
 }
@@ -4973,61 +4880,6 @@ mod archive_reader_codec_tests {
         ] {
             assert!(s28_archive_run(&invalid).is_err());
         }
-    }
-
-    #[test]
-    fn archive_reader_requires_explicit_j4_and_approved_capacity() {
-        use cec_abci::pndr_transport::ArchiveCodec;
-        use cec_core::pndr_publication::Capacity;
-        for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
-            assert_eq!(
-                archive_reader_tag(capacity, ArchiveCodec::J3).unwrap(),
-                b"PNDRS17A\x01"
-            );
-        }
-        assert_eq!(
-            archive_reader_tag(Capacity::S18LabV1, ArchiveCodec::J4).unwrap(),
-            b"PNDRS17A\x03"
-        );
-        assert!(archive_reader_tag(Capacity::Legacy, ArchiveCodec::J4).is_err());
-        assert_eq!(
-            archive_reader_tag(Capacity::S18LabV1, ArchiveCodec::J5).unwrap(),
-            b"PNDRS17A\x04"
-        );
-        assert!(archive_reader_tag(Capacity::Legacy, ArchiveCodec::J5).is_err());
-        assert_eq!(
-            archive_reader_tag(Capacity::S18LabV1, ArchiveCodec::J6).unwrap(),
-            b"PNDRS17A\x05"
-        );
-        assert!(archive_reader_tag(Capacity::Legacy, ArchiveCodec::J6).is_err());
-        assert_eq!(
-            archive_reader_tag(Capacity::S28LocalV1, ArchiveCodec::S28LocalV1).unwrap(),
-            b"PNDRS17A\x06"
-        );
-        for old in [
-            ArchiveCodec::J3,
-            ArchiveCodec::J4,
-            ArchiveCodec::J5,
-            ArchiveCodec::J6,
-        ] {
-            assert!(archive_reader_tag(Capacity::S28LocalV1, old).is_err());
-        }
-        for old in [Capacity::Legacy, Capacity::S18LabV1] {
-            assert!(archive_reader_tag(old, ArchiveCodec::S28LocalV1).is_err());
-        }
-        assert_eq!(
-            archive_chunk_bytes(Capacity::S28LocalV1),
-            cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
-        );
-        assert_eq!(
-            ArchiveCodec::S28LocalV1
-                .sealed_stream_limit()
-                .div_ceil(cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES as u64),
-            cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES
-                .div_ceil(cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES as u64)
-        );
-        assert_eq!(ArchiveCodec::J6.sealed_stream_limit(), 1_638_400);
-        assert_eq!(ArchiveCodec::J6.sealed_stream_limit().div_ceil(65536), 25);
     }
 }
 
@@ -5289,8 +5141,6 @@ mod dpos_i5_archive_scope_tests {
         let store = &mut recovered.store;
         let metadata = store.metadata().unwrap().clone();
         let progress = store.pndr_progress().unwrap();
-        let (note_page, note_next) = store.current_note_page(None, 1).unwrap();
-        let (notes, locks) = store.inspection_notes_and_locks().unwrap();
         let nam_notes = store.nam_notes(None, 1).unwrap().len();
         let imported_nullifiers = store.pndr_imported_nullifiers(None, 1).unwrap().len();
         let send_commands = store.pndr_send_commands(1).unwrap().len();
@@ -5386,13 +5236,12 @@ mod dpos_i5_archive_scope_tests {
             "metadata_config_matches":metadata.binding.as_ref().is_some_and(|b|b.config==genesis.ledger().context().config),
             "metadata_genesis_matches":metadata.binding.as_ref().is_some_and(|b|b.genesis==genesis.ledger().genesis_hash()),
             "public_scan_count":metadata.public_scan_count,"operation_count":metadata.operation_count,"receipt_count":metadata.receipt_count,"intent_count":metadata.intent_count,
-            "active_ordinary":metadata.active_ordinary,"active_recovery":metadata.active_recovery,"swap_count":metadata.swap_count,
-            "native_control_count":metadata.native_control_count,"seed_only_guard":metadata.seed_only_guard,
+            "active_ordinary":metadata.active_ordinary,
+            "seed_only_guard":metadata.seed_only_guard,
             "contradiction_guard":metadata.contradiction_guard,"ordinary_completion_open":metadata.completion.ordinary_open,
-            "recovery_completion_open":metadata.completion.recovery_open,"delivered":progress.delivered,
+            "delivered":progress.delivered,
             "reconciled":progress.reconciled,"completed":progress.completed,"cursor_length":progress.cursor.len(),
-            "note_page_count":note_page.len(),"note_page_has_next":note_next.is_some(),"ordinary_note_count":notes.len(),
-            "lock_count":locks.len(),"nam_note_count":nam_notes,"imported_nullifier_count":imported_nullifiers,
+            "nam_note_count":nam_notes,"imported_nullifier_count":imported_nullifiers,
             "send_command_count":send_commands,"dpos_plan_count":plans.len(),
             "dpos_plan_roots_match_genesis":plans.iter().map(|p|p.native_root==genesis.ledger().root()).collect::<Vec<_>>(),
             "positive_result_count":results.iter().filter(|r|r.amount>0).count(),

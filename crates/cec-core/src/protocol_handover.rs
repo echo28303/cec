@@ -128,12 +128,7 @@ impl LocalState {
             .collect::<BTreeSet<_>>();
         needed.extend(self.continuations.iter().map(|(_, tx, _)| *tx));
         needed.extend(self.learned.facts.iter().map(|p| p.tx));
-        for map in [
-            &self.certified_owner,
-            &self.finalized_owner,
-            &self.recovery_owner,
-            &self.certified_recovery_owner,
-        ] {
+        for map in [&self.certified_owner, &self.finalized_owner] {
             needed.extend(
                 map.values()
                     .filter(|tx| !self.checkpoint_tx.contains(*tx))
@@ -186,9 +181,6 @@ impl LocalState {
             (handover::FINALIZED, &self.finalized_owner),
             (handover::CERTIFIED, &self.certified_owner),
             (handover::CHECKPOINT, &self.checkpoint_spends),
-            (handover::LOCAL_RECOVERY, &self.local_recovery_owner),
-            (handover::RECOVERY, &self.recovery_owner),
-            (handover::CERTIFIED_RECOVERY, &self.certified_recovery_owner),
         ] {
             for (scope, owner) in map {
                 if needed.contains(owner) {
@@ -257,10 +249,8 @@ impl LocalState {
             conditional: conditional.into_iter().collect(),
             restrictions: restrictions.into_iter().collect(),
             intents: intents.into_iter().collect(),
-            sealed: self.sealed.iter().copied().collect(),
             reserve_count: self.reserve_count,
             obligated_leaves: self.obligated_leaves,
-            recovery_count: self.recovery_count,
             halted: self.halted || self.learned.halted,
         };
         value.check()?;
@@ -441,12 +431,6 @@ impl LocalState {
                 }
                 _ => return Err(Error::CertifiedConflict),
             }
-        }
-        if p.nullifiers
-            .iter()
-            .any(|n| self.learned.sealed.binary_search(n).is_ok())
-        {
-            return Err(Error::RecoveryGuarded);
         }
         Ok(())
     }

@@ -1,5 +1,11 @@
 # Efficiency 05: exact public-payment Publish references
 
+Historical implementation/evidence note. [NAM-S11](../../cec-support/reports/CEC-NAM/S11/SUMMARY.md)
+removes superseded monetary, recovery, swap and archive paths described here.
+Retained results keep their original source/scope; use [current formats](current-data-formats.md)
+and the [NAM contract](nam-contract.md) for supported execution.
+
+
 This candidate starts from the frozen E03/E04 development snapshot at base
 `23750dd3a8c6ef2c4cbf0a9f567f89f514dd7413`, including its 17 uncommitted public
 source files. `.local/efficiency-05/FROZEN-BASELINE.json` binds that baseline.

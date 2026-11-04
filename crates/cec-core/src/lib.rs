@@ -2,9 +2,9 @@
 
 pub mod block_context;
 pub mod certificate;
-pub mod conditional;
 mod certificate_cache;
 pub mod cj;
+pub mod conditional;
 pub mod handover;
 #[cfg(target_os = "linux")]
 pub mod local_socket;
@@ -20,17 +20,12 @@ pub mod pndr_p7_binding;
 pub mod pndr_p9_binding;
 pub mod pndr_private_intent;
 pub mod pndr_private_routes;
-#[cfg(feature = "pndr-ledger-candidate")]
-pub mod pndr_public_framing;
 pub mod pndr_publication;
 pub use pndr_publication::s28_capacity as pndr_s28_capacity;
 pub mod pndr_s28_grant;
 pub mod pndr_send_protection;
 pub mod pndr_terminal;
 pub mod protocol;
-pub mod recovery;
-pub mod recovery_v2;
-pub mod swap;
 pub mod wire;
 
 pub type Id = [u8; 32];

@@ -23,9 +23,9 @@ fn context(ledger: &cec_ledger::Ledger) -> Context {
     }
 }
 fn metadata(ledger: &cec_ledger::Ledger, seed: [u8; 32]) -> Metadata {
-    metadata_for_context(&context(ledger), seed, ledger.descriptor().fee())
+    metadata_for_context(&context(ledger), seed)
 }
-fn metadata_for_context(c: &Context, seed: [u8; 32], fee: u64) -> Metadata {
+fn metadata_for_context(c: &Context, seed: [u8; 32]) -> Metadata {
     Metadata {
         schema: DOMAIN.into(),
         seed,
@@ -34,11 +34,7 @@ fn metadata_for_context(c: &Context, seed: [u8; 32], fee: u64) -> Metadata {
         binding: Some(BindingData {
             config: c.config,
             genesis: c.genesis,
-            fee,
         }),
-        recovery_v2: false,
-        next_receiver: [0; 11],
-        next_change: [0; 11],
         seed_only_guard: false,
         contradiction_guard: false,
         contradiction: None,
@@ -48,21 +44,10 @@ fn metadata_for_context(c: &Context, seed: [u8; 32], fee: u64) -> Metadata {
         receipt_count: 0,
         event_count: 0,
         intent_count: 0,
-        resolution_cursor: 0,
         public_scan_count: 0,
-        swap_scan_count: 0,
-        swap_credit_objects: 0,
-        swap_credit_heads: 0,
-        swap_count: 0,
-        native_control_count: 0,
-        native_control_objects: 0,
-        native_control_heads: 0,
-        native_control_counts: [0; 4],
         active_ordinary: 0,
-        active_recovery: 0,
         admission: Admission {
             ordinary_active: 4096,
-            recovery_reserve: 1024,
         },
         completion: CompletionBudget::default(),
     }
@@ -1202,7 +1187,6 @@ fn s10_funded_claim_liquid_fee_atomic_writer_and_archive() {
     let change = Opening::new(NATIVE, 27, owner).unwrap();
     let intent = IntentData {
         id: [91; 32],
-        original: None,
         snapshot: CursorData {
             height: 0,
             state_hash: genesis.state_hash(),
@@ -1210,9 +1194,6 @@ fn s10_funded_claim_liquid_fee_atomic_writer_and_archive() {
         anchor: genesis.root(),
         inputs: vec![nf],
         receiver: vec![0; 32],
-        amount: 0,
-        change: 0,
-        change_index: None,
         sequence: 0,
         witnesses: vec![WitnessData {
             position: index as u32,

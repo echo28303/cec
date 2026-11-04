@@ -352,7 +352,7 @@ impl Agreement {
         Ok(hash(&self.canonical()?))
     }
     pub fn private_commitment(&self, salt: &Secret) -> Result<Hash> {
-        // Exact native cec_crypto::swap::private_agreement_commitment framing;
+        // Exact private agreement commitment framing shared by the adapters;
         // no heavy proof dependency needed by external-chain adapters.
         use sha2::{Digest, Sha256};
         let tag = b"SWAP-PRIVATE-AGREEMENT-v1";

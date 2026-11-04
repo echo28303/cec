@@ -44,6 +44,6 @@ fn main() {
         "warning":"Public artificial Ed25519 fixtures. Four public test seeds are byte repetitions 01,02,03,04. Never runtime keys. Transaction ID is synthetic; no native payment validity claim.",
         "public_keys_hex":public.iter().map(hex::encode).collect::<Vec<_>>(),
         "context":{"network_hex":hex::encode(context.network),"config_hex":hex::encode(context.config),"profile_hex":hex::encode(context.profile)},
-        "tx_id_hex":hex::encode(tx),"header_fee_7_hex":hex::encode(context.header(7)),"phases":phases
+        "tx_id_hex":hex::encode(tx),"phases":phases
     })).unwrap());
 }

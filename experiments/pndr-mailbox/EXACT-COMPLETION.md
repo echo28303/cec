@@ -22,13 +22,13 @@ audit. Current stores need no conversion or reset; older readers refuse the new
 record. Exact completed replay returns the same receipt and certificate without
 another authorization, charge or materialization.
 
-The maintained local entry point is `s17-coordinator --local-exact-completion PLAN`.
-Its owner-private plan binds the original run/provider/clock, public pin and signed
-permission, original ticket, sealed ciphertext, completion window and distinct
-receipt/certificate output paths. It opens one existing Node, uses the typed
-Control operation, durably exports the exact signed results, and performs the
-Node's normal socket cleanup. Create and review the exact bounded plan through
-the owning controller; do not reconstruct keys or hand-edit retained tickets.
+The current component API is `Node::control` followed by
+`Control::complete_late_reservation`; it has no remote request opcode or
+standalone plan launcher. A caller must retain the original signed permission,
+ticket, sealed ciphertext and the exact authorized completion window. Completion
+returns the original receipt/certificate on retry. The current S28/I5 policy,
+provider enrollment, writer fencing and independent financial authority still
+apply; this capability does not authorize reopening a retained financial run.
 
 Sender retry may authenticate a retained ticket response historically to recover
 an exact already-materialized receipt from a fresh authenticated catalog. A

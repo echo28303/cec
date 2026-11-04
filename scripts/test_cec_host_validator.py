@@ -31,7 +31,7 @@ class Fixture:
         self.preflights = 0
         self.write("engine-genesis.json", b"{}")
         self.write("pndr-local-authorization.json", b"{}")
-        for name in ("crypto-profile.json", "crypto-lock.json", "verification-key.bin", "Cargo.lock"):
+        for name in ("nam-parameters.bin", "nam-verifier.bin", "Cargo.lock"):
             self.write("profile/" + name, name.encode())
         for name in ("node", "engine_guard", "helper"):
             path = self.write("bin/" + name, name.encode())
@@ -109,8 +109,7 @@ class Fixture:
                         "--config" if kind == "node" else "start"]
 
         self.lab = types.SimpleNamespace(Run=Run, read_json=lambda path: json.loads(path.read_bytes()),
-                                         digest=self.digest, PROFILE_FILES=("crypto-profile.json", "crypto-lock.json",
-                                                                          "verification-key.bin", "Cargo.lock"))
+                                         digest=self.digest, PROFILE_FILES=("nam-parameters.bin", "nam-verifier.bin", "Cargo.lock"))
 
     @staticmethod
     def digest(path):

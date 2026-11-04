@@ -1,5 +1,11 @@
 # Efficiency 04: validator receipt relay ACK v1
 
+Historical implementation/evidence note. [NAM-S11](../../cec-support/reports/CEC-NAM/S11/SUMMARY.md)
+removes superseded monetary, recovery, swap and archive paths described here.
+Retained results keep their original source/scope; use [current formats](current-data-formats.md)
+and the [NAM contract](nam-contract.md) for supported execution.
+
+
 This source-bound wire amendment extends document 05 section 9 only for a
 validator's response to receipt relay. The unchanged receipt is still verified
 and durably retained before success is constructed. The ACK is transport

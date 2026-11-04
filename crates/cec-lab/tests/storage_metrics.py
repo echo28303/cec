@@ -178,7 +178,7 @@ class StorageMetrics(unittest.TestCase):
             value = storage()
             replacements = {'mode': 'bft-control', 'transport_peer_id': context(1)['transport_peer_id']}
             value['context'][field] = replacements.get(field, 'f' * len(value['context'][field]))
-            self.reject('STORAGE_CONTEXT_MISMATCH', M.project_storage, value, context())
+            self.reject('MODE' if field == 'mode' else 'STORAGE_CONTEXT_MISMATCH', M.project_storage, value, context())
 
     def test_context_identifiers_have_fixed_public_shapes(self):
         for field in M.CONTEXT_FIELDS:
@@ -390,7 +390,7 @@ class StorageMetrics(unittest.TestCase):
                 values[1]['expected_context'][field] = values[0]['expected_context'][field]
             self.reject('DUPLICATE_MEMBER_IDENTITY', M.aggregate_four, values, clock())
 
-    def test_mixed_run_context_is_refused_and_control_mode_is_supported(self):
+    def test_mixed_run_context_and_removed_control_mode_refuse(self):
         values = members(); values[1]['expected_context']['config_hash_hex'] = 'f' * 64
         self.reject('MEMBER_RUN_CONTEXT_MISMATCH', M.aggregate_four, values, clock())
         values = members()
@@ -398,7 +398,7 @@ class StorageMetrics(unittest.TestCase):
             member['expected_context']['mode'] = 'bft-control'
             for side in ('before', 'after'):
                 member[side]['storage']['context']['mode'] = 'bft-control'
-        self.assertTrue(M.aggregate_four(values, clock())['all_counter_totals_available'])
+        self.reject('MODE', M.aggregate_four, values, clock())
 
     def test_independent_store_origins_are_never_compared_between_validators(self):
         values = members()

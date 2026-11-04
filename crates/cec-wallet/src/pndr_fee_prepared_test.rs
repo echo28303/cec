@@ -25,7 +25,11 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
             )
             .unwrap(),
         );
-        finish_retired_archive(&root, &genesis, reopened, &mut core);
+        // Keep every prior archive/import attempt intact while reusing the
+        // exact authenticated component ledger and private intent history.
+        let evidence = crate::tests::scratch();
+        eprintln!("S10_PREPARED_ARCHIVE_CONTINUATION {}", evidence.display());
+        finish_retired_archive(&evidence, &genesis, reopened, &mut core);
         return;
     }
     let root = crate::tests::scratch();
@@ -194,7 +198,6 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
     let membership = core.pages.nam_witness(split_position).unwrap();
     let intent = IntentData {
         id: command,
-        original: None,
         snapshot: CursorData {
             height: core.ledger.height(),
             state_hash: core.ledger.state_hash(),
@@ -202,9 +205,6 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
         anchor: core.ledger.root(),
         inputs: vec![nf],
         receiver: request.intent_commitment().unwrap().to_vec(),
-        amount: 1,
-        change: 0,
-        change_index: None,
         sequence: 0,
         witnesses: vec![WitnessData {
             position: membership.position,

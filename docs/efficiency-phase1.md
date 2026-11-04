@@ -1,5 +1,11 @@
 # CEC Efficiency Phase 1
 
+Historical implementation/evidence note. [NAM-S11](../../cec-support/reports/CEC-NAM/S11/SUMMARY.md)
+removes superseded monetary, recovery, swap and archive paths described here.
+Retained results keep their original source/scope; use [current formats](current-data-formats.md)
+and the [NAM contract](nam-contract.md) for supported execution.
+
+
 Package: CEC-Efficiency-Phase1-v1.0.0, frozen base
 `197d8e691264fcc03143591c452f653e427427ad`. Implementation is isolated on
 `codex/efficiency-phase1-20261024`; this is not S28 qualification or activation.

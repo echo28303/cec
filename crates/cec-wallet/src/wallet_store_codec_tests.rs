@@ -28,9 +28,6 @@ fn next_case(state: &mut u64) -> u64 {
 fn synthetic_metadata(state: &mut u64) -> Metadata {
     let used = next_case(state) % 4096;
     let remaining = next_case(state) % 4096;
-    let future_drawn = next_case(state) % 4096;
-    let future_released = next_case(state) % 4096;
-    let future_remaining = next_case(state) % 4096;
     let mut completion = CompletionBudget::default();
     completion.object_remaining = remaining;
     completion.head_remaining = remaining;
@@ -38,14 +35,6 @@ fn synthetic_metadata(state: &mut u64) -> Metadata {
     completion.head_consumed_highwater = used;
     completion.object_assigned_highwater = used + remaining;
     completion.head_assigned_highwater = used + remaining;
-    completion.future_object_remaining = future_remaining;
-    completion.future_head_remaining = future_remaining;
-    completion.future_object_drawn_highwater = future_drawn;
-    completion.future_head_drawn_highwater = future_drawn;
-    completion.future_object_released_highwater = future_released;
-    completion.future_head_released_highwater = future_released;
-    completion.future_object_assigned_highwater = future_drawn + future_released + future_remaining;
-    completion.future_head_assigned_highwater = future_drawn + future_released + future_remaining;
     Metadata {
         schema: DOMAIN.into(),
         seed: [0; 32],
@@ -54,11 +43,7 @@ fn synthetic_metadata(state: &mut u64) -> Metadata {
         binding: Some(BindingData {
             config: [3; 32],
             genesis: [4; 32],
-            fee: 7,
         }),
-        recovery_v2: true,
-        next_receiver: [0; 11],
-        next_change: [0; 11],
         seed_only_guard: true,
         contradiction_guard: false,
         contradiction: None,
@@ -74,22 +59,9 @@ fn synthetic_metadata(state: &mut u64) -> Metadata {
         receipt_count: 0,
         event_count: 0,
         intent_count: 0,
-        resolution_cursor: 0,
         public_scan_count: 0,
-        swap_scan_count: 0,
-        swap_credit_objects: 0,
-        swap_credit_heads: 0,
-        swap_count: 0,
-        native_control_count: 0,
-        native_control_objects: 0,
-        native_control_heads: 0,
-        native_control_counts: [0; 4],
         active_ordinary: 0,
-        active_recovery: 0,
-        admission: Admission {
-            ordinary_active: 4,
-            recovery_reserve: 2,
-        },
+        admission: Admission { ordinary_active: 4 },
         completion,
     }
 }
@@ -113,14 +85,14 @@ fn fault(value: &mut Value, class: usize) {
             value["data"]["completion"]
                 .as_object_mut()
                 .unwrap()
-                .remove("future_object_assigned_highwater");
+                .remove("object_assigned_highwater");
         }
-        6 => value["data"]["completion"]["future_object_remaining"] = json!(u64::MAX),
-        7 => value["data"]["completion"]["future_head_drawn_highwater"] = json!(u64::MAX),
+        6 => value["data"]["completion"]["object_remaining"] = json!(u64::MAX),
+        7 => value["data"]["completion"]["head_consumed_highwater"] = json!(u64::MAX),
         8 => value["data"]["completion"]["object_consumed_highwater"] = json!(u64::MAX),
         9 => value["data"]["completion"]["ordinary_open"] = json!(1),
         10 => value["data"]["admission"]["ordinary_active"] = json!(0),
-        11 => value["data"]["admission"]["recovery_reserve"] = json!(1025),
+        11 => value["data"]["admission"]["ordinary_active"] = json!(4097),
         12 => value["data"]["contradiction_guard"] = json!(true),
         13 => value["data"]["private_floor"]["height"] = json!(8),
         14 => value["data"]["private_floor"]["state_hash"] = json!([6u8; 32].to_vec()),
@@ -194,8 +166,8 @@ fn strict_framing_duplicates_missing_current_fields_and_arithmetic_boundaries() 
         1,
     );
     let duplicate_debt = text.replacen(
-        "\"future_object_assigned_highwater\":",
-        "\"future_object_assigned_highwater\":0,\"future_object_assigned_highwater\":",
+        "\"object_assigned_highwater\":",
+        "\"object_assigned_highwater\":0,\"object_assigned_highwater\":",
         1,
     );
     for malformed in [&duplicate_schema, &duplicate_active, &duplicate_debt] {
@@ -213,22 +185,12 @@ fn strict_framing_duplicates_missing_current_fields_and_arithmetic_boundaries() 
     missing["data"]["completion"]
         .as_object_mut()
         .unwrap()
-        .remove("future_object_assigned_highwater");
+        .remove("object_assigned_highwater");
     assert!(maintenance_space_requirement(&serde_json::to_vec(&missing).unwrap()).is_err());
     let mut overflow = synthetic_metadata(&mut 1);
     overflow.completion.object_remaining = u64::MAX;
     overflow.completion.object_assigned_highwater = u64::MAX;
     overflow.completion.object_consumed_highwater = 0;
-    assert!(overflow.validate().is_ok());
-    assert!(matches!(
-        maintenance_space_requirement(&encode(&overflow).unwrap()),
-        Err(WalletError::Arithmetic)
-    ));
-    let mut overflow = synthetic_metadata(&mut 2);
-    overflow.completion.future_object_remaining = u64::MAX;
-    overflow.completion.future_object_assigned_highwater = u64::MAX;
-    overflow.completion.future_object_drawn_highwater = 0;
-    overflow.completion.future_object_released_highwater = 0;
     assert!(overflow.validate().is_ok());
     assert!(matches!(
         maintenance_space_requirement(&encode(&overflow).unwrap()),
@@ -269,7 +231,7 @@ fn cursor_floor_event_and_state_codecs_refuse_malformed_data_without_authority()
         CurrentState::Conflicted,
         CurrentState::Guarded,
         CurrentState::Checkpointed,
-        CurrentState::Recovered,
+        CurrentState::ConditionalRetired,
     ] {
         let raw = encode(&StateData {
             state,
@@ -282,10 +244,7 @@ fn cursor_floor_event_and_state_codecs_refuse_malformed_data_without_authority()
     assert!(decode::<StateData>(&serde_json::to_vec(&unknown).unwrap()).is_err());
     let event = EventRecord {
         sequence: 1,
-        data: EventData::Counter {
-            internal: false,
-            used: [0; 11],
-        },
+        data: EventData::Intent { intent: [4; 32] },
     };
     let mut unknown: Value = serde_json::from_slice(&encode(&event).unwrap()).unwrap();
     unknown["data"]["data"]["kind"] = json!("AuthorityGranted");
@@ -296,48 +255,65 @@ fn cursor_floor_event_and_state_codecs_refuse_malformed_data_without_authority()
 }
 
 #[test]
-fn recovery_budget_record_codec_checks_finite_count_and_multiplication_bounds() {
-    let baseline = RecoveryBudget {
-        root: [22; 32],
-        unit_objects: 17,
-        unit_heads: 23,
-        assigned: 3,
-        drawn: 1,
-        closed: false,
-    };
-    let raw = encode(&baseline).unwrap();
-    let decoded: RecoveryBudget = decode(&raw).unwrap();
-    assert!(decoded.remaining().is_ok());
-    let mut missing: Value = serde_json::from_slice(&raw).unwrap();
-    missing["data"]
-        .as_object_mut()
+fn predecessor_private_domain_and_removed_obligation_fields_refuse() {
+    let metadata = synthetic_metadata(&mut 11);
+    let raw = encode(&metadata).unwrap();
+    let predecessor = std::str::from_utf8(&raw)
         .unwrap()
-        .remove("unit_objects");
-    assert!(decode::<RecoveryBudget>(&serde_json::to_vec(&missing).unwrap()).is_err());
-    let mut unknown: Value = serde_json::from_slice(&raw).unwrap();
-    unknown["data"]["timer_refilled"] = json!(true);
-    assert!(decode::<RecoveryBudget>(&serde_json::to_vec(&unknown).unwrap()).is_err());
-    let duplicate = std::str::from_utf8(&raw).unwrap().replacen(
-        "\"assigned\":3",
-        "\"assigned\":3,\"assigned\":3",
-        1,
-    );
-    assert!(decode::<RecoveryBudget>(duplicate.as_bytes()).is_err());
-    for class in 0..5 {
-        let mut malformed = baseline.clone();
-        match class {
-            0 => malformed.assigned = 0,
-            1 => malformed.assigned = 257,
-            2 => malformed.drawn = 4,
-            3 => malformed.unit_objects = 0,
-            4 => malformed.unit_heads = 0,
-            _ => unreachable!(),
-        }
-        let decoded: RecoveryBudget = decode(&encode(&malformed).unwrap()).unwrap();
-        assert!(decoded.remaining().is_err());
+        .replace(DOMAIN, "cec-private-wallet-nam-v3");
+    assert!(!metadata_accepted(predecessor.as_bytes()));
+    for field in ["recovery_v2", "swap_count", "native_control_count"] {
+        let mut value = envelope_value(&metadata);
+        value["data"][field] = json!(0);
+        assert!(!metadata_accepted(&serde_json::to_vec(&value).unwrap()));
     }
-    let mut overflow = baseline;
-    overflow.unit_objects = u64::MAX;
-    let decoded: RecoveryBudget = decode(&encode(&overflow).unwrap()).unwrap();
-    assert!(matches!(decoded.remaining(), Err(WalletError::Arithmetic)));
+}
+
+#[test]
+fn removed_child_and_fixed_fee_fields_are_not_readers() {
+    let lock = LockData { original: [3; 32] };
+    let mut row: Value = serde_json::from_slice(&encode(&lock).unwrap()).unwrap();
+    row["data"]["current_child"] = Value::Null;
+    assert!(decode::<LockData>(&serde_json::to_vec(&row).unwrap()).is_err());
+    let binding = BindingData {
+        config: [1; 32],
+        genesis: [2; 32],
+    };
+    let mut row: Value = serde_json::from_slice(&encode(&binding).unwrap()).unwrap();
+    row["data"]["fee"] = json!(0);
+    assert!(decode::<BindingData>(&serde_json::to_vec(&row).unwrap()).is_err());
+    // Codec DATA only; admission separately checks actual note/history authority.
+    let intent = IntentData {
+        id: [3; 32],
+        snapshot: CursorData {
+            height: 0,
+            state_hash: [4; 32],
+        },
+        anchor: [5; 32],
+        inputs: vec![],
+        receiver: vec![6; 32],
+        sequence: 1,
+        witnesses: vec![],
+        selection_hash: [7; 32],
+    };
+    assert!(decode::<IntentData>(&encode(&intent).unwrap()).is_ok());
+    for (field, value) in [
+        ("amount", json!(1)),
+        ("change", json!(0)),
+        ("change_index", Value::Null),
+        ("original", Value::Null),
+    ] {
+        let mut row: Value = serde_json::from_slice(&encode(&intent).unwrap()).unwrap();
+        row["data"][field] = value;
+        assert!(decode::<IntentData>(&serde_json::to_vec(&row).unwrap()).is_err());
+    }
+    let state = json!({"schema": DOMAIN, "data":{"state":"Recovered","latest_event":1}});
+    assert!(decode::<StateData>(&serde_json::to_vec(&state).unwrap()).is_err());
+    let event = EventRecord {
+        sequence: 1,
+        data: EventData::Operation { tx: [4; 32] },
+    };
+    let mut row: Value = serde_json::from_slice(&encode(&event).unwrap()).unwrap();
+    row["data"]["data"]["data"]["original"] = Value::Null;
+    assert!(decode::<EventRecord>(&serde_json::to_vec(&row).unwrap()).is_err());
 }

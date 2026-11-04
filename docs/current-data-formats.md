@@ -78,7 +78,8 @@ version is distinct from the paged ledger descriptor version below.
 
 ## Protected public replay sources
 
-The current protected Joint replay record is version 5. Its `public_history`
+The current protected Joint replay record is version 6. The obsolete pre-NAM
+recovery digest is absent; earlier record layouts refuse without conversion. Its `public_history`
 hash selects `CEC-PUBLIC-REPLAY-SOURCES-v1`, a bounded binary manifest binding
 the original network/config/profile/genesis, engine-genesis hash, selected height
 and exact evidence-root descriptor. Its ordered source set contains block and
@@ -89,7 +90,7 @@ is constructed. Immutable prefix objects are reused by hash.
 `CEC-WALLET-JOINT-EXPORT-v3` carries four metadata objects, explicit typed public
 source frames, and the existing encrypted private ancestry. Every source frame
 must match its manifest type/height/length/hash and order. Missing, extra,
-truncated, substituted or unsupported input refuses. Record v4 and export v2
+truncated, substituted or unsupported input refuses. Earlier record versions and export v2
 have no conversion or fallback. The original software-kit container is unchanged:
 it authenticates enrollment/factors/bootstrap trust, while its services supply
 the current complete archive. Retained old kits and archives are not upgraded.
@@ -130,16 +131,15 @@ at ordered index `i` is appended at `first_position + i`; proof padding creates
 no ledger note. Common verification checks candidate identity, genuine proof,
 context and current eligibility independently of row decoding.
 
-Only strict canonical `cec-paged-ledger-nam-v3` is accepted. It binds complete
-authenticated NAM genesis, common context, state/history, exact issued value and
-conserved fee total/digest, tree/index and recovery fields. Its fourteen index
-roots include exact commitment membership and fee holdings. `block_context` is
-present independently of swaps; selected swap state additionally requires
-`swap_root`, `swap_digest` and `swap_release_count` together. Partial or stray
-fields refuse. Network configuration and descriptor bindings must agree. The
-PageStore outer encoding, namespace/object identity, hashes, budgets and limits
-are unchanged. The current genesis artifact is `NAMI2` and guarded writer state
-is `CEC-STORE-NAM-4`. The paged descriptor also requires exact protected-rights
+Only strict canonical `cec-paged-ledger-nam-v4` is accepted. It binds complete
+authenticated NAM genesis, context, state/history, exact issued value and
+conserved fee total/digest. Its eight index roots retain commitments, exact
+membership, spends, applied operations, roots, rooted payments, fee holdings
+and ordinary outcomes. `block_context` is explicit. Superseded recovery-seal,
+control and swap indexes/readers are removed; stray fields refuse. Network
+configuration and descriptor bindings must agree. PageStore object identity,
+hashes, budgets and limits remain enforced. Current genesis is `NAMI2`; guarded NAM writer state is `CEC-STORE-NAM-5`.
+The paged descriptor also requires exact protected-rights
 bytes and their digest; common initialization/reopen authenticate them against
 the selected genesis. Mandatory `registry`/`registry_digest` bind complete
 current `NAM-LIVE1` supply/issuer/admission state, not a regenerated genesis
@@ -156,8 +156,7 @@ destination or resume sidecar. Bounded owner-only verifier scratch is isolated
 validation state, not a selected wallet.
 
 Earlier heights in the current format remain recoverable. Full reconstruction
-preserves context/genesis/apphash/root/evidence, private scan/source/floor and
-swap bindings. Only the existing root-generation comparison exception is
+preserves context/genesis/apphash/root/evidence, private scan/source/floor bindings. Only the existing root-generation comparison exception is
 permitted; all other fields remain exact. Successful repair reopens the original
 selected descriptor/head. Historical prospective finish still requires exact
 prepared head, metadata, publication binding and archive equality.
@@ -247,8 +246,8 @@ fallback. The separate `cec-network-dpos-s05-p2-core-v1` descriptor binds the
 core-only commission rules identity and cannot obtain an I5 permit. See the
 [fixed commission contract](dpos-commission.md).
 
-Current DPoS uses the explicit paged schema `cec-paged-ledger-dpos-p2-v1` and guarded
-store schema `CEC-STORE-DPOS-P2-1`. Journal stage tag 15 retains the complete
+Current DPoS uses the explicit paged schema `cec-paged-ledger-dpos-p2-v2` and guarded
+store schema `CEC-STORE-DPOS-P2-2`. Journal stage tag 15 retains the complete
 authenticated native input and the original canonical validator update vector; proposal previews
 cannot produce an activatable record. Ordinary NAM stage formats remain unchanged.
 Claim statements bind the outer native root as well as the full NAM context.
@@ -271,3 +270,21 @@ effective snapshot and local allocation/conversion records. The v3 codec replays
 all accounts and reconstructs H+2 authority; old scalar stores/profiles refuse.
 See [the maintained reward contract](dpos-commission.md) for current bounds and
 core-only admission. Historical reports and retained native stores remain intact.
+
+## S11 current-only removal
+
+The pre-NAM Ironwood payment builder/verifier, profile/KAT artifacts, old
+recovery-seal/Resolve protocol and native swap runtime are removed with their
+last callers. Ordinary API requests for those retired operations are unsupported.
+Current original-kit key derivation, contacts, ND1 delivery, NAM uncertainty,
+conditional exclusion, protected replay, signing history and provider FENCE
+remain distinct enforced mechanisms. Standalone external-chain adapters retain
+their own contracts and do not provide native NAM swap settlement.
+
+Current private wallet state uses `cec-private-wallet-nam-v4`; H01 carries
+`CEC-HANDOVER-SAFETY-v3`, and fixed-four DPoS writers use
+`CEC-STORE-DPOS-P4-2`. Older initialization version3 refuses before restoration;
+current initialization is version4. Removing obsolete fields/indexes changes
+state/source identities. Dependency pruning also changes the lock-bound NAM
+and claim artifact identities. Retained S09/S10 binaries, histories, kits and
+proofs remain at their original identities and are not current-format fixtures.

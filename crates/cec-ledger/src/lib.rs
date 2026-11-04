@@ -4,15 +4,13 @@ pub mod descriptor;
 pub mod fee_market;
 /// Canonical registry bound for callers reserving durable checkpoint capacity.
 pub const MAX_REGISTRY_STATE_BYTES: usize = cec_nam::registry::MAX_STATE_BYTES;
+mod checked_entry;
 pub mod genesis_import_observation;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;
 pub mod page_store;
 pub mod paged_state;
-mod recovery_v2;
-mod swap;
 pub use cec_core::block_context::{BlockContext, ConsensusTime};
-pub use swap::{SwapRecord, SwapStatus};
 pub mod staking;
 pub mod state_view;
 use cec_core::{
@@ -21,11 +19,9 @@ use cec_core::{
     wire::{Context, Reader, hash, put_bytes},
 };
 use cec_crypto::{
-    CheckedPayment as VerifiedPayment, CommitmentTree, NativeCrypto, PaymentContext, PaymentOutput,
-    RootMembership, TREE_CAPACITY, VerifiedGenesis,
+    CheckedPayment as VerifiedPayment, CommitmentTree, NativeCrypto, RootMembership, TREE_CAPACITY,
 };
-pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
-pub use descriptor::{RECOVERY_CONTRACT, RECOVERY_V2_CONTRACT};
+pub use descriptor::{Limits, NetworkDescriptor, RosterMember};
 /// Actual authenticated operation conflict identity; never a monetary nullifier.
 pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::AuthorityClaim> {
     use cec_core::protocol::AuthorityClaim;
@@ -60,9 +56,8 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
     })
 }
 
+pub use checked_entry::ValidatedEntry;
 use im::{OrdMap, OrdSet, Vector};
-pub use recovery_v2::{SealRecord, ValidatedEntry};
-use sha2::{Digest, Sha256};
 use state_view::StateView;
 use std::{collections::BTreeSet, ops::Index, sync::Arc};
 
@@ -411,16 +406,6 @@ pub struct GenesisArtifacts {
     pub bundles: Vec<u8>,
 }
 
-/// Removed predecessor generator. Existing lab consumers must select current
-/// authenticated NAM genesis; this function never constructs old money.
-pub fn generate_genesis(
-    _crypto: &NativeCrypto,
-    _descriptor: &NetworkDescriptor,
-    _outputs: &[PaymentOutput],
-) -> Result<GenesisArtifacts> {
-    Err(LedgerError::Genesis)
-}
-
 fn amount128(v: &serde_json::Value) -> Result<u128> {
     let s = descriptor::text(v)?;
     if s.is_empty()
@@ -528,32 +513,8 @@ pub struct CheckpointDelta {
     applied: Vec<(Id, (u64, u32))>,
     root_history_index: usize,
     root: Id,
-    sealed_nullifiers: Vec<(Id, Id)>,
-    recovery_seals: Vec<SealRecord>,
-    recovery_controls: Vec<(Id, (u64, u32))>,
-    ordinary_outcome_count: u64,
-    swap_records: Vec<SwapRecord>,
-    reserved_swap_leaves: u64,
 }
 impl CheckpointDelta {
-    pub fn swap_records(&self) -> &[SwapRecord] {
-        &self.swap_records
-    }
-    pub fn reserved_swap_leaves(&self) -> u64 {
-        self.reserved_swap_leaves
-    }
-    pub fn sealed_nullifiers(&self) -> &[(Id, Id)] {
-        &self.sealed_nullifiers
-    }
-    pub fn recovery_seals(&self) -> &[SealRecord] {
-        &self.recovery_seals
-    }
-    pub fn recovery_controls(&self) -> &[(Id, (u64, u32))] {
-        &self.recovery_controls
-    }
-    pub fn ordinary_outcome_count(&self) -> u64 {
-        self.ordinary_outcome_count
-    }
     pub fn first_commitment_position(&self) -> u64 {
         self.first_commitment_position
     }
@@ -597,8 +558,6 @@ struct State {
     fee_holdings: OrdMap<Id, FeeHolding>,
     commitment_membership: OrdSet<Id>,
     payments: Vector<CommittedPayment>,
-    recovery: recovery_v2::RecoveryState,
-    swaps: OrdMap<Id, SwapRecord>,
     block_context: BlockContext,
 }
 #[derive(Clone)]
@@ -606,7 +565,6 @@ pub struct Ledger {
     descriptor: Arc<NetworkDescriptor>,
     context: Context,
     genesis_hash: Id,
-    genesis: Arc<Vec<VerifiedGenesis>>,
     genesis_artifacts: Arc<GenesisArtifacts>,
     state: State,
 }
@@ -916,24 +874,6 @@ impl PreparedCheckpoint {
 }
 
 impl Ledger {
-    /// Explicit refusal of predecessor initialization. No conversion or reset.
-    pub fn initialize(
-        _crypto: &NativeCrypto,
-        _descriptor: &[u8],
-        _metadata: &[u8],
-        _bundles: &[u8],
-    ) -> Result<Self> {
-        Err(LedgerError::Genesis)
-    }
-    #[cfg(feature = "pndr-ledger-candidate")]
-    pub fn initialize_pndr_evaluation(
-        _crypto: &NativeCrypto,
-        _descriptor: &[u8],
-        _metadata: &[u8],
-        _bundles: &[u8],
-    ) -> Result<Self> {
-        Err(LedgerError::Genesis)
-    }
     pub fn initialize_nam(
         _crypto: &NativeCrypto,
         artifacts: Arc<cec_nam::proof::Artifacts>,
@@ -982,8 +922,6 @@ impl Ledger {
             fee_digest: empty_fee_digest(),
             fee_holdings: OrdMap::new(),
             payments: Vector::new(),
-            recovery: recovery_v2::RecoveryState::default(),
-            swaps: OrdMap::new(),
             block_context: BlockContext::legacy(0),
         };
         let summary = state_view::StateSummary {
@@ -1000,10 +938,6 @@ impl Ledger {
             spent_count: 0,
             applied_count: 0,
             root_count: 1,
-            ordinary_outcomes: 0,
-            sealed_count: 0,
-            seal_count: 0,
-            control_count: 0,
             genesis_leaves: state.tree.len(),
         };
         state.hash = state_view::canonical_state_hash(
@@ -1014,8 +948,6 @@ impl Ledger {
             summary.tree_size,
             0,
             summary.history,
-            false,
-            recovery_v2::state_digest(&state.recovery),
             0,
             state.fee_digest,
         )?;
@@ -1029,7 +961,6 @@ impl Ledger {
             descriptor: Arc::new(descriptor),
             context,
             genesis_hash,
-            genesis: Arc::new(vec![]),
             genesis_artifacts: Arc::new(GenesisArtifacts {
                 metadata: vec![],
                 bundles: genesis_bytes.to_vec(),
@@ -1043,19 +974,8 @@ impl Ledger {
     pub fn context(&self) -> Context {
         self.context
     }
-    pub fn payment_context(&self) -> PaymentContext {
-        PaymentContext {
-            network_id: self.context.network,
-            config_hash: self.context.config,
-            profile_id: self.context.profile,
-            fee: self.descriptor.fee(),
-        }
-    }
     pub fn genesis_hash(&self) -> Id {
         self.genesis_hash
-    }
-    pub fn genesis_entries(&self) -> &[VerifiedGenesis] {
-        &self.genesis
     }
     pub fn genesis_artifacts(&self) -> &GenesisArtifacts {
         &self.genesis_artifacts
@@ -1138,21 +1058,19 @@ impl Ledger {
         state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).entry_payment(raw)
     }
     pub fn entry_id(&self, raw: &[u8]) -> Result<Id> {
-        if let Some(id) = self.control_entry_id(raw)? {
-            return Ok(id);
-        }
         let payment = self.entry_payment(raw)?;
-        #[cfg(feature = "pndr-ledger-candidate")]
-        if self.descriptor.is_pndr_public_candidate() {
-            return Ok(cec_crypto::pndr_public::transaction_id(payment));
-        }
         self.descriptor.payment_id(payment)
     }
     /// Verify exact public bytes against this committed snapshot, without effects.
     pub fn verify_payment(&self, crypto: &NativeCrypto, bytes: &[u8]) -> Result<VerifiedPayment> {
-        self.descriptor.check_payment_kind(
-            &cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?,
-        )?;
+        let candidate = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
+        self.descriptor.check_payment_kind(&candidate)?;
+        if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::FeeContribution { .. }
+        ) {
+            return Err(LedgerError::UnsupportedKind);
+        }
         if let Some(p) = self
             .state
             .payments
@@ -1174,9 +1092,14 @@ impl Ledger {
         crypto: &NativeCrypto,
         bytes: &[u8],
     ) -> Result<VerifiedPayment> {
-        self.descriptor.check_payment_kind(
-            &cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?,
-        )?;
+        let candidate = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
+        self.descriptor.check_payment_kind(&candidate)?;
+        if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::FeeContribution { .. }
+        ) {
+            return Err(LedgerError::UnsupportedKind);
+        }
         if let Some(p) = self
             .state
             .payments
@@ -1360,9 +1283,6 @@ impl Ledger {
         height: u64,
         entries: &[Vec<u8>],
     ) -> Result<PreparedCheckpoint> {
-        if self.descriptor.swaps_enabled() {
-            return Err(cec_core::Error::InvalidState.into());
-        }
         self.prepare_with_context(crypto, BlockContext::legacy(height), entries)
     }
     pub fn prepare_with_context(
@@ -1408,7 +1328,7 @@ impl Ledger {
         evaluation: state_view::Evaluation,
     ) -> Result<PreparedCheckpoint> {
         let height = evaluation.height;
-        let mut view = state_view::MemoryView { ledger: self };
+        let view = state_view::MemoryView { ledger: self };
         let effects = evaluation.effects;
         let mut next = self.state.clone();
         next.height = height;
@@ -1420,9 +1340,6 @@ impl Ledger {
             .map(|r| r.native().genesis_issued + r.native().future_issued)
             .unwrap_or(next.issued);
         next.block_context = evaluation.block_context;
-        for (id, r) in &effects.swaps {
-            next.swaps.insert(*id, r.clone());
-        }
         if let Some(registry) = &effects.registry {
             next.registry = registry.clone();
         }
@@ -1441,34 +1358,6 @@ impl Ledger {
         for (id, pos) in &effects.applied {
             next.applied.insert(*id, *pos);
         }
-        for (nf, id) in &effects.sealed {
-            next.recovery.sealed.insert(*nf, *id);
-        }
-        for (id, pos) in &effects.controls {
-            next.recovery.controls.insert(*id, *pos);
-        }
-        for (id, data) in &effects.seals {
-            let verified = effects
-                .seal_verified
-                .get(id)
-                .cloned()
-                .or_else(|| self.recovery_seal(id).map(|s| s.verified.clone()))
-                .ok_or(cec_core::Error::InvalidState)?;
-            next.recovery.seals.insert(
-                *id,
-                SealRecord {
-                    seal_id: data.seal_id,
-                    payment: data.payment.clone(),
-                    recovery_id: data.recovery_id,
-                    scope: data.scope.clone(),
-                    first_height: data.first_height,
-                    resolve_applied: data.resolve_applied,
-                    disposition: data.disposition,
-                    selected: data.selected.clone(),
-                    verified,
-                },
-            );
-        }
         for (i, p) in effects.payments.iter().enumerate() {
             next.payments.push_back(CommittedPayment {
                 height,
@@ -1477,14 +1366,8 @@ impl Ledger {
                 payment: p.clone(),
             });
         }
-        next.recovery.ordinary_outcomes = effects.ordinary_outcomes;
         next.history = evaluation.history;
         let root = next.tree.root().to_bytes();
-        let recovery = if self.descriptor.recovery_v2_enabled() {
-            state_view::recovery_digest(&mut state_view::MemoryView { ledger: self }, &effects)?
-        } else {
-            recovery_v2::state_digest(&next.recovery)
-        };
         next.hash = state_view::canonical_state_hash(
             self.context,
             state_view::StateSummary {
@@ -1497,20 +1380,9 @@ impl Ledger {
             next.tree.len(),
             next.spends.len() as u64,
             next.history,
-            self.descriptor.recovery_v2_enabled(),
-            recovery,
             next.fees,
             next.fee_digest,
         )?;
-        if self.descriptor.swaps_enabled() {
-            let digest = swap::swap_digest(&mut view, &effects)?;
-            let time = next
-                .block_context
-                .time
-                .ok_or(cec_core::Error::InvalidState)?
-                .encode()?;
-            next.hash = hash("SWAP-TIMED-STATE-v1", &[&next.hash, &digest, &time])?;
-        }
         // Preview may contain hypothetical claim effects but never native finality.
         if evaluation.native_authenticated || next.staking.is_none() {
             next.hash = staking_hash(
@@ -1521,28 +1393,12 @@ impl Ledger {
             )?;
         }
         let delta = CheckpointDelta {
-            swap_records: effects.swaps.values().cloned().collect(),
-            reserved_swap_leaves: next.swaps.values().map(SwapRecord::reserved_leaves).sum(),
             first_commitment_position: self.tree_size(),
             commitments: effects.commitments,
             spends: effects.spends.into_iter().collect(),
             applied: effects.applied.into_iter().collect(),
             root_history_index: self.accepted_roots().len(),
             root,
-            sealed_nullifiers: effects.sealed.into_iter().collect(),
-            recovery_seals: effects
-                .seals
-                .keys()
-                .map(|id| {
-                    next.recovery
-                        .seals
-                        .get(id)
-                        .expect("common folded seal")
-                        .clone()
-                })
-                .collect(),
-            recovery_controls: effects.controls.into_iter().collect(),
-            ordinary_outcome_count: effects.ordinary_outcomes,
         };
         next.roots.push(root);
         Ok(PreparedCheckpoint {

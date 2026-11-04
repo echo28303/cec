@@ -21,9 +21,8 @@ pub use writer::{
     ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, FinancialCandidateStatus,
     FinancialHandoverStatus, PAYMENT_BACKLOG_LIMIT, PAYMENT_BACKLOG_SCHEMA, PAYMENT_BACKLOG_SCOPE,
     PaymentBacklogSnapshot, PaymentBacklogState, PaymentBacklogUnavailable, PendingCheckpointPage,
-    PendingPublicationPage, PendingRecoveryWorkPage, PendingSwapWorkPage, PendingVote,
-    PublicationArtifact, RecoveryReportArtifact, RecoveryWorkArtifact, SwapWorkArtifact,
-    VoteOutcome, WriterConfig, WriterHealthSnapshot, WriterResourceLimits, WriterStatus,
+    PendingPublicationPage, PendingVote, PublicationArtifact, VoteOutcome, WriterConfig,
+    WriterHealthSnapshot, WriterResourceLimits, WriterStatus,
 };
 
 type DatabaseImage = std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>;
@@ -703,8 +702,6 @@ impl Store {
     }
 }
 
-#[cfg(test)]
-mod consensus_time_tests;
 #[cfg(test)]
 mod tests;
 

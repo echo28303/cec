@@ -58,182 +58,23 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(
-    tag = "scope",
-    content = "original_ids",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum RecoveryScope {
-    CurrentAndFutureOwnedOriginals,
-    SelectedOriginals(Vec<String>),
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuntimePolicy {
-    pub version: u32,
-    #[serde(default)]
-    pub enabled: bool,
-    pub max_candidates_per_root: u32,
-    pub max_fee_per_root: u64,
-    pub aggregate_fee_limit: u64,
-    pub max_active_roots: u16,
-    #[serde(default)]
-    pub scope: Option<RecoveryScope>,
-}
-
 #[derive(Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypedRuntimeCommand {
     Status,
     Sync,
-    Receive {
-        command_id: String,
-    },
     ReceivedSpendability {
         tx_id_hex: String,
     },
     Stop,
     Pause,
     Resume,
-    /// Public escrow terms and destinations only; secrets remain in the shared
-    /// encrypted swap engine. This command authorizes preparation, never funding.
-    SwapPrepare {
-        command_id: String,
-        terms_hex: String,
-        claim_address: String,
-        refund_address: String,
-        amount: u64,
-    },
-    SwapPrepared {
-        command_id: String,
-    },
-    SwapNative {
-        operation: SwapNativeCommand,
-    },
     #[cfg(feature = "pndr-send-candidate")]
     ContactPayment {
         operation: crate::pndr_api::Command,
     },
-    Recover {
-        command_id: String,
-        original_tx_id_hex: String,
-    },
-    History {
-        kind: HistoryKind,
-        cursor: Option<String>,
-        limit: u16,
-    },
     CommandStatus {
         command_id: String,
-    },
-    Policy {
-        policy: RuntimePolicy,
-    },
-    Export {
-        command_id: String,
-        path: String,
-    },
-}
-
-/// Owner-local private data. No Debug: salt and a prepared claim may be secret.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeSwapContext {
-    pub agreement: cec_swap_core::terms::Agreement,
-    pub quote: cec_swap_core::terms::SignedAgreement,
-    pub role: cec_swap_core::terms::Role,
-    pub lock_b64: String,
-    pub salt_b64: String,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeBranch {
-    Claim,
-    Refund,
-}
-#[derive(Clone, Serialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SwapNativeCommand {
-    ReceivedSpent {
-        context: NativeSwapContext,
-        branch: NativeBranch,
-        ordinary_txid: [u8; 32],
-    },
-    Observe {
-        context: NativeSwapContext,
-    },
-    Prepare {
-        context: NativeSwapContext,
-        action: cec_swap_core::adapter::Action,
-        intent: [u8; 32],
-        signer: cec_swap_core::adapter::SignerRef,
-        secret_b64: Option<String>,
-        #[serde(default)]
-        funding_valid_until: Option<u64>,
-        #[serde(default)]
-        disclosure_valid_until: Option<u64>,
-    },
-    Validate {
-        context: NativeSwapContext,
-        effect: cec_swap_core::adapter::PreparedEffect,
-    },
-    Submit {
-        context: NativeSwapContext,
-        effect: cec_swap_core::adapter::PreparedEffect,
-        #[serde(default)]
-        funding_valid_until: Option<u64>,
-        #[serde(default)]
-        disclosure_valid_until: Option<u64>,
-    },
-    /// Explicit owner-local authorization of the original native funding effect.
-    /// A timestamp only tightens the independently checked signed safety policy.
-    AuthorizeFunding {
-        context: NativeSwapContext,
-        effect: cec_swap_core::adapter::PreparedEffect,
-        intent: [u8; 32],
-        funding_valid_until: u64,
-    },
-    /// Versioned authenticated evidence; the historical seconds-only response is unchanged.
-    ObservePublic {
-        context: NativeSwapContext,
-    },
-}
-#[derive(Clone, Serialize)]
-#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SwapNativeResponse {
-    ReceivedSpent {
-        lock_id: [u8; 32],
-        branch: NativeBranch,
-        ordinary_txid: [u8; 32],
-        owned_outputs: u8,
-        spendable_outputs: u8,
-        consumed_by_ordinary_tx: u8,
-        ordinary_included: bool,
-        release_height: u64,
-        release_index: u32,
-        release_first_position: u64,
-        checkpoint: cec_swap_core::adapter::Cursor,
-    },
-    Observation {
-        state: cec_swap_core::adapter::LegState,
-        cursor: cec_swap_core::adapter::Cursor,
-        common_now_latest: u64,
-        common_now_earliest: u64,
-    },
-    Prepared {
-        effect: cec_swap_core::adapter::PreparedEffect,
-    },
-    Validated,
-    Queued {
-        receipt: cec_swap_core::adapter::Receipt,
-    },
-    ObservationPublic {
-        version: u32,
-        evidence: cec_swap_core::public_policy::CecVerifiedEvidence,
-        common_now_latest: u64,
     },
 }
 
@@ -268,9 +109,6 @@ pub enum ResponseCode {
     ResponseBound,
     TransportFailure,
     CapacityDeferred,
-    RecoveryPolicyDisabled,
-    RecoveryScopeExcluded,
-    RecoveryBudgetExhausted,
     InsufficientValue,
     ConsolidationRequired,
     AuthorityGuarded,
@@ -284,8 +122,6 @@ pub struct StatusPayload {
     pub verified_height: u64,
     pub private_scan_height: u64,
     pub pending_commands: u32,
-    pub active_recovery_roots: u16,
-    pub policy_enabled: bool,
     pub paused: bool,
     pub sync_phase: SyncPhase,
     pub seed_only_guard: bool,
@@ -344,7 +180,7 @@ pub struct ReceivedSpendabilityPayload {
 
 impl ReceivedSpendabilityPayload {
     pub fn valid(&self) -> bool {
-        self.owned_output_count <= 2
+        usize::from(self.owned_output_count) <= cec_nam::note::OUTPUTS
             && self.witness_verified_output_count <= self.owned_output_count
             && self.private_scan_height == self.verified_height
             && (self.included
@@ -358,243 +194,17 @@ impl ReceivedSpendabilityPayload {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandProgress {
-    Unknown,
-    /// Durable admitted request only; no native financial intent is asserted.
-    Queued,
-    IntentReserved,
-    ProvedHeld,
-    Released,
-    AuthenticatedFinal,
-    CheckpointIncluded,
-    Spendable,
-    SwapReserved,
-    SwapFrozen,
-}
-
-/// Archive-job observation only. Accepted means queued, never a completed
-/// backup. Only the backend may report Complete after archive verification,
-/// file/directory sync and final publication of its captured immutable snapshot.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExportProgress {
-    Queued,
-    Running,
-    Complete,
-    Cancelled,
-    FailedUnknown,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HistoryKind {
-    Operations,
-    Receipts,
-    Events,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HistoryCurrentState {
-    Pending,
-    Final,
-    Conflicted,
-    Guarded,
-    Checkpointed,
-    Recovered,
-    ConditionalRetired,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HistoryEventType {
-    Operation,
-    Receipt,
-    Counter,
-    State,
-    Note,
-    Contradiction,
-    Intent,
-    IntentProved,
-    Invalidation,
-}
-
-/// Explicit owner-private history projection. No notes, nullifiers, addresses,
-/// raw payment/receipt bytes, keys, or witnesses cross this transport boundary.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HistoryEntry {
-    Operation {
-        tx_id_hex: String,
-        sequence: u64,
-        original_tx_id_hex: Option<String>,
-        owned_input_count: u16,
-        current_state: Option<HistoryCurrentState>,
-    },
-    Receipt {
-        tx_id_hex: String,
-        sequence: u64,
-        length: u64,
-        digest_hex: String,
-    },
-    Event {
-        sequence: u64,
-        event_type: HistoryEventType,
-    },
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HistoryPagePayload {
-    pub kind: HistoryKind,
-    pub generation: u64,
-    pub items: Vec<HistoryEntry>,
-    /// Random opaque token for an actor-owned guarded Cursor. Not authority;
-    /// unknown/stale/foreign tokens fail and every daemon restart invalidates it.
-    pub next_cursor: Option<String>,
-}
-
-impl HistoryPagePayload {
-    fn valid_for(&self, kind: HistoryKind, limit: u16) -> bool {
-        if self.kind != kind
-            || self.items.len() > usize::from(limit)
-            || self.items.len() > 32
-            || self
-                .next_cursor
-                .as_ref()
-                .is_some_and(|cursor| !hex_id(cursor, 64))
-        {
-            return false;
-        }
-        let mut previous = 0;
-        for item in &self.items {
-            let (sequence, valid) = match item {
-                HistoryEntry::Operation {
-                    tx_id_hex,
-                    sequence,
-                    original_tx_id_hex,
-                    owned_input_count,
-                    ..
-                } => (
-                    *sequence,
-                    kind == HistoryKind::Operations
-                        && hex_id(tx_id_hex, 64)
-                        && *owned_input_count <= 2
-                        && original_tx_id_hex.as_ref().is_none_or(|id| hex_id(id, 64)),
-                ),
-                HistoryEntry::Receipt {
-                    tx_id_hex,
-                    sequence,
-                    digest_hex,
-                    ..
-                } => (
-                    *sequence,
-                    kind == HistoryKind::Receipts
-                        && hex_id(tx_id_hex, 64)
-                        && hex_id(digest_hex, 64),
-                ),
-                HistoryEntry::Event { sequence, .. } => (*sequence, kind == HistoryKind::Events),
-            };
-            if !valid || sequence <= previous {
-                return false;
-            }
-            previous = sequence;
-        }
-        true
-    }
-}
-
-// Reason codes project unallocated scheduling DATA, never positive progress.
-fn recovery_reason_response_valid(response: &RuntimeResponse) -> bool {
-    if !matches!(
-        response.error_code,
-        Some(
-            ResponseCode::RecoveryPolicyDisabled
-                | ResponseCode::RecoveryScopeExcluded
-                | ResponseCode::RecoveryBudgetExhausted
-                | ResponseCode::InsufficientValue
-                | ResponseCode::ConsolidationRequired
-                | ResponseCode::AuthorityGuarded
-                | ResponseCode::HistoryNotReady
-        )
-    ) {
-        return true;
-    }
-    matches!(
-        response.status,
-        ResponseStatus::Deferred | ResponseStatus::Refused
-    ) && (response.status != ResponseStatus::Deferred || response.command_id.is_some())
-        && response.command_progress.is_none()
-        && response.transaction_id_hex.is_none()
-        && response.payload.is_none()
-        && response.history_page.is_none()
-        && response.export_progress.is_none()
-        && response.captured_generation.is_none()
-        && response.receive_address.is_none()
-        && response.received_spendability.is_none()
-}
-
 fn response_valid_context(
     response: &RuntimeResponse,
     id: Option<&str>,
-    query: bool,
-    history: Option<(HistoryKind, u16)>,
-    receive: bool,
     spendability: bool,
 ) -> bool {
     response.schema == SCHEMA
-        && response
-            .swap_lock_id_hex
-            .as_ref()
-            .is_none_or(|lock| query && hex_id(lock, 64))
-        && response.swap_lock_b64.as_ref().is_none_or(|lock| {
-            query
-                && response.command_progress == Some(CommandProgress::SwapFrozen)
-                && response.swap_lock_id_hex.is_some()
-                && cec_api::decode(lock, cec_crypto::swap::SWAP_LOCK_BYTES).is_ok_and(|raw| {
-                    raw.len() == cec_crypto::swap::SWAP_LOCK_BYTES && cec_api::encode(&raw) == *lock
-                })
-        })
-        && recovery_reason_response_valid(response)
         && response.payload.as_ref().is_none_or(StatusPayload::valid)
         && response
             .command_id
             .as_ref()
             .is_none_or(|seen| hex_id(seen, 32) && id.is_none_or(|wanted| wanted == seen))
-        && response
-            .transaction_id_hex
-            .as_ref()
-            .is_none_or(|tx| query && hex_id(tx, 64))
-        && response
-            .history_page
-            .as_ref()
-            .is_none_or(|page| history.is_some_and(|(kind, limit)| page.valid_for(kind, limit)))
-        && response.export_progress.is_none_or(|progress| {
-            query
-                && matches!(response.status, ResponseStatus::Observed)
-                && response.command_progress.is_none()
-                && response.transaction_id_hex.is_none()
-                && response.history_page.is_none()
-                && (!matches!(progress, ExportProgress::Running | ExportProgress::Complete)
-                    || response.captured_generation.is_some())
-        })
-        && (response.captured_generation.is_none() || query && response.export_progress.is_some())
-        && response.receive_address.as_ref().is_none_or(|address| {
-            (receive || query)
-                && id.is_some()
-                && matches!(response.status, ResponseStatus::Observed)
-                && !address.is_empty()
-                && address.len() <= 512
-                && !address.chars().any(char::is_control)
-                && response.command_progress.is_none()
-                && response.transaction_id_hex.is_none()
-                && response.history_page.is_none()
-                && response.export_progress.is_none()
-                && response.payload.is_none()
-                && response.received_spendability.is_none()
-        })
         && response
             .received_spendability
             .as_ref()
@@ -602,25 +212,9 @@ fn response_valid_context(
                 spendability
                     && matches!(response.status, ResponseStatus::Observed)
                     && observation.valid()
-                    && response.receive_address.is_none()
-                    && response.command_progress.is_none()
-                    && response.transaction_id_hex.is_none()
-                    && response.history_page.is_none()
-                    && response.export_progress.is_none()
                     && response.payload.is_none()
             })
 }
-
-#[cfg(test)]
-fn response_valid(
-    response: &RuntimeResponse,
-    id: Option<&str>,
-    query: bool,
-    history: Option<(HistoryKind, u16)>,
-) -> bool {
-    response_valid_context(response, id, query, history, false, false)
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeResponse {
@@ -629,30 +223,8 @@ pub struct RuntimeResponse {
     pub error_code: Option<ResponseCode>,
     pub command_id: Option<String>,
     pub payload: Option<StatusPayload>,
-    /// Only an explicit local CommandStatus query may return this public ID.
-    pub transaction_id_hex: Option<String>,
-    #[serde(default)]
-    pub command_progress: Option<CommandProgress>,
-    #[serde(default)]
-    pub history_page: Option<HistoryPagePayload>,
-    /// Owner-private observation from an explicit original-ID query only.
-    #[serde(default)]
-    pub export_progress: Option<ExportProgress>,
-    #[serde(default)]
-    pub captured_generation: Option<u64>,
-    /// Only Receive and an explicit query of its exact original local ID.
-    /// Never a routine Status field or log message.
-    #[serde(default)]
-    pub receive_address: Option<String>,
     #[serde(default)]
     pub received_spendability: Option<ReceivedSpendabilityPayload>,
-    #[serde(default)]
-    pub swap_lock_id_hex: Option<String>,
-    /// Exact frozen encrypted branches, returned only by SwapPrepared.
-    #[serde(default)]
-    pub swap_lock_b64: Option<String>,
-    #[serde(default)]
-    pub swap_native: Option<SwapNativeResponse>,
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub contact_payment: Option<crate::pndr_api::Response>,
@@ -666,16 +238,7 @@ impl RuntimeResponse {
             error_code: None,
             command_id: None,
             payload: None,
-            transaction_id_hex: None,
-            command_progress: None,
-            history_page: None,
-            export_progress: None,
-            captured_generation: None,
-            receive_address: None,
             received_spendability: None,
-            swap_lock_id_hex: None,
-            swap_lock_b64: None,
-            swap_native: None,
             #[cfg(feature = "pndr-send-candidate")]
             contact_payment: None,
         }
@@ -775,12 +338,7 @@ impl TypedRuntimeCommand {
     fn control_lane(&self) -> bool {
         matches!(
             self,
-            Self::Status
-                | Self::Sync
-                | Self::Stop
-                | Self::Pause
-                | Self::Resume
-                | Self::Policy { .. }
+            Self::Status | Self::Sync | Self::Stop | Self::Pause | Self::Resume
         )
     }
     fn id(&self) -> Option<String> {
@@ -790,18 +348,7 @@ impl TypedRuntimeCommand {
         match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.command_id(),
-            Self::SwapPrepare { command_id, .. }
-            | Self::SwapPrepared { command_id }
-            | Self::Recover { command_id, .. }
-            | Self::Export { command_id, .. }
-            | Self::Receive { command_id }
-            | Self::CommandStatus { command_id } => Some(command_id),
-            _ => None,
-        }
-    }
-    fn history_request(&self) -> Option<(HistoryKind, u16)> {
-        match self {
-            Self::History { kind, limit, .. } => Some((*kind, *limit)),
+            Self::CommandStatus { command_id } => Some(command_id),
             _ => None,
         }
     }
@@ -809,63 +356,8 @@ impl TypedRuntimeCommand {
         let valid = match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.valid(),
-            Self::SwapNative { operation } => {
-                let context = match operation {
-                    SwapNativeCommand::ReceivedSpent { context, .. }
-                    | SwapNativeCommand::Observe { context }
-                    | SwapNativeCommand::ObservePublic { context }
-                    | SwapNativeCommand::Prepare { context, .. }
-                    | SwapNativeCommand::Validate { context, .. }
-                    | SwapNativeCommand::Submit { context, .. }
-                    | SwapNativeCommand::AuthorizeFunding { context, .. } => context,
-                };
-                context.lock_b64.len() <= cec_crypto::swap::SWAP_LOCK_BYTES.div_ceil(3) * 4
-                    && context.salt_b64.len() == 44
-                    && context.agreement.validate().is_ok()
-                    && context.quote.verify().is_ok()
-                    && context.quote.terms.digest().ok() == context.agreement.digest().ok()
-            }
-            Self::SwapPrepare {
-                command_id,
-                terms_hex,
-                claim_address,
-                refund_address,
-                amount,
-            } => {
-                hex_id(command_id, 32)
-                    && hex_id(terms_hex, 2 * cec_crypto::swap::SWAP_TERMS_BYTES)
-                    && *amount > 0
-                    && [claim_address, refund_address].iter().all(|a| {
-                        !a.is_empty() && a.len() <= 512 && !a.chars().any(char::is_control)
-                    })
-            }
-            Self::SwapPrepared { command_id } => hex_id(command_id, 32),
-            Self::CommandStatus { command_id } | Self::Receive { command_id } => {
-                hex_id(command_id, 32)
-            }
+            Self::CommandStatus { command_id } => hex_id(command_id, 32),
             Self::ReceivedSpendability { tx_id_hex } => hex_id(tx_id_hex, 64),
-            Self::Recover {
-                command_id,
-                original_tx_id_hex,
-            } => hex_id(command_id, 32) && hex_id(original_tx_id_hex, 64),
-            Self::History { cursor, limit, .. } => {
-                *limit >= 1
-                    && *limit <= 32
-                    && cursor.as_ref().is_none_or(|cursor| hex_id(cursor, 64))
-            }
-            Self::Policy { policy } => match &policy.scope {
-                Some(RecoveryScope::SelectedOriginals(ids)) => {
-                    !ids.is_empty() && ids.len() <= 128 && ids.iter().all(|id| hex_id(id, 64))
-                }
-                _ => true,
-            },
-            Self::Export { command_id, path } => {
-                hex_id(command_id, 32)
-                    && !path.is_empty()
-                    && path.len() <= 4096
-                    && !path.chars().any(char::is_control)
-                    && Path::new(path).is_absolute()
-            }
             _ => true,
         };
         if valid {
@@ -1277,18 +769,10 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
         return;
     }
     let id = request.command.id();
-    let history = request.command.history_request();
-    let explicit_query = matches!(
-        request.command,
-        TypedRuntimeCommand::CommandStatus { .. } | TypedRuntimeCommand::SwapPrepared { .. }
-    );
-    let receive = matches!(request.command, TypedRuntimeCommand::Receive { .. });
     let spendability = matches!(
-        request.command,
+        &request.command,
         TypedRuntimeCommand::ReceivedSpendability { .. }
     );
-    let native = matches!(request.command, TypedRuntimeCommand::SwapNative { .. });
-    let swap_query = matches!(request.command, TypedRuntimeCommand::SwapPrepared { .. });
     let sender = if matches!(request.command, TypedRuntimeCommand::Stop) {
         &channels.emergency
     } else if control {
@@ -1317,35 +801,10 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
         }
     };
     let mut result = result;
-    if !native {
-        result.swap_native = None;
-    }
-    if !swap_query {
-        result.swap_lock_id_hex = None;
-        result.swap_lock_b64 = None;
-    }
-    if !explicit_query {
-        result.transaction_id_hex = None;
-        result.export_progress = None;
-        result.captured_generation = None;
-    }
-    if history.is_none() {
-        result.history_page = None;
-    }
-    if !receive && !explicit_query {
-        result.receive_address = None;
-    }
     if !spendability {
         result.received_spendability = None;
     }
-    if !response_valid_context(
-        &result,
-        id.as_deref(),
-        explicit_query,
-        history,
-        receive,
-        spendability,
-    ) {
+    if !response_valid_context(&result, id.as_deref(), spendability) {
         result = RuntimeResponse::unknown(id.clone());
     }
     if result.command_id.is_none() {
@@ -1488,11 +947,7 @@ pub fn call_guarded(
     };
     let id = command.id();
     let (_, response_wait) = command_reply_waits(&command);
-    let history = command.history_request();
-    let explicit_query = matches!(
-        command,
-        TypedRuntimeCommand::CommandStatus { .. } | TypedRuntimeCommand::SwapPrepared { .. }
-    );
+    let spendability = matches!(&command, TypedRuntimeCommand::ReceivedSpendability { .. });
     #[cfg(feature = "pndr-send-candidate")]
     let contact_operation = match &command {
         TypedRuntimeCommand::ContactPayment { operation } => Some(operation.clone()),
@@ -1500,19 +955,7 @@ pub fn call_guarded(
     };
     #[cfg(feature = "pndr-send-candidate")]
     let command_query = matches!(&command, TypedRuntimeCommand::CommandStatus { .. });
-    #[cfg(feature = "pndr-send-candidate")]
-    let explicit_query = explicit_query
-        || matches!(
-            &command,
-            TypedRuntimeCommand::ContactPayment {
-                operation: crate::pndr_api::Command::Query { .. }
-            }
-        );
-    let receive = matches!(command, TypedRuntimeCommand::Receive { .. });
-    let spendability = matches!(command, TypedRuntimeCommand::ReceivedSpendability { .. });
-    let native = matches!(command, TypedRuntimeCommand::SwapNative { .. });
-    let swap_query = matches!(command, TypedRuntimeCommand::SwapPrepared { .. });
-    let bytes = zeroize::Zeroizing::new(
+    let bytes = Zeroizing::new(
         serde_json::to_vec(&RuntimeRequest {
             schema: SCHEMA.into(),
             command,
@@ -1548,18 +991,7 @@ pub fn call_guarded(
     let contact_valid = true;
     match response {
         Ok(response)
-            if contact_valid
-                && response_valid_context(
-                    &response,
-                    id.as_deref(),
-                    explicit_query,
-                    history,
-                    receive,
-                    spendability,
-                )
-                && (native || response.swap_native.is_none())
-                && (swap_query
-                    || response.swap_lock_b64.is_none() && response.swap_lock_id_hex.is_none()) =>
+            if contact_valid && response_valid_context(&response, id.as_deref(), spendability) =>
         {
             Ok(response)
         }
@@ -1677,9 +1109,8 @@ mod tests {
         )
     }
     fn send() -> TypedRuntimeCommand {
-        TypedRuntimeCommand::Recover {
+        TypedRuntimeCommand::CommandStatus {
             command_id: "0123456789abcdef0123456789abcdef".into(),
-            original_tx_id_hex: "11".repeat(32),
         }
     }
     #[test]
@@ -1991,7 +1422,7 @@ mod tests {
             let message = normal.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(matches!(
                 message.command,
-                TypedRuntimeCommand::Recover { .. }
+                TypedRuntimeCommand::CommandStatus { .. }
             ));
             message
                 .reply
@@ -2278,167 +1709,12 @@ mod tests {
         assert!(actor.join().is_ok());
     }
 
-    #[test]
-    fn policy_codec_keeps_limits_integral_and_scope_explicit() {
-        let good = br#"{"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"policy","policy":{"version":1,"enabled":false,"max_candidates_per_root":4,"max_fee_per_root":10,"aggregate_fee_limit":100,"max_active_roots":2}}}"#;
-        assert!(decode_request(good).is_ok());
-        assert!(
-            decode_request(
-                &String::from_utf8_lossy(good)
-                    .replace("\"max_fee_per_root\":10", "\"max_fee_per_root\":1.5")
-                    .into_bytes()
-            )
-            .is_err()
-        );
-        assert!(
-            decode_request(
-                &String::from_utf8_lossy(good)
-                    .replace("\"version\":1", "\"version\":1,\"version\":2")
-                    .into_bytes()
-            )
-            .is_err()
-        );
-        let policy = RuntimePolicy {
-            version: 1,
-            enabled: true,
-            max_candidates_per_root: 4,
-            max_fee_per_root: 10,
-            aggregate_fee_limit: 100,
-            max_active_roots: 2,
-            scope: Some(RecoveryScope::SelectedOriginals(vec!["00".repeat(16); 129])),
-        };
-        assert!(TypedRuntimeCommand::Policy { policy }.validate().is_err());
-    }
-
-    #[test]
-    fn recovery_and_history_codec_is_strict() {
-        let local = "01".repeat(16);
-        let original = "02".repeat(32);
-        let commands = vec![
-            TypedRuntimeCommand::Recover {
-                command_id: local.clone(),
-                original_tx_id_hex: original.clone(),
-            },
-            TypedRuntimeCommand::History {
-                kind: HistoryKind::Operations,
-                cursor: Some("03".repeat(32)),
-                limit: 32,
-            },
-        ];
-        for command in commands {
-            let bytes = serde_json::to_vec(&RuntimeRequest {
-                schema: SCHEMA.into(),
-                command,
-            })
-            .expect("fixed schema");
-            assert!(decode_request(&bytes).is_ok());
-        }
-        assert!(
-            TypedRuntimeCommand::Recover {
-                command_id: local,
-                original_tx_id_hex: "02".repeat(16)
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TypedRuntimeCommand::History {
-                kind: HistoryKind::Events,
-                cursor: None,
-                limit: 33
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TypedRuntimeCommand::History {
-                kind: HistoryKind::Events,
-                cursor: Some("00".repeat(16)),
-                limit: 1
-            }
-            .validate()
-            .is_err()
-        );
-        let policy = RuntimePolicy {
-            version: 1,
-            enabled: true,
-            max_candidates_per_root: 1,
-            max_fee_per_root: 1,
-            aggregate_fee_limit: 1,
-            max_active_roots: 1,
-            scope: Some(RecoveryScope::SelectedOriginals(vec![original])),
-        };
-        assert!(TypedRuntimeCommand::Policy { policy }.validate().is_ok());
-    }
-
-    #[test]
-    fn history_response_has_bounded_typed_private_projection() {
-        let mut page = HistoryPagePayload {
-            kind: HistoryKind::Events,
-            generation: 1,
-            items: vec![HistoryEntry::Event {
-                sequence: 1,
-                event_type: HistoryEventType::Intent,
-            }],
-            next_cursor: Some("00".repeat(32)),
-        };
-        assert!(page.valid_for(HistoryKind::Events, 1));
-        assert!(!page.valid_for(HistoryKind::Operations, 1));
-        page.items.push(HistoryEntry::Event {
-            sequence: 1,
-            event_type: HistoryEventType::Note,
-        });
-        assert!(!page.valid_for(HistoryKind::Events, 2));
-        page.items.pop();
-        page.next_cursor = Some("secret-not-a-cursor".into());
-        assert!(!page.valid_for(HistoryKind::Events, 1));
-    }
-
-    #[test]
-    fn asynchronous_export_has_original_id_and_separate_query_progress() {
-        let command = TypedRuntimeCommand::Export {
-            command_id: "01".repeat(16),
-            path: "/owner-private/archive.age".into(),
-        };
-        assert!(command.validate().is_ok());
-        assert_eq!(
-            command.command_id(),
-            Some("01010101010101010101010101010101")
-        );
-        let missing_id = br#"{"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"export","path":"/owner-private/archive.age"}}"#;
-        assert!(decode_request(missing_id).is_err());
-        assert!(
-            TypedRuntimeCommand::Export {
-                command_id: "bad".into(),
-                path: "/owner-private/archive.age".into()
-            }
-            .validate()
-            .is_err()
-        );
-        let mut query = RuntimeResponse::new(ResponseStatus::Observed);
-        query.command_id = Some("01".repeat(16));
-        query.export_progress = Some(ExportProgress::Queued);
-        assert!(response_valid(&query, command.command_id(), true, None));
-        assert!(!response_valid(&query, command.command_id(), false, None));
-        query.export_progress = Some(ExportProgress::Complete);
-        assert!(!response_valid(&query, command.command_id(), true, None));
-        query.captured_generation = Some(7);
-        assert!(response_valid(&query, command.command_id(), true, None));
-        query.status = ResponseStatus::Accepted;
-        assert!(!response_valid(&query, command.command_id(), true, None));
-        query.status = ResponseStatus::Observed;
-        query.command_progress = Some(CommandProgress::Spendable);
-        assert!(!response_valid(&query, command.command_id(), true, None));
-    }
-
     fn status_fixture() -> StatusPayload {
         StatusPayload {
             generation: 7,
             verified_height: 8192,
             private_scan_height: 8192,
             pending_commands: 0,
-            active_recovery_roots: 0,
-            policy_enabled: false,
             paused: false,
             sync_phase: SyncPhase::Cached,
             seed_only_guard: false,
@@ -2482,91 +1758,6 @@ mod tests {
     }
 
     #[test]
-    fn status_shape_rejects_missing_guards_and_private_note_fields() {
-        let status = status_fixture();
-        let mut shape = serde_json::to_value(&status).expect("fixed status shape");
-        shape
-            .as_object_mut()
-            .expect("typed object")
-            .remove("seed_only_guard");
-        assert!(serde_json::from_value::<StatusPayload>(shape).is_err());
-        let mut shape = serde_json::to_value(&status).expect("fixed status shape");
-        shape
-            .as_object_mut()
-            .expect("typed object")
-            .insert("amount".into(), serde_json::json!(1));
-        assert!(serde_json::from_value::<StatusPayload>(shape).is_err());
-        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
-        let mut incoherent = status;
-        incoherent.contradiction_guard = true;
-        response.payload = Some(incoherent);
-        assert!(!response_valid(&response, None, false, None));
-    }
-
-    #[test]
-    fn immutable_invalidation_event_is_an_explicit_private_history_tag() {
-        let entry = HistoryEntry::Event {
-            sequence: 1,
-            event_type: HistoryEventType::Invalidation,
-        };
-        let encoded = serde_json::to_vec(&entry).expect("fixed event projection");
-        let decoded: HistoryEntry =
-            serde_json::from_slice(&encoded).expect("strict event projection");
-        assert!(matches!(
-            decoded,
-            HistoryEntry::Event {
-                event_type: HistoryEventType::Invalidation,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn receive_sync_and_spendability_requests_are_strict_and_bounded() {
-        let receive = TypedRuntimeCommand::Receive {
-            command_id: "01".repeat(16),
-        };
-        assert!(receive.validate().is_ok());
-        assert!(!receive.control_lane());
-        assert!(TypedRuntimeCommand::Sync.control_lane());
-        assert!(
-            TypedRuntimeCommand::Receive {
-                command_id: "01".repeat(32)
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TypedRuntimeCommand::ReceivedSpendability {
-                tx_id_hex: "02".repeat(32)
-            }
-            .validate()
-            .is_ok()
-        );
-        assert!(
-            TypedRuntimeCommand::ReceivedSpendability {
-                tx_id_hex: "02".repeat(16)
-            }
-            .validate()
-            .is_err()
-        );
-        let bytes = serde_json::to_vec(&RuntimeRequest {
-            schema: SCHEMA.into(),
-            command: receive,
-        })
-        .expect("fixed request");
-        assert!(decode_request(&bytes).is_ok());
-        let text = String::from_utf8(bytes).expect("fixed JSON");
-        assert!(
-            decode_request(
-                text.replace("\"command_id\":", "\"amount\":1,\"command_id\":")
-                    .as_bytes()
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn received_spendability_requires_actual_coherent_complete_witness_counts() {
         let mut observation = ReceivedSpendabilityPayload {
             included: false,
@@ -2589,123 +1780,8 @@ mod tests {
         observation.private_scan_height = 10;
         observation.witness_verified_output_count = 2;
         assert!(!observation.valid());
-        observation.owned_output_count = 3;
+        observation.owned_output_count = cec_nam::note::OUTPUTS as u16 + 1;
         assert!(!observation.valid());
-    }
-
-    #[test]
-    fn receive_address_and_witness_projection_never_become_routine_status() {
-        let id = "01".repeat(16);
-        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
-        response.command_id = Some(id.clone());
-        response.receive_address = Some("transport-only-test-address".into());
-        assert!(!response_valid_context(
-            &response, None, false, None, false, false
-        ));
-        assert!(response_valid_context(
-            &response,
-            Some(&id),
-            false,
-            None,
-            true,
-            false
-        ));
-        assert!(response_valid_context(
-            &response,
-            Some(&id),
-            true,
-            None,
-            false,
-            false
-        ));
-        response.status = ResponseStatus::Accepted;
-        assert!(!response_valid_context(
-            &response,
-            Some(&id),
-            false,
-            None,
-            true,
-            false
-        ));
-        response.status = ResponseStatus::Observed;
-        response.receive_address = None;
-        response.received_spendability = Some(ReceivedSpendabilityPayload {
-            included: true,
-            owned_output_count: 1,
-            witness_verified_output_count: 1,
-            verified_height: 10,
-            private_scan_height: 10,
-        });
-        assert!(!response_valid_context(
-            &response, None, false, None, false, false
-        ));
-        assert!(response_valid_context(
-            &response, None, false, None, false, true
-        ));
-        response.status = ResponseStatus::Deferred;
-        assert!(!response_valid_context(
-            &response, None, false, None, false, true
-        ));
-    }
-    #[test]
-    fn queued_recovery_reason_codes_are_closed_and_cannot_claim_financial_progress() {
-        let id = "01".repeat(16);
-        for (code, wire) in [
-            (
-                ResponseCode::RecoveryPolicyDisabled,
-                "RECOVERY_POLICY_DISABLED",
-            ),
-            (
-                ResponseCode::RecoveryScopeExcluded,
-                "RECOVERY_SCOPE_EXCLUDED",
-            ),
-            (
-                ResponseCode::RecoveryBudgetExhausted,
-                "RECOVERY_BUDGET_EXHAUSTED",
-            ),
-            (ResponseCode::InsufficientValue, "INSUFFICIENT_VALUE"),
-            (
-                ResponseCode::ConsolidationRequired,
-                "CONSOLIDATION_REQUIRED",
-            ),
-            (ResponseCode::AuthorityGuarded, "AUTHORITY_GUARDED"),
-            (ResponseCode::HistoryNotReady, "HISTORY_NOT_READY"),
-        ] {
-            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
-            let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
-            response.error_code = Some(code);
-            response.command_id = Some(id.clone());
-            let roundtrip: RuntimeResponse =
-                serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
-            assert!(response_valid(&roundtrip, Some(&id), true, None));
-            response.command_id = None;
-            assert!(!response_valid(&response, Some(&id), true, None));
-            response.command_id = Some(id.clone());
-            for progress in [
-                CommandProgress::Unknown,
-                CommandProgress::Queued,
-                CommandProgress::IntentReserved,
-                CommandProgress::CheckpointIncluded,
-            ] {
-                response.command_progress = Some(progress);
-                assert!(!response_valid(&response, Some(&id), true, None));
-            }
-            response.command_progress = None;
-            response.transaction_id_hex = Some("01".repeat(32));
-            assert!(!response_valid(&response, Some(&id), true, None));
-            response.transaction_id_hex = None;
-            response.status = ResponseStatus::Observed;
-            assert!(!response_valid(&response, Some(&id), true, None));
-            // A denied fresh admission has no persisted command association.
-            let refused = RuntimeResponse::refused(code);
-            assert!(response_valid(&refused, Some(&id), false, None));
-        }
-        assert!(serde_json::from_str::<ResponseCode>("\"RECOVERY_TIMEOUT_REFUND\"").is_err());
-        let old = RuntimeResponse::new(ResponseStatus::Unknown);
-        let bytes = serde_json::to_vec(&old).unwrap();
-        let decoded: RuntimeResponse = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(bytes, serde_json::to_vec(&decoded).unwrap());
-        assert!(decoded.error_code.is_none());
     }
 }
 
@@ -2784,52 +1860,18 @@ pub(crate) fn lossless_tagged_json<'de, D: serde::Deserializer<'de>>(
 enum TypedRuntimeCommandWire {
     Status,
     Sync,
-    Receive {
-        command_id: String,
-    },
     ReceivedSpendability {
         tx_id_hex: String,
     },
     Stop,
     Pause,
     Resume,
-    /// Public escrow terms and destinations only; secrets remain in the shared
-    /// encrypted swap engine. This command authorizes preparation, never funding.
-    SwapPrepare {
-        command_id: String,
-        terms_hex: String,
-        claim_address: String,
-        refund_address: String,
-        amount: u64,
-    },
-    SwapPrepared {
-        command_id: String,
-    },
-    SwapNative {
-        operation: SwapNativeCommand,
-    },
     #[cfg(feature = "pndr-send-candidate")]
     ContactPayment {
         operation: crate::pndr_api::Command,
     },
-    Recover {
-        command_id: String,
-        original_tx_id_hex: String,
-    },
-    History {
-        kind: HistoryKind,
-        cursor: Option<String>,
-        limit: u16,
-    },
     CommandStatus {
         command_id: String,
-    },
-    Policy {
-        policy: RuntimePolicy,
-    },
-    Export {
-        command_id: String,
-        path: String,
     },
 }
 impl<'de> Deserialize<'de> for TypedRuntimeCommand {
@@ -2842,596 +1884,60 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
         Ok(match wire {
             TypedRuntimeCommandWire::Status => Self::Status,
             TypedRuntimeCommandWire::Sync => Self::Sync,
-            TypedRuntimeCommandWire::Receive { command_id } => Self::Receive { command_id },
             TypedRuntimeCommandWire::ReceivedSpendability { tx_id_hex } => {
                 Self::ReceivedSpendability { tx_id_hex }
             }
             TypedRuntimeCommandWire::Stop => Self::Stop,
             TypedRuntimeCommandWire::Pause => Self::Pause,
             TypedRuntimeCommandWire::Resume => Self::Resume,
-            TypedRuntimeCommandWire::SwapPrepare {
-                command_id,
-                terms_hex,
-                claim_address,
-                refund_address,
-                amount,
-            } => Self::SwapPrepare {
-                command_id,
-                terms_hex,
-                claim_address,
-                refund_address,
-                amount,
-            },
-            TypedRuntimeCommandWire::SwapPrepared { command_id } => {
-                Self::SwapPrepared { command_id }
-            }
-            TypedRuntimeCommandWire::SwapNative { operation } => Self::SwapNative { operation },
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommandWire::ContactPayment { operation } => {
                 Self::ContactPayment { operation }
             }
-            TypedRuntimeCommandWire::Recover {
-                command_id,
-                original_tx_id_hex,
-            } => Self::Recover {
-                command_id,
-                original_tx_id_hex,
-            },
-            TypedRuntimeCommandWire::History {
-                kind,
-                cursor,
-                limit,
-            } => Self::History {
-                kind,
-                cursor,
-                limit,
-            },
             TypedRuntimeCommandWire::CommandStatus { command_id } => {
                 Self::CommandStatus { command_id }
             }
-            TypedRuntimeCommandWire::Policy { policy } => Self::Policy { policy },
-            TypedRuntimeCommandWire::Export { command_id, path } => {
-                Self::Export { command_id, path }
-            }
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum SwapNativeCommandWire {
-    ReceivedSpent {
-        context: NativeSwapContext,
-        branch: NativeBranch,
-        ordinary_txid: [u8; 32],
-    },
-    Observe {
-        context: NativeSwapContext,
-    },
-    Prepare {
-        context: NativeSwapContext,
-        action: cec_swap_core::adapter::Action,
-        intent: [u8; 32],
-        signer: cec_swap_core::adapter::SignerRef,
-        secret_b64: Option<String>,
-        #[serde(default)]
-        funding_valid_until: Option<u64>,
-        #[serde(default)]
-        disclosure_valid_until: Option<u64>,
-    },
-    Validate {
-        context: NativeSwapContext,
-        effect: cec_swap_core::adapter::PreparedEffect,
-    },
-    Submit {
-        context: NativeSwapContext,
-        effect: cec_swap_core::adapter::PreparedEffect,
-        #[serde(default)]
-        funding_valid_until: Option<u64>,
-        #[serde(default)]
-        disclosure_valid_until: Option<u64>,
-    },
-    /// Explicit owner-local authorization of the original native funding effect.
-    /// A timestamp only tightens the independently checked signed safety policy.
-    AuthorizeFunding {
-        context: NativeSwapContext,
-        effect: cec_swap_core::adapter::PreparedEffect,
-        intent: [u8; 32],
-        funding_valid_until: u64,
-    },
-    /// Versioned authenticated evidence; the historical seconds-only response is unchanged.
-    ObservePublic {
-        context: NativeSwapContext,
-    },
-}
-impl<'de> Deserialize<'de> for SwapNativeCommand {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let external = lossless_tagged_json(deserializer, "operation")?;
-        let wire: SwapNativeCommandWire =
-            serde_json::from_str(&external).map_err(serde::de::Error::custom)?;
-        Ok(match wire {
-            SwapNativeCommandWire::ReceivedSpent {
-                context,
-                branch,
-                ordinary_txid,
-            } => Self::ReceivedSpent {
-                context,
-                branch,
-                ordinary_txid,
-            },
-            SwapNativeCommandWire::Observe { context } => Self::Observe { context },
-            SwapNativeCommandWire::ObservePublic { context } => Self::ObservePublic { context },
-            SwapNativeCommandWire::Prepare {
-                context,
-                action,
-                intent,
-                signer,
-                secret_b64,
-                funding_valid_until,
-                disclosure_valid_until,
-            } => Self::Prepare {
-                context,
-                action,
-                intent,
-                signer,
-                secret_b64,
-                funding_valid_until,
-                disclosure_valid_until,
-            },
-            SwapNativeCommandWire::Validate { context, effect } => {
-                Self::Validate { context, effect }
-            }
-            SwapNativeCommandWire::Submit {
-                context,
-                effect,
-                funding_valid_until,
-                disclosure_valid_until,
-            } => Self::Submit {
-                context,
-                effect,
-                funding_valid_until,
-                disclosure_valid_until,
-            },
-            SwapNativeCommandWire::AuthorizeFunding {
-                context,
-                effect,
-                intent,
-                funding_valid_until,
-            } => Self::AuthorizeFunding {
-                context,
-                effect,
-                intent,
-                funding_valid_until,
-            },
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum SwapNativeResponseWire {
-    ReceivedSpent {
-        lock_id: [u8; 32],
-        branch: NativeBranch,
-        ordinary_txid: [u8; 32],
-        owned_outputs: u8,
-        spendable_outputs: u8,
-        consumed_by_ordinary_tx: u8,
-        ordinary_included: bool,
-        release_height: u64,
-        release_index: u32,
-        release_first_position: u64,
-        checkpoint: cec_swap_core::adapter::Cursor,
-    },
-    Observation {
-        state: cec_swap_core::adapter::LegState,
-        cursor: cec_swap_core::adapter::Cursor,
-        common_now_latest: u64,
-        common_now_earliest: u64,
-    },
-    Prepared {
-        effect: cec_swap_core::adapter::PreparedEffect,
-    },
-    Validated,
-    Queued {
-        receipt: cec_swap_core::adapter::Receipt,
-    },
-    ObservationPublic {
-        version: u32,
-        evidence: cec_swap_core::public_policy::CecVerifiedEvidence,
-        common_now_latest: u64,
-    },
-}
-impl<'de> Deserialize<'de> for SwapNativeResponse {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let external = lossless_tagged_json(deserializer, "result")?;
-        let wire: SwapNativeResponseWire =
-            serde_json::from_str(&external).map_err(serde::de::Error::custom)?;
-        Ok(match wire {
-            SwapNativeResponseWire::ReceivedSpent {
-                lock_id,
-                branch,
-                ordinary_txid,
-                owned_outputs,
-                spendable_outputs,
-                consumed_by_ordinary_tx,
-                ordinary_included,
-                release_height,
-                release_index,
-                release_first_position,
-                checkpoint,
-            } => Self::ReceivedSpent {
-                lock_id,
-                branch,
-                ordinary_txid,
-                owned_outputs,
-                spendable_outputs,
-                consumed_by_ordinary_tx,
-                ordinary_included,
-                release_height,
-                release_index,
-                release_first_position,
-                checkpoint,
-            },
-            SwapNativeResponseWire::Observation {
-                state,
-                cursor,
-                common_now_latest,
-                common_now_earliest,
-            } => Self::Observation {
-                state,
-                cursor,
-                common_now_latest,
-                common_now_earliest,
-            },
-            SwapNativeResponseWire::ObservationPublic {
-                version,
-                evidence,
-                common_now_latest,
-            } => Self::ObservationPublic {
-                version,
-                evidence,
-                common_now_latest,
-            },
-            SwapNativeResponseWire::Prepared { effect } => Self::Prepared { effect },
-            SwapNativeResponseWire::Validated => Self::Validated,
-            SwapNativeResponseWire::Queued { receipt } => Self::Queued { receipt },
         })
     }
 }
 
 #[cfg(test)]
-mod lossless_native_codec_tests {
+mod current_output_count_tests {
     use super::*;
-    use cec_swap_core::adapter::{Action, PreparedEffect, SignerRef, SignerScheme};
-
-    use cec_swap_core::terms::{
-        Agreement, DeadlinePolicy, ExternalNetwork, FeePolicy, Role, SignedAgreement,
-    };
-    fn codec_agreement() -> Agreement {
-        let epoch = 1_800_000_000;
-        Agreement {
-            schema: 1,
-            protocol: 1,
-            cec_genesis: [1; 32],
-            cec_network: [2; 32],
-            cec_configuration: [3; 32],
-            native_suite: 1,
-            native_profile: [4; 32],
-            external: ExternalNetwork::Bitcoin {
-                genesis: hex::decode(
-                    "06226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f",
-                )
+    #[test]
+    fn every_current_owned_output_is_observable_but_excess_refuses() {
+        for count in 0..=cec_nam::note::OUTPUTS as u16 {
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.received_spendability = Some(ReceivedSpendabilityPayload {
+                included: true,
+                owned_output_count: count,
+                witness_verified_output_count: count,
+                verified_height: 7,
+                private_scan_height: 7,
+            });
+            assert!(response_valid_context(&response, None, true));
+            response
+                .received_spendability
+                .as_mut()
                 .unwrap()
-                .try_into()
-                .unwrap(),
-                script_template: [4; 32],
-            },
-            cec_gross: 100,
-            cec_min_receive: 99,
-            external_gross: u128::MAX,
-            external_min_receive: u128::MAX - 1,
-            fees: FeePolicy {
-                cec_native_fee: 1,
-                external_funding_max: u128::MAX,
-                external_claim_max: u128::MAX,
-                external_refund_max: u128::MAX,
-                external_withdrawal_max: 0,
-                cec_payer: Role::CecContributor,
-                external_payer: Role::ExternalContributor,
-            },
-            cec_claim_destination: vec![1; 43],
-            cec_refund_destination: vec![2; 43],
-            external_claim_destination: vec![3; 22],
-            external_refund_destination: vec![4; 22],
-            hashlock: [7; 32],
-            cec_expiry: epoch + 500,
-            cec_activation_cutoff: epoch + 100,
-            cec_minimum_remaining: 200,
-            cec_fee_policy: [5; 32],
-            external_expiry: epoch + 200,
-            quote_expiry: epoch + 100,
-            confirmation_policy: [5; 32],
-            deadlines: DeadlinePolicy {
-                cec_refund_earliest: epoch + 498,
-                external_refund_earliest: epoch + 199,
-                external_refund_latest: epoch + 231,
-                external_resolution_budget: 30,
-                secret_observation_budget: 10,
-                cec_claim_budget: 20,
-                cec_recovery_budget: 20,
-                external_claim_budget: 10,
-                safety_margin: 5,
-                max_observation_age: 10,
-                cec_clock_lag_max: 60,
-                external_clock_lag_max: 30,
-                clock_uncertainty: 1,
-                latest_new_exposure: epoch + 180,
-            },
-            nonce: [6; 32],
-            cec_identity: [8; 32],
-            external_identity: [9; 32],
-            adapter_version: 1,
+                .owned_output_count = cec_nam::note::OUTPUTS as u16 + 1;
+            assert!(!response_valid_context(&response, None, true));
         }
     }
     #[test]
-    fn native_signed_context_full_u128_request_is_lossless_and_closed() {
-        let mut agreement = codec_agreement();
-        let cec = ed25519_dalek::SigningKey::from_bytes(&[41; 32]);
-        let external = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
-        agreement.cec_identity = cec.verifying_key().to_bytes();
-        agreement.external_identity = external.verifying_key().to_bytes();
-        let quote = SignedAgreement::sign(agreement.clone(), &cec, &external).unwrap();
-        let request = RuntimeRequest {
-            schema: SCHEMA.into(),
-            command: TypedRuntimeCommand::SwapNative {
-                operation: SwapNativeCommand::Observe {
-                    context: NativeSwapContext {
-                        agreement,
-                        quote,
-                        role: Role::ExternalContributor,
-                        lock_b64: cec_api::encode(&vec![0; cec_crypto::swap::SWAP_LOCK_BYTES]),
-                        salt_b64: cec_api::encode(&[1; 32]),
-                    },
-                },
-            },
-        };
-        let raw = Zeroizing::new(serde_json::to_vec(&request).unwrap());
-        // decode_request validates whole signed agreement/context before data
-        // reaches actor; the zero lock is codec-only and grants no native proof.
-        let decoded = decode_request(&raw).unwrap();
-        let TypedRuntimeCommand::SwapNative {
-            operation: SwapNativeCommand::Observe { context },
-        } = &decoded.command
-        else {
-            panic!("CODEC_NATIVE_VARIANT");
-        };
-        assert_eq!(context.agreement.external_gross, u128::MAX);
-        assert_eq!(context.agreement.fees.external_funding_max, u128::MAX);
-        assert_eq!(
-            context.quote.verify().unwrap(),
-            context.agreement.digest().unwrap()
-        );
-        assert_eq!(
-            serde_json::to_vec(&decoded).unwrap().as_slice(),
-            raw.as_slice()
-        );
-        let text = Zeroizing::new(String::from_utf8(raw.to_vec()).unwrap());
-        assert!(
-            decode_request(
-                text.replace("\"operation\":", "\"operation\":\"observe\",\"operation\":")
-                    .as_bytes()
-            )
-            .is_err()
-        );
-        assert!(
-            decode_request(
-                text.replace(
-                    "\"external_gross\":",
-                    "\"external_gross\":1,\"external_gross\":"
-                )
-                .as_bytes()
-            )
-            .is_err()
-        );
-        assert!(
-            decode_request(
-                text.replace("\"external_gross\":", "\"unknown\":1,\"external_gross\":")
-                    .as_bytes()
-            )
-            .is_err()
-        );
-        assert!(
-            decode_request(
-                text.replace(
-                    &u128::MAX.to_string(),
-                    "340282366920938463463374607431768211456"
-                )
-                .as_bytes()
-            )
-            .is_err()
-        );
-        assert!(decode_request(text.replace(&u128::MAX.to_string(), "1e38").as_bytes()).is_err());
-        assert!(decode_request(text.replace(&u128::MAX.to_string(), "-1").as_bytes()).is_err());
-    }
-    #[test]
-    fn native_effect_u128_round_trip_rejects_duplicate_unknown_and_malformed() {
-        // Codec-only data, deliberately no native lock or monetary authority.
-        let effect = PreparedEffect {
-            action: Action::ClaimCec,
-            agreement_digest: [1; 32],
-            adapter_version: 1,
-            payload: vec![2; 32],
-            payload_digest: [3; 32],
-            signer: SignerRef {
-                provider: "test-codec".into(),
-                key_reference: "codec".into(),
-                scheme: SignerScheme::CecNative,
-            },
-            fee: u128::MAX,
-            replacement_of: None,
-        };
-        let response = SwapNativeResponse::Prepared { effect };
-        let bytes = serde_json::to_vec(&response).unwrap();
-        let decoded: SwapNativeResponse = serde_json::from_slice(&bytes).unwrap();
-        let SwapNativeResponse::Prepared { effect } = decoded else {
-            panic!("CODEC_VARIANT");
-        };
-        assert_eq!(effect.fee, u128::MAX);
-        assert_eq!(
-            serde_json::to_vec(&SwapNativeResponse::Prepared { effect }).unwrap(),
-            bytes
-        );
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(
-            serde_json::from_str::<SwapNativeResponse>(
-                &text.replace("\"result\":", "\"result\":\"prepared\",\"result\":")
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<SwapNativeResponse>(
-                &text.replace("\"effect\":", "\"unknown\":1,\"effect\":")
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<SwapNativeResponse>(
-                &text.replace("\"fee\":", "\"fee\":1,\"fee\":")
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<SwapNativeResponse>(&text.replace(
-                &u128::MAX.to_string(),
-                "340282366920938463463374607431768211456"
-            ))
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<SwapNativeResponse>(
-                &text.replace(&u128::MAX.to_string(), "1.5")
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<SwapNativeResponse>(&text.replace(&u128::MAX.to_string(), "-1"))
-                .is_err()
-        );
-        assert!(
-            serde_json::from_str::<SwapNativeResponse>(
-                &text.replace(&u128::MAX.to_string(), "\"1\"")
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn obsolete_raw_address_payment_commands_are_unsupported() {
-        for command in ["send", "prepare", "release"] {
-            let mut raw = serde_json::json!({"schema": SCHEMA, "command": {
-                "command":command, "command_id":"11".repeat(16),
-            }});
-            if command != "release" {
-                raw["command"]["address"] = serde_json::json!("removed-predecessor-address");
-                raw["command"]["amount"] = serde_json::json!(1);
-            }
-            assert!(decode_request(&serde_json::to_vec(&raw).unwrap()).is_err());
-        }
-    }
-    #[test]
-    fn typed_request_raw_dispatch_preserves_closed_wire_and_bounds() {
+    fn retired_monetary_commands_refuse_without_conversion() {
         for command in [
-            TypedRuntimeCommand::Status,
-            TypedRuntimeCommand::Recover {
-                command_id: "01".repeat(16),
-                original_tx_id_hex: "11".repeat(32),
-            },
+            "recover",
+            "receive",
+            "swap_prepare",
+            "swap_prepared",
+            "swap_native",
+            "policy",
+            "export",
+            "history",
         ] {
-            let request = RuntimeRequest {
-                schema: SCHEMA.into(),
-                command,
-            };
-            let bytes = serde_json::to_vec(&request).unwrap();
-            let decoded: RuntimeRequest = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+            let request = serde_json::json!({"schema": SCHEMA, "command":{"command":command}});
+            assert!(decode_request(&serde_json::to_vec(&request).unwrap()).is_err());
         }
-        for raw in [
-            r#"{"command":"status","command":"stop"}"#,
-            r#"{"command":"status","unknown":1}"#,
-            r#"{"command":"send","command_id":"a","command_id":"b","address":"c","amount":1}"#,
-            r#"{"command":"not_a_command"}"#,
-            r#"{"command":1}"#,
-        ] {
-            assert!(serde_json::from_str::<TypedRuntimeCommand>(raw).is_err());
-        }
-        let huge = format!(
-            "{{\"command\":\"status\",\"unknown\":\"{}\"}}",
-            "x".repeat(MAX_FRAME)
-        );
-        assert!(serde_json::from_str::<TypedRuntimeCommand>(&huge).is_err());
-    }
-}
-
-#[cfg(test)]
-mod public_native_codec_tests {
-    use super::*;
-    use cec_swap_core::adapter::{Cursor, LegState};
-    #[test]
-    fn public_native_response_is_versioned_and_never_upgrades_legacy_seconds() {
-        let cursor = Cursor {
-            height: 2,
-            block_hash: [1; 32],
-            parent_hash: [2; 32],
-            native_time: 100,
-            undo_digest: [3; 32],
-        };
-        let historical = SwapNativeResponse::Observation {
-            state: LegState::Unfunded,
-            cursor: cursor.clone(),
-            common_now_latest: 101,
-            common_now_earliest: 100,
-        };
-        let raw = serde_json::to_vec(&historical).unwrap();
-        assert!(matches!(
-            serde_json::from_slice::<SwapNativeResponse>(&raw).unwrap(),
-            SwapNativeResponse::Observation { .. }
-        ));
-        let evidence = crate::swap_native::native_public_evidence(
-            LegState::Unfunded,
-            cursor,
-            cec_core::block_context::ConsensusTime {
-                seconds: 100,
-                nanos: 19,
-            },
-            [[4; 32], [5; 32]],
-            false,
-            101,
-        )
-        .unwrap();
-        let response = SwapNativeResponse::ObservationPublic {
-            version: 2,
-            evidence,
-            common_now_latest: 101,
-        };
-        let raw = serde_json::to_vec(&response).unwrap();
-        let decoded = serde_json::from_slice::<SwapNativeResponse>(&raw).unwrap();
-        assert!(
-            matches!(decoded, SwapNativeResponse::ObservationPublic { version: 2, ref evidence, .. }
-            if evidence.time.nanoseconds == 19 && !evidence.recipient_spendable)
-        );
-        let mut omitted: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        omitted["evidence"]["time"]
-            .as_object_mut()
-            .unwrap()
-            .remove("nanoseconds");
-        assert!(serde_json::from_value::<SwapNativeResponse>(omitted).is_err());
-        let mut wrong: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        wrong["result"] = serde_json::json!("observation");
-        assert!(serde_json::from_value::<SwapNativeResponse>(wrong).is_err());
     }
 }

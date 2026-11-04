@@ -1339,8 +1339,7 @@ impl Run {
         let mut inputs = Vec::new();
         for input in intent.as_ref().map(|i| i.inputs.as_slice()).unwrap_or(&[]) {
             inputs.push(json!({"nullifier":hex::encode(input),"locked":ck(owner.wallet.store.lock_data(input),"DIAGNOSTIC_INPUT_LOCK")?.is_some(),
-                "spent_at_selected_history":ck(owner.view.spend(input),"DIAGNOSTIC_INPUT_SPEND")?.map(hex::encode),
-                "sealed_at_selected_history":ck(owner.view.sealed_by(input),"DIAGNOSTIC_INPUT_SEAL")?.map(hex::encode)}));
+                "spent_at_selected_history":ck(owner.view.spend(input),"DIAGNOSTIC_INPUT_SPEND")?.map(hex::encode)}));
         }
         let mut frame_count = 0usize;
         let mut frame_hashes = Vec::new();
@@ -2156,9 +2155,8 @@ impl Run {
                 if reserve {
                     let nf = ck(opening.nullifier(secret.field()), "RESERVE_NULLIFIER")?.bytes();
                     need(
-                        ck(owner.view.spend(&nf), "RESERVE_SPENT_STATE")?.is_none()
-                            && ck(owner.view.sealed_by(&nf), "RESERVE_SEALED_STATE")?.is_none(),
-                        "UNTOUCHED_RESERVE_ALLOCATION_UNSPENT_UNSEALED",
+                        ck(owner.view.spend(&nf), "RESERVE_SPENT_STATE")?.is_none(),
+                        "UNTOUCHED_RESERVE_ALLOCATION_UNSPENT",
                     )?;
                     reserve_count += 1;
                 }
@@ -4922,9 +4920,8 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         == Some(std::ffi::OsStr::new(FRESH_SUPPLY_ROOT))
         || std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
             == Some(std::ffi::OsStr::new(RECOVERY_ROOT))
-        || std::env::var_os("CEC_NAM_PAYMENTS_ROOT").is_some_and(|root| {
-            cec_core::pndr_nam_s10_binding::is_fixture_root(Path::new(&root))
-        })
+        || std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
+            .is_some_and(|root| cec_core::pndr_nam_s10_binding::is_fixture_root(Path::new(&root)))
     {
         7_200_000_000_000
     } else {

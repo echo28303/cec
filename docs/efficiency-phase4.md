@@ -1,5 +1,11 @@
 # CEC Efficiency Phase 4
 
+Historical implementation/evidence note. [NAM-S11](../../cec-support/reports/CEC-NAM/S11/SUMMARY.md)
+removes superseded monetary, recovery, swap and archive paths described here.
+Retained results keep their original source/scope; use [current formats](current-data-formats.md)
+and the [NAM contract](nam-contract.md) for supported execution.
+
+
 This work follows `CEC-Efficiency-Phase4-v1.0.0` on the fixed Phase 3 C01 base
 `4d9fd0521edb9403849c771fdcec374729c592cb` (tree
 `7393ccfa8e64f1a2399af711b236573b6308b3f2`). The owned branch is

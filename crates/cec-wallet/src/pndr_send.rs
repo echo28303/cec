@@ -134,12 +134,9 @@ impl PndrProofIntent {
         }
         self.prove(crypto)
     }
-    pub(crate) fn command_id(&self) -> Id {
-        self.request.id
-    }
+
     fn prove(self, _crypto: &NativeCrypto) -> Result<PndrProofResult> {
-        if self.request.original.is_some()
-            || (self.outputs.is_empty() && self.supply.is_none() && self.contribution.is_none())
+        if (self.outputs.is_empty() && self.supply.is_none() && self.contribution.is_none())
             || self.outputs.len() > cec_nam::note::OUTPUTS
             || self.inputs.len() != self.request.inputs.len()
             || self
@@ -391,16 +388,7 @@ impl WalletV2 {
     /// The local IPC identifier is independently generated and durably joined
     /// to the full native command in the pre-signing reservation. Reopen reads
     /// this same mapping; no native hash prefix can select a different command.
-    pub(crate) fn pndr_local_command_id(&mut self, command: Id) -> Result<String> {
-        let request = self
-            .store
-            .pndr_send_request(&command)?
-            .ok_or(WalletError::UnknownOperation)?;
-        if request.command != command || request.local_command == [0; 16] {
-            return Err(WalletError::Artifact);
-        }
-        Ok(hex::encode(request.local_command))
-    }
+
     fn pndr_creation_data(
         command: Id,
         local_command: [u8; 16],
@@ -783,7 +771,6 @@ impl WalletV2 {
             | cec_nam::operation::Kind::Mint { .. } => (
                 IntentData {
                     id: command,
-                    original: None,
                     snapshot: CursorData {
                         height: view.height(),
                         state_hash: view.state_hash(),
@@ -791,9 +778,6 @@ impl WalletV2 {
                     anchor: view.root(),
                     inputs: vec![],
                     receiver: vec![],
-                    amount: 1,
-                    change: 0,
-                    change_index: None,
                     sequence: 0,
                     witnesses: vec![],
                     selection_hash: view.selection_hash(),
@@ -808,7 +792,6 @@ impl WalletV2 {
             draft.anchor = [0; 32];
         }
         draft.receiver = data.intent_commitment()?.to_vec();
-        draft.amount = (data.legs.len() as u64).max(1);
         if self.nam_owner()?.bytes() != sender.destination() {
             return Err(WalletError::Request);
         }
@@ -1057,7 +1040,6 @@ impl WalletV2 {
                     || selected_funding.is_some_and(|selected| !selected.contains(&note.nullifier))
                     || self.store.lock_data(&note.nullifier)?.is_some()
                     || view.spend(&note.nullifier).map_err(history)?.is_some()
-                    || view.sealed_by(&note.nullifier).map_err(history)?.is_some()
                 {
                     continue;
                 }
@@ -1120,7 +1102,6 @@ impl WalletV2 {
         Ok((
             IntentData {
                 id: command,
-                original: None,
                 snapshot: CursorData {
                     height: view.height(),
                     state_hash: view.state_hash(),
@@ -1136,9 +1117,6 @@ impl WalletV2 {
                     request.fee,
                 )
                 .to_vec(),
-                amount: request.legs.len() as u64,
-                change: 0,
-                change_index: None,
                 sequence: 0,
                 witnesses,
                 selection_hash: view.selection_hash(),
@@ -1163,11 +1141,10 @@ impl WalletV2 {
         let mut inputs = Vec::new();
         for (nf, path) in intent.inputs.iter().zip(&intent.witnesses) {
             if view.spend(nf).map_err(history)?.is_some()
-                || view.sealed_by(nf).map_err(history)?.is_some()
                 || self
                     .store
                     .lock_data(nf)?
-                    .is_none_or(|l| l.original != intent.id || l.current_child.is_some())
+                    .is_none_or(|l| l.original != intent.id)
             {
                 return Err(WalletError::RecoveryGuarded);
             }
@@ -1360,10 +1337,6 @@ impl WalletV2 {
             || retained.anchor != intent.request.anchor
             || retained.snapshot != intent.request.snapshot
             || retained.receiver != intent.request.receiver
-            || retained.amount != intent.request.amount
-            || retained.original != intent.request.original
-            || retained.change != intent.request.change
-            || retained.change_index != intent.request.change_index
             || retained.sequence != intent.request.sequence
             || retained.selection_hash != intent.request.selection_hash
             || retained.witnesses.len() != intent.request.witnesses.len()
@@ -1401,7 +1374,6 @@ impl WalletV2 {
             || result.genesis != view.genesis_hash()
             || result.inputs != intent.inputs
             || result.snapshot != intent.snapshot
-            || intent.original.is_some()
         {
             return Err(WalletError::Artifact);
         }
@@ -1437,9 +1409,7 @@ impl WalletV2 {
             return Err(WalletError::Artifact);
         }
         for nf in &intent.inputs {
-            if view.spend(nf).map_err(history)?.is_some()
-                || view.sealed_by(nf).map_err(history)?.is_some()
-            {
+            if view.spend(nf).map_err(history)?.is_some() {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
@@ -1790,11 +1760,10 @@ impl WalletV2 {
         }
         for nf in &intent.inputs {
             if view.spend(nf).map_err(history)?.is_some()
-                || view.sealed_by(nf).map_err(history)?.is_some()
                 || self
                     .store
                     .lock_data(nf)?
-                    .is_none_or(|l| l.original != row.tx || l.current_child.is_some())
+                    .is_none_or(|l| l.original != row.tx)
             {
                 release_refuse!("INPUT_RESERVATION");
             }
@@ -2068,7 +2037,6 @@ impl WalletV2 {
                 .map(|n| n.bytes())
                 .collect::<Vec<_>>()
                 != operation.candidate_scope
-            || operation.original.is_some()
         {
             return Err(WalletError::Artifact);
         }
@@ -2079,9 +2047,7 @@ impl WalletV2 {
         }
         Ok(CheckedInclusion {
             tx: row.tx,
-            original: None,
             consumed: operation.owned_real_inputs,
-            late_child: None,
             selection_hash: view.selection_hash(),
             expected_private_generation: self.store.generation(),
         })

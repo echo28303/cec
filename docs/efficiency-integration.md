@@ -1,5 +1,11 @@
 # Efficiency Phases 1–4 integration
 
+Historical implementation/evidence note. [NAM-S11](../../cec-support/reports/CEC-NAM/S11/SUMMARY.md)
+removes superseded monetary, recovery, swap and archive paths described here.
+Retained results keep their original source/scope; use [current formats](current-data-formats.md)
+and the [NAM contract](nam-contract.md) for supported execution.
+
+
 Integrated on the accepted S28 main base
 `cb3e39179cdfab6caa47d376031522a11286c932`, in the separate
 `codex/efficiency-phases-integration-20261024` workspace. The 16 completed phase

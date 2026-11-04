@@ -7,7 +7,6 @@ impl WalletStore {
         mut engine: IndexedStore,
         seed: [u8; 32],
         genesis: &cec_abci::genesis::ApplicationGenesis,
-        next_receiver: [u8; 11],
     ) -> Result<Self> {
         let ledger = genesis.ledger();
         let context = ledger.context();
@@ -30,11 +29,7 @@ impl WalletStore {
             binding: Some(BindingData {
                 config: context.config,
                 genesis: ledger.genesis_hash(),
-                fee: ledger.descriptor().fee(),
             }),
-            recovery_v2: ledger.descriptor().recovery_v2_enabled(),
-            next_receiver,
-            next_change: [0; 11],
             // This factory accepts exclusively new local directories. It is
             // not a seed-restore or an incomplete-history recovery route.
             seed_only_guard: false,
@@ -46,21 +41,10 @@ impl WalletStore {
             receipt_count: 0,
             event_count: 0,
             intent_count: 0,
-            resolution_cursor: 0,
             public_scan_count: 0,
-            swap_scan_count: 0,
-            swap_credit_objects: 0,
-            swap_credit_heads: 0,
-            swap_count: 0,
-            native_control_count: 0,
-            native_control_objects: 0,
-            native_control_heads: 0,
-            native_control_counts: [0; 4],
             active_ordinary: 0,
-            active_recovery: 0,
             admission: Admission {
                 ordinary_active: 4096,
-                recovery_reserve: 1024,
             },
             completion: CompletionBudget::default(),
         };

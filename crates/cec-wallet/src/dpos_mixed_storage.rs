@@ -46,7 +46,6 @@ struct ComponentRecord {
     results_hash: Hash,
     header_previous_app_hash: Hash,
     app_hash: Hash,
-    recovery_global_digest: Hash,
     paged_descriptor: Vec<u8>,
     paged_descriptor_sha: Hash,
     state_roots: Vec<ComponentStateRoot>,
@@ -383,7 +382,7 @@ impl IndexedStore {
         let time = public.block_context().time;
         let descriptor_sha = digest(&descriptor);
         let record = serde_json::to_vec(&ComponentRecord {
-            version: 5,
+            version: 6,
             context: context.clone(),
             wallet: self.anchor.wallet,
             height: public.height(),
@@ -408,7 +407,6 @@ impl IndexedStore {
             results_hash: [0; 32],
             header_previous_app_hash: [0; 32],
             app_hash: public.state_hash(),
-            recovery_global_digest: public.recovery_digest(),
             paged_descriptor: descriptor.clone(),
             paged_descriptor_sha: descriptor_sha,
             state_roots: roots,
@@ -469,7 +467,7 @@ impl IndexedStore {
             checked.history().map_err(metadata_error),
         )?;
         self.export_snapshot = Some(ExportSelection {
-            capacity: PublicationCapacity::Legacy,
+            capacity: PublicationCapacity::DposI5LocalV1,
             selected_head: selected.clone(),
             metadata_objects,
         });

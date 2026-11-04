@@ -5,7 +5,7 @@
 //! no predecessor monetary reader or old profile startup route is selected.
 
 use cec_core::{Id, cj};
-use cec_crypto::{NativeCrypto, ProfileArtifacts};
+use cec_crypto::NativeCrypto;
 use cec_ledger::{InitializationTrust, Ledger};
 use cec_nam::proof::Artifacts;
 use prost::Message;
@@ -693,53 +693,6 @@ impl ApplicationGenesis {
         check_control(&cancel, deadline)?;
         Ok(genesis)
     }
-    /// Retained caller boundary until the S06-S09 runtime port. Predecessor
-    /// initialization is unsupported; local authorization cannot enable it.
-    #[cfg(feature = "pndr-local-network-candidate")]
-    pub fn load_pndr_local_candidate(
-        helper: &Path,
-        engine_genesis: &Path,
-        expected_engine_sha256: Id,
-        expected_config_hash: Id,
-        profile: ProfileArtifacts<'_>,
-        authorization: &[u8],
-    ) -> Result<Self, BootstrapError> {
-        Self::load_pndr_local_candidate_with_cancel(
-            helper,
-            engine_genesis,
-            expected_engine_sha256,
-            expected_config_hash,
-            profile,
-            authorization,
-            Arc::new(AtomicBool::new(false)),
-            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
-        )
-    }
-
-    /// Refuse predecessor initialization after checking cancellation/deadline.
-    #[cfg(feature = "pndr-local-network-candidate")]
-    pub fn load_pndr_local_candidate_with_cancel(
-        helper: &Path,
-        engine_genesis: &Path,
-        expected_engine_sha256: Id,
-        expected_config_hash: Id,
-        profile: ProfileArtifacts<'_>,
-        authorization: &[u8],
-        cancel: Arc<AtomicBool>,
-        deadline: Instant,
-    ) -> Result<Self, BootstrapError> {
-        let _ = (
-            helper,
-            engine_genesis,
-            expected_engine_sha256,
-            expected_config_hash,
-            profile,
-            authorization,
-        );
-        check_control(&cancel, deadline)?;
-        Err(BootstrapError::Contract)
-    }
-
     /// Component callback injection only: the supplied ledger and crypto have
     /// already passed real native verification. This does not authenticate a
     /// CometBFT executable/genesis or enable native engine startup.
@@ -773,86 +726,6 @@ impl ApplicationGenesis {
             native_executable: None,
         }
     }
-    pub fn load(
-        helper: &Path,
-        engine_genesis: &Path,
-        expected_engine_sha256: Id,
-        expected_config_hash: Id,
-        profile: ProfileArtifacts<'_>,
-    ) -> Result<Self, BootstrapError> {
-        Self::load_with_cancel(
-            helper,
-            engine_genesis,
-            expected_engine_sha256,
-            expected_config_hash,
-            profile,
-            Arc::new(AtomicBool::new(false)),
-            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
-        )
-    }
-    /// Retained caller signature for S06-S09. Refuses before profile parsing,
-    /// native process launch, private setup or monetary state selection.
-    pub fn load_with_cancel(
-        helper: &Path,
-        engine_genesis: &Path,
-        expected_engine_sha256: Id,
-        expected_config_hash: Id,
-        profile: ProfileArtifacts<'_>,
-        cancel: Arc<AtomicBool>,
-        deadline: Instant,
-    ) -> Result<Self, BootstrapError> {
-        let _ = (
-            helper,
-            engine_genesis,
-            expected_engine_sha256,
-            expected_config_hash,
-            profile,
-        );
-        check_control(&cancel, deadline)?;
-        Err(BootstrapError::Contract)
-    }
-
-    /// Retained offline caller boundary; predecessor initialization refuses.
-    #[cfg(feature = "pndr-ledger-candidate")]
-    pub fn load_pndr_evaluation(
-        helper: &Path,
-        engine_genesis: &Path,
-        expected_engine_sha256: Id,
-        expected_config_hash: Id,
-        profile: ProfileArtifacts<'_>,
-    ) -> Result<Self, BootstrapError> {
-        Self::load_pndr_evaluation_with_cancel(
-            helper,
-            engine_genesis,
-            expected_engine_sha256,
-            expected_config_hash,
-            profile,
-            Arc::new(AtomicBool::new(false)),
-            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
-        )
-    }
-
-    #[cfg(feature = "pndr-ledger-candidate")]
-    pub fn load_pndr_evaluation_with_cancel(
-        helper: &Path,
-        engine_genesis: &Path,
-        expected_engine_sha256: Id,
-        expected_config_hash: Id,
-        profile: ProfileArtifacts<'_>,
-        cancel: Arc<AtomicBool>,
-        deadline: Instant,
-    ) -> Result<Self, BootstrapError> {
-        let _ = (
-            helper,
-            engine_genesis,
-            expected_engine_sha256,
-            expected_config_hash,
-            profile,
-        );
-        check_control(&cancel, deadline)?;
-        Err(BootstrapError::Contract)
-    }
-
     /// Load the sole current monetary wrapper using complete-artifact and roster/
     /// limits descriptor pins selected independently of supplied app-state bytes.
     pub fn load_nam(
@@ -892,8 +765,7 @@ impl ApplicationGenesis {
         if artifacts.identity() != trusted.genesis.proof {
             return Err(BootstrapError::Contract);
         }
-        // Retained control/recovery consumers still receive this shared runtime
-        // object. NAM monetary verification uses only the supplied NAM artifacts.
+        // NAM verification uses the supplied independently pinned artifacts.
         let crypto = Arc::new(NativeCrypto::new());
         check_control(&cancel, deadline)?;
         let hash = hex::encode(expected_engine_sha256);
@@ -1212,110 +1084,6 @@ mod tests {
         assert!(native_validators(&request).is_ok());
         request.validators[2].power += 1;
         assert!(native_validators(&request).is_err());
-    }
-
-    fn missing_profile() -> ProfileArtifacts<'static> {
-        ProfileArtifacts {
-            profile: None,
-            lock: None,
-            verification_key: None,
-            cargo_lock: None,
-        }
-    }
-
-    #[test]
-    fn predecessor_load_refuses_before_profile_input_or_native_paths_are_used() {
-        let error = ApplicationGenesis::load(
-            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
-            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
-            [0; 32],
-            [0; 32],
-            missing_profile(),
-        )
-        .err()
-        .unwrap();
-        assert!(matches!(error, BootstrapError::Contract));
-        assert_eq!(error.to_string(), "ENGINE_GENESIS_CONTRACT_MISMATCH");
-    }
-
-    #[test]
-    fn cancelled_load_refuses_before_profile_or_native_start_without_paths_in_error() {
-        let error = ApplicationGenesis::load_with_cancel(
-            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
-            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
-            [0; 32],
-            [0; 32],
-            missing_profile(),
-            Arc::new(AtomicBool::new(true)),
-            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
-        )
-        .err()
-        .unwrap();
-        assert!(matches!(
-            &error,
-            BootstrapError::Native(NativeError::Cancelled)
-        ));
-        assert_eq!(error.to_string(), "NATIVE_VERIFIER_CANCELLED");
-    }
-    #[cfg(feature = "pndr-ledger-candidate")]
-    #[test]
-    fn cancelled_pndr_evaluation_load_refuses_before_profile_or_native_start() {
-        let error = ApplicationGenesis::load_pndr_evaluation_with_cancel(
-            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
-            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
-            [0; 32],
-            [0; 32],
-            missing_profile(),
-            Arc::new(AtomicBool::new(true)),
-            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
-        )
-        .err()
-        .unwrap();
-        assert!(matches!(
-            &error,
-            BootstrapError::Native(NativeError::Cancelled)
-        ));
-        assert_eq!(error.to_string(), "NATIVE_VERIFIER_CANCELLED");
-    }
-    #[cfg(feature = "pndr-local-network-candidate")]
-    #[test]
-    fn cancelled_local_admission_refuses_before_profile_or_native_start() {
-        let error = ApplicationGenesis::load_pndr_local_candidate_with_cancel(
-            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
-            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
-            [0; 32],
-            [0; 32],
-            missing_profile(),
-            b"not an authorization",
-            Arc::new(AtomicBool::new(true)),
-            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
-        )
-        .err()
-        .unwrap();
-        assert!(matches!(
-            &error,
-            BootstrapError::Native(NativeError::Cancelled)
-        ));
-        assert_eq!(error.to_string(), "NATIVE_VERIFIER_CANCELLED");
-    }
-    #[test]
-    fn expired_load_refuses_before_profile_or_native_start_without_paths_in_error() {
-        let error = ApplicationGenesis::load_with_cancel(
-            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
-            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
-            [0; 32],
-            [0; 32],
-            missing_profile(),
-            Arc::new(AtomicBool::new(false)),
-            Instant::now(),
-        )
-        .err()
-        .unwrap();
-        assert!(matches!(
-            &error,
-            BootstrapError::Native(NativeError::Timeout)
-        ));
-        assert_eq!(error.to_string(), "NATIVE_VERIFIER_TIMEOUT");
     }
 
     fn limits() -> GenesisLimits {

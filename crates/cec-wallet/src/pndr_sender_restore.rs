@@ -108,8 +108,6 @@ fn retained_by(current: &Statement, retained: &Statement) -> bool {
 
 fn owner_controls<'a>(pair: &Pair, providers: [&'a CatalogObjects; 2]) -> Result<Vec<&'a [u8]>> {
     let tag: &[u8] = match pair.capacity {
-        Capacity::Legacy => b"PNDRS12V\x02",
-        Capacity::S18LabV1 => b"PNDRS12V\x03",
         Capacity::S28LocalV1 | Capacity::DposI5LocalV1 => S28_CONTROL_TAG,
     };
     let mut seen = BTreeSet::new();
@@ -187,9 +185,8 @@ fn archive_objects(
     maps: &[BTreeMap<Association, &[u8]>; 2],
     archive_codec: cec_abci::pndr_transport::ArchiveCodec,
 ) -> Result<Option<Vec<Vec<u8>>>> {
-    use cec_abci::pndr_transport::ArchiveCodec;
     // Admission is selected once by the owner configuration. Match the pinned
-    // reader's retained-version compatibility without trying a second reader.
+    // current reader without trying another codec.
     archive_reader_tag(current.capacity, archive_codec)?;
     let max_objects = 1 + usize::try_from(archive_codec.sealed_stream_limit())
         .map_err(|_| WalletError::Limit)?
@@ -215,23 +212,7 @@ fn archive_objects(
         if !root.starts_with(b"PNDRS12R") {
             return Ok(None);
         }
-        let maximum_version = match archive_codec {
-            ArchiveCodec::J3 => 3,
-            ArchiveCodec::J4 => 4,
-            ArchiveCodec::J5 => 5,
-            ArchiveCodec::J6 => 6,
-            ArchiveCodec::S28LocalV1 | ArchiveCodec::DposI5LocalV1 => 0x28,
-        };
-        if root.get(8).is_none_or(|version| {
-            if matches!(
-                archive_codec,
-                ArchiveCodec::S28LocalV1 | ArchiveCodec::DposI5LocalV1
-            ) {
-                !root.starts_with(S28_CAPSULE_TAG)
-            } else {
-                !(3..=maximum_version).contains(version)
-            }
-        }) {
+        if !root.starts_with(S28_CAPSULE_TAG) {
             return Err(WalletError::Artifact);
         }
         let start = closure
@@ -260,38 +241,6 @@ fn archive_objects(
 }
 
 impl PinnedArchiveWorker {
-    /// Original-only DATA restoration. `current` must come from normal
-    /// authenticated journal enumeration/reconciliation, never a controller's
-    /// remembered selection. Its certificate is not freshness or write
-    /// authority: the returned store remains guarded until genuine history,
-    /// recovery FENCE and current two-provider authority activation succeed.
-    /// Every retained owner intent is checked; an unadopted candidate refuses
-    /// rather than silently losing a possible outgoing obligation.
-    pub(crate) fn recover_discovered_sender_archive(
-        &self,
-        original: &Original,
-        backend: &Path,
-        pair: &Pair,
-        current: &Committed,
-        committed_history: &[Committed],
-        providers: [&CatalogObjects; 2],
-        private_root: &Path,
-        absent_quarantine: &Path,
-    ) -> Result<GuardedJointRecovery> {
-        self.recover_discovered_sender_archive_mode(
-            original,
-            backend,
-            pair,
-            current,
-            committed_history,
-            providers,
-            private_root,
-            absent_quarantine,
-            false,
-            cec_abci::pndr_transport::ArchiveCodec::J3,
-        )
-    }
-
     pub(crate) fn recover_discovered_sender_archive_for_codec(
         &self,
         original: &Original,
@@ -315,34 +264,6 @@ impl PinnedArchiveWorker {
             absent_quarantine,
             false,
             archive_codec,
-        )
-    }
-
-    /// Explicit stopped-phase resume. Authentication and original-only archive
-    /// opening are identical to fresh recovery; existing quarantine DATA must
-    /// match the independently opened archive exactly and remains guarded.
-    pub(crate) fn resume_discovered_sender_archive(
-        &self,
-        original: &Original,
-        backend: &Path,
-        pair: &Pair,
-        current: &Committed,
-        committed_history: &[Committed],
-        providers: [&CatalogObjects; 2],
-        private_root: &Path,
-        quarantine: &Path,
-    ) -> Result<GuardedJointRecovery> {
-        self.recover_discovered_sender_archive_mode(
-            original,
-            backend,
-            pair,
-            current,
-            committed_history,
-            providers,
-            private_root,
-            quarantine,
-            true,
-            cec_abci::pndr_transport::ArchiveCodec::J3,
         )
     }
 
@@ -497,7 +418,7 @@ impl PinnedArchiveWorker {
             return Err(WalletError::Network);
         }
         archive_reader_tag(pair.capacity, archive_codec)?;
-        if pair.capacity.is_extended_local() {
+        {
             s28_archive_authority(private_root, original)?;
         }
         let maps = catalog_maps(pair, providers)?;
@@ -562,7 +483,7 @@ mod tests {
 
     fn pair() -> Pair {
         Pair {
-            capacity: Capacity::S18LabV1,
+            capacity: Capacity::S28LocalV1,
             original: [7; 160],
             domains: [1u8, 2].map(|n| Domain {
                 service: [n; 32],
@@ -580,7 +501,7 @@ mod tests {
         a
     }
     fn fixture() -> (Pair, Statement, [Vec<(Association, Vec<u8>)>; 2]) {
-        fixture_for_capsule(3)
+        fixture_for_capsule(0x28)
     }
     fn fixture_for_capsule(version: u8) -> (Pair, Statement, [Vec<(Association, Vec<u8>)>; 2]) {
         let mut pair = pair();
@@ -593,11 +514,7 @@ mod tests {
         let objects = [
             capsule,
             vec![42; 64],
-            if pair.capacity == Capacity::S28LocalV1 {
-                [S28_CONTROL_TAG, b"component-control"].concat()
-            } else {
-                b"PNDRS12V\x03component-control".to_vec()
-            },
+            [S28_CONTROL_TAG, b"component-control"].concat(),
         ];
         let providers = [0u8, 1].map(|domain| {
             objects
@@ -647,7 +564,7 @@ mod tests {
         let original = Original(pair.original);
         let codec = ArchiveCodec::DposI5LocalV1;
         assert!(imported_guarded_archive_context(&original, &pair, &current, codec).is_ok());
-        for codec in [ArchiveCodec::J3, ArchiveCodec::S28LocalV1] {
+        for codec in [ArchiveCodec::S28LocalV1] {
             assert!(matches!(
                 imported_guarded_archive_context(&original, &pair, &current, codec),
                 Err(WalletError::RecoveryGuarded)
@@ -700,7 +617,7 @@ mod tests {
     #[test]
     fn s19_second_domain_only_control_is_not_hidden() {
         let (pair, statement, mut providers) = fixture();
-        let extra = b"PNDRS12V\x03second-domain-only".to_vec();
+        let extra = [S28_CONTROL_TAG, b"second-domain-only"].concat();
         providers[1].push((association(40, &extra), extra.clone()));
         let controls = owner_controls(&pair, [&providers[0], &providers[1]]).unwrap();
         assert!(controls.len() == 2 && controls.contains(&extra.as_slice()));
@@ -781,7 +698,7 @@ mod tests {
             &fence,
             &publication,
             &maps,
-            cec_abci::pndr_transport::ArchiveCodec::J3,
+            current_archive_codec(pair.capacity),
         )
         .unwrap()
         .unwrap();
@@ -793,45 +710,30 @@ mod tests {
                     .collect::<Vec<_>>()
         );
         assert!(
-            archive_objects(
-                &fence,
-                &fence,
-                &maps,
-                cec_abci::pndr_transport::ArchiveCodec::J3
-            )
-            .unwrap()
-            .is_none()
+            archive_objects(&fence, &fence, &maps, current_archive_codec(pair.capacity))
+                .unwrap()
+                .is_none()
         );
     }
     #[test]
-    fn selected_archive_reader_preserves_retained_versions_and_refuses_future_capsules() {
+    fn current_archive_reader_refuses_old_and_unknown_capsules() {
         use cec_abci::pndr_transport::ArchiveCodec;
-        for (version, codec, accepted) in [
-            (3, ArchiveCodec::J3, true),
-            (4, ArchiveCodec::J3, false),
-            (4, ArchiveCodec::J4, true),
-            (5, ArchiveCodec::J4, false),
-            (3, ArchiveCodec::J5, true),
-            (5, ArchiveCodec::J5, true),
-            (6, ArchiveCodec::J5, false),
-            (3, ArchiveCodec::J6, true),
-            (5, ArchiveCodec::J6, true),
-            (6, ArchiveCodec::J6, true),
-            (2, ArchiveCodec::J6, false),
-            (7, ArchiveCodec::J6, false),
-        ] {
+        for version in [2, 3, 4, 5, 6, 7, 0x28, 0x29] {
             let (pair, publication, providers) = fixture_for_capsule(version);
             let maps = catalog_maps(&pair, [&providers[0], &providers[1]]).unwrap();
-            let result = archive_objects(&publication, &publication, &maps, codec);
-            if accepted {
+            let result =
+                archive_objects(&publication, &publication, &maps, ArchiveCodec::S28LocalV1);
+            if version == 0x28 {
                 assert!(result.unwrap().is_some());
             } else {
                 assert!(matches!(result, Err(WalletError::Artifact)));
             }
         }
-        let (pair, mut publication, providers) = fixture_for_capsule(6);
-        publication.capacity = Capacity::Legacy;
+        let (pair, mut publication, providers) = fixture_for_capsule(0x28);
+        publication.capacity = Capacity::DposI5LocalV1;
         let maps = catalog_maps(&pair, [&providers[0], &providers[1]]).unwrap();
-        assert!(archive_objects(&publication, &publication, &maps, ArchiveCodec::J6).is_err());
+        assert!(
+            archive_objects(&publication, &publication, &maps, ArchiveCodec::S28LocalV1).is_err()
+        );
     }
 }

@@ -360,9 +360,6 @@ impl LocalPndrAuthorization {
             } else {
                 !matches!(descriptor.members().len(), 4 | 9)
             }
-            || descriptor.recovery_enabled()
-            || descriptor.recovery_v2_enabled()
-            || descriptor.swaps_enabled()
             || descriptor::hex_id(&m["network_id_hex"])? != descriptor.network_id()
             || descriptor::hex_id(&m["config_hash_hex"])? != config
             || descriptor::hex_id(&m["genesis_hash_hex"])? != genesis
@@ -699,7 +696,6 @@ mod binding_tests {
                 .unwrap()
                 .network_admission_allowed()
             );
-            assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
         }
     }
     #[test]

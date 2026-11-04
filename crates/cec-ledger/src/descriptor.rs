@@ -18,16 +18,6 @@ use std::{collections::BTreeSet, str::FromStr, sync::Arc};
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 /// Prospective P8 K12 owner-shape bound for prepaid dependency capacity.
 pub const P8_OWNER_CANDIDATE_BYTES: usize = 16 * 1024;
-// Retained interface names for the S09 recovery and swap consumer ports. Current
-// NAM has no runtime recovery/supply/swap operation until its complete transition.
-pub const RECOVERY_CONTRACT: &str = "cec-safe-contention-recovery-v1";
-pub const RECOVERY_V2_CONTRACT: &str = "cec-recovery-convergence-v2";
-pub const SWAP_CONTRACT: &str = "cec-frozen-native-swaps-v1.1";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Cec,
-    BftControl,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_transaction_bytes: usize,
@@ -88,15 +78,6 @@ fn positive(v: &Value) -> Result<usize> {
     .map_err(|_| LedgerError::Descriptor)
 }
 impl NetworkDescriptor {
-    /// Predecessor/self-authenticating descriptors cannot select current state.
-    /// S06-S09 callers must supply the independently authenticated NAM genesis.
-    pub fn parse(_raw: &[u8]) -> Result<Self> {
-        Err(LedgerError::Descriptor)
-    }
-    #[cfg(feature = "pndr-ledger-candidate")]
-    pub fn parse_pndr_evaluation(_raw: &[u8]) -> Result<Self> {
-        Err(LedgerError::Descriptor)
-    }
     pub fn parse_nam(
         raw: &[u8],
         genesis: &Genesis,
@@ -697,9 +678,6 @@ impl NetworkDescriptor {
     pub fn resource_policy(&self) -> ResourcePolicy {
         self.policy
     }
-    pub fn is_pndr_public_candidate(&self) -> bool {
-        false
-    }
     pub fn network_admission_allowed(&self) -> bool {
         if self.financial_handover_enabled() && !self.dpos_native_financial() {
             return false;
@@ -753,34 +731,8 @@ impl NetworkDescriptor {
         }
         c.identity().map_err(LedgerError::Nam)
     }
-    // Old cryptographic consumer ports (S06-S09) retain this type only; current
-    // evaluator never dispatches through PaymentProfile or a predecessor parser.
-    pub fn payment_profile(&self) -> cec_crypto::PaymentProfile {
-        cec_crypto::PaymentProfile::Legacy
-    }
     pub fn receipt_profile(&self) -> cec_core::certificate::ReceiptProfile {
         cec_core::certificate::ReceiptProfile::Nam
-    }
-    pub fn mode(&self) -> Mode {
-        Mode::Cec
-    }
-    pub fn recovery_enabled(&self) -> bool {
-        false
-    }
-    pub fn recovery_v2_enabled(&self) -> bool {
-        false
-    }
-    pub fn swaps_enabled(&self) -> bool {
-        false
-    }
-    pub fn swap_capacity_protected(&self) -> bool {
-        false
-    }
-    pub fn swap_fee_policy_id(&self) -> Option<Id> {
-        None
-    }
-    pub fn fee(&self) -> u64 {
-        0
     }
     pub fn limits(&self) -> Limits {
         self.limits

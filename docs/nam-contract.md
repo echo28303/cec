@@ -619,11 +619,13 @@ Preparation is provisional when PrepareProposal has no engine hash; it creates
 no holding, and all authoritative activation/stage boundaries refuse it.
 FinalizeBlock supplies the actual engine hash before state hashing. Holding
 credits, fee digest/total, commitments, spend/applied indexes and history share
-one atomic guarded commit. There is no debit or distribution API.
+one atomic guarded commit. Authenticated native blocks consume that holding once
+through the existing S+F accountant as specified in [the fee contract](nam-fees.md).
+There is no wallet debit or distribution API.
 
 The current depth-32 memory and persistent trees use the same NAM Poseidon
 relation as S04. `NAMTREE1`/`NAMTD001`, `CECPAY03`, current NAM state descriptors
-and `cec-paged-ledger-nam-v3` descriptors / `CEC-STORE-NAM-4` replay records refuse
+and `cec-paged-ledger-nam-v4` descriptors / `CEC-STORE-NAM-5` replay records refuse
 displaced formats. The canonical state hash, paged head and guarded writer
 commit the exact protected-rights state; reopen revalidates its equality to
 authenticated initialization. Ordinary transfers preserve those rights.

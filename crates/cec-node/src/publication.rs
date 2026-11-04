@@ -11,7 +11,6 @@ use crate::{
 };
 use cec_api::Result;
 use cec_core::wire::{Phase, put_bytes};
-use cec_ledger::Mode;
 use cec_network::fixed;
 use cec_store::PublicationArtifact;
 use futures::{StreamExt, stream};
@@ -162,9 +161,6 @@ pub(crate) async fn run(node: Arc<Node>) {
 }
 
 async fn run_loop(node: LoopSource) {
-    if loop_source!(&node, |node| node.descriptor.mode(), |_script| Mode::Cec) != Mode::Cec {
-        return;
-    }
     let mut after = None;
     let mut completed_passes = 0u32;
     let mut peer_cursor = 0usize;

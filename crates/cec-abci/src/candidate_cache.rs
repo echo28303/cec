@@ -192,15 +192,7 @@ impl CandidateCache {
             .entries()
             .iter()
             .try_fold(0usize, |sum, e| sum.checked_add(e.len()))
-            .and_then(|bytes| {
-                candidate_charge(
-                    bytes,
-                    prepared
-                        .payments()
-                        .len()
-                        .checked_add(prepared.delta().recovery_controls().len())?,
-                )
-            });
+            .and_then(|bytes| candidate_charge(bytes, prepared.payments().len()));
         let Some(charge) = charge.filter(|n| *n <= MAX_BYTES) else {
             crate::callback_metrics::candidate_retention_refused(charge.is_none());
             return;

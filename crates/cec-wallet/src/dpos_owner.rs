@@ -600,7 +600,10 @@ impl CurrentWallet {
         self.wallet.store.check_native_writable()?;
         let head = self.wallet.store.joint_head()?;
         if !head.requires_publication_archive()
-            || head.publication_capacity() != cec_core::pndr_publication::Capacity::DposI5LocalV1
+            || head
+                .publication_capacity()
+                .map_err(|_| WalletError::History)?
+                != cec_core::pndr_publication::Capacity::DposI5LocalV1
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1055,15 +1058,10 @@ impl CurrentWallet {
                 .map_err(|_| WalletError::History)?
                 .is_some()
                 || self
-                    .view
-                    .sealed_by(nf)
-                    .map_err(|_| WalletError::History)?
-                    .is_some()
-                || self
                     .wallet
                     .store
                     .lock_data(nf)?
-                    .is_none_or(|l| l.original != plan.id || l.current_child.is_some())
+                    .is_none_or(|l| l.original != plan.id)
             {
                 return Err(WalletError::RecoveryGuarded);
             }

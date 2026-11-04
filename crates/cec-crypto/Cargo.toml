@@ -5,19 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pndr-private-candidate = []
-pndr-public-candidate = ["pndr-private-candidate"]
-pndr-ledger-candidate = ["pndr-public-candidate"]
+pndr-private-candidate = ["dep:rand_core", "dep:rand_core_10", "dep:rand_10"]
+pndr-ledger-candidate = ["pndr-private-candidate"]
 local-fault-tests = []
 
 [dependencies]
 cec-nam = { path = "../cec-nam" }
-orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "std", "multicore", "zeroize"] }
-incrementalmerkletree = "=0.9.0"
-nonempty = "=0.11.0"
-rand_core = { version = "=0.6.4", features = ["getrandom"] }
-rand_core_10 = { package = "rand_core", version = "=0.10.1" }
-rand_10 = { package = "rand", version = "=0.10.2", default-features = false, features = ["sys_rng"] }
+orchard = { version = "=0.16.0", default-features = false, features = ["std", "zeroize"] }
+rand_core = { version = "=0.6.4", features = ["getrandom"], optional = true }
+rand_core_10 = { package = "rand_core", version = "=0.10.1", optional = true }
+rand_10 = { package = "rand", version = "=0.10.2", default-features = false, features = ["sys_rng"], optional = true }
 # AMEND-004: main lock retains 1.9.0; the standalone PNDR experiment pins 1.9.1.
 zeroize = ">=1.9.0, <=1.9.1"
 sha2.workspace = true

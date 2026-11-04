@@ -19,7 +19,6 @@ const REQUEST: &[u8] = b"PNDR-NATIVE-COORD-v1\n";
 const RESPONSE: &[u8] = b"PNDR-NATIVE-COORD-RESULT-v1\n";
 const MAX_RESPONSE: usize = 65536;
 const MAX_REQUEST: usize = 64 * 1024 * 1024 + 32768;
-const S23_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
 thread_local! {
     static REQUEST_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -51,43 +50,6 @@ pub fn request_deadline_scope(deadline: Instant) -> RequestDeadlineScope {
 }
 pub fn current_request_deadline() -> Option<Instant> {
     REQUEST_DEADLINE.with(Cell::get)
-}
-
-fn s23_request_budget(endpoint: &Path, capacity: Capacity, op: u8) -> Option<Duration> {
-    if capacity != Capacity::S18LabV1 {
-        return None;
-    }
-    let root = Path::new(S23_ROOT);
-    if ![
-        "p/c.sock",
-        "p2/c.sock",
-        "s/c.sock",
-        "rescue-01/p/c.sock",
-        "rescue-01/s/c.sock",
-        "rescue-01/j2/c.sock",
-        "rescue-01/j3/c.sock",
-    ]
-    .iter()
-    .any(|suffix| endpoint.as_os_str() == root.join(suffix).as_os_str())
-    {
-        return None;
-    }
-    let remote = matches!(op, 1 | 2 | 17..=21 | 23 | 32..=34);
-    Some(Duration::from_secs(
-        if matches!(op, 3 | 17 | 21)
-            && endpoint.as_os_str() == root.join("rescue-01/p/c.sock").as_os_str()
-            || matches!(op, 32 | 33)
-                && endpoint.as_os_str() == root.join("rescue-01/s/c.sock").as_os_str()
-        {
-            1810
-        } else if matches!(op, 3 | 32) {
-            910
-        } else if remote {
-            610
-        } else {
-            130
-        },
-    ))
 }
 
 fn remaining(deadline: Instant) -> std::io::Result<Duration> {
@@ -336,13 +298,8 @@ pub fn connect_owner_nonblocking(endpoint: &Path) -> Result<UnixStream> {
 }
 /// Owner startup selects the reviewed archive codec together with the pinned
 /// coordinator/owner worker. A candidate cannot select or widen these bounds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveCodec {
-    #[default]
-    J3,
-    J4,
-    J5,
-    J6,
     S28LocalV1,
     DposI5LocalV1,
 }
@@ -350,10 +307,6 @@ impl ArchiveCodec {
     /// Exact plaintext ceiling of the explicitly selected owner codec.
     pub fn raw_archive_limit(self) -> u64 {
         match self {
-            Self::J3 => 1_300_000,
-            Self::J4 => 1_304_372,
-            Self::J5 => 1_367_352,
-            Self::J6 => 1_516_887,
             Self::S28LocalV1 | Self::DposI5LocalV1 => {
                 cec_core::pndr_publication::S28Local::RAW_ARCHIVE_BYTES
             }
@@ -363,19 +316,14 @@ impl ArchiveCodec {
     /// Actual owner sealing independently enforces this same selected limit.
     pub fn sealed_stream_limit(self) -> u64 {
         match self {
-            Self::J3 | Self::J4 => 1_500_000,
-            Self::J5 => 1_572_864,
-            Self::J6 => 1_638_400,
             Self::S28LocalV1 | Self::DposI5LocalV1 => {
                 cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES
             }
         }
     }
     fn check_archive_admission(self, archive_length: u64, descriptor_length: usize) -> Result<()> {
-        // Existing J3/J4/J5 and explicitly approved J6 plaintext bounds retain
-        // the unchanged 4096-byte descriptor. The actual owner codec enforces
-        // its selected sealed-stream bound; this is not a provider
-        // storage, funding, or ordinary-payment admission grant.
+        // The owner independently enforces the selected sealed-stream bound.
+        // This check grants no storage, funding or financial admission authority.
         if archive_length == 0
             || archive_length > self.raw_archive_limit()
             || descriptor_length == 0
@@ -392,37 +340,21 @@ pub struct UnixTransport {
     archive_codec: ArchiveCodec,
 }
 impl UnixTransport {
-    pub fn new(endpoint: &Path) -> Result<Self> {
-        Self::new_for_capacity(endpoint, Capacity::Legacy)
-    }
-    pub fn new_for_capacity(endpoint: &Path, capacity: Capacity) -> Result<Self> {
-        Self::new_for_capacity_with_archive_codec(endpoint, capacity, ArchiveCodec::J3)
-    }
     pub fn new_for_capacity_with_archive_codec(
         endpoint: &Path,
         capacity: Capacity,
         archive_codec: ArchiveCodec,
     ) -> Result<Self> {
         validate_endpoint(endpoint)?;
-        if matches!(
-            archive_codec,
-            ArchiveCodec::J4 | ArchiveCodec::J5 | ArchiveCodec::J6
-        ) && capacity != Capacity::S18LabV1
-        {
-            return Err(Error::Guarded);
-        }
         let expected_local = match archive_codec {
-            ArchiveCodec::S28LocalV1 => Some(Capacity::S28LocalV1),
-            ArchiveCodec::DposI5LocalV1 => Some(Capacity::DposI5LocalV1),
-            _ => None,
+            ArchiveCodec::S28LocalV1 => Capacity::S28LocalV1,
+            ArchiveCodec::DposI5LocalV1 => Capacity::DposI5LocalV1,
         };
-        if expected_local != capacity.is_extended_local().then_some(capacity) {
+        if expected_local != capacity {
             return Err(Error::Guarded);
         }
-        if capacity.is_extended_local() {
-            cec_core::pndr_s28_grant::verify_local_endpoint_files(endpoint, capacity.identity())
-                .map_err(|_| Error::Guarded)?;
-        }
+        cec_core::pndr_s28_grant::verify_local_endpoint_files(endpoint, capacity.identity())
+            .map_err(|_| Error::Guarded)?;
         Ok(Self {
             endpoint: endpoint.to_path_buf(),
             capacity,
@@ -434,78 +366,27 @@ impl UnixTransport {
         if body.len() > MAX_REQUEST {
             return Err(Error::Protocol);
         }
-        if self.capacity.is_extended_local() {
-            cec_core::pndr_s28_grant::verify_local_endpoint_files(
-                &self.endpoint,
-                self.capacity.identity(),
-            )
-            .map_err(|_| Error::Guarded)?;
-            let maximum = if op == 24 {
-                cec_core::pndr_publication::S28Local::MAX_INVENTORY_BYTES
-            } else {
-                self.capacity.max_body()
-            };
-            let deadline = admitted_s28_deadline(op)?;
-            let stream = connect_owner_nonblocking(&self.endpoint).inspect_err(|error| {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "PNDR_NATIVE_TRANSPORT_REFUSAL op={op} phase=CONNECT error={error:?} dispatched=false",
-                );
-            })?;
-            return selected_exchange_bounded(stream, op, body, deadline, maximum, true);
-        }
-        if let Some(budget) = s23_request_budget(&self.endpoint, self.capacity, op) {
-            admitted_deadline(budget)?;
-            let stream = connect_owner_nonblocking(&self.endpoint)?;
-            let deadline = admitted_deadline(budget)?;
-            return selected_exchange(stream, op, body, deadline);
-        }
-        let mut stream = connect_owner_nonblocking(&self.endpoint)?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(600)))
-            .map_err(|_| Error::Io)?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(600)))
-            .map_err(|_| Error::Io)?;
-        let ambiguous = || {
-            if op == 3 || op == 17 {
-                Error::UnknownDecision
-            } else {
-                Error::Unavailable
-            }
+        cec_core::pndr_s28_grant::verify_local_endpoint_files(
+            &self.endpoint,
+            self.capacity.identity(),
+        )
+        .map_err(|_| Error::Guarded)?;
+        let maximum = if op == 24 {
+            cec_core::pndr_publication::S28Local::MAX_INVENTORY_BYTES
+        } else {
+            self.capacity.max_body()
         };
-        stream
-            .write_all(REQUEST)
-            .and_then(|_| stream.write_all(&[op]))
-            .and_then(|_| stream.write_all(&(body.len() as u64).to_be_bytes()))
-            .and_then(|_| stream.write_all(body))
-            .map_err(|_| ambiguous())?;
-        stream
-            .shutdown(std::net::Shutdown::Write)
-            .map_err(|_| ambiguous())?;
-        let mut magic = vec![0; RESPONSE.len()];
-        stream.read_exact(&mut magic).map_err(|_| ambiguous())?;
-        if magic != RESPONSE {
-            return Err(Error::Protocol);
-        }
-        let mut status = [0];
-        stream.read_exact(&mut status).map_err(|_| ambiguous())?;
-        let mut length = [0; 8];
-        stream.read_exact(&mut length).map_err(|_| ambiguous())?;
-        let length = usize::try_from(u64::from_be_bytes(length)).map_err(|_| Error::Protocol)?;
-        if length > MAX_RESPONSE {
-            return Err(Error::Protocol);
-        }
-        let mut out = vec![0; length];
-        stream.read_exact(&mut out).map_err(|_| ambiguous())?;
-        let mut tail = [0];
-        if stream.read(&mut tail).map_err(|_| ambiguous())? != 0 {
-            return Err(Error::Protocol);
-        }
-        status_result(status[0])?;
-        Ok(out)
+        let deadline = admitted_s28_deadline(op)?;
+        let stream = connect_owner_nonblocking(&self.endpoint).inspect_err(|error| {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "PNDR_NATIVE_TRANSPORT_REFUSAL op={op} phase=CONNECT error={error:?} dispatched=false",
+            );
+        })?;
+        selected_exchange_bounded(stream, op, body, deadline, maximum, true)
     }
 }
+#[cfg(test)]
 fn selected_exchange(
     stream: UnixStream,
     op: u8,
@@ -674,16 +555,7 @@ impl Transport for UnixTransport {
         let mut body = command.to_vec();
         body.extend(candidate);
         let raw = self.request(23, &body)?;
-        let mut r = Reader::new(&raw);
-        let n = r.byte()? as usize;
-        if n > 16 {
-            return Err(Error::Protocol);
-        }
-        let records = (0..n)
-            .map(|_| r.blob(1024).map(|v| v.to_vec()))
-            .collect::<Result<Vec<_>>>()?;
-        r.end()?;
-        Ok(records)
+        decode_escape_lookup(&raw)
     }
     fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
         if !self.request(4, &candidate.encode())?.is_empty() {
@@ -692,6 +564,19 @@ impl Transport for UnixTransport {
         Ok(())
     }
 }
+fn decode_escape_lookup(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut r = Reader::new(raw);
+    let n = r.byte()? as usize;
+    if n > 16 {
+        return Err(Error::Protocol);
+    }
+    let records = (0..n)
+        .map(|_| r.blob(1024).map(|v| v.to_vec()))
+        .collect::<Result<Vec<_>>>()?;
+    r.end()?;
+    Ok(records)
+}
+
 fn status_error(status: u8) -> Result<Error> {
     Ok(match status {
         1 => Error::Unavailable,
@@ -739,13 +624,9 @@ fn observation(raw: &[u8], capacity: Capacity) -> Result<Observation> {
     }
     let mut r = Reader::new(raw);
     let snapshot = r.blob(1024)?.to_vec();
-    let n = if capacity.is_extended_local() {
-        usize::from(u16::from_be_bytes(
-            r.take(2)?.try_into().map_err(|_| Error::Protocol)?,
-        ))
-    } else {
-        usize::from(r.byte()?)
-    };
+    let n = usize::from(u16::from_be_bytes(
+        r.take(2)?.try_into().map_err(|_| Error::Protocol)?,
+    ));
     let maximum = capacity.max_transactions() * 3;
     if n > maximum {
         return Err(Error::Protocol);
@@ -767,11 +648,8 @@ mod observation_tests {
         let mut raw = Vec::new();
         raw.extend(1u32.to_be_bytes());
         raw.push(1);
-        if capacity == Capacity::S28LocalV1 {
-            raw.extend(count.to_be_bytes());
-        } else {
-            raw.push(u8::try_from(count).unwrap());
-        }
+        let _ = capacity;
+        raw.extend(count.to_be_bytes());
         for _ in 0..count {
             raw.extend(1u32.to_be_bytes());
             raw.push(2);
@@ -780,7 +658,7 @@ mod observation_tests {
     }
 
     #[test]
-    fn s28_complete_suffix_uses_authenticated_capacity_and_preserves_old_bound() {
+    fn current_complete_suffix_uses_authenticated_capacity() {
         let current = Capacity::S28LocalV1;
         for count in [69, 132, 256, (current.max_transactions() * 3) as u16] {
             let frame = suffix_frame(count, current);
@@ -788,15 +666,6 @@ mod observation_tests {
                 observation(&frame, current).unwrap().suffix.len(),
                 usize::from(count)
             );
-            for old in [Capacity::Legacy, Capacity::S18LabV1] {
-                assert!(observation(&frame, old).is_err());
-            }
-        }
-        for old in [Capacity::Legacy, Capacity::S18LabV1] {
-            let frame = suffix_frame(48, old);
-            assert!(observation(&frame, old).is_ok());
-            assert!(observation(&frame, current).is_err());
-            assert!(observation(&suffix_frame(49, old), old).is_err());
         }
         let excessive = u16::try_from(current.max_transactions() * 3 + 1).unwrap();
         assert!(observation(&suffix_frame(excessive, current), current).is_err());
@@ -834,9 +703,6 @@ mod observation_tests {
             assert_eq!(provider.snapshot, [1; 315]);
             assert_eq!(provider.suffix.len(), usize::from(count));
             assert!(provider.suffix.iter().all(|record| record == &[2; 243]));
-        }
-        for old in [Capacity::Legacy, Capacity::S18LabV1] {
-            assert!(observations(&outer, old).is_err());
         }
         let mut trailing = outer.clone();
         trailing.push(0);
@@ -1005,363 +871,6 @@ mod tests {
     }
 
     #[test]
-    fn archive_admission_preserves_j3_and_requires_explicit_bounded_j4() {
-        // C: codec admission boundaries, not native financial verification.
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "pndr-codec-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let scratch = Scratch(root);
-        let endpoint = scratch.0.join("c.sock");
-        let listener = UnixListener::bind(&endpoint).unwrap();
-        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let legacy = UnixTransport::new(&endpoint).unwrap();
-        assert_eq!(legacy.archive_codec, ArchiveCodec::J3);
-        for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
-            let original = UnixTransport::new_for_capacity(&endpoint, capacity).unwrap();
-            assert_eq!(original.archive_codec, ArchiveCodec::J3);
-            assert_eq!(original.check_archive_admission(1_300_000, 4096), Ok(()));
-            assert_eq!(
-                original.check_archive_admission(1_300_001, 4096),
-                Err(Error::Guarded)
-            );
-            assert_eq!(
-                original.check_archive_admission(1_302_984, 1537),
-                Err(Error::Guarded)
-            );
-        }
-        assert!(matches!(
-            UnixTransport::new_for_capacity_with_archive_codec(
-                &endpoint,
-                Capacity::Legacy,
-                ArchiveCodec::J4
-            ),
-            Err(Error::Guarded)
-        ));
-        let selected = UnixTransport::new_for_capacity_with_archive_codec(
-            &endpoint,
-            Capacity::S18LabV1,
-            ArchiveCodec::J4,
-        )
-        .unwrap();
-        assert_eq!(selected.check_archive_admission(1_302_984, 1537), Ok(()));
-        assert_eq!(selected.check_archive_admission(1_304_372, 4096), Ok(()));
-        assert_eq!(
-            selected.check_archive_admission(1_304_373, 4096),
-            Err(Error::Guarded)
-        );
-        for codec in [ArchiveCodec::J3, ArchiveCodec::J4] {
-            for lengths in [(0, 1), (1, 0), (1, 4097)] {
-                assert_eq!(
-                    codec.check_archive_admission(lengths.0, lengths.1),
-                    Err(Error::Guarded)
-                );
-            }
-        }
-        // Even direct transport publication refuses before touching a provider.
-        // The authority and joint-head additionally enforce this same pure
-        // admission before a new publication WAL can be retained.
-        let archive = vec![0u8; 1_304_373];
-        let binding = NativeBinding {
-            parent: [0; 32],
-            head: [1; 32],
-            private_manifest: [2; 32],
-            public_record: [3; 32],
-            command: [4; 32],
-            command_kind: 1,
-            archive_digest: [5; 32],
-            archive_length: archive.len() as u64,
-        };
-        assert!(matches!(
-            selected.publish(&binding, &[0; 1537], &archive),
-            Err(Error::Guarded)
-        ));
-        assert!(matches!(
-            legacy.publish(&binding, &[0; 1537], &archive),
-            Err(Error::Guarded)
-        ));
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-    }
-
-    #[test]
-    fn archive_admission_j5_is_explicit_and_preserves_predecessor_bounds() {
-        // C: selected codec boundaries, not financial/protection evidence.
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "pndr-j5-codec-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let scratch = Scratch(root);
-        let endpoint = scratch.0.join("c.sock");
-        let listener = UnixListener::bind(&endpoint).unwrap();
-        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let original = UnixTransport::new_for_capacity(&endpoint, Capacity::S18LabV1).unwrap();
-        assert_eq!(original.archive_codec, ArchiveCodec::J3);
-        for codec in [ArchiveCodec::J3, ArchiveCodec::J4] {
-            let old = UnixTransport::new_for_capacity_with_archive_codec(
-                &endpoint,
-                Capacity::S18LabV1,
-                codec,
-            )
-            .unwrap();
-            assert_eq!(
-                old.check_archive_admission(codec.raw_archive_limit(), 4096),
-                Ok(())
-            );
-            assert_eq!(
-                old.check_archive_admission(codec.raw_archive_limit() + 1, 4096),
-                Err(Error::Guarded)
-            );
-            assert_eq!(
-                old.check_archive_admission(1_322_851, 1537),
-                Err(Error::Guarded)
-            );
-            assert_eq!(codec.sealed_stream_limit(), 1_500_000);
-        }
-        assert!(matches!(
-            UnixTransport::new_for_capacity_with_archive_codec(
-                &endpoint,
-                Capacity::Legacy,
-                ArchiveCodec::J5,
-            ),
-            Err(Error::Guarded)
-        ));
-        let selected = UnixTransport::new_for_capacity_with_archive_codec(
-            &endpoint,
-            Capacity::S18LabV1,
-            ArchiveCodec::J5,
-        )
-        .unwrap();
-        assert_eq!(ArchiveCodec::J5.raw_archive_limit(), 1_367_352);
-        assert_eq!(ArchiveCodec::J5.sealed_stream_limit(), 1_572_864);
-        assert_eq!(selected.check_archive_admission(1_322_851, 1537), Ok(()));
-        assert_eq!(selected.check_archive_admission(1_367_352, 4096), Ok(()));
-        for (archive, descriptor) in [(1_367_353, 4096), (1, 4097), (0, 1), (1, 0)] {
-            assert_eq!(
-                selected.check_archive_admission(archive, descriptor),
-                Err(Error::Guarded)
-            );
-        }
-        let archive = vec![0u8; 1_367_353];
-        let binding = NativeBinding {
-            parent: [0; 32],
-            head: [1; 32],
-            private_manifest: [2; 32],
-            public_record: [3; 32],
-            command: [4; 32],
-            command_kind: 2,
-            archive_digest: [5; 32],
-            archive_length: archive.len() as u64,
-        };
-        assert!(matches!(
-            selected.publish(&binding, &[0; 1537], &archive),
-            Err(Error::Guarded)
-        ));
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-    }
-
-    #[test]
-    fn archive_admission_j6_is_explicit_and_preserves_predecessor_bounds() {
-        // C: pure codec admission and refusal before provider contact.
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "pndr-j6-codec-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let scratch = Scratch(root);
-        let endpoint = scratch.0.join("c.sock");
-        let listener = UnixListener::bind(&endpoint).unwrap();
-        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        assert_eq!(
-            UnixTransport::new_for_capacity(&endpoint, Capacity::S18LabV1)
-                .unwrap()
-                .archive_codec,
-            ArchiveCodec::J3
-        );
-        for codec in [ArchiveCodec::J3, ArchiveCodec::J4, ArchiveCodec::J5] {
-            assert_eq!(
-                codec.check_archive_admission(codec.raw_archive_limit(), 4096),
-                Ok(())
-            );
-            assert_eq!(
-                codec.check_archive_admission(codec.raw_archive_limit() + 1, 4096),
-                Err(Error::Guarded)
-            );
-            assert_eq!(
-                codec.check_archive_admission(1_516_887, 1537),
-                Err(Error::Guarded)
-            );
-        }
-        assert!(matches!(
-            UnixTransport::new_for_capacity_with_archive_codec(
-                &endpoint,
-                Capacity::Legacy,
-                ArchiveCodec::J6,
-            ),
-            Err(Error::Guarded)
-        ));
-        let selected = UnixTransport::new_for_capacity_with_archive_codec(
-            &endpoint,
-            Capacity::S18LabV1,
-            ArchiveCodec::J6,
-        )
-        .unwrap();
-        assert_eq!(ArchiveCodec::J6.raw_archive_limit(), 1_516_887);
-        assert_eq!(ArchiveCodec::J6.sealed_stream_limit(), 1_638_400);
-        assert_eq!(selected.check_archive_admission(1_516_887, 4096), Ok(()));
-        for (archive, descriptor) in [(1_516_888, 4096), (1, 4097), (0, 1), (1, 0)] {
-            assert_eq!(
-                selected.check_archive_admission(archive, descriptor),
-                Err(Error::Guarded)
-            );
-        }
-        let archive = vec![0u8; 1_516_888];
-        let binding = NativeBinding {
-            parent: [0; 32],
-            head: [1; 32],
-            private_manifest: [2; 32],
-            public_record: [3; 32],
-            command: [4; 32],
-            command_kind: 2,
-            archive_digest: [5; 32],
-            archive_length: archive.len() as u64,
-        };
-        assert!(matches!(
-            selected.publish(&binding, &[0; 1537], &archive),
-            Err(Error::Guarded)
-        ));
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-    }
-
-    #[test]
-    fn s23_budgets_require_exact_endpoint_capacity_and_operation() {
-        let root = Path::new(S23_ROOT);
-        for name in [
-            "p/c.sock",
-            "p2/c.sock",
-            "s/c.sock",
-            "rescue-01/p/c.sock",
-            "rescue-01/s/c.sock",
-            "rescue-01/j2/c.sock",
-            "rescue-01/j3/c.sock",
-        ] {
-            assert_eq!(
-                s23_request_budget(&root.join(name), Capacity::S18LabV1, 3),
-                Some(Duration::from_secs(if name == "rescue-01/p/c.sock" {
-                    1810
-                } else {
-                    910
-                }))
-            );
-            assert_eq!(
-                s23_request_budget(&root.join(name), Capacity::S18LabV1, 32),
-                Some(Duration::from_secs(if name == "rescue-01/s/c.sock" {
-                    1810
-                } else {
-                    910
-                }))
-            );
-            for op in [1, 2, 17, 18, 19, 20, 21, 23, 33, 34] {
-                assert_eq!(
-                    s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
-                    Some(Duration::from_secs(
-                        if name == "rescue-01/p/c.sock" && matches!(op, 17 | 21)
-                            || name == "rescue-01/s/c.sock" && op == 33
-                        {
-                            1810
-                        } else {
-                            610
-                        }
-                    ))
-                );
-            }
-            for op in [4, 24] {
-                assert_eq!(
-                    s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
-                    Some(Duration::from_secs(130))
-                );
-            }
-            assert_eq!(
-                s23_request_budget(&root.join(name), Capacity::Legacy, 3),
-                None
-            );
-        }
-        for name in [
-            "p/c.sock/extra",
-            "p3/c.sock",
-            "rescue-01/p2/c.sock",
-            "rescue-01/j1/c.sock",
-            "rescue-01/j4/c.sock",
-            "rescue-01/j20/c.sock",
-            "rescue-02/j2/c.sock",
-            "j2/c.sock",
-            "rescue-01/j2/other.sock",
-            "rescue-01/j2/c.sock/extra",
-            "rescue-01/j2/./c.sock",
-            "rescue-01/j2//c.sock",
-            "rescue-01/j2/../j2/c.sock",
-            "rescue-01/j30/c.sock",
-            "rescue-02/j3/c.sock",
-            "j3/c.sock",
-            "rescue-01/j3/other.sock",
-            "rescue-01/j3/c.sock/extra",
-            "rescue-01/j3/./c.sock",
-            "rescue-01/j3//c.sock",
-            "rescue-01/j3/../j3/c.sock",
-            "rescue-02/p/c.sock",
-            "rescue-01/p/../p/c.sock",
-            "p/./c.sock",
-            "p//c.sock",
-            "p/other.sock",
-        ] {
-            assert_eq!(
-                s23_request_budget(&root.join(name), Capacity::S18LabV1, 3),
-                None
-            );
-        }
-        assert_eq!(
-            s23_request_budget(Path::new("p/c.sock"), Capacity::S18LabV1, 3),
-            None
-        );
-    }
-
-    #[test]
-    fn s23_publication_budget_requires_complete_parent_allowance() {
-        let endpoint = Path::new(S23_ROOT).join("rescue-01/p/c.sock");
-        let budget = s23_request_budget(&endpoint, Capacity::S18LabV1, 3).unwrap();
-        assert_eq!(budget, Duration::from_secs(1810));
-        let now = Instant::now();
-        {
-            let _short = request_deadline_scope(now + Duration::from_secs(1809));
-            assert_eq!(admitted_deadline(budget), Err(Error::Unavailable));
-        }
-        {
-            let _parent = request_deadline_scope(now + Duration::from_secs(21600));
-            assert!(admitted_deadline(budget).is_ok());
-            let short = now + Duration::from_secs(1809);
-            let _short = request_deadline_scope(short);
-            let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
-            assert_eq!(current_request_deadline(), Some(short));
-            assert_eq!(admitted_deadline(budget), Err(Error::Unavailable));
-        }
-    }
-    #[test]
     fn s28_full_workload_budgets_require_full_fit_in_original_parent() {
         assert!(current_request_deadline().is_none());
         for op in 0..=u8::MAX {
@@ -1396,48 +905,6 @@ mod tests {
             assert_eq!(s28_request_budget(op), budget);
         }
     }
-    #[test]
-    fn s23_retained_financial_budget_is_exact_and_requires_full_parent() {
-        let root = Path::new(S23_ROOT);
-        for op in [3, 17, 21] {
-            let budget =
-                s23_request_budget(&root.join("rescue-01/p/c.sock"), Capacity::S18LabV1, op)
-                    .unwrap();
-            assert_eq!(budget, Duration::from_secs(1810));
-            for name in ["p/c.sock", "rescue-01/s/c.sock", "rescue-01/j3/c.sock"] {
-                assert_eq!(
-                    s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
-                    Some(Duration::from_secs(if op == 3 { 910 } else { 610 }))
-                );
-            }
-            assert_eq!(
-                s23_request_budget(&root.join("rescue-01/p/c.sock"), Capacity::Legacy, op),
-                None
-            );
-            let now = Instant::now();
-            {
-                let _ample = request_deadline_scope(now + Duration::from_secs(21600));
-                assert!(admitted_deadline(budget).is_ok());
-            }
-            let _short = request_deadline_scope(now + Duration::from_secs(1809));
-            let _cannot_widen = request_deadline_scope(now + Duration::from_secs(10800));
-            assert_eq!(admitted_deadline(budget), Err(Error::Unavailable));
-            assert!(admitted_deadline(Duration::from_secs(610)).is_ok());
-        }
-        for op in [32, 33] {
-            assert_eq!(
-                s23_request_budget(&root.join("rescue-01/s/c.sock"), Capacity::S18LabV1, op),
-                Some(Duration::from_secs(1810))
-            );
-            for name in ["s/c.sock", "rescue-01/p/c.sock", "rescue-01/j3/c.sock"] {
-                assert_eq!(
-                    s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
-                    Some(Duration::from_secs(if op == 32 { 910 } else { 610 }))
-                );
-            }
-        }
-    }
-
     #[test]
     fn request_scope_takes_minimum_restores_and_does_not_cross_threads() {
         assert!(current_request_deadline().is_none());
@@ -1609,35 +1076,32 @@ mod tests {
             stream.write_all(&bytes).map_err(|_| Error::Io)?;
             Ok(())
         });
-        let result = UnixTransport::new(&endpoint)
-            .and_then(|transport| transport.lookup_escapes([1; 32], [2; 32]));
+        let mut request_body = [1; 64];
+        request_body[32..].fill(2);
+        let result = selected_exchange(
+            connect_owner_nonblocking(&endpoint)?,
+            23,
+            &request_body,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .and_then(|raw| decode_escape_lookup(&raw));
         server.join().map_err(|_| Error::Io)??;
         result
     }
 
     #[test]
     fn publication_statement_read_bound_uses_selected_capacity() {
-        let statement = vec![0; Capacity::Legacy.max_statement() + 1];
+        let capacity = Capacity::S28LocalV1;
+        let statement = vec![0; capacity.max_statement()];
         let mut raw = (statement.len() as u32).to_be_bytes().to_vec();
         raw.extend(&statement);
         raw.push(5);
         for _ in 0..5 {
             raw.extend(0u32.to_be_bytes());
         }
-        assert!(matches!(
-            publication(&raw, Capacity::Legacy),
-            Err(Error::Protocol)
-        ));
-        // Transport returns bounded DATA; Authority still authenticates its contents.
-        assert_eq!(
-            publication(&raw, Capacity::S18LabV1).unwrap().statement,
-            statement
-        );
-        let over = (Capacity::S18LabV1.max_statement() as u32 + 1).to_be_bytes();
-        assert!(matches!(
-            publication(&over, Capacity::S18LabV1),
-            Err(Error::Protocol)
-        ));
+        assert_eq!(publication(&raw, capacity).unwrap().statement, statement);
+        let over = (capacity.max_statement() as u32 + 1).to_be_bytes();
+        assert!(matches!(publication(&over, capacity), Err(Error::Protocol)));
     }
 
     #[test]

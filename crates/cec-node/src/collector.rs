@@ -11,7 +11,6 @@ use cec_core::{
     certificate::{Certificate, Receipt, Vote},
     wire::{Frame, Phase, Reader, put_bytes},
 };
-use cec_ledger::Mode;
 use cec_network::fixed;
 use cec_store::{ArtifactKind, VoteOutcome};
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -20,13 +19,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-
-#[cfg(test)]
-#[path = "a4_successor_peer_tests.rs"]
-mod a4_successor_peer_tests;
-#[cfg(test)]
-#[path = "publish_reference_collector_tests.rs"]
-mod publish_reference_collector_tests;
 
 pub fn request_id() -> Result<[u8; 16]> {
     let mut id = [0; 16];
@@ -183,10 +175,9 @@ pub(crate) async fn phase(
     let stage = match phase {
         Phase::Reserve => Stage::Reserve,
         Phase::Publish => Stage::Publish,
-        Phase::Recover => Stage::Recover,
         Phase::ConditionalPublish => return Err(Code::Malformed),
     };
-    peer::cheap_payment_for(&node, &payment, if phase == Phase::Recover { 2 } else { 1 })?;
+    peer::cheap_payment(&node, &payment)?;
     if (phase == Phase::Publish) != rc.is_some() {
         return Err(Code::Malformed);
     }
@@ -233,7 +224,6 @@ pub(crate) async fn phase(
                                 admission.reservation_space()?;
                             }
                             let result = match phase {
-                                Phase::Recover => writer.recover(&payment),
                                 Phase::Publish => {
                                     let rc = rc.as_ref().ok_or(Code::Malformed)?;
                                     if admission.descriptor.dpos_native_financial()
@@ -299,7 +289,6 @@ pub(crate) async fn phase(
                         match phase {
                             Phase::Reserve => 1,
                             Phase::Publish => 3,
-                            Phase::Recover => 11,
                             Phase::ConditionalPublish => return Err(Code::Malformed),
                         },
                         reference_body.as_deref().unwrap_or(&body),
@@ -352,9 +341,7 @@ pub(crate) async fn phase(
     }
     let mut votes: Vec<Vote> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    let mut guarded = false;
     while let Some((index, origin, result)) = jobs.next().await {
-        guarded |= matches!(&result, Err(Code::RecoveryGuarded));
         let mut diagnostic = summary.result(&result);
         diagnostic.peer_index = Some(index);
         diagnostic.origin = origin;
@@ -389,11 +376,7 @@ pub(crate) async fn phase(
             return result;
         }
     }
-    let code = if phase == Phase::Recover && guarded {
-        Code::RecoveryGuarded
-    } else {
-        Code::Unavailable
-    };
+    let code = Code::Unavailable;
     summary.outcome = Outcome::Exhausted;
     summary.code = Some(code);
     node.metrics.diagnostic(summary);
@@ -508,33 +491,12 @@ pub(crate) async fn test_publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u
 }
 async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     let tx = node.payment_id(&payment)?;
-    let recovery = peer::payment_kind(&node, &payment)? == 2;
-    if node.descriptor.mode() == Mode::BftControl {
-        let mut entry = Vec::new();
-        put_bytes(&mut entry, &payment).map_err(error::core)?;
-        node.metrics.bench_event(Diagnostic::new(
-            Some(tx),
-            Stage::EngineSubmit,
-            Origin::Local,
-            Outcome::Started,
-        ));
-        let result = node.engine.submit(&entry).await;
-        node.metrics.diagnostic(
-            Diagnostic::new(
-                Some(tx),
-                Stage::EngineSubmit,
-                Origin::Local,
-                Outcome::Started,
-            )
-            .result(&result),
-        );
-        return result;
-    }
+    peer::cheap_payment(&node, &payment)?;
     let mut receipt = retained(node.clone(), tx, 4).await;
     let mut retained_candidate = receipt.is_some();
     let payment = Arc::new(payment);
     let preferences = Arc::new(publish_reference::Preferences::default());
-    let mut reservation = if receipt.is_none() && !recovery {
+    let mut reservation = if receipt.is_none() {
         retained(node.clone(), tx, 2).await
     } else {
         None
@@ -558,36 +520,14 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                     Err(_) => {
                         receipt = None;
                         retained_candidate = false;
-                        if !recovery {
-                            reservation = retained(node.clone(), tx, 2).await;
-                        }
+                        reservation = retained(node.clone(), tx, 2).await;
                     }
                 }
             }
             // Valid historical receipts remain relayable while a financial
             // handover pauses only new signatures.
             node.require_ready()?;
-            if receipt.is_none() && recovery {
-                match phase(
-                    node.clone(),
-                    payment.clone(),
-                    None,
-                    Phase::Recover,
-                    attempt,
-                    preferences.clone(),
-                )
-                .await
-                {
-                    Ok(certificate) => {
-                        receipt = Some(
-                            Receipt::encode_recovery(&payment, &certificate)
-                                .map_err(error::core)?,
-                        );
-                    }
-                    Err(Code::RecoveryGuarded) => return Err(Code::RecoveryGuarded),
-                    Err(_) => {}
-                }
-            } else if receipt.is_none() {
+            if receipt.is_none() {
                 if reservation.is_none()
                     && let Ok(rc) = phase(
                         node.clone(),

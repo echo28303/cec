@@ -24,7 +24,7 @@ fn linked_exits_capacity(role: Role) {
     let mut seed = [0; 32];
     rand_core::OsRng.fill_bytes(&mut seed);
     let secret = crate::nam_spending_secret(&seed).unwrap();
-    let metadata = metadata_for_context(&context, seed, 0);
+    let metadata = metadata_for_context(&context, seed);
     let mut store = from_engine(
         IndexedStore::component_create(
             &root.join("base"),
@@ -427,7 +427,7 @@ fn mixed_role_exits_reserve_each_chain_without_cross_role_merge_promise() {
     let mut seed = [0; 32];
     rand_core::OsRng.fill_bytes(&mut seed);
     let secret = crate::nam_spending_secret(&seed).unwrap();
-    let metadata = metadata_for_context(&context, seed, 0);
+    let metadata = metadata_for_context(&context, seed);
     let mut store = from_engine(
         IndexedStore::component_create(
             &root.join("base"),

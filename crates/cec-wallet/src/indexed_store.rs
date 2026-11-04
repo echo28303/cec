@@ -200,9 +200,7 @@ impl FrozenExport {
         remaining_generations: u64,
         remaining_objects: u64,
     ) -> Result<S28ArchiveBudget> {
-        if !self.reader.export_capacity().is_extended_local() {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        {}
         let usage = self.reader.count_export(s28_export_limits())?;
         let growth = remaining_generations
             .checked_mul(S28Local::GENERATION_GROWTH_BYTES)
@@ -215,7 +213,7 @@ impl FrozenExport {
         )?;
         let mut hash = Sha256::new();
         hash.update(b"CEC-S28-EXACT-ANCESTRY-RESERVE-v1\0");
-        hash.update(self.reader.export_capacity().identity());
+        hash.update(self.reader.export_capacity()?.identity());
         hash.update(self.selection_hash);
         for n in [
             self.generation(),
@@ -283,11 +281,7 @@ impl FrozenExport {
         crate::wallet_store::pndr_recovery::retained_escape_projection_from_data(reader, operation)
     }
     pub(crate) fn check_archive_binding(&mut self, digest: Hash, length: u64) -> Result<()> {
-        let bound = if self.reader.export_capacity().is_extended_local() {
-            S28Local::RAW_ARCHIVE_BYTES
-        } else {
-            4 * 1024 * 1024
-        };
+        let bound = { S28Local::RAW_ARCHIVE_BYTES };
         let usage = self.reader.count_export(ArchiveExportLimits {
             max_archive_bytes: bound,
             max_seen_files: bound / 36,
@@ -345,7 +339,9 @@ impl FrozenExport {
             .and_then(|n| i64::try_from(n).ok().map(|_| n))
             .ok_or(WalletError::Limit)?;
         self.reader.check_current()?;
+        let capacity = self.reader.export_capacity()?;
         Ok(PreparedNativeExport {
+            capacity,
             frozen: self,
             destination: destination.to_owned(),
             temporary,
@@ -664,6 +660,7 @@ fn check_s28_generation_growth(
 }
 /// Opaque source-bound plan; only the maintained count pass constructs it.
 pub(crate) struct PreparedNativeExport {
+    capacity: PublicationCapacity,
     frozen: FrozenExport,
     destination: PathBuf,
     temporary: PathBuf,
@@ -685,8 +682,8 @@ impl PreparedNativeExport {
         hash.update(self.frozen.reader.anchor.generation.to_le_bytes());
         hash.update(self.usage.archive_bytes.to_le_bytes());
         hash.update(self.usage.seen_files.to_le_bytes());
-        if self.frozen.reader.export_capacity().is_extended_local() {
-            hash.update(self.frozen.reader.export_capacity().identity());
+        {
+            hash.update(self.capacity.identity());
             hash.update(self.usage.ciphertext_ancestry_bytes.to_le_bytes());
         }
         hash.update(self.usage.stream_sha256);
@@ -875,8 +872,8 @@ impl ExportStream {
             ciphertext_ancestry_bytes: self.ancestry_bytes,
         }
     }
-    fn select_capacity(&mut self, capacity: PublicationCapacity, generation: u64) -> Result<()> {
-        if capacity.is_extended_local() {
+    fn select_capacity(&mut self, _capacity: PublicationCapacity, generation: u64) -> Result<()> {
+        {
             // Generation zero is retained too. This is a count of complete
             // private generations, never a pruning or ancestry omission rule.
             if generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64 {
@@ -1126,7 +1123,7 @@ impl IndexedStore {
             return Err(WalletError::JournalRollback);
         }
         store.load_joint_manifest()?;
-        if store.export_capacity().is_extended_local() {
+        if store.export_capacity().is_ok() {
             store.audit_s28_retained_growth()?;
         }
         Ok(store)
@@ -1338,29 +1335,39 @@ impl IndexedStore {
         authority
             .check_native_context(head.expected_context(), self.anchor.wallet)
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        if !expected.is_extended_local()
-            || authority.capacity() != expected
+        if authority.capacity() != expected
             || self
                 .local_capacity_installed
                 .is_some_and(|old| old != expected)
-            || (head.publication_capacity() != PublicationCapacity::Legacy
-                && head.publication_capacity() != expected)
+            || head
+                .publication_capacity()
+                .ok()
+                .is_some_and(|selected| selected != expected)
         {
             return Err(WalletError::RecoveryGuarded);
         }
         if head.replay_height().map_err(joint_error)? > expected.max_native_height() {
             return Err(WalletError::Limit);
         }
-        let enrolled = head.publication_capacity() == expected;
+        let enrolled = head.publication_capacity().ok() == Some(expected);
         if enrolled {
             self.audit_s28_retained_growth()?;
         } else if self.local_capacity_installed.is_none() {
-            let mut snapshot = self.prepare_export()?;
-            let usage = snapshot.reader.count_export(s28_export_limits())?;
-            if self.anchor.generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64 {
-                return Err(WalletError::Limit);
+            // The independently checked authority selects the current capacity
+            // for this read-only initial audit. Refusal cannot leave it installed.
+            self.local_capacity_installed = Some(expected);
+            let initial = (|| {
+                let mut snapshot = self.prepare_export()?;
+                let usage = snapshot.reader.count_export(s28_export_limits())?;
+                if self.anchor.generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64 {
+                    return Err(WalletError::Limit);
+                }
+                check_s28_initial_usage(usage)
+            })();
+            if let Err(error) = initial {
+                self.local_capacity_installed = None;
+                return Err(error);
             }
-            check_s28_initial_usage(usage)?;
         }
         self.local_capacity_installed = Some(expected);
         Ok(())
@@ -1480,7 +1487,7 @@ impl IndexedStore {
             manifest: private.manifest_cipher_sha,
         };
         let selection = ExportSelection {
-            capacity: self.export_capacity(),
+            capacity: self.export_capacity()?,
             selected_head: head.selected_head_bytes().map_err(joint_error)?,
             metadata_objects: head.selected_backup_objects().map_err(joint_error)?,
         };
@@ -1542,7 +1549,7 @@ impl IndexedStore {
             .ok_or(WalletError::NotSynchronized)?
             .activate_publication(authority)
             .map_err(joint_error)?;
-        if self.export_capacity().is_extended_local() {
+        if self.export_capacity().is_ok() {
             self.audit_s28_retained_growth()?;
         }
         self.check_current()
@@ -1556,9 +1563,7 @@ impl IndexedStore {
         self.check_current()?;
         if authority.capacity() == PublicationCapacity::S28LocalV1 {
             self.install_s28_capacity(&authority)?;
-        } else if authority.capacity().is_extended_local()
-            && self.local_capacity_installed != Some(authority.capacity())
-        {
+        } else if self.local_capacity_installed != Some(authority.capacity()) {
             // I5 requires the verified caller's explicit selection first.
             return Err(WalletError::RecoveryGuarded);
         }
@@ -2249,7 +2254,7 @@ impl IndexedStore {
         let head = self.joint_head()?;
         let selected_head = head.selected_head_bytes().map_err(joint_error)?;
         let metadata_objects = head.selected_backup_objects().map_err(joint_error)?;
-        let capacity = self.export_capacity();
+        let capacity = self.export_capacity()?;
         let selection_hash = digest(&selected_head);
         if head.selection_hash().map_err(joint_error)? != selection_hash {
             return Err(WalletError::JournalRollback);
@@ -2304,7 +2309,15 @@ impl IndexedStore {
         {
             return Ok(None);
         }
+        self.check_current()?;
         let head = self.joint_head()?;
+        match head.publication_capacity() {
+            Ok(_) => {}
+            // A guarded import or local head can be fully audited without
+            // acquiring an export profile. Use the existing row audit.
+            Err(cec_abci::joint_head::Error::Unsupported) => return Ok(None),
+            Err(error) => return Err(joint_error(error)),
+        }
         let context = head.expected_context().clone();
         let wallet = head.wallet_identity().map_err(joint_error)?;
         let frozen = self.prepare_export()?;
@@ -2341,7 +2354,7 @@ impl IndexedStore {
             native_publication_budget: None,
             local_capacity_installed: None,
             export_snapshot: Some(ExportSelection {
-                capacity: self.export_capacity(),
+                capacity: self.export_capacity()?,
                 selected_head: prepared.head_bytes().to_vec(),
                 metadata_objects: prepared.metadata_objects().to_vec(),
             }),
@@ -2442,7 +2455,7 @@ impl IndexedStore {
             return Err(WalletError::Busy);
         }
         let head = self.joint_head()?;
-        let capacity = self.export_capacity();
+        let capacity = self.export_capacity()?;
         let (selected_head, private, metadata_objects) = head
             .retained_private_backup(selected)
             .map_err(joint_error)?;
@@ -2904,15 +2917,18 @@ impl IndexedStore {
         Ok(())
     }
 
-    fn export_capacity(&self) -> PublicationCapacity {
+    fn export_capacity(&self) -> Result<PublicationCapacity> {
         if let Some(capacity) = self.local_capacity_installed {
-            return capacity;
+            return Ok(capacity);
         }
-        self.export_snapshot
+        if let Some(snapshot) = &self.export_snapshot {
+            return Ok(snapshot.capacity);
+        }
+        self.joint
             .as_ref()
-            .map(|s| s.capacity)
-            .or_else(|| self.joint.as_ref().map(|h| h.publication_capacity()))
-            .unwrap_or(PublicationCapacity::Legacy)
+            .ok_or(WalletError::NotSynchronized)?
+            .publication_capacity()
+            .map_err(joint_error)
     }
 
     fn count_export(&mut self, limits: ArchiveExportLimits) -> Result<ArchiveExportUsage> {
@@ -2933,7 +2949,7 @@ impl IndexedStore {
             Some(snapshot.clone())
         } else if let Some(head) = self.joint.as_ref() {
             Some(ExportSelection {
-                capacity: self.export_capacity(),
+                capacity: self.export_capacity()?,
                 selected_head: head.selected_head_bytes().map_err(joint_error)?,
                 metadata_objects: head.selected_backup_objects().map_err(joint_error)?,
             })
@@ -4157,12 +4173,12 @@ impl Transaction<'_> {
                 .checked_add(1)
                 .ok_or(WalletError::Limit)?
         };
-        if self.store.export_capacity().is_extended_local()
-            && (generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64
+        if self.store.export_capacity().is_ok_and(|capacity| {
+            generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64
                 || completed
                     .as_ref()
-                    .is_some_and(|c| c.height() > self.store.export_capacity().max_native_height()))
-        {
+                    .is_some_and(|c| c.height() > capacity.max_native_height())
+        }) {
             return Err(WalletError::Limit);
         }
         let previous = if staged {
@@ -4199,7 +4215,7 @@ impl Transaction<'_> {
             manifest,
             ..self.store.anchor.clone()
         };
-        if self.store.export_capacity().is_extended_local() {
+        if self.store.export_capacity().is_ok() {
             self.store.check_s28_candidate_growth(
                 &anchor,
                 self.root.clone(),
@@ -4411,7 +4427,7 @@ impl Transaction<'_> {
             "RETAINED_EQUALITY",
             IndexedStore::same_history_effects(&mut retained_here, &mut target.reader),
         )?;
-        if self.store.export_capacity().is_extended_local() {
+        if self.store.export_capacity().is_ok() {
             self.store.check_s28_candidate_growth(
                 &anchor,
                 target_root.clone(),
@@ -5564,15 +5580,14 @@ pub(crate) mod tests {
             .unwrap();
         let rights = vec![0x55; 200 * 1024];
         let descriptor = cec_core::cj::encode(&serde_json::json!({
-            "schema":"cec-paged-ledger-nam-v3", "registry":hex::encode(registry), "registry_digest":hex::encode(registry_digest),
+            "schema":"cec-paged-ledger-nam-v4", "registry":hex::encode(registry), "registry_digest":hex::encode(registry_digest),
             "nam_genesis":hex::encode(b"NAMI2-structural-DATA-only"), "genesis_rights":hex::encode(&rights),
             "genesis_rights_digest":hex::encode(cec_nam::genesis_partition::state_digest(&rights)),
             "context":{"network":hex::encode(context.network), "config":hex::encode(context.config), "profile":hex::encode(context.profile)},
             "genesis":hex::encode(context.genesis), "height":0, "root":hex::encode(tree_root), "tree_size":0,
             "history":hex::encode([0;32]), "state_hash":hex::encode([13;32]),
             "issued":cec_nam::supply::GENESIS_CEC.to_string(), "fees":"0", "fee_digest":hex::encode(cec_ledger::empty_fee_digest()),
-            "spent_count":0, "applied_count":0, "root_count":1, "ordinary_outcomes":0, "sealed_count":0,
-            "seal_count":0, "control_count":0, "genesis_leaves":0, "recovery_digest":hex::encode([14;32]),
+            "spent_count":0, "applied_count":0, "root_count":1, "genesis_leaves":0,
             "tree":hex::encode(tree.encode()), "indexes":indexes, "block_context":{"height":0,"time":null,"engine_hash":null}
         })).unwrap();
         cec_ledger::paged_state::PagedStateDescriptor::decode(&descriptor).unwrap();
@@ -5604,7 +5619,7 @@ pub(crate) mod tests {
                 fields.push((stringify!($name), serde_json::to_string(&$value).unwrap()));
             };
         }
-        field!(version, 5u32);
+        field!(version, 6u32);
         field!(context, context);
         field!(wallet, wallet);
         field!(height, 0u64);
@@ -5625,7 +5640,6 @@ pub(crate) mod tests {
         field!(results_hash, [11u8; 32]);
         field!(header_previous_app_hash, [12u8; 32]);
         field!(app_hash, [13u8; 32]);
-        field!(recovery_global_digest, [14u8; 32]);
         field!(paged_descriptor, descriptor);
         field!(paged_descriptor_sha, digest(&descriptor));
         field!(state_roots, roots);
@@ -6012,16 +6026,6 @@ pub(crate) mod tests {
                 + S28Local::MAX_PRIVATE_GENERATIONS as u64 * S28Local::GENERATION_GROWTH_OBJECTS,
             S28Local::MAX_EXPORT_MARKS as u64
         );
-        let mut legacy = ExportStream::count(ArchiveExportLimits {
-            max_archive_bytes: u64::MAX,
-            max_seen_files: u64::MAX,
-        });
-        legacy
-            .select_capacity(PublicationCapacity::Legacy, u64::MAX)
-            .unwrap();
-        legacy
-            .account_frame(S28Local::CIPHERTEXT_ANCESTRY_BYTES as usize)
-            .unwrap();
         assert!(matches!(
             output.select_capacity(
                 PublicationCapacity::S28LocalV1,
@@ -6302,6 +6306,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unselected_private_store_cannot_infer_publication_export_capacity() {
+        let (directory, mut store) = ciphertext_snapshot_fixture(Vec::new(), [1; 32], [2; 32]);
+        assert_eq!(
+            store.export_capacity().unwrap(),
+            PublicationCapacity::S28LocalV1
+        );
+        store.export_snapshot = None;
+        assert!(matches!(
+            store.export_capacity(),
+            Err(WalletError::NotSynchronized)
+        ));
+        // The outer live-head guard refuses even before export-capacity lookup.
+        assert!(matches!(
+            store.prepare_export(),
+            Err(WalletError::Permissions)
+        ));
+        assert!(store.local_capacity_installed.is_none());
+        assert_eq!(store.anchor.generation, 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn s28_real_ciphertext_walker_retains_replaced_roots_and_deduplicates() {
         let (directory, mut store) = ciphertext_snapshot_fixture(Vec::new(), [1; 32], [2; 32]);
         let mut previous = None;
@@ -6344,7 +6370,7 @@ pub(crate) mod tests {
         }
         let mut output = ExportStream::count(s28_export_limits());
         output
-            .select_capacity(store.export_capacity(), store.anchor.generation)
+            .select_capacity(store.export_capacity().unwrap(), store.anchor.generation)
             .unwrap();
         store.stream_export_ancestry(&mut output).unwrap();
         let usage = output.usage();
@@ -6372,7 +6398,7 @@ pub(crate) mod tests {
         store.anchor.manifest = manifest;
         let mut output = ExportStream::count(s28_export_limits());
         output
-            .select_capacity(store.export_capacity(), store.anchor.generation)
+            .select_capacity(store.export_capacity().unwrap(), store.anchor.generation)
             .unwrap();
         store.stream_export_ancestry(&mut output).unwrap();
         let next = output.usage();

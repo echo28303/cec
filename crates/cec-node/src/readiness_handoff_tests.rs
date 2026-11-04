@@ -346,7 +346,7 @@ async fn networks(
             },
             ready: AtomicBool::new(true),
             workers: Arc::new(Semaphore::new(1)),
-            recovery_collectors: Arc::new(Semaphore::new(1)),
+            fee_collectors: Arc::new(Semaphore::new(1)),
             readers: Arc::new(Semaphore::new(1)),
             queue,
             collecting: Mutex::new(BTreeSet::new()),

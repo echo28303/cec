@@ -381,21 +381,17 @@ fn pre_enrollment_wallet(
     if m.intent_count != 0
         || m.operation_count != 0
         || m.receipt_count != 0
-        || m.swap_count != 0
-        || m.native_control_count != 0
         || m.active_ordinary != 0
-        || m.active_recovery != 0
         || m.seed_only_guard
         || m.contradiction_guard
         || m.completion.ordinary_open != 0
-        || m.completion.recovery_open != 0
     {
         return Err(WalletError::RecoveryGuarded);
     }
     if store.nam_authority_state_present()?
         || !store.pndr_workflow_operations(None, 1)?.is_empty()
         || !store.pndr_send_commands(1)?.is_empty()
-        || !store.inspection_notes_and_locks()?.1.is_empty()
+        || !store.inspection_locks()?.is_empty()
     {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -590,10 +586,6 @@ fn protection_context(
     raw.extend(Sha256::digest(enrollment));
     raw.extend(settings.required_until.to_be_bytes());
     raw.push(match settings.archive_codec {
-        ArchiveCodecSettings::J3 => 3,
-        ArchiveCodecSettings::J4 => 4,
-        ArchiveCodecSettings::J5 => 5,
-        ArchiveCodecSettings::J6 => 6,
         ArchiveCodecSettings::S28LocalV1 => 0x28,
         ArchiveCodecSettings::DposI5LocalV1 => 7,
     });
@@ -801,7 +793,7 @@ pub fn create_wallet(request: &CreateWallet, env: &SetupEnvironment<'_>) -> Resu
     }
     // Authenticated current genesis may already fund this fresh identity.
     // Enrollment never manufactures credit and cannot adopt outgoing locks.
-    let (_, locks) = wallet.store.inspection_notes_and_locks()?;
+    let locks = wallet.store.inspection_locks()?;
     if !locks.is_empty() {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -1057,12 +1049,11 @@ pub fn protect_wallet(
         crate::pndr_owner_runtime::ArchiveCodecSettings::S28LocalV1 => {
             cec_core::pndr_publication::Capacity::S28LocalV1
         }
-        _ => cec_core::pndr_publication::Capacity::S18LabV1,
     };
     if pair.original != original.0 || pair.capacity != expected_capacity {
         return Err(WalletError::Network);
     }
-    if pair.capacity.is_extended_local() {
+    {
         pndr_recovery::verify_s28_endpoint_authority(&settings.endpoint_root.join("c.sock"))?;
     }
     let receive = read(&root.join("receive-key.cipher"), 65536)?;

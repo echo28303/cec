@@ -10,7 +10,6 @@ use cec_abci::{
     transport::{TransportLimits, serve_loopback_with_limits},
 };
 use cec_api::{Code, Result};
-use cec_ledger::Mode;
 use cec_network::fixed::{self, NetworkConfig};
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
 use libp2p::{Multiaddr, PeerId, identity};
@@ -264,7 +263,7 @@ where
     .map_err(|_| Code::StorageFailure)?
 }
 fn outbox_id(node: &Node, kind: u8, body: &[u8]) -> Option<u64> {
-    if !matches!(kind, 2 | 4 | 12) {
+    if !matches!(kind, 2 | 4) {
         return None;
     }
     let vote = cec_core::certificate::Vote::decode(body).ok()?;
@@ -576,11 +575,6 @@ where
     if descriptor.dpos_native_financial() {
         crate::dpos_p5::preflight(api_limits.max_body_bytes)?;
     }
-    crate::recovery::startup_bounds(
-        &descriptor,
-        api_limits.max_body_bytes,
-        api_limits.max_connections,
-    )?;
     let peers = config
         .routes
         .iter()
@@ -694,8 +688,8 @@ where
         engine,
         ready: AtomicBool::new(true),
         workers: Arc::new(Semaphore::new(config.verification_workers)),
-        recovery_collectors: Arc::new(Semaphore::new(1)),
         readers,
+        fee_collectors: Arc::new(Semaphore::new(1)),
         queue,
         collecting: Mutex::new(BTreeSet::new()),
         failures: Mutex::new(BTreeMap::new()),
@@ -750,7 +744,6 @@ where
         };
         (Some(api), None)
     };
-    let recovery_relay = tokio::spawn(crate::recovery::drive(node.clone()));
     let mut tasks = tokio::task::JoinSet::new();
     let mut collectors = tokio::task::JoinSet::new();
     let publication_relay = tokio::spawn(publication::run(node.clone()));
@@ -821,9 +814,7 @@ where
         // Only independently committed IDs leave this retry cache.
         let mut attempts = BTreeMap::<cec_core::Id, (u8, Instant)>::new();
         loop {
-            if relay_node.ready.load(Ordering::Acquire)
-                && relay_node.descriptor.mode() == Mode::Cec
-                && !relay_node.descriptor.dpos_reward_only()
+            if relay_node.ready.load(Ordering::Acquire) && !relay_node.descriptor.dpos_reward_only()
             {
                 let ids = attempts.keys().copied().collect::<Vec<_>>();
                 let writer = relay_node.writer.clone();
@@ -876,7 +867,7 @@ where
     });
     println!(
         "{}",
-        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.mode()==Mode::Cec{"cec"}else{"bft-control"}})
+        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":"cec"})
     );
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| Code::Unavailable)?;
@@ -925,8 +916,6 @@ where
     node.anchor_sync.close();
     anchor_coordinator.abort();
     let _ = anchor_coordinator.await;
-    recovery_relay.abort();
-    let _ = recovery_relay.await;
     publication_relay.abort();
     let _ = publication_relay.await;
     relay.abort();

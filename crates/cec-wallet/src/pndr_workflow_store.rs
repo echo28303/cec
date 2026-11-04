@@ -561,7 +561,6 @@ impl WalletStore {
             || self.pndr_workflow_proof_dispatched(&native_command)?
             || self.pndr_send_request(&native_command)?.is_none()
             || self.pndr_outbox(&native_command)?.is_some()
-            || self.intent_data(&native_command)?.original.is_some()
             || !matches!(
                 self.intent_state(&native_command)?,
                 Some(IntentState::Prepared)
@@ -648,7 +647,6 @@ impl WalletStore {
     }
     fn owner_recovery_unsigned(&mut self, native: &Id) -> Result<()> {
         if !matches!(self.intent_state(native)?, Some(IntentState::Prepared))
-            || self.intent_data(native)?.original.is_some()
             || self.pndr_outbox(native)?.is_some()
             || self.pndr_workflow_initial_protection(native)?
         {
@@ -2248,7 +2246,6 @@ pub(crate) mod tests {
         }
         let intent = IntentData {
             id: native,
-            original: None,
             snapshot: CursorData {
                 height: 6,
                 state_hash: [10; 32],
@@ -2256,9 +2253,6 @@ pub(crate) mod tests {
             anchor: if rotation { [0; 32] } else { [11; 32] },
             inputs: Vec::new(),
             receiver: request.intent_commitment().unwrap().to_vec(),
-            amount: 1,
-            change: 0,
-            change_index: None,
             sequence: 1,
             witnesses: Vec::new(),
             selection_hash: [13; 32],
@@ -2298,11 +2292,7 @@ pub(crate) mod tests {
             binding: Some(BindingData {
                 config: expected.config,
                 genesis: expected.genesis,
-                fee: 0,
             }),
-            recovery_v2: true,
-            next_receiver: [0; 11],
-            next_change: [0; 11],
             seed_only_guard: true,
             contradiction_guard: false,
             contradiction: None,
@@ -2312,22 +2302,9 @@ pub(crate) mod tests {
             receipt_count: 0,
             event_count: 0,
             intent_count: 1,
-            resolution_cursor: 0,
             public_scan_count: 0,
-            swap_scan_count: 0,
-            swap_credit_objects: 0,
-            swap_credit_heads: 0,
-            swap_count: 0,
-            native_control_count: 0,
-            native_control_objects: 0,
-            native_control_heads: 0,
-            native_control_counts: [0; 4],
             active_ordinary: 0,
-            active_recovery: 0,
-            admission: Admission {
-                ordinary_active: 4,
-                recovery_reserve: 2,
-            },
+            admission: Admission { ordinary_active: 4 },
             completion: CompletionBudget::default(),
         };
         let mut rows = vec![

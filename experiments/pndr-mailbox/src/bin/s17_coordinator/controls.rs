@@ -2,12 +2,6 @@
 //! first; only this test coordinator's returned DATA is then selectively damaged.
 //! The native protection verifier and provider mutation/fencing code are unchanged.
 use super::*;
-#[path = "controls_capacity.rs"]
-mod capacity;
-
-pub(super) fn capacity_controls(root: &Path, network: p::Id, target: &[u8]) -> Result<Vec<u8>> {
-    capacity::run_capacity(root, network, target)
-}
 
 #[derive(Clone, Default)]
 pub(super) enum EvidenceFault {

@@ -1184,13 +1184,7 @@ impl WalletStore {
         }
         let mut batch = self.batch();
         for nf in &plan.funding {
-            batch.current(
-                lock_key(nf)?,
-                &LockData {
-                    original: plan.id,
-                    current_child: None,
-                },
-            )?;
+            batch.current(lock_key(nf)?, &LockData { original: plan.id })?;
         }
         batch.retained(key(PLAN, &plan.id), plan)?;
         batch.current(
@@ -1416,10 +1410,7 @@ impl WalletStore {
             return Ok(());
         }
         for nf in &plan.funding {
-            if self
-                .lock_data(nf)?
-                .is_none_or(|l| l.original != plan.id || l.current_child.is_some())
-            {
+            if self.lock_data(nf)?.is_none_or(|l| l.original != plan.id) {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
@@ -1500,11 +1491,7 @@ impl WalletStore {
             let status = self.dpos_status(&plan.id)?;
             for nf in &plan.funding {
                 match (status.confirmed, self.lock_data(nf)?) {
-                    (None, Some(lock))
-                        if lock.original == plan.id && lock.current_child.is_none() =>
-                    {
-                        ()
-                    }
+                    (None, Some(lock)) if lock.original == plan.id => (),
                     (Some(_), None) => (),
                     _ => return Err(WalletError::RecoveryGuarded),
                 }
@@ -2209,11 +2196,7 @@ mod target_capacity_tests {
             binding: Some(BindingData {
                 config: context.config,
                 genesis: context.genesis,
-                fee: 0,
             }),
-            recovery_v2: false,
-            next_receiver: [0; 11],
-            next_change: [0; 11],
             seed_only_guard: false,
             contradiction_guard: false,
             contradiction: None,
@@ -2223,21 +2206,10 @@ mod target_capacity_tests {
             receipt_count: 0,
             event_count: 0,
             intent_count: 0,
-            resolution_cursor: 0,
             public_scan_count: 0,
-            swap_scan_count: 0,
-            swap_credit_objects: 0,
-            swap_credit_heads: 0,
-            swap_count: 0,
-            native_control_count: 0,
-            native_control_objects: 0,
-            native_control_heads: 0,
-            native_control_counts: [0; 4],
             active_ordinary: 0,
-            active_recovery: 0,
             admission: Admission {
                 ordinary_active: 4096,
-                recovery_reserve: 1024,
             },
             completion: CompletionBudget::default(),
         };

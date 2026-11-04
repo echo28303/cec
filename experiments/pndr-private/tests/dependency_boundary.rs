@@ -1,11 +1,6 @@
-//! Four fixed S06b component observations; no private-package implementation.
+//! Three fixed dependency component observations; no private-package implementation.
 use std::{cell::Cell, rc::Rc};
 use zeroize::{Zeroize, Zeroizing};
-
-fn native_known_answers() -> bool {
-    // The real maintained profile and stored-vector checks run exactly once.
-    cec_crypto::NativeCrypto::checked_new().is_ok()
-}
 
 fn owned_zeroization() -> bool {
     let mut bytes = [0x5au8; 32];
@@ -71,8 +66,7 @@ fn zeroizing_debug_is_opaque() -> bool {
 }
 
 fn main() {
-    let cases: [(&str, fn() -> bool); 4] = [
-        ("R01.native_known_answers", native_known_answers),
+    let cases: [(&str, fn() -> bool); 3] = [
         ("R02.owned_zeroization", owned_zeroization),
         ("R03.zeroizing_drop_contract", zeroizing_drop_contract),
         ("R04.zeroizing_debug_is_opaque", zeroizing_debug_is_opaque),

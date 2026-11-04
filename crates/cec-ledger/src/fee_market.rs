@@ -500,8 +500,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         Ok(*p.tx_id())
     }
-    /// Terminality comes only from rooted applied/spend records. A seal alone
-    /// does not terminate a target that recovery might still select.
+    /// Terminality comes only from rooted applied/spend records.
     pub fn fee_target_state(&mut self, target: &[u8]) -> Result<TargetState> {
         let candidate = Candidate::decode(target).map_err(LedgerError::Nam)?;
         if candidate.body.context != *self.descriptor.nam_context()
@@ -531,13 +530,8 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     ) -> Result<CheckedEntry> {
         let checked = self.verify_fee_group_evidence(crypto, raw)?;
         for p in checked.payments() {
-            if self.view.control_position(p.tx_id())?.is_some() || !self.unspent(p)? {
+            if !self.unspent(p)? {
                 return Err(LedgerError::Spent);
-            }
-            for nf in p.nullifiers() {
-                if self.view.sealed_by(nf)?.is_some() {
-                    return Err(LedgerError::Spent);
-                }
             }
         }
         let mut outer = Vec::new();
@@ -629,11 +623,6 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             id,
             payments,
             fee_group: Some(group),
-            control: None,
-            seal_payment: None,
-            swap_control: None,
-            swap_verified: None,
-            swap_work_id: None,
         })
     }
     /// Exact full-entry accounting. The canonical candidate is counted once;
@@ -670,10 +659,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .ok_or(LedgerError::Arithmetic)?;
             }
             (signatures, 6 + 3 * group.additions.len() as u64)
-        } else if !checked.payments.is_empty()
-            && checked.control.is_none()
-            && checked.swap_control.is_none()
-        {
+        } else if !checked.payments.is_empty() {
             let receipt = self.decode_receipt(framed)?;
             (
                 (receipt.reserve.certificate().signature_count()

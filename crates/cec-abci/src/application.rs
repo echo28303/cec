@@ -135,9 +135,9 @@ fn reject_or_stop(error: &LedgerError) {
     if matches!(
         error,
         LedgerError::ResourceLimit
+            | LedgerError::Nam(cec_nam::Reject::Artifact)
             | LedgerError::Crypto(
-                cec_crypto::CryptoError::MissingProfile
-                    | cec_crypto::CryptoError::ProfileMismatch
+                cec_crypto::CryptoError::Nam(cec_nam::Reject::Artifact)
                     | cec_crypto::CryptoError::VerificationBusy
                     | cec_crypto::CryptoError::VerificationExecution
             )
@@ -158,7 +158,7 @@ fn block_context(
     if engine_hash == Some([0; 32]) {
         return Err("ENGINE_BLOCK_HASH_INVALID");
     }
-    if !ledger.descriptor().swaps_enabled() && ledger.staking().is_none() {
+    if ledger.staking().is_none() {
         return Ok(BlockContext {
             engine_hash,
             height,
@@ -180,44 +180,6 @@ fn consensus_time(
         nanos: u32::try_from(time.nanos).map_err(|_| "CONSENSUS_TIME_INVALID")?,
     };
     time.validate().map_err(|_| "CONSENSUS_TIME_INVALID")
-}
-
-fn terminal_hint(entry: &[u8]) -> bool {
-    let Ok(mut outer) = cec_core::wire::Reader::new(entry, entry.len()) else {
-        return false;
-    };
-    let Ok(body) = outer.bytes(entry.len()) else {
-        return false;
-    };
-    if outer.finish().is_err() || !body.starts_with(cec_core::swap::ENTRY_PREFIX) {
-        return false;
-    }
-    let prefix = cec_core::swap::ENTRY_PREFIX.len();
-    matches!(body.get(prefix), Some(3)) && body.len() == prefix + 1 + 64
-        || matches!(body.get(prefix), Some(4)) && body.len() == prefix + 1 + 32
-}
-fn terminal_priority(control: Option<&cec_core::swap::Control>) -> u8 {
-    if matches!(
-        control,
-        Some(cec_core::swap::Control::Claim { .. } | cec_core::swap::Control::Refund { .. })
-    ) {
-        0
-    } else {
-        1
-    }
-}
-// Only invoked after common candidate verification. Deferred funding has no
-// ordinary payment token, but it consumes its exact scope and reserves leaves.
-fn swap_selection_effects(
-    control: Option<&cec_core::swap::Control>,
-    scope: Option<[Id; 2]>,
-) -> (Option<[Id; 2]>, usize) {
-    if matches!(control,Some(cec_core::swap::Control::Fund{resolution}) if resolution.disposition==cec_core::recovery_v2::Disposition::RecoverySelected)
-    {
-        (scope, 1)
-    } else {
-        (None, 0)
-    }
 }
 
 fn native_transaction_size(length: usize) -> Option<usize> {
@@ -587,11 +549,6 @@ impl Application for CecApplication {
         } else {
             request.txs
         };
-        if snapshot.descriptor().swaps_enabled() {
-            // Reserve the finite verification window for completion-shaped
-            // entries first; the common evaluator still authenticates each.
-            offered.sort_by_key(|entry| !terminal_hint(entry));
-        }
         offered.truncate(limits.max_checkpoint_transactions.saturating_mul(4));
         let raw = offered
             .into_iter()
@@ -627,10 +584,6 @@ impl Application for CecApplication {
         candidates.sort_unstable_by(|a, b| {
             (!a.2.mandatory())
                 .cmp(&(!b.2.mandatory()))
-                .then(
-                    terminal_priority(a.2.swap_control())
-                        .cmp(&terminal_priority(b.2.swap_control())),
-                )
                 .then_with(|| {
                     if !a.2.mandatory() && !b.2.mandatory() {
                         require(cec_nam::fee_selection::compare_rates(b.6, b.5, a.6, a.5))
@@ -652,12 +605,8 @@ impl Application for CecApplication {
         let mut ids = BTreeSet::new();
         let mut nullifiers = BTreeSet::new();
         let mut monetary_ids = BTreeSet::new();
-        let mut work_ids = BTreeSet::new();
         let mut monetary_count = 0usize;
         let mut output_count = 0usize;
-        let mut new_lock_count = 0usize;
-        let mut ordinary_count = 0u64;
-        let mut includes_recovery = false;
         let mut bytes = 0_usize;
         let mut native_bytes = 0_usize;
         let mut selected = Vec::new();
@@ -728,23 +677,6 @@ impl Application for CecApplication {
             {
                 continue;
             }
-            if checked.seal_id().is_some_and(|id| work_ids.contains(&id)) {
-                continue;
-            }
-            let scope = match checked.swap_control() {
-                Some(cec_core::swap::Control::Fund { resolution }) => snapshot
-                    .swap_records()
-                    .get(&resolution.seal_id)
-                    .map(|r| r.scope),
-                _ => None,
-            };
-            let (deferred_scope, new_locks) = swap_selection_effects(checked.swap_control(), scope);
-            if new_locks > 0 && deferred_scope.is_none() {
-                continue;
-            }
-            if deferred_scope.is_some_and(|scope| scope.iter().any(|nf| nullifiers.contains(nf))) {
-                continue;
-            }
             if checked.payments().iter().any(|p| {
                 p.nullifiers().iter().any(|nf| nullifiers.contains(nf))
                     || monetary_ids.contains(p.tx_id())
@@ -767,48 +699,15 @@ impl Application for CecApplication {
             else {
                 continue;
             };
-            let Some(next_lock_count) = new_lock_count.checked_add(new_locks) else {
+            if snapshot.checkpoint_capacity(next_output_count).is_err() {
                 continue;
-            };
-            let new_ordinary_count = checked
-                .payments()
-                .iter()
-                .filter(|p| p.kind() == cec_crypto::PaymentKind::Ordinary)
-                .count() as u64;
-            let Some(next_ordinary_count) = ordinary_count.checked_add(new_ordinary_count) else {
-                continue;
-            };
-            let next_includes_recovery = includes_recovery
-                || checked
-                    .payments()
-                    .iter()
-                    .any(|p| p.kind() == cec_crypto::PaymentKind::Recovery);
-            if snapshot
-                .checkpoint_capacity_with_swap_locks(
-                    next_output_count,
-                    next_ordinary_count,
-                    next_includes_recovery,
-                    next_lock_count,
-                )
-                .is_err()
-            {
-                continue;
-            }
-            if let Some(scope) = deferred_scope {
-                nullifiers.extend(scope);
             }
             for p in checked.payments() {
                 nullifiers.extend(p.nullifiers().iter().copied());
                 monetary_ids.insert(*p.tx_id());
             }
-            if let Some(id) = checked.seal_id() {
-                work_ids.insert(id);
-            }
             monetary_count = next_monetary_count;
             output_count = next_output_count;
-            new_lock_count = next_lock_count;
-            ordinary_count = next_ordinary_count;
-            includes_recovery = next_includes_recovery;
             ids.insert(id);
             bytes = next_bytes;
             native_bytes = next_native;
@@ -1106,12 +1005,12 @@ mod fee_proposal_tests;
 mod tests {
     use super::*;
     #[test]
-    fn efficiency_02_fatal_validation_errors_stop() {
-        if let Ok(case) = std::env::var("CEC_EFFICIENCY_02_FATAL_CASE") {
+    fn current_fatal_validation_errors_stop() {
+        if let Ok(case) = std::env::var("CEC_FATAL_VALIDATION_CASE") {
             let error = match case.as_str() {
                 "resource" => LedgerError::ResourceLimit,
-                "profile" => cec_crypto::CryptoError::ProfileMismatch.into(),
-                "missing" => cec_crypto::CryptoError::MissingProfile.into(),
+                "artifact_crypto" => cec_crypto::CryptoError::Nam(cec_nam::Reject::Artifact).into(),
+                "artifact_ledger" => LedgerError::Nam(cec_nam::Reject::Artifact),
                 "busy" => cec_crypto::CryptoError::VerificationBusy.into(),
                 "execution" => cec_crypto::CryptoError::VerificationExecution.into(),
                 _ => panic!("unknown child case"),
@@ -1119,20 +1018,26 @@ mod tests {
             reject_or_stop(&error);
             panic!("fatal validation error was downgraded");
         }
-        for case in ["resource", "profile", "missing", "busy", "execution"] {
+        for case in [
+            "resource",
+            "artifact_crypto",
+            "artifact_ledger",
+            "busy",
+            "execution",
+        ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
-                    "application::tests::efficiency_02_fatal_validation_errors_stop",
+                    "application::tests::current_fatal_validation_errors_stop",
                     "--exact",
                 ])
-                .env("CEC_EFFICIENCY_02_FATAL_CASE", case)
+                .env("CEC_FATAL_VALIDATION_CASE", case)
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(78), "{case}");
         }
         // Ordinary invalid offers still return to filtering.
         reject_or_stop(&LedgerError::Order);
-        reject_or_stop(&cec_crypto::CryptoError::InvalidProof.into());
+        reject_or_stop(&cec_crypto::CryptoError::Nam(cec_nam::Reject::Proof).into());
     }
 
     #[test]
@@ -1151,94 +1056,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod recovery_v2_tests;
-
-#[cfg(test)]
 mod consensus_time_tests {
     use super::*;
     use tendermint_proto::google::protobuf::Timestamp;
-    #[test]
-    fn consensus_time_proposal_prioritizes_only_framed_completion_hints() {
-        use cec_core::swap::Control;
-        let claim = Control::Claim {
-            lock_id: [1; 32],
-            secret: [2; 32],
-        };
-        let refund = Control::Refund { lock_id: [1; 32] };
-        let seal = Control::Seal { lock: vec![3; 10] };
-        for terminal in [&claim, &refund] {
-            let bytes = terminal.encode_entry().unwrap();
-            assert!(terminal_hint(&bytes));
-            assert_eq!(terminal_priority(Some(terminal)), 0);
-            assert!(!terminal_hint(&bytes[..bytes.len() - 1]));
-            let mut trailing = bytes;
-            trailing.push(0);
-            assert!(!terminal_hint(&trailing));
-        }
-        assert!(!terminal_hint(&seal.encode_entry().unwrap()));
-        assert_eq!(terminal_priority(Some(&seal)), 1);
-        assert_eq!(terminal_priority(None), 1);
-    }
-    #[test]
-    fn consensus_time_proposal_deferred_fund_reserves_exact_scope_and_leaves() {
-        use cec_core::{
-            recovery_v2::{Disposition, Resolve},
-            swap::Control,
-        };
-        let mut resolution = Resolve {
-            context: cec_core::wire::Context {
-                network: [1; 32],
-                config: [2; 32],
-                profile: [3; 32],
-            },
-            seal_id: [4; 32],
-            reports: vec![],
-            candidates: vec![],
-            selected: vec![],
-            disposition: Disposition::RecoverySelected,
-        };
-        let scope = [[5; 32], [6; 32]];
-        assert_eq!(
-            swap_selection_effects(
-                Some(&Control::Fund {
-                    resolution: resolution.clone()
-                }),
-                Some(scope)
-            ),
-            (Some(scope), 1)
-        );
-        // Missing authenticated storage retains a nonzero lock count so the
-        // caller rejects it rather than silently omitting its effects.
-        assert_eq!(
-            swap_selection_effects(
-                Some(&Control::Fund {
-                    resolution: resolution.clone()
-                }),
-                None
-            ),
-            (None, 1)
-        );
-        for disposition in [
-            Disposition::OrdinarySelected,
-            Disposition::AlreadyConsumed,
-            Disposition::Superseded,
-        ] {
-            resolution.disposition = disposition;
-            assert_eq!(
-                swap_selection_effects(
-                    Some(&Control::Fund {
-                        resolution: resolution.clone()
-                    }),
-                    Some(scope)
-                ),
-                (None, 0)
-            );
-        }
-        assert_eq!(
-            swap_selection_effects(Some(&Control::Refund { lock_id: [4; 32] }), Some(scope)),
-            (None, 0)
-        );
-    }
     #[test]
     fn consensus_time_requires_exact_valid_seconds_and_nanos() {
         assert_eq!(consensus_time(None), Err("CONSENSUS_TIME_MISSING"));
@@ -1275,20 +1095,3 @@ mod consensus_time_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod swap_proposal_tests;
-
-#[cfg(test)]
-mod efficiency_02_reference;
-#[cfg(test)]
-mod efficiency_02_tests;
-
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod efficiency_03_tests;
-
-#[cfg(test)]
-mod efficiency_phase1_tests;
-
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod efficiency_phase3_tests;

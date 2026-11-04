@@ -203,7 +203,7 @@ async fn retain_submit(node: Arc<Node>, group: FeeGroup, submit: bool) -> Result
 pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Value> {
     enabled(&node)?;
     let _permit = node
-        .recovery_collectors
+        .fee_collectors
         .clone()
         .try_acquire_owned()
         .map_err(|_| Code::Busy)?;
@@ -249,7 +249,7 @@ pub(crate) async fn contribute(
 ) -> Result<Value> {
     enabled(&node)?;
     let _permit = node
-        .recovery_collectors
+        .fee_collectors
         .clone()
         .try_acquire_owned()
         .map_err(|_| Code::Busy)?;
@@ -330,7 +330,7 @@ pub(crate) async fn contribute(
 pub(crate) async fn submit(node: Arc<Node>, group_b64: String) -> Result<Value> {
     enabled(&node)?;
     let _permit = node
-        .recovery_collectors
+        .fee_collectors
         .clone()
         .try_acquire_owned()
         .map_err(|_| Code::Busy)?;

@@ -235,15 +235,40 @@ mod tests {
         assert!(encode_parts(1, 0, 0, &[0; 32], &payment).is_err());
     }
     #[test]
-    fn predecessor_rows_and_conditional_kind_refuse() {
-        assert!(decode_current(b"CECPAY02").is_err());
+    fn contribution_data_roundtrips_without_admission_authority() {
         let mut c = candidate();
         c.body.kind = cec_nam::operation::Kind::FeeContribution {
             target: [7; 32],
             exclusion: [8; 32],
         };
-        let payment = c.encode().unwrap();
-        assert!(encode_parts(1, 0, 0, &c.identity().unwrap(), &payment).is_err());
+        // Row framing describes historical DATA, including an addition that
+        // pays its entire funding and creates no note. Proof and group
+        // authority are deliberately not established by this synthetic codec
+        // fixture; the retained group test below checks those boundaries.
+        for count in [0, 1] {
+            c.body.outputs = candidate().body.outputs[..count].to_vec();
+            let payment = c.encode().unwrap();
+            let tx = c.identity().unwrap();
+            let raw = encode_parts(1, 0, 41, &tx, &payment).unwrap();
+            let row = decode_current(&raw).unwrap();
+            assert_eq!(row.tx, tx);
+            assert_eq!(row.payment, payment);
+            assert_eq!(
+                row.output_positions,
+                (41..41 + count as u64).collect::<Vec<_>>()
+            );
+            for magic in [b"CECPAY01", b"CECPAY02"] {
+                let mut predecessor = raw.clone();
+                predecessor[..8].copy_from_slice(magic);
+                assert!(decode_current(&predecessor).is_err());
+            }
+            for offset in [28, 60, 61, 62] {
+                let mut malformed = raw.clone();
+                malformed[offset] ^= 0x80;
+                assert!(decode_current(&malformed).is_err(), "offset {offset}");
+            }
+            assert!(encode_parts(1, 0, 41, &[0; 32], &payment).is_err());
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use cec_core::{
     certificate::{Certificate, VerifiedCertificate},
     wire::{Context, Phase},
 };
-use cec_crypto::{CheckedPayment, NativeCrypto, PaymentKind};
+use cec_crypto::{CheckedPayment, NativeCrypto};
 use cec_ledger::{Ledger, PreparedCheckpoint};
 #[cfg(test)]
 use std::sync::{Condvar, Mutex};
@@ -38,11 +38,10 @@ impl Validated {
         event: &Event,
         admission: bool,
     ) -> Result<Self, StoreError> {
-        if matches!(event, Event::Recover(_))
-            || (admission
-                && !ledger.descriptor().network_admission_allowed()
-                && !ledger.descriptor().financial_handover_enabled()
-                && matches!(event, Event::Reserve(_) | Event::Publish { .. }))
+        if admission
+            && !ledger.descriptor().network_admission_allowed()
+            && !ledger.descriptor().financial_handover_enabled()
+            && matches!(event, Event::Reserve(_) | Event::Publish { .. })
         {
             return Err(StoreError::FastPathDisabled);
         }
@@ -97,7 +96,7 @@ impl Validated {
             )
         };
         match event {
-            Event::Reserve(raw) | Event::Recover(raw) => {
+            Event::Reserve(raw) => {
                 let payment = native(raw)?;
                 if payment.nam_candidate().is_some_and(|p| {
                     matches!(
@@ -105,14 +104,6 @@ impl Validated {
                         cec_nam::operation::Kind::FeeContribution { .. }
                     )
                 }) {
-                    return Err(StoreError::Configuration);
-                }
-                let recovery = matches!(event, Event::Recover(_));
-                if recovery != (payment.kind() == PaymentKind::Recovery)
-                    || (recovery
-                        && (!ledger.descriptor().recovery_enabled()
-                            || ledger.descriptor().recovery_v2_enabled()))
-                {
                     return Err(StoreError::Configuration);
                 }
                 v.payment = Some(payment);
@@ -174,14 +165,12 @@ impl Validated {
             }
             Event::Publish { payment, rc } => {
                 let p = native(payment)?;
-                if p.kind() != PaymentKind::Ordinary
-                    || p.nam_candidate().is_some_and(|p| {
-                        matches!(
-                            p.body.kind,
-                            cec_nam::operation::Kind::FeeContribution { .. }
-                        )
-                    })
-                {
+                if p.nam_candidate().is_some_and(|p| {
+                    matches!(
+                        p.body.kind,
+                        cec_nam::operation::Kind::FeeContribution { .. }
+                    )
+                }) {
                     return Err(StoreError::Configuration);
                 }
                 let roster = crate::writer::certificate_roster(ledger, rc)?;
@@ -195,13 +184,6 @@ impl Validated {
             Event::Receipt(raw) => {
                 let receipt = crate::writer::decode_receipt(ledger, raw)?;
                 let payment = native(receipt.payment)?;
-                if receipt.is_recovery() != (payment.kind() == PaymentKind::Recovery)
-                    || (receipt.is_recovery()
-                        && (!ledger.descriptor().recovery_enabled()
-                            || ledger.descriptor().recovery_v2_enabled()))
-                {
-                    return Err(StoreError::Configuration);
-                }
                 v.payment = Some(payment);
                 v.final_certificate = Some(receipt.publish);
                 v.reserve = Some(receipt.reserve);

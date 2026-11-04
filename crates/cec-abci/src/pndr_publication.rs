@@ -753,9 +753,7 @@ impl Authority {
         identity: &[u8],
         archive: Vec<u8>,
     ) -> Result<crate::pndr_archive::ProtectedArchive> {
-        if self.pair.capacity.is_extended_local()
-            && archive.len() as u64 > wire::S28Local::RAW_ARCHIVE_BYTES
-        {
+        if archive.len() as u64 > wire::S28Local::RAW_ARCHIVE_BYTES {
             return Err(Error::Protocol);
         }
         let verified = self.verifier.verify(
@@ -777,9 +775,7 @@ impl Authority {
         &self,
         archive: &crate::pndr_archive::ProtectedArchive,
     ) -> Result<()> {
-        if self.pair.capacity.is_extended_local()
-            && archive.bytes().len() as u64 > wire::S28Local::RAW_ARCHIVE_BYTES
-        {
+        if archive.bytes().len() as u64 > wire::S28Local::RAW_ARCHIVE_BYTES {
             return Err(Error::Protocol);
         }
         self.transport
@@ -1203,7 +1199,7 @@ mod tests {
         parent.head = candidate.parent;
         parent.parent = candidate.parent;
         let mut statement = Statement {
-            capacity: wire::Capacity::Legacy,
+            capacity: wire::Capacity::S28LocalV1,
             pair: [1; 32],
             request: [2; 32],
             kind: wire::FENCE,

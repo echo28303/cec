@@ -127,6 +127,17 @@ fn four_signer_complete_cut_and_epoch_continuation_preserve_old_evidence() {
     }
     let transition = Transition::new(context(), &old, &new, [7; 32]).unwrap();
     let reports = reports(&mut states, &keys, &transition, 17);
+    // Current projection layout carries every conditional/authority restriction;
+    // predecessor recovery/seal layouts cannot be interpreted as current state.
+    let projection = reports[0].projection.encode().unwrap();
+    assert_eq!(
+        cec_core::handover::SafetyProjection::decode(&projection).unwrap(),
+        reports[0].projection
+    );
+    let mut old_projection = projection.clone();
+    old_projection[b"CEC-HANDOVER-SAFETY-v".len()] = b'2';
+    assert!(cec_core::handover::SafetyProjection::decode(&old_projection).is_err());
+
     assert!(states[0].reserve(&p).is_err());
     assert!(!states[0].signing_permitted(Phase::Reserve, p.tx));
     let mut bad = reports.clone();

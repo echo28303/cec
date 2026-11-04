@@ -3,7 +3,7 @@
 //! All calls are synchronous: this service creates no threads, detached tasks, or
 //! receiver futures. Caller-owned workers finish/join their calls during shutdown;
 //! unwinding drops CPU permits and completes any owned flight with a local error.
-use super::{CryptoError, PaymentContext, Result, VerifiedPayment};
+use super::{CryptoError, PaymentContext, Result};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -134,38 +134,36 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     cv.wait(g).unwrap_or_else(|e| e.into_inner())
 }
-// The type discriminant is part of exact identity, not just its hash. PNDR
-// evidence additionally binds the trusted genesis and checked verifier/profile.
+// Immutable NAM evidence binds all context IDs, artifacts and exact bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EvidenceBinding {
-    Legacy,
     Nam {
         policy: [u8; 32],
         artifacts: [u8; 32],
     },
-    #[cfg(feature = "pndr-public-candidate")]
-    PndrPublic {
-        genesis: [u8; 32],
-        profile: [u8; 32],
-        verifier: [u8; 32],
-    },
 }
-// Preserve the existing inline legacy token and its cheap Arc-backed clones.
-// The shared entry charge already reserves 4096 bytes for statement metadata/keys/bookkeeping;
-// boxing would add a separate allocation without changing that finite bound.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Evidence {
-    Legacy(VerifiedPayment),
     Nam(cec_nam::proof::VerifiedOperation),
-    #[cfg(feature = "pndr-public-candidate")]
-    PndrPublic(super::pndr_public::NativeEvidence),
+    // Component cache/accounting fixtures never construct a checked monetary effect.
+    #[cfg(test)]
+    Accounting(AccountingEvidence),
+}
+#[cfg(test)]
+#[derive(Clone)]
+struct AccountingEvidence {
+    tx_id: [u8; 32],
+    bytes: Arc<[u8]>,
+}
+#[cfg(test)]
+impl AccountingEvidence {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 #[derive(Clone)]
 enum EvidenceError {
     Local(CryptoError),
-    #[cfg(feature = "pndr-public-candidate")]
-    PndrPublic(super::pndr_public::Reject),
 }
 impl From<CryptoError> for EvidenceError {
     fn from(error: CryptoError) -> Self {
@@ -178,7 +176,7 @@ type EvidenceResult = std::result::Result<Evidence, EvidenceError>;
 struct Key {
     index: [u8; 32],
     binding: EvidenceBinding,
-    context: [u8; super::HEADER_BYTES],
+    context: [u8; 96],
     bytes: Arc<[u8]>,
 }
 impl Key {
@@ -186,27 +184,19 @@ impl Key {
         bytes: &[u8],
         context: &PaymentContext,
         binding: EvidenceBinding,
-    ) -> Result<([u8; 32], [u8; super::HEADER_BYTES])> {
-        let context = context.header_bytes()?;
+    ) -> Result<([u8; 32], [u8; 96])> {
+        let mut encoded = [0; 96];
+        encoded[..32].copy_from_slice(&context.network_id);
+        encoded[32..64].copy_from_slice(&context.config_hash);
+        encoded[64..96].copy_from_slice(&context.profile_id);
+        let context = encoded;
         let mut hash = Sha256::new();
         hash.update(b"CEC-process-payment-evidence-v1\0");
         match binding {
-            EvidenceBinding::Legacy => hash.update(b"legacy"),
             EvidenceBinding::Nam { policy, artifacts } => {
                 hash.update(b"nam-current");
                 hash.update(policy);
                 hash.update(artifacts);
-            }
-            #[cfg(feature = "pndr-public-candidate")]
-            EvidenceBinding::PndrPublic {
-                genesis,
-                profile,
-                verifier,
-            } => {
-                hash.update(b"pndr-public-v1");
-                hash.update(genesis);
-                hash.update(profile);
-                hash.update(verifier);
             }
         }
         hash.update((context.len() as u64).to_le_bytes());
@@ -217,10 +207,20 @@ impl Key {
     }
     #[cfg(test)]
     fn new(bytes: &[u8], context: &PaymentContext) -> Result<Self> {
-        let (index, context) = Self::identity(bytes, context, EvidenceBinding::Legacy)?;
+        let (index, context) = Self::identity(
+            bytes,
+            context,
+            EvidenceBinding::Nam {
+                policy: [0; 32],
+                artifacts: [0; 32],
+            },
+        )?;
         Ok(Self {
             index,
-            binding: EvidenceBinding::Legacy,
+            binding: EvidenceBinding::Nam {
+                policy: [0; 32],
+                artifacts: [0; 32],
+            },
             context,
             bytes: Arc::from(bytes),
         })
@@ -228,7 +228,7 @@ impl Key {
     fn matches(
         &self,
         index: &[u8; 32],
-        context: &[u8; super::HEADER_BYTES],
+        context: &[u8; 96],
         binding: EvidenceBinding,
         bytes: &[u8],
     ) -> bool {
@@ -237,8 +237,7 @@ impl Key {
             && self.context == *context
             && self.bytes.as_ref() == bytes
     }
-    // Account for retained encoded bytes, native bundle/proof/action storage, key
-    // and bookkeeping. Encoded bytes are shared with the VerifiedPayment token.
+    // Account for retained encoded bytes, checked evidence, key and bookkeeping.
     fn retained_bytes(&self) -> usize {
         self.bytes
             .len()
@@ -352,12 +351,6 @@ impl VerificationService {
             counters: Counters::default(),
         }
     }
-    #[cfg(test)]
-    pub(super) fn with_cache_limits(workers: usize, queued: usize, items: usize) -> Self {
-        let mut service = Self::new(workers, queued);
-        service.bounds.items = items;
-        service
-    }
     pub(super) fn workers(&self) -> usize {
         self.workers
     }
@@ -371,19 +364,8 @@ impl VerificationService {
     pub(super) fn state_recheck(&self) {
         self.counters.state_rechecks.fetch_add(1, Ordering::Relaxed);
     }
-    pub(super) fn authorization_check(&self) {
-        self.counters
-            .authorization_checks
-            .fetch_add(1, Ordering::Relaxed);
-    }
     pub(super) fn proof_check(&self) {
         self.counters.proof_checks.fetch_add(1, Ordering::Relaxed);
-    }
-    pub(super) fn authorization_elapsed(&self, elapsed: Duration) {
-        self.counters.authorization_ns.fetch_add(
-            elapsed.as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
     }
     pub(super) fn proof_elapsed(&self, elapsed: Duration) {
         self.counters.proof_ns.fetch_add(
@@ -455,17 +437,22 @@ impl VerificationService {
             .fetch_max(gate.active as u64, Ordering::Relaxed);
         Ok(Permit { service: self })
     }
-    pub(super) fn verify(
+    #[cfg(test)]
+    fn verify(
         &self,
         bytes: &[u8],
         context: &PaymentContext,
         lane: Lane,
-        job: impl FnOnce(Arc<[u8]>) -> Result<VerifiedPayment>,
-    ) -> Result<VerifiedPayment> {
-        match self.verify_evidence(bytes, context, EvidenceBinding::Legacy, lane, |owned| {
-            job(owned).map(Evidence::Legacy).map_err(Into::into)
+        job: impl FnOnce(Arc<[u8]>) -> Result<AccountingEvidence>,
+    ) -> Result<AccountingEvidence> {
+        let binding = EvidenceBinding::Nam {
+            policy: [0; 32],
+            artifacts: [0; 32],
+        };
+        match self.verify_evidence(bytes, context, binding, lane, |owned| {
+            job(owned).map(Evidence::Accounting).map_err(Into::into)
         }) {
-            Ok(Evidence::Legacy(payment)) => Ok(payment),
+            Ok(Evidence::Accounting(value)) => Ok(value),
             Err(EvidenceError::Local(error)) => Err(error),
             _ => Err(CryptoError::VerificationExecution),
         }
@@ -478,13 +465,12 @@ impl VerificationService {
         lane: Lane,
         job: impl FnOnce(Arc<[u8]>) -> Result<cec_nam::proof::VerifiedOperation>,
     ) -> Result<cec_nam::proof::VerifiedOperation> {
-        // The existing fixed header stores three context IDs; the binding owns
-        // the fourth plus the trusted artifact identity. Both are exact keys.
+        // The association context stores three IDs; the binding owns the fourth
+        // plus the trusted artifact identity. Both are exact keys.
         let cache_context = PaymentContext {
             network_id: context.bootstrap,
             config_hash: context.genesis,
             profile_id: context.proof,
-            fee: 0,
         };
         let binding = EvidenceBinding::Nam {
             policy: context.policy,
@@ -495,70 +481,8 @@ impl VerificationService {
         }) {
             Ok(Evidence::Nam(verified)) => Ok(verified),
             Err(EvidenceError::Local(error)) => Err(error),
+            #[cfg(test)]
             _ => Err(CryptoError::VerificationExecution),
-        }
-    }
-    #[cfg(feature = "pndr-public-candidate")]
-    pub(super) fn verify_pndr(
-        &self,
-        bytes: &[u8],
-        context: &PaymentContext,
-        genesis: [u8; 32],
-        lane: Lane,
-        job: impl FnOnce(
-            Arc<[u8]>,
-        ) -> std::result::Result<
-            super::pndr_public::NativeEvidence,
-            super::pndr_public::Reject,
-        >,
-    ) -> std::result::Result<super::pndr_public::NativeEvidence, super::pndr_public::Reject> {
-        use super::pndr_public::{Reject, descriptor_id};
-        let binding = EvidenceBinding::PndrPublic {
-            genesis,
-            profile: descriptor_id(),
-            verifier: super::reference_profile_id(),
-        };
-        match self.verify_evidence(bytes, context, binding, lane, |owned| {
-            job(owned)
-                .map(Evidence::PndrPublic)
-                .map_err(EvidenceError::PndrPublic)
-        }) {
-            Ok(Evidence::PndrPublic(evidence)) => Ok(evidence),
-            Err(EvidenceError::PndrPublic(error)) => Err(error),
-            Err(EvidenceError::Local(CryptoError::VerificationBusy)) => Err(Reject::Busy),
-            _ => Err(Reject::Execution),
-        }
-    }
-    #[cfg(feature = "pndr-public-candidate")]
-    pub(super) fn verify_pndr_cold(
-        &self,
-        bytes: &[u8],
-        lane: Lane,
-        job: impl FnOnce(
-            Arc<[u8]>,
-        ) -> std::result::Result<
-            super::pndr_public::NativeEvidence,
-            super::pndr_public::Reject,
-        >,
-    ) -> std::result::Result<super::pndr_public::NativeEvidence, super::pndr_public::Reject> {
-        use super::pndr_public::Reject;
-        if bytes
-            .len()
-            .saturating_mul(2)
-            .saturating_add(ENTRY_OVERHEAD_BYTES)
-            > ACTIVE_ENTRY_BYTES
-        {
-            return Err(Reject::Execution);
-        }
-        match self.uncached(bytes, lane, |owned| {
-            job(owned)
-                .map(Evidence::PndrPublic)
-                .map_err(EvidenceError::PndrPublic)
-        }) {
-            Ok(Evidence::PndrPublic(evidence)) => Ok(evidence),
-            Err(EvidenceError::PndrPublic(error)) => Err(error),
-            Err(EvidenceError::Local(CryptoError::VerificationBusy)) => Err(Reject::Busy),
-            _ => Err(Reject::Execution),
         }
     }
     fn verify_evidence(
@@ -871,10 +795,6 @@ impl Drop for Leader<'_> {
 #[cfg(test)]
 #[path = "verification_tests.rs"]
 mod tests;
-
-#[cfg(all(test, feature = "pndr-public-candidate"))]
-#[path = "verification_pndr_tests.rs"]
-mod pndr_tests;
 
 #[cfg(test)]
 #[path = "verification_dpos_tests.rs"]

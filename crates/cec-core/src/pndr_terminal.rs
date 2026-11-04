@@ -189,7 +189,7 @@ mod tests {
             SigningKey::from_bytes(&[12; 32]),
         ];
         let pair = Pair {
-            capacity: wire::Capacity::Legacy,
+            capacity: wire::Capacity::S28LocalV1,
             original: [13; 160],
             domains: std::array::from_fn(|i| wire::Domain {
                 service: [i as u8 + 21; 32],
@@ -199,7 +199,7 @@ mod tests {
         };
         let intents = [[41; wire::MEMBER_BYTES], [42; wire::MEMBER_BYTES]];
         let statement = Statement {
-            capacity: wire::Capacity::Legacy,
+            capacity: wire::Capacity::S28LocalV1,
             pair: pair.identity().unwrap(),
             request: [51; 32],
             kind: wire::PUBLISH,

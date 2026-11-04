@@ -166,8 +166,6 @@ impl ServiceSigner {
     pub(crate) fn capability(&self, grant: Grant) -> Result<Capability> {
         grant.validate()?;
         let mut raw = Zeroizing::new(match grant.capacity {
-            Capacity::Legacy => b"PNDRS09C\x01".to_vec(),
-            Capacity::S18LabV1 => b"PNDRS09C\x02".to_vec(),
             Capacity::S28LocalV1 => b"PNDRS09C\x03".to_vec(),
             Capacity::DposI5LocalV1 => b"PNDRS09C\x04".to_vec(),
         });
@@ -217,9 +215,6 @@ pub struct Grant {
 impl Grant {
     pub fn validate(&self) -> Result<()> {
         let (max_objects, max_bytes) = match (self.capacity, self.right) {
-            (Capacity::Legacy, _) => (64, 1048576),
-            (Capacity::S18LabV1, 1) => (128, 8 * 1048576),
-            (Capacity::S18LabV1, 2) => (256, 17 * 1048576),
             (Capacity::S28LocalV1 | Capacity::DposI5LocalV1, 1 | 2) => (
                 super::publication::wire::S28Local::NAMESPACE_OBJECTS,
                 super::publication::wire::S28Local::NAMESPACE_BYTES,
@@ -268,8 +263,6 @@ impl Capability {
             return Err(Error::Denied);
         }
         let capacity = match &raw[..9] {
-            b"PNDRS09C\x01" => Capacity::Legacy,
-            b"PNDRS09C\x02" => Capacity::S18LabV1,
             b"PNDRS09C\x03" => Capacity::S28LocalV1,
             b"PNDRS09C\x04" => Capacity::DposI5LocalV1,
             _ => return Err(Error::Denied),
@@ -1109,37 +1102,6 @@ mod capacity_tests {
     }
 
     #[test]
-    fn signed_s18_grants_require_explicit_version_bounds_and_expected_capacity() {
-        let metrics = Arc::new(Metrics::default());
-        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
-        let expanded = grant(Capacity::S18LabV1);
-        let cap = signer.capability(expanded.clone()).unwrap();
-        assert_eq!(cap.bytes().len(), CAP_LEN);
-        assert_eq!(&cap.bytes()[..9], b"PNDRS09C\x02");
-        let parsed =
-            Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::S18LabV1)
-                .unwrap();
-        assert!(parsed.grant() == &expanded);
-        assert!(
-            Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::Legacy)
-                .is_err()
-        );
-        let foreign = Pin::new([5; 32], *signer.pin.public_key(), &metrics).unwrap();
-        assert!(Capability::parse(cap.bytes(), &foreign, &metrics).is_err());
-        let mut tampered = cap.bytes().to_vec();
-        tampered[8] = 1;
-        assert!(Capability::parse(&tampered, &signer.pin, &metrics).is_err());
-        // Correctly signed legacy bytes still cannot admit enlarged quotas.
-        let signature = signer.key.sign(&signed_message(1, &tampered[..CAP_BODY]));
-        tampered[CAP_BODY..].copy_from_slice(&signature.to_bytes());
-        assert!(Capability::parse(&tampered, &signer.pin, &metrics).is_err());
-        assert!(signer.capability(grant(Capacity::Legacy)).is_err());
-        let mut too_large = expanded;
-        too_large.max_objects += 1;
-        assert!(signer.capability(too_large).is_err());
-    }
-
-    #[test]
     fn i5_signed_capability_cannot_be_used_as_s28_or_mixed_in_a_batch() {
         let metrics = Arc::new(Metrics::default());
         let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
@@ -1147,12 +1109,31 @@ mod capacity_tests {
         selected.right = 2;
         let cap = signer.capability(selected.clone()).unwrap();
         assert_eq!(&cap.bytes()[..9], b"PNDRS09C\x04");
-        assert!(Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::DposI5LocalV1).is_ok());
-        assert!(Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::S28LocalV1).is_err());
+        assert!(
+            Capability::parse_for_capacity(
+                cap.bytes(),
+                &signer.pin,
+                &metrics,
+                Capacity::DposI5LocalV1
+            )
+            .is_ok()
+        );
+        assert!(
+            Capability::parse_for_capacity(
+                cap.bytes(),
+                &signer.pin,
+                &metrics,
+                Capacity::S28LocalV1
+            )
+            .is_err()
+        );
         let first = request(2, &cap, [1; 32], [2; 32], &[]).unwrap();
         let wire = get_batch_request(&[first.clone()]).unwrap();
         let header: [u8; GET_BATCH_FIXED] = wire[4..4 + GET_BATCH_FIXED].try_into().unwrap();
-        assert_eq!(parse_get_batch_header(wire.len() - 4, &header).unwrap(), (Capacity::DposI5LocalV1, 1));
+        assert_eq!(
+            parse_get_batch_header(wire.len() - 4, &header).unwrap(),
+            (Capacity::DposI5LocalV1, 1)
+        );
         let mut old = selected;
         old.capacity = Capacity::S28LocalV1;
         let old = signer.capability(old).unwrap();
@@ -1188,7 +1169,7 @@ mod capacity_tests {
                     cap.bytes(),
                     &signer.pin,
                     &metrics,
-                    Capacity::S18LabV1
+                    Capacity::DposI5LocalV1
                 )
                 .is_err()
             );
@@ -1203,7 +1184,11 @@ mod capacity_tests {
             bytes: S28Local::NAMESPACE_BYTES,
         };
         assert!(limits.validate_for_capacity(Capacity::S28LocalV1).is_ok());
-        assert!(limits.validate_for_capacity(Capacity::S18LabV1).is_err());
+        assert!(
+            limits
+                .validate_for_capacity(Capacity::DposI5LocalV1)
+                .is_ok()
+        );
         assert!(
             Limits {
                 objects: limits.objects + 1,
@@ -1240,28 +1225,19 @@ mod capacity_tests {
     }
 
     #[test]
-    fn legacy_signed_grant_bytes_and_limits_are_preserved() {
+    fn predecessor_signed_capabilities_refuse_without_conversion() {
         let metrics = Arc::new(Metrics::default());
         let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
-        let mut legacy = grant(Capacity::Legacy);
-        legacy.max_objects = 64;
-        legacy.max_bytes = 1048576;
-        let cap = signer.capability(legacy.clone()).unwrap();
-        assert_eq!(&cap.bytes()[..9], b"PNDRS09C\x01");
-        assert_eq!(cap.bytes().len(), CAP_LEN);
-        assert!(
-            Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::Legacy)
-                .unwrap()
-                .grant()
-                == &legacy
-        );
-        assert!(
-            Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::S18LabV1)
-                .is_err()
-        );
-        let mut tampered = cap.bytes().to_vec();
-        tampered[8] = 2;
-        assert!(Capability::parse(&tampered, &signer.pin, &metrics).is_err());
+        let cap = signer.capability(grant(Capacity::S28LocalV1)).unwrap();
+        for version in [1, 2] {
+            let mut predecessor = cap.bytes().to_vec();
+            predecessor[8] = version;
+            let signature = signer
+                .key
+                .sign(&signed_message(1, &predecessor[..CAP_BODY]));
+            predecessor[CAP_BODY..].copy_from_slice(&signature.to_bytes());
+            assert!(Capability::parse(&predecessor, &signer.pin, &metrics).is_err());
+        }
     }
 }
 

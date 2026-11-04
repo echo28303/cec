@@ -292,7 +292,6 @@ fn run_shared(
     };
     let intent = IntentData {
         id: command,
-        original: None,
         snapshot: CursorData {
             height: core.ledger.height(),
             state_hash: core.ledger.state_hash(),
@@ -300,9 +299,6 @@ fn run_shared(
         anchor: core.ledger.root(),
         inputs: vec![payout.nullifier],
         receiver: request.intent_commitment().unwrap().to_vec(),
-        amount: 1,
-        change: 0,
-        change_index: None,
         sequence: 0,
         witnesses: vec![WitnessData {
             position,

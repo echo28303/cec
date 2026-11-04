@@ -289,59 +289,6 @@ fn exact_encoder_baseline_compact_retry_and_reference_publish_costs() {
     }
 }
 
-#[test]
-#[ignore = "exact hash-bound public E02 fixture directory required; frame sizes only"]
-fn exact_encoder_public_legacy_and_pndr_receipt_frames() {
-    use cec_core::wire::put_bytes;
-    use std::{fs, path::PathBuf};
-    let root = PathBuf::from(
-        std::env::var_os("CEC_EFFICIENCY_02_FIXTURE_ROOT").expect("public fixture root"),
-    );
-    assert!(root.is_absolute());
-    for profile in ["legacy", "pndr-public"] {
-        let directory = root.join(profile);
-        let manifest_bytes = fs::read(directory.join("manifest.json")).unwrap();
-        let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
-        assert_eq!(manifest["schema"], "cec-efficiency-02-public-fixture-v1");
-        let read = |name: &str| {
-            let bytes = fs::read(directory.join(name)).unwrap();
-            assert_eq!(
-                hex::encode(Sha256::digest(&bytes)),
-                manifest["files_sha256"][name]
-            );
-            bytes
-        };
-        let entry = read("checkpoint-entry-0.bin");
-        let mut reader = Reader::new(&entry, 65_536).unwrap();
-        let r = reader.bytes(65_536).unwrap();
-        reader.finish().unwrap();
-        let mut reader = Reader::new(r, 65_536).unwrap();
-        let payment = reader.bytes(65_536).unwrap();
-        let rc = reader.bytes(65_536).unwrap();
-        let pc = reader.bytes(65_536).unwrap();
-        reader.finish().unwrap();
-        let mut reserve = Vec::new();
-        put_bytes(&mut reserve, payment).unwrap();
-        let mut publish = reserve.clone();
-        put_bytes(&mut publish, rc).unwrap();
-        let vote = vec![0; 101]; // phase1 + tx32 + signer4 + signature64.
-        let reserve_req = frame(1, &reserve).len();
-        let vote_resp = frame(2, &vote).len();
-        let publish_req = frame(3, &publish).len();
-        let publish_resp = frame(4, &vote).len();
-        let legacy_req = frame(5, r).len();
-        let legacy_resp = frame(9, &peer::response_body(peer::FINAL, r).unwrap()).len();
-        let compact_req = frame(5, &request(r)).len();
-        let compact_resp = frame(ACK_KIND, &ack(r)).len();
-        let reference_request = frame(3, &[0; 64]).len();
-        let missing_response = frame(10, &(Code::NotFound as u16).to_le_bytes()).len();
-        println!(
-            "EFFICIENCY04_PUBLIC_FRAME_MEASUREMENT {}",
-            serde_json::json!({"profile":profile,"fixture_manifest_sha256":hex::encode(Sha256::digest(manifest_bytes)),"payment":payment.len(),"rc":rc.len(),"pc":pc.len(),"receipt":r.len(),"reserve_request":reserve_req,"reserve_response":vote_resp,"publish_request":publish_req,"publish_response":publish_resp,"legacy_relay_request":legacy_req,"legacy_relay_response":legacy_resp,"compact_relay_request":compact_req,"compact_relay_response":compact_resp,"successful_relay_bytes_saved_per_target":legacy_req+legacy_resp-compact_req-compact_resp,"one_retry_legacy":2*(legacy_req+legacy_resp),"one_retry_compact":2*(compact_req+compact_resp),"hypothetical_reference_hit":reference_request+publish_resp,"hypothetical_reference_missing_fallback":reference_request+missing_response+publish_req+publish_resp,"native_traffic":false})
-        );
-    }
-}
-
 /// Reuses only the fresh native fixture *constructor*. No prior fixture's
 /// identities, keys, wallet, receipt or signing history enter this case.
 pub(crate) async fn genuine_handler(

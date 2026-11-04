@@ -113,8 +113,6 @@ fn p4_core_profile_is_bound_and_cannot_authorize_a_live_network() {
         assert!(ledger.authorize_dpos_i5_local(&[], [1; 32]).is_err());
         assert!(ledger.authorize_pndr_local(&[], [1; 32]).is_err());
     }
-    let roster = ledger.cec_roster_at(1).unwrap();
-    assert!(crate::recovery_v2::ordinary_limit(0, &roster).is_err());
     value["staking"]["local_profile_hex"] = json!(hex::encode(commission_core_profile()));
     let wrong = cec_core::cj::encode(&value).unwrap();
     assert!(
@@ -359,9 +357,6 @@ fn p5_profile_has_its_own_rules_and_keeps_consensus_accounting_independent() {
     assert!(ledger.descriptor().dpos_native_financial());
     assert!(ledger.descriptor().financial_handover_enabled());
     assert!(!ledger.descriptor().network_admission_allowed());
-    assert!(!ledger.descriptor().recovery_enabled());
-    assert!(!ledger.descriptor().recovery_v2_enabled());
-    assert!(!ledger.descriptor().swaps_enabled());
     // No local financial permit or handover readiness is needed to derive the
     // native finalized reward/effects. Use the ordinary maintained accountant.
     let crypto = crate::NativeCrypto::new();
@@ -549,7 +544,6 @@ fn p6_has_distinct_native_profile_and_transfer_only_evaluator() {
     let d = ledger.descriptor();
     assert!(d.dpos_owner_transfer() && d.dpos_native_financial() && d.financial_handover_enabled());
     assert!(!d.network_admission_allowed());
-    assert!(!d.recovery_enabled() && !d.recovery_v2_enabled() && !d.swaps_enabled());
     let mut candidate = Candidate {
         body: Body {
             context: d.nam_context().clone(),
@@ -776,7 +770,7 @@ fn check_share_only_profile(schema: &str, profile: Id) {
     assert!(
         d.dpos_commission_share() && d.dpos_native_financial() && d.financial_handover_enabled()
     );
-    assert!(!d.network_admission_allowed() && !d.recovery_enabled() && !d.recovery_v2_enabled());
+    assert!(!d.network_admission_allowed());
     for identity in [
         DposI5Local::identity(),
         DposP3Local::identity(),

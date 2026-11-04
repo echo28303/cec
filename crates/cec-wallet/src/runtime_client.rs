@@ -7,9 +7,8 @@
 //! record scan, all-history memory cache, or lifetime command-count limit.
 
 use crate::runtime_ipc::{
-    self, CommandProgress, HistoryKind, HistoryPagePayload, ReceivedSpendabilityPayload,
-    ResponseCode, ResponseStatus, RuntimePolicy, RuntimeRequest, RuntimeResponse, StatusPayload,
-    TypedRuntimeCommand,
+    self, ReceivedSpendabilityPayload, ResponseCode, ResponseStatus, RuntimeRequest,
+    RuntimeResponse, StatusPayload, TypedRuntimeCommand,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -439,12 +438,6 @@ impl RuntimeClient {
     }
 
     pub fn retain(&self, command: TypedRuntimeCommand) -> Result<RetainedCommand> {
-        // The ordinary CLI delivery ledger is private plaintext DATA. Swap
-        // contexts can carry salt/preimages and belong only in the encrypted
-        // shared engine plus its guarded, non-retaining actor transport.
-        if matches!(command, TypedRuntimeCommand::SwapNative { .. }) {
-            return Err(ClientError::Invalid);
-        }
         private_directory(&self.state)?;
         let request = RuntimeRequest {
             schema: runtime_ipc::SCHEMA.into(),
@@ -525,10 +518,6 @@ impl RuntimeClient {
             serde_json::from_slice(&raw).map_err(|_| ClientError::Invalid)?;
         let bytes = encode(&record.request)?;
         if record.schema != REQUEST_SCHEMA
-            || matches!(
-                record.request.command,
-                TypedRuntimeCommand::SwapNative { .. }
-            )
             || record.local_request_id != local_request_id
             || record.socket_path_sha256_hex != self.socket_hash
             || record.request_sha256_hex != hash(&bytes)
@@ -864,28 +853,7 @@ impl RuntimeClient {
             result => result,
         }
     }
-    /// Retain one original ID before assigning a real durable receive counter.
-    /// Delivery uncertainty is resolved by querying this same retained command.
-    pub fn receive(&self) -> Result<RetainedCommand> {
-        self.retain(TypedRuntimeCommand::Receive {
-            command_id: random_id()?,
-        })
-    }
-    pub fn receive_address(&self, retained: &RetainedCommand) -> Result<String> {
-        if !matches!(
-            &retained.record.request.command,
-            TypedRuntimeCommand::Receive { .. }
-        ) {
-            return Err(ClientError::Invalid);
-        }
-        let response = self.query_original(retained)?;
-        match response.status {
-            ResponseStatus::Observed => response.receive_address.ok_or(ClientError::Invalid),
-            ResponseStatus::Deferred => Err(ClientError::Deferred),
-            ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
-            _ => Err(ClientError::RuntimeRefused),
-        }
-    }
+
     /// The daemon queues genuine bounded download/verification/scan work.
     /// Acceptance never means the requested target is verified or spendable.
     pub fn sync(&self) -> Result<RetainedCommand> {
@@ -910,23 +878,6 @@ impl RuntimeClient {
         }
     }
 
-    pub fn recover(&self, original_tx_id_hex: &str) -> Result<RetainedCommand> {
-        self.retain(TypedRuntimeCommand::Recover {
-            command_id: random_id()?,
-            original_tx_id_hex: original_tx_id_hex.into(),
-        })
-    }
-    /// Retains the asynchronous archive job's original ID before dispatch.
-    /// Admission is queued work; query_original reports backend export progress.
-    pub fn export(&self, path: String) -> Result<RetainedCommand> {
-        self.retain(TypedRuntimeCommand::Export {
-            command_id: random_id()?,
-            path,
-        })
-    }
-    pub fn policy(&self, policy: RuntimePolicy) -> Result<RetainedCommand> {
-        self.retain(TypedRuntimeCommand::Policy { policy })
-    }
     pub fn pause(&self) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::Pause)
     }
@@ -935,30 +886,6 @@ impl RuntimeClient {
     }
     pub fn stop(&self) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::Stop)
-    }
-
-    /// Exactly one real backend page. Missing/unknown data never means empty.
-    pub fn history_page(
-        &self,
-        kind: HistoryKind,
-        cursor: Option<String>,
-        limit: u16,
-    ) -> Result<HistoryPagePayload> {
-        let response = runtime_ipc::call(
-            &self.socket,
-            TypedRuntimeCommand::History {
-                kind,
-                cursor,
-                limit,
-            },
-        )
-        .map_err(|_| ClientError::UnknownQueryOriginal)?;
-        match response.status {
-            ResponseStatus::Observed => response.history_page.ok_or(ClientError::Invalid),
-            ResponseStatus::Deferred => Err(ClientError::Deferred),
-            ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
-            _ => Err(ClientError::RuntimeRefused),
-        }
     }
 }
 
@@ -1017,9 +944,8 @@ mod tests {
         }
     }
     fn command() -> TypedRuntimeCommand {
-        TypedRuntimeCommand::Recover {
+        TypedRuntimeCommand::CommandStatus {
             command_id: "01".repeat(16),
-            original_tx_id_hex: "11".repeat(32),
         }
     }
 
@@ -1426,44 +1352,6 @@ mod tests {
     }
 
     #[test]
-    fn real_transport_late_reply_queries_exact_original_id() {
-        let fixture = Fixture::new();
-        let client = fixture.client();
-        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
-        let _server = UnixServer::bind(&fixture.socket(), channels).expect("real transport");
-        let retained = client.retain(command()).expect("private retention");
-        let response = client
-            .deliver_once(&retained)
-            .expect("delivery uncertainty");
-        assert!(matches!(response.status, ResponseStatus::Unknown));
-        let offered = inbox
-            .normal
-            .recv_timeout(Duration::from_millis(20))
-            .expect("transport data actually delivered");
-        assert_eq!(offered.command.command_id(), retained.command_id());
-        let expected = retained.command_id().expect("original id").to_owned();
-        let actor = std::thread::spawn(move || {
-            let query = inbox
-                .normal
-                .recv_timeout(Duration::from_secs(2))
-                .expect("original query");
-            assert!(
-                matches!(&query.command, TypedRuntimeCommand::CommandStatus { command_id } if command_id == &expected)
-            );
-            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
-            response.command_id = Some(expected);
-            response.command_progress = Some(CommandProgress::Unknown);
-            assert!(query.reply.try_send(response).is_ok());
-        });
-        let observed = client.query_original(&retained).expect("query data");
-        assert!(matches!(
-            observed.command_progress,
-            Some(CommandProgress::Unknown)
-        ));
-        assert!(actor.join().is_ok());
-    }
-
-    #[test]
     fn concurrent_same_retained_action_offers_at_most_once() {
         let fixture = Fixture::new();
         let client = Arc::new(fixture.client());
@@ -1489,36 +1377,6 @@ mod tests {
     }
 
     #[test]
-    fn substituted_request_and_changed_socket_context_are_refused() {
-        let fixture = Fixture::new();
-        let client = fixture.client();
-        let retained = client.retain(command()).expect("retain");
-        assert!(matches!(
-            RuntimeClient::open(
-                &fixture.directory.join("other.sock"),
-                &fixture.directory.join("state")
-            ),
-            Err(ClientError::Context)
-        ));
-        let path = client.request_file(&retained).expect("request");
-        let mut record: RequestRecord = serde_json::from_slice(
-            &read_private_file(&path, RECORD_BYTES).expect("private request"),
-        )
-        .expect("record schema");
-        if let TypedRuntimeCommand::Recover {
-            original_tx_id_hex, ..
-        } = &mut record.request.command
-        {
-            *original_tx_id_hex = "22".repeat(32);
-        }
-        assert!(fs::write(&path, encode(&record).expect("test corruption")).is_ok());
-        assert!(matches!(
-            client.load(retained.local_request_id()),
-            Err(ClientError::Context)
-        ));
-    }
-
-    #[test]
     fn private_fifo_and_symlink_inputs_are_rejected_without_hang() {
         let fixture = Fixture::new();
         let fifo = fixture.directory.join("fifo");
@@ -1533,35 +1391,6 @@ mod tests {
         let alias = fixture.directory.join("alias");
         assert!(std::os::unix::fs::symlink(&fifo, &alias).is_ok());
         assert!(read_private_file(&alias, runtime_ipc::MAX_FRAME).is_err());
-    }
-
-    #[test]
-    fn history_without_real_page_is_never_manufactured_empty() {
-        let fixture = Fixture::new();
-        let client = fixture.client();
-        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
-        let _server = UnixServer::bind(&fixture.socket(), channels).expect("transport");
-        let actor = std::thread::spawn(move || {
-            let request = inbox
-                .normal
-                .recv_timeout(Duration::from_secs(2))
-                .expect("bounded history data");
-            assert!(matches!(
-                request.command,
-                TypedRuntimeCommand::History { limit: 1, .. }
-            ));
-            assert!(
-                request
-                    .reply
-                    .try_send(RuntimeResponse::new(ResponseStatus::Observed))
-                    .is_ok()
-            );
-        });
-        assert!(matches!(
-            client.history_page(HistoryKind::Events, None, 1),
-            Err(ClientError::Invalid)
-        ));
-        assert!(actor.join().is_ok());
     }
 
     #[test]
@@ -1588,74 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn asynchronous_export_retains_id_and_queued_is_never_complete() {
-        let fixture = Fixture::new();
-        let client = fixture.client();
-        let path = fixture.directory.join("archive.age");
-        let retained = client
-            .export(path.to_str().expect("fixture path").into())
-            .expect("retain export data");
-        let original_id = retained
-            .command_id()
-            .expect("retained original export id")
-            .to_owned();
-        let reopened = fixture
-            .client()
-            .load(retained.local_request_id())
-            .expect("retained export reopen");
-        assert_eq!(reopened.command_id(), Some(original_id.as_str()));
-        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
-        let _server = UnixServer::bind(&fixture.socket(), channels).expect("real transport");
-        let expected_id = original_id.clone();
-        // Transport-only peer: no Wallet/FrozenExport exists and no archive or
-        // completed-backup assertion is produced by this source regression.
-        let peer = std::thread::spawn(move || {
-            let queued = inbox
-                .normal
-                .recv_timeout(Duration::from_secs(2))
-                .expect("export delivery");
-            assert!(
-                matches!(&queued.command, TypedRuntimeCommand::Export { command_id, .. } if command_id == &expected_id)
-            );
-            assert!(
-                queued
-                    .reply
-                    .try_send(RuntimeResponse::new(ResponseStatus::Accepted))
-                    .is_ok()
-            );
-            let query = inbox
-                .normal
-                .recv_timeout(Duration::from_secs(2))
-                .expect("original export query");
-            assert!(
-                matches!(&query.command, TypedRuntimeCommand::CommandStatus { command_id } if command_id == &expected_id)
-            );
-            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
-            response.command_id = Some(expected_id);
-            response.export_progress = Some(runtime_ipc::ExportProgress::Queued);
-            assert!(query.reply.try_send(response).is_ok());
-        });
-        let admitted = client
-            .deliver_once(&retained)
-            .expect("queued admission data");
-        assert!(matches!(admitted.status, ResponseStatus::Accepted));
-        assert!(admitted.export_progress.is_none());
-        assert!(admitted.command_progress.is_none());
-        assert!(admitted.captured_generation.is_none());
-        let query = client
-            .query_original(&retained)
-            .expect("original export query data");
-        assert!(matches!(
-            query.export_progress,
-            Some(runtime_ipc::ExportProgress::Queued)
-        ));
-        assert!(query.command_progress.is_none());
-        assert!(query.captured_generation.is_none());
-        assert!(!path.exists());
-        assert!(peer.join().is_ok());
-    }
-
-    #[test]
     fn missing_status_explanation_is_not_defaulted_to_synced() {
         let fixture = Fixture::new();
         let client = fixture.client();
@@ -1675,54 +1436,6 @@ mod tests {
             );
         });
         assert!(matches!(client.status_details(), Err(ClientError::Invalid)));
-        assert!(peer.join().is_ok());
-    }
-
-    #[test]
-    fn receive_uncertainty_queries_exact_original_id_and_private_address() {
-        let fixture = Fixture::new();
-        let client = fixture.client();
-        let retained = client.receive().expect("retained original receive ID");
-        let original = retained
-            .command_id()
-            .expect("original receive ID")
-            .to_owned();
-        let loaded = client
-            .load(retained.local_request_id())
-            .expect("durable request record");
-        assert_eq!(loaded.command_id(), Some(original.as_str()));
-        assert!(matches!(
-            client
-                .deliver_once(&retained)
-                .expect("retained uncertainty")
-                .status,
-            ResponseStatus::Unknown
-        ));
-        assert!(matches!(
-            client.deliver_once(&retained),
-            Err(ClientError::AlreadyAttempted)
-        ));
-        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
-        let _server = UnixServer::bind(&fixture.socket(), channels).expect("real transport");
-        let peer = std::thread::spawn(move || {
-            let query = inbox
-                .normal
-                .recv_timeout(Duration::from_secs(2))
-                .expect("explicit original query");
-            assert!(
-                matches!(&query.command, TypedRuntimeCommand::CommandStatus { command_id } if command_id == &original)
-            );
-            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
-            response.command_id = Some(original);
-            response.receive_address = Some("transport-only-test-address".into());
-            assert!(query.reply.try_send(response).is_ok());
-        });
-        assert_eq!(
-            client
-                .receive_address(&retained)
-                .expect("explicit private response"),
-            "transport-only-test-address"
-        );
         assert!(peer.join().is_ok());
     }
 

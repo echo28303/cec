@@ -2301,9 +2301,8 @@ mod tests {
         let checks = Cell::new(0);
         let result = post_guarded(
             address,
-            &Request::ClaimSwap {
-                lock_id_hex: "01".repeat(32),
-                secret_b64: crate::encode(&[42; 32]),
+            &Request::SubmitPayment {
+                payment_b64: crate::encode(&[42; 32]),
             },
             1024,
             Duration::from_secs(2),

@@ -32,18 +32,3 @@ ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fas
 name = "dependency_boundary"
 path = "tests/dependency_boundary.rs"
 harness = false
-
-[[test]]
-name = "authority_vault"
-path = "tests/authority_vault.rs"
-harness = false
-
-[[test]]
-name = "receiving_contacts"
-path = "tests/receiving_contacts.rs"
-harness = false
-
-[[test]]
-name = "recovery_contents"
-path = "tests/recovery_contents.rs"
-harness = false

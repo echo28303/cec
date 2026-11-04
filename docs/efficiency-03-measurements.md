@@ -1,5 +1,11 @@
 # Efficiency03 offline callback measurements
 
+Historical implementation/evidence note. [NAM-S11](../../cec-support/reports/CEC-NAM/S11/SUMMARY.md)
+removes superseded monetary, recovery, swap and archive paths described here.
+Retained results keep their original source/scope; use [current formats](current-data-formats.md)
+and the [NAM contract](nam-contract.md) for supported execution.
+
+
 This report compares a frozen prechange runtime at
 `23750dd3a8c6ef2c4cbf0a9f567f89f514dd7413` plus test-only instrumentation
 against the candidate. It is an offline CEC callback component measurement over

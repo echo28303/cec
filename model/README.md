@@ -2,7 +2,7 @@
 
 These are executable, independent TLA+/TLC models of CEC-v0's exclusion and durability rules. They are model-only targets; they are not linked into any Rust binary. They do not generate a native proof, implement signature cryptography, exercise RocksDB or simulate physical power loss.
 
-The authoritative protocol is the original specification documents 02, 03, 06, 07 and 11. The model preserves non-expiring reservation history, atomic multi-input reservation, valid-RC publication supersession without history rewriting, certificate subset equivalence, signed-record provenance, and deliberately unsupported contention recovery. No liveness/fairness assertion forces contended payments to finish.
+The original specification documents 02, 03, 06, 07 and 11 define these finite model abstractions. Current implementation authority is the [NAM contract](../docs/nam-contract.md) and [shared fee contract](../docs/nam-fees.md). These models cover ordinary exclusion/durable-history properties only; their historical fixed-output capacity parameters do not qualify current NAM cardinalities, conditional groups, H01 or DPoS. The model preserves non-expiring reservation history, atomic multi-input reservation, valid-RC publication supersession without history rewriting, certificate subset equivalence, signed-record provenance, and deliberately unsupported contention recovery. No liveness/fairness assertion forces contended payments to finish.
 
 ## Reproduce
 

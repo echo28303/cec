@@ -115,12 +115,6 @@ pub struct Plan {
     pub nam_admission_key_hex: Option<String>,
     pub consensus_limits: ConsensusLimits,
     pub local: LocalPlan,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery_contract: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swap_contract: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swap_fee_policy_id_hex: Option<String>,
     /// Explicit local-only selection; compiling the feature never selects it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pndr_local_authorization: Option<bool>,
@@ -538,9 +532,6 @@ impl Plan {
                 || self.mode != "cec"
                 || !(matches!(self.validator_count, 4 | 9) && self.dpos_i5.is_none()
                     || self.validator_count == 1 && self.dpos_i5.is_some())
-                || self.recovery_contract.is_some()
-                || self.swap_contract.is_some()
-                || self.swap_fee_policy_id_hex.is_some()
                 || !["alice", "bob", "reserve"]
                     .into_iter()
                     .all(|name| self.nam_owners.contains_key(name))
@@ -585,7 +576,7 @@ impl Plan {
             }
         }
         if self.schema != "cec-lab-plan-v0"
-            || !matches!(self.mode.as_str(), "cec" | "bft-control")
+            || self.mode != "cec"
             || !(1..=16).contains(&self.validator_count)
             || self.wallets.len() > MAX_WALLETS
             || !(1..=1_048_576).contains(&limits.max_transaction_bytes)
@@ -605,26 +596,8 @@ impl Plan {
             || !(1..=4).contains(&local.engine_workers)
             || !(262_144..=DEFAULT_NATIVE_BLOCK_MAX_BYTES).contains(&local.native_block_max_bytes)
             || !(1..=MAX_AGGREGATE_WORKERS).contains(&local.aggregate_worker_budget)
-            || self.recovery_contract.as_ref().is_some_and(|contract| {
-                !matches!(
-                    contract.as_str(),
-                    cec_ledger::RECOVERY_CONTRACT | cec_ledger::RECOVERY_V2_CONTRACT
-                ) || self.mode != "cec"
-            })
         {
             return Err("LAB_PLAN_OR_RESOURCE_LIMIT".into());
-        }
-        match (&self.swap_contract, &self.swap_fee_policy_id_hex) {
-            (None, None) => {}
-            (Some(contract), Some(policy))
-                if contract == cec_ledger::descriptor::SWAP_CONTRACT
-                    && self.mode == "cec"
-                    && self.recovery_contract.as_deref()
-                        == Some(cec_ledger::RECOVERY_V2_CONTRACT)
-                    && id(policy).is_ok()
-                    && limits.max_checkpoint_bytes >= cec_crypto::swap::SWAP_LOCK_BYTES + 32
-                    && limits.max_frame_bytes >= cec_crypto::swap::SWAP_LOCK_BYTES + 256 => {}
-            _ => return Err("LAB_SWAP_ACTIVATION_OR_CAPACITY".into()),
         }
         let workers = local
             .node_proof_threads
@@ -1789,7 +1762,7 @@ pub fn replay_identity(run: &Path, blocks: &Path, height: u64) -> Result<Value> 
         "network_id_hex":hex::encode(ledger.context().network),"config_hash_hex":hex::encode(ledger.context().config),
         "profile_id_hex":hex::encode(ledger.context().profile),"genesis_hash_hex":hex::encode(ledger.genesis_hash())}});
     #[cfg(feature = "pndr-local-network-candidate")]
-    let result = if ledger.descriptor().is_pndr_public_candidate() {
+    let result = {
         let mut result = result;
         result["accepted_ordinary_tx_ids"] =
             json!(ledger.applied().keys().map(hex::encode).collect::<Vec<_>>());
@@ -1802,8 +1775,6 @@ pub fn replay_identity(run: &Path, blocks: &Path, height: u64) -> Result<Value> 
                 json!({"transaction":hex::encode(transaction),"height":height,"index":index})
             }).collect::<Vec<_>>()
         );
-        result
-    } else {
         result
     };
     Ok(result)
@@ -2413,55 +2384,20 @@ mod tests {
     }
 
     #[test]
-    fn swap_plan_requires_complete_activation_and_measured_capacity() {
-        let mut p: Plan =
-            serde_json::from_str(include_str!("../examples/swap-n9-plan.json")).unwrap();
-        p.validate().unwrap();
-        assert_eq!(p.validator_count, 9);
-        assert_eq!(p.local.checkpoint_interval_ms, 15000);
-        assert_eq!(
-            p.swap_contract.as_deref(),
-            Some(cec_ledger::descriptor::SWAP_CONTRACT)
-        );
-        p.swap_contract = Some("cec-frozen-native-swaps-v1".into());
-        assert!(p.validate().is_err());
-        p.swap_contract = Some("unknown-swap-contract".into());
-        assert!(p.validate().is_err());
-        p.swap_contract = Some(cec_ledger::descriptor::SWAP_CONTRACT.into());
-        p.swap_fee_policy_id_hex = None;
-        assert!(p.validate().is_err());
-        p.swap_fee_policy_id_hex = Some("11".repeat(32));
-        p.consensus_limits.max_frame_bytes = cec_crypto::swap::SWAP_LOCK_BYTES + 255;
-        assert!(p.validate().is_err());
-        p.consensus_limits.max_frame_bytes = 1_048_576;
-        p.recovery_contract = None;
-        assert!(p.validate().is_err());
-        let legacy = benchmark_plan();
-        let value = serde_json::to_value(legacy).unwrap();
-        assert!(value.get("swap_contract").is_none());
-        assert!(value.get("swap_fee_policy_id_hex").is_none());
-    }
-
-    #[test]
-    fn recovery_plan_requires_the_exact_contract_and_cec_mode_before_initialization() {
-        let mut plan = benchmark_plan();
-        plan.validate().unwrap();
-        assert!(
-            serde_json::to_value(&plan)
-                .unwrap()
-                .get("recovery_contract")
-                .is_none()
-        );
-        plan.recovery_contract = Some(cec_ledger::RECOVERY_CONTRACT.into());
-        plan.validate().unwrap();
-        plan.recovery_contract = Some(cec_ledger::RECOVERY_V2_CONTRACT.into());
-        plan.consensus_limits.max_frame_bytes = 1_048_576;
-        plan.validate().unwrap();
-        plan.mode = "bft-control".into();
-        assert!(plan.validate().is_err());
-        plan.mode = "cec".into();
-        plan.recovery_contract = Some("unrecognized-contract".into());
-        assert!(plan.validate().is_err());
+    fn retired_recovery_and_swap_plan_fields_refuse_before_initialization() {
+        let mut obsolete_mode = benchmark_plan();
+        obsolete_mode.mode = "bft-control".into();
+        assert!(obsolete_mode.validate().is_err());
+        let current = serde_json::to_value(benchmark_plan()).unwrap();
+        for field in [
+            "recovery_contract",
+            "swap_contract",
+            "swap_fee_policy_id_hex",
+        ] {
+            let mut old = current.clone();
+            old[field] = serde_json::json!("unsupported");
+            assert!(serde_json::from_value::<Plan>(old).is_err());
+        }
     }
 
     #[test]
@@ -2559,7 +2495,7 @@ mod tests {
     }
 
     #[test]
-    fn nsr_exact_capacity_and_operational_boundaries() {
+    fn exact_capacity_and_operational_boundaries() {
         let mut plan = benchmark_plan();
         plan.validator_count = 9;
         plan.local.max_pending = 1024;
@@ -2587,7 +2523,7 @@ mod tests {
     }
 
     #[test]
-    fn nsr_legacy_explicit_small_profile_remains_bounded() {
+    fn explicit_small_resource_limits_remain_bounded() {
         let mut value: Value =
             serde_json::from_str(include_str!("../examples/local-plan.json")).unwrap();
         value["consensus_limits"]["max_checkpoint_bytes"] = json!(65_536);

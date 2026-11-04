@@ -642,8 +642,6 @@ version = "0.1.0"
 dependencies = [
  "cec-nam",
  "hex",
- "incrementalmerkletree",
- "nonempty",
  "orchard",
  "rand 0.10.2",
  "rand_core 0.10.1",
@@ -824,34 +822,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cec-swap-lab"
-version = "0.1.0"
-dependencies = [
- "age",
- "bitcoin",
- "cec-abci",
- "cec-api",
- "cec-core",
- "cec-crypto",
- "cec-lab",
- "cec-ledger",
- "cec-swap-base",
- "cec-swap-btc",
- "cec-swap-core",
- "cec-swap-eth",
- "cec-wallet",
- "ed25519-dalek",
- "hex",
- "libc",
- "libp2p-identity",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "zeroize",
-]
-
-[[package]]
 name = "cec-wallet"
 version = "0.1.0"
 dependencies = [
@@ -868,9 +838,6 @@ dependencies = [
  "hex",
  "libc",
  "libp2p-identity",
- "orchard",
- "rand 0.10.2",
- "rand_core 0.10.1",
  "rand_core 0.6.4",
  "rayon",
  "serde",
@@ -878,7 +845,6 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.17",
  "zeroize",
- "zip32",
 ]
 
 [[package]]
@@ -1858,12 +1824,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "halo2_legacy_pdqsort"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47716fe1ae67969c5e0b2ef826f32db8c3be72be325e1aa3c1951d06b5575ec5"
-
-[[package]]
 name = "halo2_poseidon"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1884,7 +1844,6 @@ dependencies = [
  "blake2b_simd",
  "ff 0.14.0",
  "group 0.14.0",
- "halo2_legacy_pdqsort",
  "indexmap",
  "maybe-rayon",
  "pasta_curves",
@@ -3353,9 +3312,7 @@ dependencies = [
  "fpe",
  "getset",
  "group 0.14.0",
- "halo2_gadgets",
  "halo2_poseidon",
- "halo2_proofs",
  "hex",
  "incrementalmerkletree",
  "lazy_static",
@@ -3368,7 +3325,6 @@ dependencies = [
  "serde",
  "sinsemilla",
  "subtle",
- "tracing",
  "visibility",
  "zcash_note_encryption",
  "zcash_spec",

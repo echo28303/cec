@@ -730,7 +730,7 @@ impl Run {
                 "RECOVERY_PREFLIGHT_O_INTENT_STATE"
             )?,
             Some(crate::wallet_store::IntentState::Prepared)
-        ) && intent.original.is_none();
+        );
         let dispatched = ck(
             owner.wallet.pndr_owner_proof_dispatched(native),
             "RECOVERY_PREFLIGHT_O_DISPATCH",

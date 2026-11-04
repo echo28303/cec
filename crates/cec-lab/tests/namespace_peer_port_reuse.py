@@ -71,9 +71,9 @@ spec.loader.exec_module(F)
 
 
 class RoutePolicy(unittest.TestCase):
-    def test_cec_ingress_has_dedicated_noncolliding_ports_in_both_modes(self):
+    def test_cec_ingress_has_dedicated_noncolliding_ports(self):
         for count in (1, 4, 16):
-            for mode in ('cec', 'bft-control'):
+            for mode in ('cec',):
                 context, roster, limits = F.inputs(count)
                 context['mode'] = mode
                 # Include endpoints in the selected ingress allocation range.

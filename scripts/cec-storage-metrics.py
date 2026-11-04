@@ -80,7 +80,7 @@ def identifier(value, pattern):
 def context(value):
     keys(value, CONTEXT_FIELDS)
     result = {'run_id': identifier(value['run_id'], r'[0-9a-f]{32}')}
-    require(value['mode'] in ('cec', 'bft-control'), 'MODE')
+    require(value['mode'] == 'cec', 'MODE')
     result['mode'] = value['mode']
     for name in ('network_id_hex', 'config_hash_hex', 'profile_id_hex'):
         result[name] = identifier(value[name], r'[0-9a-f]{64}')

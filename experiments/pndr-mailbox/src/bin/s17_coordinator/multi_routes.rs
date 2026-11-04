@@ -22,7 +22,6 @@ fn enabled(driver: &Driver) -> bool {
             l::is_current_local_owner_root(&root)
                 && driver.sender.pair.capacity == current_local::capacity(&root)
         })
-        && driver.sender.pair.capacity.is_extended_local()
 }
 fn empty() -> Upload {
     Upload {

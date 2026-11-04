@@ -195,9 +195,6 @@ pub const PUBLICATION: u8 = 3;
 pub const FINALIZED: u8 = 4;
 pub const CERTIFIED: u8 = 5;
 pub const CHECKPOINT: u8 = 6;
-pub const LOCAL_RECOVERY: u8 = 7;
-pub const RECOVERY: u8 = 8;
-pub const CERTIFIED_RECOVERY: u8 = 9;
 pub const PENDING_AUTHORITY: u8 = 10;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IntentRecord {
@@ -210,11 +207,9 @@ pub struct SafetyProjection {
     pub facts: Vec<PaymentFacts>,
     pub restrictions: Vec<Restriction>,
     pub intents: Vec<IntentRecord>,
-    pub sealed: Vec<Id>,
     pub conditional: Vec<crate::conditional::ConditionalBinding>,
     pub reserve_count: u64,
     pub obligated_leaves: u64,
-    pub recovery_count: u64,
     pub halted: bool,
 }
 impl Default for SafetyProjection {
@@ -223,11 +218,9 @@ impl Default for SafetyProjection {
             facts: vec![],
             restrictions: vec![],
             intents: vec![],
-            sealed: vec![],
             conditional: vec![],
             reserve_count: 0,
             obligated_leaves: 0,
-            recovery_count: 0,
             halted: false,
         }
     }
@@ -279,7 +272,6 @@ impl SafetyProjection {
             let phase = match r.kind {
                 PUBLICATION | CERTIFIED => Some(Phase::Reserve),
                 FINALIZED => Some(Phase::Publish),
-                CERTIFIED_RECOVERY => Some(Phase::Recover),
                 _ => None,
             };
             if let Some(p) = phase {
@@ -293,14 +285,12 @@ impl SafetyProjection {
             || self.restrictions.len() > MAX_RESTRICTIONS
             || self.intents.len() > MAX_INTENTS
             || self.conditional.len() > MAX_PAYMENTS
-            || self.sealed.len() > MAX_PAYMENTS * crate::protocol::MAX_INPUT_NULLIFIERS
         {
             return Err(Error::CapacityExhausted);
         }
         if self.facts.windows(2).any(|w| w[0].tx >= w[1].tx)
             || self.restrictions.windows(2).any(|w| w[0] >= w[1])
             || self.intents.windows(2).any(|w| w[0] >= w[1])
-            || self.sealed.windows(2).any(|w| w[0] >= w[1])
             || self.conditional.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(Error::Malformed);
@@ -314,10 +304,8 @@ impl SafetyProjection {
             p.check()?;
         }
         for r in &self.restrictions {
-            if !(RESERVE..=PENDING_AUTHORITY).contains(&r.kind)
+            if !matches!(r.kind, RESERVE..=CHECKPOINT | PENDING_AUTHORITY)
                 || (r.kind == PENDING_AUTHORITY && !matches!(r.scope, Scope::Authority(_)))
-                || ((LOCAL_RECOVERY..=CERTIFIED_RECOVERY).contains(&r.kind)
-                    && !matches!(r.scope, Scope::Nullifier(_)))
             {
                 return Err(Error::Malformed);
             }
@@ -359,10 +347,9 @@ impl SafetyProjection {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.check()?;
-        let mut out = b"CEC-HANDOVER-SAFETY-v2\0".to_vec();
+        let mut out = b"CEC-HANDOVER-SAFETY-v3\0".to_vec();
         out.extend(self.reserve_count.to_le_bytes());
         out.extend(self.obligated_leaves.to_le_bytes());
-        out.extend(self.recovery_count.to_le_bytes());
         out.push(u8::from(self.halted));
         out.extend((self.facts.len() as u32).to_le_bytes());
         for p in &self.facts {
@@ -398,10 +385,6 @@ impl SafetyProjection {
             out.extend(i.tx);
             out.extend(i.authority.encode())
         }
-        out.extend((self.sealed.len() as u32).to_le_bytes());
-        for n in &self.sealed {
-            out.extend(n)
-        }
         out.extend((self.conditional.len() as u32).to_le_bytes());
         for binding in &self.conditional {
             out.extend(binding.encode()?);
@@ -413,12 +396,11 @@ impl SafetyProjection {
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw, MAX_REPORT_BYTES)?;
-        if r.take(b"CEC-HANDOVER-SAFETY-v2\0".len())? != b"CEC-HANDOVER-SAFETY-v2\0" {
+        if r.take(b"CEC-HANDOVER-SAFETY-v3\0".len())? != b"CEC-HANDOVER-SAFETY-v3\0" {
             return Err(Error::Malformed);
         }
         let reserve_count = r.u64()?;
         let obligated_leaves = r.u64()?;
-        let recovery_count = r.u64()?;
         let halted = match r.u8()? {
             0 => false,
             1 => true,
@@ -469,10 +451,6 @@ impl SafetyProjection {
                 authority: tag_read(&mut r)?,
             });
         }
-        let mut sealed = vec![];
-        for _ in 0..count(&mut r, MAX_PAYMENTS * crate::protocol::MAX_INPUT_NULLIFIERS)? {
-            sealed.push(r.fixed()?)
-        }
         let mut conditional = vec![];
         for _ in 0..count(&mut r, MAX_PAYMENTS)? {
             conditional.push(crate::conditional::ConditionalBinding::decode(
@@ -485,10 +463,8 @@ impl SafetyProjection {
             conditional,
             restrictions,
             intents,
-            sealed,
             reserve_count,
             obligated_leaves,
-            recovery_count,
             halted,
         };
         v.check()?;
@@ -499,7 +475,6 @@ impl SafetyProjection {
         let mut facts = BTreeMap::new();
         let mut restrictions = BTreeSet::new();
         let mut intents = BTreeSet::new();
-        let mut sealed = BTreeSet::new();
         let mut conditional = BTreeSet::new();
         for p in parts {
             p.check()?;
@@ -510,14 +485,12 @@ impl SafetyProjection {
             }
             restrictions.extend(p.restrictions);
             intents.extend(p.intents);
-            sealed.extend(p.sealed);
             conditional.extend(p.conditional);
             result.halted |= p.halted;
         }
         result.facts = facts.into_values().collect();
         result.restrictions = restrictions.into_iter().collect();
         result.intents = intents.into_iter().collect();
-        result.sealed = sealed.into_iter().collect();
         result.conditional = conditional.into_iter().collect();
         let mut slots = BTreeMap::new();
         let mut contributions = BTreeMap::new();

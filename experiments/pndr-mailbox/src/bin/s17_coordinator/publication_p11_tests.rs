@@ -222,7 +222,7 @@ fn p11_frozen_provider_original_fence_successor_cold_reopen() -> Result<()> {
     let session = l::random()?;
     let seeds = [l::random()?, l::random()?];
     let make = |name: &str, domain: usize, delivery: bool| {
-        l::provision_s18_capacity_domain(
+        l::provision_current_domain(
             &root.join("p").join(name),
             network,
             session,

@@ -41,7 +41,7 @@ cut can finish as a closed intermediate epoch; another complete handover is then
 required. Retries cannot change a prior cut, manifest, context or certificate.
 
 The projection retains intent identities, nullifier and authority restrictions,
-pending authority sequences, recovery fences, uncertainty, terminal references
+pending authority sequences, uncertainty, terminal references
 and halt evidence. It does not copy private journals or invent peer votes. A
 signature authenticates a reporter's assertion; honest signers' complete sealed
 reports supply safety coverage. All four signatures cannot make malicious data
@@ -99,7 +99,7 @@ progress consume this replay-derived credit. Reopen checks remaining credit.
 The test's explicit journal ceiling allocates no disk space and does not increase
 the existing global resource limit.
 
-`CEC-STORE-DPOS-P4-1` is the new guarded store format. Earlier descriptor/store
+`CEC-STORE-DPOS-P4-2` is the current guarded store format. Earlier descriptor/store
 contracts cannot select or convert into it. Earlier artifacts and histories stay
 untouched. No journal migration or compatibility fallback is introduced.
 
@@ -110,11 +110,13 @@ untouched. No journal migration or compatibility fallback is introduced.
 | Certificate `quorum()` | Necessary minimum count; `has_quorum()` separately requires weighted power strictly above two thirds. |
 | Certificate `max_size()` | Every roster member, never only the heaviest minimum group. |
 | Handover completeness | Exactly four distinct positive-power identities, independent of financial quorum weight. |
-| Recovery report count and `3q` sizing | Unweighted completeness/resource contract; tagged weighted input explicitly refuses. |
-| Ledger recovery `n,f,q` formula | Unweighted intersection bound; tagged weighted input explicitly refuses. |
-| Node recovery collection | Unweighted-only; current weighted roster refuses before collection. |
 | Collector count display | Diagnostic minimum; completion uses actual weighted verification. |
 
-General weighted Resolve/Recover remains unqualified and disabled. This changes
+The pre-NAM Resolve/Recover protocol and its readers are removed. Current NAM
+conditional exclusions, exact-history wallet recovery and FENCE remain required. This changes
 no S04-R01/P01, S05-R01, fee, commission ownership, supply, privacy, signing-history
 or recovery guarantee. Actual acceptance is recorded in the S05-P4 support report.
+
+The current H01 safety projection is `CEC-HANDOVER-SAFETY-v3`; removed pre-NAM
+recovery lanes and earlier encodings are unsupported. This does not convert or
+reopen retained signing histories.

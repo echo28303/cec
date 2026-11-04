@@ -90,44 +90,6 @@ mod tests {
         root
     }
     #[test]
-    fn actual_fresh_wallet_seed_and_retained_reopen_canary() {
-        let root = root();
-        let profile = cec_crypto::reference_profile_id();
-        let before = thread_snapshot();
-        let setup = crate::wallet_setup::WalletSetup::create(
-            &root.join("wallet"),
-            &root.join("keyring"),
-            [1; 32],
-            profile,
-        )
-        .unwrap_or_else(|_| panic!("PNDR_METRICS_SETUP_CREATE"));
-        let seed = zeroize::Zeroizing::new(
-            crate::wallet_setup::WalletSetup::read_data(
-                &root.join("wallet"),
-                &root.join("keyring"),
-            )
-            .unwrap_or_else(|_| panic!("PNDR_METRICS_SETUP_DATA"))
-            .seed,
-        );
-        let delta = thread_snapshot().delta(before).unwrap();
-        assert_eq!(&delta[..6], &[1, 1, 1, 1, 0, 0]);
-        drop(setup);
-        let before = thread_snapshot();
-        let reopened = crate::wallet_setup::WalletSetup::read_data(
-            &root.join("wallet"),
-            &root.join("keyring"),
-        )
-        .unwrap_or_else(|_| panic!("PNDR_METRICS_SETUP_REOPEN"));
-        assert!(reopened.seed == *seed, "PNDR_METRICS_RETAINED_SEED");
-        let key =
-            cec_crypto::SpendingKey::from_zip32_seed(&reopened.seed, 1, zip32::AccountId::ZERO)
-                .unwrap_or_else(|_| panic!("PNDR_METRICS_RETAINED_DERIVE"));
-        let _ = crate::retained_viewing_key(&key);
-        let delta = thread_snapshot().delta(before).unwrap();
-        assert_eq!(&delta[..6], &[0; 6]);
-        assert!(delta[7] > 0);
-    }
-    #[test]
     fn actual_encrypted_identity_create_and_reopen_canary() {
         let root = root();
         let before = thread_snapshot();

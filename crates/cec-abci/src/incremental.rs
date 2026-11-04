@@ -19,9 +19,6 @@ use std::{
     time::Instant,
 };
 
-#[cfg(test)]
-mod frames_genuine_tests;
-
 fn storage<T>(result: page_store::Result<T>) -> Result<T, ReplayError> {
     result.map_err(|_| ReplayError::ProtectedState)
 }
@@ -36,13 +33,8 @@ fn page_context(genesis: &ApplicationGenesis) -> page_store::Context {
 }
 /// Local file disclosure policy comes from independently initialized genesis,
 /// never from a received page or descriptor. Public callers retain shared mode.
-fn page_read_access(genesis: &ApplicationGenesis) -> page_store::ReadAccess {
-    #[cfg(feature = "pndr-ledger-candidate")]
-    if genesis.ledger().descriptor().is_pndr_public_candidate() {
-        return page_store::ReadAccess::OwnerReadOnly;
-    }
-    let _ = genesis;
-    page_store::ReadAccess::SharedReadOnly
+fn page_read_access(_genesis: &ApplicationGenesis) -> page_store::ReadAccess {
+    page_store::ReadAccess::OwnerReadOnly
 }
 /// The policy comes from the independently initialized genesis, never from a
 /// serialized page descriptor or incoming transaction. Normal loading still
@@ -267,45 +259,13 @@ impl VerifiedIncremental {
     }
     /// Exact dense payment row count bound by the canonical public descriptor.
     pub fn payment_count(&self) -> u64 {
-        self.ledger.descriptor().index_roots()[8].count()
+        self.ledger.descriptor().index_roots()[5].count()
     }
     pub fn payment(
         &mut self,
         index: u64,
     ) -> Result<cec_ledger::paged_state::PublicPaymentRow, ReplayError> {
         self.read(|ledger| ledger.payment(index))
-    }
-    pub fn swap_record(&mut self, id: &Id) -> Result<Option<cec_ledger::SwapRecord>, ReplayError> {
-        self.read(|ledger| ledger.swap_record(id))
-    }
-    /// Exact dense release count authenticated by the paged state descriptor.
-    pub fn swap_release_count(&self) -> u64 {
-        self.ledger.swap_release_count()
-    }
-    /// Bounded rooted reads include the original frozen branch bytes and its
-    /// authenticated checkpoint/tree placement, under the current read lease.
-    pub fn swap_release(
-        &mut self,
-        index: u64,
-    ) -> Result<cec_ledger::paged_state::PublicSwapReleaseRow, ReplayError> {
-        self.read(|ledger| ledger.swap_release(index))
-    }
-    /// Rooted CURRENT references, distinct from permanent first-owner sealed_by.
-    /// Every page checks the actual selected lease before and after storage I/O.
-    pub fn unresolved_seals_for_nullifier(
-        &mut self,
-        nf: &Id,
-        after_seal: Option<&Id>,
-        limit: usize,
-    ) -> Result<cec_ledger::paged_state::UnresolvedSealPage, ReplayError> {
-        self.read(|ledger| ledger.unresolved_seals_for_nullifier(nf, after_seal, limit))
-    }
-    pub fn unresolved_seals(
-        &mut self,
-        after_seal: Option<&Id>,
-        limit: usize,
-    ) -> Result<cec_ledger::paged_state::UnresolvedSealPage, ReplayError> {
-        self.read(|ledger| ledger.unresolved_seals(after_seal, limit))
     }
     pub fn network_descriptor(&self) -> &cec_ledger::descriptor::NetworkDescriptor {
         self.ledger.network_descriptor()
@@ -434,9 +394,11 @@ impl VerifiedIncremental {
     pub fn genesis_hash(&self) -> Id {
         self.ledger.descriptor().genesis()
     }
-    /// Swap time is read from the authenticated selected native prefix.
+    /// Staking time is read from the authenticated selected native prefix.
     pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
-        (self.ledger.network_descriptor().swaps_enabled() || self.ledger.staking().is_some())
+        self.ledger
+            .staking()
+            .is_some()
             .then(|| self.prefix.consensus_time())
     }
     pub fn height(&self) -> u64 {
@@ -481,18 +443,6 @@ impl VerifiedIncremental {
     }
     pub fn accepted_root(&mut self, root: &Id) -> Result<bool, ReplayError> {
         self.read(|ledger| ledger.accepted_root(root))
-    }
-    pub fn sealed_by(&mut self, nf: &Id) -> Result<Option<Id>, ReplayError> {
-        self.read(|ledger| ledger.sealed_by(nf))
-    }
-    pub fn seal(
-        &mut self,
-        id: &Id,
-    ) -> Result<Option<cec_ledger::state_view::SealData>, ReplayError> {
-        self.read(|ledger| ledger.seal(id))
-    }
-    pub fn control_position(&mut self, id: &Id) -> Result<Option<(u64, u32)>, ReplayError> {
-        self.read(|ledger| ledger.control_position(id))
     }
     pub fn state_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
         self.check_current()?;
@@ -539,9 +489,11 @@ fn restore_public(
             != (cec_core::block_context::BlockContext {
                 engine_hash: Some(data.block_hash),
                 height: data.height,
-                time: (genesis.ledger().descriptor().swaps_enabled()
-                    || genesis.ledger().staking().is_some())
-                .then(|| prefix.consensus_time()),
+                time: genesis
+                    .ledger()
+                    .staking()
+                    .is_some()
+                    .then(|| prefix.consensus_time()),
             })
     {
         return Err(ReplayError::ProtectedState);
@@ -564,9 +516,11 @@ fn restore_public(
             || last.result_hash != data.result_hash
             || last.validator_hash != data.validators_hash
             || last.consensus_time
-                != (genesis.ledger().descriptor().swaps_enabled()
-                    || genesis.ledger().staking().is_some())
-                .then(|| prefix.consensus_time())
+                != genesis
+                    .ledger()
+                    .staking()
+                    .is_some()
+                    .then(|| prefix.consensus_time())
         {
             return Err(ReplayError::ProtectedState);
         }
@@ -827,9 +781,11 @@ impl CompletedReplay {
     pub(crate) fn previous_app_hash(&self) -> Id {
         self.previous_app_hash
     }
-    /// Swap time is read from the authenticated selected native prefix.
+    /// Staking time is read from the authenticated selected native prefix.
     pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
-        (self.ledger.network_descriptor().swaps_enabled() || self.ledger.staking().is_some())
+        self.ledger
+            .staking()
+            .is_some()
             .then(|| self.prefix.consensus_time())
     }
     pub fn height(&self) -> u64 {
@@ -845,25 +801,13 @@ impl CompletedReplay {
         self.ledger.network_descriptor()
     }
     pub fn payment_count(&self) -> u64 {
-        self.ledger.descriptor().index_roots()[8].count()
+        self.ledger.descriptor().index_roots()[5].count()
     }
     pub fn payment(
         &mut self,
         index: u64,
     ) -> Result<cec_ledger::paged_state::PublicPaymentRow, ReplayError> {
         Ok(self.ledger.payment(index)?)
-    }
-    pub fn swap_record(&mut self, id: &Id) -> Result<Option<cec_ledger::SwapRecord>, ReplayError> {
-        Ok(self.ledger.swap_record(id)?)
-    }
-    pub fn swap_release_count(&self) -> u64 {
-        self.ledger.swap_release_count()
-    }
-    pub fn swap_release(
-        &mut self,
-        index: u64,
-    ) -> Result<cec_ledger::paged_state::PublicSwapReleaseRow, ReplayError> {
-        Ok(self.ledger.swap_release(index)?)
     }
     pub fn commitment(&mut self, position: u64) -> Result<Id, ReplayError> {
         Ok(self.ledger.commitment(position)?)
@@ -885,18 +829,6 @@ impl CompletedReplay {
     }
     pub fn accepted_root(&mut self, root: &Id) -> Result<bool, ReplayError> {
         Ok(self.ledger.accepted_root(root)?)
-    }
-    pub fn sealed_by(&mut self, nf: &Id) -> Result<Option<Id>, ReplayError> {
-        Ok(self.ledger.sealed_by(nf)?)
-    }
-    pub fn seal(
-        &mut self,
-        id: &Id,
-    ) -> Result<Option<cec_ledger::state_view::SealData>, ReplayError> {
-        Ok(self.ledger.seal(id)?)
-    }
-    pub fn control_position(&mut self, id: &Id) -> Result<Option<(u64, u32)>, ReplayError> {
-        Ok(self.ledger.control_position(id)?)
     }
     pub fn state_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
         if height == 0 {
@@ -1415,9 +1347,6 @@ fn check_retained_root_bindings(
     evidence: &Root,
     retained: &joint_head::RetainedReplay,
 ) -> Result<(), ReplayError> {
-    if descriptor.recovery_digest() != retained.recovery_global_digest {
-        return Err(ReplayError::ProtectedState);
-    }
     if PagedStateDescriptor::index_names().len() != descriptor.index_roots().len() {
         return Err(ReplayError::ProtectedState);
     }
@@ -1551,9 +1480,6 @@ fn check_repaired_record_diagnostic(
         != retained.paged_descriptor
     {
         return Err(failed(8, ReplayError::ProtectedState));
-    }
-    if original.recovery_digest() != retained.recovery_global_digest {
-        return Err(failed(9, ReplayError::ProtectedState));
     }
     if rebuilt.index_roots().len() != original.index_roots().len() {
         return Err(failed(20, ReplayError::ProtectedState));
@@ -1792,7 +1718,6 @@ fn validate_reconstruction_target(
     let target = PagedStateDescriptor::decode(&retained.paged_descriptor)?;
     if target.context() != genesis.ledger().context()
         || target.genesis() != genesis.ledger().genesis_hash()
-        || target.swap_root().is_some() != genesis.ledger().descriptor().swaps_enabled()
         || target.height() != retained.height
         || target.state_hash() != retained.app_hash
         || target.encode()? != retained.paged_descriptor
@@ -2207,7 +2132,3 @@ mod repair_tests {
         assert!(observed.history_counters_complete);
     }
 }
-
-#[cfg(test)]
-#[path = "swap_replay_tests.rs"]
-mod swap_replay_tests;

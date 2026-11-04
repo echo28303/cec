@@ -3022,9 +3022,5 @@ mod inner_limit_tests {
 }
 
 #[cfg(test)]
-#[path = "runtime_history_checkpoint_tests.rs"]
-mod checkpoint_tests;
-
-#[cfg(test)]
 #[path = "runtime_history_transport_tests.rs"]
 mod transport_tests;

@@ -29,7 +29,6 @@ fn fixture(policy: Policy) -> Result<(Temp, Store, Arc<TestClock>, FundedProvisi
         .map_err(|_| Error::StorageUnavailable)?;
     let namespace = [2; 32];
     let stage = [5; 32];
-    let current = policy.capacity == Capacity::S28LocalV1;
     let grants = [(1, stage), (2, [7; 32])]
         .into_iter()
         .map(|(right, id)| Grant {
@@ -39,7 +38,7 @@ fn fixture(policy: Policy) -> Result<(Temp, Store, Arc<TestClock>, FundedProvisi
             right,
             max_object: policy.capacity.max_object() as u32,
             max_objects: 16,
-            max_bytes: if current { 64 * 1024 * 1024 } else { 1048576 },
+            max_bytes: 64 * 1024 * 1024,
             generation: 1,
         })
         .collect();
@@ -62,20 +61,11 @@ fn fixture(policy: Policy) -> Result<(Temp, Store, Arc<TestClock>, FundedProvisi
     .collect();
     let metrics = Arc::new(Metrics::default());
     let limits = Limits {
-        objects: if current {
-            crate::publication::wire::S28Local::NAMESPACE_OBJECTS
-        } else {
-            64
-        },
-        bytes: if current {
-            crate::publication::wire::S28Local::NAMESPACE_BYTES
-        } else {
-            1048576
-        },
+        objects: crate::publication::wire::S28Local::NAMESPACE_OBJECTS,
+        bytes: crate::publication::wire::S28Local::NAMESPACE_BYTES,
     };
-    let provisioned = if current {
-        // Current S28 enrollment requires its signed discovery and journal
-        // bindings; the bare legacy funded constructor intentionally refuses it.
+    let provisioned = {
+        // Current enrollment requires exact signed discovery and journal bindings.
         let lane = [10; 32];
         let journal = super::super::journal::LaneFields {
             lane,
@@ -104,17 +94,6 @@ fn fixture(policy: Policy) -> Result<(Temp, Store, Arc<TestClock>, FundedProvisi
             metrics.clone(),
         )?
         .0
-    } else {
-        Store::provision_funded(
-            &temp.0.join("namespace"),
-            [1; 32],
-            namespace,
-            limits,
-            grants,
-            policy,
-            permissions,
-            metrics.clone(),
-        )?
     };
     let clock = Arc::new(TestClock(AtomicU64::new(100)));
     let store = Store::open_with_clock(&temp.0.join("namespace"), metrics, clock.clone())?;
@@ -363,7 +342,7 @@ fn s30_timely_materialized_bytes_get_fresh_protection_after_stage_expiry() -> Re
 
 #[test]
 fn timely_completion_still_requires_current_funding_and_admission() -> Result<()> {
-    let (_temp, store, clock, provisioned) = fixture(Policy::laboratory([3; 32], [4; 32]))?;
+    let (_temp, store, clock, provisioned) = fixture(Policy::s28_local([3; 32], [4; 32], 100)?)?;
     let stage = permission(&provisioned, 1)?;
     let sponsor = permission(&provisioned, 2)?;
     let payload = vec![22; 64];
@@ -380,16 +359,16 @@ fn timely_completion_still_requires_current_funding_and_admission() -> Result<()
     let association = Association::from_receipt(&receipt);
     let before = accounting(&store)?;
     clock.0.store(141, Ordering::SeqCst);
-    assert!(cost(set_units(&[association.clone()])?, 141, 1000)? > provisioned.policy.prepaid);
+    let unfunded_until = provisioned.policy.max_funded_until + 1;
     assert!(matches!(
         call(
             &store,
             &sponsor,
             3,
             50,
-            &protect_body(1000, &[association.clone()])?
+            &protect_body(unfunded_until, &[association.clone()])?
         ),
-        Err(Error::Busy)
+        Err(Error::Invalid)
     ));
     assert_eq!(accounting(&store)?, before);
     assert!(
@@ -404,7 +383,13 @@ fn timely_completion_still_requires_current_funding_and_admission() -> Result<()
         .0
         .store(provisioned.policy.new_admission_until, Ordering::SeqCst);
     assert!(matches!(
-        call(&store, &sponsor, 3, 51, &protect_body(600, &[association])?),
+        call(
+            &store,
+            &sponsor,
+            3,
+            51,
+            &protect_body(provisioned.policy.max_funded_until, &[association])?
+        ),
         Err(Error::Busy)
     ));
     assert_eq!(accounting(&store)?[8], before[8]);

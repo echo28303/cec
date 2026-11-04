@@ -12,7 +12,7 @@ use crate::{
 };
 use std::{
     path::Path,
-    sync::{Arc, OnceLock, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 fn guarded<T, E>(value: std::result::Result<T, E>) -> crate::Result<T> {
@@ -268,24 +268,12 @@ pub(crate) fn open_with_services(
         .private_transport_pin(Some(selection.durable_pin()))?;
     wallet.refresh_view(&mut view)?;
     let cli = cli::Config {
-        schema: "cec-wallet-cli-v1".into(),
         wallet_dir: config.wallet_directory,
-        keyring_dir: config.keyring_directory,
         api_address,
-        private_network: None,
-        admitted_network: OnceLock::from(None),
         engine_genesis_file: engine_path,
-        expected_engine_sha256: engine_hash,
-        expected_config_hash: config.expected.config_hex,
         native_observer: history_path,
-        crypto_profile: config.profile_directory.join("nam-proof-trust.json"),
-        crypto_lock: config.profile_directory.join("nam-parameters.bin"),
-        verification_key: config.profile_directory.join("nam-verifier.bin"),
-        cargo_lock: config.profile_directory.join("Cargo.lock"),
         history_cache: block_path,
         public_pages_v2: Some(pages),
-        proof_threads: 2,
-        swap_clock_uncertainty_seconds: None,
     };
     Ok((
         CurrentWallet {

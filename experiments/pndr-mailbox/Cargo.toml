@@ -3,6 +3,7 @@ name = "pndr-mailbox"
 version = "0.1.0"
 edition = "2024"
 publish = false
+autobins = false
 license = "MIT OR Apache-2.0"
 
 [workspace]
@@ -18,44 +19,9 @@ zeroize = "=1.9.1"
 [profile.release]
 debug = 1
 
-[[test]]
-name = "mailbox_storage"
-path = "tests/mailbox_storage.rs"
-harness = false
-
-[[test]]
-name = "admission"
-path = "tests/admission.rs"
-harness = false
-
-[[test]]
-name = "discovery"
-path = "tests/discovery.rs"
-harness = false
-
-[[test]]
-name = "recovery_enrollment"
-path = "tests/recovery_enrollment.rs"
-harness = false
-
-[[test]]
-name = "writer_journal"
-path = "tests/writer_journal.rs"
-harness = false
-
 [features]
 s12h-coordinator = []
 s13-coordinator = ["s12h-coordinator"]
-
-[[bin]]
-name = "s12h-coordinator"
-path = "src/bin/s12h-coordinator.rs"
-required-features = ["s12h-coordinator"]
-
-[[bin]]
-name = "s13-coordinator"
-path = "src/bin/s13-coordinator.rs"
-required-features = ["s13-coordinator"]
 
 [[bin]]
 name = "s17-coordinator"
@@ -63,5 +29,9 @@ path = "src/bin/s17-coordinator.rs"
 required-features = ["s13-coordinator"]
 
 [[bin]]
-name = "pndr-s25-transport-reenrollment"
-path = "src/bin/pndr-s25-transport-reenrollment.rs"
+name = "s12h-provider"
+path = "src/bin/s12h-provider.rs"
+
+[[bin]]
+name = "cec-mailbox-host"
+path = "src/bin/cec-mailbox-host.rs"

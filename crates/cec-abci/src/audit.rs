@@ -7,7 +7,6 @@
 use crate::observer::VerifiedReplay;
 use cec_core::{Id, certificate::Receipt};
 use cec_crypto::{NativeCrypto, TREE_CAPACITY};
-use cec_ledger::Mode;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,8 +17,6 @@ pub const MAX_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
 pub enum AuditError {
     #[error("AUDIT_LOCAL_RESOURCE_LIMIT")]
     Limit,
-    #[error("AUDIT_CONTROL_HAS_NO_UNCHECKPOINTED_FINAL_RECEIPTS")]
-    Mode,
     #[error("AUDIT_CONFLICTING_FINAL_RECEIPT")]
     Conflict,
     #[error("AUDIT_ACCOUNTING_INCONSISTENCY")]
@@ -84,9 +81,6 @@ pub fn audit_known_final_receipts(
         return Err(AuditError::Limit);
     }
     let ledger = replay.ledger();
-    if ledger.descriptor().mode() == Mode::BftControl && !receipts.is_empty() {
-        return Err(AuditError::Mode);
-    }
     let mut observed = BTreeMap::<Id, ReceiptAccounting>::new();
     let mut pending_nullifiers = BTreeSet::new();
     let mut pending_authorities = BTreeSet::new();
@@ -161,10 +155,7 @@ pub fn audit_known_final_receipts(
     Ok(MonetaryAudit {
         schema: "cec-nam-monetary-audit-v1",
         status: "VERIFIED_SIGNED_CHECKPOINT_AND_SUPPLIED_FINAL_RECEIPTS",
-        mode: match ledger.descriptor().mode() {
-            Mode::Cec => "cec",
-            Mode::BftControl => "bft-control",
-        },
+        mode: "cec",
         checkpoint_height: ledger.height(),
         checkpoint_state_hash_hex: hex::encode(ledger.state_hash()),
         checkpoint_root_hex: hex::encode(ledger.root()),

@@ -1,40 +1,11 @@
 //! S19 original-enrollment recovery. The kit contains scoped signed service
 //! permissions, never provider signing seeds or ordinary writer credentials.
 fn current_local_path(path: &std::path::Path) -> bool {
-    super::l::is_s26_path(path) || super::l::is_s28_path(path)
+    super::l::is_s28_path(path)
 }
 use super::*;
 
-pub(super) const TAG: &[u8] = b"PNDRS19D\x01";
 const KIT: &[u8] = b"PNDRS19SK\x01";
-
-/// Original owner records may be frozen0400. This narrow reader does not
-/// change the maintained mutable provider-store0600 policy.
-fn original_kit(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    use std::os::unix::fs::MetadataExt;
-    l::need(l::is_s19_path(path))?;
-    pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| Error::Denied)?;
-    let meta = file.metadata().map_err(|_| Error::StorageUnavailable)?;
-    l::need(
-        meta.is_file()
-            && meta.uid() == unsafe { libc::geteuid() }
-            && matches!(meta.mode() & 0o7777, 0o400 | 0o600)
-            && meta.len() > 0
-            && meta.len() <= 16 * 1024,
-    )?;
-    let mut raw = Zeroizing::new(Vec::new());
-    (&mut file)
-        .take(16 * 1024 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| Error::StorageUnavailable)?;
-    l::need(raw.len() as u64 == meta.len())?;
-    Ok(raw)
-}
 
 pub(super) fn save_catalog(out: &mut Vec<u8>, e: &c::Enrollment) {
     for id in [
@@ -102,21 +73,6 @@ pub(super) fn save_sender(out: &mut Vec<u8>, s: &Service) -> Result<()> {
     Ok(())
 }
 
-/// Save once during original enrollment, before a financial candidate exists.
-pub(super) fn save_original(path: &Path, d: &Driver) -> Result<()> {
-    l::need(l::is_s19_path(path) && d.publication_serial == 0 && d.upload.is_none())?;
-    let raw = encode_original(d)?;
-    l::write(path, &raw)?;
-    // Normal same-workdir restart uses exactly the enrollment saved before any
-    // publication, rather than creating a new recovery session/FENCE.
-    d.sender.stable(
-        &path
-            .parent()
-            .ok_or(Error::Denied)?
-            .join("original-kit-binding"),
-        &p::hash(&raw, &d.sender.m),
-    )
-}
 pub(super) fn encode_original(d: &Driver) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     l::need(d.publication_serial == 0 && d.upload.is_none())?;
     let mut out = zeroize::Zeroizing::new(KIT.to_vec());
@@ -309,21 +265,6 @@ fn retain_original_context(path: &Path, original: &[u8; 160]) -> Result<()> {
     }
 }
 
-/// Construct an independent session from owner-retained originals. The caller
-/// supplies only original factors, approved executable pins and an empty root.
-pub(super) fn load_original(
-    kit: &Path,
-    root: &Path,
-    backend: PathBuf,
-    clock: PathBuf,
-    worker: &Path,
-    worker_hash: p::Id,
-    existing: bool,
-) -> Result<Driver> {
-    l::need(l::is_s19_path(root) && l::is_s19_path(kit) && l::is_s19_path(&backend))?;
-    let raw = original_kit(kit)?;
-    load_original_bytes(&raw, root, backend, clock, worker, worker_hash, existing)
-}
 /// S23 callers supply only bytes opened by the original owner carrier worker.
 /// This decoder still independently verifies every original service credential.
 pub(super) fn load_original_bytes(
@@ -335,11 +276,7 @@ pub(super) fn load_original_bytes(
     worker_hash: p::Id,
     existing: bool,
 ) -> Result<Driver> {
-    l::need(
-        (l::is_s19_path(root) && l::is_s19_path(&backend))
-            || (l::is_s23_path(root) && l::is_s23_path(&backend))
-            || (current_local_path(root) && current_local_path(&backend)),
-    )?;
+    l::need(current_local_path(root) && current_local_path(&backend))?;
     l::need(raw.len() <= 16 * 1024)?;
     pndr_mailbox::private_root(root)?;
     l::need(
@@ -913,8 +850,7 @@ fn nam_history_pending_parent_matches(
             && ["p", "q", "r"]
                 .iter()
                 .any(|owner| work == root.join(owner).join("send"))
-    }) && statement.capacity.is_extended_local()
-        && parent.capacity == statement.capacity
+    }) && parent.capacity == statement.capacity
         && statement.kind == w::PUBLISH
         && parent.kind == w::PUBLISH
         && statement.native.command_kind == 2
@@ -1444,8 +1380,7 @@ fn load_startup_pending_at(
             }),
     )?;
     l::need(
-        driver.sender.pair.capacity.is_extended_local()
-            && driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
+        driver.sender.pair.capacity == current_local::capacity(&driver.sender.work)
             && l::is_s28_capacity_path(&driver.sender.work),
     )?;
     let mut operations = Vec::new();
@@ -4233,7 +4168,10 @@ mod startup_pending_tests {
         wrong.session = [42; 32];
         assert!(complete_terminal_retry(&pair, &wrong, &first, &peer).is_err());
         let mut old_pair = pair;
-        old_pair.capacity = w::Capacity::S18LabV1;
+        old_pair.capacity = match old_pair.capacity {
+            w::Capacity::S28LocalV1 => w::Capacity::DposI5LocalV1,
+            w::Capacity::DposI5LocalV1 => w::Capacity::S28LocalV1,
+        };
         assert!(complete_terminal_retry(&old_pair, &first.statement, &first, &peer).is_err());
         Ok(())
     }
@@ -4353,7 +4291,7 @@ mod startup_pending_tests {
                 6 => candidate.native.head = candidate.native.parent,
                 7 => candidate.native.command_kind = 2,
                 8 => candidate.kind = w::FENCE,
-                _ => candidate.capacity = w::Capacity::S18LabV1,
+                _ => candidate.capacity = w::Capacity::DposI5LocalV1,
             }
             changed.binding = candidate.native.clone();
             assert!(
@@ -4453,7 +4391,7 @@ mod startup_pending_tests {
         for field in 0..9 {
             let mut wrong = pending.clone();
             match field {
-                0 => wrong.capacity = w::Capacity::S18LabV1,
+                0 => wrong.capacity = w::Capacity::DposI5LocalV1,
                 1 => wrong.kind = w::FENCE,
                 2 => wrong.native.command_kind = 1,
                 3 => wrong.native.head = wrong.native.parent,
@@ -4468,7 +4406,7 @@ mod startup_pending_tests {
         for field in 0..4 {
             let mut wrong = parent.clone();
             match field {
-                0 => wrong.capacity = w::Capacity::S18LabV1,
+                0 => wrong.capacity = w::Capacity::DposI5LocalV1,
                 1 => wrong.kind = w::FENCE,
                 2 => wrong.pair = [66; 32],
                 _ => wrong.native.head = [67; 32],
@@ -4722,12 +4660,8 @@ impl StartupSenderInventory {
             let mut first = 0;
             while first < receipts.len() {
                 let service = &driver.sender.services[domain];
-                let end = evidence_member_batch_end(
-                    &members,
-                    first,
-                    driver.sender.pair.capacity.is_extended_local()
-                        && l::is_s28_path(&service.endpoint),
-                );
+                let end =
+                    evidence_member_batch_end(&members, first, l::is_s28_path(&service.endpoint));
                 if end == first + 1 {
                     fetched[domain].push(driver.sender.fetch(domain, &receipts[first])?);
                 } else {
@@ -6212,11 +6146,7 @@ fn complete_terminal_retry(
     first: &v::Transaction,
     peer: &v::Transaction,
 ) -> Result<bool> {
-    l::need(
-        pair.capacity.is_extended_local()
-            && first.statement == *expected
-            && peer.statement == *expected,
-    )?;
+    l::need(first.statement == *expected && peer.statement == *expected)?;
     let phases = [
         w::PREPARED_A,
         w::PREPARED_B,
@@ -6516,13 +6446,7 @@ fn existing_discovery_bound(
 }
 
 fn discovery_controls_allowed(capacity: w::Capacity, count: usize) -> bool {
-    count > 0
-        && count
-            <= if capacity.is_extended_local() {
-                capacity.max_transactions()
-            } else {
-                64
-            }
+    count > 0 && count <= { capacity.max_transactions() }
 }
 
 pub(super) fn discovery_response_prefix(
@@ -6531,23 +6455,18 @@ pub(super) fn discovery_response_prefix(
     transactions: usize,
 ) -> Result<Vec<u8>> {
     l::need(transactions > 0 && transactions <= capacity.max_transactions())?;
-    let expanded = capacity.is_extended_local();
-    let mut out = if expanded {
+    let mut out = {
         let mut out = b"PNDRS19RD\x03".to_vec();
         out.extend(capacity.identity());
         out
-    } else {
-        b"PNDRS19RD\x01".to_vec()
     };
     l::blob(&mut out, current)?;
-    if expanded {
+    {
         out.extend(
             u16::try_from(transactions)
                 .map_err(|_| Error::Invalid)?
                 .to_be_bytes(),
         );
-    } else {
-        out.push(u8::try_from(transactions).map_err(|_| Error::Invalid)?);
     }
     Ok(out)
 }
@@ -6562,16 +6481,8 @@ fn discover_at(
     quarantined_data: Option<&StartupPendingNative>,
 ) -> Result<Vec<u8>> {
     *stage = 1;
-    l::need(
-        !same_owner_complete_retry
-            || (d.sender.pair.capacity.is_extended_local()
-                && l::is_s28_capacity_path(&d.sender.work)),
-    )?;
-    l::need(
-        l::is_s19_path(&d.sender.work)
-            || l::is_s23_path(&d.sender.work)
-            || current_local_path(&d.sender.work),
-    )?;
+    l::need(!same_owner_complete_retry || (l::is_s28_capacity_path(&d.sender.work)))?;
+    l::need(current_local_path(&d.sender.work))?;
     l::need(inventory.is_none() || same_owner_complete_retry)?;
     l::need(
         !complete_read_only
@@ -6889,7 +6800,7 @@ fn discover_at(
             let root = maps[domain]
                 .get(&closure.root)
                 .ok_or(Error::MissingObject)?;
-            if statement.kind == w::PUBLISH && root.starts_with(b"PNDRS12R\x03") {
+            if statement.kind == w::PUBLISH && root.starts_with(b"PNDRS12R\x28") {
                 let start = closure
                     .members
                     .iter()
@@ -6961,7 +6872,6 @@ fn discover_at(
     d.native_upload = std::array::from_fn(|_| empty_upload());
     d.native_copies = copies;
     d.publication_serial = serial;
-    let expanded = d.sender.pair.capacity.is_extended_local();
     *stage = 11;
     let mut out = zeroize::Zeroizing::new(discovery_response_prefix(
         d.sender.pair.capacity,
@@ -6972,10 +6882,8 @@ fn discover_at(
         l::blob(&mut out, &transaction.encode()?)?;
     }
     for domain in 0..2 {
-        if expanded {
+        {
             out.extend((catalogs[domain].objects().len() as u16).to_be_bytes());
-        } else {
-            out.push(catalogs[domain].objects().len() as u8);
         }
         for (receipt, bytes) in catalogs[domain].objects().iter().zip(&fetched[domain]) {
             out.extend(encode_association(&a::Association::from_receipt(receipt)));
@@ -6990,11 +6898,7 @@ fn discover_at(
 }
 
 pub(super) fn takeover(d: &mut Driver) -> Result<Vec<u8>> {
-    l::need(
-        l::is_s19_path(&d.sender.work)
-            || l::is_s23_path(&d.sender.work)
-            || current_local_path(&d.sender.work),
-    )?;
+    l::need(current_local_path(&d.sender.work))?;
     let dir = d.sender.work.join("fence");
     l::need(
         d.upload.is_some()
@@ -7037,48 +6941,6 @@ pub(super) fn takeover(d: &mut Driver) -> Result<Vec<u8>> {
     // inventory survives as an undocumented recovery input.
     discover(d)?;
     Ok(raw)
-}
-
-pub(super) fn run(raw: &[u8]) -> Result<()> {
-    let mut r = l::Cursor::new(raw);
-    r.tag(TAG)?;
-    let role = r.byte()?;
-    let root = r.path()?;
-    l::need(l::is_s19_path(&root))?;
-    let driver = match role {
-        1 => {
-            let alice = r.path()?;
-            let bob = r.path()?;
-            let clock = r.path()?;
-            let backend = r.path()?;
-            let worker =
-                PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
-            let hash = r.array()?;
-            r.end()?;
-            provision(
-                &root,
-                alice,
-                bob,
-                clock,
-                &std::env::current_exe().map_err(|_| Error::StorageUnavailable)?,
-                backend,
-                worker,
-                hash,
-            )?
-        }
-        3 | 4 => {
-            let kit = r.path()?;
-            let backend = r.path()?;
-            let clock = r.path()?;
-            let worker =
-                PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
-            let hash = r.array()?;
-            r.end()?;
-            load_original(&kit, &root, backend, clock, &worker, hash, role == 4)?
-        }
-        _ => return Err(Error::Denied),
-    };
-    serve_driver(&root, driver)
 }
 
 pub(super) fn serve_driver(root: &Path, mut driver: Driver) -> Result<()> {

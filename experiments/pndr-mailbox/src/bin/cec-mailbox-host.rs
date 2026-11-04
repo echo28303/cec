@@ -601,17 +601,17 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, right)| protocol::Grant {
-                capacity: protocol::Capacity::Legacy,
+                capacity: protocol::Capacity::S28LocalV1,
                 namespace,
                 id: [3 + i as u8; 32],
                 right,
-                max_object: 65536,
-                max_bytes: 1048576,
-                max_objects: 64,
+                max_object: protocol::Capacity::S28LocalV1.max_object() as u32,
+                max_bytes: pndr_mailbox::pndr_s28_capacity::S28Local::NAMESPACE_BYTES,
+                max_objects: pndr_mailbox::pndr_s28_capacity::S28Local::NAMESPACE_OBJECTS,
                 generation: 1,
             })
             .collect();
-        let policy = admission::Policy::laboratory([6; 32], [7; 32]);
+        let policy = admission::Policy::s28_local([6; 32], [7; 32], 100).unwrap();
         let permissions = [1, 2, 3]
             .into_iter()
             .map(|right| admission::PermissionFields {
@@ -629,20 +629,74 @@ mod tests {
                 right,
             })
             .collect();
-        let (setup, enrollment) = Store::provision_catalog(
+        let (setup, _, _) = Store::provision_journal(
             &root,
             [1; 32],
             namespace,
             Limits {
-                objects: 32,
-                bytes: 32768,
+                objects: pndr_mailbox::pndr_s28_capacity::S28Local::NAMESPACE_OBJECTS,
+                bytes: pndr_mailbox::pndr_s28_capacity::S28Local::NAMESPACE_BYTES,
             },
             grants,
             policy.clone(),
             permissions,
             catalog::DiscoverFields::new(namespace, [8; 32], [9; 32], 1, 2).unwrap(),
             catalog::reserved_metadata(&policy).unwrap(),
+            pndr_mailbox::journal::LaneFields {
+                lane: [16; 32],
+                config: protocol::Capacity::S28LocalV1.config_binding(
+                    namespace,
+                    policy.account,
+                    policy.id,
+                    [16; 32],
+                ),
+                writer_generation: 1,
+                writer_session: [20; 32],
+                writer_grant: [17; 32],
+                read_grant: [18; 32],
+                recovery_grant: [19; 32],
+            },
             metrics.clone(),
+        )
+        .unwrap();
+        // Derive the exact catalog enrollment from the generated current config.
+        let raw = fs::read(root.join("config")).unwrap();
+        let mut outer = pndr_mailbox::laboratory::Cursor::new(&raw);
+        outer.tag(b"PNDRJ12F\x01").unwrap();
+        let mut base = pndr_mailbox::laboratory::Cursor::new(
+            outer.blob(pndr_mailbox::journal::MAX_CONFIG12).unwrap(),
+        );
+        base.tag(b"PNDRS11N\x01").unwrap();
+        base.blob(pndr_mailbox::journal::MAX_CONFIG12).unwrap();
+        base.blob(pndr_mailbox::journal::MAX_CONFIG12).unwrap();
+        let mut cat = pndr_mailbox::laboratory::Cursor::new(
+            base.blob(pndr_mailbox::journal::MAX_CONFIG12).unwrap(),
+        );
+        cat.tag(b"PNDRS11F\x01").unwrap();
+        let catalog_id = cat.array().unwrap();
+        let max_events = u64::from_be_bytes(cat.array().unwrap());
+        cat.array::<8>().unwrap();
+        let discover =
+            catalog::Discover::parse(cat.take(243).unwrap(), &setup.legacy.pin, &metrics).unwrap();
+        let read = setup
+            .legacy
+            .capabilities
+            .iter()
+            .find(|cap| cap.grant().right == 2)
+            .unwrap()
+            .clone();
+        let enrollment = catalog::Enrollment::new(
+            setup.legacy.pin.clone(),
+            namespace,
+            catalog_id,
+            protocol::hash(&raw, &metrics),
+            max_events,
+            policy.account,
+            policy.id,
+            policy.generation,
+            discover,
+            read,
+            &metrics,
         )
         .unwrap();
         let clock = Arc::new(FixedClock);
@@ -700,9 +754,11 @@ mod tests {
             &metrics,
         )
         .unwrap();
-        let protect =
-            admission::protect_body(120, &[admission::Association::from_receipt(&receipt)])
-                .unwrap();
+        let protect = admission::protect_body(
+            100 + policy.drain + 10,
+            &[admission::Association::from_receipt(&receipt)],
+        )
+        .unwrap();
         let protection = operation(&store, 3, &setup.permissions[1], [50; 32], &protect).unwrap();
         let head_request = catalog::Header11 {
             op: 1,

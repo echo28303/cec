@@ -1,6 +1,6 @@
-//! Offline S16 history initialization and progression. Public payment effects
-//! are independently verified; this module has no viewing key and cannot trial
-//! decrypt either payment outputs or base-format genesis ciphertext.
+//! Authenticated current NAM history initialization and progression. Public
+//! effects join the protected current state; owned private note import remains
+//! a separate checked boundary.
 use crate::{
     Result, WalletError,
     indexed_store::{IndexedStore, history_stage},
@@ -83,8 +83,7 @@ pub(crate) fn create_or_resume_fresh_enrollment(
     }
 
     let descriptor = genesis.ledger().descriptor();
-    if descriptor.recovery_enabled() || descriptor.swaps_enabled() || genesis.ledger().height() != 0
-    {
+    if genesis.ledger().height() != 0 {
         return Err(WalletError::Network);
     }
     let context = genesis.ledger().context();
@@ -162,7 +161,7 @@ pub(crate) fn create_or_resume_fresh_enrollment(
             .map_err(|_| WalletError::History)?;
             let mut engine = IndexedStore::stage_joint_fresh(&indexed, head)?;
             let mut store = if engine.metadata()?.is_empty() {
-                WalletStore::stage_fresh(engine, *seed, genesis, [0; 11])?
+                WalletStore::stage_fresh(engine, *seed, genesis)?
             } else {
                 let mut store = WalletStore::from_joint_engine(engine)?;
                 if store.seed_copy()?.as_slice() != seed.as_slice() {
@@ -233,8 +232,7 @@ pub(crate) fn qualification_initialize_pndr(
 ) -> Result<WalletV2> {
     require_nam_import()?;
     let descriptor = genesis.ledger().descriptor();
-    if descriptor.recovery_enabled() || descriptor.swaps_enabled() || genesis.ledger().height() != 0
-    {
+    if genesis.ledger().height() != 0 {
         return Err(WalletError::Network);
     }
     store.begin_initial_scan()?;
@@ -280,8 +278,7 @@ fn create_fresh_inner_with_control(
     }
 
     let descriptor = genesis.ledger().descriptor();
-    if descriptor.recovery_enabled() || descriptor.swaps_enabled() || genesis.ledger().height() != 0
-    {
+    if genesis.ledger().height() != 0 {
         return Err(WalletError::Network);
     }
     let context = genesis.ledger().context();
@@ -348,7 +345,7 @@ fn create_fresh_inner_with_control(
     }
     .map_err(|_| WalletError::History)?;
     let engine = IndexedStore::stage_joint_fresh(&indexed, head)?;
-    let mut store = WalletStore::stage_fresh(engine, *seed, genesis, [0; 11])?;
+    let mut store = WalletStore::stage_fresh(engine, *seed, genesis)?;
     store.begin_initial_scan()?;
     // Genesis allocations are current public initialization, not inserted balances.
     // Discover all allocations actually owned by this current spending key.
@@ -392,153 +389,6 @@ fn preflight_existing_initial_context(
 
 /// Read-only eligibility before any cache/object directory creation. The exact
 /// initial marker is independently checked again under the protected writer lease.
-pub(crate) fn preflight_native_initial(
-    wallet: &Path,
-    keyring: &Path,
-    genesis: &ApplicationGenesis,
-) -> Result<(crate::wallet_setup::SetupData, Id)> {
-    let setup = crate::wallet_setup::WalletSetup::read_data(wallet, keyring)?;
-    let context = genesis.ledger().context();
-    if setup.network != context.network || setup.profile != context.profile {
-        return Err(WalletError::Network);
-    }
-    let identity = crate::secret_store::initial_wallet_identity(keyring)?;
-    let head_path = keyring.join("current-head");
-    match fs::symlink_metadata(&head_path) {
-        Ok(_) => {
-            let raw = crate::secret_store::read_private(&head_path, 65536)?;
-            cec_abci::joint_head::validate_initial_selection_data(
-                &raw,
-                &Context {
-                    network: context.network,
-                    config: context.config,
-                    genesis: genesis.ledger().genesis_hash(),
-                    profile: context.profile,
-                },
-                identity,
-            )
-            .map_err(|_| WalletError::JournalRollback)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Absence beside any selected/staged history is loss, not freshness.
-            let indexed = wallet.join("indexed-objects-v2");
-            match fs::symlink_metadata(&indexed) {
-                Ok(_) => {
-                    crate::secret_store::private_dir(&indexed)?;
-                    for entry in fs::read_dir(&indexed).map_err(|_| WalletError::Io)? {
-                        if entry.map_err(|_| WalletError::Io)?.file_name() != "objects" {
-                            return Err(WalletError::JournalRollback);
-                        }
-                    }
-                    let objects = indexed.join("objects");
-                    match fs::symlink_metadata(&objects) {
-                        Ok(_) => {
-                            crate::secret_store::private_dir(&objects)?;
-                            if fs::read_dir(&objects)
-                                .map_err(|_| WalletError::Io)?
-                                .next()
-                                .is_some()
-                            {
-                                return Err(WalletError::JournalRollback);
-                            }
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                        Err(_) => return Err(WalletError::Io),
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(_) => return Err(WalletError::Io),
-            }
-            for entry in fs::read_dir(keyring).map_err(|_| WalletError::Io)? {
-                let name = entry.map_err(|_| WalletError::Io)?.file_name();
-                let name = name.to_str().ok_or(WalletError::Artifact)?;
-                if !matches!(name, "writer.lock" | "identity.txt" | "llwr-wallet-id")
-                    && !name.starts_with(".initial-")
-                {
-                    return Err(WalletError::JournalRollback);
-                }
-            }
-        }
-        Err(_) => return Err(WalletError::Io),
-    }
-    Ok((setup, identity))
-}
-
-/// Complete a fresh current setup after independently verifying its genesis.
-/// This is the sole non-PNDR initializer; no historical wallet is imported.
-pub(crate) fn create_native(
-    wallet_dir: &Path,
-    keyring_dir: &Path,
-    seed: Zeroizing<[u8; 32]>,
-    genesis: &ApplicationGenesis,
-    paths: &HistoryPaths<'_>,
-    end_height: u64,
-    next_receiver: [u8; 11],
-) -> Result<(WalletV2, VerifiedIncremental)> {
-    require_nam_import()?;
-    if end_height > i64::MAX as u64 {
-        return Err(WalletError::Limit);
-    }
-
-    let (setup, identity) = preflight_native_initial(wallet_dir, keyring_dir, genesis)?;
-    if setup.seed != *seed || setup.next_receiver != next_receiver {
-        return Err(WalletError::RecoveryGuarded);
-    }
-    let context = genesis.ledger().context();
-    let indexed = wallet_dir.join("indexed-objects-v2");
-    for dir in [indexed.clone(), indexed.join("objects")] {
-        match fs::symlink_metadata(&dir) {
-            Ok(_) => crate::secret_store::private_dir(&dir)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::secret_store::create_private_dir(&dir)?
-            }
-            Err(_) => return Err(WalletError::Io),
-        }
-    }
-    let head = OpenedJointHead::create_fresh(
-        keyring_dir,
-        &indexed.join("objects"),
-        Context {
-            network: context.network,
-            config: context.config,
-            genesis: genesis.ledger().genesis_hash(),
-            profile: context.profile,
-        },
-        identity,
-    )
-    .map_err(|_| WalletError::JournalRollback)?;
-    let mut completed = incremental::bootstrap(
-        genesis,
-        &head,
-        paths.pages,
-        paths.helper,
-        paths.engine_genesis,
-        paths.blocks,
-        end_height,
-    )
-    .map_err(|_| WalletError::History)?;
-    let mut engine = IndexedStore::stage_joint_fresh(&indexed, head)?;
-    let mut store = if engine.metadata()?.is_empty() {
-        WalletStore::stage_fresh(engine, *seed, genesis, next_receiver)?
-    } else {
-        let mut store = WalletStore::from_joint_engine(engine)?;
-        if store.seed_copy()?.as_slice() != seed.as_slice()
-            || store.metadata()?.next_receiver != next_receiver
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        store
-    };
-    store.begin_initial_scan()?;
-    stage_nam_genesis_notes(&mut store, genesis, &mut completed)?;
-    stage_public_effects(&mut store, genesis, completed, paths.pages)?;
-    let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
-        .map_err(|_| WalletError::History)?;
-    Ok((WalletV2::from_store(store), view))
-}
-
-/// Reopen uses the same keyring, identity, selected head and encrypted history.
-/// No initialization fallback or missing-history reset is permitted.
 pub(crate) fn reopen(
     wallet_dir: &Path,
     keyring_dir: &Path,
@@ -899,7 +749,6 @@ fn check_completed_metadata(
 ) -> Result<()> {
     if completed.context() != genesis.ledger().context()
         || completed.genesis_hash() != genesis.ledger().genesis_hash()
-        || completed.swap_release_count() != 0
     {
         return Err(WalletError::Network);
     }
@@ -909,10 +758,7 @@ fn check_completed_metadata(
         || meta.profile != completed.context().profile
         || binding.config != completed.context().config
         || binding.genesis != completed.genesis_hash()
-        || binding.fee != completed.network_descriptor().fee()
-        || meta.recovery_v2
         || meta.public_scan_count > completed.payment_count()
-        || meta.swap_scan_count != 0
     {
         return Err(WalletError::History);
     }
@@ -1016,7 +862,6 @@ fn stage_public_effect_rows(
         history_stage(
             "SCAN_CHUNK",
             store.stage_scan_chunk(
-                &[],
                 &payment
                     .body
                     .nullifiers

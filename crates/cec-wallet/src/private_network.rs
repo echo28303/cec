@@ -95,7 +95,7 @@ fn now() -> cec_api::Result<u64> {
 
 impl Selection {
     pub(crate) fn check(&self, genesis: &ApplicationGenesis) -> cec_api::Result<CheckedSelection> {
-        // Legacy constructor remains strict, including a fresh sequence1 original.
+        // Ordinary constructor remains strict, including a fresh sequence1 original.
         self.check_inner(genesis, false)
     }
     pub(crate) fn check_retained(
@@ -377,19 +377,8 @@ pub(crate) fn operation(request: &Request) -> cec_api::Result<(RouteRole, u16)> 
         | Request::DposP11Control { .. } => {
             return Err(Code::LocalAuthRequired);
         }
-        Request::GetSwapCapabilities => (H, 1),
-        Request::SubmitSwapSeal { .. } => (S, 2),
-        Request::FundSwap { .. } => (S, 3),
-        Request::ClaimSwap { .. } => (S, 4),
-        Request::RefundSwap { .. } => (S, 5),
-        Request::GetSwap { .. } => (S, 6),
-        Request::GetSwapReport { .. } => (S, 7),
         Request::GetNetwork => (H, 8),
         Request::SubmitPayment { .. } => (S, 9),
-        Request::SubmitRecovery { .. } => (S, 10),
-        Request::ResolveRecovery { .. } => (S, 11),
-        Request::GetRecoveryWork { .. } => (H, 12),
-        Request::GetRecoveryReport { .. } => (S, 13),
         Request::DryRun { .. } => (S, 14),
         Request::GetPaymentStatus { .. } => (S, 15),
         Request::GetArtifact { .. } => (S, 16),
@@ -662,7 +651,7 @@ pub(crate) fn readiness_selection(
     let selection: Selection = serde_json::from_value(config).map_err(|_| Code::Malformed)?;
     assert!(
         selection.check(g).is_err(),
-        "legacy constructor must reject expired enrollment"
+        "ordinary constructor must reject expired enrollment"
     );
     let checked = selection.check_retained(g);
     worker

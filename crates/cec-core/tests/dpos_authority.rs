@@ -2,8 +2,7 @@
 use cec_core::{
     certificate::{Certificate, Receipt, ReceiptProfile, Roster, Vote},
     protocol::{LocalState, Outcome, PaymentFacts},
-    recovery_v2::{Control, Report, Seal},
-    wire::{Context, Phase, hash},
+    wire::{Context, Phase},
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -173,30 +172,43 @@ fn receipt_resolves_both_original_snapshots_and_ordinary_bytes_remain_untagged()
     let keys = signing_keys();
     let first = roster(&keys, &[7, 0, 0, 0], 1, 4);
     let next = roster(&keys, &[8, 0, 0, 0], 242, 5);
-    let payment = context().header(0).to_vec();
-    let tx = hash("TX-ID", &[&payment]).unwrap();
+    let f = |n| {
+        let mut b = [0; 32];
+        b[0] = n;
+        cec_nam::note::FieldBytes::new(b).unwrap()
+    };
+    let candidate = cec_nam::operation::Candidate {
+        body: cec_nam::operation::Body {
+            context: cec_nam::operation::Context {
+                bootstrap: [11; 32],
+                genesis: [12; 32],
+                proof: context().profile,
+                policy: [14; 32],
+            },
+            root: f(1),
+            nullifiers: vec![f(2)],
+            outputs: vec![f(3)],
+            fee: 0,
+            kind: cec_nam::operation::Kind::Transfer,
+        },
+        proof: vec![37; 128],
+        signature: None,
+    };
+    let payment = candidate.encode().unwrap();
+    let tx = candidate.identity().unwrap();
     let rc = certificate(&first, &keys[0], Phase::Reserve, tx);
     let pc = certificate(&next, &keys[0], Phase::Publish, tx);
     let raw = Receipt::encode(&payment, &rc, &pc).unwrap();
-    assert!(
-        Receipt::decode_selected(&raw, &context(), &next, 1024, ReceiptProfile::Legacy).is_err()
-    );
-    Receipt::decode_selected_resolved(
-        &raw,
-        &context(),
-        &next,
-        1024,
-        ReceiptProfile::Legacy,
-        |tag| {
-            if first.authority_tag() == Some(tag) {
-                Ok(first.clone())
-            } else if next.authority_tag() == Some(tag) {
-                Ok(next.clone())
-            } else {
-                Err(cec_core::Error::InvalidRoster)
-            }
-        },
-    )
+    assert!(Receipt::decode_selected(&raw, &context(), &next, 1024, ReceiptProfile::Nam).is_err());
+    Receipt::decode_selected_resolved(&raw, &context(), &next, 1024, ReceiptProfile::Nam, |tag| {
+        if first.authority_tag() == Some(tag) {
+            Ok(first.clone())
+        } else if next.authority_tag() == Some(tag) {
+            Ok(next.clone())
+        } else {
+            Err(cec_core::Error::InvalidRoster)
+        }
+    })
     .unwrap();
     let legacy = Roster::from_keys(&[keys[0].verifying_key().to_bytes()]).unwrap();
     let old = certificate(&legacy, &keys[0], Phase::Reserve, tx);
@@ -244,39 +256,6 @@ fn authenticated_input_only_effects_reserve_real_nullifiers_and_zero_leaves() {
             })
             .is_err()
     );
-}
-
-#[test]
-fn untagged_recovery_reports_and_controls_are_not_i5_authority() {
-    let keys = signing_keys();
-    let weighted = roster(&keys, &[7, 0, 0, 0], 1, 4);
-    let mut report = Report {
-        context: context(),
-        seal_id: [8; 32],
-        seal_height: 1,
-        scope: vec![[9; 32]],
-        signer: 0,
-        candidates: vec![],
-        signature: [0; 64],
-    };
-    report.signature = keys[0].sign(&report.statement().unwrap()).to_bytes();
-    let ordinary = Roster::from_keys(
-        &keys
-            .iter()
-            .map(|key| key.verifying_key().to_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    report.verify(&context(), &ordinary).unwrap();
-    assert!(report.verify(&context(), &weighted).is_err());
-    let mut recovery_payment = context().header(0).to_vec();
-    recovery_payment[114] = 2;
-    let seal = Seal {
-        context: context(),
-        payment: recovery_payment,
-    };
-    let raw = seal.encode_entry().unwrap();
-    assert!(Control::decode_entry(&raw, &context(), &weighted, 1024, 4096).is_err());
 }
 
 fn subset_certificate(

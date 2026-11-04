@@ -23,7 +23,7 @@ pub fn core(e: cec_core::Error) -> Code {
 pub fn crypto(e: cec_crypto::CryptoError) -> Code {
     use cec_crypto::CryptoError as E;
     match e {
-        E::Malformed(_) | E::Build | E::Witness => Code::Malformed,
+        E::Malformed(_) | E::Witness => Code::Malformed,
         E::WrongContext => Code::WrongNetwork,
         E::Nam(error) => match error {
             cec_nam::Reject::Proof => Code::InvalidProof,
@@ -35,12 +35,7 @@ pub fn crypto(e: cec_crypto::CryptoError) -> Code {
             | cec_nam::Reject::Shape
             | cec_nam::Reject::Overflow => Code::Malformed,
         },
-        E::InvalidFee => Code::InvalidFee,
-        E::InvalidProof => Code::InvalidProof,
-        E::InvalidAuthorization => Code::InvalidAuthorization,
-        E::DuplicateNullifier => Code::DuplicateNullifier,
         E::UnknownAnchor => Code::UnknownAnchor,
-        E::MissingProfile | E::ProfileMismatch => Code::SafetyHalt,
         E::TreeFull => Code::CapacityExhausted,
         E::VerificationBusy => Code::Busy,
         E::VerificationExecution => Code::SafetyHalt,
@@ -51,6 +46,7 @@ pub fn ledger(e: cec_ledger::LedgerError) -> Code {
     match e {
         E::Core(e) => core(e),
         E::Crypto(e) => crypto(e),
+        E::Nam(e) => crypto(cec_crypto::CryptoError::Nam(e)),
         E::Spent => Code::AlreadyCheckpointed,
         E::Capacity => Code::CapacityExhausted,
         E::ResourceLimit => Code::Busy,
@@ -80,4 +76,21 @@ pub fn network(e: cec_network::fixed::NetworkError) -> Code {
         E::Frame | E::Configuration | E::Peer => Code::Malformed,
         E::Timeout | E::Unavailable => Code::Unavailable,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn current_nam_artifact_failure_remains_local_safety_fault() {
+    assert_eq!(
+        ledger(cec_ledger::LedgerError::Nam(cec_nam::Reject::Artifact)),
+        Code::SafetyHalt
+    );
+    assert_eq!(
+        ledger(cec_crypto::CryptoError::Nam(cec_nam::Reject::Artifact).into()),
+        Code::SafetyHalt
+    );
+    assert_eq!(
+        ledger(cec_crypto::CryptoError::Nam(cec_nam::Reject::Proof).into()),
+        Code::InvalidProof
+    );
 }

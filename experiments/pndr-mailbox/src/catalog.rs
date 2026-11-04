@@ -1134,7 +1134,6 @@ mod batch_tests {
             let policy = match capacity {
                 Capacity::S28LocalV1 => admission::Policy::s28_local([3; 32], [4; 32], 100)?,
                 Capacity::DposI5LocalV1 => admission::Policy::dpos_i5_local([3; 32], [4; 32], 100)?,
-                _ => return Err(Error::Invalid),
             };
             let stage = [5; 32];
             let lane = [10; 32];
@@ -1781,68 +1780,23 @@ impl Store {
             &self.metrics,
         )
     }
-    pub fn provision_catalog(
-        root: &Path,
-        network: Id,
-        namespace: Id,
-        limits: Limits,
-        grants: Vec<Grant>,
-        policy: Policy,
-        permissions: Vec<admission::PermissionFields>,
-        discover: DiscoverFields,
-        reserved: u64,
-        metrics: Arc<Metrics>,
-    ) -> Result<(admission::FundedProvisioned, Enrollment)> {
-        if reserved < reserved_metadata(&policy)? {
-            return Err(Error::Invalid);
-        }
-        let (legacy, funded) = Self::provision_inner_catalog(
-            root,
-            network,
-            namespace,
-            limits,
-            grants,
-            Some((policy, permissions)),
-            Some((discover, reserved)),
-            metrics.clone(),
-        )?;
-        let f = funded.ok_or(Error::IntegrityFailure)?;
-        let store = Self::open(root, metrics)?;
-        let enrollment = store.enrollment()?;
-        Ok((
-            admission::FundedProvisioned {
-                legacy,
-                permissions: f.permissions,
-                policy: f.policy,
-            },
-            enrollment,
-        ))
-    }
     pub fn authorize11(&self, cap: &Discover) -> Result<()> {
         self.authorize_catalog_access(cap.bytes(), Access::Discover)
     }
     pub(super) fn catalog_row_limit(&self) -> Result<usize> {
-        let original = if self.config.capacity.is_extended_local() {
-            // Every lifetime reservation, protected member/set, catalog event,
-            // completion record and publication journal row has a finite slot.
-            let l = super::publication::wire::S28Local::MAX_MEMBERS;
-            16 * l
-                + 8 * super::publication::wire::S28Local::MAX_SETS
-                + super::publication::wire::S28Local::MAX_CATALOG_EVENTS
-                + 16 * super::publication::wire::S28Local::MAX_PUBLICATIONS
-                + 4 * super::publication::wire::S28Local::COMPLETION_RECORDS
-                + 1024
-        } else if let Some(c) = &self.config.catalog {
-            1600 + c.max_events as usize + 1
-        } else if self.funded() {
-            1600
-        } else {
-            3 * self.config.capacity.max_catalog_events() + 12
-        };
+        // Every lifetime reservation, protected member/set, catalog event,
+        // completion record and publication journal row has a finite slot.
+        let l = super::publication::wire::S28Local::MAX_MEMBERS;
+        let original = 16 * l
+            + 8 * super::publication::wire::S28Local::MAX_SETS
+            + super::publication::wire::S28Local::MAX_CATALOG_EVENTS
+            + 16 * super::publication::wire::S28Local::MAX_PUBLICATIONS
+            + 4 * super::publication::wire::S28Local::COMPLETION_RECORDS
+            + 1024;
         // Only the explicit S13 opt-in adds migration rows. DB read errors
         // propagate instead of silently widening or weakening the scan ceiling.
         let extra = if self
-            .read(b"m\x01\x00", super::migration::FINITE_METADATA_BYTES)?
+            .read(b"m\x01\x00", super::migration::MAX_METADATA)?
             .is_some()
         {
             super::migration::MAX_ROWS
@@ -2224,7 +2178,7 @@ mod retained_event_tests {
             .unwrap();
         let read = signer
             .capability(Grant {
-                capacity: Capacity::Legacy,
+                capacity: Capacity::S28LocalV1,
                 namespace,
                 id: [8; 32],
                 right: 2,

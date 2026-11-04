@@ -404,8 +404,6 @@ fn catalog_capability(
 ) -> Result<CapabilityBounds> {
     use cec_core::pndr_publication::Capacity;
     let prefix: &[u8] = match capacity {
-        Capacity::Legacy => b"PNDRS09C\x01",
-        Capacity::S18LabV1 => b"PNDRS09C\x02",
         Capacity::S28LocalV1 => b"PNDRS09C\x03",
         Capacity::DposI5LocalV1 => b"PNDRS09C\x04",
     };
@@ -439,8 +437,6 @@ fn catalog_capability(
         ),
     };
     let (objects_limit, bytes_limit) = match capacity {
-        Capacity::Legacy => (64, 1_048_576),
-        Capacity::S18LabV1 => (256, 17 * 1_048_576),
         Capacity::S28LocalV1 | Capacity::DposI5LocalV1 => (
             cec_core::pndr_publication::S28Local::NAMESPACE_OBJECTS,
             cec_core::pndr_publication::S28Local::NAMESPACE_BYTES,
@@ -605,8 +601,6 @@ fn service_recovery_structure(
     let mut outgoing_receive = Zeroizing::new(b"PNDRS17RK\x01".to_vec());
     let change = original_catalog_records(change)?;
     let prefix: &[u8] = match sender.capacity {
-        Capacity::Legacy => b"PNDRS09C\x01",
-        Capacity::S18LabV1 => b"PNDRS09C\x02",
         Capacity::S28LocalV1 => b"PNDRS09C\x03",
         Capacity::DposI5LocalV1 => b"PNDRS09C\x04",
     };
@@ -637,11 +631,7 @@ fn service_recovery_structure(
             }
         }
         let count = r.take(1)?[0];
-        if if sender.capacity.is_extended_local() {
-            !(3..=8).contains(&count)
-        } else {
-            count == 0 || count > 16
-        } {
+        if { !(3..=8).contains(&count) } {
             return Err(WalletError::Limit);
         }
         for _ in 0..count {
@@ -1269,7 +1259,7 @@ mod tests {
         let objects = S28Local::NAMESPACE_OBJECTS;
         let (raw, mut pair, contexts) = s28_discovery_fixture(object, bytes, objects);
         assert!(discovery_original(&raw, &pair, &contexts, 0).is_ok());
-        pair.capacity = Capacity::S18LabV1;
+        pair.capacity = Capacity::DposI5LocalV1;
         assert!(discovery_original(&raw, &pair, &contexts, 0).is_err());
         for (object, bytes, objects) in [
             (object + 1, bytes, objects),
@@ -1346,7 +1336,7 @@ mod tests {
         let mut corrupt = raw_put.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(catalog_capability(&corrupt, pair.capacity, expected, 1, 1).is_err());
-        assert!(catalog_capability(&raw_put, Capacity::S18LabV1, expected, 1, 1).is_err());
+        assert!(catalog_capability(&raw_put, Capacity::DposI5LocalV1, expected, 1, 1).is_err());
         for malformed in [&raw_put[..225], &raw_put[..0]] {
             assert!(catalog_capability(malformed, pair.capacity, expected, 1, 1).is_err());
         }
@@ -1394,7 +1384,7 @@ mod tests {
             assert!(check_outgoing_pair(&sender, &wrong).is_err());
         }
         let mut wrong = peer.clone();
-        wrong.capacity = Capacity::S18LabV1;
+        wrong.capacity = Capacity::DposI5LocalV1;
         assert!(check_outgoing_pair(&sender, &wrong).is_err());
         let mut wrong = peer.clone();
         wrong.domains[1].service[0] ^= 1;

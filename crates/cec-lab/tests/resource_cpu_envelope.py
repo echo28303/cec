@@ -207,16 +207,6 @@ class CpuEnvelope(unittest.TestCase):
         create.assert_not_called()
         command.assert_not_called()
 
-    def test_healthy_execution_refuses_before_measurement_marker(self):
-        candidate = load_script('cec-llwr-benchmark-candidate.py')
-        value = dict(measurement_profile=candidate.HEALTHY_PROFILE,resource_policy=self.snapshot,
-                     initializer_proof_threads=30,
-                     m4_preparation_resources=candidate.m4_resources(30,30),cpu_envelope=self.envelope)
-        with mock.patch.object(candidate.rp,'apply_cpu_envelope',side_effect=candidate.rp.ResourcePolicyError('RESOURCE_ENVELOPE_APPLY_UNAVAILABLE')), \
-             mock.patch.object(candidate,'atomic') as write:
-            with self.assertRaisesRegex(candidate.Refused,'APPLY_UNAVAILABLE'):
-                candidate.execute_profile(mock.Mock(),value,mock.Mock())
-        write.assert_not_called()
 
     def test_frozen_validator_matches_maintained_and_authenticates_snapshot(self):
         lab = load_script('cec-lab')
@@ -230,30 +220,6 @@ class CpuEnvelope(unittest.TestCase):
         with self.assertRaisesRegex(lab.LabError,'MASK_INCOMPATIBLE'):
             lab.validate_cpu_envelope(altered,self.snapshot)
 
-    def test_service_boundary_keeps_payload_and_reads_back_actual_mask(self):
-        dev = load_script('cec-dev.py')
-        payload = ['/usr/bin/unshare','--user','--net','/usr/bin/python3','-B','public-fixture.py','--parent']
-        original = ['/usr/bin/systemd-run','--user','--wait','--property=TasksMax=64','--',*payload]
-        command = dev.peer_process_command(original,self.envelope)
-        separator = command.index('--')
-        self.assertIn('--property=CPUAffinity='+' '.join(map(str,range(30))),command[:separator])
-        self.assertEqual(command[separator+6:],payload)
-        guard = command[separator+4]
-        arguments = ['guard',json.dumps(list(range(30))),*payload]
-        # Execute the guard in-process against disposable mocks. A manager's
-        # wider actual affinity must refuse before any unshare/workload exec.
-        with mock.patch.object(sys,'argv',arguments), \
-             mock.patch.object(os,'sched_getaffinity',return_value=set(range(32))), \
-             mock.patch.object(os,'execv') as launch:
-            with self.assertRaisesRegex(SystemExit,'SERVICE_READBACK'):
-                exec(guard,{})
-            launch.assert_not_called()
-        with mock.patch.object(sys,'argv',arguments), \
-             mock.patch.object(os,'sched_getaffinity',return_value=set(range(30))), \
-             mock.patch.object(os,'execv') as launch:
-            exec(guard,{})
-            launch.assert_called_once_with(payload[0],payload)
-        self.assertEqual(original[-len(payload):],payload)
 
     def test_nested_lab_refuses_config_drift_before_identity(self):
         lab = load_script('cec-lab')
@@ -333,16 +299,6 @@ class CpuEnvelope(unittest.TestCase):
                 run.enforce_workload_envelope.assert_called_once_with()
                 run.spawn.assert_not_called()
 
-    def test_frozen_scenario_dispatch_refuses_before_child_launch(self):
-        lab = load_script('cec-lab')
-        run = mock.Mock(manifest=dict(binaries=dict(scenario={})))
-        run.enforce_workload_envelope.side_effect = lab.LabError('RESOURCE_ENVELOPE_APPLY_UNAVAILABLE')
-        with mock.patch.object(sys,'argv',['cec-lab','scenario','--run','/public/run','--name','vertical']), \
-             mock.patch.object(lab,'Run',return_value=run), \
-             mock.patch.object(lab.subprocess,'run') as launch, mock.patch('builtins.print'):
-            self.assertEqual(lab.main(),1)
-        run.enforce_workload_envelope.assert_called_once_with()
-        launch.assert_not_called()
 
     def test_crypto_verification_refuses_before_readback_or_replay(self):
         lab = load_script('cec-lab')

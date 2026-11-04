@@ -2,28 +2,13 @@
 use crate::{Error, Id, Result};
 use sha2::{Digest, Sha256};
 
-pub const HEADER_SIZE: usize = 115;
 pub const VOTE_STATEMENT_SIZE: usize = 148;
 pub const TAGS: &[&str] = &[
-    "NETWORK",
-    "BOOT",
-    "GENESIS",
-    "CONFIG",
-    "PROFILE",
-    "WALLET-AUTH",
-    "GENESIS-AUTH",
-    "TX-ID",
-    #[cfg(feature = "pndr-ledger-candidate")]
-    "PNDR-PUBLIC-TXID-v1",
     "HISTORY",
     "NAM-HISTORY",
     "NAM-STATE-v1",
     "CEC-DPOS-STATE-v1",
-    "STATE",
     "KEY-POSSESSION",
-    "SWAP-CONTROL-v1",
-    "SWAP-TIMED-STATE-v1",
-    "SWAP-PUBLIC-INDEX-v1",
 ];
 
 pub fn hash(tag: &str, fields: &[&[u8]]) -> Result<Id> {
@@ -58,7 +43,6 @@ pub struct Context {
 pub enum Phase {
     Reserve = 1,
     Publish = 2,
-    Recover = 3,
     ConditionalPublish = 4,
 }
 
@@ -68,7 +52,6 @@ impl TryFrom<u8> for Phase {
         match n {
             1 => Ok(Self::Reserve),
             2 => Ok(Self::Publish),
-            3 => Ok(Self::Recover),
             4 => Ok(Self::ConditionalPublish),
             _ => Err(Error::Malformed),
         }
@@ -76,45 +59,6 @@ impl TryFrom<u8> for Phase {
 }
 
 impl Context {
-    pub fn header(&self, fee: u64) -> [u8; HEADER_SIZE] {
-        let mut out = [0; HEADER_SIZE];
-        out[2..34].copy_from_slice(&self.network);
-        out[34..66].copy_from_slice(&self.config);
-        out[66..98].copy_from_slice(&self.profile);
-        out[106..114].copy_from_slice(&fee.to_le_bytes());
-        out[114] = 1;
-        out
-    }
-
-    /// Consumes only the header; the native adapter owns bounded body decoding.
-    pub fn check_header(&self, reader: &mut Reader<'_>, fee: u64) -> Result<()> {
-        self.check_header_for(reader, fee, 1)
-    }
-    pub fn check_header_for(&self, reader: &mut Reader<'_>, fee: u64, kind: u8) -> Result<()> {
-        if !matches!(kind, 1 | 2) {
-            return Err(Error::Malformed);
-        }
-        if reader.u16()? != 0 {
-            return Err(Error::Malformed);
-        }
-        if reader.fixed::<32>()? != self.network || reader.fixed::<32>()? != self.config {
-            return Err(Error::WrongNetwork);
-        }
-        if reader.fixed::<32>()? != self.profile {
-            return Err(Error::WrongProfile);
-        }
-        if reader.u64()? != 0 {
-            return Err(Error::WrongEpoch);
-        }
-        if reader.u64()? != fee {
-            return Err(Error::InvalidFee);
-        }
-        if reader.u8()? != kind {
-            return Err(Error::Malformed);
-        }
-        Ok(())
-    }
-
     pub fn statement(&self, phase: Phase, tx: Id) -> [u8; VOTE_STATEMENT_SIZE] {
         let mut out = [0; VOTE_STATEMENT_SIZE];
         out[..9].copy_from_slice(b"CEC-VOTE\0");

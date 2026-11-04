@@ -30,7 +30,6 @@ pub const CAP_LEN: usize = CAP_BODY + 64;
 pub const HEADER: usize = 9 + 1 + CAP_LEN + 32 + 4;
 pub const MAX_BODY: usize = 2 * wire::MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384;
 pub const MAX_FRAME: usize = HEADER + MAX_BODY;
-pub const LEGACY_MAX_METADATA: usize = 4 * 1024 * 1024;
 pub const MAX_METADATA: usize = publication::wire::S28Local::METADATA_BYTES;
 pub const MAX_ROWS: usize = 4096;
 /// Local retained bookkeeping may outlive two complete wire inventories. This
@@ -51,45 +50,36 @@ pub const ROW_PHASE_CONTROL: u64 = 16;
 /// 256 existing rows, two times (inventory + 256 object stages + phase rows).
 /// This is separate from the unchanged 4096 total-row and wire-record ceilings.
 pub const FINITE_IMPORT_RECORDS: u64 = (MAX_ROWS as u64 - 256) / 2 - 256 - ROW_PHASE_CONTROL;
-pub const FINITE_IMPORT_OBJECTS: u64 = 56;
-pub const FINITE_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
 pub const FINITE_COMPLETION_OBJECTS: u64 = 8;
 pub const FINITE_COMPLETION_BYTES: u64 = 512 * 1024;
-/// Compatible default for the unchanged finite funded service profile. Callers
-/// must still export the full inventory and refuse if it exceeds this envelope.
-pub fn finite_import_maximum() -> wire::Counts {
+/// Bounded S30 adapter: complete current archives and their dependencies must
+/// fit this explicit pre-loss funded promise; excess is refused, never cropped.
+pub fn finite_import_maximum_for_capacity(capacity: publication::wire::Capacity) -> wire::Counts {
+    if capacity == publication::wire::Capacity::DposI5LocalV1 {
+        // I5 grants no migration allocation or activation authority.
+        return wire::Counts {
+            objects: 0,
+            bytes: 0,
+            records: 0,
+            metadata_bytes: 0,
+            completion_objects: 0,
+            completion_bytes: 0,
+        };
+    }
     wire::Counts {
-        objects: FINITE_IMPORT_OBJECTS,
-        bytes: FINITE_IMPORT_BYTES,
-        records: FINITE_IMPORT_RECORDS,
-        metadata_bytes: LEGACY_MAX_METADATA as u64,
+        objects: wire::MAX_OBJECTS - FINITE_COMPLETION_OBJECTS,
+        bytes: 128 * 1024 * 1024,
+        // Aggregate entries include OBJECTs, retained metadata and aliases.
+        records: 3584,
+        metadata_bytes: 64 * 1024 * 1024,
         completion_objects: FINITE_COMPLETION_OBJECTS,
         completion_bytes: FINITE_COMPLETION_BYTES,
     }
 }
 
-/// Bounded S30 adapter: complete current archives and their dependencies must
-/// fit this explicit pre-loss funded promise; excess is refused, never cropped.
-pub fn finite_import_maximum_for_capacity(capacity: publication::wire::Capacity) -> wire::Counts {
-    if capacity != publication::wire::Capacity::S28LocalV1 {
-        return finite_import_maximum();
-    }
-    wire::Counts {
-        objects: wire::MAX_OBJECTS - FINITE_COMPLETION_OBJECTS,
-        bytes: 128 * 1024 * 1024,
-        // Aggregate inventory entries include OBJECTs, every retained metadata
-        // row and peer receipt aliases; they are not the m-table row count.
-        records: 3584,
-        metadata_bytes: 64 * 1024 * 1024,
-        ..finite_import_maximum()
-    }
-}
 pub fn native_quiescent_import_maximum_for_capacity(
     capacity: publication::wire::Capacity,
 ) -> wire::Counts {
-    if capacity != publication::wire::Capacity::S28LocalV1 {
-        return native_quiescent_import_maximum();
-    }
     wire::Counts {
         completion_objects: 0,
         completion_bytes: 0,
@@ -103,7 +93,6 @@ pub const fn migration_metadata_bytes(capacity: publication::wire::Capacity) -> 
         publication::wire::Capacity::S28LocalV1 => {
             publication::wire::S28Local::METADATA_BYTES as u64
         }
-        _ => FINITE_METADATA_BYTES as u64,
     }
 }
 // Bound the next selected proof from the complete current proof and both finite
@@ -111,7 +100,7 @@ pub const fn migration_metadata_bytes(capacity: publication::wire::Capacity) -> 
 // the theoretical largest publication history for every small local operation.
 fn migration_control_bytes(proof: &wire::AnchorProof) -> Result<u64> {
     if proof.enrollment.capacity != publication::wire::Capacity::S28LocalV1 {
-        return Ok((FINITE_METADATA_BYTES - LEGACY_MAX_METADATA) as u64);
+        return Err(Error::Denied);
     }
     let selected_proof =
         check(proof.encode())?.len() as u64 + 2 * wire::MAX_WIRE_BYTES as u64 + 16384;
@@ -122,34 +111,6 @@ fn migration_control_bytes(proof: &wire::AnchorProof) -> Result<u64> {
         + 8 * (35 + 387))
 }
 
-/// Closed native payloads use the existing funded budget without reserving
-/// future completions. FREEZE rechecks unfinished tickets under Store's mutex.
-/// The byte promise is two bytes below the unchanged three-grant packing bound.
-pub fn native_quiescent_import_maximum() -> wire::Counts {
-    wire::Counts {
-        objects: 64,
-        bytes: 46 * 65536,
-        completion_objects: 0,
-        completion_bytes: 0,
-        ..finite_import_maximum()
-    }
-}
-
-/// Explicit inactive finite metadata profile: three proofs, two complete frozen
-/// packages, two departing-copy packages (old and selected proofs), incoming
-/// metadata, two translation tables and bounded row overhead.
-/// Existing object limits remain unchanged.
-pub const FINITE_METADATA_BYTES: usize = 3 * (wire::LEGACY_MAX_PROOF_BYTES + 12)
-    + 2 * (wire::LEGACY_MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384)
-    + 2 * (2 * wire::LEGACY_MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384)
-    + LEGACY_MAX_METADATA
-    + 2 * (1024 * 638 + 13)
-    + MAX_ROWS * 64
-    // At most seven signing intents per service: target RESERVED/READY/ACK
-    // once, then source FROZEN/SELECTED once, plus two retiring-copy promises.
-    // Original members instead source twice (four) plus two promises (six).
-    // A departing own-view FROZEN replaces an outgoing source transition.
-    + 8 * (35 + 387);
 const MAX_PACKAGE: usize = wire::MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384;
 const ZERO: Id = [0; 32];
 const CONFIG: &[u8] = b"m\x01\x00";
@@ -909,19 +870,6 @@ impl Store {
     }
 }
 
-fn counts_bytes(counts: wire::Counts) -> Vec<u8> {
-    [
-        counts.objects,
-        counts.bytes,
-        counts.records,
-        counts.metadata_bytes,
-        counts.completion_objects,
-        counts.completion_bytes,
-    ]
-    .into_iter()
-    .flat_map(u64::to_be_bytes)
-    .collect()
-}
 fn read_counts(
     reader: &mut Reader<'_>,
     capacity: publication::wire::Capacity,
@@ -1267,9 +1215,6 @@ impl Store {
             batch.put(key, &body);
             self.migration_write(batch)?;
         }
-        if matches!(operation, FREEZE | DRAIN) {
-            self.migration_pause(7, scope)?;
-        }
         self.signer.migration_record(fields, &config.enrollment)
     }
     fn migration_anchor(
@@ -1585,7 +1530,7 @@ impl Store {
             } else {
                 self.barrier()?;
             }
-            self.migration_pause(6, id)?;
+
             let record = self.signer.migration_record(fields, &config.enrollment)?;
             let mut batch = WriteBatch::default();
             batch.put(mk(11, &id), record.bytes());
@@ -2276,7 +2221,7 @@ impl Store {
                 batch.put(&staging, bytes);
                 self.migration_write(batch)?;
             }
-            self.migration_pause(1, intent)?;
+
             // This first persistence point is independently resumable after a
             // child interruption; it cannot make the destination READY.
             #[cfg(test)]
@@ -2424,7 +2369,7 @@ impl Store {
             if let Some(hook) = &self.hook {
                 hook(super::super::Stage::AfterMigrationReadySync)?;
             }
-            self.migration_pause(2, intent)?;
+
             Ok((self.migration_record(18, &intent, &config)?, translation))
         })())
     }
@@ -2505,7 +2450,7 @@ impl Store {
             batch.put(mk(29, &intent), check(translation.encode())?);
             self.migration_write(batch)?;
             self.audit_inner()?;
-            self.migration_pause(3, intent)?;
+
             self.migration_record(19, &intent, &config)
         })())
     }
@@ -2560,7 +2505,7 @@ impl Store {
             batch.put(mk(20, &intent), ack.bytes());
             self.migration_write(batch)?;
             self.audit_inner()?;
-            self.migration_pause(4, intent)?;
+
             self.migration_record(20, &intent, &config)
         })())
     }
@@ -3403,7 +3348,6 @@ impl Store {
             batch.put(mk(43, &id), binding);
             batch.put(mk(10, &id), check(intent.encode())?);
             self.migration_write(batch)?;
-            self.migration_pause(5, id)?;
         }
         self.migration_has_unfinished_tickets()
     }
@@ -3516,12 +3460,7 @@ impl Store {
         // aggregate inventory (payloads and opaque copies of other classes) as
         // each class demand. The target separately admits and signs COMPLETE
         // counts against its namespace profile/funding before FREEZE/DRAIN.
-        // Legacy class demands retain their original interpretation.
-        let directory_records = if self.config.capacity == publication::wire::Capacity::S28LocalV1 {
-            counts.records.min(FINITE_IMPORT_RECORDS).max(1)
-        } else {
-            counts.records.max(1)
-        };
+        let directory_records = counts.records.min(FINITE_IMPORT_RECORDS).max(1);
         let requirement = pndr_directory::Requirements {
             objects: counts
                 .objects
@@ -3555,104 +3494,6 @@ impl Store {
                 pndr_directory::Error::Capacity | pndr_directory::Error::Terms => Error::Busy,
                 _ => Error::Denied,
             })?;
-        Ok(())
-    }
-}
-
-#[cfg(any(test, feature = "s12h-coordinator"))]
-struct MigrationPause {
-    root: std::path::PathBuf,
-    endpoint: std::path::PathBuf,
-    stage: u8,
-    intent: Id,
-    reached: bool,
-}
-#[cfg(any(test, feature = "s12h-coordinator"))]
-static MIGRATION_PAUSE: std::sync::Mutex<Option<MigrationPause>> = std::sync::Mutex::new(None);
-#[cfg(any(test, feature = "s12h-coordinator"))]
-pub fn configure_migration_pause(
-    root: std::path::PathBuf,
-    endpoint: std::path::PathBuf,
-    stage: u8,
-    intent: Id,
-) -> Result<()> {
-    if !root.starts_with(super::super::laboratory::PRIVATE_S13)
-        || !endpoint.starts_with(super::super::laboratory::PRIVATE_S13)
-        || endpoint.as_os_str().len() > 100
-        || !(1..=7).contains(&stage)
-        || intent == ZERO
-    {
-        return Err(Error::Denied);
-    }
-    super::super::private_root(&root)?;
-    super::super::private_root(endpoint.parent().ok_or(Error::Denied)?)?;
-    let mut pause = MIGRATION_PAUSE
-        .lock()
-        .map_err(|_| Error::StorageUnavailable)?;
-    if pause.as_ref().is_some_and(|previous| !previous.reached) {
-        return Err(Error::ImmutableConflict);
-    }
-    *pause = Some(MigrationPause {
-        root,
-        endpoint,
-        stage,
-        intent,
-        reached: false,
-    });
-    Ok(())
-}
-impl Store {
-    fn migration_pause(&self, stage: u8, intent: Id) -> Result<()> {
-        #[cfg(any(test, feature = "s12h-coordinator"))]
-        {
-            use std::io::{Read, Write};
-            use std::os::unix::net::UnixStream;
-            use std::time::{Duration, Instant};
-            let endpoint = {
-                let mut configured = MIGRATION_PAUSE
-                    .lock()
-                    .map_err(|_| Error::StorageUnavailable)?;
-                match configured.as_mut() {
-                    Some(pause)
-                        if pause.root == self.root
-                            && pause.stage == stage
-                            && pause.intent == intent
-                            && !pause.reached =>
-                    {
-                        pause.reached = true;
-                        Some(pause.endpoint.clone())
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(endpoint) = endpoint {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                let mut stream =
-                    UnixStream::connect(endpoint).map_err(|_| Error::StorageUnavailable)?;
-                if !super::super::peer_allowed(&stream) {
-                    return Err(Error::Denied);
-                }
-                stream
-                    .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
-                    .map_err(|_| Error::StorageUnavailable)?;
-                let mut event = b"PNDRS13PAUSE\x01".to_vec();
-                event.push(stage);
-                event.extend(intent);
-                stream
-                    .write_all(&event)
-                    .map_err(|_| Error::StorageUnavailable)?;
-                stream
-                    .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
-                    .map_err(|_| Error::StorageUnavailable)?;
-                let mut release = [255];
-                stream.read_exact(&mut release).map_err(|_| Error::Busy)?;
-                if release != [0] {
-                    return Err(Error::Denied);
-                }
-            }
-        }
-        #[cfg(not(any(test, feature = "s12h-coordinator")))]
-        let _ = (stage, intent);
         Ok(())
     }
 }

@@ -3,8 +3,6 @@
 use super::*;
 
 const TAG: &[u8] = b"PNDRCURRENTD\x01";
-pub(super) const STREAM_LIMIT: u32 = 851_968;
-pub(super) const PUBLICATION_LIMIT: u64 = 10;
 const EXACT_COMPLETION_TAG: &[u8] = b"PNDRCURRENTLATE\x01";
 
 // This owner-local command opens one already configured provider. The plan
@@ -138,7 +136,6 @@ pub(super) fn complete_late_reservation(plan_path: &Path) -> Result<()> {
 }
 
 const CAPACITY: &[u8] = b"PNDRCURRENTCAP\x01";
-const CAPACITY_RESULT: &[u8] = b"PNDRCURRENTCAPR\x01";
 fn base() -> &'static Path {
     Path::new(l::PRIVATE_S28)
 }
@@ -147,10 +144,8 @@ pub(super) fn capacity(work: &Path) -> w::Capacity {
     // independently authenticated original enrollment and native permit.
     if l::current_local_root(work).is_some_and(|root| l::uses_dpos_local_capacity(&root)) {
         w::Capacity::DposI5LocalV1
-    } else if l::is_s28_capacity_path(work) {
-        w::Capacity::S28LocalV1
     } else {
-        w::Capacity::S18LabV1
+        w::Capacity::S28LocalV1
     }
 }
 pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
@@ -165,26 +160,16 @@ pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
             || l::is_dpos_original_operator_root(&root)
     }) || !matches!(operation, 33 | 36 | 40..=43)
 }
-pub(super) fn stream_limit(work: &Path) -> u32 {
-    if l::is_s28_capacity_path(work) {
-        w::S28Local::SEALED_ARCHIVE_BYTES as u32
-    } else {
-        STREAM_LIMIT
-    }
+pub(super) fn stream_limit(_work: &Path) -> u32 {
+    w::S28Local::SEALED_ARCHIVE_BYTES as u32
 }
-pub(super) fn publication_limit(work: &Path) -> u64 {
-    if l::is_s28_capacity_path(work) {
-        w::S28Local::MAX_PUBLICATIONS as u64
-    } else {
-        PUBLICATION_LIMIT
-    }
+
+pub(super) fn publication_limit(_work: &Path) -> u64 {
+    w::S28Local::MAX_PUBLICATIONS as u64
 }
-pub(super) fn raw_limit(cap: w::Capacity) -> usize {
-    if cap.is_extended_local() {
-        w::S28Local::RAW_ARCHIVE_BYTES as usize
-    } else {
-        4 * 1024 * 1024
-    }
+
+pub(super) fn raw_limit(_cap: w::Capacity) -> usize {
+    w::S28Local::RAW_ARCHIVE_BYTES as usize
 }
 pub(super) fn stable_native_archive(
     path: &Path,
@@ -202,26 +187,14 @@ pub(super) fn stable_native_archive(
     }
     l::need(l::read(path, limit)?.as_slice() == bytes)
 }
-pub(super) fn sealed_limit(cap: w::Capacity) -> usize {
-    if cap.is_extended_local() {
-        w::S28Local::SEALED_ARCHIVE_BYTES as usize
-    } else {
-        4 * 1024 * 1024
-    }
+pub(super) fn sealed_limit(_cap: w::Capacity) -> usize {
+    w::S28Local::SEALED_ARCHIVE_BYTES as usize
 }
-pub(super) fn control_cipher(cap: w::Capacity, bytes: &[u8]) -> bool {
-    bytes.starts_with(if cap.is_extended_local() {
-        b"PNDRS12V\x28"
-    } else {
-        b"PNDRS12V\x03"
-    })
+pub(super) fn control_cipher(_cap: w::Capacity, bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PNDRS12V\x28")
 }
-pub(super) fn chunk_bytes(cap: w::Capacity) -> usize {
-    if cap.is_extended_local() {
-        w::S28Local::ARCHIVE_CHUNK_BYTES
-    } else {
-        65536
-    }
+pub(super) fn chunk_bytes(_cap: w::Capacity) -> usize {
+    w::S28Local::ARCHIVE_CHUNK_BYTES
 }
 pub(super) fn j5(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
@@ -1190,14 +1163,7 @@ fn checked_stages(
         };
         for entry in std::fs::read_dir(work).map_err(|_| Error::StorageUnavailable)? {
             count += 1;
-            l::need(
-                count
-                    <= if driver.sender.pair.capacity.is_extended_local() {
-                        2 * w::S28Local::MAX_PUBLICATIONS + 8
-                    } else {
-                        64
-                    },
-            )?;
+            l::need(count <= { 2 * w::S28Local::MAX_PUBLICATIONS + 8 })?;
             let entry = entry.map_err(|_| Error::StorageUnavailable)?;
             let name = entry
                 .file_name()
@@ -1366,7 +1332,6 @@ fn workflow_header(
     capacity: w::Capacity,
     sender_only: bool,
 ) -> Result<WorkflowStage> {
-    let expanded = capacity.is_extended_local();
     let stage = if body.starts_with(b"PNDRCURRENTCAP\x03") {
         WorkflowStage::Checkpointed
     } else if body.starts_with(b"PNDRCURRENTCAP\x04") {
@@ -1374,28 +1339,20 @@ fn workflow_header(
     } else {
         WorkflowStage::Fresh
     };
-    l::need(!stage.reuses_delivery() || expanded)?;
+    l::need(!stage.reuses_delivery() || true)?;
     let tag: &[u8] = match stage {
         WorkflowStage::Checkpointed => b"PNDRCURRENTCAP\x03",
         WorkflowStage::SignedPendingProtected => b"PNDRCURRENTCAP\x04",
-        WorkflowStage::Fresh if expanded => b"PNDRCURRENTCAP\x02",
+        WorkflowStage::Fresh if true => b"PNDRCURRENTCAP\x02",
         WorkflowStage::Fresh => CAPACITY,
     };
-    let minimum = tag.len()
-        + if expanded { 32 } else { 0 }
-        + usize::from(stage.mode().is_some())
-        + 1
-        + 4
-        + 4
-        + 8
-        + 8
-        + 2;
+    let minimum = tag.len() + { 32 } + usize::from(stage.mode().is_some()) + 1 + 4 + 4 + 8 + 8 + 2;
     l::need(body.len() >= minimum)?;
     let recipient = usize::from(body[minimum - 2]);
     let sender = usize::from(body[minimum - 1]);
     l::need(
         (if sender_only {
-            expanded && recipient == 0
+            recipient == 0
         } else {
             recipient > 0
         }) && recipient + sender <= 7
@@ -1412,7 +1369,7 @@ fn workflow_header(
                     },
     )?;
     request.tag(tag)?;
-    if expanded {
+    {
         l::need(request.array::<32>()? == capacity.identity())?;
     }
     if let Some(mode) = stage.mode() {
@@ -1450,7 +1407,6 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         l::need(j5(&driver.sender.work) && upload_only(&driver.sender.work, &driver.recipient.work))
     })?;
     let mut request = l::Cursor::new(body);
-    let expanded = driver.sender.pair.capacity.is_extended_local();
     let sender_only = driver.active_route == Some([0; 32]);
     let stage = preflight::at(Stage::WorkflowHeader, || {
         workflow_header(&mut request, body, driver.sender.pair.capacity, sender_only)
@@ -1500,12 +1456,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     preflight::at(Stage::WorkflowHeader, || request.end())?;
     preflight::at(Stage::WorkflowBudget, || {
         l::need(
-            (1..=if driver.sender.pair.capacity.is_extended_local() {
-                w::S28Local::MAX_SEND_PUBLICATIONS
-            } else {
-                6
-            })
-                .contains(&remaining)
+            (1..={ w::S28Local::MAX_SEND_PUBLICATIONS }).contains(&remaining)
                 && driver.publication_serial + remaining as u64
                     <= publication_limit(&driver.sender.work)
                 && reserve >= 32768,
@@ -1586,15 +1537,13 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                         == l::read(&plan.owners[target].original, 160)?.as_slice(),
                 )?;
             }
-            let origin = if expanded {
+            let origin = {
                 Some(u64::from_be_bytes(
                     l::read(&run.join("funding-origin"), 8)?
                         .as_slice()
                         .try_into()
                         .map_err(|_| Error::Invalid)?,
                 ))
-            } else {
-                None
             };
             (receive, change, origin)
         })
@@ -1611,7 +1560,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         })?;
     }
     let now = preflight::at(Stage::WorkflowClock, || driver.sender.now())?;
-    let mut response = if expanded {
+    let mut response = {
         let mut b = match stage {
             WorkflowStage::Checkpointed => b"PNDRCURRENTCAPR\x03".to_vec(),
             WorkflowStage::SignedPendingProtected => b"PNDRCURRENTCAPR\x04".to_vec(),
@@ -1623,32 +1572,24 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         }
         b.extend(selected_origin.ok_or(Error::Invalid)?.to_be_bytes());
         b
-    } else {
-        CAPACITY_RESULT.to_vec()
     };
     response.extend(checked(driver.sender.pair.identity())?);
     response.extend(now.to_be_bytes());
     response.extend(until.to_be_bytes());
-    if expanded {
+    {
         response.extend(
             u16::try_from(driver.publication_serial)
                 .map_err(|_| Error::Invalid)?
                 .to_be_bytes(),
         );
-    } else {
-        response.push(u8::try_from(driver.publication_serial).map_err(|_| Error::Invalid)?);
     }
     response.push(u8::try_from(remaining).map_err(|_| Error::Invalid)?);
     response.extend(stream_limit(&driver.sender.work).to_be_bytes());
-    if expanded {
+    {
         response.extend(
             u16::try_from(publication_limit(&driver.sender.work))
                 .map_err(|_| Error::Invalid)?
                 .to_be_bytes(),
-        );
-    } else {
-        response.push(
-            u8::try_from(publication_limit(&driver.sender.work)).map_err(|_| Error::Invalid)?,
         );
     }
     for domain in 0..2 {
@@ -2731,11 +2672,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
             s30::install_original_admission(driver)
         })?;
         startup(["INVENTORY_P", "INVENTORY_Q", "INVENTORY_R"][index], || {
-            if driver.sender.pair.capacity.is_extended_local() {
-                s26::restore_current_startup_inventory(driver)
-            } else {
-                s26::restore_inventory(driver)
-            }
+            { s26::restore_current_startup_inventory(driver) }
         })?;
     }
     l::need(
@@ -2982,9 +2919,9 @@ mod tests {
         };
         for domain in 0..2 {
             let original = request(domain, false)?;
-            let expanded = request(domain, true)?;
+            let with_standbys = request(domain, true)?;
             let original_path = provider_plan_path(root, domain, &original);
-            let expanded_path = provider_plan_path(root, domain, &expanded);
+            let expanded_path = provider_plan_path(root, domain, &with_standbys);
             assert_ne!(original_path, expanded_path);
             assert_ne!(original_path, root.join(format!("provider-{domain}.plan")));
             assert_eq!(
@@ -2995,7 +2932,7 @@ mod tests {
             for unchanged in [l::PRIVATE_NAM_S07, l::PRIVATE_NAM_S08, l::PRIVATE_DPOS_P10] {
                 let unchanged = Path::new(unchanged);
                 assert_eq!(
-                    provider_plan_path(unchanged, domain, &expanded),
+                    provider_plan_path(unchanged, domain, &with_standbys),
                     unchanged.join(format!("provider-{domain}.plan"))
                 );
             }
@@ -3124,10 +3061,9 @@ mod tests {
         let last = changed.len() - 1;
         changed[last] ^= 1;
         assert!(stable_native_archive(&path, &changed, cap).is_err());
-        assert!(stable_native_archive(&path, &bytes, w::Capacity::S18LabV1).is_err());
+        stable_native_archive(&path, &bytes, w::Capacity::S28LocalV1)?;
         assert_eq!(l::read(&path, raw_limit(cap))?.as_slice(), bytes.as_slice());
         let refused = directory.join("refused-archive");
-        assert!(stable_native_archive(&refused, &bytes, w::Capacity::S18LabV1).is_err());
         assert!(stable_native_archive(&refused, &[], cap).is_err());
         let over_limit = vec![0; raw_limit(cap) + 1];
         assert!(stable_native_archive(&refused, &over_limit, cap).is_err());
@@ -3293,8 +3229,8 @@ mod tests {
         ] {
             assert!(parse(&body, capacity).is_err());
         }
-        assert!(parse(&pending, w::Capacity::S18LabV1).is_err());
-        assert!(parse(&checkpointed, w::Capacity::S18LabV1).is_err());
+        assert!(parse(&pending, w::Capacity::DposI5LocalV1).is_err());
+        assert!(parse(&checkpointed, w::Capacity::DposI5LocalV1).is_err());
         let mut changed = pending.clone();
         changed[15] ^= 1;
         assert!(parse(&changed, capacity).is_err());
@@ -3424,7 +3360,7 @@ mod tests {
         let newroot = base().parent().unwrap().join("run-03");
         assert!(l::is_s28_path(&newroot.join("p/send")));
         assert_eq!(capacity(&newroot), w::Capacity::S28LocalV1);
-        assert_eq!(capacity(base()), w::Capacity::S18LabV1);
+        assert_eq!(capacity(base()), w::Capacity::S28LocalV1);
         assert_eq!(
             stream_limit(&newroot),
             w::S28Local::SEALED_ARCHIVE_BYTES as u32
@@ -3432,8 +3368,6 @@ mod tests {
         assert!(!l::is_s28_path(
             &base().parent().unwrap().join("run-05/p/send")
         ));
-        assert_eq!(STREAM_LIMIT, 851968);
-        assert_eq!(PUBLICATION_LIMIT, 10);
         for nam in [l::PRIVATE_NAM_S07, l::PRIVATE_NAM_S08] {
             let nam = Path::new(nam);
             assert!(

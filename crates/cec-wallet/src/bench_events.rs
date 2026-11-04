@@ -211,24 +211,6 @@ pub(crate) fn history_busy(started: u64, finished: u64, retry_started: Option<u6
     }
 }
 
-pub(crate) fn prepared(
-    tx: &cec_core::Id,
-    transaction_bytes: usize,
-    input_count: usize,
-    real_output_count: usize,
-    change_created: bool,
-) {
-    if enabled() {
-        record(
-            "transaction_prepared",
-            "point",
-            monotonic_ns(),
-            json!({"tx_id_hex":hex::encode(tx),
-        "transaction_bytes":transaction_bytes,"proof_bytes":cec_crypto::PROOF_BYTES,"input_count":input_count,"real_output_count":real_output_count,
-        "action_count":2,"change_created":change_created}),
-        );
-    }
-}
 pub(crate) fn resource_usage() {
     if !enabled() {
         return;

@@ -452,12 +452,28 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
         native_root,
     )
     .unwrap();
-    let e = a.prove(&witness).unwrap();
-    let checked = a.verify(&e).unwrap();
-    // The SAME genuine proof must pass the maintained receipt/evaluator fold,
-    // consume the actual entitlement, and append no ordinary native value.
+    let mut candidate = cec_nam::operation::Candidate {
+        body: cec_nam::operation::Body {
+            context: ledger.descriptor().nam_context().clone(),
+            root: native_root,
+            nullifiers: witness.statement.nullifiers.clone(),
+            outputs: witness.statement.payout_commitment.into_iter().collect(),
+            fee: 0,
+            kind: cec_nam::operation::Kind::DposClaim {
+                statement: witness.statement.encode().unwrap(),
+            },
+        },
+        proof: vec![],
+        signature: None,
+    };
+    let intent = candidate.body.intent().unwrap();
+    let e = a.prove_bound(&witness, intent).unwrap();
+    let checked = a.verify_bound(&e, intent).unwrap();
+    candidate.proof = cec_nam::proof::encode_claim_proofs(&e.proof, &[]).unwrap();
+    // The SAME genuine intent-bound proof must pass the maintained receipt/evaluator
+    // fold, consume the actual entitlement, and append no ordinary native value.
     let crypto = crate::NativeCrypto::new();
-    let entry = claim_receipt(&ledger, &e);
+    let entry = claim_receipt(&ledger, &candidate);
     let candidate = {
         let mut view = crate::state_view::MemoryView { ledger: &ledger };
         let mut evaluator =
@@ -1139,24 +1155,10 @@ fn common_memory_paged_finalized_subsidy_restart_and_preview_refusal() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-fn claim_receipt(ledger: &crate::Ledger, evidence: &cec_nam::dpos::Evidence) -> Vec<u8> {
+fn claim_receipt(ledger: &crate::Ledger, candidate: &cec_nam::operation::Candidate) -> Vec<u8> {
     use cec_core::{
         certificate::{Certificate, Receipt, ReceiptProfile, Vote},
         wire::Phase,
-    };
-    let candidate = cec_nam::operation::Candidate {
-        body: cec_nam::operation::Body {
-            context: ledger.descriptor().nam_context().clone(),
-            root: FieldBytes::new(ledger.root()).unwrap(),
-            nullifiers: evidence.statement.nullifiers.clone(),
-            outputs: evidence.statement.payout_commitment.into_iter().collect(),
-            fee: 0,
-            kind: cec_nam::operation::Kind::DposClaim {
-                statement: evidence.statement.encode().unwrap(),
-            },
-        },
-        proof: evidence.proof.clone(),
-        signature: None,
     };
     let bytes = candidate.encode().unwrap();
     let tx = candidate.identity().unwrap();

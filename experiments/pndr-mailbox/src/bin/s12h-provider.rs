@@ -1,7 +1,4 @@
-//! PNDRS12L\x01 plan, role1: original160, rootA, rootB, logicalclock,
-//! W01input-out, original-writer-out, pair-out. Role2: root, logicalclock.
-//! Optional role2 tail PNDRS12P\x01: private pause-endpoint path + exact
-//! publication-request32. Opt-in s12h-coordinator build only, otherwise refused.
+//! Current already-provisioned provider process with exact root and clock.
 use pndr_mailbox::{Error, Metrics, Node, Result, laboratory as l};
 use std::sync::{
     Arc,
@@ -18,35 +15,14 @@ fn run() -> Result<()> {
     let mut r = l::Cursor::new(&raw);
     r.tag(b"PNDRS12L\x01")?;
     match r.byte()? {
-        1 => {
-            let original = r.path()?;
-            let roots = [r.path()?, r.path()?];
-            let clock = r.path()?;
-            let input = r.path()?;
-            let writer = r.path()?;
-            let pair = r.path()?;
-            r.end()?;
-            l::provision_pair(&original, roots, &clock, &input, &writer, &pair)
-        }
         2 => {
             let root = r.path()?;
             let clock = r.path()?;
-            if raw.len() > 9 + 1 + 4 + root.as_os_str().len() + 4 + clock.as_os_str().len() {
-                #[cfg(feature = "s12h-coordinator")]
-                {
-                    r.tag(b"PNDRS12P\x01")?;
-                    let endpoint = r.path()?;
-                    let request = r.array()?;
-                    l::configure_prepare_pause(&root, &clock, endpoint, request)?;
-                }
-                #[cfg(not(feature = "s12h-coordinator"))]
-                return Err(Error::Denied);
-            }
             r.end()?;
             // Only async-signal-safe atomic notification occurs in the handler.
             unsafe {
-                libc::signal(libc::SIGTERM, stop as usize);
-                libc::signal(libc::SIGINT, stop as usize);
+                libc::signal(libc::SIGTERM, stop as *const () as usize);
+                libc::signal(libc::SIGINT, stop as *const () as usize);
             }
             let flag = Arc::new(AtomicBool::new(false));
             let child = flag.clone();

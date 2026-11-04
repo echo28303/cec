@@ -2,7 +2,7 @@
 use crate::certificate_cache::CertificateCache;
 use crate::{
     Error, Id, Result,
-    wire::{Context, HEADER_SIZE, Phase, Reader, hash, put_bytes},
+    wire::{Context, Phase, Reader, hash, put_bytes},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -506,9 +506,6 @@ impl Certificate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiptProfile {
     Nam,
-    Legacy,
-    #[cfg(feature = "pndr-ledger-candidate")]
-    PndrPublic,
 }
 
 pub struct Receipt<'a> {
@@ -523,7 +520,7 @@ impl<'a> Receipt<'a> {
         roster: &Roster,
         max_payment: usize,
     ) -> Result<Self> {
-        Self::decode_selected(raw, context, roster, max_payment, ReceiptProfile::Legacy)
+        Self::decode_selected(raw, context, roster, max_payment, ReceiptProfile::Nam)
     }
 
     /// The trusted descriptor selects the format; bytes never trigger fallback.
@@ -575,7 +572,7 @@ impl<'a> Receipt<'a> {
             .ok_or(Error::LimitExceeded)?;
         let mut r = Reader::new(raw, max)?;
         let payment = r.bytes(max_payment)?;
-        let (reserve, publish, id, kind) = match profile {
+        let (reserve, publish, id) = match profile {
             ReceiptProfile::Nam => {
                 let candidate =
                     cec_nam::operation::Candidate::decode(payment).map_err(|_| Error::Malformed)?;
@@ -597,41 +594,10 @@ impl<'a> Receipt<'a> {
                 let reserve = verify(r.bytes(max_cert)?)?;
                 let publish = verify(r.bytes(max_cert)?)?;
                 r.finish()?;
-                (reserve, publish, id, 1)
-            }
-            ReceiptProfile::Legacy => {
-                // Preserve established legacy parsing/error precedence.
-                let reserve = verify(r.bytes(max_cert)?)?;
-                let publish = verify(r.bytes(max_cert)?)?;
-                r.finish()?;
-                (
-                    reserve,
-                    publish,
-                    hash("TX-ID", &[payment])?,
-                    *payment.get(HEADER_SIZE - 1).ok_or(Error::Malformed)?,
-                )
-            }
-            #[cfg(feature = "pndr-ledger-candidate")]
-            ReceiptProfile::PndrPublic => {
-                let reserve_bytes = r.bytes(max_cert)?;
-                let publish_bytes = r.bytes(max_cert)?;
-                r.finish()?;
-                // Fail exact framing before certificate crypto/cache work.
-                let id = crate::pndr_public_framing::receipt_identity(payment, context)?;
-                let reserve = verify(reserve_bytes)?;
-                let publish = verify(publish_bytes)?;
-                (reserve, publish, id, 1)
+                (reserve, publish, id)
             }
         };
-        let phases_valid = match kind {
-            1 => reserve.phase() == Phase::Reserve && publish.phase() == Phase::Publish,
-            2 => {
-                reserve.phase() == Phase::Recover
-                    && publish.phase() == Phase::Recover
-                    && reserve.certificate() == publish.certificate()
-            }
-            _ => false,
-        };
+        let phases_valid = reserve.phase() == Phase::Reserve && publish.phase() == Phase::Publish;
         if !phases_valid || reserve.tx_id() != id || publish.tx_id() != id {
             return Err(Error::InvalidCertificate);
         }
@@ -680,20 +646,6 @@ impl<'a> Receipt<'a> {
             }
         }
         Self::encode(payment, reserve, publish)
-    }
-    /// Keep the established two-slot framing, with exactly the same recovery
-    /// certificate in both slots. Different signer variants cannot be mixed.
-    pub fn encode_recovery(payment: &[u8], recovery: &Certificate) -> Result<Vec<u8>> {
-        if payment.get(HEADER_SIZE - 1) != Some(&2)
-            || recovery.phase() != Phase::Recover
-            || recovery.tx_id() != hash("TX-ID", &[payment])?
-        {
-            return Err(Error::InvalidCertificate);
-        }
-        Self::encode(payment, recovery, recovery)
-    }
-    pub fn is_recovery(&self) -> bool {
-        self.reserve.phase() == Phase::Recover
     }
 }
 

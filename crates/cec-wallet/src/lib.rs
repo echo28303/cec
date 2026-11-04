@@ -1,6 +1,5 @@
 //! Local-only native CEC wallet. Finality and eligible witnesses originate in
 //! the independently verified full checkpoint history, never a server status.
-pub mod address;
 pub mod bench_events;
 pub mod cli;
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -18,6 +17,8 @@ mod dpos_owner_tests;
 pub mod dpos_p6_journey;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_p7_journey;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod fee_estimator;
 mod indexed_store;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_checks;
@@ -25,8 +26,6 @@ mod nam_payments_checks;
 mod nam_payments_native;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
-#[cfg(feature = "pndr-send-candidate")]
-pub mod fee_estimator;
 #[cfg(feature = "pndr-recovery-candidate")]
 pub mod pndr_archive_verifier;
 #[cfg(feature = "pndr-send-candidate")]
@@ -69,29 +68,15 @@ pub mod pndr_send_protection;
 mod private_authority_store;
 mod private_network;
 mod runtime_actor;
-mod runtime_backend;
 pub mod runtime_client;
-#[cfg(test)]
-mod runtime_contract;
-pub mod runtime_daemon;
 mod runtime_history;
 pub mod runtime_ipc;
-#[cfg(test)]
-mod runtime_privacy_tests;
-pub mod swap_actor_client;
-mod swap_cli;
-pub mod swap_consumer;
-mod swap_fault;
-pub mod swap_native;
-mod timings;
+mod secret_store;
 mod wallet_store;
 mod wallet_v2;
-pub use timings::{CommandStage, CommandTimings, WalletStage, WalletTimings};
-mod secret_store;
 
 pub mod current_wallet;
-pub mod wallet_setup;
-pub use current_wallet::{CurrentWallet, EscrowPreparation, EscrowSubmission};
+pub use current_wallet::CurrentWallet;
 
 /// Distinct private signing purposes; neither grants note spending authority.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -102,25 +87,11 @@ pub enum NamAuthorityPurpose {
 }
 
 use cec_core::Id;
-pub use cec_core::recovery::OperationStatus;
-use orchard::{
-    Address,
-    keys::{FullViewingKey, SpendingKey},
-};
-use rand_core::{OsRng, RngCore};
-use serde::{Deserialize, Serialize};
 
 /// Read the current Rayon pool width for setup/runtime resource verification.
 /// This returns configured capacity, not utilization or an OS thread ceiling.
 pub fn current_proof_pool_threads() -> usize {
     rayon::current_num_threads()
-}
-
-#[inline]
-fn retained_viewing_key(spending: &SpendingKey) -> FullViewingKey {
-    #[cfg(all(test, feature = "pndr-recovery-candidate"))]
-    pndr_key_metrics::record(pndr_key_metrics::Event::RetainedFvk);
-    FullViewingKey::from(spending)
 }
 
 // The sole executor boundary deliberately excludes verifier gates, cache
@@ -196,23 +167,6 @@ impl From<cec_swap_core::private_io::Error> for WalletError {
             Error::Encryption => Self::Encryption,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NoteState {
-    FinalNotYetSpendable,
-    Spendable,
-    Pending,
-    GuardedSeedRecovery,
-    Spent,
-}
-
-/// Private values are exposed only on an explicit wallet call. No Debug/logging.
-pub struct Balances {
-    pub spendable: u128,
-    pub final_not_yet_spendable: u128,
-    pub pending: u128,
-    pub guarded: u128,
 }
 
 /// Exact current monetary intent. Assets and CEC fees have separate units.
@@ -299,83 +253,6 @@ pub fn nam_owner_from_seed(seed: &[u8; 32]) -> Result<[u8; 32]> {
     cec_nam::note::owner(secret.field())
         .map(|owner| cec_nam::note::FieldBytes::from_field(owner).bytes())
         .map_err(|_| WalletError::Crypto)
-}
-
-pub struct PaymentRequest {
-    network: Id,
-    receiver: Address,
-    amount: u64,
-}
-impl PaymentRequest {
-    pub fn from_address(address: &str, network: &Id, amount: u64) -> Result<Self> {
-        if amount == 0 {
-            return Err(WalletError::Request);
-        }
-        Ok(Self {
-            network: *network,
-            receiver: address::decode_address(address, network)?,
-            amount,
-        })
-    }
-    pub fn amount(&self) -> u64 {
-        self.amount
-    }
-    pub fn receiver(&self) -> &Address {
-        &self.receiver
-    }
-}
-
-/// Can only be returned after exact bytes and all real input locks are durable.
-pub struct Submission {
-    tx: Id,
-    bytes: Vec<u8>,
-}
-impl Submission {
-    pub fn tx_id(&self) -> &Id {
-        &self.tx
-    }
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-fn require_active_profile(profile: &Id) -> Result<()> {
-    if *profile != cec_crypto::reference_profile_id() {
-        return Err(WalletError::Network);
-    }
-    Ok(())
-}
-
-fn recovery_output_values(total: u128, fee: u64) -> Result<Vec<u64>> {
-    let maximum = u128::from(u64::MAX);
-    if total > 2 * maximum {
-        return Err(WalletError::Arithmetic);
-    }
-    let remainder = total
-        .checked_sub(u128::from(fee))
-        .filter(|value| *value > 0)
-        .ok_or(WalletError::Insufficient)?;
-    let first = u64::try_from(remainder.min(maximum)).map_err(|_| WalletError::Arithmetic)?;
-    let mut values = vec![first];
-    if remainder > maximum {
-        values.push(u64::try_from(remainder - maximum).map_err(|_| WalletError::Arithmetic)?);
-    }
-    Ok(values)
-}
-
-fn random_diversifier() -> Result<[u8; 11]> {
-    let mut index = [0; 11];
-    OsRng
-        .try_fill_bytes(&mut index)
-        .map_err(|_| WalletError::Entropy)?;
-    Ok(index)
-}
-
-fn increment_diversifier(index: &mut [u8; 11]) -> Result<()> {
-    let mut native = zip32::DiversifierIndex::from(*index);
-    native.increment().map_err(|_| WalletError::Arithmetic)?;
-    *index = *native.as_bytes();
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! S12e provider-local prepaid journal. Every receipt has LOCAL authority only.
 //! Bearer credentials are retained only in private configuration/registry/retry rows.
-use super::admission::{Association, FundedProvisioned, PermissionFields, Policy, Protected};
+use super::admission::{Association, FundedProvisioned, PermissionFields, Policy};
 use super::catalog::{Cursor, DiscoverFields};
 use super::*;
 

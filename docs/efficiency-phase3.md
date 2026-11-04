@@ -1,5 +1,11 @@
 # CEC Efficiency Phase 3
 
+Historical implementation/evidence note. [NAM-S11](../../cec-support/reports/CEC-NAM/S11/SUMMARY.md)
+removes superseded monetary, recovery, swap and archive paths described here.
+Retained results keep their original source/scope; use [current formats](current-data-formats.md)
+and the [NAM contract](nam-contract.md) for supported execution.
+
+
 Package: CEC-Efficiency-Phase3-v1.0.0. Frozen predecessor:
 `f1009f2d699306abdb596926d4bc9737f9bb038c`, tree
 `7416f00bb867139421e46bbf172b46f11efd303c`. Isolated branch

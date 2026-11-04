@@ -27,7 +27,7 @@ with mock.patch.dict(os.environ, {"CEC_LAB_REPOSITORY": str(ROOT)}):
 
 
 def census(state="complete", *, pending=2, final=1, examined=7, reason=None):
-    unavailable = state in ("unavailable", "not_applicable")
+    unavailable = state == "unavailable"
     return {
         "schema": "cec-local-payment-backlog-v1",
         "scope": "local_retained_cec_payments",
@@ -36,7 +36,7 @@ def census(state="complete", *, pending=2, final=1, examined=7, reason=None):
         "final_total": final if state == "complete" else None,
         "pending_observed": None if unavailable else pending,
         "final_observed": None if unavailable else final,
-        "examined": None if state == "unavailable" else (0 if state == "not_applicable" else examined),
+        "examined": None if state == "unavailable" else examined,
         "limit": 64,
         "unavailable_reason": reason,
     }
@@ -162,28 +162,19 @@ class StatusBacklog(unittest.TestCase):
         self.assertEqual(self.request.call_count, 4)
         self.assertNotIn("PUBLIC FIXTURE DETAIL", json.dumps(status))
 
-    def test_bft_not_applicable_does_not_invent_native_pending_total(self):
-        self.run.manifest["mode"] = "bft-control"
-        expected = census("not_applicable", reason="BFT_CONTROL_NO_CEC_FAST_PATH")
-        for value in self.health.values():
-            value["payment_backlog"] = copy.deepcopy(expected)
-        status = self.run.status()
-        self.assert_no_network_total(status)
-        for index, row in enumerate(status["nodes"]):
-            self.assertEqual(row["health"]["payment_backlog"], expected)
-            self.assertEqual(row["health"]["backlog"], index)
+
 
     def test_actual_status_dispatch_serializes_each_availability_state(self):
-        for state in ["complete", "truncated", "unavailable", "not_applicable", "stopped", "unreachable"]:
+        for state in ["complete", "truncated", "unavailable", "stopped", "unreachable"]:
             with self.subTest(state=state):
-                self.run.manifest["mode"] = "bft-control" if state == "not_applicable" else "cec"
+                self.run.manifest["mode"] = "cec"
                 for record in self.records:
                     record["fixture_active"] = state != "stopped"
                 for value in self.health.values():
                     value["payment_backlog"] = census(
                         state if state not in ("stopped", "unreachable") else "complete",
                         examined=64 if state == "truncated" else 7,
-                        reason={"unavailable": "STORAGE_FAILURE", "not_applicable": "BFT_CONTROL_NO_CEC_FAST_PATH"}.get(state))
+                        reason={"unavailable": "STORAGE_FAILURE"}.get(state))
                 address = self.run.manifest["validators"][0]["api_address"]
                 if state == "unreachable":
                     self.health[address] = OSError("PUBLIC FIXTURE UNREACHABLE")
@@ -204,10 +195,9 @@ class StatusBacklog(unittest.TestCase):
                 self.assertEqual(len(stdout.getvalue().splitlines()), 1)
                 self.assertEqual(json.loads(stdout.getvalue()), expected)
                 self.assert_no_network_total(json.loads(stdout.getvalue()))
-                construct.assert_called_once_with(self.run.path)
+                construct.assert_called_once_with(self.run.path, s28_node_selection=None, s28_node_selection_sha256=None)
                 lock.assert_called_once_with(False)
                 self.assertEqual(self.request.call_count, 0 if state == "stopped" else 4)
-
 
 if __name__ == "__main__":
     unittest.main()

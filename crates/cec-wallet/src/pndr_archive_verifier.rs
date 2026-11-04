@@ -32,18 +32,37 @@ const OWNER_DESCRIPTOR_CAP: usize = 24576;
 
 /// Fixture DATA only: exact ordinary helper input, never an output permit.
 #[cfg(test)]
-pub(crate) fn fixture_request(original: &[u8; 160], native: &NativeBinding, head: &[u8], source_private: &[u8], identity: &[u8], archive: &[u8]) -> std::result::Result<Zeroizing<Vec<u8>>, WalletError> {
-    if archive.len() as u64 > ARCHIVE_CAP || archive.len() as u64 != native.archive_length || <[u8; 32]>::from(Sha256::digest(archive)) != native.archive_digest {
+pub(crate) fn fixture_request(
+    original: &[u8; 160],
+    native: &NativeBinding,
+    head: &[u8],
+    source_private: &[u8],
+    identity: &[u8],
+    archive: &[u8],
+) -> std::result::Result<Zeroizing<Vec<u8>>, WalletError> {
+    if archive.len() as u64 > ARCHIVE_CAP
+        || archive.len() as u64 != native.archive_length
+        || <[u8; 32]>::from(Sha256::digest(archive)) != native.archive_digest
+    {
         return Err(WalletError::Artifact);
     }
     let mut out = Zeroizing::new(INPUT.to_vec());
     out.extend(original);
     out.extend(native.encode());
-    for (value, cap) in [(head, 4096), (head, 4096), (source_private, 24576), (identity, 256)] {
-        if value.is_empty() || value.len() > cap { return Err(WalletError::Limit); }
-        out.extend((value.len() as u32).to_be_bytes()); out.extend(value);
+    for (value, cap) in [
+        (head, 4096),
+        (head, 4096),
+        (source_private, 24576),
+        (identity, 256),
+    ] {
+        if value.is_empty() || value.len() > cap {
+            return Err(WalletError::Limit);
+        }
+        out.extend((value.len() as u32).to_be_bytes());
+        out.extend(value);
     }
-    out.extend((archive.len() as u64).to_be_bytes()); out.extend(archive);
+    out.extend((archive.len() as u64).to_be_bytes());
+    out.extend(archive);
     Ok(out)
 }
 
@@ -245,15 +264,8 @@ fn audit(
     )
     .map_err(|_| Error::Archive)?;
     let mut store = WalletStore::from_joint_engine(engine).map_err(|_| Error::Archive)?;
-    let fee = store
-        .metadata()
-        .map_err(|_| Error::Binding)?
-        .binding
-        .as_ref()
-        .ok_or(Error::Binding)?
-        .fee;
     store
-        .check_recovered_joint_binding(&context, fee)
+        .check_recovered_joint_binding(&context)
         .map_err(|_| Error::Binding)?;
     let selected = store.joint_head().map_err(|_| Error::Archive)?;
     let private = selected.private_selection().map_err(|_| Error::Binding)?;

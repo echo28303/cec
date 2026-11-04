@@ -21,16 +21,6 @@ pub fn exchange_count() -> u64 {
 
 /// Validate a freshly authenticated source AUDIT before a quiescent reservation.
 /// FREEZE separately closes the AUDIT-to-reservation race under Store's mutex.
-pub fn native_quiescent_preflight(
-    audit: &m::Audit13,
-    expected_arrangement: super::protocol::Id,
-) -> Result<()> {
-    native_quiescent_preflight_for_capacity(
-        audit,
-        expected_arrangement,
-        m::pndr_publication::Capacity::Legacy,
-    )
-}
 pub fn native_quiescent_preflight_for_capacity(
     audit: &m::Audit13,
     expected_arrangement: super::protocol::Id,
@@ -50,25 +40,6 @@ pub fn native_quiescent_preflight_for_capacity(
         return Err(Error::Busy);
     }
     Ok(())
-}
-
-/// Directory capability bounds for the closed native payload profile. Positive
-/// advertised completion support remains required, but the actual quiescent
-/// reservation promises no future completions and keeps its payload totals.
-pub fn native_quiescent_requirements(retention_seconds: u64) -> m::pndr_directory::Requirements {
-    let payload = m::native_quiescent_import_maximum();
-    let ordinary = m::finite_import_maximum();
-    m::pndr_directory::Requirements {
-        objects: payload.objects,
-        bytes: payload.bytes,
-        object_bytes: 65536,
-        catalog_records: payload.records,
-        control_records: payload.records,
-        migration_records: payload.records,
-        completion_objects: ordinary.completion_objects,
-        completion_bytes: ordinary.completion_bytes,
-        retention_seconds,
-    }
 }
 
 /// Current capacity is selected by the authenticated original enrollment.
@@ -530,7 +501,6 @@ pub fn complete(
 /// The maintained bounded authenticated Unix carrier, shared by typed provider
 /// clients. Routing authority belongs to their independently retained kits.
 pub fn exchange_frame(endpoint: &Path, request: &[u8]) -> Result<Vec<u8>> {
-    super::laboratory::s23_admit_gateway(endpoint)?;
     if !endpoint.is_absolute() || endpoint.as_os_str().len() > 100 {
         return Err(Error::Denied);
     }
@@ -561,15 +531,9 @@ pub fn exchange_frame(endpoint: &Path, request: &[u8]) -> Result<Vec<u8>> {
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|_| Error::StorageUnavailable)?;
-    super::laboratory::s23_admit_gateway(endpoint)?;
     super::laboratory::write_exchange_request(&mut stream, request)?;
     EXCHANGES.fetch_add(1, Ordering::SeqCst);
-    // Original S23 aliases cover the separate connector's finite Tor
-    // handshake and remote I/O. No error changes identity or retries bytes;
-    // historical direct/local clients retain their 15s whole-response budget.
-    let response_budget =
-        super::laboratory::s23_gateway_response_budget(endpoint).unwrap_or(Duration::from_secs(15));
-    let deadline = super::laboratory::s23_scoped_deadline(Instant::now() + response_budget);
+    let deadline = super::laboratory::s23_scoped_deadline(Instant::now() + Duration::from_secs(15));
     fn read(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
         while !bytes.is_empty() {
             let left = deadline

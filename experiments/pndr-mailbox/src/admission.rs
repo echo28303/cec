@@ -661,16 +661,8 @@ impl Protected {
     }
 }
 
-/// The S21 funding profile changes no payload, staging or migration envelope.
-pub const S21_MIGRATION_UNITS: u64 =
-    1 + (super::migration::FINITE_METADATA_BYTES as u64).div_ceil(1024) + 256 + 4096;
-pub const S21_MIGRATION_RESERVE: u64 = 2 * S21_MIGRATION_UNITS * 999;
-pub const S21_PREPAID: u64 = 32_000_000 + S21_MIGRATION_RESERVE;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FundedProfile {
-    Legacy,
-    S18LabV1,
-    S21MigrationV1,
     S28LocalV1,
     DposI5LocalV1,
 }
@@ -697,79 +689,31 @@ pub struct Policy {
     pub completion_bytes: u64,
 }
 impl Policy {
-    pub fn laboratory(account: Id, id: Id) -> Self {
-        Self {
-            profile: FundedProfile::Legacy,
-            capacity: Capacity::Legacy,
-            account,
-            id,
-            generation: 1,
-            prepaid: 2000,
-            new_admission_until: 200,
-            max_funded_until: 1000,
-            drain: 20,
-            stage_lifetime: 40,
-            stage_objects: 8,
-            stage_bytes: 8192,
-            lifetime_reservations: 16,
-            protected_sets: 4,
-            protected_members: 16,
-            protected_bytes: 16384,
-            completion_records: 8,
-            completion_objects: 8,
-            completion_bytes: 8192,
-        }
-    }
-    /// Explicit finite operator-sponsored S18 profile. Enrollment must separately
-    /// bind this capacity to the signed service configuration.
-    pub fn s18_laboratory(account: Id, id: Id) -> Self {
-        Self {
-            profile: FundedProfile::S18LabV1,
-            capacity: Capacity::S18LabV1,
-            prepaid: 32_000_000,
-            stage_bytes: 524288,
-            lifetime_reservations: 160,
-            protected_sets: 32,
-            protected_members: 160,
-            protected_bytes: 10 * 1048576,
-            completion_records: 64,
-            completion_objects: 8,
-            completion_bytes: 524288,
-            ..Self::laboratory(account, id)
-        }
-    }
-    /// Explicit fresh S21 service funding, including two unchanged finite
-    /// migration metadata reservations and the declared return-time admission.
-    pub fn s21_laboratory(account: Id, id: Id) -> Self {
-        Self {
-            profile: FundedProfile::S21MigrationV1,
-            prepaid: S21_PREPAID,
-            new_admission_until: 980,
-            ..Self::s18_laboratory(account, id)
-        }
-    }
     /// Fresh finite current-local allowance. The absolute epoch is part of
     /// the authenticated policy; old policy identities are never reinterpreted.
     pub fn s28_local(account: Id, id: Id, origin: u64) -> Result<Self> {
         let n = crate::pndr_s28_grant::policy_numbers(origin).map_err(|_| Error::Invalid)?;
-        let mut policy = Self::s18_laboratory(account, id);
-        policy.profile = FundedProfile::S28LocalV1;
-        policy.capacity = Capacity::S28LocalV1;
-        policy.generation = n[0];
-        policy.prepaid = n[1];
-        policy.new_admission_until = n[2];
-        policy.max_funded_until = n[3];
-        policy.drain = n[4];
-        policy.stage_lifetime = n[5];
-        policy.stage_objects = n[6];
-        policy.stage_bytes = n[7];
-        policy.lifetime_reservations = n[8];
-        policy.protected_sets = n[9];
-        policy.protected_members = n[10];
-        policy.protected_bytes = n[11];
-        policy.completion_records = n[12];
-        policy.completion_objects = n[13];
-        policy.completion_bytes = n[14];
+        let policy = Self {
+            profile: FundedProfile::S28LocalV1,
+            capacity: Capacity::S28LocalV1,
+            account,
+            id,
+            generation: n[0],
+            prepaid: n[1],
+            new_admission_until: n[2],
+            max_funded_until: n[3],
+            drain: n[4],
+            stage_lifetime: n[5],
+            stage_objects: n[6],
+            stage_bytes: n[7],
+            lifetime_reservations: n[8],
+            protected_sets: n[9],
+            protected_members: n[10],
+            protected_bytes: n[11],
+            completion_records: n[12],
+            completion_objects: n[13],
+            completion_bytes: n[14],
+        };
         Ok(policy)
     }
     pub fn dpos_i5_local(account: Id, id: Id, origin: u64) -> Result<Self> {
@@ -778,41 +722,16 @@ impl Policy {
         policy.capacity = Capacity::DposI5LocalV1;
         Ok(policy)
     }
-    pub fn is_s28_local(&self) -> bool {
-        // Common finite tariff family, not authority to substitute identities.
-        matches!(self.profile, FundedProfile::S28LocalV1 | FundedProfile::DposI5LocalV1)
-    }
     pub fn origin(&self) -> Result<u64> {
-        if !self.is_s28_local() {
-            return Err(Error::Invalid);
-        }
         self.max_funded_until
             .checked_sub(super::publication::wire::S28Local::FUNDED_SECONDS)
             .filter(|n| *n > 0)
             .ok_or(Error::Invalid)
     }
     pub fn monetary_admission_until(&self) -> Result<u64> {
-        if self.is_s28_local() {
-            self.max_funded_until
-                .checked_sub(super::publication::wire::S28Local::MONETARY_ADMISSION_MARGIN)
-                .ok_or(Error::Invalid)
-        } else {
-            Ok(self.new_admission_until)
-        }
-    }
-    pub fn is_s21_laboratory(&self) -> bool {
-        self.profile == FundedProfile::S21MigrationV1
-    }
-    pub fn s21_laboratory_identity() -> Id {
-        let mut bytes = b"CEC-PNDR-S21-FUNDED-MIGRATION-v1\0".to_vec();
-        bytes.extend(Capacity::S18LabV1.identity());
-        bytes.extend((super::migration::FINITE_METADATA_BYTES as u64).to_be_bytes());
-        bytes.extend(S21_MIGRATION_UNITS.to_be_bytes());
-        bytes.extend(2u64.to_be_bytes());
-        for value in Self::s21_laboratory([0; 32], [0; 32]).numbers() {
-            bytes.extend(value.to_be_bytes());
-        }
-        super::publication::wire::digest(&bytes)
+        self.max_funded_until
+            .checked_sub(super::publication::wire::S28Local::MONETARY_ADMISSION_MARGIN)
+            .ok_or(Error::Invalid)
     }
     fn numbers(&self) -> [u64; 16] {
         [
@@ -836,40 +755,22 @@ impl Policy {
     }
     fn validate(&self, limits: Limits) -> Result<()> {
         let n = self.numbers();
-        let s18 = self.capacity == Capacity::S18LabV1;
-        let reservations_cap = if self.capacity.is_extended_local() {
-            super::publication::wire::S28Local::MAX_MEMBERS as u64
-        } else if s18 {
-            160
-        } else {
-            128
-        };
+        let reservations_cap = super::publication::wire::S28Local::MAX_MEMBERS as u64;
         if n.iter().any(|x| *x == 0)
             || self.lifetime_reservations > reservations_cap
             || match self.profile {
-                FundedProfile::Legacy => self.capacity != Capacity::Legacy,
-                FundedProfile::S18LabV1 => {
-                    !s18 || n != Self::s18_laboratory(self.account, self.id).numbers()
-                }
-                FundedProfile::S21MigrationV1 => {
-                    !s18 || n != Self::s21_laboratory(self.account, self.id).numbers()
-                }
                 FundedProfile::S28LocalV1 => {
                     self.capacity != Capacity::S28LocalV1
                         || n != Self::s28_local(self.account, self.id, self.origin()?)?.numbers()
                 }
                 FundedProfile::DposI5LocalV1 => {
                     self.capacity != Capacity::DposI5LocalV1
-                        || n != Self::dpos_i5_local(self.account, self.id, self.origin()?)?.numbers()
+                        || n != Self::dpos_i5_local(self.account, self.id, self.origin()?)?
+                            .numbers()
                 }
             }
             || self.protected_sets > self.capacity.max_sets() as u64
-            || self.protected_members
-                > if self.capacity.is_extended_local() {
-                    self.capacity.max_members() as u64
-                } else {
-                    256
-                }
+            || self.protected_members > self.capacity.max_members() as u64
             || self.protected_members > self.protected_sets * 8
             || self.completion_records != self.protected_sets * 2
             || self.stage_objects > self.lifetime_reservations
@@ -894,15 +795,6 @@ impl Policy {
     }
     fn encode(&self, v: &mut Vec<u8>) {
         match self.profile {
-            FundedProfile::Legacy => v.extend_from_slice(b"PNDRS10F\x01"),
-            FundedProfile::S18LabV1 => {
-                v.extend_from_slice(b"PNDRS10F\x02");
-                v.extend_from_slice(&Capacity::S18LabV1.identity());
-            }
-            FundedProfile::S21MigrationV1 => {
-                v.extend_from_slice(b"PNDRS10F\x03");
-                v.extend_from_slice(&Self::s21_laboratory_identity());
-            }
             FundedProfile::S28LocalV1 => {
                 v.extend_from_slice(b"PNDRS10F\x04");
                 v.extend_from_slice(&Capacity::S28LocalV1.identity());
@@ -920,19 +812,6 @@ impl Policy {
     }
     fn read(c: &mut Cursor<'_>) -> Result<Self> {
         let (capacity, profile) = match c.take(9)? {
-            b"PNDRS10F\x01" => (Capacity::Legacy, FundedProfile::Legacy),
-            b"PNDRS10F\x02" => {
-                if c.id()? != Capacity::S18LabV1.identity() {
-                    return Err(Error::Invalid);
-                }
-                (Capacity::S18LabV1, FundedProfile::S18LabV1)
-            }
-            b"PNDRS10F\x03" => {
-                if c.id()? != Self::s21_laboratory_identity() {
-                    return Err(Error::Invalid);
-                }
-                (Capacity::S18LabV1, FundedProfile::S21MigrationV1)
-            }
             b"PNDRS10F\x04" => {
                 if c.id()? != Capacity::S28LocalV1.identity() {
                     return Err(Error::Invalid);
@@ -1400,38 +1279,6 @@ fn encode_counts(n: [u64; 16]) -> Vec<u8> {
 }
 
 impl Store {
-    pub fn provision_funded(
-        root: &Path,
-        network: Id,
-        namespace: Id,
-        limits: Limits,
-        grants: Vec<Grant>,
-        policy: Policy,
-        permissions: Vec<PermissionFields>,
-        metrics: Arc<Metrics>,
-    ) -> Result<FundedProvisioned> {
-        policy.validate(limits)?;
-        if grants.iter().any(|grant| grant.capacity != policy.capacity) {
-            return Err(Error::Invalid);
-        }
-        Self::provision_inner(
-            root,
-            network,
-            namespace,
-            limits,
-            grants,
-            Some((policy, permissions)),
-            metrics,
-        )
-        .map(|(legacy, funded)| {
-            let f = funded.unwrap();
-            FundedProvisioned {
-                legacy,
-                permissions: f.permissions,
-                policy: f.policy,
-            }
-        })
-    }
     pub fn funded(&self) -> bool {
         self.config.funded.is_some()
     }
@@ -3142,7 +2989,7 @@ mod capacity_tests {
         let signer = ServiceSigner::from_seed(&[71; 32], [72; 32], metrics.clone()).unwrap();
         let grant = signer
             .capability(Grant {
-                capacity: Capacity::Legacy,
+                capacity: Capacity::S28LocalV1,
                 namespace: [73; 32],
                 id: [74; 32],
                 right: 1,
@@ -3152,7 +2999,11 @@ mod capacity_tests {
                 generation: 1,
             })
             .unwrap();
-        let policy = Policy::laboratory([75; 32], [76; 32]);
+        let policy = Policy::s28_local([75; 32], [76; 32], 100).unwrap();
+        let limits = Limits {
+            objects: crate::publication::wire::S28Local::NAMESPACE_OBJECTS,
+            bytes: crate::publication::wire::S28Local::NAMESPACE_BYTES,
+        };
         let permissions = (1..=3)
             .map(|right| {
                 signer
@@ -3179,151 +3030,22 @@ mod capacity_tests {
         }
         .encode();
         let original =
-            FundedConfig::parse(&raw, &signer, &[grant.clone()], Limits::default(), &metrics)
+            FundedConfig::parse(&raw, &signer, &[grant.clone()], limits, &metrics).unwrap();
+        let readonly =
+            FundedConfig::parse_with_pin(&raw, &signer.pin, &[grant.clone()], limits, &metrics)
                 .unwrap();
-        let readonly = FundedConfig::parse_with_pin(
-            &raw,
-            &signer.pin,
-            &[grant.clone()],
-            Limits::default(),
-            &metrics,
-        )
-        .unwrap();
         assert_eq!(readonly.encode(), original.encode());
         let other = ServiceSigner::from_seed(&[91; 32], [72; 32], metrics.clone()).unwrap();
         assert!(
-            FundedConfig::parse_with_pin(
-                &raw,
-                &other.pin,
-                &[grant.clone()],
-                Limits::default(),
-                &metrics
-            )
-            .is_err()
+            FundedConfig::parse_with_pin(&raw, &other.pin, &[grant.clone()], limits, &metrics)
+                .is_err()
         );
         let mut changed = raw;
         *changed.last_mut().unwrap() ^= 1;
         assert!(
-            FundedConfig::parse_with_pin(
-                &changed,
-                &signer.pin,
-                &[grant],
-                Limits::default(),
-                &metrics
-            )
-            .is_err()
+            FundedConfig::parse_with_pin(&changed, &signer.pin, &[grant], limits, &metrics)
+                .is_err()
         );
-    }
-
-    #[test]
-    fn s21_funded_profile_authenticates_exact_reserve_and_horizon() {
-        let limits = Limits {
-            objects: 256,
-            bytes: 17 * 1048576,
-        };
-        let policy = Policy::s21_laboratory([1; 32], [2; 32]);
-        policy.validate(limits).unwrap();
-        assert_eq!(
-            policy.prepaid,
-            32_000_000 + 2 * cost(S21_MIGRATION_UNITS, 1, 1000).unwrap()
-        );
-        assert_eq!(policy.new_admission_until, 980);
-        assert_eq!(
-            policy.new_admission_until + policy.drain,
-            policy.max_funded_until
-        );
-        assert_eq!(policy.max_funded_until, 1000);
-        let mut bytes = Vec::new();
-        policy.encode(&mut bytes);
-        assert_eq!(&bytes[..9], b"PNDRS10F\x03");
-        assert_eq!(&bytes[9..41], Policy::s21_laboratory_identity());
-        let mut cursor = Cursor::new(&bytes);
-        let parsed = Policy::read(&mut cursor).unwrap();
-        cursor.end().unwrap();
-        parsed.validate(limits).unwrap();
-        assert!(parsed.is_s21_laboratory());
-        assert_eq!(parsed.numbers(), policy.numbers());
-        let mut changed = policy.clone();
-        changed.prepaid += 1;
-        assert!(changed.validate(limits).is_err());
-        changed = policy.clone();
-        changed.new_admission_until = 981;
-        assert!(changed.validate(limits).is_err());
-        changed = policy.clone();
-        changed.profile = FundedProfile::S18LabV1;
-        assert!(changed.validate(limits).is_err());
-        changed = policy.clone();
-        changed.capacity = Capacity::Legacy;
-        assert!(changed.validate(limits).is_err());
-        let mut downgraded = bytes.clone();
-        downgraded[8] = 2;
-        downgraded[9..41].copy_from_slice(&Capacity::S18LabV1.identity());
-        let mut cursor = Cursor::new(&downgraded);
-        assert!(Policy::read(&mut cursor).unwrap().validate(limits).is_err());
-        let mut unknown = bytes.clone();
-        unknown[9] ^= 1;
-        assert!(Policy::read(&mut Cursor::new(&unknown)).is_err());
-        unknown = bytes;
-        unknown[8] = 4;
-        assert!(Policy::read(&mut Cursor::new(&unknown)).is_err());
-        assert!(policy.validate(Limits::default()).is_err());
-    }
-
-    #[test]
-    fn legacy_policy_bytes_and_reservation_ceiling_are_unchanged() {
-        let mut policy = Policy::laboratory([1; 32], [2; 32]);
-        let mut raw = Vec::new();
-        policy.encode(&mut raw);
-        assert_eq!(raw.len(), 9 + 64 + 16 * 8);
-        assert_eq!(&raw[..9], b"PNDRS10F\x01");
-        let mut cursor = Cursor::new(&raw);
-        let parsed = Policy::read(&mut cursor).unwrap();
-        cursor.end().unwrap();
-        assert_eq!(parsed.capacity, Capacity::Legacy);
-        assert_eq!(parsed.numbers(), policy.numbers());
-        policy.lifetime_reservations = 129;
-        assert!(policy.validate(Limits::default()).is_err());
-    }
-
-    #[test]
-    fn s18_policy_requires_version_profile_and_exact_finite_quotas() {
-        let limits = Limits {
-            objects: 256,
-            bytes: 17 * 1048576,
-        };
-        let policy = Policy::s18_laboratory([1; 32], [2; 32]);
-        policy.validate(limits).unwrap();
-        assert!(policy.validate(Limits::default()).is_err());
-        let mut raw = Vec::new();
-        policy.encode(&mut raw);
-        assert_eq!(&raw[..9], b"PNDRS10F\x02");
-        assert_eq!(&raw[9..41], Capacity::S18LabV1.identity());
-        let mut cursor = Cursor::new(&raw);
-        let parsed = Policy::read(&mut cursor).unwrap();
-        cursor.end().unwrap();
-        parsed.validate(limits).unwrap();
-        assert_eq!(parsed.capacity, Capacity::S18LabV1);
-        assert_eq!(parsed.numbers(), policy.numbers());
-        let mut changed = policy.clone();
-        changed.lifetime_reservations += 1;
-        assert!(changed.validate(limits).is_err());
-        changed = policy.clone();
-        changed.stage_objects += 1;
-        assert!(changed.validate(limits).is_err());
-        changed = policy.clone();
-        changed.max_funded_until += 1;
-        assert!(changed.validate(limits).is_err());
-        raw[9] ^= 1;
-        assert!(Policy::read(&mut Cursor::new(&raw)).is_err());
-        raw[9] ^= 1;
-        raw[8] = 1;
-        let downgraded = (|| -> Result<()> {
-            let mut c = Cursor::new(&raw);
-            let p = Policy::read(&mut c)?;
-            c.end()?;
-            p.validate(limits)
-        })();
-        assert!(downgraded.is_err());
     }
 }
 
@@ -3571,10 +3293,11 @@ mod s28_local_policy_tests {
         let mut shifted = p.clone();
         shifted.max_funded_until += 1;
         assert!(shifted.validate(limits).is_err());
-        assert_eq!(
-            Policy::s21_laboratory([1; 32], [2; 32]).max_funded_until,
-            1000
-        );
+        for version in [1, 2, 3] {
+            let mut predecessor = raw.clone();
+            predecessor[8] = version;
+            assert!(Policy::read(&mut Cursor::new(&predecessor)).is_err());
+        }
         assert!(Policy::s28_local([1; 32], [2; 32], u64::MAX).is_err());
     }
 }
@@ -3612,7 +3335,7 @@ mod late_completion_tests {
         _temp: Temp,
     }
     impl Fixture {
-        fn new(completion_limit: u64) -> Result<Self> {
+        fn new() -> Result<Self> {
             let mut random = [0; 8];
             getrandom::fill(&mut random).map_err(|_| Error::StorageUnavailable)?;
             let parent = std::env::temp_dir().join(format!(
@@ -3631,7 +3354,7 @@ mod late_completion_tests {
             let grants = [1, 2]
                 .into_iter()
                 .map(|right| Grant {
-                    capacity: Capacity::Legacy,
+                    capacity: Capacity::S28LocalV1,
                     namespace,
                     id: [20 + right; 32],
                     right,
@@ -3641,10 +3364,7 @@ mod late_completion_tests {
                     generation: 1,
                 })
                 .collect();
-            let mut policy = Policy::laboratory([12; 32], [13; 32]);
-            policy.completion_records = completion_limit;
-            policy.protected_sets = completion_limit / 2;
-            policy.protected_members = policy.protected_members.min(policy.protected_sets * 8);
+            let policy = Policy::s28_local([12; 32], [13; 32], 100)?;
             let permissions = [1, 2, 3]
                 .into_iter()
                 .map(|right| PermissionFields {
@@ -3663,19 +3383,30 @@ mod late_completion_tests {
                 })
                 .collect();
             let reserved = super::super::catalog::reserved_metadata(&policy)?;
-            let (provisioned, _) = Store::provision_catalog(
+            let (provisioned, _, _) = Store::provision_journal_service(
                 &root,
                 [10; 32],
                 namespace,
                 Limits {
-                    objects: 32,
-                    bytes: 32768,
+                    objects: crate::publication::wire::S28Local::NAMESPACE_OBJECTS,
+                    bytes: crate::publication::wire::S28Local::NAMESPACE_BYTES,
                 },
                 grants,
                 policy,
                 permissions,
                 super::super::catalog::DiscoverFields::new(namespace, [14; 32], [15; 32], 1, 8)?,
                 reserved,
+                super::super::journal::LaneFields {
+                    lane: [16; 32],
+                    config: Capacity::S28LocalV1
+                        .config_binding(namespace, [12; 32], [13; 32], [16; 32]),
+                    writer_generation: 1,
+                    writer_session: [17; 32],
+                    writer_grant: [18; 32],
+                    read_grant: [19; 32],
+                    recovery_grant: [20; 32],
+                },
+                None,
                 metrics.clone(),
             )?;
             let clock = Arc::new(TestClock {
@@ -3734,7 +3465,7 @@ mod late_completion_tests {
     }
     #[test]
     fn late_completion_signed_accounting_replay_and_protection() -> Result<()> {
-        let f = Fixture::new(8)?;
+        let f = Fixture::new()?;
         let t = f.reserve(50)?;
         let before = f.store.admission_oracle()?;
         f.late();
@@ -3771,7 +3502,7 @@ mod late_completion_tests {
         assert_eq!(f.store.admission_oracle()?, after);
         assert_eq!(f.ordinary_put(&t)?, completed.receipt.bytes());
         f.clock.now.store(151, Ordering::SeqCst);
-        let body = protect_body(200, &[Association::from_receipt(&completed.receipt)])?;
+        let body = protect_body(5000, &[Association::from_receipt(&completed.receipt)])?;
         f.store.handle10(
             &Header10 {
                 op: 3,
@@ -3786,14 +3517,14 @@ mod late_completion_tests {
     }
     #[test]
     fn late_completion_refuses_identity_authority_bounds_and_released_hold() -> Result<()> {
-        let f = Fixture::new(8)?;
+        let f = Fixture::new()?;
         let t = f.reserve(50)?;
         f.late();
         assert!(matches!(f.complete(&t, 150), Err(Error::Denied)));
-        assert!(matches!(f.complete(&t, 751), Err(Error::Denied)));
-        assert!(matches!(f.complete(&t, 1001), Err(Error::Denied)));
-        f.clock.now.store(995, Ordering::SeqCst);
-        assert!(matches!(f.complete(&t, 1001), Err(Error::Denied)));
+        assert!(matches!(f.complete(&t, 3751), Err(Error::Denied)));
+        assert!(matches!(f.complete(&t, 604901), Err(Error::Denied)));
+        f.clock.now.store(604895, Ordering::SeqCst);
+        assert!(matches!(f.complete(&t, 604901), Err(Error::Denied)));
         f.late();
         assert!(
             f.store
@@ -3822,7 +3553,7 @@ mod late_completion_tests {
         )?;
         assert!(matches!(f.complete(&t, 200), Err(Error::Denied)));
         assert_eq!(f.store.admission_oracle()?[10], 0);
-        let f = Fixture::new(8)?;
+        let f = Fixture::new()?;
         let t = f.reserve(50)?;
         f.late();
         f.store.disable_grant(f.permission.fields().grant)?;
@@ -3830,27 +3561,19 @@ mod late_completion_tests {
         Ok(())
     }
     #[test]
-    fn late_completion_refuses_elapsed_clock_and_exhausted_shared_allowance() -> Result<()> {
-        let f = Fixture::new(8)?;
+    fn late_completion_refuses_elapsed_clock() -> Result<()> {
+        let f = Fixture::new()?;
         let t = f.reserve(50)?;
         f.late();
         f.clock.advance.store(50, Ordering::SeqCst);
         assert!(matches!(f.complete(&t, 200), Err(Error::Denied)));
         f.clock.advance.store(0, Ordering::SeqCst);
         assert_eq!(f.store.admission_oracle()?[10], 0);
-        let f = Fixture::new(2)?;
-        let tickets = [f.reserve(50)?, f.reserve(60)?, f.reserve(70)?];
-        f.late();
-        f.complete(&tickets[0], 200)?;
-        f.complete(&tickets[1], 200)?;
-        let before = f.store.admission_oracle()?;
-        assert!(matches!(f.complete(&tickets[2], 200), Err(Error::Busy)));
-        assert_eq!(f.store.admission_oracle()?, before);
         Ok(())
     }
     #[test]
     fn late_completion_lost_ack_reopens_one_atomic_terminal_transition() -> Result<()> {
-        let mut f = Fixture::new(8)?;
+        let mut f = Fixture::new()?;
         let t = f.reserve(50)?;
         f.late();
         f.store.hook = Some(Arc::new(|stage| {
@@ -3889,7 +3612,7 @@ mod late_completion_tests {
     #[test]
     fn late_completion_audit_refuses_missing_corrupt_and_wrong_binding_certificate() -> Result<()> {
         for mode in 0..6 {
-            let f = Fixture::new(8)?;
+            let f = Fixture::new()?;
             let t = f.reserve(50)?;
             f.late();
             let complete = f.complete(&t, 200)?;

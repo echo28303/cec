@@ -311,14 +311,6 @@ fn assert_same(memory: &Ledger, paged: &mut PagedLedger) {
     assert_eq!(summary.root_count, memory.accepted_roots().len() as u64);
     assert_eq!(summary.issued, memory.issued());
     assert_eq!(summary.fees, memory.collected_fees());
-    assert_eq!(
-        (
-            summary.sealed_count,
-            summary.seal_count,
-            summary.control_count
-        ),
-        (0, 0, 0)
-    );
 
     assert_eq!(
         memory.descriptor().nam_genesis().bytes(),
@@ -1354,7 +1346,16 @@ fn genuine_genesis_many_note_fees_atomicity_reopen_and_replay() {
             .is_err()
         );
     }
-    assert!(Ledger::initialize(&crypto, &f.descriptor, &[], &[]).is_err());
+    assert!(
+        Ledger::initialize_nam(
+            &crypto,
+            f.artifacts.clone(),
+            b"cec-network-descriptor-v0",
+            &f.genesis_bytes,
+            &f.trust
+        )
+        .is_err()
+    );
     let mut truncated = f.genesis_bytes.clone();
     truncated.pop();
     assert!(

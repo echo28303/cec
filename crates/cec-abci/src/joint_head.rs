@@ -166,7 +166,6 @@ struct ReplayRecord {
     results_hash: Hash,
     header_previous_app_hash: Hash,
     app_hash: Hash,
-    recovery_global_digest: Hash,
     paged_descriptor: Vec<u8>,
     paged_descriptor_sha: Hash,
     state_roots: Vec<StateRoot>,
@@ -177,7 +176,7 @@ struct ReplayRecord {
 }
 impl ReplayRecord {
     fn validate(&self) -> Result<()> {
-        if self.version != 5
+        if self.version != 6
             || self.current_powers.is_empty()
             || self.current_powers.len() > 1024
             || self.current_powers.len() != self.next_powers.len()
@@ -234,7 +233,6 @@ impl ReplayRecord {
                 || descriptor.genesis() != self.context.genesis
                 || descriptor.height() != self.height
                 || descriptor.state_hash() != self.app_hash
-                || descriptor.recovery_digest() != self.recovery_global_digest
                 || evidence.count() != self.height
                 || evidence.encode() != self.block_evidence_descriptor
             {
@@ -645,7 +643,6 @@ pub(crate) struct ProtectedReplayData {
     pub(crate) result_hash: Hash,
     pub(crate) header_previous_app_hash: Hash,
     pub(crate) app_hash: Hash,
-    pub(crate) recovery_global_digest: Hash,
     pub(crate) paged_descriptor: Vec<u8>,
     pub(crate) paged_descriptor_sha: Hash,
     pub(crate) block_evidence_descriptor: Vec<u8>,
@@ -884,12 +881,12 @@ impl OpenedJointHead {
     }
 
     /// DATA from the independently authenticated enrolled pair.
-    pub fn publication_capacity(&self) -> cec_core::pndr_publication::Capacity {
+    pub fn publication_capacity(&self) -> Result<cec_core::pndr_publication::Capacity> {
         match &self.publication {
             PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
-                authority.capacity()
+                Ok(authority.capacity())
             }
-            _ => cec_core::pndr_publication::Capacity::Legacy,
+            _ => Err(Error::Unsupported),
         }
     }
 
@@ -1091,7 +1088,12 @@ impl OpenedJointHead {
         self.activate_publication(authority)
     }
     fn check_publication_height(&self, height: u64) -> Result<()> {
-        if height > self.publication_capacity().max_native_height() {
+        // Local storage has no provider publication profile. Its authenticated
+        // replay/ledger bounds remain separate from enrolled service limits.
+        if matches!(self.publication, PublicationMode::Local) {
+            return Ok(());
+        }
+        if height > self.publication_capacity()?.max_native_height() {
             return Err(Error::Limit);
         }
         Ok(())
@@ -1462,7 +1464,6 @@ impl OpenedJointHead {
             result_hash: r.results_hash,
             header_previous_app_hash: r.header_previous_app_hash,
             app_hash: r.app_hash,
-            recovery_global_digest: r.recovery_global_digest,
             paged_descriptor: r.paged_descriptor.clone(),
             paged_descriptor_sha: r.paged_descriptor_sha,
             block_evidence_descriptor: r.block_evidence_descriptor.clone(),
@@ -1601,11 +1602,8 @@ impl OpenedJointHead {
         private: &RootedPrivateSelection,
         generation: u64,
     ) -> Result<()> {
-        if matches!(
-            self.publication_capacity(),
-            cec_core::pndr_publication::Capacity::S28LocalV1
-                | cec_core::pndr_publication::Capacity::DposI5LocalV1
-        ) && generation >= cec_core::pndr_publication::S28Local::MAX_PRIVATE_GENERATIONS as u64
+        if self.publication_capacity().is_ok()
+            && generation >= cec_core::pndr_publication::S28Local::MAX_PRIVATE_GENERATIONS as u64
         {
             return Err(Error::Limit);
         }
@@ -1819,7 +1817,7 @@ impl OpenedJointHead {
             count: evidence.count(),
         });
         let record = ReplayRecord {
-            version: 5,
+            version: 6,
             context,
             wallet: self.expected_wallet,
             height: prefix.height(),
@@ -1840,7 +1838,6 @@ impl OpenedJointHead {
             results_hash: prefix.result_hash().map_err(|_| Error::Corrupt)?,
             header_previous_app_hash: completed.previous_app_hash(),
             app_hash: completed.app_hash(),
-            recovery_global_digest: descriptor.recovery_digest(),
             paged_descriptor_sha: hash(&descriptor_bytes),
             closure: hash(&descriptor_bytes),
             paged_descriptor: descriptor_bytes,
@@ -2678,7 +2675,7 @@ fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Sel
     }
     // Record loaded and validated from its exact immutable hash by open().
     let placeholder = ReplayRecord {
-        version: 5,
+        version: 6,
         context: context.clone(),
         wallet,
         height: 0,
@@ -2699,7 +2696,6 @@ fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Sel
         results_hash: [0; 32],
         header_previous_app_hash: [0; 32],
         app_hash: [0; 32],
-        recovery_global_digest: [0; 32],
         paged_descriptor: Vec::new(),
         paged_descriptor_sha: [0; 32],
         state_roots: Vec::new(),
@@ -3115,7 +3111,7 @@ mod tests {
         let objects = vec![format!("fixture-only-public-state-{height}").into_bytes()];
         let closure = closure(opened, &objects);
         let record = ReplayRecord {
-            version: 5,
+            version: 6,
             context: opened.expected_context.clone(),
             wallet: opened.expected_wallet,
             height,
@@ -3136,7 +3132,6 @@ mod tests {
             results_hash: [11; 32],
             header_previous_app_hash: [12; 32],
             app_hash: [13; 32],
-            recovery_global_digest: [14; 32],
             paged_descriptor: br#"{"fixture_only":true}"#.to_vec(),
             paged_descriptor_sha: hash(br#"{"fixture_only":true}"#),
             state_roots: namespaces()
@@ -3337,17 +3332,17 @@ mod tests {
         let fixture = Fixture::new();
         let opened = fixture.open().unwrap();
         let mut record = replay(&opened, 3).record;
+        let mut retired = record.clone();
+        retired.version = 5;
+        assert_eq!(retired.validate(), Err(Error::Codec));
+        assert_eq!(opened.publication_capacity(), Err(Error::Unsupported));
         let mut raw = canonical(&record, MAX_RECORD).unwrap();
         raw.push(b'\n');
         assert!(matches!(
             decode::<ReplayRecord>(&raw, MAX_RECORD),
             Err(Error::Codec)
         ));
-        for namespace in [
-            "unresolved_seals_by_nf",
-            "unresolved_seals",
-            "block_evidence",
-        ] {
+        for namespace in ["fee_holdings", "payments", "block_evidence"] {
             let mut missing = record.clone();
             missing
                 .state_roots
@@ -3858,15 +3853,14 @@ mod tests {
         registry_bytes.extend(0u16.to_le_bytes());
         let registry = cec_nam::registry::Registry::decode(&registry_bytes).unwrap();
         record.paged_descriptor = cec_core::cj::encode(&serde_json::json!({
-            "schema":"cec-paged-ledger-nam-v3","registry":hex::encode(&registry_bytes),"registry_digest":hex::encode(registry.digest().unwrap()),"nam_genesis":hex::encode(b"NAMI2-synthetic-structural-only"),
+            "schema":"cec-paged-ledger-nam-v4","registry":hex::encode(&registry_bytes),"registry_digest":hex::encode(registry.digest().unwrap()),"nam_genesis":hex::encode(b"NAMI2-synthetic-structural-only"),
             "genesis_rights":hex::encode(genesis_rights),
             "genesis_rights_digest":hex::encode(cec_nam::genesis_partition::state_digest(genesis_rights)),
             "context":{"network":hex::encode(record.context.network),"config":hex::encode(record.context.config),"profile":hex::encode(record.context.profile)},
             "genesis":hex::encode(record.context.genesis),"height":3,"root":hex::encode(tree_root),
             "tree_size":0,"history":hex::encode([0;32]),"state_hash":hex::encode(record.app_hash),
             "issued":cec_nam::supply::GENESIS_CEC.to_string(),"fees":"0","fee_digest":hex::encode(cec_ledger::empty_fee_digest()),"spent_count":0,"applied_count":0,"root_count":4,
-            "ordinary_outcomes":0,"sealed_count":0,"seal_count":0,"control_count":0,"genesis_leaves":0,
-            "recovery_digest":hex::encode(record.recovery_global_digest),"tree":hex::encode(tree.encode()),"indexes":indexes,
+            "genesis_leaves":0,"tree":hex::encode(tree.encode()),"indexes":indexes,
             "block_context":{"height":3,"time":null,"engine_hash":record.native_block_hash}
         })).unwrap();
         record.paged_descriptor_sha = hash(&record.paged_descriptor);
@@ -4032,7 +4026,7 @@ mod tests {
             let mut bad = record.clone();
             match damage {
                 0 => bad.state_roots[1].root[0] ^= 1,
-                1 => bad.state_roots[13].count += 1,
+                1 => bad.state_roots[7].count += 1,
                 _ => bad.block_evidence_descriptor.push(0),
             }
             assert!(bad.validate().is_err());

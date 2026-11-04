@@ -1,4 +1,4 @@
-//! Explicit finite S28LocalV1 archive transport. Historical codecs remain unchanged.
+//! Current finite S28LocalV1 archive transport. Unsupported old codecs refuse.
 //! Byte authentication does not establish native semantics or provider entitlement.
 use super::*;
 use crate::authority_vault::{decrypt_s28_local_piece, encrypt_s28_local_piece};
@@ -12,9 +12,8 @@ pub const PIECES_CAP: u64 = STREAM_CAP.div_ceil(PIECE as u64);
 fn descriptor(bytes: &[u8], e: &Enrollment) -> Result<()> {
     need(bytes.len() <= DESCRIPTOR_CAP, Error::Bounds)?;
     let mut r = Reader::new(bytes);
-    r.tag(b"P4-JOINT-DATA-v1\0")?;
+    r.tag(b"P4-JOINT-DATA-v2\0")?;
     need(Enrollment::decode(&mut r)? == *e, Error::Context)?;
-    let _fee = r.u64()?;
     let _generation = r.u64()?;
     r.take(32)?; // Native verifier independently checks the joint context.
     need(!r.blob(4096)?.is_empty(), Error::Completeness)?;
@@ -343,9 +342,8 @@ mod tests {
         }
     }
     fn descriptor_for(e: &Enrollment, n: u64, hash: [u8; 32]) -> Vec<u8> {
-        let mut d = b"P4-JOINT-DATA-v1\0".to_vec();
+        let mut d = b"P4-JOINT-DATA-v2\0".to_vec();
         e.encode(&mut d);
-        d.extend(1u64.to_be_bytes());
         d.extend(1u64.to_be_bytes());
         d.extend([6; 32]);
         blob(&mut d, b"codec-test-head");
@@ -399,7 +397,6 @@ mod tests {
             bytes
         );
         assert!(encrypt(&pk, &bytes, &context).is_err());
-        assert!(crate::authority_vault::decrypt_joint_v6_piece(&key, &frame, &context).is_err());
         assert!(encrypt_s28_local_piece(&pk, &vec![0; PIECE + 54], &context).is_err());
         assert!(decrypt_s28_local_piece(&key, &frame, &info(&e, None)).is_err());
         let backend = SoftwareBackend::enroll(e.clone(), Route::Recovery).unwrap();
@@ -416,20 +413,17 @@ mod tests {
             bytes
         );
         assert!(backend.open_owner_coordinator_packet(0, &cipher).is_err());
-        assert!(
-            backend
-                .open_owner_coordinator_packet_s18(0, &cipher)
-                .is_err()
-        );
-        let legacy = backend
-            .seal_owner_coordinator_packet_s18(0, b"small")
-            .unwrap();
+        // Unsupported S18 control framing refuses without an old encoder.
+        let mut legacy = cipher.clone();
+        legacy[8] = 3;
         assert!(
             backend
                 .open_owner_coordinator_packet_s28_local_v1(0, &legacy)
                 .is_err()
         );
-        let mut relabeled = legacy;
+        // A valid current key-record packet still cannot become a publication
+        // control by changing its outer version; its authenticated domain differs.
+        let mut relabeled = backend.seal_owner_coordinator_packet(0, b"small").unwrap();
         relabeled[8] = 40;
         assert!(
             backend
@@ -506,13 +500,10 @@ mod tests {
             assert_eq!(stream.len(), 36_242_025);
         }
         let encoded = capsule.encode().unwrap();
-        for refused in [
-            super::super::joint_v3::Capsule::decode(&encoded).is_err(),
-            super::super::joint_v4::Capsule::decode(&encoded).is_err(),
-            super::super::joint_v5::Capsule::decode(&encoded).is_err(),
-            super::super::joint_v6::Capsule::decode(&encoded).is_err(),
-        ] {
-            assert!(refused);
+        for old_tag in [2, 3, 4, 5, 6] {
+            let mut old = encoded.clone();
+            old[8] = old_tag;
+            assert!(Capsule::decode(&old).is_err());
         }
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();

@@ -54,8 +54,6 @@ impl WalletV2 {
             || meta.profile != context.profile
             || binding.config != context.config
             || binding.genesis != view.genesis_hash()
-            || binding.fee != descriptor.fee()
-            || meta.recovery_v2
         {
             return Err(WalletError::Network);
         }
@@ -77,7 +75,6 @@ impl WalletV2 {
             network_id: context.network,
             config_hash: context.config,
             profile_id: context.profile,
-            fee: binding.fee,
         })
     }
     fn pndr_grant_context(
@@ -403,10 +400,7 @@ impl WalletV2 {
     }
     fn pndr_eligibility_context(&mut self, view: &mut VerifiedIncremental, nf: Id) -> Result<()> {
         self.pndr_context(view)?;
-        if self.store.lock_data(&nf)?.is_some()
-            || view.spend(&nf).map_err(history)?.is_some()
-            || view.sealed_by(&nf).map_err(history)?.is_some()
-        {
+        if self.store.lock_data(&nf)?.is_some() || view.spend(&nf).map_err(history)?.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
         Ok(())
@@ -564,9 +558,7 @@ impl WalletV2 {
         worker: &PinnedWorker,
     ) -> Result<Vec<Id>> {
         self.pndr_context(view)?;
-        if inclusion.original.is_some()
-            || inclusion.late_child.is_some()
-            || inclusion.selection_hash != view.selection_hash()
+        if inclusion.selection_hash != view.selection_hash()
             || inclusion.expected_private_generation != self.store.generation()
         {
             return Err(WalletError::JournalRollback);
@@ -581,7 +573,6 @@ impl WalletV2 {
             .pndr_send_request(&command)?
             .ok_or(WalletError::Artifact)?;
         if outbox.tx != inclusion.tx
-            || intent.original.is_some()
             || intent.inputs != inclusion.consumed
             || frames.len() != outbox.outputs.len()
         {

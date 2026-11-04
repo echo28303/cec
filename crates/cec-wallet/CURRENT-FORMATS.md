@@ -2,12 +2,12 @@
 
 Current checkpoint operations use only CECCHK1 binary responses with original
 native files and mandatory committed replay metadata. Current payment rows use
-only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v3`, without a
+only CECPAY03; paged stores use only strict `cec-paged-ledger-nam-v4`, without a
 cutoff or layout policy. JSON checkpoint clients, JSON payment rows and paged
 pre-NAM descriptors are unsupported and never converted or reset. See the
 [current API/storage contract](../../docs/current-data-formats.md) for exact
 bounds, ingress checks and current-format reconstruction requirements.
-Current genesis uses `NAMI2`; guarded writer state uses `CEC-STORE-NAM-4`.
+Current genesis uses `NAMI2`; guarded writer state uses `CEC-STORE-NAM-5`.
 Paged heads include authenticated protected-rights bytes/digest and mandatory
 current `NAM-LIVE1` registry bytes/digest. Earlier NAM paged/store generations
 refuse without conversion or reset. Purpose-specific issuer/admission secrets
@@ -48,16 +48,14 @@ authorized coordinated cutover; replacing binaries does not upgrade old stores.
 
 S27b prospectively retires pre-Joint wallet serialization, format converters,
 legacy-to-Joint migration, and the direct v1 CLI. Current software opens only
-its supported current encrypted store (`cec-private-wallet-nam-v3`) and exact
+its supported current encrypted store (`cec-private-wallet-nam-v4`) and exact
 authenticated context. It never
 falls back to an old decoder, resets a head, or converts monetary state.
 
-Fresh setup retains purpose-tagged encrypted key enrollment before genesis
-allocation, then directly constructs the current Joint wallet against verified
-genesis and signed history. This setup is not an old wallet or an import path.
-`runtime-start --migrate-legacy` and the old seed/journal restore commands refuse.
+Fresh owner setup constructs current NAM state against authenticated initialization
+and signed history. The scalar address-setup and duplicate runtime CLI are removed.
 Current archive restore and original-kit recovery remain supported through their
-existing exact-head and authentication gates.
+exact-head and authentication gates.
 
 The current original software recovery package uses `CECS26KIT` version 2 and
 the version-2 manifest. Its optional replacement bootstrap must be enrolled and
@@ -78,14 +76,13 @@ authorized here.
 
 Pending-operation locks, exact-byte retries, replay protection, writer fencing,
 anti-rewind checks, retained delivery generations, original-kit recovery and
-strict public-history verification are current requirements. Planned swap and
-contention recovery use the current indexed runtime and retain their admission
-and funding guards; retirement of the duplicate disk wallet does not cancel
-those features or authorize their network activation.
+strict public-history verification are current requirements. The obsolete swap and scalar recovery-child runtimes are removed. Original-kit
+recovery and conditional uncertainty retain their current admission and writer
+guards.
 
 The ordinary NAM path uses direct authenticated NAM genesis and the selected
-compiled `cec-nam` proof artifacts. Retained swap/recovery consumers of upstream
-`orchard` do not confer current ordinary-payment acceptance. Current signed
+compiled `cec-nam` proof artifacts. The original-kit authority vault retains its required Orchard key derivation;
+no Orchard monetary builder, verifier or ciphertext note reader remains. Current signed
 receiving bundles use owner32/grammar2, payment requests bind asset32/grammar2,
 and one `PNDRNAME` padded final envelope replaces paired note/reference formats.
 The owner runtime configuration schema is `cec-pndr-owner-runtime-v3` and requires
@@ -147,7 +144,8 @@ only its unsigned `result.canonical` field from false to true. Strict unique JSO
 and equality of every remaining envelope, context and signed field are required;
 the flag supplies no authority and never replaces signature or history checks.
 
-Current Joint replay record v5 binds a complete original-public-source manifest;
+Current Joint replay record v6 binds a complete original-public-source manifest;
+current component archive DATA uses `P4-JOINT-DATA-v2`.
 Joint export v3 streams its typed block/commit/transition-validator objects along
 with four metadata objects and encrypted private ancestry. Metadata uses the
 shared Joint type and identity bounds in canonical private-selection, replay-record,
@@ -178,3 +176,12 @@ Reserve source, with no share conversion quote. The existing encrypted plans,
 claims, payout associations and public archive closure retain every predecessor
 and successor. Import remains guarded; no live Reserve withdrawal is enabled.
 Old encodings fail without conversion or retained-state rebinding.
+
+The S11 current-only cutover removes fixed network-fee metadata, scalar notes,
+recovery-child lineage and swap/native-control indexes. Exact authorized fees
+remain in each NAM body and retained owner request. Only explicit S28 and DPoS
+capacity/codec selections are supported; old J3–J6 and Legacy/S18 readers refuse.
+An unenrolled local head cannot obtain an export capacity from a fallback.
+Source/worker identities and strict serialized layouts changed. Existing retained
+kits/stores remain paired with their original software; a coordinated fresh
+current-format cutover needs its own authorization. S11 does not restart them.

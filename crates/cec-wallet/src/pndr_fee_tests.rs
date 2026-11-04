@@ -260,7 +260,6 @@ fn dispatch(
     let result = PndrProofIntent {
         request: IntentData {
             id: [9; 32],
-            original: None,
             snapshot: CursorData {
                 height: 0,
                 state_hash: [8; 32],
@@ -268,9 +267,6 @@ fn dispatch(
             anchor: root.bytes(),
             inputs: input_ids,
             receiver: vec![1; 32],
-            amount: 1,
-            change: 0,
-            change_index: None,
             sequence: 1,
             witnesses: vec![],
             selection_hash: [10; 32],

@@ -141,9 +141,6 @@ pub(in super::super) fn slot(
     }
 }
 
-const S25_CAPACITY: &[u8] = b"PNDRS25CAP\x01";
-const S25_CAPACITY_RESULT: &[u8] = b"PNDRS25CAPR\x01";
-
 fn quota(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Busy) }
 }
@@ -179,197 +176,6 @@ fn sponsor<'a>(
     matching(2).ok_or(Error::Busy)
 }
 
-/// The initial S25 coordinator exclusively owns fresh isolated capabilities.
-/// Refuse this prospective check after any local publication/upload attempt:
-/// materialization catalogs alone cannot disclose unreceipted reservations.
-/// No database, seed, provider ledger or service credential is read here.
-pub(super) fn s25_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
-    workflow(driver, body, false)
-}
-pub(super) fn s26_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
-    workflow(driver, body, true)
-}
-fn workflow(driver: &Driver, body: &[u8], s26: bool) -> Result<Vec<u8>> {
-    quota(
-        (if s26 {
-            super::s26::j5(&driver.sender.work)
-        } else {
-            l::is_s25_path(&driver.sender.work)
-        }) && driver.sender.pair.capacity == w::Capacity::S18LabV1
-            && driver.recipient.pair.capacity == w::Capacity::S18LabV1
-            && !driver.s25_j6_worker_selected()?
-            && driver.publication_serial == 0
-            && driver.native_copies.is_empty()
-            && (s26 || driver.upload.is_none())
-            && driver.native_upload.iter().all(|upload| {
-                upload.members.is_empty() && upload.sets.is_empty() && upload.receipts.is_empty()
-            }),
-    )?;
-    for work in [&driver.sender.work, &driver.recipient.work] {
-        quota(
-            s26 || !work
-                .join("admitted-delivery")
-                .try_exists()
-                .map_err(|_| Error::StorageUnavailable)?,
-        )?;
-    }
-    // A failed native publication can leave no committed copy while retaining
-    // uncertain reservations. Its first immutable work directory is enough to
-    // refuse this fresh-only projection; never infer zero from missing ACKs.
-    quota(
-        !driver
-            .sender
-            .work
-            .join("native-1")
-            .try_exists()
-            .map_err(|_| Error::StorageUnavailable)?,
-    )?;
-    let mut request = l::Cursor::new(body);
-    request.tag(S25_CAPACITY)?;
-    let snapshots = usize::from(request.byte()?);
-    let recipient_key = u32::from_be_bytes(request.array()?);
-    let sender_key = u32::from_be_bytes(request.array()?);
-    let until = u64::from_be_bytes(request.array()?);
-    let reserve = u64::from_be_bytes(request.array()?);
-    request.end()?;
-    quota(
-        (1..=6).contains(&snapshots)
-            && recipient_key > 0
-            && recipient_key <= 65536
-            && sender_key > 0
-            && sender_key <= 65536
-            && reserve >= 32768,
-    )?;
-    let now = driver.sender.now()?;
-    let mut response = S25_CAPACITY_RESULT.to_vec();
-    response.extend(checked(driver.sender.pair.identity())?);
-    response.extend(now.to_be_bytes());
-    response.extend(until.to_be_bytes());
-    response.push(snapshots as u8);
-    for domain in 0..2 {
-        let sender = &driver.sender.services[domain];
-        let sender_prefix = driver.sender.catalog(domain)?;
-        quota(
-            (if s26 {
-                sender_prefix.objects().is_empty() && sender_prefix.retained_sets().is_empty()
-            } else {
-                sender_prefix.count() == 0
-                    && sender_prefix.objects().is_empty()
-                    && sender_prefix.retained_sets().is_empty()
-            }) && sender_prefix.renewal_count() == 0,
-        )?;
-        let root = driver
-            .sender
-            .work
-            .parent()
-            .ok_or(Error::Denied)?
-            .join(if domain == 0 { "sa" } else { "sb" });
-        let policy = l::original_funding_policy(&root, &sender.catalog)?;
-        let report = project_mode(
-            &sender.catalog,
-            &sender.puts,
-            &sender.funded,
-            &sender_prefix,
-            &policy,
-            now,
-            until,
-            reserve,
-            snapshots,
-            sender_key,
-            true,
-            driver.native_stream_limit()?,
-            false,
-            false,
-            false,
-            &driver.sender.m,
-        )?;
-        for value in report {
-            response.extend(value.to_be_bytes());
-        }
-
-        let recipient = &driver.recipient.services[domain];
-        let recipient_prefix = driver.recipient.catalog(domain)?;
-        quota(
-            (if s26 {
-                recipient_prefix.objects().len() == 1
-                    && recipient_prefix.objects()[0].fields().length == recipient_key
-            } else {
-                recipient_prefix.count() == 0
-                    && recipient_prefix.objects().is_empty()
-                    && recipient_prefix.retained_sets().is_empty()
-            }) && recipient_prefix.renewal_count() == 0,
-        )?;
-        let root = driver
-            .sender
-            .work
-            .parent()
-            .ok_or(Error::Denied)?
-            .join(if domain == 0 { "ra" } else { "rb" });
-        let policy = l::original_funding_policy(&root, &recipient.catalog)?;
-        let permissions = [recipient.stage.clone(), recipient.sponsor.clone()];
-        let report = project_mode(
-            &recipient.catalog,
-            std::slice::from_ref(&recipient.put),
-            &permissions,
-            &recipient_prefix,
-            &policy,
-            now,
-            until,
-            reserve,
-            snapshots,
-            recipient_key,
-            false,
-            driver.native_stream_limit()?,
-            false,
-            s26,
-            false,
-            &driver.recipient.m,
-        )?;
-        for value in report {
-            response.extend(value.to_be_bytes());
-        }
-    }
-    Ok(response)
-}
-
-/// Signed original configuration and capabilities supply every limit. Planned
-/// lengths are conservative allocation DATA, never synthetic signed receipts.
-fn project(
-    enrollment: &c::Enrollment,
-    puts: &[p::Capability],
-    permissions: &[a::Permission],
-    prefix: &c::VerifiedCatalogPrefix,
-    policy: &a::Policy,
-    now: u64,
-    until: u64,
-    reserve: u64,
-    snapshots: usize,
-    key_length: u32,
-    sender: bool,
-    sealed_stream_limit: u32,
-    retained: bool,
-    metrics: &Metrics,
-) -> Result<[u64; 6]> {
-    project_mode(
-        enrollment,
-        puts,
-        permissions,
-        prefix,
-        policy,
-        now,
-        until,
-        reserve,
-        snapshots,
-        key_length,
-        sender,
-        sealed_stream_limit,
-        retained,
-        false,
-        false,
-        metrics,
-    )
-}
-
 /// Reuse only the distinct, actually materialized and currently protected
 /// delivery objects in this exact original namespace. Ciphertext stays opaque.
 pub(super) fn completed_outputs(
@@ -382,8 +188,7 @@ pub(super) fn completed_outputs(
     recipient_only: bool,
 ) -> Result<()> {
     quota(
-        put.grant().capacity.is_extended_local()
-            && put.grant().right == 1
+        put.grant().right == 1
             && key_length > 0
             && key_length <= 65536
             && until > now
@@ -578,23 +383,20 @@ fn project_mode_inner(
     quota(quota_condition(Reason::OutputCount, note_count <= 7))?;
     quota(quota_condition(
         Reason::CompletionMode,
-        !completion || (current_local && !retained && !s26 && policy.capacity.is_extended_local()),
+        !completion || (current_local && !retained && !s26),
     ))?;
     quota(
-        quota_condition(
-            Reason::PolicyCapacity,
-            (policy.capacity == w::Capacity::S18LabV1
-                || (current_local && policy.capacity.is_extended_local())),
-        ) && quota_condition(
-            Reason::PolicyAccount,
-            policy.account == *enrollment.account(),
-        ) && quota_condition(Reason::PolicyIdentity, policy.id == *enrollment.policy())
+        quota_condition(Reason::PolicyCapacity, (current_local))
+            && quota_condition(
+                Reason::PolicyAccount,
+                policy.account == *enrollment.account(),
+            )
+            && quota_condition(Reason::PolicyIdentity, policy.id == *enrollment.policy())
             && quota_condition(Reason::ClockPositive, now > 0)
             && quota_condition(Reason::AdmissionWindow, now < policy.new_admission_until)
             && quota_condition(
                 Reason::MonetaryAdmissionWindow,
-                (!policy.capacity.is_extended_local()
-                    || now < policy.monetary_admission_until()?),
+                (now < policy.monetary_admission_until()?),
             )
             && quota_condition(Reason::FundedAfterNow, until > now)
             && quota_condition(Reason::FundedHorizon, until <= policy.max_funded_until)
@@ -624,18 +426,8 @@ fn project_mode_inner(
         !current_local
             || (!retained
                 && !s26
-                && sealed_stream_limit
-                    == if policy.capacity.is_extended_local() {
-                        w::S28Local::SEALED_ARCHIVE_BYTES as u32
-                    } else {
-                        super::current_local::STREAM_LIMIT
-                    }
-                && (1..=if policy.capacity.is_extended_local() {
-                    w::S28Local::MAX_PUBLICATIONS
-                } else {
-                    6
-                })
-                    .contains(&snapshots)),
+                && sealed_stream_limit == { w::S28Local::SEALED_ARCHIVE_BYTES as u32 }
+                && (1..={ w::S28Local::MAX_PUBLICATIONS }).contains(&snapshots)),
     ))?;
     quota(quota_condition(
         Reason::RetainedProfile,
@@ -977,95 +769,17 @@ fn project_mode_inner(
     ])
 }
 
-// This capability is available only after authenticated reconstruction of the
-// exact four-publication prefix. It projects two remaining private snapshots
-// against actual signed catalogs, per-grant lifetime usage and retained charges.
-pub(super) fn s25_j6_completion(driver: &Driver) -> Result<()> {
-    quota(
-        driver.s25_j6_worker_selected()?
-            && driver.publication_serial == 4
-            && driver.sender.work == Path::new(l::PRIVATE_S25).join("p/send"),
-    )?;
-    let (members, sets, bytes) = mixed_j6_bounds()?;
-    quota(
-        members <= driver.sender.pair.capacity.max_members() as u64
-            && sets <= driver.sender.pair.capacity.max_sets() as u64
-            && bytes <= 10 * 1024 * 1024,
-    )?;
-    let now = driver.sender.now()?;
-    for domain in 0..2 {
-        let service = &driver.sender.services[domain];
-        let prefix = driver.sender.catalog(domain)?;
-        let root = driver
-            .sender
-            .work
-            .parent()
-            .ok_or(Error::Denied)?
-            .join(if domain == 0 { "sa" } else { "sb" });
-        let policy = l::original_funding_policy(&root, &service.catalog)?;
-        project(
-            &service.catalog,
-            &service.puts,
-            &service.funded,
-            &prefix,
-            &policy,
-            now,
-            policy.max_funded_until,
-            32768,
-            2,
-            65536,
-            true,
-            1_638_400,
-            true,
-            &driver.sender.m,
-        )?;
-    }
-    Ok(())
-}
-fn mixed_j6_bounds() -> Result<(u64, u64, u64)> {
-    let mut members = 4u64;
-    let mut sets = 2u64;
-    let mut bytes = 3 * 65536u64 + 61129;
-    for stream in [
-        1_500_000, 1_500_000, 1_572_864, 1_572_864, 1_638_400, 1_638_400,
-    ] {
-        let archive = archive_lengths(stream)?;
-        members = add(members, archive.len() as u64 + 1)?;
-        sets = add(sets, archive.chunks(8).count() as u64 + 1)?;
-        bytes = add(bytes, u64::from(stream) + 5623 + 61129)?;
-    }
-    Ok((members, sets, bytes))
-}
-
 // Complete fixed-size storage objects plus the exact final fragment. This is
 // also the grouping used by actual native-publication preflight, before the
 // separate encrypted control object/set is appended.
 fn archive_lengths_for_capacity(limit: u32, capacity: w::Capacity) -> Result<Vec<u32>> {
-    if !capacity.is_extended_local() {
-        return archive_lengths(limit);
-    }
+    {}
     quota(u64::from(limit) == w::S28Local::SEALED_ARCHIVE_BYTES)?;
     let chunk = w::S28Local::ARCHIVE_CHUNK_BYTES as u32;
     let mut lengths = vec![5623];
     lengths.extend(std::iter::repeat_n(chunk, (limit / chunk) as usize));
     if limit % chunk != 0 {
         lengths.push(limit % chunk);
-    }
-    Ok(lengths)
-}
-fn archive_lengths(sealed_stream_limit: u32) -> Result<Vec<u32>> {
-    quota(matches!(
-        sealed_stream_limit,
-        851_968 | 1_500_000 | 1_572_864 | 1_638_400
-    ))?;
-    let mut lengths = vec![5623];
-    lengths.extend(std::iter::repeat_n(
-        65536,
-        (sealed_stream_limit / 65536) as usize,
-    ));
-    let tail = sealed_stream_limit % 65536;
-    if tail != 0 {
-        lengths.push(tail);
     }
     Ok(lengths)
 }
@@ -1642,70 +1356,6 @@ mod codec_projection_tests {
         let unchanged = prefix()?;
         l::need((unchanged.count(), unchanged.tail()) == (complete.count(), complete.tail()))?;
         stage.set("COMPLETE");
-        Ok(())
-    }
-
-    #[test]
-    fn s28_local_complete_current_publication_envelope() -> Result<()> {
-        let cap = w::Capacity::S28LocalV1;
-        let archive = archive_lengths_for_capacity(w::S28Local::SEALED_ARCHIVE_BYTES as u32, cap)?;
-        assert_eq!(archive.len(), 15);
-        assert_eq!(archive.chunks(8).count(), 2);
-        let publications = w::S28Local::MAX_PUBLICATIONS;
-        let members = publications * (archive.len() + 1) + 4;
-        let sets = publications * (archive.chunks(8).count() + 1) + 2;
-        assert_eq!((members, sets), (5636, 1058));
-        assert!(members <= cap.max_members() && sets <= cap.max_sets());
-        let bytes = publications as u64
-            * (w::S28Local::SEALED_ARCHIVE_BYTES + 5623 + control_bytes(cap))
-            + control_bytes(cap)
-            + 3 * 65536;
-        assert!(bytes <= w::S28Local::PROTECTED_BYTES);
-        assert!(
-            archive_lengths_for_capacity(
-                w::S28Local::SEALED_ARCHIVE_BYTES as u32,
-                w::Capacity::S18LabV1
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-    #[test]
-    fn current_local_ten_full_snapshots_keep_unchanged_authenticated_caps() -> Result<()> {
-        let archive = archive_lengths(super::super::current_local::STREAM_LIMIT)?;
-        let count = super::super::current_local::PUBLICATION_LIMIT as usize;
-        assert_eq!((archive.len(), archive.chunks(8).count()), (14, 2));
-        assert_eq!(count * (archive.len() + 1) + 4, 154);
-        assert_eq!(count * (archive.chunks(8).count() + 1) + 2, 32);
-        assert!(count * (851968 + 5623 + 61129) + 3 * 65536 + 61129 <= 10 * 1024 * 1024);
-        assert!(archive_lengths(851969).is_err());
-        Ok(())
-    }
-    #[test]
-    fn retained_j6_mixed_prefix_fits_but_fresh_six_j6_does_not() -> Result<()> {
-        assert_eq!(mixed_j6_bounds()?, (160, 30, 10_080_777));
-        let j6 = archive_lengths(1_638_400)?;
-        assert_eq!((j6.len(), j6.chunks(8).count()), (26, 4));
-        assert!(6 * (j6.len() + 1) + 4 > 160);
-        assert!(6 * (1_638_400u64 + 5623 + 61129) + 3 * 65536 + 61129 > 10 * 1024 * 1024);
-        Ok(())
-    }
-    #[test]
-    fn exact_j5_storage_grouping_stays_inside_original_finite_capacity() -> Result<()> {
-        let old = archive_lengths(1_500_000)?;
-        assert_eq!((old.len(), old.chunks(8).count()), (24, 3));
-        let j5 = archive_lengths(1_572_864)?;
-        assert_eq!((j5.len(), j5.chunks(8).count()), (25, 4));
-        assert_eq!(
-            j5.iter().map(|n| u64::from(*n)).sum::<u64>(),
-            1_572_864 + 5623
-        );
-        let members = 6 * (j5.len() + 1) + 4;
-        let sets = 6 * (j5.chunks(8).count() + 1) + 2;
-        let bytes = 6 * (1_572_864u64 + 5623 + 61129) + 3 * 65536 + 61129;
-        assert_eq!((members, sets, bytes), (160, 32, 10_095_433));
-        assert!(bytes <= 10 * 1024 * 1024);
-        assert!(archive_lengths(1_572_865).is_err());
         Ok(())
     }
 }

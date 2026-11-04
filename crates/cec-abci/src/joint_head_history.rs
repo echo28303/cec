@@ -173,7 +173,7 @@ impl OpenedHistoryRecovery {
             metadata.push((id, self.inner.read_object(id, limit)?));
         }
         Ok(HistorySnapshot {
-            capacity: self.inner.publication_capacity(),
+            capacity: self.inner.publication_capacity()?,
             selected_head: self.inner.selected_bytes.clone(),
             metadata_objects: metadata,
             private: self.inner.read_rooted_private(head.private_closure)?,
@@ -183,7 +183,7 @@ impl OpenedHistoryRecovery {
     pub fn target_snapshot(&self) -> Result<HistorySnapshot> {
         self.scope.check()?;
         Ok(HistorySnapshot {
-            capacity: self.inner.publication_capacity(),
+            capacity: self.inner.publication_capacity()?,
             selected_head: self.target.encoded.clone(),
             metadata_objects: self.target.metadata.clone(),
             private: self

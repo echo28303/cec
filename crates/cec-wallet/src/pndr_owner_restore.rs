@@ -639,20 +639,14 @@ fn discover(endpoint: &Path, pair: &Pair) -> Result<Discovery> {
 }
 fn decode_discovery(raw: &[u8], pair: &Pair) -> Result<Discovery> {
     let mut r = Reader { raw, at: 0 };
-    if pair.capacity.is_extended_local() {
-        if r.take(10)? != b"PNDRS19RD\x03" || r.take(32)? != pair.capacity.identity() {
-            return Err(WalletError::Artifact);
-        }
-    } else if r.take(10)? != b"PNDRS19RD\x01" {
+    if r.take(10)? != b"PNDRS19RD\x03" || r.take(32)? != pair.capacity.identity() {
         return Err(WalletError::Artifact);
     }
     let current = committed(r.blob(pair.capacity.max_body())?, pair)?;
-    let n = if pair.capacity.is_extended_local() {
+    let n = {
         usize::from(u16::from_be_bytes(
             r.take(2)?.try_into().map_err(|_| WalletError::Artifact)?,
         ))
-    } else {
-        usize::from(r.byte()?)
     };
     if n == 0 || n > pair.capacity.max_transactions() {
         return Err(WalletError::Limit);
@@ -663,12 +657,10 @@ fn decode_discovery(raw: &[u8], pair: &Pair) -> Result<Discovery> {
     }
     let mut providers: [Objects; 2] = [Vec::new(), Vec::new()];
     for objects in &mut providers {
-        let n = if pair.capacity.is_extended_local() {
+        let n = {
             usize::from(u16::from_be_bytes(
                 r.take(2)?.try_into().map_err(|_| WalletError::Artifact)?,
             ))
-        } else {
-            usize::from(r.byte()?)
         };
         if n == 0 || n > pair.capacity.max_members() {
             return Err(WalletError::Limit);
@@ -2840,20 +2832,15 @@ mod tests {
             history.push(transaction);
             parent = head;
         }
-        let expanded = capacity.is_extended_local();
-        let mut out = if expanded {
+        let mut out = {
             let mut out = b"PNDRS19RD\x03".to_vec();
             out.extend(capacity.identity());
             out
-        } else {
-            b"PNDRS19RD\x01".to_vec()
         };
         blob(&mut out, history.last().ok_or(WalletError::Artifact)?);
         let count_offset = out.len();
-        if expanded {
+        {
             out.extend((count as u16).to_be_bytes());
-        } else {
-            out.push(count as u8);
         }
         for transaction in history {
             blob(&mut out, &transaction);
@@ -2861,10 +2848,8 @@ mod tests {
         // This envelope test authenticates the genuine signed history. Object
         // DATA is returned for the separate existing archive/receipt checks.
         for domain in 0..2 {
-            if expanded {
+            {
                 out.extend(1u16.to_be_bytes());
-            } else {
-                out.push(1);
             }
             out.extend([domain + 11; 140]);
             blob(&mut out, b"ciphertext");
@@ -3148,20 +3133,6 @@ mod tests {
             .copy_from_slice(&((pair.capacity.max_transactions() + 1) as u16).to_be_bytes());
         assert!(decode_discovery(&excessive, &pair).is_err());
         assert!(decode_discovery(&raw[..raw.len() - 1], &pair).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn discovery_v1_profiles_keep_their_existing_signed_envelope() -> Result<()> {
-        use cec_core::pndr_publication::Capacity;
-        for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
-            let (pair, raw, _) = signed_discovery(capacity, 1)?;
-            assert_eq!(&raw[..10], b"PNDRS19RD\x01");
-            assert_eq!(decode_discovery(&raw, &pair)?.history.len(), 1);
-            let mut wrong = raw;
-            wrong[9] = 3;
-            assert!(decode_discovery(&wrong, &pair).is_err());
-        }
         Ok(())
     }
 

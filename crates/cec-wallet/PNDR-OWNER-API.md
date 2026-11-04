@@ -108,28 +108,17 @@ response-byte limits. The recipient obligation still permits only its exact
 recovery-key and final output-envelope content. Every signed protected-set member
 requires authenticated readback; an alias cannot replace a missing member.
 
-`services.archive_codec` defaults to `j3`. The inactive S18 laboratory settings
-`j4`, `j5` and retained-completion `j6` require explicit selection and compatible
-pinned coordinator/owner workers; they refuse the legacy capacity profile. They preserve the native raw
-archive/verifier format and do not change monetary or signed provider quotas.
+`services.archive_codec` is required and selects `s28_local_v1` for current NAM
+or `dpos_i5_local_v1` for its separately authorized DPoS profile. The authenticated
+pair, capacity, profile and selected workers must agree. J3–J6 and the old
+Legacy/S18 monetary archive readers are unsupported.
 
-| Setting | Raw archive ceiling | Sealed-stream ceiling |
-| --- | ---: | ---: |
-| `j3` | 1,300,000 bytes | 1,500,000 bytes |
-| `j4` | 1,304,372 bytes | 1,500,000 bytes |
-| `j5` | 1,367,352 bytes | 1,572,864 bytes |
-| `j6` | 1,516,887 bytes | 1,638,400 bytes |
-
-The complete-workflow preflight accounts for the selected codec's chunks, sets
-and completion margins. Actual verified archives must fit that explicit mode;
-a larger archive remains guarded, without codec fallback or automatic widening.
-
-J6 completion additionally requires the coordinator's authenticated retained
-prefix of four committed publications and permits at most two further private
-publications with the same verified history. Its gate excludes new payment
-delivery uploads, escape and history work. A fresh six-publication J6 workflow exceeds the existing
-finite service budget and refuses; selecting the codec does not grant that
-admission or activate a network profile.
+The complete-workflow preflight accounts for current archive chunks, sets,
+retained ancestry and completion margins under the selected finite
+[`S28Local` bounds](../cec-core/src/pndr_publication.rs). Actual verified
+archives must fit that explicit selection; larger or incomplete archives remain
+guarded, without codec fallback or automatic widening. A selected codec does not
+grant financial authority, service allowance or network activation.
 
 ## Confirm once and reconnect
 

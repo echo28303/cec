@@ -1,5 +1,11 @@
 # Efficiency06: immutable verified certificate sharing
 
+Historical implementation/evidence note. [NAM-S11](../../cec-support/reports/CEC-NAM/S11/SUMMARY.md)
+removes superseded monetary, recovery, swap and archive paths described here.
+Retained results keep their original source/scope; use [current formats](current-data-formats.md)
+and the [NAM contract](nam-contract.md) for supported execution.
+
+
 `VerifiedCertificate` remains an opaque successful-verification token. Its
 private immutable payload owns the certificate, exact context and ordered roster
 keys behind one `Arc`. Cloning a token, returning a positive cache hit, or retaining

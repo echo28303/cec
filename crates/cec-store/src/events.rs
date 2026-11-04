@@ -14,7 +14,6 @@ use cec_core::{
 pub(crate) enum Event {
     Initialize(Vec<u8>),
     Reserve(Vec<u8>),
-    Recover(Vec<u8>),
     Publish {
         payment: Vec<u8>,
         rc: Vec<u8>,
@@ -30,9 +29,6 @@ pub(crate) enum Event {
     Receipt(Vec<u8>),
     Signed(Vec<u8>),
     Delivered(u64),
-    ReportIntent(Vec<u8>),
-    ReportSigned(Vec<u8>),
-    ResourceRefusal(Id),
     FinancialSeal(Vec<u8>),
     FinancialReport(Vec<u8>),
     FinancialInstall(Vec<u8>),
@@ -83,10 +79,6 @@ impl Event {
                 b.push(1);
                 codec::bytes(&mut b, v)?;
             }
-            Self::Recover(v) => {
-                b.push(9);
-                codec::bytes(&mut b, v)?;
-            }
             Self::Publish { payment, rc } => {
                 b.push(2);
                 codec::bytes(&mut b, payment)?;
@@ -121,14 +113,6 @@ impl Event {
                 b.push(4);
                 codec::bytes(&mut b, v)?;
             }
-            Self::ReportIntent(raw) | Self::ReportSigned(raw) => {
-                b.push(if matches!(self, Self::ReportIntent(_)) {
-                    10
-                } else {
-                    11
-                });
-                codec::bytes(&mut b, raw)?;
-            }
             Self::FinancialSeal(raw)
             | Self::FinancialReport(raw)
             | Self::FinancialInstall(raw)
@@ -160,10 +144,6 @@ impl Event {
                 b.push(22);
                 b.extend(authority.encode());
                 codec::bytes(&mut b, vote)?;
-            }
-            Self::ResourceRefusal(id) => {
-                b.push(12);
-                b.extend(id);
             }
             Self::Delivered(id) => {
                 b.push(5);
@@ -344,10 +324,6 @@ impl Event {
                 reason: r.u8()?,
                 evidence: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
             },
-            9 => Self::Recover(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
-            10 => Self::ReportIntent(r.bytes(cec_core::recovery_v2::MAX_REPORT_BYTES)?.to_vec()),
-            11 => Self::ReportSigned(r.bytes(cec_core::recovery_v2::MAX_REPORT_BYTES)?.to_vec()),
-            12 => Self::ResourceRefusal(r.fixed()?),
             16 => Self::FinancialSeal(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             17 => Self::FinancialReport(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             18 => Self::FinancialInstall(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
@@ -406,6 +382,12 @@ mod consensus_time_tests {
     #[test]
     fn consensus_time_event_is_versioned_and_exact() {
         let legacy = stage(None).encode().unwrap();
+        // Removed pre-NAM monetary recovery/report tags are unsupported bytes,
+        // not journal transitions that can restore signing authority.
+        for tag in 9..=12 {
+            assert!(Event::decode(&[1, tag, 0, 0, 0, 0]).is_err());
+        }
+
         assert_eq!(legacy[0..2], [1, 6]);
         let time = ConsensusTime {
             seconds: 123,

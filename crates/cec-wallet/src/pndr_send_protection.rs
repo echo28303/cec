@@ -60,19 +60,14 @@ pub struct Obligation {
 }
 impl Obligation {
     pub fn identity(&self) -> Result<Id> {
-        self.identity_for_capacity(Capacity::Legacy)
+        self.identity_for_capacity(Capacity::S28LocalV1)
     }
     pub fn identity_for_capacity(&self, capacity: Capacity) -> Result<Id> {
         if self.command == [0; 32]
             || self.candidate == [0; 32]
             || self.local_state == [0; 32]
             || self.nodes.is_empty()
-            || self.nodes.len()
-                > if capacity == Capacity::Legacy {
-                    54
-                } else {
-                    capacity.max_members() + 3
-                }
+            || self.nodes.len() > capacity.max_members() + 3
         {
             return Err(Error::Incomplete);
         }
@@ -115,12 +110,10 @@ impl Obligation {
             return Err(Error::Incomplete);
         }
         let mut roles = BTreeSet::new();
-        let mut bytes = if capacity.is_extended_local() {
+        let mut bytes = {
             let mut bytes = b"PNDRS17-OBLIGATION\x05".to_vec();
             bytes.extend(capacity.identity());
             bytes
-        } else {
-            b"PNDRS17-OBLIGATION\x04".to_vec()
         };
         bytes.extend(self.command);
         bytes.extend(self.candidate);
@@ -170,15 +163,10 @@ impl Obligation {
             bytes.extend(n.digest);
             bytes.extend(n.length.to_be_bytes());
             bytes.extend(n.generation.to_be_bytes());
-            if capacity.is_extended_local() {
+            {
                 bytes.extend((n.ancestors.len() as u16).to_be_bytes());
                 for a in &n.ancestors {
                     bytes.extend((*a as u16).to_be_bytes());
-                }
-            } else {
-                bytes.push(n.ancestors.len() as u8);
-                for a in &n.ancestors {
-                    bytes.push(*a as u8)
                 }
             }
         }
@@ -507,12 +495,7 @@ fn verify_scope(
         || s.events.len() > e.max_events as usize
         || s.sets.is_empty()
         || s.sets.len() > capacity.max_sets()
-        || s.objects.len()
-            > if matches!(s.scope, Scope::Recipient(_)) && !capacity.is_extended_local() {
-                3
-            } else {
-                capacity.max_members()
-            }
+        || s.objects.len() > capacity.max_members()
     {
         return Err(Error::Incomplete);
     }
@@ -1042,7 +1025,7 @@ pub(crate) fn coordinator_route_request(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
-    if !matches!(op, 21 | 34 | 35) || (route == [0; 32] && !capacity.is_extended_local()) {
+    if !matches!(op, 21 | 34 | 35) {
         return Err(Error::Authority);
     }
     let mut request = route.to_vec();
@@ -1081,13 +1064,11 @@ impl<'a> EvidenceReader<'a> {
         self.take(32)?.try_into().map_err(|_| Error::Incomplete)
     }
     fn count(&mut self, capacity: Capacity) -> Result<usize> {
-        if capacity.is_extended_local() {
+        {
             Ok(
                 u16::from_be_bytes(self.take(2)?.try_into().map_err(|_| Error::Incomplete)?)
                     as usize,
             )
-        } else {
-            Ok(self.byte()? as usize)
         }
     }
     fn number(&mut self) -> Result<u64> {
@@ -1141,24 +1122,19 @@ fn decode_evidence_scopes(
     sender_only: bool,
 ) -> Result<[ProviderEvidence; 2]> {
     if enrollments.len() != 4
-        || (sender_only
-            && (!pair.capacity.is_extended_local()
-                || challenges[0] != [0; 32]
-                || challenges[2] != [0; 32]))
+        || (sender_only && (challenges[0] != [0; 32] || challenges[2] != [0; 32]))
     {
         return Err(Error::Domain);
     }
-    if pair.capacity.is_extended_local() && raw.len() > S28Local::MAX_INVENTORY_BYTES {
+    if raw.len() > S28Local::MAX_INVENTORY_BYTES {
         return Err(Error::Incomplete);
     }
     let mut r = EvidenceReader { bytes: raw, at: 0 };
-    if pair.capacity.is_extended_local() {
+    {
         r.tag(b"PNDRS17CV\x02")?;
         if r.id()? != pair.capacity.identity() {
             return Err(Error::Domain);
         }
-    } else {
-        r.tag(b"PNDRS17CV\x01")?;
     }
     if &Pair::parse_for_capacity(r.blob(4096)?, pair.capacity).map_err(|_| Error::Domain)? != pair {
         return Err(Error::Domain);
@@ -1200,13 +1176,7 @@ fn decode_evidence_scopes(
                 })
             }
             let count = r.count(pair.capacity)?;
-            if count
-                > if scope == 0 && !pair.capacity.is_extended_local() {
-                    3
-                } else {
-                    pair.capacity.max_members()
-                }
-            {
+            if count > pair.capacity.max_members() {
                 return Err(Error::Incomplete);
             }
             let mut objects = Vec::new();
@@ -1238,7 +1208,7 @@ pub(crate) fn coordinator_request(
     op: u8,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    coordinator_request_for_capacity(endpoint, op, body, Capacity::Legacy)
+    coordinator_request_for_capacity(endpoint, op, body, Capacity::S28LocalV1)
 }
 pub(crate) fn coordinator_request_for_capacity(
     endpoint: &std::path::Path,
@@ -1251,17 +1221,13 @@ pub(crate) fn coordinator_request_for_capacity(
         return Err(Error::Domain);
     }
     if matches!(op, 40..=42)
-        && (!capacity.is_extended_local()
-            || match op {
-                40 | 42 => !body.is_empty(),
-                // Native binding, arrangement, writer epoch, session and
-                // publication: the existing exact selected-owner FENCE input.
-                41 => {
-                    body.len()
-                        != cec_core::pndr_publication::NATIVE_BINDING_BYTES + 32 + 8 + 32 + 32
-                }
-                _ => unreachable!(),
-            })
+        && match op {
+            40 | 42 => !body.is_empty(),
+            // Native binding, arrangement, writer epoch, session and
+            // publication: the existing exact selected-owner FENCE input.
+            41 => body.len() != cec_core::pndr_publication::NATIVE_BINDING_BYTES + 32 + 8 + 32 + 32,
+            _ => unreachable!(),
+        }
     {
         return Err(Error::Incomplete);
     }
@@ -1272,18 +1238,18 @@ pub(crate) fn coordinator_request_for_capacity(
             cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
         )
     } else {
-        cec_abci::pndr_transport::UnixTransport::new(endpoint)
+        cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_archive_codec(
+            endpoint,
+            capacity,
+            cec_abci::pndr_transport::ArchiveCodec::S28LocalV1,
+        )
     }
     .map_err(|_| Error::Authority)?;
-    if capacity.is_extended_local() {
+    {
         crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(endpoint)
             .map_err(|_| Error::Authority)?;
     }
-    let request_limit = if capacity.is_extended_local() {
-        S28Local::MAX_INVENTORY_BYTES
-    } else {
-        ((3 + capacity.max_members()) * (65536 + 6) + 1).max(8 * 1024 * 1024)
-    };
+    let request_limit = { S28Local::MAX_INVENTORY_BYTES };
     if body.len() > request_limit {
         return Err(Error::Incomplete);
     }
@@ -1295,17 +1261,9 @@ pub(crate) fn coordinator_request_for_capacity(
         },
         capacity,
     );
-    if capacity == Capacity::S18LabV1 && s23_coordinator_endpoint(endpoint) {
-        let budget = s23_selected_coordinator_budget(endpoint, op, capacity)
-            + std::time::Duration::from_secs(10);
-        coordinator_admit_budget(budget)?;
-        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
-            .map_err(|_| Error::Authority)?;
-        coordinator_admit_budget(budget)?;
-        coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
-    } else if matches!(op, 40..=42)
+    if matches!(op, 40..=42)
         || capacity == Capacity::S28LocalV1 && op == 43
-        || capacity.is_extended_local() && matches!(op, 45 | 46)
+        || matches!(op, 45 | 46)
     {
         let budget = coordinator_remaining_budget(timeout)?;
         let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
@@ -1346,47 +1304,6 @@ pub(crate) fn coordinator_request_scope(deadline: std::time::Instant) -> impl Dr
 pub(crate) fn coordinator_parent_deadline() -> Option<std::time::Instant> {
     cec_abci::pndr_transport::current_request_deadline()
 }
-fn s23_coordinator_budget(op: u8, capacity: Capacity) -> std::time::Duration {
-    if capacity == Capacity::S18LabV1 && matches!(op, 3 | 32) {
-        std::time::Duration::from_secs(900)
-    } else if capacity == Capacity::S18LabV1 && matches!(op, 1 | 2 | 17..=21 | 23 | 32..=34) {
-        std::time::Duration::from_secs(600)
-    } else {
-        coordinator_timeout(op, capacity)
-    }
-}
-fn s23_selected_coordinator_budget(
-    endpoint: &std::path::Path,
-    op: u8,
-    capacity: Capacity,
-) -> std::time::Duration {
-    const ROOT: &str =
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01";
-    if capacity == Capacity::S18LabV1
-        && (matches!(op, 3 | 17 | 21)
-            && endpoint.as_os_str() == std::path::Path::new(ROOT).join("p/c.sock").as_os_str()
-            || matches!(op, 32 | 33)
-                && endpoint.as_os_str() == std::path::Path::new(ROOT).join("s/c.sock").as_os_str())
-    {
-        std::time::Duration::from_secs(1800)
-    } else {
-        s23_coordinator_budget(op, capacity)
-    }
-}
-fn s23_coordinator_endpoint(endpoint: &std::path::Path) -> bool {
-    const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
-    [
-        "p/c.sock",
-        "p2/c.sock",
-        "s/c.sock",
-        "rescue-01/p/c.sock",
-        "rescue-01/s/c.sock",
-        "rescue-01/j2/c.sock",
-        "rescue-01/j3/c.sock",
-    ]
-    .iter()
-    .any(|suffix| endpoint.as_os_str() == std::path::Path::new(ROOT).join(suffix).as_os_str())
-}
 const S23_UPLOAD_ACK: &[u8] = b"PNDRS23UPLOAD\x01";
 fn check_upload_only_ack(raw: &[u8]) -> Result<()> {
     if raw == S23_UPLOAD_ACK {
@@ -1402,9 +1319,6 @@ pub(crate) fn coordinator_upload_only(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<()> {
-    if capacity != Capacity::S18LabV1 && !capacity.is_extended_local() {
-        return Err(Error::Domain);
-    }
     check_upload_only_ack(&coordinator_request_for_capacity(
         endpoint, 34, body, capacity,
     )?)
@@ -1416,13 +1330,10 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // their native epochs. Its finite reply allowance extends no signed term.
     // S28 full-workflow capacity (including routed op35) reads those catalogs
     // before replying and shares the existing catalog allowance.
-    // Keep the established native-publication budget; legacy stays unchanged.
+    // Keep the established finite native-publication budget.
     std::time::Duration::from_secs(if capacity == Capacity::S28LocalV1 && op == 43 {
         7200
-    } else if (capacity == Capacity::S18LabV1 || capacity.is_extended_local())
-        && (matches!(op, 18 | 21 | 32 | 34 | 44)
-            || capacity.is_extended_local() && matches!(op, 35 | 40))
-    {
+    } else if matches!(op, 18 | 21 | 32 | 34 | 35 | 40 | 44) {
         600
     } else {
         120
@@ -1498,7 +1409,7 @@ fn coordinator_exchange_io_failure(
         op.to_string()
     };
     let now = std::time::Instant::now();
-    // Legacy per-I/O waits have no whole-exchange deadline to report.
+    // Per-I/O waits have no whole-exchange deadline to report.
     let remaining = deadline
         .map(|end| end.saturating_duration_since(now).as_millis().to_string())
         .unwrap_or_else(|| "none".to_owned());
@@ -1616,7 +1527,7 @@ fn coordinator_exchange_with_deadline(
         Error::Authority
     })?;
     // Includes both domains, recipient objects, sender closure, and bounded catalog/set metadata.
-    let response_limit = if capacity.is_extended_local() {
+    let response_limit = {
         match op {
             // Five authenticated namespace proofs and exact selected service
             // enrollment; no archive/catalog object inventory in this reply.
@@ -1628,10 +1539,6 @@ fn coordinator_exchange_with_deadline(
             // to its scope proofs, under the already admitted inventory bound.
             _ => S28Local::MAX_INVENTORY_BYTES,
         }
-    } else {
-        (2 * (3 + capacity.max_members()) * (65536 + 144)
-            + 4 * (4096 + 256 * 1623 + capacity.max_sets() * 3130))
-            .max(16 * 1024 * 1024)
     };
     if status[0] != 0 || n > response_limit {
         if diagnostic && op == 45 && body.get(32) == Some(&35) {
@@ -1885,7 +1792,7 @@ mod evidence_wire_tests {
     // These public synthetic values test the wire decoder only. No signature,
     // object readback, or complete-protection authority is asserted here.
     fn packet(body_length: usize) -> (Vec<u8>, Pair, Vec<CatalogEnrollment>, [Id; 4]) {
-        packet_for_capacity(body_length, Capacity::Legacy, [0, 0])
+        packet_for_capacity(body_length, Capacity::S28LocalV1, [0, 0])
     }
     fn packet_for_capacity(
         body_length: usize,
@@ -1930,18 +1837,14 @@ mod evidence_wire_tests {
             [84; 32],
         ];
         let mut enrollments = Vec::new();
-        let mut raw = if capacity.is_extended_local() {
+        let mut raw = {
             let mut raw = b"PNDRS17CV\x02".to_vec();
             raw.extend(capacity.identity());
             raw
-        } else {
-            b"PNDRS17CV\x01".to_vec()
         };
         fn count(raw: &mut Vec<u8>, n: usize, capacity: Capacity) {
-            if capacity.is_extended_local() {
+            {
                 raw.extend((n as u16).to_be_bytes());
-            } else {
-                raw.push(n as u8);
             }
         }
         fn blob(raw: &mut Vec<u8>, bytes: &[u8]) {
@@ -2189,8 +2092,9 @@ mod evidence_wire_tests {
         assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_ok());
         raw[b"PNDRS17CV\x02".len()] ^= 1;
         assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_err());
-        let (raw, _, _, _) = packet_for_capacity(1501, Capacity::S18LabV1, [3, 3]);
-        assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_err());
+        let (mut predecessor, _, _, _) = packet_for_capacity(1501, Capacity::S28LocalV1, [3, 3]);
+        predecessor[b"PNDRS17CV".len()] = 1;
+        assert!(decode_evidence(&predecessor, &pair, &enrollments, &challenges).is_err());
     }
 
     #[test]
@@ -2208,7 +2112,8 @@ mod evidence_wire_tests {
         let mut wrong_challenge = challenges;
         wrong_challenge[1][0] ^= 1;
         assert!(decode_evidence(&raw, &pair, &enrollments, &wrong_challenge).is_err());
-        let (v1, _, _, _) = packet_for_capacity(1501, Capacity::S18LabV1, [3, 3]);
+        let mut v1 = raw.clone();
+        v1[b"PNDRS17CV".len()] = 1;
         assert!(decode_evidence(&v1, &pair, &enrollments, &challenges).is_err());
         // Parsing the selected format never grants unsigned fixture authority.
         let obligation = Obligation {
@@ -2574,8 +2479,9 @@ mod evidence_wire_tests {
         for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
             let (scope, obligation) = fixture(capacity);
             assert!(verify_scope(&scope, &obligation, 120, 160, capacity).is_ok());
-            assert!(verify_scope(&scope, &obligation, 120, 160, Capacity::S18LabV1).is_err());
-            for case in 0..6 {
+            // Scope verification checks the shared numerical envelope. The
+            // complete pair packet below owns the signed capacity identity.
+            for case in 0..7 {
                 let (mut scope, obligation) = fixture(capacity);
                 match case {
                     0 => {
@@ -2597,8 +2503,11 @@ mod evidence_wire_tests {
                     4 => {
                         *scope.head.last_mut().unwrap() ^= 1;
                     }
-                    _ => {
+                    5 => {
                         scope.objects[0].1[0] ^= 1;
+                    }
+                    _ => {
+                        scope.enrollment.max_events = capacity.max_catalog_events() as u64 + 1;
                     }
                 }
                 assert!(verify_scope(&scope, &obligation, 120, 160, capacity).is_err());
@@ -2615,8 +2524,6 @@ mod evidence_wire_tests {
                 Capacity::DposI5LocalV1.max_members() + 1,
                 false,
             ),
-            (Capacity::Legacy, 4, false),
-            (Capacity::S18LabV1, 4, false),
         ] {
             let (raw, pair, enrollments, challenges) =
                 packet_for_capacity(1501, capacity, [count, 1]);
@@ -2630,10 +2537,6 @@ mod evidence_wire_tests {
     #[test]
     fn sender_object_limits_require_original_selected_capacity() {
         for (capacity, count, accepted) in [
-            (Capacity::Legacy, 54, true),
-            (Capacity::Legacy, 55, false),
-            (Capacity::S18LabV1, 160, true),
-            (Capacity::S18LabV1, 161, false),
             (
                 Capacity::S28LocalV1,
                 Capacity::S28LocalV1.max_members(),
@@ -2651,17 +2554,12 @@ mod evidence_wire_tests {
                 decode_evidence(&raw, &pair, &enrollments, &challenges).is_ok(),
                 accepted
             );
-            if capacity == Capacity::S18LabV1 {
-                let mut legacy = pair.clone();
-                legacy.capacity = Capacity::Legacy;
-                assert!(matches!(
-                    decode_evidence(&raw, &legacy, &enrollments, &challenges),
-                    Err(Error::Domain)
-                ));
-            }
         }
-        let (raw, pair, enrollments, challenges) =
-            packet_for_capacity(1501, Capacity::S18LabV1, [4, 1]);
+        let (raw, pair, enrollments, challenges) = packet_for_capacity(
+            1501,
+            Capacity::S28LocalV1,
+            [Capacity::S28LocalV1.max_members() + 1, 1],
+        );
         assert!(matches!(
             decode_evidence(&raw, &pair, &enrollments, &challenges),
             Err(Error::Incomplete)
@@ -2708,22 +2606,13 @@ mod evidence_wire_tests {
             assert_eq!(check_upload_only_ack(&changed), Err(Error::Authority));
         }
         let (evidence, pair, enrollments, challenges) =
-            packet_for_capacity(1501, Capacity::S18LabV1, [0, 0]);
+            packet_for_capacity(1501, Capacity::S28LocalV1, [0, 0]);
         assert!(decode_evidence(&evidence, &pair, &enrollments, &challenges).is_ok());
         assert_eq!(check_upload_only_ack(&evidence), Err(Error::Authority));
         assert!(decode_evidence(S23_UPLOAD_ACK, &pair, &enrollments, &challenges).is_err());
-        // Unsupported legacy upload-only fails before any socket connection.
-        assert_eq!(
-            coordinator_upload_only(
-                std::path::Path::new("/absent/socket"),
-                &[],
-                Capacity::Legacy
-            ),
-            Err(Error::Domain)
-        );
     }
     #[test]
-    fn actual_long_coordinator_endpoint_covers_protection_and_route_requests() {
+    fn actual_long_endpoint_transport_frames_and_authority_refusal() {
         use std::{
             io::{Read, Write},
             os::unix::{
@@ -2753,6 +2642,7 @@ mod evidence_wire_tests {
             (44, b"component".to_vec()),
             (45, routed),
         ];
+        let requests = expected.clone();
         let server = std::thread::spawn(move || {
             for (op, body) in expected {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -2773,29 +2663,24 @@ mod evidence_wire_tests {
                 stream.shutdown(std::net::Shutdown::Write).unwrap();
             }
         });
-        for op in [21, 44] {
+        for (op, body) in requests {
+            let stream = cec_abci::pndr_transport::connect_owner_nonblocking(&endpoint).unwrap();
             assert_eq!(
-                coordinator_request_for_capacity(&endpoint, op, b"component", Capacity::Legacy)
-                    .unwrap(),
+                coordinator_exchange(
+                    stream,
+                    op,
+                    &body,
+                    Capacity::S28LocalV1,
+                    coordinator_timeout(op, Capacity::S28LocalV1)
+                )
+                .unwrap(),
                 b"OK"
             );
         }
-        assert_eq!(
-            coordinator_route_request(
-                &endpoint,
-                route,
-                [0; 32],
-                35,
-                b"component",
-                Capacity::Legacy
-            )
-            .unwrap(),
-            b"OK"
-        );
         server.join().unwrap();
         std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert_eq!(
-            coordinator_request_for_capacity(&endpoint, 21, b"component", Capacity::Legacy),
+            coordinator_request_for_capacity(&endpoint, 21, b"component", Capacity::S28LocalV1),
             Err(Error::Authority)
         );
         selected.check_current().unwrap();
@@ -2804,19 +2689,18 @@ mod evidence_wire_tests {
     }
 
     #[test]
-    fn coordinator_socket_budget_preserves_legacy_and_bounds_extended_evidence() {
+    fn coordinator_socket_budget_bounds_current_evidence() {
         use std::{
             io::{Read, Write},
             os::unix::net::UnixStream,
             time::Duration,
         };
         for op in [18, 21, 24, 32, 34, 35, 40, 41, 42, 43] {
-            for capacity in [Capacity::Legacy, Capacity::S18LabV1, Capacity::S28LocalV1] {
+            for capacity in [Capacity::S28LocalV1, Capacity::DposI5LocalV1] {
                 let seconds = if capacity == Capacity::S28LocalV1 && op == 43 {
                     7200
-                } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
-                    && (matches!(op, 18 | 21 | 32 | 34 | 44)
-                        || capacity == Capacity::S28LocalV1 && matches!(op, 35 | 40))
+                } else if matches!(capacity, Capacity::S28LocalV1 | Capacity::DposI5LocalV1)
+                    && (matches!(op, 18 | 21 | 32 | 34 | 44) || matches!(op, 35 | 40))
                 {
                     600
                 } else {
@@ -2879,7 +2763,7 @@ mod evidence_wire_tests {
                 client,
                 18,
                 b"component",
-                Capacity::S18LabV1,
+                Capacity::S28LocalV1,
                 Duration::from_millis(40),
             );
             (result, started.elapsed())
@@ -2897,132 +2781,7 @@ mod evidence_wire_tests {
         assert_eq!(result, Err(Error::Authority));
         assert!(elapsed < Duration::from_secs(2));
     }
-    #[test]
-    fn s23_coordinator_scope_is_exact_and_response_trickle_cannot_reset_deadline() {
-        use std::{
-            io::{Read, Write},
-            os::unix::net::UnixStream,
-            path::Path,
-            time::{Duration, Instant},
-        };
-        let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01");
-        for suffix in [
-            "p/c.sock",
-            "p2/c.sock",
-            "s/c.sock",
-            "rescue-01/p/c.sock",
-            "rescue-01/s/c.sock",
-            "rescue-01/j2/c.sock",
-            "rescue-01/j3/c.sock",
-        ] {
-            assert!(s23_coordinator_endpoint(&root.join(suffix)));
-        }
-        for suffix in [
-            "rescue-02/p/c.sock",
-            "rescue-01/p2/c.sock",
-            "rescue-01/j1/c.sock",
-            "rescue-01/j4/c.sock",
-            "rescue-01/j20/c.sock",
-            "rescue-02/j2/c.sock",
-            "j2/c.sock",
-            "rescue-01/j2/other.sock",
-            "rescue-01/j2/c.sock/extra",
-            "rescue-01/j2/./c.sock",
-            "rescue-01/j2//c.sock",
-            "rescue-01/j2/../j2/c.sock",
-            "rescue-01/j30/c.sock",
-            "rescue-02/j3/c.sock",
-            "j3/c.sock",
-            "rescue-01/j3/other.sock",
-            "rescue-01/j3/c.sock/extra",
-            "rescue-01/j3/./c.sock",
-            "rescue-01/j3//c.sock",
-            "rescue-01/j3/../j3/c.sock",
-            "rescue-01/p/other.sock",
-            "rescue-01/p/./c.sock",
-            "rescue-01/p//c.sock",
-            "elsewhere/c.sock",
-        ] {
-            assert!(!s23_coordinator_endpoint(&root.join(suffix)));
-        }
-        assert_eq!(
-            s23_coordinator_budget(3, Capacity::S18LabV1),
-            Duration::from_secs(900)
-        );
-        assert_eq!(
-            s23_coordinator_budget(32, Capacity::S18LabV1),
-            Duration::from_secs(900)
-        );
-        for op in [1, 2, 17, 18, 19, 20, 21, 23, 33, 34] {
-            assert_eq!(
-                s23_coordinator_budget(op, Capacity::S18LabV1),
-                Duration::from_secs(600)
-            );
-        }
-        for op in [4, 24] {
-            assert_eq!(
-                s23_coordinator_budget(op, Capacity::S18LabV1),
-                Duration::from_secs(120)
-            );
-        }
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let worker = std::thread::spawn(move || {
-            let started = Instant::now();
-            let result = coordinator_exchange_with_deadline(
-                client,
-                21,
-                b"component",
-                Capacity::S18LabV1,
-                Duration::from_millis(120),
-                true,
-            );
-            (result, started.elapsed())
-        });
-        let mut request = vec![];
-        peer.read_to_end(&mut request).unwrap();
-        assert!(request.starts_with(b"PNDR-NATIVE-COORD-v1\n"));
-        // Each byte arrives inside a per-read120ms budget, but the whole header
-        // must still stop at the original120ms end, before a complete response.
-        for byte in b"PNDR-NATIVE-COORD-RESULT-v1\n" {
-            if peer.write_all(&[*byte]).is_err() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let (result, elapsed) = worker.join().unwrap();
-        assert_eq!(result, Err(Error::Authority));
-        assert!(elapsed < Duration::from_millis(500));
-    }
 
-    #[test]
-    fn s23_publication_budget_matches_client_and_refuses_short_parent() {
-        use std::time::{Duration, Instant};
-        let budget = s23_coordinator_budget(3, Capacity::S18LabV1) + Duration::from_secs(10);
-        assert_eq!(budget, Duration::from_secs(910));
-        assert_eq!(
-            coordinator_timeout(3, Capacity::S18LabV1),
-            Duration::from_secs(120)
-        );
-        assert_eq!(
-            s23_coordinator_budget(3, Capacity::Legacy),
-            Duration::from_secs(120)
-        );
-        let now = Instant::now();
-        {
-            let _short = coordinator_request_scope(now + Duration::from_secs(909));
-            assert_eq!(coordinator_admit_budget(budget), Err(Error::Authority));
-        }
-        {
-            let _parent = coordinator_request_scope(now + Duration::from_secs(1000));
-            assert!(coordinator_admit_budget(budget).is_ok());
-            let short = now + Duration::from_secs(909);
-            let _short = coordinator_request_scope(short);
-            let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(3300));
-            assert_eq!(coordinator_parent_deadline(), Some(short));
-            assert_eq!(coordinator_admit_budget(budget), Err(Error::Authority));
-        }
-    }
     #[test]
     fn s28_all_copies_budget_preserves_shorter_and_expired_parent() {
         use std::time::{Duration, Instant};
@@ -3044,67 +2803,6 @@ mod evidence_wire_tests {
                 assert_eq!(coordinator_remaining_budget(budget), Err(Error::Authority));
             }
             assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
-        }
-    }
-    #[test]
-    fn s23_retained_financial_budget_preserves_probe_and_full_parent_admission() {
-        use std::{
-            path::Path,
-            time::{Duration, Instant},
-        };
-        let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01");
-        for op in [3, 17, 21] {
-            let budget = s23_selected_coordinator_budget(
-                &root.join("rescue-01/p/c.sock"),
-                op,
-                Capacity::S18LabV1,
-            ) + Duration::from_secs(10);
-            assert_eq!(budget, Duration::from_secs(1810));
-            for name in [
-                "p/c.sock",
-                "rescue-01/s/c.sock",
-                "rescue-01/j3/c.sock",
-                "rescue-01/p/../p/c.sock",
-                "rescue-01/p//c.sock",
-            ] {
-                assert_eq!(
-                    s23_selected_coordinator_budget(&root.join(name), op, Capacity::S18LabV1),
-                    Duration::from_secs(if op == 3 { 900 } else { 600 })
-                );
-            }
-            assert_eq!(
-                s23_selected_coordinator_budget(
-                    &root.join("rescue-01/p/c.sock"),
-                    op,
-                    Capacity::Legacy
-                ),
-                coordinator_timeout(op, Capacity::Legacy)
-            );
-            let now = Instant::now();
-            {
-                let _ample = coordinator_request_scope(now + Duration::from_secs(21600));
-                assert!(coordinator_admit_budget(budget).is_ok());
-            }
-            let _short = coordinator_request_scope(now + Duration::from_secs(1809));
-            let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(10800));
-            assert_eq!(coordinator_admit_budget(budget), Err(Error::Authority));
-            assert!(coordinator_admit_budget(Duration::from_secs(610)).is_ok());
-        }
-        for op in [32, 33] {
-            assert_eq!(
-                s23_selected_coordinator_budget(
-                    &root.join("rescue-01/s/c.sock"),
-                    op,
-                    Capacity::S18LabV1
-                ),
-                Duration::from_secs(1800)
-            );
-            for name in ["s/c.sock", "rescue-01/p/c.sock", "rescue-01/j3/c.sock"] {
-                assert_eq!(
-                    s23_selected_coordinator_budget(&root.join(name), op, Capacity::S18LabV1),
-                    Duration::from_secs(if op == 32 { 900 } else { 600 })
-                );
-            }
         }
     }
 

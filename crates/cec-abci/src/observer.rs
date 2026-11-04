@@ -903,9 +903,7 @@ pub(crate) fn replay_batch_controlled(
                     other => ReplayError::from(other),
                 })?;
             last_header_app_hash = id(&block.header_app_hash_hex)?;
-            let consensus_time = if genesis.ledger().descriptor().swaps_enabled()
-                || genesis.ledger().staking().is_some()
-            {
+            let consensus_time = if genesis.ledger().staking().is_some() {
                 if block.prefix.time_seconds < 0 {
                     return Err(ReplayError::Evidence);
                 }
@@ -1243,10 +1241,11 @@ impl VerifiedReplay {
     pub(crate) fn into_full_ledger(self) -> Ledger {
         self.ledger
     }
-    /// Timestamp from the independently signed native header. Legacy histories
-    /// retain their existing evaluator semantics and expose no swap time.
+    /// Staking timestamp from the independently signed native header.
     pub fn consensus_time(&self) -> Option<ConsensusTime> {
-        (self.ledger.descriptor().swaps_enabled() || self.ledger.staking().is_some())
+        self.ledger
+            .staking()
+            .is_some()
             .then(|| self.prefix.consensus_time())
     }
     pub fn native_tip(&self) -> Id {
@@ -1266,45 +1265,6 @@ impl VerifiedReplay {
     }
     pub(crate) fn prefix(&self) -> &NativePrefix {
         &self.prefix
-    }
-}
-
-#[cfg(test)]
-mod deadline_tests {
-    use super::*;
-    #[test]
-    #[ignore = "requires exact retained public S2 genesis; no signer or helper launch"]
-    fn expired_replay_deadline_refuses_before_executable_inspection() {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("CEC_S2_PUBLIC_FIXTURE_ROOT").expect("exact public fixture root"),
-        );
-        assert!(root.is_absolute());
-        let crypto = Arc::new(cec_crypto::NativeCrypto::checked_new().unwrap());
-        let read = |name: &str| {
-            let path = root.join(name);
-            let metadata = std::fs::symlink_metadata(&path).unwrap();
-            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
-            assert!(metadata.len() <= 64 * 1024 * 1024);
-            std::fs::read(path).unwrap()
-        };
-        let ledger = Ledger::initialize(
-            &crypto,
-            &read("descriptor.json"),
-            &read("genesis.json"),
-            &read("genesis.bin"),
-        )
-        .unwrap();
-        let genesis = ApplicationGenesis::from_verified_ledger_for_test(ledger, crypto);
-        let missing = root.join("deadline-test-no-such-helper");
-        assert!(!missing.exists());
-        let result =
-            VerifiedReplay::replay_until(&genesis, &missing, &missing, &missing, 1, Instant::now());
-        let Err(ReplayError::Observed { source, work }) = result else {
-            panic!("expired absolute replay deadline was renewed");
-        };
-        assert!(matches!(*source, ReplayError::Native(NativeError::Timeout)));
-        assert_eq!(work.verifier_pin_files, 0);
-        assert_eq!(work.native_files, 0);
     }
 }
 

@@ -455,14 +455,9 @@ impl CheckedLocalSelection {
 }
 
 /// Archive envelope admission is an explicit local deployment selection.
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveCodecSettings {
-    #[default]
-    J3,
-    J4,
-    J5,
-    J6,
     S28LocalV1,
     #[serde(rename = "dpos_i5_local_v1")]
     DposI5LocalV1,
@@ -470,10 +465,6 @@ pub enum ArchiveCodecSettings {
 impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
     fn from(value: ArchiveCodecSettings) -> Self {
         match value {
-            ArchiveCodecSettings::J3 => Self::J3,
-            ArchiveCodecSettings::J4 => Self::J4,
-            ArchiveCodecSettings::J5 => Self::J5,
-            ArchiveCodecSettings::J6 => Self::J6,
             ArchiveCodecSettings::S28LocalV1 => Self::S28LocalV1,
             ArchiveCodecSettings::DposI5LocalV1 => Self::DposI5LocalV1,
         }
@@ -490,7 +481,6 @@ pub struct RecipientServiceSettings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
-    #[serde(default)]
     pub archive_codec: ArchiveCodecSettings,
     #[serde(default)]
     pub current_local_plan: Option<PinnedFile>,
@@ -2089,19 +2079,15 @@ mod archive_codec_settings_tests {
     }
 
     #[test]
-    fn archive_codec_is_explicit_and_defaults_to_j3() {
+    fn archive_codec_is_explicit_and_refuses_retired_readers() {
         use cec_abci::pndr_transport::ArchiveCodec;
-        assert_eq!(
-            ArchiveCodec::from(ArchiveCodecSettings::default()),
-            ArchiveCodec::J3
-        );
-        let j4: ArchiveCodecSettings = serde_json::from_str("\"j4\"").unwrap();
-        assert_eq!(ArchiveCodec::from(j4), ArchiveCodec::J4);
-        let j5: ArchiveCodecSettings = serde_json::from_str("\"j5\"").unwrap();
-        assert_eq!(ArchiveCodec::from(j5), ArchiveCodec::J5);
-        let j6: ArchiveCodecSettings = serde_json::from_str("\"j6\"").unwrap();
-        assert_eq!(ArchiveCodec::from(j6), ArchiveCodec::J6);
-        assert!(serde_json::from_str::<ArchiveCodecSettings>("\"unknown\"").is_err());
+        for old in ["j3", "j4", "j5", "j6", "unknown"] {
+            assert!(serde_json::from_str::<ArchiveCodecSettings>(&format!("\"{old}\"")).is_err());
+        }
+        let nam: ArchiveCodecSettings = serde_json::from_str("\"s28_local_v1\"").unwrap();
+        assert_eq!(ArchiveCodec::from(nam), ArchiveCodec::S28LocalV1);
+        let dpos: ArchiveCodecSettings = serde_json::from_str("\"dpos_i5_local_v1\"").unwrap();
+        assert_eq!(ArchiveCodec::from(dpos), ArchiveCodec::DposI5LocalV1);
     }
 }
 

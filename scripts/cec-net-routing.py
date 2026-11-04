@@ -56,7 +56,7 @@ def checked_inputs(context, roster, limits):
     for key in CONTEXT_KEYS - {'run_id', 'mode'}:
         require(type(context[key]) is str and re.fullmatch('[0-9a-f]{64}', context[key]),
                 'ROUTE_CONTEXT_HASH')
-    require(context['mode'] in ('cec', 'bft-control'), 'ROUTE_MODE')
+    require(context['mode'] == 'cec', 'ROUTE_MODE')
     require(type(roster) is list and 1 <= len(roster) <= MAX_VALIDATORS, 'ROUTE_ROSTER_BOUND')
     names, native_ids, cec_ids, ports = set(), set(), set(), set()
     for row in roster:
