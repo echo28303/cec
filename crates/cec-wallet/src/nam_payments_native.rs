@@ -4922,6 +4922,9 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         == Some(std::ffi::OsStr::new(FRESH_SUPPLY_ROOT))
         || std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
             == Some(std::ffi::OsStr::new(RECOVERY_ROOT))
+        || std::env::var_os("CEC_NAM_PAYMENTS_ROOT").is_some_and(|root| {
+            cec_core::pndr_nam_s10_binding::is_fixture_root(Path::new(&root))
+        })
     {
         7_200_000_000_000
     } else {
