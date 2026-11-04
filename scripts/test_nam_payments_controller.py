@@ -77,6 +77,34 @@ class ControllerChecks(unittest.TestCase):
                         native_ready=lambda _:self.fail('expired continuation started native'))
             self.assertEqual(capture.children,[])
 
+    def test_fee_continue_finishes_post_eof_capture_within_original_parent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);worker=root/'worker'
+            worker.write_text('#!'+sys.executable+'\nimport os,time\nos.close(int(os.environ["CEC_NAM_NATIVE_READY_FD"]))\ntime.sleep(2.2)\nprint("1 passed; 0 failed; 0 ignored\\nNAM_S07_PHASE_PASS")\n')
+            worker.chmod(0o700);capture=controller.Capture(root/'captures')
+            deadline=time.monotonic_ns()+5_000_000_000
+            with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOTS',(root,)):
+                folder=controller.phase(capture,{'wallet_test':{'path':str(worker)}},'fee-continue-t',
+                    native_ready=lambda _:self.fail('post-capture readback started native'),
+                    native_ready_deadline_ns=deadline)
+            self.assertTrue(controller.read(folder/'wait.json')['completed_without_native_ready'])
+            self.assertEqual(controller.read(folder/'native-ready-parent.json')['deadline_monotonic_ns'],deadline)
+            capture.stop()
+
+    def test_post_eof_capture_cannot_renew_expired_parent(self):
+        script='import os,time;os.close(int(os.environ["CEC_NAM_NATIVE_READY_FD"]));time.sleep(3)'
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);capture=controller.Capture(root/'captures')
+            deadline=time.monotonic_ns()+200_000_000;began=time.monotonic()
+            with self.assertRaisesRegex(RuntimeError,'ORIGINAL_NATIVE_READY_PARENT_EXPIRED'):
+                capture.call('expired-post-eof',[sys.executable,'-c',script],timeout=5,
+                    native_ready=lambda _:self.fail('expired post-capture started native'),
+                    native_ready_deadline_ns=deadline,completed_without_ready=True)
+            self.assertLess(time.monotonic()-began,2)
+            self.assertEqual(controller.read(root/'captures/expired-post-eof/native-ready-parent.json')['deadline_monotonic_ns'],deadline)
+            self.assertNotEqual(controller.read(root/'captures/expired-post-eof/wait.json')['actual_exit'],0)
+            capture.stop()
+
     def test_ready_handoff_still_requires_actual_go(self):
         script = ('import os,socket; assert "CEC_NAM_NATIVE_READY_LAUNCHER" not in os.environ; '
                   's=socket.socket(fileno=int(os.environ["CEC_NAM_NATIVE_READY_FD"])); '
@@ -529,6 +557,49 @@ class FeeContinuationChecks(unittest.TestCase):
             with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOTS',(root,)):
                 with self.assertRaisesRegex(RuntimeError,'FEE_COMPLETED_RESULT_RETAINED_NO_NATIVE_RESTART'):
                     journey.execute_fees(resume=True)
+
+    def test_retained_reserve_skips_owner_after_node_queries_but_uncertified_c_still_runs(self):
+        import threading
+        for pending_c in (False,True):
+            with self.subTest(pending_c=pending_c),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);(root/'history').mkdir();(root/'history/block-2.json').write_bytes(b'original')
+                controller.save(root/'runtime.json',dict(journey='fees'))
+                controller.save(root/'forecast.json',dict(controller_seconds=86400))
+                for marker in ('create-result.json','setup-result.json','contacts-result.json','supply-provisioned.json',
+                               'fee-history-forecast.json','fee-private-capacity.json'):
+                    controller.save(root/marker,dict(retained=True))
+                controller.save(root/'fee-operation-t.json',dict(command='original-t'))
+                controller.save(root/'fee-t-continued-snapshot.json',dict(observation=dict(transaction='11'*32)))
+                controller.save(root/'fee-t-reserved.json',dict(result='fee_evidence',command_id='original-t',
+                    evidence=dict(transaction_id_hex='11'*32,reserve_b64='b3JpZ2luYWw=',group_b64=None)))
+                if pending_c:controller.save(root/'fee-operation-c.json',dict(command='original-c'))
+                journey=object.__new__(controller.Journey);journey.runtime=dict(journey='fees')
+                journey.run=SimpleNamespace(manifest=dict(validators=[dict(operator_id=f'v{i:03}') for i in range(4)]),
+                    native_preflight=lambda node:dict(height=2,engine_may_have_signed=False))
+                journey.capture=SimpleNamespace(stop=lambda:[]);journey.stop_clock=threading.Event()
+                journey.clock_thread=None;journey.clock_error=None
+                journey.clock=lambda **kwargs:None;journey.start_providers=lambda:None;journey.fee_ready=lambda:None
+                journey.lifecycle=lambda label,operation,**kwargs:dict(status='NATIVE_PAUSED' if operation=='pause_native' else 'STOPPED')
+                queries=[];phases=[]
+                def api(index,operation,**kwargs):
+                    self.assertEqual(operation,'get_payment_status');queries.append((index,kwargs['tx_id_hex']))
+                    return dict(status='RESERVED_NOT_PUBLISHED')
+                journey.api=api
+                def phase(name,*args,**kwargs):
+                    phases.append(name)
+                    if name=='fee-capture-c':
+                        controller.save(root/'fee-c-captured-snapshot.json',dict(observation=dict(transaction=None)))
+                        return
+                    self.assertEqual(name,'fee-continue-c' if pending_c else 'fee-submit-c')
+                    raise RuntimeError('STOP_BEFORE_UNCERTIFIED_C')
+                journey.fee_phase=phase
+                with patch.object(controller,'ROOT',root),patch.object(controller,'FEE_ROOT',root/'primary'), \
+                     patch.object(controller,'FEE_ROOTS',(root,)),patch.object(controller,'stopped_owned_handles',lambda run:None):
+                    with self.assertRaisesRegex(RuntimeError,'STOP_BEFORE_UNCERTIFIED_C'):
+                        journey.execute_fees(resume=True)
+                self.assertEqual(queries,[(i,'11'*32) for i in range(4)]*2)
+                self.assertNotIn('fee-continue-t',phases)
+                self.assertNotIn('fee-submit-t',phases)
 
     def test_every_optional_window_waits_for_an_actual_new_common_commit(self):
         with tempfile.TemporaryDirectory() as temporary:

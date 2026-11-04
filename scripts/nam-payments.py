@@ -406,12 +406,15 @@ class Capture:
                     except ConnectionResetError:
                         ready = b''
                     if ready == b'':
-                        # Let the failed owner finish its closed diagnostic and
-                        # actor report before cleanup sends a signal. EOF still
-                        # refuses the handoff and never starts native services.
+                        # An allowed retained continuation can close its unused
+                        # handoff before finishing read-only capture work. Keep
+                        # its original parent while waiting for the actual exit.
                         try:
-                            process.wait(timeout=min(2, max(.001, deadline-time.monotonic())))
+                            remaining = max(.001, deadline-time.monotonic())
+                            process.wait(timeout=remaining if completed_without_ready else min(2, remaining))
                         except subprocess.TimeoutExpired:
+                            if completed_without_ready:
+                                raise RuntimeError('ORIGINAL_NATIVE_READY_PARENT_EXPIRED') from None
                             pass
                     if ready == b'' and completed_without_ready and process.poll() == 0:
                         ready_terminal = True
@@ -2380,6 +2383,15 @@ class Journey:
             # A durable candidate always gets a current native reconciliation
             # before another dispatch. Terminal local markers grant no retries.
             if self.fee_known_settlement((stage,)) is not None:return
+            certificate=ROOT/f'fee-{stage}-reserved.json'
+            if stage in ('t','u','c','l') and certificate.exists():
+                retained=read(certificate);evidence=retained.get('evidence',{})
+                public_bytes=evidence.get('reserve_b64' if stage in ('t','u') else 'group_b64')
+                need(retained.get('result')=='fee_evidence'
+                     and retained.get('command_id')==read(ROOT/f'fee-operation-{stage}.json')['command']
+                     and evidence.get('transaction_id_hex')==self.fee_tx(stage)
+                     and isinstance(public_bytes,str) and public_bytes,'FEE_EXACT_RETAINED_CERTIFICATE')
+                return
             if not (ROOT/f'fee-{stage}-terminal.json').exists():
                 self.fee_phase('fee-continue-'+stage if (ROOT/f'fee-operation-{stage}.json').exists() else 'fee-submit-'+stage,ready=start)
         def observe():
