@@ -2229,7 +2229,7 @@ class Journey:
         values.discard(None);need(len(values)==1,'FEE_ONE_ORIGINAL_ID_'+stage)
         return next(iter(values))
 
-    def fee_known_settlement(self,stages):
+    def fee_known_settlement(self,stages,await_inclusion=False):
         known={}
         for stage in stages:
             paths=list(ROOT.glob(f'fee-{stage}-*-snapshot.json'))
@@ -2242,6 +2242,8 @@ class Journey:
             tx=next(iter(transactions))
             rows=[self.api(index,'get_payment_status',tx_id_hex=tx) for index in range(4)]
             included=[row.get('status')=='CHECKPOINTED' for row in rows]
+            # Settlement may sample across commit; dispatch retains the strict default.
+            if await_inclusion and any(included) and not all(included):return None
             need(all(included) or not any(included),'FEE_CURRENT_NODES_MUST_RECONCILE_BEFORE_DISPATCH')
             if all(included):
                 heights={row['checkpoint_height'] for row in rows}
@@ -2252,7 +2254,7 @@ class Journey:
 
     def fee_settlement(self,stages,ready=None):
         cut=ROOT/('fee-cut-'+'-'.join(stages)+'.json')
-        known=self.fee_known_settlement(stages)
+        known=self.fee_known_settlement(stages,await_inclusion=True)
         if cut.exists():
             retained=read(cut)
             need(known is not None and retained['transactions']=={stage:row[0] for stage,row in known.items()}
@@ -2265,7 +2267,7 @@ class Journey:
             if ready is not None:ready()
             def current():
                 self.fee_ready()
-                return self.fee_known_settlement(stages)
+                return self.fee_known_settlement(stages,await_inclusion=True)
             known=self.until(current,lambda row:row is not None,'FEE_NATIVE_FINALITY',seconds=240)
         heights={row[1] for row in known.values()}
         if len(stages)>1:need(len(heights)==1,'FEE_ATOMIC_SAME_CHECKPOINT')

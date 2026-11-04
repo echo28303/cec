@@ -507,14 +507,14 @@ class FeeContinuationChecks(unittest.TestCase):
                 for kind in ('block','commit'):(root/'history'/f'{kind}-{height}.json').write_bytes(b'original')
             controller.save(root/'fee-cut-t-c.json',dict(transactions={'t':'11'*32,'c':'22'*32},checkpoints={'t':4,'c':4},through=5))
             journey=object.__new__(controller.Journey);journey.fee_height=2
-            journey.fee_known_settlement=lambda stages:{'t':('11'*32,4),'c':('22'*32,4)}
+            journey.fee_known_settlement=lambda stages,**kwargs:{'t':('11'*32,4),'c':('22'*32,4)}
             journey.history=lambda height:self.fail('retained signed bytes must be reused')
             journey.fee_ready=lambda:self.fail('no new native readiness/dispatch')
             with patch.object(controller,'ROOT',root):
                 cut=journey.fee_settlement(('t','c'),ready=lambda:self.fail('no engine restart for retained finality'))
                 self.assertEqual(cut,5);self.assertEqual(journey.fee_height,5)
                 (root/'history/commit-6.json').write_bytes(b'original')
-                journey.fee_known_settlement=lambda stages:{'t':('11'*32,4),'c':('22'*32,5)}
+                journey.fee_known_settlement=lambda stages,**kwargs:{'t':('11'*32,4),'c':('22'*32,5)}
                 with self.assertRaisesRegex(RuntimeError,'RETAINED_FINALITY_CUT'):journey.fee_settlement(('t','c'))
 
     def test_retained_resume_starts_original_then_pauses_without_redispatch(self):
@@ -727,14 +727,36 @@ class FeeContinuationChecks(unittest.TestCase):
             self.assertEqual(len(events),5)
             self.assertEqual(records[0][1]['height'],9)
 
-    def test_partial_current_node_inclusion_refuses_before_retry(self):
+    def test_partial_inclusion_is_strict_before_dispatch_and_waits_during_settlement(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary)
+            root=Path(temporary);(root/'history').mkdir()
+            for height in range(1,7):
+                for kind in ('block','commit'):(root/'history'/f'{kind}-{height}.json').write_bytes(b'original')
             controller.save(root/'fee-t-reserved-snapshot.json',dict(observation=dict(transaction='11'*32)))
-            journey=object.__new__(controller.Journey)
-            journey.api=lambda index,*args,**kwargs:dict(status='CHECKPOINTED',checkpoint_height=4) if index==0 else dict(status='RESERVED')
+            journey=object.__new__(controller.Journey);journey.fee_height=2;common=[False]
+            journey.api=lambda index,*args,**kwargs:dict(status='CHECKPOINTED',checkpoint_height=4) if common[0] or index==0 else dict(status='RESERVED')
+            journey.fee_ready=lambda:None
+            journey.history=lambda _:self.fail('signed prefix already retained')
+            polls=[]
+            def until(action,predicate,code,seconds):
+                self.assertEqual((code,seconds),('FEE_NATIVE_FINALITY',240))
+                first=action();polls.append(first);self.assertIsNone(first)
+                self.assertFalse(predicate(first));self.assertEqual(journey.fee_height,2)
+                self.assertFalse((root/'fee-cut-t.json').exists())
+                common[0]=True;settled=action();self.assertTrue(predicate(settled));return settled
+            journey.until=until
             with patch.object(controller,'ROOT',root):
                 with self.assertRaisesRegex(RuntimeError,'RECONCILE_BEFORE_DISPATCH'):journey.fee_known_settlement(('t',))
+                self.assertIsNone(journey.fee_known_settlement(('t',),await_inclusion=True))
+                controller.save(root/'fee-cut-t.json',dict(transactions={'t':'11'*32},checkpoints={'t':4},through=5))
+                with self.assertRaisesRegex(RuntimeError,'RETAINED_FINALITY_CUT'):
+                    journey.fee_settlement(('t',),ready=lambda:self.fail('retained cut mismatch must not start native'))
+                self.assertEqual(polls,[])
+                (root/'fee-cut-t.json').unlink()
+                self.assertEqual(journey.fee_settlement(('t',)),5)
+                self.assertEqual(journey.fee_height,5)
+                self.assertEqual(controller.read(root/'fee-cut-t.json')['transactions'],{'t':'11'*32})
+                self.assertEqual(polls,[None])
 
 
 if __name__ == '__main__':
