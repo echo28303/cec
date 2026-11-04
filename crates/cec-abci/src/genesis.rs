@@ -331,6 +331,55 @@ impl ApplicationGenesis {
             5,
         )
     }
+    /// A separate, descriptor-bound local permit selects NAM-S12 native financial admission. An
+    /// ordinary NAM authorization can never open this unfinished public profile.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_nam_s12_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_nam_s12_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_nam_s12_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_financial_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            cancel,
+            deadline,
+            13,
+        )
+    }
     /// A separate, descriptor-bound local permit selects NAM-S10 native financial admission. An
     /// ordinary NAM authorization can never open this unfinished public profile.
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -653,6 +702,9 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         match profile {
+            13 => genesis
+                .ledger
+                .authorize_nam_s12_local(authorization, expected_engine_sha256)?,
             12 => genesis
                 .ledger
                 .authorize_nam_s10_local(authorization, expected_engine_sha256)?,
@@ -833,7 +885,8 @@ impl ApplicationGenesis {
         }
         if let Some(staking) = ledger.staking() {
             let profile = staking.config().local_profile;
-            let fixed_four = profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
+            let fixed_four = profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
+                || profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP3Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
                 || profile == cec_core::pndr_s28_capacity::DposP6Local::identity()

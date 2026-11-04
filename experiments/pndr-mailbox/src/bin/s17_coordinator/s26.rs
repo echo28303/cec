@@ -219,10 +219,14 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     l::need(l::read(&original, 160)?.as_slice() == driver.sender.pair.original)?;
     let root = driver.sender.work.parent().ok_or(Error::Denied)?;
     let recovery_root = l::current_local_root(&driver.sender.work)
-        .filter(|run| l::is_dpos_same_pair_recovery_root(run));
+        .filter(|run| l::is_current_same_pair_recovery_root(run));
     l::need(
         root == if let Some(recovery_root) = recovery_root {
-            recovery_root.join("p")
+            recovery_root.join(if l::is_nam_s12_root(&recovery_root) {
+                "q"
+            } else {
+                "p"
+            })
         } else {
             Path::new(l::PRIVATE_DPOS_I5).join("r")
         },

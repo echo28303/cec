@@ -121,13 +121,12 @@ pub(crate) async fn control_nam_s10(
     action: cec_api::dpos_p6::Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
-    control_for_profile(
-        node,
-        action.into(),
-        authorization,
-        cec_core::pndr_s28_capacity::NamS10Local::identity(),
-    )
-    .await
+    let profile = if node.descriptor.nam_s12_local() {
+        cec_core::pndr_s28_capacity::NamS12Local::identity()
+    } else {
+        cec_core::pndr_s28_capacity::NamS10Local::identity()
+    };
+    control_for_profile(node, action.into(), authorization, profile).await
 }
 
 pub(crate) async fn control_p6(

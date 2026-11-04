@@ -437,6 +437,36 @@ pub(super) struct StartupPendingNative {
     control: p::Id,
 }
 impl StartupPendingNative {
+    pub(super) fn permits_s12_pending_discovery(
+        &self,
+        op: u8,
+        body: &[u8],
+        work: &Path,
+        capacity: w::Capacity,
+    ) -> bool {
+        op == 32 && body.is_empty() && self.is_s12_fenced_pre_statement_history(work, capacity)
+    }
+    pub(super) fn is_s12_fenced_pre_statement_history(
+        &self,
+        work: &Path,
+        capacity: w::Capacity,
+    ) -> bool {
+        s12_same_pair_work(work)
+            && capacity == w::Capacity::DposI5LocalV1
+            && self.serial > 1
+            && self.serial <= w::S28Local::MAX_PUBLICATIONS as u64
+            && !self.unsealed
+            && !self.reconciled
+            && self.statement.is_none()
+            && self.binding.command_kind == 2
+            && self.binding.parent != [0; 32]
+            && self.binding.head != self.binding.parent
+            && self.intent.is_empty()
+            && self.control == [0; 32]
+            && self.pre_statement.as_ref().is_some_and(|data| {
+                data.stage == PreStatementStage::ParentBound && data.preflight.is_none()
+            })
+    }
     fn is_i5_sealed_private(&self, work: &Path, capacity: w::Capacity) -> bool {
         capacity == w::Capacity::DposI5LocalV1
             && work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
@@ -589,7 +619,12 @@ impl StartupPendingNative {
         let Some(statement) = self.statement.as_ref() else {
             return l::need(
                 current_nam_sender(work)
-                    && bare_pending_parent_matches(&self.binding, &current.statement, pair_id),
+                    && pre_statement_parent_matches(
+                        work,
+                        &self.binding,
+                        &current.statement,
+                        pair_id,
+                    ),
             );
         };
         let matches = (if self.binding.command_kind == 1 {
@@ -833,6 +868,37 @@ fn current_nam_sender(work: &Path) -> bool {
                 .any(|owner| work == root.join(owner).join("send"))
     })
 }
+fn s12_same_pair_work(work: &Path) -> bool {
+    l::current_local_root(work).is_some_and(|root| {
+        l::is_nam_s12_root(&root) && work.as_os_str() == root.join("q/send").as_os_str()
+    })
+}
+fn s12_history_parent_matches(
+    work: &Path,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    s12_same_pair_work(work)
+        && parent.capacity == w::Capacity::DposI5LocalV1
+        && matches!(parent.kind, w::PUBLISH | w::FENCE)
+        && parent.pair == pair
+        && binding.command_kind == 2
+        && binding.parent == parent.native.head
+        && binding.head != binding.parent
+        && binding.public_record != parent.native.public_record
+        && binding.private_manifest != parent.native.private_manifest
+        && (parent.kind != w::FENCE || parent.native.parent == parent.native.head)
+}
+fn pre_statement_parent_matches(
+    work: &Path,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    bare_pending_parent_matches(binding, parent, pair)
+        || s12_history_parent_matches(work, binding, parent, pair)
+}
 // A NAM history candidate may be retained as quarantined DATA on same-owner
 // startup. This does not authorize its public change: discovery can finish an
 // existing signed COMMIT, but an undecided candidate waits for the original
@@ -852,15 +918,19 @@ fn nam_history_pending_parent_matches(
                 .any(|owner| work == root.join(owner).join("send"))
     }) && parent.capacity == statement.capacity
         && statement.kind == w::PUBLISH
-        && parent.kind == w::PUBLISH
+        && (parent.kind == w::PUBLISH || s12_same_pair_work(work) && parent.kind == w::FENCE)
         && statement.native.command_kind == 2
         && statement.native == *binding
         && statement.pair == pair
         && parent.pair == pair
         && statement.native.parent == parent.native.head
         && statement.native.head != statement.native.parent
-        && statement.generation == parent.generation
-        && statement.session == parent.session
+        && (if parent.kind == w::FENCE {
+            parent.generation.checked_add(1) == Some(statement.generation)
+                && statement.session == parent.next_session
+        } else {
+            statement.generation == parent.generation && statement.session == parent.session
+        })
         && statement.native.public_record != parent.native.public_record
         && statement.native.private_manifest != parent.native.private_manifest
 }
@@ -1156,14 +1226,21 @@ fn check_staging_writer(
     let writer = j::Capability12::parse(raw, &enrollment.pin, metrics)?;
     let fields = writer.fields();
     l::need(
-        parent.capacity == w::Capacity::S28LocalV1
-            && parent.kind == w::PUBLISH
+        matches!(parent.kind, w::PUBLISH | w::FENCE)
             && *fields
                 == cap_fields(
                     enrollment,
                     j::WRITER,
-                    parent.generation,
-                    parent.session,
+                    if parent.kind == w::FENCE {
+                        parent.generation.checked_add(1).ok_or(Error::Invalid)?
+                    } else {
+                        parent.generation
+                    },
+                    if parent.kind == w::FENCE {
+                        parent.next_session
+                    } else {
+                        parent.session
+                    },
                     fields.grant,
                 ),
     )
@@ -1172,7 +1249,12 @@ fn check_staging_writer(
 // invoke_owner may create a missing capture. Discovery only reads the exact
 // completed original capture; a fresh owner-open below uses a validation copy.
 fn check_staging_owner(driver: &Driver, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
-    let mut plan = b"PNDRS17A\x06".to_vec();
+    let mut plan = if driver.sender.pair.capacity == w::Capacity::DposI5LocalV1 {
+        b"PNDRS17A\x07"
+    } else {
+        b"PNDRS17A\x06"
+    }
+    .to_vec();
     plan.push(role);
     path_blob(&mut plan, &driver.sender.original)?;
     path_blob(&mut plan, &driver.owner_backend)?;
@@ -1236,21 +1318,20 @@ fn retained_pre_statement_seal(
     };
     for domain in 0..writers {
         let service = &driver.sender.services[domain];
-        let raw = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+        let raw = publication::retained_native_writer(&driver.sender, dir, domain)?;
         startup_pending_stage("PRE_STATEMENT_WRITER", || {
             check_staging_writer(&raw, &service.enrollment, parent, &driver.sender.m)
         })?;
         startup_pending_stage("PRE_STATEMENT_WRITER_RETAINED", || {
             l::need(
-                raw.as_slice()
-                    == l::read(
-                        &driver
-                            .sender
-                            .work
-                            .join(format!("native-{}/writer-{domain}", serial - 1)),
-                        j::CAP_LEN12,
-                    )?
-                    .as_slice()
+                (parent.kind == w::FENCE
+                    || raw.as_slice()
+                        == publication::retained_native_writer(
+                            &driver.sender,
+                            &driver.sender.work.join(format!("native-{}", serial - 1)),
+                            domain,
+                        )?
+                        .as_slice())
                     && service
                         .writer
                         .as_ref()
@@ -1369,6 +1450,41 @@ fn i5_unsealed_parent_matches(
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
     startup_pending_stage("LOAD_PENDING", || load_startup_pending_at(driver, false))
 }
+fn pending_predecessor(
+    driver: &Driver,
+    binding: &w::NativeBinding,
+    predecessor: &(w::Statement, Vec<u8>),
+) -> Result<(w::Statement, Vec<u8>)> {
+    if s12_same_pair_work(&driver.sender.work) && binding.command_kind == 2 {
+        let path = driver.sender.work.join("fence/committed");
+        if path.try_exists().map_err(|_| Error::StorageUnavailable)? {
+            let raw = l::read(&path, driver.sender.pair.capacity.max_body())?;
+            let fence = v::Transaction::parse(&raw, &driver.sender.pair)?;
+            let proof = certificate(&driver.sender.pair, &fence)?;
+            let parent = proof.statement();
+            if parent.generation == predecessor.0.generation {
+                l::need(
+                    parent.kind == w::FENCE
+                        && predecessor.0.kind == w::PUBLISH
+                        && parent.pair == predecessor.0.pair
+                        && parent.session == predecessor.0.session
+                        && parent.native.head == predecessor.0.native.head
+                        && parent.native.parent == parent.native.head
+                        && parent.native.private_manifest == predecessor.0.native.private_manifest
+                        && parent.native.public_record == predecessor.0.native.public_record
+                        && s12_history_parent_matches(
+                            &driver.sender.work,
+                            binding,
+                            parent,
+                            checked(driver.sender.pair.identity())?,
+                        ),
+                )?;
+                return Ok((parent.clone(), raw.to_vec()));
+            }
+        }
+    }
+    Ok(predecessor.clone())
+}
 fn load_startup_pending_at(
     driver: &Driver,
     original_s30_binding: bool,
@@ -1431,11 +1547,16 @@ fn load_startup_pending_at(
                 .try_exists()
                 .map_err(|_| Error::StorageUnavailable)?
         {
-            let (parent, parent_bytes) = predecessor.as_ref().ok_or(Error::MissingObject)?;
+            let (parent, parent_bytes) = pending_predecessor(
+                driver,
+                &binding,
+                predecessor.as_ref().ok_or(Error::MissingObject)?,
+            )?;
             startup_pending_stage("PRE_STATEMENT_PARENT", || {
-                l::need(bare_pending_parent_matches(
+                l::need(pre_statement_parent_matches(
+                    &driver.sender.work,
                     &binding,
-                    parent,
+                    &parent,
                     checked(driver.sender.pair.identity())?,
                 ))
             })?;
@@ -1455,8 +1576,8 @@ fn load_startup_pending_at(
                 driver,
                 serial,
                 &dir,
-                parent,
-                parent_bytes,
+                &parent,
+                &parent_bytes,
                 &descriptor,
                 &archive,
             )?;
@@ -1534,25 +1655,29 @@ fn load_startup_pending_at(
             )?,
             driver.sender.pair.capacity,
         ))?;
-        let (parent, parent_bytes) = predecessor.as_ref().ok_or(Error::MissingObject)?;
+        let (parent, parent_bytes) = pending_predecessor(
+            driver,
+            &binding,
+            predecessor.as_ref().ok_or(Error::MissingObject)?,
+        )?;
         l::need(
             (pending_parent_matches(
                 &statement,
                 &binding,
-                parent,
+                &parent,
                 checked(driver.sender.pair.identity())?,
             ) || (!original_s30_binding
                 && (i5_sealed_pending_parent_matches(
                     &driver.sender.work,
                     &statement,
                     &binding,
-                    parent,
+                    &parent,
                     checked(driver.sender.pair.identity())?,
                 ) || nam_history_pending_parent_matches(
                     &driver.sender.work,
                     &statement,
                     &binding,
-                    parent,
+                    &parent,
                     checked(driver.sender.pair.identity())?,
                 ))))
                 && l::read(
@@ -1605,6 +1730,170 @@ fn load_startup_pending_at(
 #[cfg(test)]
 mod startup_pending_tests {
     use super::*;
+    #[test]
+    #[ignore = "stopped S12 pre-FENCE-successor retained DATA; read-only and no services"]
+    fn s12_retained_fence_restart_preserves_candidate_and_old_writer_capture() -> Result<()> {
+        let run =
+            PathBuf::from(std::env::var_os("CEC_NAM_S12_AUTHORITY_ROOT").ok_or(Error::Denied)?);
+        l::need(l::is_nam_s12_root(&run))?;
+        let root = run.join("q");
+        let work = root.join("send");
+        let inputs = run.join("restored/bob/original-inputs");
+        // Existing public identity is mandatory, so load_original_bytes cannot
+        // create even that DATA leaf during this diagnostic.
+        l::need(root.join("original").is_file() && root.join("recv").is_dir())?;
+        let mut paths = Vec::new();
+        for dir in [work.join("native-11"), work.join("fence")] {
+            for entry in std::fs::read_dir(dir).map_err(|_| Error::StorageUnavailable)? {
+                let path = entry.map_err(|_| Error::StorageUnavailable)?.path();
+                l::need(path.is_file())?;
+                paths.push(path);
+            }
+        }
+        paths.extend([
+            run.join("restored/bob/same-pair-fence"),
+            run.join("restored/bob/writer-context"),
+            root.join("original"),
+        ]);
+        let snapshot = || -> Result<Vec<p::Id>> {
+            paths
+                .iter()
+                .map(|path| {
+                    Ok(p::hash(
+                        &l::read(path, w::S28Local::RAW_ARCHIVE_BYTES as usize)?,
+                        &Metrics::default(),
+                    ))
+                })
+                .collect()
+        };
+        let before = snapshot()?;
+        let pin = l::read(&root.join("archive-worker-pin"), 2048)?;
+        let mut pin = l::Cursor::new(&pin);
+        let worker =
+            PathBuf::from(std::str::from_utf8(pin.blob(1000)?).map_err(|_| Error::Invalid)?);
+        let hash = pin.array()?;
+        pin.end()?;
+        let kit = l::read(&root.join("original-recovery-kit"), 16384)?;
+        let mut driver = load_original_bytes(
+            &kit,
+            &root,
+            inputs.join("software-backend"),
+            run.join("clock"),
+            &worker,
+            hash,
+            true,
+        )?;
+        driver.sender.original = inputs.join("original");
+        let current = v::Transaction::parse(
+            &l::read(
+                &work.join("fence/committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?,
+            &driver.sender.pair,
+        )?;
+        let proof = certificate(&driver.sender.pair, &current)?;
+        let writers = saved_fence_writers(&driver.sender, &proof)?;
+        for (service, writer) in driver.sender.services.iter_mut().zip(writers) {
+            service.writer = Some(writer);
+        }
+        let pending = load_startup_pending(&driver)?.ok_or(Error::Denied)?;
+        l::need(
+            pending.serial == 11
+                && pending.statement.is_none()
+                && pending.binding.command_kind == 2
+                && pending
+                    .pre_statement
+                    .as_ref()
+                    .is_some_and(|data| data.stage == PreStatementStage::ParentBound),
+        )?;
+        pending.check_uncommitted_parent(&work, &driver.sender.pair, &current)?;
+        pending.check_uncommitted_serial(10)?;
+        assert!(pending.is_s12_fenced_pre_statement_history(&work, driver.sender.pair.capacity));
+        assert!(pending.permits_s12_pending_discovery(32, &[], &work, driver.sender.pair.capacity));
+        assert!(!pending.permits_s12_pending_discovery(
+            32,
+            &[0],
+            &work,
+            driver.sender.pair.capacity
+        ));
+        for op in [3, 21, 33, 36, 44, 255] {
+            assert!(!pending.permits_s12_pending_discovery(
+                op,
+                &[],
+                &work,
+                driver.sender.pair.capacity
+            ));
+        }
+        assert!(
+            !pending.is_s12_fenced_pre_statement_history(
+                &run.join("p/send"),
+                driver.sender.pair.capacity
+            )
+        );
+        assert!(!pending.is_s12_fenced_pre_statement_history(&work, w::Capacity::S28LocalV1));
+        let mut wrong_pending = pending.clone();
+        wrong_pending.reconciled = true;
+        assert!(
+            !wrong_pending.is_s12_fenced_pre_statement_history(&work, driver.sender.pair.capacity)
+        );
+        wrong_pending = pending.clone();
+        wrong_pending.binding.command_kind = 1;
+        assert!(
+            !wrong_pending.is_s12_fenced_pre_statement_history(&work, driver.sender.pair.capacity)
+        );
+        wrong_pending = pending.clone();
+        wrong_pending
+            .pre_statement
+            .as_mut()
+            .ok_or(Error::Denied)?
+            .stage = PreStatementStage::Opened;
+        assert!(
+            !wrong_pending.is_s12_fenced_pre_statement_history(&work, driver.sender.pair.capacity)
+        );
+        let dir = work.join("native-11");
+        for domain in 0..2 {
+            let old = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+            let effective = publication::retained_native_writer(&driver.sender, &dir, domain)?;
+            l::need(
+                old.as_slice() != effective.as_slice()
+                    && effective.as_slice()
+                        == driver.sender.services[domain]
+                            .writer
+                            .as_ref()
+                            .ok_or(Error::Denied)?
+                            .bytes(),
+            )?;
+        }
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend(pending.binding.archive_length.to_be_bytes());
+        request.extend(
+            l::read(
+                &dir.join("archive"),
+                w::S28Local::RAW_ARCHIVE_BYTES as usize,
+            )?
+            .as_slice(),
+        );
+        pending.check_request(&request)?;
+        request[32] ^= 1;
+        assert!(pending.check_request(&request).is_err());
+        let mut wrong = pending.binding.clone();
+        wrong.parent[0] ^= 1;
+        assert!(!pre_statement_parent_matches(
+            &work,
+            &wrong,
+            proof.statement(),
+            checked(driver.sender.pair.identity())?
+        ));
+        assert!(!pre_statement_parent_matches(
+            &run.join("p/send"),
+            &pending.binding,
+            proof.statement(),
+            checked(driver.sender.pair.identity())?
+        ));
+        assert!(snapshot()? == before);
+        Ok(())
+    }
     fn statement() -> w::Statement {
         w::Statement {
             capacity: w::Capacity::S28LocalV1,
@@ -2607,6 +2896,11 @@ mod startup_pending_tests {
     {
         check_original_pair_published_restart(l::PRIVATE_DPOS_P11)
     }
+    #[test]
+    fn nam_s12_bob_restart_requires_complete_authenticated_successor() -> Result<()> {
+        check_original_pair_published_restart(l::PRIVATE_NAM_S12_PREFLIGHT)?;
+        check_original_pair_published_restart(l::PRIVATE_NAM_S12)
+    }
     fn check_original_pair_published_restart(selected_root: &str) -> Result<()> {
         let metrics = Metrics::default();
         let enrollments = [bare_writer_enrollment(0)?, bare_writer_enrollment(1)?];
@@ -2633,7 +2927,12 @@ mod startup_pending_tests {
         published.native.head = [51; 32];
         published.native.command_kind = 2;
         let current = signed_statement(&pair, published.clone(), 10, false)?;
-        let work = Path::new(selected_root).join("p/send");
+        let selected_role = if l::is_nam_s12_root(Path::new(selected_root)) {
+            "q"
+        } else {
+            "p"
+        };
+        let work = Path::new(selected_root).join(selected_role).join("send");
         let frame = |entries: &[&v::Transaction]| -> Result<Vec<u8>> {
             let mut out =
                 discovery_response_prefix(pair.capacity, &current.encode()?, entries.len())?;
@@ -2818,15 +3117,19 @@ mod startup_pending_tests {
         assert!(check(&work, &swapped, &swapped, &scope).is_err());
         assert!(check(&work, &saved, &saved, b"missing authenticated scope").is_err());
         let run = Path::new(selected_root);
-        for wrong in [run.join("q/send"), run.join("p/recv"), run.join("p/./send")]
-            .into_iter()
-            .chain(
-                ["run-00", "run-01", "run-02", "run-03", "run-04", "run-05"]
-                    .into_iter()
-                    .map(|name| run.parent().unwrap().join(name).join("p/send"))
-                    .filter(|path| path != &work),
-            )
-        {
+        let other_role = if selected_role == "q" { "p" } else { "q" };
+        for wrong in [
+            run.join(other_role).join("send"),
+            run.join(selected_role).join("recv"),
+            PathBuf::from(format!("{selected_root}/{selected_role}/./send")),
+        ]
+        .into_iter()
+        .chain(
+            ["run-00", "run-01", "run-02", "run-03", "run-04", "run-05"]
+                .into_iter()
+                .map(|name| run.parent().unwrap().join(name).join("p/send"))
+                .filter(|path| path != &work),
+        ) {
             assert!(!published_successor_restart_work(&wrong));
             assert!(check(&wrong, &saved, &saved, &scope).is_err());
             assert!(
@@ -4771,6 +5074,27 @@ pub(super) fn discover_current_startup(
     driver: &mut Driver,
     inventory: StartupSenderInventory,
 ) -> Result<()> {
+    // A stopped coordinator can lose its in-memory successor while CURRENT
+    // remains the authenticated FENCE. Reuse both already-issued credentials;
+    // no WRITER issuance or new FENCE is available on this restart path.
+    if s12_same_pair_work(&driver.sender.work) {
+        let current = driver.sender.current()?;
+        let proof = certificate(&driver.sender.pair, &current)?;
+        if proof.statement().kind == w::FENCE {
+            let retained = l::read(
+                &driver.sender.work.join("fence/committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?;
+            l::need(retained.as_slice() == current.encode()?)?;
+            let writers = saved_fence_writers(&driver.sender, &proof)?;
+            let after = driver.sender.current()?;
+            certificate(&driver.sender.pair, &after)?;
+            l::need(after.encode()? == current.encode()?)?;
+            for (service, writer) in driver.sender.services.iter_mut().zip(writers) {
+                service.writer = Some(writer);
+            }
+        }
+    }
     let pending = load_startup_pending(driver)?;
     if let Some(pending) = pending
         .as_ref()
@@ -4822,17 +5146,27 @@ pub(super) fn discover_current_startup(
             &driver.sender.pair,
         )?;
         certificate(&driver.sender.pair, &retained)?;
-        l::need(retained.encode()? == current.encode()?)?;
-        for domain in 0..2 {
-            l::read(&retained_dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
-        }
-        driver.retain_native_writer(&retained_dir)?;
-        for service in &driver.sender.services {
-            let writer = service.writer.as_ref().ok_or(Error::Denied)?.fields();
-            l::need(
-                writer.generation == current.statement.generation
-                    && writer.session == current.statement.session,
-            )?;
+        let selected_parent = pending_predecessor(
+            driver,
+            &pending.binding,
+            &(retained.statement.clone(), retained.encode()?),
+        )?;
+        l::need(selected_parent.1 == current.encode()?)?;
+        if current.statement.kind == w::PUBLISH {
+            driver.retain_native_writer(&retained_dir)?;
+            for service in &driver.sender.services {
+                let writer = service.writer.as_ref().ok_or(Error::Denied)?.fields();
+                l::need(
+                    writer.generation == current.statement.generation
+                        && writer.session == current.statement.session,
+                )?;
+            }
+        } else {
+            let proof = certificate(&driver.sender.pair, &current)?;
+            let writers = saved_fence_writers(&driver.sender, &proof)?;
+            for (service, writer) in driver.sender.services.iter_mut().zip(writers) {
+                service.writer = Some(writer);
+            }
         }
         let dir = driver
             .sender
@@ -5025,6 +5359,8 @@ fn published_successor_restart_work(work: &Path) -> bool {
         Path::new(l::PRIVATE_DPOS_I5).join("r/send"),
         Path::new(l::PRIVATE_DPOS_P10).join("p/send"),
         Path::new(l::PRIVATE_DPOS_P11).join("p/send"),
+        Path::new(l::PRIVATE_NAM_S12_PREFLIGHT).join("q/send"),
+        Path::new(l::PRIVATE_NAM_S12).join("q/send"),
     ]
     .iter()
     .any(|selected| work.as_os_str() == selected.as_os_str())
@@ -5362,7 +5698,23 @@ pub(super) fn checked_i5_recovered_entries(
         ],
         (domain, driver.sender.now()?),
         (prefix.objects(), prefix.retained_sets()),
-        l::read,
+        |path, maximum| {
+            for domain in 0..2 {
+                if path
+                    == driver.sender.work.join(format!(
+                        "native-{}/writer-{domain}",
+                        driver.publication_serial
+                    ))
+                {
+                    return publication::retained_native_writer(
+                        &driver.sender,
+                        path.parent().ok_or(Error::Denied)?,
+                        domain,
+                    );
+                }
+            }
+            l::read(path, maximum)
+        },
     )
 }
 
@@ -5404,6 +5756,51 @@ fn checked_published_restart_writers(
         fields,
     ))?;
     writers.try_into().map_err(|_| Error::Invalid)
+}
+
+pub(super) fn saved_fence_writers(
+    sender: &Coordinator,
+    proof: &w::Committed,
+) -> Result<[j::Capability12; 2]> {
+    l::need(
+        s12_same_pair_work(&sender.work)
+            && sender.s13.is_none()
+            && proof.statement().kind == w::FENCE
+            && proof.statement().pair == checked(sender.pair.identity())?
+            && proof.statement().native.head == proof.statement().native.parent,
+    )?;
+    let saved = [0, 1].map(|domain| {
+        l::read(
+            &sender.work.join(format!("recovered-writer-{domain}")),
+            j::CAP_LEN12,
+        )
+    });
+    let [first, second] = saved;
+    let saved = [first?, second?];
+    let generation = proof
+        .statement()
+        .generation
+        .checked_add(1)
+        .ok_or(Error::Invalid)?;
+    let scopes = ["recovered-writer-scope", "writer-scope"]
+        .map(|name| l::read(&sender.work.join(format!("{name}-{generation}")), 4096));
+    let [first, second] = scopes;
+    let scopes = [first?, second?];
+    checked_published_restart_writers(
+        &sender.work,
+        &sender.pair,
+        proof,
+        std::array::from_fn(|domain| {
+            (
+                &sender.services[domain].enrollment,
+                saved[domain].as_slice(),
+                saved[domain].as_slice(),
+                sender.services[domain].writer.as_ref(),
+            )
+        }),
+        [&scopes[0], &scopes[1]],
+        &sender.m,
+    )
 }
 
 fn restore_i5_published_writer(
@@ -5487,7 +5884,7 @@ fn restore_i5_published_writer_at(
                         .join(format!("recovered-writer-{domain}")),
                     j::CAP_LEN12,
                 )?,
-                l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?,
+                publication::retained_native_writer(&driver.sender, &dir, domain)?,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -5983,6 +6380,70 @@ pub(super) fn discover_i5_unsealed_current(driver: &mut Driver) -> Result<Vec<u8
     )?;
     let inventory = StartupSenderInventory::read(driver)?;
     discover_i5_unsealed_at(driver, &pending, inventory)
+}
+
+/// Expose only the complete signed committed prefix while the original owner's
+/// exact history request remains quarantined. This never reconciles a pending
+/// transaction, retains terminal DATA at a provider, or issues a credential.
+pub(super) fn discover_s12_pending_current(driver: &mut Driver) -> Result<Vec<u8>> {
+    let pending = driver.startup_pending.clone().ok_or(Error::Denied)?;
+    l::need(
+        pending
+            .is_s12_fenced_pre_statement_history(&driver.sender.work, driver.sender.pair.capacity),
+    )?;
+    let current = driver.sender.current()?;
+    let proof = certificate(&driver.sender.pair, &current)?;
+    pending.check_uncommitted_parent(&driver.sender.work, &driver.sender.pair, &current)?;
+    l::need(
+        proof.statement().kind == w::FENCE
+            && l::read(
+                &driver.sender.work.join("fence/committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?
+            .as_slice()
+                == current.encode()?,
+    )?;
+    let expected = saved_fence_writers(&driver.sender, &proof)?;
+    l::need(
+        driver
+            .sender
+            .services
+            .iter()
+            .zip(expected)
+            .all(|(service, writer)| {
+                service
+                    .writer
+                    .as_ref()
+                    .is_some_and(|actual| actual.bytes() == writer.bytes())
+            }),
+    )?;
+    let check_pending = |driver: &Driver| -> Result<()> {
+        let actual = load_startup_pending(driver)?.ok_or(Error::Denied)?;
+        l::need(
+            actual.is_s12_fenced_pre_statement_history(
+                &driver.sender.work,
+                driver.sender.pair.capacity,
+            ) && actual.serial == pending.serial
+                && actual.binding == pending.binding
+                && actual.descriptor == pending.descriptor
+                && actual.pre_statement == pending.pre_statement,
+        )
+    };
+    check_pending(driver)?;
+    let inventory = StartupSenderInventory::read(driver)?;
+    let mut stage = 0;
+    let response = discover_at(driver, &mut stage, None, true, true, Some(inventory), None)?;
+    let after = driver.sender.current()?;
+    certificate(&driver.sender.pair, &after)?;
+    l::need(after.encode()? == current.encode()?)?;
+    pending.check_uncommitted_serial(driver.publication_serial)?;
+    check_pending(driver)?;
+    // discover_at updates authenticated inventory only; quarantine is retained
+    // and the caller still admits writes solely through check_request(op3).
+    l::need(driver.startup_pending.as_ref().is_some_and(|actual| {
+        actual.serial == pending.serial && actual.binding == pending.binding && !actual.reconciled
+    }))?;
+    Ok(response)
 }
 
 fn discover_i5_bare_at(
@@ -6490,7 +6951,13 @@ fn discover_at(
                 && startup_pending.is_none()
                 && quarantined_data.is_none()
                 && d.sender.pair.capacity == w::Capacity::DposI5LocalV1
-                && d.sender.work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")),
+                && (d.sender.work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
+                    || d.startup_pending.as_ref().is_some_and(|pending| {
+                        pending.is_s12_fenced_pre_statement_history(
+                            &d.sender.work,
+                            d.sender.pair.capacity,
+                        )
+                    }))),
     )?;
     l::need(
         quarantined_data.is_none() || (same_owner_complete_retry && startup_pending.is_none()),

@@ -375,7 +375,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         target: &crate::VerifiedPayment,
         addition: &crate::VerifiedPayment,
     ) -> Result<()> {
-        if !self.descriptor.nam_s10_local() {
+        if !self.descriptor.nam_fee_local() {
             return Err(LedgerError::UnsupportedKind);
         }
         let target_candidate = target.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
@@ -486,7 +486,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         target: &[u8],
         reserve: &[u8],
     ) -> Result<Id> {
-        if !self.descriptor.nam_s10_local() {
+        if !self.descriptor.nam_fee_local() {
             return Err(LedgerError::UnsupportedKind);
         }
         let candidate = Candidate::decode(target).map_err(LedgerError::Nam)?;
@@ -567,7 +567,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         crypto: &NativeCrypto,
         raw: &[u8],
     ) -> Result<CheckedEntry> {
-        if !self.descriptor.nam_s10_local() {
+        if !self.descriptor.nam_fee_local() {
             return Err(LedgerError::UnsupportedKind);
         }
         let group = FeeGroup::decode(raw)?;

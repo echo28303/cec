@@ -149,8 +149,9 @@ pub(super) fn capacity(work: &Path) -> w::Capacity {
     }
 }
 pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
-    if l::current_local_root(work).is_some_and(|root| l::is_dpos_same_pair_recovery_root(&root)) {
-        // P10/P11 permit only the maintained original-pair factor rebind and
+    if l::current_local_root(work).is_some_and(|root| l::is_current_same_pair_recovery_root(&root))
+    {
+        // Selected same-pair fixtures permit original factor rebind and
         // takeover. Provider replacement/renewal controls remain closed.
         return !matches!(operation, 40..=43);
     }
@@ -571,11 +572,23 @@ fn i5_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
     }))
 }
 
-fn recovery_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
-    if !l::is_dpos_same_pair_recovery_root(root) {
-        return Ok(None);
+fn same_pair_owner(root: &Path) -> Option<(usize, &'static str, &'static str, &'static str)> {
+    if l::is_nam_s12_root(root) {
+        Some((1, "q", "w/q", "restored/bob/original-inputs"))
+    } else if l::is_dpos_same_pair_recovery_root(root) {
+        Some((0, "p", "w/operator", "restored/operator/original-inputs"))
+    } else {
+        None
     }
-    let inputs = root.join("restored/operator/original-inputs");
+}
+
+fn recovery_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> {
+    let Some((_, label, wallet, inputs)) = same_pair_owner(root) else {
+        return Ok(None);
+    };
+    let inputs = root.join(inputs);
+    let wallet = root.join(wallet);
+    let service = root.join(label);
     let offline = root.join("original-owner-offline.json");
     let present = |path: &Path| -> Result<bool> {
         match std::fs::symlink_metadata(path) {
@@ -592,29 +605,29 @@ fn recovery_imported_owner(root: &Path, owner: &Owner) -> Result<Option<Owner>> 
         return Ok(None);
     }
     l::need(
-        owner.original == root.join("w/operator/original")
-            && owner.backend == root.join("w/operator/recovery-backend")
-            && owner.receive == root.join("w/operator/receive-key.cipher")
-            && owner.change == root.join("w/operator/change-key.cipher"),
+        owner.original == wallet.join("original")
+            && owner.backend == wallet.join("recovery-backend")
+            && owner.receive == wallet.join("receive-key.cipher")
+            && owner.change == wallet.join("change-key.cipher"),
     )?;
     // The marker only removes old-device routing. Actual authority is the
     // original provider enrollment, original kit digest and exact setup bytes.
     let kit = l::read(&inputs.join("service-recovery"), 16384)?;
     l::need(
-        kit.as_slice() == l::read(&root.join("p/original-recovery-kit"), 16384)?.as_slice()
-            && l::read(&root.join("p/original-kit-binding"), 32)?.as_slice()
+        kit.as_slice() == l::read(&service.join("original-recovery-kit"), 16384)?.as_slice()
+            && l::read(&service.join("original-kit-binding"), 32)?.as_slice()
                 == p::hash(&kit, &Metrics::default())
             && l::read(&inputs.join("enrollment"), 16384)?.as_slice()
-                == l::read(&root.join("p/own-receive-enrollment"), 16384)?.as_slice(),
+                == l::read(&service.join("own-receive-enrollment"), 16384)?.as_slice(),
     )?;
     let original: [u8; 160] = l::read(&inputs.join("original"), 160)?
         .as_slice()
         .try_into()
         .map_err(|_| Error::Invalid)?;
-    let outgoing = l::read(&root.join("p/enrollment"), 16384)?;
+    let outgoing = l::read(&service.join("enrollment"), 16384)?;
     let configs = [
-        l::read(&root.join("p/sa/config"), 16384)?,
-        l::read(&root.join("p/sb/config"), 16384)?,
+        l::read(&service.join("sa/config"), 16384)?,
+        l::read(&service.join("sb/config"), 16384)?,
     ];
     pndr_mailbox::pndr_s28_grant::verify_local_archive_authority(
         &original,
@@ -725,10 +738,10 @@ impl Plan {
             let actual = p::hash(&setup_inputs(raw, &owners)?, &Metrics::default());
             l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
         }
-        if owners.len() == 1
-            && let Some(imported) = recovery_imported_owner(&root, &owners[0])?
+        if let Some((index, _, _, _)) = same_pair_owner(&root)
+            && let Some(imported) = recovery_imported_owner(&root, &owners[index])?
         {
-            owners[0] = imported;
+            owners[index] = imported;
             l::need(raw == l::read(&root.join("provider-setup-plan"), 16384)?.as_slice())?;
             let actual = p::hash(&setup_inputs(raw, &owners)?, &Metrics::default());
             l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
@@ -774,12 +787,12 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
         return Ok(None);
     }
     let recovery_root = l::current_local_root(&driver.sender.work)
-        .filter(|root| l::is_dpos_same_pair_recovery_root(root));
-    let same_pair_restore = recovery_root.is_some();
+        .filter(|root| l::is_current_same_pair_recovery_root(root));
     let root = recovery_root
         .as_deref()
         .unwrap_or(Path::new(l::PRIVATE_DPOS_I5));
-    let label = if same_pair_restore { "p" } else { "r" };
+    let selected = same_pair_owner(root);
+    let label = selected.map_or("r", |(_, label, _, _)| label);
     l::need(
         driver.replacement.is_none()
             && driver.sender.work == root.join(label).join("send")
@@ -788,12 +801,9 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     )?;
     let raw = l::read(&root.join("provider-setup-plan"), 16384)?;
     let plan = Plan::parse(&raw)?;
-    let owner = &plan.owners[if same_pair_restore { 0 } else { 2 }];
-    let inputs = root.join(if same_pair_restore {
-        "restored/operator/original-inputs"
-    } else {
-        "recovery/r/original-inputs"
-    });
+    let owner = &plan.owners[selected.map_or(2, |(index, _, _, _)| index)];
+    let inputs =
+        root.join(selected.map_or("recovery/r/original-inputs", |(_, _, _, inputs)| inputs));
     l::need(
         owner.original == inputs.join("original")
             && owner.backend == inputs.join("software-backend")
@@ -2802,6 +2812,29 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nam_s12_bob_routes_same_pair_without_operator_or_replacement_authority() {
+        for selected in [l::PRIVATE_NAM_S12_PREFLIGHT, l::PRIVATE_NAM_S12] {
+            let root = Path::new(selected);
+            assert_eq!(
+                same_pair_owner(root),
+                Some((1, "q", "w/q", "restored/bob/original-inputs"))
+            );
+            assert_eq!(capacity(root), w::Capacity::DposI5LocalV1);
+            for owner in ["p", "q", "r"] {
+                let send = root.join(owner).join("send");
+                assert!(j5(&send) && !j6(&send));
+                for op in [33, 36] {
+                    assert!(original_operation_allowed(&send, op));
+                }
+                for op in [40, 41, 42, 43] {
+                    assert!(!original_operation_allowed(&send, op));
+                }
+            }
+            assert!(!l::is_dpos_original_operator_root(root));
+        }
+        assert!(same_pair_owner(Path::new(l::PRIVATE_NAM_S10)).is_none());
+    }
     #[test]
     fn nam_s10_closed_fixtures_select_current_three_owner_routes_and_capacity() {
         for selected in [l::PRIVATE_NAM_S10_PREFLIGHT, l::PRIVATE_NAM_S10] {

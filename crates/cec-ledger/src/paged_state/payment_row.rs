@@ -81,7 +81,7 @@ impl PublicPaymentRow {
         let id = if matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::FeeContribution { .. }
-        ) && descriptor.nam_s10_local()
+        ) && descriptor.nam_fee_local()
         {
             if candidate.body.context != *descriptor.nam_context() {
                 return corrupt();

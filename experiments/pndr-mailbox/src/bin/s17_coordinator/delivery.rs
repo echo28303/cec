@@ -510,14 +510,12 @@ pub(super) fn save_original(path: &Path, scopes: [(&Path, &c::Enrollment); 2]) -
     }
 }
 
-#[cfg(test)]
 #[derive(Clone)]
 struct OriginalReadScope {
     endpoint: PathBuf,
     enrollment: c::Enrollment,
 }
 
-#[cfg(test)]
 fn original_reference(r: &mut l::Cursor<'_>) -> Result<([[u8; 32]; 9], u64)> {
     let mut fields = [[0; 32]; 9];
     for field in &mut fields {
@@ -525,7 +523,6 @@ fn original_reference(r: &mut l::Cursor<'_>) -> Result<([[u8; 32]; 9], u64)> {
     }
     Ok((fields, u64::from_be_bytes(r.array()?)))
 }
-#[cfg(test)]
 fn original_reference_matches(fields: &[[u8; 32]; 9], maximum: u64, e: &c::Enrollment) -> bool {
     fields[0] == *e.pin().network()
         && fields[1] == *e.pin().service()
@@ -538,7 +535,6 @@ fn original_reference_matches(fields: &[[u8; 32]; 9], maximum: u64, e: &c::Enrol
         && maximum == e.max_events()
 }
 
-#[cfg(test)]
 fn authenticate_own_receive_original(
     root: &Path,
     scopes: &[OriginalReadScope],
@@ -769,7 +765,6 @@ fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Re
     }
     r.end()
 }
-#[cfg(test)]
 fn original_domain_count(capacity: w::Capacity, count: usize) -> Result<Vec<u8>> {
     l::need(count <= capacity.max_members())?;
     {
@@ -779,12 +774,10 @@ fn original_domain_count(capacity: w::Capacity, count: usize) -> Result<Vec<u8>>
             .to_vec())
     }
 }
-#[cfg(test)]
 fn original_response_tag(_capacity: w::Capacity) -> &'static [u8] {
     { b"PNDRS17RD\x02" }
 }
 
-#[cfg(test)]
 fn parse_original_scopes(raw: &[u8]) -> Result<(w::Capacity, Vec<OriginalReadScope>)> {
     let mut r = l::Cursor::new(raw);
     r.tag(b"PNDRS17RK\x01")?;
@@ -819,9 +812,387 @@ fn parse_original_scopes(raw: &[u8]) -> Result<(w::Capacity, Vec<OriginalReadSco
     Ok((capacity.ok_or(Error::Denied)?, scopes))
 }
 
+fn s12_imported_discovery(kit: &Path) -> Option<(PathBuf, bool)> {
+    [l::PRIVATE_NAM_S12_PREFLIGHT, l::PRIVATE_NAM_S12]
+        .into_iter()
+        .find_map(|selected| {
+            let run = Path::new(selected);
+            let inputs = run.join("restored/bob/original-inputs");
+            [("receive-discovery", true), ("change-discovery", false)]
+                .into_iter()
+                .find(|(name, _)| kit.as_os_str() == inputs.join(name).as_os_str())
+                .map(|(_, receive)| (run.join("q"), receive))
+        })
+}
+
+fn authenticate_sender_original(root: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
+    let capacity = current_local::capacity(root);
+    pndr_mailbox::pndr_s28_grant::verify_local_endpoint_files(
+        &root.join("c.sock"),
+        capacity.identity(),
+    )
+    .map_err(|_| Error::Denied)?;
+    let raw = l::read(&root.join("enrollment"), 16384)?;
+    let mut original = l::Cursor::new(&raw);
+    original.tag(b"PNDRS17EN\x01")?;
+    for _ in 0..2 {
+        checked(w::Pair::parse_for_capacity(original.blob(4096)?, capacity))?;
+    }
+    l::need(scopes.len() == 2)?;
+    for domain in 0..2 {
+        original_reference(&mut original)?;
+        let (fields, maximum) = original_reference(&mut original)?;
+        l::need(
+            scopes[domain].endpoint.as_os_str()
+                == root.join(["sa", "sb"][domain]).join("m.sock").as_os_str()
+                && scopes[domain].enrollment.read().grant().capacity == capacity
+                && original_reference_matches(&fields, maximum, &scopes[domain].enrollment),
+        )?;
+    }
+    original.end()
+}
+
+// The original factors come from the sealed kit. Their identity and own-receive
+// enrollment must agree with the independently authenticated service context;
+// no original wallet directory or private service database is consulted.
+fn imported_original_context(
+    original: &[u8],
+    own_enrollment: &[u8],
+    anchored: &[u8],
+    capacity: w::Capacity,
+) -> Result<()> {
+    let mut anchor = l::Cursor::new(anchored);
+    anchor.tag(b"PNDRS17EN\x01")?;
+    let sender_bytes = anchor.blob(4096)?;
+    let sender = checked(w::Pair::parse_for_capacity(sender_bytes, capacity))?;
+    let mut own = l::Cursor::new(own_enrollment);
+    own.tag(b"PNDRS17EN\x01")?;
+    l::need(own.blob(4096)? == sender_bytes && original == sender.original)?;
+    let receiving = checked(w::Pair::parse_for_capacity(own.blob(4096)?, capacity))?;
+    l::need(receiving.original == sender.original)
+}
+
+fn authenticate_s12_imported_scopes(
+    root: &Path,
+    receive: bool,
+    scopes: &[OriginalReadScope],
+    original: &[u8],
+    own: &[u8],
+    anchored: &[u8],
+    receiving: Option<&[OriginalReadScope]>,
+) -> Result<()> {
+    let run = l::current_local_root(root).ok_or(Error::Denied)?;
+    l::need(l::is_nam_s12_root(&run) && root.as_os_str() == run.join("q").as_os_str())?;
+    imported_original_context(original, own, anchored, w::Capacity::DposI5LocalV1)?;
+    if receive {
+        authenticate_own_receive_original(root, scopes, own)
+    } else {
+        authenticate_own_receive_original(root, receiving.ok_or(Error::Denied)?, own)?;
+        authenticate_sender_original(root, scopes)
+    }
+}
+
+fn authenticate_current_delivery_original(kit: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
+    if let Some((root, receive)) = s12_imported_discovery(kit) {
+        let inputs = kit.parent().ok_or(Error::Denied)?;
+        let original = l::read(&inputs.join("original"), 160)?;
+        let own = l::read(&inputs.join("enrollment"), 16384)?;
+        let anchored = l::read(&root.join("enrollment"), 16384)?;
+        if receive {
+            return authenticate_s12_imported_scopes(
+                &root, true, scopes, &original, &own, &anchored, None,
+            );
+        }
+        // A change lookup retains the same complete original receive context.
+        let raw = l::read(&inputs.join("receive-discovery"), 4096)?;
+        let (_, receiving) = parse_original_scopes(&raw)?;
+        return authenticate_s12_imported_scopes(
+            &root,
+            false,
+            scopes,
+            &original,
+            &own,
+            &anchored,
+            Some(&receiving),
+        );
+    }
+    let root = kit.parent().ok_or(Error::Denied)?;
+    let run = l::current_local_root(root).ok_or(Error::Denied)?;
+    l::need(
+        l::is_current_local_owner_root(&run)
+            && ["p", "q", "r"]
+                .into_iter()
+                .any(|role| root.as_os_str() == run.join(role).as_os_str()),
+    )?;
+    if kit.as_os_str() == root.join("own-receive-original").as_os_str() {
+        let own = l::read(&root.join("own-receive-enrollment"), 16384)?;
+        authenticate_own_receive_original(root, scopes, &own)
+    } else if kit.as_os_str() == root.join("sender-original").as_os_str() {
+        authenticate_sender_original(root, scopes)
+    } else {
+        Err(Error::Denied)
+    }
+}
+
+fn current_original_request(raw: &[u8]) -> Result<(PathBuf, PathBuf)> {
+    let mut request = l::Cursor::new(raw);
+    request.tag(b"PNDRS17D\x01")?;
+    l::need(request.byte()? == 3)?;
+    let kit = request.path()?;
+    let output = request.path()?;
+    request.end()?;
+    let run = l::current_local_root(&kit).ok_or(Error::Denied)?;
+    l::need(
+        l::is_current_local_owner_root(&run)
+            && l::current_local_root(&output).as_ref() == Some(&run),
+    )?;
+    Ok((kit, output))
+}
+
+fn retrieve_current_original_domain(scope: &OriginalReadScope) -> Result<Zeroizing<Vec<u8>>> {
+    let metrics = Metrics::default();
+    let enrollment = &scope.enrollment;
+    let capacity = enrollment.read().grant().capacity;
+    let prefix = catalog(&scope.endpoint, enrollment, &metrics)?;
+    let grant = enrollment.read().grant();
+    let bytes = prefix.objects().iter().try_fold(0u64, |sum, receipt| {
+        sum.checked_add(u64::from(receipt.fields().length))
+            .ok_or(Error::Invalid)
+    })?;
+    l::need(
+        prefix.objects().len() <= capacity.max_members()
+            && prefix.objects().len() as u64 <= u64::from(grant.max_objects)
+            && bytes <= grant.max_bytes
+            && prefix
+                .objects()
+                .iter()
+                .all(|r| r.fields().length <= grant.max_object),
+    )?;
+    let mut out = Zeroizing::new(original_domain_count(capacity, prefix.objects().len())?);
+    for receipt in prefix.objects() {
+        let query = l::random()?;
+        let response = l::exchange(
+            &scope.endpoint,
+            &p::request(2, enrollment.read(), query, receipt.fields().object, &[])?,
+            p::RESPONSE_FIXED + p::RECEIPT_LEN + grant.max_object as usize + 4,
+        )?;
+        let (actual, bytes) = p::verify_get(
+            &response,
+            &query,
+            enrollment.namespace(),
+            &receipt.fields().object,
+            enrollment.pin(),
+            &metrics,
+        )?;
+        l::need(
+            actual.bytes() == receipt.bytes()
+                && out
+                    .len()
+                    .checked_add(144 + bytes.len())
+                    .is_some_and(|length| length <= w::S28Local::MAX_INVENTORY_BYTES),
+        )?;
+        out.extend(encode_association(&a::Association::from_receipt(&actual)));
+        l::blob(&mut out, &bytes)?;
+    }
+    Ok(out)
+}
+
+/// Current original READ authority only. Authentication of both complete scopes
+/// precedes network access, and no result exists until both verified copies do.
+pub(super) fn retrieve_current_original(raw: &[u8]) -> Result<()> {
+    let (kit, output) = current_original_request(raw)?;
+    let raw = l::read(&kit, 4096)?;
+    let (capacity, scopes) = parse_original_scopes(&raw)?;
+    authenticate_current_delivery_original(&kit, &scopes)?;
+    let mut out = Zeroizing::new(original_response_tag(capacity).to_vec());
+    for scope in scopes {
+        let domain = retrieve_current_original_domain(&scope)?;
+        l::need(
+            out.len()
+                .checked_add(domain.len())
+                .is_some_and(|length| length <= w::S28Local::MAX_INVENTORY_BYTES),
+        )?;
+        out.extend_from_slice(&domain);
+    }
+    l::write(&output, &out)
+}
+
 #[cfg(test)]
 mod original_scope_tests {
     use super::*;
+    #[test]
+    fn s12_current_role3_rejects_other_roles_formats_and_crossed_roots_before_io() -> Result<()> {
+        let run = Path::new(l::PRIVATE_NAM_S12_PREFLIGHT);
+        let request = |tag: &[u8], role: u8| -> Result<Vec<u8>> {
+            let mut raw = tag.to_vec();
+            raw.push(role);
+            path_blob(&mut raw, &run.join("p/own-receive-original"))?;
+            path_blob(&mut raw, &run.join("owner-probe/objects"))?;
+            Ok(raw)
+        };
+        let valid = request(b"PNDRS17D\x01", 3)?;
+        assert!(current_original_request(&valid).is_ok());
+        for role in [0, 1, 2, 4, 255] {
+            assert!(retrieve_current_original(&request(b"PNDRS17D\x01", role)?).is_err());
+        }
+        for tag in [b"PNDRS17D\x00", b"PNDRS17D\x02"] {
+            assert!(retrieve_current_original(&request(tag, 3)?).is_err());
+        }
+        assert!(current_original_request(&valid[..valid.len() - 1]).is_err());
+        let mut extra = valid.clone();
+        extra.push(0);
+        assert!(current_original_request(&extra).is_err());
+        let mut crossed = b"PNDRS17D\x01\x03".to_vec();
+        path_blob(&mut crossed, &run.join("p/own-receive-original"))?;
+        path_blob(
+            &mut crossed,
+            &Path::new(l::PRIVATE_NAM_S12).join("owner-probe/objects"),
+        )?;
+        assert!(current_original_request(&crossed).is_err());
+        let restored = run.join("restored/bob/original-inputs");
+        assert_eq!(
+            s12_imported_discovery(&restored.join("receive-discovery")),
+            Some((run.join("q"), true))
+        );
+        assert_eq!(
+            s12_imported_discovery(&restored.join("change-discovery")),
+            Some((run.join("q"), false))
+        );
+        for path in [
+            restored.join("other"),
+            run.join("restored/alice/original-inputs/receive-discovery"),
+            PathBuf::from(format!(
+                "{}/restored/bob/original-inputs/./receive-discovery",
+                run.display()
+            )),
+        ] {
+            assert!(s12_imported_discovery(&path).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "actual signed S12 original service files; read-only, no services or imports"]
+    fn s12_role3_authenticates_original_and_imported_scopes_without_original_device() -> Result<()>
+    {
+        let run =
+            PathBuf::from(std::env::var_os("CEC_NAM_S12_AUTHORITY_ROOT").ok_or(Error::Denied)?);
+        l::need(l::is_nam_s12_root(&run))?;
+        let load = |role| -> Result<_> {
+            let root = run.join(role);
+            let own = l::read(&root.join("own-receive-enrollment"), 16384)?;
+            let anchored = l::read(&root.join("enrollment"), 16384)?;
+            let raw = l::read(&root.join("own-receive-original"), 4096)?;
+            let (capacity, receive) = parse_original_scopes(&raw)?;
+            l::need(capacity == w::Capacity::DposI5LocalV1)?;
+            let sender_raw = l::read(&root.join("sender-original"), 4096)?;
+            let (_, sender) = parse_original_scopes(&sender_raw)?;
+            authenticate_current_delivery_original(&root.join("own-receive-original"), &receive)?;
+            authenticate_current_delivery_original(&root.join("sender-original"), &sender)?;
+            Ok((root, own, anchored, raw, receive, sender))
+        };
+        let alice = load("p")?;
+        let bob = load("q")?;
+        let carol = load("r")?;
+        let mut anchor = l::Cursor::new(&bob.2);
+        anchor.tag(b"PNDRS17EN\x01")?;
+        let pair = checked(w::Pair::parse_for_capacity(
+            anchor.blob(4096)?,
+            w::Capacity::DposI5LocalV1,
+        ))?;
+        // The same production authenticator accepts original-kit projections.
+        // Hypothetical imported paths are DATA; no restored directory is made.
+        for receive in [true, false] {
+            let scopes = if receive { &bob.4 } else { &bob.5 };
+            let check = |root: &Path,
+                         scopes: &[OriginalReadScope],
+                         original: &[u8],
+                         own: &[u8],
+                         anchored: &[u8],
+                         receiving: Option<&[OriginalReadScope]>| {
+                authenticate_s12_imported_scopes(
+                    root, receive, scopes, original, own, anchored, receiving,
+                )
+            };
+            check(&bob.0, scopes, &pair.original, &bob.1, &bob.2, Some(&bob.4))?;
+            for foreign in [&alice, &carol] {
+                assert!(
+                    check(
+                        &foreign.0,
+                        scopes,
+                        &pair.original,
+                        &bob.1,
+                        &bob.2,
+                        Some(&bob.4)
+                    )
+                    .is_err()
+                );
+                assert!(
+                    check(
+                        &bob.0,
+                        &foreign.4,
+                        &pair.original,
+                        &bob.1,
+                        &bob.2,
+                        Some(&bob.4)
+                    )
+                    .is_err()
+                );
+                assert!(
+                    check(
+                        &bob.0,
+                        scopes,
+                        &pair.original,
+                        &foreign.1,
+                        &bob.2,
+                        Some(&bob.4)
+                    )
+                    .is_err()
+                );
+            }
+            let mut wrong = pair.original;
+            wrong[0] ^= 1;
+            assert!(check(&bob.0, scopes, &wrong, &bob.1, &bob.2, Some(&bob.4)).is_err());
+            let mut swapped = scopes.clone();
+            swapped.swap(0, 1);
+            assert!(
+                check(
+                    &bob.0,
+                    &swapped,
+                    &pair.original,
+                    &bob.1,
+                    &bob.2,
+                    Some(&bob.4)
+                )
+                .is_err()
+            );
+            assert!(
+                check(
+                    &bob.0,
+                    scopes,
+                    &pair.original,
+                    &bob.1[..bob.1.len() - 1],
+                    &bob.2,
+                    Some(&bob.4)
+                )
+                .is_err()
+            );
+            if !receive {
+                assert!(check(&bob.0, scopes, &pair.original, &bob.1, &bob.2, None).is_err());
+            }
+        }
+        let mut wrong = bob.3.to_vec();
+        wrong[0] ^= 1;
+        assert!(parse_original_scopes(&wrong).is_err());
+        assert!(parse_original_scopes(&bob.3[..bob.3.len() - 1]).is_err());
+        // Flip a signed capability byte while retaining the complete framing.
+        let mut wrong = bob.3.to_vec();
+        let last = wrong.len() - 1;
+        wrong[last] ^= 1;
+        assert!(parse_original_scopes(&wrong).is_err());
+        Ok(())
+    }
+
     #[test]
     fn i5_restored_original_paths_admit_only_exact_original_inputs() {
         let run = Path::new(l::PRIVATE_DPOS_I5);

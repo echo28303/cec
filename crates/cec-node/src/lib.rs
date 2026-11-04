@@ -508,7 +508,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.nam_s10_local() {
+        let expected_profile = if descriptor.nam_s12_local() {
+            cec_core::pndr_s28_capacity::NamS12Local::identity()
+        } else if descriptor.nam_s10_local() {
             cec_core::pndr_s28_capacity::NamS10Local::identity()
         } else if p11 {
             cec_core::pndr_s28_capacity::DposP11Local::identity()
@@ -556,12 +558,16 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        if descriptor.nam_s10_local() {
+        if descriptor.nam_fee_local() {
             native_validators_exact_source(
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                "cec-nam-s10-local-network-authorization-v1",
+                if descriptor.nam_s12_local() {
+                    "cec-nam-s12-local-network-authorization-v1"
+                } else {
+                    "cec-nam-s10-local-network-authorization-v1"
+                },
                 4,
             )?;
         } else {
@@ -624,7 +630,7 @@ impl Node {
         match request {
             Request::DposP5Control { action } => dpos_p5::control(self.clone(), action, authorization.as_deref()).await,
             Request::NamS10FeeWindow {height} => {
-                if !self.descriptor.nam_s10_local() {return Err(Code::FastPathDisabled);}
+                if !self.descriptor.nam_fee_local() {return Err(Code::FastPathDisabled);}
                 if authorization.as_deref()!=Some(self.metrics_authorization.as_str()) {return Err(Code::LocalAuthRequired);}
                 self.writer.set_nam_s10_fee_window(height).map_err(error::store)?;
                 Ok(json!({"status":"LOCAL_OPTIONAL_WINDOW","height":height,"head":self.writer.committed_head().map_err(error::store)?.height}))
@@ -1297,7 +1303,7 @@ fn p9_native_history_route_refuses_prior_profiles_and_incomplete_members() {
 
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 #[test]
-fn s10_native_history_source_requires_exact_permit_and_complete_roster() {
+fn nam_fee_native_history_source_requires_exact_permit_and_complete_roster() {
     let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
     let engine = engine::Engine {
         address: "127.0.0.1:26657".parse().unwrap(),
@@ -1306,23 +1312,19 @@ fn s10_native_history_source_requires_exact_permit_and_complete_roster() {
         expected_node_id: "node-0".into(),
     };
     let nodes=keys.iter().enumerate().map(|(i,key)|json!({"engine_node_id":format!("node-{i}"),"engine_rpc":format!("127.0.0.1:{}",26657+i),"comet_public_key_hex":hex::encode(key)})).collect::<Vec<_>>();
-    let mut permit =
-        json!({"schema_version":"cec-nam-s10-local-network-authorization-v1","nodes":nodes});
-    let check = |v: &Value| {
-        native_validators_exact_source(
-            v,
-            &engine,
-            &keys,
-            "cec-nam-s10-local-network-authorization-v1",
-            4,
-        )
-    };
-    assert_eq!(check(&permit), Ok(()));
-    permit["schema_version"] = json!("cec-dpos-s05-p6-local-network-authorization-v1");
-    assert_eq!(check(&permit), Err(Code::WrongProfile));
-    permit["schema_version"] = json!("cec-nam-s10-local-network-authorization-v1");
-    permit["nodes"][3] = permit["nodes"][2].clone();
-    assert_eq!(check(&permit), Err(Code::WrongNetwork));
+    for schema in [
+        "cec-nam-s10-local-network-authorization-v1",
+        "cec-nam-s12-local-network-authorization-v1",
+    ] {
+        let mut permit = json!({"schema_version":schema,"nodes":nodes});
+        let check = |v: &Value| native_validators_exact_source(v, &engine, &keys, schema, 4);
+        assert_eq!(check(&permit), Ok(()));
+        permit["schema_version"] = json!("cec-dpos-s05-p6-local-network-authorization-v1");
+        assert_eq!(check(&permit), Err(Code::WrongProfile));
+        permit["schema_version"] = json!(schema);
+        permit["nodes"][3] = permit["nodes"][2].clone();
+        assert_eq!(check(&permit), Err(Code::WrongNetwork));
+    }
     assert!(serde_json::from_value::<Request>(json!({"operation":"nam_s10_control","action":{"kind":"vote","phase":"reserve","payment_b64":"AA==","reservation_b64":null,"continuation":false}})).is_err());
     assert!(
         serde_json::from_value::<Request>(json!({"operation":"nam_s10_fee_window","height":"1"}))

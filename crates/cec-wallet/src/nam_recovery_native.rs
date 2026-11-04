@@ -194,7 +194,7 @@ impl Run {
         }
     }
     pub(super) fn recovery_journey(&self) -> bool {
-        self.root == Path::new(RECOVERY_ROOT)
+        self.root == Path::new(RECOVERY_ROOT) || self.s12_journey()
     }
     fn recovery_record(&self, name: &str) -> Check<Value> {
         ck(
@@ -230,16 +230,20 @@ impl Run {
             "endpoint_root":self.root.join(dir)})
             })
             .collect::<Vec<_>>();
-        let binding = json!({"capacity_id_hex":hex::encode(cec_core::pndr_publication::S28Local::identity()),
+        let binding = json!({"capacity_id_hex":hex::encode(if self.s12_journey() { cec_core::pndr_publication::Capacity::DposI5LocalV1.identity() } else { cec_core::pndr_publication::S28Local::identity() }),
             "owners":owner_bindings,"workers":workers,"restored_owner_root":self.root.join("restored/bob")});
         ck(
-            cec_core::pndr_nam_binding::verify(&binding),
+            if self.s12_journey() {
+                cec_core::pndr_nam_s12_binding::verify(&binding)
+            } else {
+                cec_core::pndr_nam_binding::verify(&binding)
+            },
             "RECOVERY_ORIGINAL_BINDING",
         )?;
         save(
             path,
-            &json!({"schema":"cec-pndr-original-nam-history-source-v1",
-            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":"nam-local-v1",
+            &json!({"schema":if self.s12_journey() { "cec-pndr-original-nam-s12-history-source-v1" } else { "cec-pndr-original-nam-history-source-v1" },
+            "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.s12_journey() { "nam-s12-local-v1" } else { "nam-local-v1" },
                 "source":source,"genesis_artifact_hex":hex::encode(trust.genesis.artifact),
                 "proof_hex":hex::encode(trust.genesis.proof),"policy_hex":hex::encode(trust.genesis.policy),
                 "descriptor_hex":hex::encode(trust.descriptor),
@@ -266,7 +270,9 @@ impl Run {
     }
     fn recovery_kit_check(&self) -> Check {
         need(
-            !self.root.join("recovery-operation-i.json").exists()
+            !self.root.join("fee-operation-i.json").exists()
+                && !self.root.join("fee-operation-t.json").exists()
+                && !self.root.join("recovery-operation-i.json").exists()
                 && !self.root.join("recovery-operation-m.json").exists()
                 && !self.root.join("recovery-kit-check.json").exists(),
             "ORIGINAL_KIT_BEFORE_INCOMING",
@@ -282,9 +288,11 @@ impl Run {
         new_dir(&saved)?;
         let original = self.root.join("w/q");
         need(
-            self.endpoint(1)
-                .join("original-replacement-bootstrap")
-                .is_file(),
+            self.s12_journey()
+                || self
+                    .endpoint(1)
+                    .join("original-replacement-bootstrap")
+                    .is_file(),
             "ORIGINAL_REPLACEMENT_BEFORE_KIT",
         )?;
         let public = self.root.join("public-contacts");
@@ -337,7 +345,7 @@ impl Run {
             &json!({"status":"PASS",
             "kit":pin(&saved.join("bob-original-kit"))?,"card":pin(&saved.join("bob-original-card.json"))?,
             "original_files":checked.original_files,"bob_zero_before_incoming":true,
-            "replacement_authorized_before_kit":true,"original_wallet_use_ends_here":true}),
+            "replacement_authorized_before_kit":!self.s12_journey(),"healthy_original_pair_selected_before_kit":self.s12_journey(),"original_wallet_use_ends_here":true}),
         )
     }
     fn recovery_restore(&self, resume: bool, fence: bool) -> Check {
@@ -370,15 +378,30 @@ impl Run {
                 workspace,
             },
             destination: parent.join("bob"),
-            coordinator: self.root.join("recovery/q/c.sock"),
+            coordinator: if self.s12_journey() {
+                self.root.join("q/c.sock")
+            } else {
+                self.root.join("recovery/q/c.sock")
+            },
             archive_verifier: role("verifier")?,
             envelope_worker: role("envelope")?,
             provider_worker: role("provider")?,
             history_helper: role("helper")?,
             engine_genesis: self.engine.clone(),
             clock: self.root.join("clock"),
-            archive_codec: crate::pndr_owner_runtime::ArchiveCodecSettings::S28LocalV1,
-            timeout_seconds: 7200,
+            archive_codec: if self.s12_journey() {
+                crate::pndr_owner_runtime::ArchiveCodecSettings::DposI5LocalV1
+            } else {
+                crate::pndr_owner_runtime::ArchiveCodecSettings::S28LocalV1
+            },
+            timeout_seconds: if self.s12_journey() {
+                self.recovery_phase_deadline()?
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1)
+            } else {
+                7200
+            },
         };
         let report = ck(
             if fence && resume {
@@ -435,7 +458,11 @@ impl Run {
             )?
         };
         let material = root.join("original-inputs");
-        let endpoint = self.root.join("recovery/q");
+        let endpoint = if self.s12_journey() {
+            self.root.join("q")
+        } else {
+            self.root.join("recovery/q")
+        };
         let mut recipients = serde_json::Map::new();
         for n in if guarded { Vec::new() } else { vec![0] } {
             let key = self
@@ -447,16 +474,16 @@ impl Run {
             // S30's single original-authorized outgoing namespace is carried
             // by the endpoint enrollment; its per-key route stores recv/ only.
             recipients.insert(
-                locator,
-                json!({"enrollment":pin(&endpoint.join("enrollment"))?,"key_cipher":pin(&key)?}),
+                locator.clone(),
+                json!({"enrollment":pin(&if self.s12_journey() { endpoint.join("routes").join(&locator).join("enrollment") } else { endpoint.join("enrollment") })?,"key_cipher":pin(&key)?}),
             );
         }
         let trust = self.recovery_trust()?;
         let c = self.genesis.ledger().context();
-        let services = json!({"archive_codec":"s28_local_v1","current_local_plan":null,"endpoint_root":endpoint,
+        let services = json!({"archive_codec":if self.s12_journey() { "dpos_i5_local_v1" } else { "s28_local_v1" },"current_local_plan":null,"endpoint_root":endpoint,
             "enrollment":pin(&if guarded {material.join("enrollment")} else {endpoint.join("enrollment")})?,"receive_enrollment":pin(&material.join("enrollment"))?,
             "writer_context":pin(&root.join("writer-context"))?,"original":pin(&material.join("original"))?,
-            "recovery_backend":pin(&material.join("software-backend"))?,"replacement_bootstrap":pin(&material.join("replacement-bootstrap"))?,
+            "recovery_backend":pin(&material.join("software-backend"))?,"replacement_bootstrap":if self.s12_journey() { None } else { Some(pin(&material.join("replacement-bootstrap"))?) },
             "clock":self.root.join("clock"),"recipients":recipients,"sender_key_cipher":pin(&material.join("change-key-cipher"))?,
             "discovery_original":pin(&material.join(if change {"change-discovery"} else {"receive-discovery"}))?,
             "discovery_key_cipher":pin(&material.join(if change {"change-key-cipher"} else {"receive-key-cipher"}))?,
@@ -1032,6 +1059,7 @@ impl Run {
             + Duration::from_nanos(u64::try_from(left).map_err(|_| "RECOVERY_PHASE_PARENT_RANGE")?))
     }
     fn recovery_frozen_preflight(&self) -> Check<Value> {
+        need(self.s12_journey(), "CURRENT_FROZEN_PREFLIGHT_SCOPE")?;
         let deadline = self.recovery_phase_deadline()?;
         let checks = self.root.join("frozen-preflight");
         new_dir(&checks)?;
@@ -1041,48 +1069,26 @@ impl Run {
             .ok_or("RECOVERY_PREFLIGHT_CAPTURE_BOUND")?;
         new_dir(&root)?;
         let helper = self.role("helper")?;
-        let blocks = self.root.join("history");
-        let pages = root.join("public-pages");
-        let paths = crate::pndr_import_history::HistoryPaths {
-            helper: &helper.path,
-            engine_genesis: &self.engine,
-            blocks: &blocks,
-            pages: &pages,
-        };
-        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *seed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (mut wallet, view) = ck(
-            crate::pndr_import_history::create_fresh_local_network_until(
-                &root.join("wallet"),
-                &root.join("keyring"),
-                seed,
-                &self.genesis,
-                &paths,
-                2,
-                cancel.clone(),
-                deadline,
-            ),
-            "RECOVERY_FRESH_ZERO_NOTE_PREFLIGHT_SOURCE",
-        )?;
-        need(
-            view.height() == 2,
-            "RECOVERY_PREFLIGHT_REAL_SIGNED_TWO_BLOCKS",
-        )?;
+        // The current export profile belongs to the actual enrolled owner.
+        // A fresh random local wallet has no publication capacity and must
+        // retain the normal unselected-export refusal. Bob's separate
+        // original-kit restore exercises the initially empty owner route.
+        let mut alice = self.published(0, &self.config(0, 1, false)?)?;
         let audit = ck(
-            crate::wallet_store::pndr_recovery::frozen_nam_archive_preflight(
-                &mut wallet.store,
+            crate::wallet_store::pndr_recovery::frozen_nonempty_nam_archive_preflight(
+                &mut alice.wallet.store,
                 &self.role("verifier")?.path,
                 &root,
-                cancel,
+                &self.genesis,
+                &helper.path,
+                &self.engine,
+                Arc::new(AtomicBool::new(false)),
                 deadline,
             ),
-            "RECOVERY_ACTUAL_FROZEN_ARCHIVE_VERIFIER",
+            "S12_FROZEN_NONEMPTY_NAM_ARCHIVE",
         )?;
         save(&root.join("result.json"), &audit)?;
-        Ok(
-            json!({"root":root,"result":audit,"fresh_distinct_zero_owned_inventory":true,"authenticated_history_height":2}),
-        )
+        Ok(json!({"root":root,"source":"actual-published-enrolled-alice","result":audit}))
     }
     fn recovery_materialize_original_inputs(&self) -> Check {
         let root = self.root.join("recovery");
@@ -1367,7 +1373,11 @@ impl Run {
         need(self.recovery_journey(), "RECOVERY_CANONICAL_PHASE")?;
         match phase {
             "recovery-preflight" => {
-                let capacity = fixture_preflight(&self.root)?;
+                let capacity = if self.s12_journey() {
+                    self.fee_capacity_record()?
+                } else {
+                    fixture_preflight(&self.root)?
+                };
                 for role in [
                     "helper",
                     "archive",
@@ -1401,7 +1411,11 @@ impl Run {
                     ck(
                         cec_core::pndr_s28_grant::verify_local_endpoint_files(
                             &endpoint,
-                            cec_core::pndr_publication::Capacity::S28LocalV1.identity(),
+                            if self.s12_journey() {
+                                cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()
+                            } else {
+                                cec_core::pndr_publication::Capacity::S28LocalV1.identity()
+                            },
                         ),
                         "RECOVERY_RETAINED_DELIVERY_ENDPOINT_AUTHORITY",
                     )?;
@@ -1449,14 +1463,16 @@ impl Run {
             }
             "recovery-save-kit" => {
                 need(
-                    self.endpoint(1)
-                        .join("original-replacement-bootstrap")
-                        .is_file(),
+                    self.s12_journey()
+                        || self
+                            .endpoint(1)
+                            .join("original-replacement-bootstrap")
+                            .is_file(),
                     "RECOVERY_ORIGINAL_REPLACEMENT_REQUIRED",
                 )?;
                 save(
                     &self.root.join("recovery-save-kit-authorized.json"),
-                    &json!({"original_replacement_precedes_export":true}),
+                    &json!({"original_replacement_precedes_export":!self.s12_journey(),"healthy_original_pair_selected":self.s12_journey()}),
                 )?;
                 self.protect()
             }
@@ -1539,6 +1555,10 @@ impl Run {
                     "successor_bytes_retained":true,"resume_authenticates_same_fence":true}),
                 )
             }
+            "recovery-import-checks" if self.s12_journey() => {
+                self.s12_recovery_checks(target, false)
+            }
+            "recovery-reopen" if self.s12_journey() => self.s12_recovery_checks(target, true),
             "recovery-preflight-o" => self.recovery_preflight_o(target),
             "recovery-submit-i" => self.recovery_submit("i", false, false, target),
             "recovery-submit-m" => self.recovery_submit("m", false, false, target),
@@ -1567,7 +1587,9 @@ impl Run {
             "recovery-bob-observe" => {
                 self.observe(1, target, &format!("recovery-bob-{target}"))?;
                 let row = self.recovery_record(&format!("recovery-bob-{target}-snapshot.json"))?;
-                if !self.root.join("recovery-operation-o.json").exists() {
+                if !self.root.join("recovery-operation-o.json").exists()
+                    && !self.root.join("fee-operation-o.json").exists()
+                {
                     let a = self.input["token_hex"].as_str().ok_or("RECOVERY_A")?;
                     let b = self.input["token_b_hex"].as_str().ok_or("RECOVERY_B")?;
                     need(
@@ -1588,5 +1610,192 @@ impl Run {
             "recovery-accounting" => self.recovery_accounting(target),
             _ => Err("RECOVERY_PHASE".into()),
         }
+    }
+}
+
+impl Run {
+    fn s12_recovery_checks(&self, target: u64, reopened: bool) -> Check {
+        need(self.s12_journey(), "S12_RECOVERED_CHECK_SCOPE")?;
+        let config = self.recovery_config(target, false)?;
+        let mut owner = self.published(1, &config)?;
+        need(
+            owner.view.height() == target,
+            "S12_RECOVERED_AUTHENTICATED_HEIGHT",
+        )?;
+        let preflight = self.root == Path::new(cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT);
+        // A local approval or capture never establishes terminality. Match the
+        // original outbox to the authenticated dense history before choosing the
+        // post-onward checks.
+        let mut onward = None;
+        if !preflight && self.root.join("fee-operation-o.json").exists() {
+            let original = self.recovery_record("fee-operation-o.json")?;
+            let command: [u8; 16] = ck(
+                ck(
+                    hex::decode(original["command"].as_str().ok_or("S12_O_COMMAND")?),
+                    "S12_O_COMMAND",
+                )?
+                .try_into(),
+                "S12_O_COMMAND",
+            )?;
+            if let Some(operation) = ck(
+                owner.wallet.store.pndr_workflow_operation(&command),
+                "S12_O_WORKFLOW",
+            )? {
+                if let Some(outbox) = ck(
+                    owner.wallet.store.pndr_outbox(&operation.native_command),
+                    "S12_O_OUTBOX",
+                )? {
+                    for index in 0..owner.view.payment_count() {
+                        let row = ck(owner.view.payment(index), "S12_O_AUTHENTICATED_HISTORY")?;
+                        if row.tx == outbox.tx {
+                            need(row.payment == outbox.bytes, "S12_O_EXACT_FINAL_CANDIDATE")?;
+                            let candidate = ck(
+                                cec_nam::operation::Candidate::decode(&row.payment),
+                                "S12_O_FINAL_CANDIDATE",
+                            )?;
+                            need(
+                                ck(candidate.identity(), "S12_O_FINAL_ID")? == row.tx
+                                    && candidate.body.fee == 0
+                                    && candidate.body.nullifiers.len() == 3
+                                    && candidate.body.outputs.len() == 6,
+                                "S12_O_AUTHENTICATED_SHAPE",
+                            )?;
+                            need(
+                                onward.replace((row.tx, candidate)).is_none(),
+                                "S12_O_EXACTLY_ONE_FINAL_ROW",
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        let notes = ck(
+            owner.wallet.store.nam_notes(None, 128),
+            "S12_RECOVERED_NOTES",
+        )?;
+        need(
+            notes.len()
+                == if preflight {
+                    0
+                } else if onward.is_some() {
+                    6
+                } else {
+                    3
+                },
+            "S12_EXACT_RECOVERED_NOTE_COUNT",
+        )?;
+        let mut original_holdings = Vec::new();
+        let mut live_holdings = Vec::new();
+        let mut associations = Vec::new();
+        for note in notes {
+            let opening = ck(note.opening(), "S12_RECOVERED_OPENING")?;
+            let spent = ck(owner.view.spend(&note.nullifier), "S12_RECOVERED_SPEND")?;
+            let eligible = match owner.wallet.pndr_eligible(&mut owner.view, note.nullifier) {
+                Ok(_) => true,
+                Err(crate::WalletError::RecoveryGuarded) if spent.is_some() => false,
+                Err(_) => return Err("S12_RECOVERED_ELIGIBILITY".into()),
+            };
+            need(
+                ck(
+                    owner.wallet.store.lock_data(&note.nullifier),
+                    "S12_RECOVERED_LOCK",
+                )?
+                .is_none()
+                    && ck(
+                        owner.view.commitment(note.position),
+                        "S12_RECOVERED_COMMITMENT",
+                    )? == note.commitment,
+                "S12_RECOVERED_CURRENT_STATE",
+            )?;
+            let is_onward_change = onward.as_ref().is_some_and(|(tx, _)| note.origin == *tx);
+            if is_onward_change {
+                let (_, candidate) = onward.as_ref().ok_or("S12_O_FINAL")?;
+                need(
+                    spent.is_none()
+                        && eligible
+                        && candidate
+                            .body
+                            .outputs
+                            .get(note.output_index as usize)
+                            .is_some_and(|commitment| commitment.bytes() == note.commitment),
+                    "S12_O_LIVE_CHANGE_CURRENT_AND_SPENDABLE",
+                )?;
+                live_holdings.push((opening.asset, opening.amount));
+            } else {
+                let stage = if opening.asset == [2; 32] { "i" } else { "t" };
+                let source: Value = ck(
+                    serde_json::from_slice(&read(
+                        &self
+                            .root
+                            .join(format!("fee-{stage}-terminal-snapshot.json")),
+                        1048576,
+                    )?),
+                    "S12_RECOVERED_SOURCE",
+                )?;
+                need(
+                    source["observation"]["transaction"] == hex::encode(note.origin)
+                        && source["outputs"].as_array().is_some_and(|outputs| {
+                            outputs.iter().any(|output| {
+                                output["index"] == note.output_index
+                                    && output["commitment"] == hex::encode(note.commitment)
+                                    && output["asset"] == hex::encode(opening.asset)
+                                    && output["amount"] == opening.amount.to_string()
+                            })
+                        }),
+                    "S12_RECOVERED_ORIGINAL_INCOMING_ASSOCIATION",
+                )?;
+                if let Some((tx, candidate)) = &onward {
+                    need(
+                        spent == Some(*tx)
+                            && !eligible
+                            && candidate
+                                .body
+                                .nullifiers
+                                .iter()
+                                .any(|nf| nf.bytes() == note.nullifier),
+                        "S12_O_CONSUMED_EXACT_ORIGINAL_RECEIPT",
+                    )?;
+                } else {
+                    need(spent.is_none() && eligible, "S12_RECOVERED_NOTE_SPENDABLE")?;
+                    live_holdings.push((opening.asset, opening.amount));
+                }
+                original_holdings.push((opening.asset, opening.amount));
+            }
+            associations.push(json!({"origin":hex::encode(note.origin),"index":note.output_index,"position":note.position,"commitment":hex::encode(note.commitment),"asset":hex::encode(opening.asset),"amount":opening.amount.to_string(),"spent":spent.map(hex::encode),"eligible":eligible,"onward_change":is_onward_change}));
+        }
+        original_holdings.sort();
+        live_holdings.sort();
+        if !preflight {
+            let mut expected = vec![(cec_nam::note::NATIVE, 100), ([1; 32], 200), ([2; 32], 80)];
+            expected.sort();
+            need(
+                original_holdings == expected,
+                "S12_EXACT_ORIGINAL_MIXED_HOLDINGS",
+            )?;
+            if onward.is_some() {
+                expected = vec![(cec_nam::note::NATIVE, 60), ([1; 32], 140), ([2; 32], 50)];
+                expected.sort();
+            }
+            need(live_holdings == expected, "S12_EXACT_LIVE_MIXED_HOLDINGS")?;
+        }
+        let base = if reopened && onward.is_some() {
+            "recovery-reopen-final"
+        } else if reopened {
+            "recovery-reopen"
+        } else {
+            "recovery-import-checks"
+        };
+        let label = if !self.root.join(format!("{base}.json")).exists() {
+            base.to_owned()
+        } else {
+            (0..256)
+                .map(|n| format!("{base}-at-{target}-attempt-{n}"))
+                .find(|label| !self.root.join(format!("{label}.json")).exists())
+                .ok_or("S12_RECOVERY_CHECK_CAPTURE_BOUND")?
+        };
+        save(
+            &self.root.join(format!("{label}.json")),
+            &json!({"status":"PASS","height":target,"original_kit_only":true,"healthy_original_pair":true,"disk_reopened":true,"all_live_notes_eligible":true,"holdings":live_holdings.iter().map(|(asset,amount)|json!({"asset":hex::encode(asset),"amount":amount.to_string()})).collect::<Vec<_>>(),"original_receipts":original_holdings.iter().map(|(asset,amount)|json!({"asset":hex::encode(asset),"amount":amount.to_string()})).collect::<Vec<_>>(),"onward_authenticated_terminal":onward.as_ref().map(|(tx,_)|hex::encode(tx)),"note_associations":associations,"scope":if preflight { "cold-zero-inventory-same-pair-restore" } else if onward.is_some() { "actual-original-receipts-spent-by-O-and-live-O-change-reopened" } else { "actual-later-I-T-receipts-restored-and-spendable" },"new_financial_approval_or_proof":false}),
+        )
     }
 }

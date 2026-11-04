@@ -544,6 +544,12 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         || output.starts_with(p3::S10_ROOT)
         || input.starts_with(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT)
         || output.starts_with(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT)
+        || [
+            cec_core::pndr_nam_s12_binding::RUN_ROOT,
+            cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
+        ]
+        .iter()
+        .any(|root| input.starts_with(root) || output.starts_with(root))
     {
         return p3::run(stage, input, output);
     }
@@ -573,6 +579,12 @@ mod p3 {
     pub(super) const P10_ROOT: &str = cec_core::pndr_p10_binding::RUN_ROOT;
     pub(super) const P11_ROOT: &str = cec_core::pndr_p11_binding::RUN_ROOT;
     pub(super) const S10_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
+    fn s12(root: &Path) -> bool {
+        cec_core::pndr_nam_s12_binding::is_fixture_root(root)
+    }
+    fn nam_fee(root: &Path) -> bool {
+        s10(root) || s12(root)
+    }
     fn s10(root: &Path) -> bool {
         cec_core::pndr_nam_s10_binding::is_fixture_root(root)
     }
@@ -598,6 +610,9 @@ mod p3 {
         root == Path::new(P5_ROOT)
     }
     fn schema(root: &Path, suffix: &str) -> String {
+        if s12(root) {
+            return format!("cec-nam-s12-{suffix}-v1");
+        }
         if s10(root) {
             return format!("cec-nam-s10-{suffix}-v1");
         }
@@ -681,7 +696,9 @@ mod p3 {
         )?;
         need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
         let mut h = Sha256::new();
-        h.update(if s10(root) {
+        h.update(if s12(root) {
+            b"CEC-NAM-S12-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if s10(root) {
             b"CEC-NAM-S10-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if p11(root) {
             b"CEC-DPOS-S05-P11-FRESH-GENESIS-KEY-v1\0".as_slice()
@@ -779,6 +796,7 @@ mod p3 {
         let is_p10 = prepared.schema == "cec-dpos-s05-p10-genesis-prepared-v1";
         let is_p11 = prepared.schema == "cec-dpos-s05-p11-genesis-prepared-v1";
         let is_s10 = prepared.schema == "cec-nam-s10-genesis-prepared-v1";
+        let is_s12 = prepared.schema == "cec-nam-s12-genesis-prepared-v1";
         let expected_bonds = if is_p9 || is_p10 { P9_BONDS } else { BONDS };
         let expected_rates = if is_p9 || is_p10 { P9_RATES } else { RATES };
         need(
@@ -789,7 +807,8 @@ mod p3 {
                 || is_p9
                 || is_p10
                 || is_p11
-                || is_s10)
+                || is_s10
+                || is_s12)
                 && prepared.registrations.len() == DposP3Local::MEMBERS
                 && prepared.protocol_minimum > 0
                 && prepared.protocol_minimum
@@ -817,7 +836,9 @@ mod p3 {
                         && registration.maximum_commission == expected_rates[i]
                         && registration.self_bond_minimum == prepared.protocol_minimum
                         && registration.metadata
-                            == if is_s10 {
+                            == if is_s12 {
+                                "CEC NAM S12 isolated development"
+                            } else if is_s10 {
                                 "CEC NAM S10 isolated development"
                             } else if is_p11 {
                                 "CEC DPoS S05 P11 isolated development"
@@ -854,7 +875,9 @@ mod p3 {
             config: gp::Config {
                 network,
                 campaign: cec_nam::digest(
-                    if is_s10 {
+                    if is_s12 {
+                        b"CEC/NAM/S12/campaign".as_slice()
+                    } else if is_s10 {
                         b"CEC/NAM/S10/campaign".as_slice()
                     } else if is_p11 {
                         b"CEC/DPoS/S05-P11/campaign".as_slice()
@@ -874,7 +897,9 @@ mod p3 {
                     &[&network],
                 ),
                 rules: cec_nam::digest(
-                    if is_s10 {
+                    if is_s12 {
+                        b"CEC/NAM/S12/rules".as_slice()
+                    } else if is_s10 {
                         b"CEC/NAM/S10/rules".as_slice()
                     } else if is_p11 {
                         b"CEC/DPoS/S05-P11/rules".as_slice()
@@ -894,7 +919,9 @@ mod p3 {
                     &[&network],
                 ),
                 cutoff_policy: cec_nam::digest(
-                    if is_s10 {
+                    if is_s12 {
+                        b"CEC/NAM/S12/cutoff".as_slice()
+                    } else if is_s10 {
                         b"CEC/NAM/S10/cutoff".as_slice()
                     } else if is_p11 {
                         b"CEC/DPoS/S05-P11/cutoff".as_slice()
@@ -927,13 +954,16 @@ mod p3 {
                         gp::AllocationClass::PublicRecipient,
                         gp::AllocationClass::PublicRecipient,
                     ];
-                    if is_s10 {
+                    if is_s10 || is_s12 {
                         // The reserve owns the unchanged 50T PeerLync partition;
                         // its 45T lock is separate from each pool owner's bond.
                         classes[1] = gp::AllocationClass::PeerLync;
                         classes[2] = gp::AllocationClass::PublicRecipient;
                         classes.push(gp::AllocationClass::PublicInventory);
-                        classes.extend([gp::AllocationClass::PublicRecipient; 4]);
+                        classes.extend(std::iter::repeat_n(
+                            gp::AllocationClass::PublicRecipient,
+                            if is_s12 { 2 } else { 4 },
+                        ));
                         classes.extend([gp::AllocationClass::Token; 4]);
                     } else if is_p6 || is_p7 || is_p9 || is_p10 || is_p11 {
                         classes.push(gp::AllocationClass::PublicRecipient);
@@ -956,7 +986,7 @@ mod p3 {
         extra_owner: Option<FieldBytes>,
     ) -> Check<Vec<Allocation>> {
         need(owners.len() == 4, "DPOS_P3_DISTINCT_OWNERS")?;
-        if s10(root) {
+        if nam_fee(root) {
             // Keep every original economic partition. Only existing liquid
             // allocation is divided into the approved three-owner fixture.
             let mut allocations = vec![
@@ -967,9 +997,12 @@ mod p3 {
                 (NATIVE, 4, BONDS[3], owners[3]),
                 (NATIVE, 5, 146_000_000_000_000 - 1100, reserve),
                 (NATIVE, 6, 1000, owners[0]),
-                (NATIVE, 7, 30, owners[1]),
-                (NATIVE, 8, 40, owners[2]),
-                (NATIVE, 9, 30, owners[2]),
+                (
+                    NATIVE,
+                    7,
+                    if s12(root) { 100 } else { 30 },
+                    if s12(root) { owners[2] } else { owners[1] },
+                ),
                 ([1; 32], 0, 700, owners[0]),
                 ([1; 32], 1, 700, reserve),
                 ([2; 32], 0, 900, owners[0]),
@@ -983,6 +1016,16 @@ mod p3 {
                 owner,
             })
             .collect::<Vec<_>>();
+            if s10(root) {
+                allocations.extend([(8, 40), (9, 30)].into_iter().map(|(ordinal, amount)| {
+                    Allocation {
+                        asset: NATIVE,
+                        ordinal,
+                        amount,
+                        owner: owners[2],
+                    }
+                }));
+            }
             allocations.sort_by_key(|a| (a.asset, a.ordinal));
             return Ok(allocations);
         }
@@ -1067,7 +1110,9 @@ mod p3 {
             "DPOS_P3_REQUEST_SCOPE",
         )?;
         let plan = &request["plan"];
-        let selected = &plan[if s10(root) {
+        let selected = &plan[if s12(root) {
+            "nam_s12"
+        } else if s10(root) {
             "nam_s10"
         } else if p11(root) {
             "dpos_p11"
@@ -1092,7 +1137,9 @@ mod p3 {
                 && plan["dpos_i5"].is_null()
                 && selected["local_profile_hex"].as_str()
                     == Some(
-                        hex::encode(if s10(root) {
+                        hex::encode(if s12(root) {
+                            cec_core::pndr_s28_capacity::NamS12Local::identity()
+                        } else if s10(root) {
                             cec_core::pndr_s28_capacity::NamS10Local::identity()
                         } else if p11(root) {
                             cec_core::pndr_s28_capacity::DposP11Local::identity()
@@ -1186,7 +1233,7 @@ mod p3 {
                     burned: 0,
                     eligible_rewards: 0,
                 },
-                &if s10(root) {
+                &if nam_fee(root) {
                     vec![
                         TokenRecord {
                             asset: [1; 32],
@@ -1254,7 +1301,7 @@ mod p3 {
                 .ok_or("DPOS_P3_LIMIT")?,
             max_work: 2_000_000,
         };
-        let policy = if s10(root) {
+        let policy = if nam_fee(root) {
             let measured = &plan["resource_policy"];
             let weights: [u64; 7] = ck(
                 serde_json::from_value(measured["weights"].clone()),
@@ -1310,7 +1357,9 @@ mod p3 {
                 commission: rates(root)[i],
                 maximum_commission: rates(root)[i],
                 self_bond_minimum: minimum,
-                metadata: if s10(root) {
+                metadata: if s12(root) {
+                    "CEC NAM S12 isolated development"
+                } else if s10(root) {
                     "CEC NAM S10 isolated development"
                 } else if p11(root) {
                     "CEC DPoS S05 P11 isolated development"
@@ -1565,7 +1614,15 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT)
+            if input.starts_with(cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT)
+                || output.starts_with(cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT)
+            {
+                cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT
+            } else if input.starts_with(cec_core::pndr_nam_s12_binding::RUN_ROOT)
+                || output.starts_with(cec_core::pndr_nam_s12_binding::RUN_ROOT)
+            {
+                cec_core::pndr_nam_s12_binding::RUN_ROOT
+            } else if input.starts_with(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT)
                 || output.starts_with(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT)
             {
                 cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT
@@ -1648,6 +1705,83 @@ mod p3 {
                     })
                     .collect(),
             }
+        }
+
+        #[test]
+        fn s12_exact_liquid_manifest_keeps_partitions_and_no_bob_funding() {
+            let owner = |n: u8| {
+                let mut b = [0; 32];
+                b[0] = n;
+                FieldBytes::new(b).unwrap()
+            };
+            let owners = [owner(1), owner(2), owner(3), owner(4)];
+            let root = Path::new(cec_core::pndr_nam_s12_binding::RUN_ROOT);
+            let allocations = allocation_plan(root, &owners, owner(5), None).unwrap();
+            assert_eq!(allocations.len(), 12);
+            assert_eq!(
+                allocations
+                    .iter()
+                    .filter(|a| a.asset == NATIVE)
+                    .map(|a| a.amount)
+                    .sum::<u64>(),
+                supply::GENESIS_CEC as u64
+            );
+            let instructions = owner_instructions(root);
+            for (index, expected) in [(0, vec![1000]), (1, vec![]), (2, vec![100])] {
+                let liquid = allocations
+                    .iter()
+                    .filter(|a| {
+                        a.asset == NATIVE
+                            && a.owner == owners[index]
+                            && !instructions.iter().any(|i| i.0 == a.ordinal)
+                    })
+                    .map(|a| a.amount)
+                    .collect::<Vec<_>>();
+                assert_eq!(liquid, expected);
+            }
+            for (asset, total) in [([1; 32], 1400), ([2; 32], 1800)] {
+                assert_eq!(
+                    allocations
+                        .iter()
+                        .filter(|a| a.asset == asset)
+                        .map(|a| a.amount)
+                        .sum::<u64>(),
+                    total
+                );
+            }
+            assert!(
+                allocations
+                    == allocation_plan(
+                        Path::new(cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT),
+                        &owners,
+                        owner(5),
+                        None
+                    )
+                    .unwrap()
+            );
+            let mut current = prepared();
+            current.schema = "cec-nam-s12-genesis-prepared-v1".into();
+            for registration in &mut current.registrations {
+                registration.metadata = "CEC NAM S12 isolated development".into();
+            }
+            let plan = genesis_plan(&current, [1; 32]).unwrap();
+            assert_eq!(plan.config.classes.len(), 12);
+            assert_eq!(
+                plan.config
+                    .classes
+                    .iter()
+                    .filter(|c| **c == gp::AllocationClass::Token)
+                    .count(),
+                4
+            );
+            assert_eq!(
+                plan.config
+                    .classes
+                    .iter()
+                    .filter(|c| **c == gp::AllocationClass::PeerLync)
+                    .count(),
+                1
+            );
         }
 
         #[test]
@@ -1754,7 +1888,11 @@ mod p3 {
                 allocations: &declarations,
             };
             let state = AllocationState::initialize(&config, &config).unwrap();
-            assert!(selected.registration_context(&state, [1; 32], [2; 32]).is_ok());
+            assert!(
+                selected
+                    .registration_context(&state, [1; 32], [2; 32])
+                    .is_ok()
+            );
             let peer = allocations
                 .iter()
                 .zip(&selected.config.classes)
@@ -1774,11 +1912,19 @@ mod p3 {
             );
             let mut malformed = genesis_plan(&value, [1; 32]).unwrap();
             malformed.config.classes[10] = gp::AllocationClass::PublicRecipient;
-            assert!(malformed.registration_context(&state, [1; 32], [2; 32]).is_err());
+            assert!(
+                malformed
+                    .registration_context(&state, [1; 32], [2; 32])
+                    .is_err()
+            );
             let mut malformed = genesis_plan(&value, [1; 32]).unwrap();
             malformed.config.classes[1] = gp::AllocationClass::PublicInventory;
             malformed.config.classes[2] = gp::AllocationClass::PeerLync;
-            assert!(malformed.registration_context(&state, [1; 32], [2; 32]).is_err());
+            assert!(
+                malformed
+                    .registration_context(&state, [1; 32], [2; 32])
+                    .is_err()
+            );
             assert!(
                 allocation_plan(
                     Path::new(cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT),

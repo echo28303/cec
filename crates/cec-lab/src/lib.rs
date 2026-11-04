@@ -57,6 +57,8 @@ pub fn profile_identity() -> Result<Value> {
         "dpos_p9_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP9Local::identity()),
         "dpos_p10_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP10Local::identity()),
         "dpos_p11_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP11Local::identity()),
+        "nam_s12_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::NamS12Local::identity()),
+        "nam_s12_service_capacity_hex": hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
         "nam_s10_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::NamS10Local::identity()),
         "artifact_sha256": {
             "nam-parameters.bin": hex::encode(Sha256::digest(artifacts.parameter_bytes())),
@@ -158,6 +160,11 @@ pub struct Plan {
     pub nam_s10: Option<DposI5Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nam_s10_binding: Option<Value>,
+    /// Fresh current NAM with original-pair recovery; independently authorized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam_s12: Option<DposI5Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam_s12_binding: Option<Value>,
     /// Measured immutable consensus work policy, required before S10 identities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_policy: Option<MeasuredPolicy>,
@@ -284,6 +291,7 @@ impl Plan {
             self.dpos_p10.is_some(),
             self.dpos_p11.is_some(),
             self.nam_s10.is_some(),
+            self.nam_s12.is_some(),
         ]
         .into_iter()
         .filter(|selected| *selected)
@@ -292,17 +300,26 @@ impl Plan {
         {
             return Err("LAB_DPOS_PROFILE_SELECTION".into());
         }
+        let nam_fee = self.nam_s10.is_some() || self.nam_s12.is_some();
         if self.nam_s10.is_some() != self.nam_s10_binding.is_some()
-            || self.nam_s10.is_some() != self.resource_policy.is_some()
-            || self.nam_s10.is_some() != self.local.optional_selection.is_some()
+            || self.nam_s12.is_some() != self.nam_s12_binding.is_some()
+            || nam_fee != self.resource_policy.is_some()
+            || nam_fee != self.local.optional_selection.is_some()
         {
             return Err("LAB_NAM_S10_BINDING_POLICY_SELECTION".into());
         }
-        if let Some(config) = &self.nam_s10 {
-            config.validate_profile(cec_core::pndr_s28_capacity::NamS10Local::identity())?;
-            let binding = cec_core::pndr_nam_s10_binding::verify(
-                self.nam_s10_binding.as_ref().ok_or("LAB_NAM_S10_BINDING")?,
-            )?;
+        if let Some(config) = self.nam_s12.as_ref().or(self.nam_s10.as_ref()) {
+            let binding = if self.nam_s12.is_some() {
+                config.validate_profile(cec_core::pndr_s28_capacity::NamS12Local::identity())?;
+                cec_core::pndr_nam_s12_binding::verify(
+                    self.nam_s12_binding.as_ref().ok_or("LAB_NAM_S12_BINDING")?,
+                )?
+            } else {
+                config.validate_profile(cec_core::pndr_s28_capacity::NamS10Local::identity())?;
+                cec_core::pndr_nam_s10_binding::verify(
+                    self.nam_s10_binding.as_ref().ok_or("LAB_NAM_S10_BINDING")?,
+                )?
+            };
             let policy = self
                 .resource_policy
                 .as_ref()
@@ -544,7 +561,8 @@ impl Plan {
                             || self.dpos_p9.is_some()
                             || self.dpos_p10.is_some()
                             || self.dpos_p11.is_some()
-                            || self.nam_s10.is_some())
+                            || self.nam_s10.is_some()
+                            || self.nam_s12.is_some())
                             && name == "dave")
                         && !(self.dpos_p6.is_some()
                             && ["sender", "recipient", "onward"].contains(&name.as_str()))
@@ -732,10 +750,13 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         || plan.dpos_p10.is_some()
         || plan.dpos_p11.is_some()
         || plan.nam_s10.is_some()
+        || plan.nam_s12.is_some()
     {
         let bundle: DposGenesisBundle = read_json(&run.join("dpos-genesis-output.json"))?;
         if bundle.schema
-            != if plan.nam_s10.is_some() {
+            != if plan.nam_s12.is_some() {
+                "cec-nam-s12-genesis-bundle-v1"
+            } else if plan.nam_s10.is_some() {
                 "cec-nam-s10-genesis-bundle-v1"
             } else if plan.dpos_p11.is_some() {
                 "cec-dpos-s05-p11-genesis-bundle-v1"
@@ -991,6 +1012,10 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         descriptor_value["schema_version"] = json!("cec-network-dpos-s05-p10-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
     }
+    if let Some(config) = &plan.nam_s12 {
+        descriptor_value["schema_version"] = json!("cec-network-nam-s12-local-v1");
+        descriptor_value["staking"] = serde_json::to_value(config)?;
+    }
     if let Some(config) = &plan.nam_s10 {
         descriptor_value["schema_version"] = json!("cec-network-nam-s10-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
@@ -1044,6 +1069,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         .or(plan.dpos_p10.as_ref())
         .or(plan.dpos_p11.as_ref())
         .or(plan.nam_s10.as_ref())
+        .or(plan.nam_s12.as_ref())
     {
         let partition = ledger.descriptor().nam_genesis().partition();
         let pools = partition.pools();
@@ -1167,6 +1193,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                     || plan.dpos_p10.is_some()
                     || plan.dpos_p11.is_some()
                     || plan.nam_s10.is_some()
+                    || plan.nam_s12.is_some()
                 {
                     64 * 1024 * 1024 * 1024
                 } else {
@@ -1203,7 +1230,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         "genesis_root_hex":hex::encode(ledger.root()),"issued_atomic":ledger.issued().to_string(),
         "validators":resolved_validators,"wallet_names":plan.wallets,
         "chain_id":ledger.chain_id(),"tree_size":ledger.tree_size(),"pndr_local_authorization":true,
-        "dpos_i5":plan.dpos_i5.is_some(),"dpos_p3":plan.dpos_p3.is_some(),"dpos_p5":plan.dpos_p5.is_some(),"dpos_p6":plan.dpos_p6.is_some(),"dpos_p7":plan.dpos_p7.is_some(),"dpos_p9":plan.dpos_p9.is_some(),"dpos_p10":plan.dpos_p10.is_some(),"dpos_p11":plan.dpos_p11.is_some(),"nam_s10":plan.nam_s10.is_some(),
+        "dpos_i5":plan.dpos_i5.is_some(),"dpos_p3":plan.dpos_p3.is_some(),"dpos_p5":plan.dpos_p5.is_some(),"dpos_p6":plan.dpos_p6.is_some(),"dpos_p7":plan.dpos_p7.is_some(),"dpos_p9":plan.dpos_p9.is_some(),"dpos_p10":plan.dpos_p10.is_some(),"dpos_p11":plan.dpos_p11.is_some(),"nam_s10":plan.nam_s10.is_some(),"nam_s12":plan.nam_s12.is_some(),
         "native_genesis_pools":ledger.descriptor().nam_genesis().partition().pools().iter().map(|p|json!({"pool_id_hex":hex::encode(p.registration.pool),"operator_public_key_hex":hex::encode(p.registration.operator),"consensus_hex":hex::encode(p.registration.consensus),"initial_power":p.power,"commission":p.registration.commission,"financial_owner_hex":hex::encode(p.registration.financial_owner.bytes())})).collect::<Vec<_>>(),
         "native_genesis_powers":ledger.descriptor().nam_genesis().partition().pools().iter().filter(|p|p.selected).map(|p|json!({"consensus_hex":hex::encode(p.registration.consensus),"power":p.power.to_string()})).collect::<Vec<_>>(),
         "genesis_entitlements":ledger.descriptor().nam_genesis().partition().entitlements().iter().map(|e|json!({"identity_hex":hex::encode(e.identity),"owner_hex":hex::encode(e.owner.bytes()),"role":if e.role==cec_nam::genesis_partition::Role::SelfBond {"self_bond"} else {"delegation"},"amount":e.amount})).collect::<Vec<_>>(),
@@ -1240,6 +1267,22 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
                 != Some(sha256(&authorization_path)?.as_str())
         {
             return Err("LAB_PNDR_LOCAL_AUTHORIZATION_PIN".into());
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if generated.get("nam_s12") == Some(&json!(true)) {
+            return Ok(ApplicationGenesis::load_nam_s12_local(
+                &run.join("bin/cec-engine-observer"),
+                &run.join("engine-genesis.json"),
+                id(manifest["engine_genesis_sha256"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                id(generated["config_hash_hex"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                profile.artifacts(),
+                profile.trust(),
+                &fs::read(&authorization_path)?,
+            )?);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
         if generated.get("nam_s10") == Some(&json!(true)) {
@@ -1929,8 +1972,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn nam_s10_requires_exact_fresh_binding_and_explicit_policy() {
+    fn nam_fee_plan(s12: bool) -> Plan {
         let mut value: Value =
             serde_json::from_str(include_str!("../examples/local-plan.json")).unwrap();
         value["pndr_local_authorization"] = json!(true);
@@ -1957,56 +1999,101 @@ mod tests {
             "workers":cec_core::pndr_nam_s10_binding::ROLES.into_iter().enumerate().map(|(i,role)|
                 (role.to_owned(),json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([10+i as u8;32]),
                     "abi":cec_core::pndr_nam_s10_binding::abi(role)}))).collect::<serde_json::Map<_,_>>()});
-        let plan: Plan = serde_json::from_value(value).unwrap();
-        #[cfg(feature = "pndr-local-network-candidate")]
-        assert!(plan.validate().is_ok());
-        for changed in [
-            "missing",
-            "zero",
-            "overflow",
-            "capacity",
-            "profile",
-            "topology",
-            "binding",
-            "combined",
-            "missing_selection",
-            "selection_work",
-            "selection_bytes",
-            "history_ratio",
-        ] {
-            let mut bad = plan.clone();
-            match changed {
-                "missing" => bad.resource_policy = None,
-                "history_ratio" => bad.nam_s10.as_mut().unwrap().evidence_seconds += 1,
-                "missing_selection" => bad.local.optional_selection = None,
-                "selection_work" => {
-                    bad.local.optional_selection.as_mut().unwrap().max_work = "20000001".into()
-                }
-                "selection_bytes" => {
-                    bad.local
-                        .optional_selection
-                        .as_mut()
-                        .unwrap()
-                        .max_public_bytes = 1000001
-                }
-                "zero" => bad.resource_policy.as_mut().unwrap().weights[2] = 0,
-                "overflow" => {
-                    bad.resource_policy.as_mut().unwrap().max_work = format!("{}0", u128::MAX)
-                }
-                "capacity" => bad.resource_policy.as_mut().unwrap().max_public_bytes = u64::MAX,
-                "profile" => {
-                    bad.nam_s10.as_mut().unwrap().local_profile_hex =
-                        hex::encode(cec_core::pndr_s28_capacity::DposP5Local::identity())
-                }
-                "topology" => bad.validator_count = 9,
-                "binding" => {
-                    bad.nam_s10_binding.as_mut().unwrap()["owners"][1]["owner_key_hex"] =
-                        json!(hex::encode([1; 32]))
-                }
-                "combined" => bad.dpos_p5 = bad.nam_s10.clone(),
-                _ => unreachable!(),
+        if s12 {
+            value["nam_s12"] = value.as_object_mut().unwrap().remove("nam_s10").unwrap();
+            value["nam_s12"]["local_profile_hex"] = json!(hex::encode(
+                cec_core::pndr_s28_capacity::NamS12Local::identity()
+            ));
+            value["nam_s12_binding"] = value
+                .as_object_mut()
+                .unwrap()
+                .remove("nam_s10_binding")
+                .unwrap();
+            let root = Path::new(cec_core::pndr_nam_s12_binding::RUN_ROOT);
+            for (i, role) in ["p", "q", "r"].into_iter().enumerate() {
+                value["nam_s12_binding"]["owners"][i]["owner_root"] =
+                    json!(root.join("w").join(role));
+                value["nam_s12_binding"]["owners"][i]["endpoint_root"] = json!(root.join(role));
             }
-            assert!(bad.validate().is_err(), "{changed}");
+            value["nam_s12_binding"]["restored_owner_root"] = json!(root.join("restored/bob"));
+        }
+        serde_json::from_value(value).unwrap()
+    }
+    #[test]
+    fn nam_fee_profiles_require_exact_fresh_binding_and_explicit_policy() {
+        for s12 in [false, true] {
+            let plan = nam_fee_plan(s12);
+            #[cfg(feature = "pndr-local-network-candidate")]
+            assert!(plan.validate().is_ok());
+            for changed in [
+                "missing",
+                "zero",
+                "overflow",
+                "capacity",
+                "profile",
+                "topology",
+                "binding",
+                "combined",
+                "missing_selection",
+                "selection_work",
+                "selection_bytes",
+                "history_ratio",
+            ] {
+                let mut bad = plan.clone();
+                match changed {
+                    "missing" => bad.resource_policy = None,
+                    "history_ratio" => {
+                        (if s12 {
+                            bad.nam_s12.as_mut().unwrap()
+                        } else {
+                            bad.nam_s10.as_mut().unwrap()
+                        })
+                        .evidence_seconds += 1
+                    }
+                    "missing_selection" => bad.local.optional_selection = None,
+                    "selection_work" => {
+                        bad.local.optional_selection.as_mut().unwrap().max_work = "20000001".into()
+                    }
+                    "selection_bytes" => {
+                        bad.local
+                            .optional_selection
+                            .as_mut()
+                            .unwrap()
+                            .max_public_bytes = 1000001
+                    }
+                    "zero" => bad.resource_policy.as_mut().unwrap().weights[2] = 0,
+                    "overflow" => {
+                        bad.resource_policy.as_mut().unwrap().max_work = format!("{}0", u128::MAX)
+                    }
+                    "capacity" => bad.resource_policy.as_mut().unwrap().max_public_bytes = u64::MAX,
+                    "profile" => {
+                        (if s12 {
+                            bad.nam_s12.as_mut().unwrap()
+                        } else {
+                            bad.nam_s10.as_mut().unwrap()
+                        })
+                        .local_profile_hex =
+                            hex::encode(cec_core::pndr_s28_capacity::DposP5Local::identity())
+                    }
+                    "topology" => bad.validator_count = 9,
+                    "binding" => {
+                        (if s12 {
+                            bad.nam_s12_binding.as_mut().unwrap()
+                        } else {
+                            bad.nam_s10_binding.as_mut().unwrap()
+                        })["owners"][1]["owner_key_hex"] = json!(hex::encode([1; 32]))
+                    }
+                    "combined" => {
+                        bad.dpos_p5 = if s12 {
+                            bad.nam_s12.clone()
+                        } else {
+                            bad.nam_s10.clone()
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(bad.validate().is_err(), "{changed}");
+            }
         }
     }
 

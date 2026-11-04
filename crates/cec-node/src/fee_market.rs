@@ -15,7 +15,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 fn enabled(node: &Node) -> Result<()> {
     node.require_ready()?;
-    if !node.descriptor.nam_s10_local() {
+    if !node.descriptor.nam_fee_local() {
         return Err(Code::FastPathDisabled);
     }
     Ok(())
@@ -347,7 +347,7 @@ pub(crate) async fn submit(node: Arc<Node>, group_b64: String) -> Result<Value> 
 /// Public immutable evidence remains readable during a financial handover pause.
 pub(crate) fn query(node: &Node, kind: &str, id: Id) -> Result<Value> {
     node.require_network_admission()?;
-    if !node.descriptor.nam_s10_local() {
+    if !node.descriptor.nam_fee_local() {
         return Err(Code::FastPathDisabled);
     }
     let raw = node

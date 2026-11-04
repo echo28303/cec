@@ -280,6 +280,21 @@ impl NamS10Local {
     }
 }
 
+/// Fresh current NAM money, shared fees and original-pair recovery. The
+/// service envelope stays I5; this identity grants no S28 replacement authority.
+pub struct NamS12Local;
+impl NamS12Local {
+    pub const MEMBERS: usize = DposP5Local::MEMBERS;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposP5Local::MAX_NATIVE_HEIGHT;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-NAM-S12-LOCAL-ORIGINAL-PAIR-SHARED-FEES-v1\0");
+        hash.update(DposP5Local::identity());
+        hash.update(DposI5Local::identity());
+        hash.finalize().into()
+    }
+}
+
 // Private graph aliases keep the transport implementation dependency-light.
 pub const RAW_ARCHIVE: usize = S28Local::RAW_ARCHIVE_BYTES as usize;
 pub const SEALED_ARCHIVE: usize = S28Local::SEALED_ARCHIVE_BYTES as usize;
@@ -289,6 +304,20 @@ pub const CONTROL_SEALED: usize = S28Local::CONTROL_SEALED_BYTES;
 #[cfg(test)]
 mod native_identity_tests {
     use super::*;
+    #[test]
+    fn s12_native_identity_is_distinct_and_matches_native_guard() {
+        assert_eq!(
+            NamS12Local::identity(),
+            [
+                0xc8, 0xbd, 0xc8, 0x69, 0x27, 0xbd, 0x1b, 0xbb, 0x08, 0xe2, 0x2e, 0x8a, 0x62, 0x9e,
+                0x4b, 0x5a, 0x5f, 0xa9, 0x2c, 0x21, 0x5a, 0x54, 0x6c, 0xf5, 0xb8, 0x25, 0xea, 0x83,
+                0x2f, 0x99, 0xa8, 0x66
+            ]
+        );
+        assert_ne!(NamS12Local::identity(), NamS10Local::identity());
+        assert_ne!(NamS12Local::identity(), DposI5Local::identity());
+        assert_ne!(NamS12Local::identity(), S28Local::identity());
+    }
     #[test]
     fn p5_p6_native_identity_bytes_remain_stable() {
         assert_eq!(

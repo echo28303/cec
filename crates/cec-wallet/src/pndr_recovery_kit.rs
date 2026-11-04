@@ -835,7 +835,17 @@ fn semantic_check(
     let history_bytes = file(checked, KitFileRole::HistoryTrust)?;
     // Current recovery requires original initialization and role trust. Old
     // endpoint-only kits have no authority to supply the missing bindings.
-    crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
+    let history =
+        crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
+    if history.profile == "nam-s12-local-v1"
+        && (sender.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
+            || checked
+                .files
+                .iter()
+                .any(|(role, _)| *role == KitFileRole::ReplacementBootstrap))
+    {
+        return Err(WalletError::Network);
+    }
     service_recovery_structure(
         file(checked, KitFileRole::ServiceRecovery)?,
         &sender,

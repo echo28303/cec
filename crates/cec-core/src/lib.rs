@@ -13,6 +13,7 @@ pub mod pndr_authority_renewal;
 pub mod pndr_directory;
 pub mod pndr_nam_binding;
 pub mod pndr_nam_s10_binding;
+pub mod pndr_nam_s12_binding;
 pub mod pndr_p10_binding;
 pub mod pndr_p11_binding;
 pub mod pndr_p6_binding;

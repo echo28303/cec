@@ -23,6 +23,35 @@ spec.loader.exec_module(controller)
 
 
 class ControllerChecks(unittest.TestCase):
+    def test_s12_pool_readback_checks_ceil_reserve_fractional_carry_and_actual_source(self):
+        # Fixed arithmetic DATA, independently evaluated in integer quanta.
+        # This checks the readback oracle; native finality is a separate run.
+        allocation=dict(pool_id_hex='pool',allocation_atoms=4_000_001,
+            quote_backing_quanta='4096',quote_supply_units='4096',reserve_before_quanta='0',
+            commission_quanta='5461329237',rate_carry=331968,minted_units='2047',cost_quanta='5458672808')
+        pool=dict(pool_id_hex='pool',commission_rate=333333,backing_quanta='16381351763',
+            supply_units='6143',commission_reserve_quanta='2656429',commission_rate_carry=331968,
+            commission_units='2047')
+        summary=dict(height=1,native_supply=dict(precision=0,eligible_rewards=1),
+            monetary_records=[dict(height=1,fee=1)],staking=dict(pools=[pool],funding_records=[
+                dict(height=1,reward_atoms=4_000_000,fee_atoms=1,allocations=[allocation])]))
+        controller.reconcile_s12_pool_conversions(summary,{'pool':1})
+        for changed,code in (('cost','CEIL_COST'),('reserve','FINAL_POOL'),('subsidy','SUBSIDY_AND_FEE')):
+            with self.subTest(changed=changed):
+                value=json.loads(json.dumps(summary))
+                if changed=='cost':value['staking']['funding_records'][0]['allocations'][0]['cost_quanta']='5458672807'
+                elif changed=='reserve':value['staking']['pools'][0]['commission_reserve_quanta']='2656430'
+                else:value['staking']['funding_records'][0]['reward_atoms']=4_000_001
+                with self.assertRaisesRegex(RuntimeError,code):
+                    controller.reconcile_s12_pool_conversions(value,{'pool':1})
+
+    def test_displaced_fresh_constructors_refuse_before_reading_or_writing(self):
+        for root in (controller.MIXED_ROOT, *controller.SUPPLY_ROOTS,
+                     controller.RECOVERY_ROOT, controller.FEE_ROOT, controller.FEE_PREFLIGHT_ROOT):
+            with self.subTest(root=root), patch.object(controller, 'ROOT', root):
+                with self.assertRaisesRegex(RuntimeError, 'CURRENT_FRESH_S12_ROOT_REQUIRED'):
+                    controller.prepare(SimpleNamespace(roles=Path('/must-not-read')))
+
     def test_query_only_terminal_does_not_start_native(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -564,17 +593,17 @@ class FeeContinuationChecks(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'FEE_COMPLETED_RESULT_RETAINED_NO_NATIVE_RESTART'):
                     journey.execute_fees(resume=True)
 
-    def settled_fee_fixture(self,root,primary=False):
+    def settled_fee_fixture(self,root,primary=False,s12=False):
         import threading
         native=root/'native';native.mkdir();(root/'history').mkdir()
         (root/'.local/CEC-NAM/S10').mkdir(parents=True)
-        runtime=dict(journey='fees',native_directory=str(native),fee_policy=dict(policy_id_hex='policy'))
+        runtime=dict(journey='acceptance' if s12 else 'fees',native_directory=str(native),fee_policy=dict(policy_id_hex='policy'))
         controller.save(root/'runtime.json',runtime)
         controller.save(root/'forecast.json',dict(controller_seconds=86400,history_source_bytes=67108864))
         controller.save(root/'limits.json',dict(max_native_height=4096))
         manifest=dict(profile_id_hex='profile',validators=[dict(operator_id=f'v{i:03}') for i in range(4)])
         controller.save(native/'manifest.json',manifest);controller.save(native/'engine-genesis.json',dict(chain_id='original-chain'))
-        groups=[(('t','c'),12)]+([(('u',),16),(('r',),20),(('g',),24),(('i',),28)] if primary else [])
+        groups=[(('i',),4),(('t','c'),8),(('o',),12)] if s12 else [(('t','c'),12)]+([(('u',),16),(('r',),20),(('g',),24),(('i',),28)] if primary else [])
         stages=[stage for group,_ in groups for stage in group]
         ids={stage:format(i+1,'x')*64 for i,stage in enumerate(stages+(['l'] if primary else []))}
         for group,at in groups:
@@ -607,6 +636,106 @@ class FeeContinuationChecks(unittest.TestCase):
         journey.capture=SimpleNamespace(stop=lambda:[]);journey.stop_clock=threading.Event()
         journey.clock_thread=None;journey.clock_error=None
         return journey,height,stages
+
+    def test_s12_complete_cut_continues_receipts_without_native_or_financial_work(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);journey,height,stages=self.settled_fee_fixture(root,s12=True);events=[]
+            journey.lifecycle=lambda *a,**k:self.fail('completed S12 cut started native')
+            journey.api=lambda *a,**k:self.fail('completed S12 cut queried node API')
+            journey.clock=lambda **k:events.append('clock')
+            journey.start_recovery_history=lambda at:events.append(('history',at))
+            journey.start_providers=lambda:events.append('providers')
+            journey.s12_device_denial=lambda:events.append('original-device-denied')
+            journey.fee_phase=lambda name,*a,**k:events.append(name)
+            journey.fee_finish=lambda at:events.append(('final-replay',at))
+            with patch.object(controller,'ROOT',root),patch.object(controller,'S12_ROOT',root), \
+                 patch.object(controller,'S12_ROOTS',(root,)),patch.object(controller,'stopped_owned_handles',lambda run:None):
+                journey.execute_s12(resume=True)
+            self.assertEqual(stages,['i','t','c','o'])
+            self.assertEqual([name for name in events if isinstance(name,str) and name.startswith('fee-query-')],
+                             ['fee-query-'+stage for stage in stages])
+            self.assertEqual(events[-3:],['recovery-reopen','fee-accounting',('final-replay',height)])
+            self.assertFalse(any(isinstance(name,str) and ('submit' in name or 'continue' in name) for name in events))
+            self.assertTrue(controller.read(root/'execution-outcome-0.json')['success'])
+
+    def test_s12_changed_complete_cut_refuses_before_any_services(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);journey,_,_=self.settled_fee_fixture(root,s12=True)
+            path=root/'fee-o-continued-snapshot.json';record=controller.read(path)
+            record['candidate_b64']=base64.b64encode(b'changed').decode();path.write_bytes(controller.encoded(record))
+            journey.lifecycle=lambda *a,**k:self.fail('changed cut started native')
+            journey.start_providers=lambda:self.fail('changed cut started services')
+            with patch.object(controller,'ROOT',root),patch.object(controller,'S12_ROOT',root), \
+                 patch.object(controller,'S12_ROOTS',(root,)),patch.object(controller,'stopped_owned_handles',lambda run:None):
+                with self.assertRaisesRegex(RuntimeError,'FEE_RETAINED_COMPLETE_ORIGINAL_CAPTURE'):
+                    journey.execute_s12(resume=True)
+
+    def test_s12_completed_same_cut_receipts_reuse_views_but_still_account_and_replay(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);journey,height,_=self.settled_fee_fixture(root,s12=True);events=[]
+            tx=controller.read(root/'fee-o-continued-snapshot.json')['observation']['transaction']
+            controller.save(root/'recovery-reopen-final.json',dict(status='PASS',height=height,
+                disk_reopened=True,all_live_notes_eligible=True,onward_authenticated_terminal=tx))
+            view=dict(height=height,state_hash='same-state',tree_root='same-root',tree_size=21,
+                      supplies={},notes=[dict(locked=False)])
+            for owner in ('alice','bob','carol'):
+                controller.save(root/f'fee-{owner}-{height}-v0-snapshot.json',view)
+            journey.lifecycle=lambda *a,**k:self.fail('completed receipts started native')
+            journey.api=lambda *a,**k:self.fail('completed receipts queried node API')
+            journey.clock=lambda **k:None;journey.start_recovery_history=lambda at:None
+            journey.start_providers=lambda:None;journey.s12_device_denial=lambda:None
+            def phase(name,*a,**k):
+                self.assertEqual(name,'fee-accounting');events.append(name)
+            journey.fee_phase=phase;journey.fee_finish=lambda at:events.append(('final-replay',at))
+            with patch.object(controller,'ROOT',root),patch.object(controller,'S12_ROOT',root), \
+                 patch.object(controller,'S12_ROOTS',(root,)),patch.object(controller,'stopped_owned_handles',lambda run:None):
+                self.assertTrue(journey.s12_completed_receipts(height))
+                journey.execute_s12(resume=True)
+                self.assertFalse(journey.s12_completed_receipts(height+1))
+                changed=dict(view,state_hash='foreign-state')
+                controller.save(root/f'fee-bob-{height}-v1-snapshot.json',changed)
+                self.assertFalse(journey.s12_completed_receipts(height))
+            self.assertEqual(events,['fee-accounting',('final-replay',height)])
+
+    def test_s12_retained_component_preflight_does_not_restart_native(self):
+        import threading
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'native').mkdir();(root/'history').mkdir()
+            (root/'restored').mkdir();(root/'.local/CEC-NAM/S12/checks').mkdir(parents=True)
+            for height in (1,2):
+                for kind in ('block','commit','replay'):
+                    controller.save(root/'history'/f'{kind}-{height}.json',dict(original=True))
+            for name in ('create-result.json','setup-result.json','contacts-result.json','supply-provisioned.json',
+                         'fee-private-capacity.json','fee-history-forecast.json','recovery-preflight.json',
+                         'recovery-kit-check.json','s12-device-denial.json','restored/recovery-stale-writer-refusal.json'):
+                controller.save(root/name,dict(retained=True))
+            runtime=dict(journey='acceptance',fee_policy={})
+            controller.save(root/'runtime.json',runtime)
+            controller.save(root/'forecast.json',dict(controller_seconds=86400,original_candidates=0,max_native_height=128))
+            controller.save(root/'native/manifest.json',dict(original=True))
+            controller.save(root/'artifact-bindings.json',dict(runtime=dict(roles={}),workers=dict(roles={})))
+            (root/'restored/bob').mkdir()
+            controller.save(root/'restored/bob/owner-paths.json',dict(status='ORIGINAL_KIT_RESTORED',disk_reopened=True,verified_height=2))
+            (root/'restored/bob/restore-complete').write_text('CEC-S26-RESTORED-REOPENED\n')
+            journey=object.__new__(controller.Journey);journey.runtime=runtime;journey.roles={}
+            journey.capture=SimpleNamespace(stop=lambda:[]);journey.stop_clock=threading.Event()
+            journey.clock_thread=None;journey.clock_error=None;events=[]
+            journey.run=SimpleNamespace(manifest=dict(validators=[]),native_preflight=lambda _:None)
+            journey.clock=lambda **k:None;journey.start_providers=lambda:None
+            journey.start_recovery_history=lambda h:events.append(('history',h))
+            journey.s12_device_denial=lambda:None;journey.recovery_restore=lambda:None
+            journey.fee_phase=lambda name,*a,**k:events.append(name)
+            journey.api=lambda *a,**k:self.fail('private preflight must not use native API')
+            def lifecycle(label,operation,**kwargs):
+                self.assertEqual(operation,'stop');events.append('owned-stop');return dict(status='STOPPED')
+            journey.lifecycle=lifecycle
+            with patch.object(controller,'ROOT',root),patch.object(controller,'MAIN',root), \
+                 patch.object(controller,'S12_ROOT',root/'primary'),patch.object(controller,'S12_PREFLIGHT_ROOT',root), \
+                 patch.object(controller,'S12_ROOTS',(root,)),patch.object(controller,'stopped_owned_handles',lambda _:None):
+                journey.execute_s12(resume=True)
+            self.assertEqual(events,[('history',2),'recovery-reopen','owned-stop'])
+            self.assertEqual(controller.read(root/'component-result.json')['verified_height'],2)
+            self.assertTrue(controller.read(root/'execution-outcome-0.json')['success'])
 
     def test_complete_fee_cut_continues_receipts_without_nodes_or_financial_actions(self):
         for primary in (False,True):

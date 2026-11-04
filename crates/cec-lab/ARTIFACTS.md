@@ -150,6 +150,14 @@ source-bound executables and historical private stores remain retained evidence.
 A changed source-included worker or driver requires new matching artifact pins;
 replacing an executable does not convert existing state or authorize a restart.
 
+The S12 controller additionally selects nine roles: wallet_test, provider,
+archive, envelope, seal, contact, verifier, history and current_discovery.
+Provider and current_discovery use the same `s17-coordinator` executable;
+the other roles retain their own matched entry points. These roles are outside
+the eight-role native manifest and are pinned in the controller/kit bindings.
+Cold preflight exercises their archive, history, kit and same-pair FENCE paths
+before the primary is enrolled. It does not run a second financial journey.
+
 Use matched current binaries built with `pndr-local-network-candidate`; the
 feature alone grants no admission. [The lab guide](README.md) describes the
 current selected NAM plan, public owner commitments and approved complete
@@ -178,8 +186,8 @@ configuration, original roster, endpoints and guarded native files.
 validator identities the generator compares the actual Rayon pool width with
 the selected plan and records both. This pool serves current compiled-artifact
 and complete-genesis initialization; no predecessor Orchard genesis proof or
-paired genesis bundle is generated. The fixed eight approved allocations are
-installed through common current initialization. Setup has a finite180-second
+paired genesis bundle is generated. The default eight approved allocations, or
+the explicitly selected S12 twelve, use common current initialization. Setup has a finite180-second
 deadline. These are development settings, not measured throughput or prover
 performance results.
 

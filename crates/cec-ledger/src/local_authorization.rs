@@ -46,6 +46,23 @@ impl Ledger {
         Ok(())
     }
 
+    /// Exact fresh S12 shared-fee authority. Prior NAM/DPoS permits refuse.
+    pub fn authorize_nam_s12_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
+        if !self.descriptor().nam_s12_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Exact fresh S10 shared-fee authority. Prior NAM/DPoS permits refuse.
     pub fn authorize_nam_s10_local(&mut self, raw: &[u8], native_genesis_sha256: Id) -> Result<()> {
         if !self.descriptor().nam_s10_local() {
@@ -244,10 +261,10 @@ impl LocalPndrAuthorization {
         if descriptor.dpos_native_financial() {
             fields.push("native_artifacts");
         }
-        if descriptor.nam_s10_local() {
+        if descriptor.nam_fee_local() {
             fields.push("optional_selection");
         }
-        if descriptor.nam_s10_local()
+        if descriptor.nam_fee_local()
             || descriptor.dpos_owner_transfer()
             || descriptor.dpos_commission_share()
             || descriptor.dpos_reserve_capture()
@@ -270,9 +287,13 @@ impl LocalPndrAuthorization {
                 }
             }
         }
-        if descriptor.nam_s10_local() {
-            cec_core::pndr_nam_s10_binding::verify(&m["pndr_binding"])
-                .map_err(|_| LedgerError::Descriptor)?;
+        if descriptor.nam_fee_local() {
+            if descriptor.nam_s12_local() {
+                cec_core::pndr_nam_s12_binding::verify(&m["pndr_binding"])
+            } else {
+                cec_core::pndr_nam_s10_binding::verify(&m["pndr_binding"])
+            }
+            .map_err(|_| LedgerError::Descriptor)?;
             let selection =
                 cj::exact_fields(&m["optional_selection"], &["max_public_bytes", "max_work"])?;
             let bytes = selection["max_public_bytes"]
@@ -309,7 +330,11 @@ impl LocalPndrAuthorization {
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.nam_s10_local() {
+        let correct_schema = if descriptor.nam_s12_local() {
+            m["schema_version"] == "cec-nam-s12-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::NamS12Local::identity()
+        } else if descriptor.nam_s10_local() {
             m["schema_version"] == "cec-nam-s10-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::NamS10Local::identity()

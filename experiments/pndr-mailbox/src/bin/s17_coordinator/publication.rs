@@ -1,5 +1,98 @@
 //! Current native publication, retained exact requests and authenticated FENCE joins.
 use super::*;
+
+/// Retain the original failed capture bytes. A pre-statement history attempt
+/// made after a FENCE may have captured the old original writer before startup
+/// restored the successor. Resolve only that exact signed same-head transition
+/// to the already saved successor; publication/currentness checks remain live.
+pub(super) fn retained_native_writer(
+    sender: &Coordinator,
+    dir: &Path,
+    domain: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    l::need(domain < 2)?;
+    let raw = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+    let Some(root) = l::current_local_root(&sender.work).filter(|root| l::is_nam_s12_root(root))
+    else {
+        return Ok(raw);
+    };
+    if sender.work.as_os_str() != root.join("q/send").as_os_str() {
+        return Ok(raw);
+    }
+    let serial = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("native-"))
+        .and_then(|name| name.parse::<u64>().ok())
+        .ok_or(Error::Denied)?;
+    l::need(
+        serial > 0 && dir.as_os_str() == sender.work.join(format!("native-{serial}")).as_os_str(),
+    )?;
+    let parent_path = dir.join("parent-committed");
+    if serial == 1
+        || !parent_path
+            .try_exists()
+            .map_err(|_| Error::StorageUnavailable)?
+    {
+        return Ok(raw);
+    }
+    let parent = v::Transaction::parse(
+        &l::read(&parent_path, sender.pair.capacity.max_body())?,
+        &sender.pair,
+    )?;
+    let proof = certificate(&sender.pair, &parent)?;
+    if proof.statement().kind != w::FENCE {
+        return Ok(raw);
+    }
+    let binding = checked(w::NativeBinding::parse(&l::read(
+        &dir.join("native-binding"),
+        201,
+    )?))?;
+    let service = &sender.services[domain];
+    let captured = j::Capability12::parse(&raw, &service.enrollment.pin, &sender.m)?;
+    let fence = proof.statement();
+    if captured.fields().generation != fence.generation {
+        return Ok(raw);
+    }
+    let previous = sender.work.join(format!("native-{}", serial - 1));
+    let predecessor = v::Transaction::parse(
+        &l::read(&previous.join("committed"), sender.pair.capacity.max_body())?,
+        &sender.pair,
+    )?;
+    certificate(&sender.pair, &predecessor)?;
+    l::need(
+        binding.command_kind == 2
+            && binding.parent == fence.native.head
+            && binding.head != binding.parent
+            && fence.native.parent == fence.native.head
+            && predecessor.statement.kind == w::PUBLISH
+            && predecessor.statement.generation == fence.generation
+            && predecessor.statement.session == fence.session
+            && predecessor.statement.native.head == fence.native.head
+            && predecessor.statement.native.private_manifest == fence.native.private_manifest
+            && predecessor.statement.native.public_record == fence.native.public_record
+            && l::read(&previous.join(format!("writer-{domain}")), j::CAP_LEN12)?.as_slice()
+                == raw.as_slice()
+            && l::read(
+                &sender.work.join("fence/committed"),
+                sender.pair.capacity.max_body(),
+            )?
+            .as_slice()
+                == parent.encode()?
+            && *captured.fields()
+                == cap_fields(
+                    &service.enrollment,
+                    j::WRITER,
+                    service.enrollment.lane.writer_generation,
+                    service.enrollment.lane.writer_session,
+                    service.enrollment.lane.writer_grant,
+                )
+            && captured.fields().generation == fence.generation
+            && captured.fields().session == fence.session,
+    )?;
+    let writers = s19::saved_fence_writers(sender, &proof)?;
+    Ok(Zeroizing::new(writers[domain].bytes().to_vec()))
+}
 impl Driver {
     pub(super) fn native_stream_limit(&self) -> Result<u32> {
         Ok(current_local::stream_limit(&self.sender.work))
@@ -185,8 +278,13 @@ impl Driver {
         for domain in 0..2 {
             let service = &self.sender.services[domain];
             let path = dir.join(format!("writer-{domain}"));
-            let raw = if path.exists() {
-                l::read(&path, j::CAP_LEN12)?.to_vec()
+            let captured = if path.exists() {
+                Some(l::read(&path, j::CAP_LEN12)?)
+            } else {
+                None
+            };
+            let raw = if captured.is_some() {
+                retained_native_writer(&self.sender, dir, domain)?.to_vec()
             } else {
                 service
                     .writer
@@ -212,7 +310,12 @@ impl Driver {
                         .as_ref()
                         .is_none_or(|existing| existing.bytes() == raw),
             )?;
-            self.sender.stable(&path, &raw)?;
+            if captured
+                .as_ref()
+                .is_none_or(|saved| saved.as_slice() == raw.as_slice())
+            {
+                self.sender.stable(&path, &raw)?;
+            }
             writers.push(writer);
         }
         l::need(
@@ -715,7 +818,10 @@ fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
         return work == Path::new(l::PRIVATE_DPOS_I5).join("r/send")
             || [l::PRIVATE_DPOS_P10, l::PRIVATE_DPOS_P11]
                 .into_iter()
-                .any(|root| work.as_os_str() == Path::new(root).join("p/send").as_os_str());
+                .any(|root| work.as_os_str() == Path::new(root).join("p/send").as_os_str())
+            || [l::PRIVATE_NAM_S12_PREFLIGHT, l::PRIVATE_NAM_S12]
+                .into_iter()
+                .any(|root| work.as_os_str() == Path::new(root).join("q/send").as_os_str());
     }
     capacity == w::Capacity::S28LocalV1
         && l::current_local_root(work).is_some_and(|root| {
@@ -734,7 +840,7 @@ fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
 }
 
 /// A complete authenticated FENCE authorizes exactly its declared successor.
-/// Only S26, current S30, or the exact I5/P10/P11 restored service uses this parent;
+/// Only S26, current S30, or the exact selected restored service uses this parent;
 /// other retained paths keep their original signed-FENCE refusal behavior.
 pub(super) fn s26_successor_fence_matches(
     work: &Path,
@@ -972,6 +1078,11 @@ mod successor_tests {
     fn authenticated_p11_successor_requires_exact_original_pair_epoch_grants_and_head() {
         check_original_pair_successor(l::PRIVATE_DPOS_P11);
     }
+    #[test]
+    fn authenticated_nam_s12_bob_successor_requires_exact_pair_epoch_grants_and_head() {
+        check_original_pair_successor(l::PRIVATE_NAM_S12_PREFLIGHT);
+        check_original_pair_successor(l::PRIVATE_NAM_S12);
+    }
     fn check_original_pair_successor(selected_root: &str) {
         // Genuine publication authentication: all five original-pair records
         // are signed and verified before the path/epoch predicate is exercised.
@@ -980,7 +1091,8 @@ mod successor_tests {
             w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
                 .unwrap();
         let run = Path::new(selected_root);
-        let work = run.join("p/send");
+        let role = if l::is_nam_s12_root(run) { "q" } else { "p" };
+        let work = run.join(role).join("send");
         let parent = statement.native.head;
         let writers = [
             (2, statement.next_session, statement.next_grants[0]),
@@ -1004,12 +1116,16 @@ mod successor_tests {
             &work, &proof, [99; 32], writers
         ));
         for tail in [
-            "q/send",
+            if role == "q" { "p/send" } else { "q/send" },
             "r/send",
-            "p/recv",
+            if role == "q" { "q/recv" } else { "p/recv" },
             "recovery/p/send",
-            "p/./send",
-            "p/../p/send",
+            if role == "q" { "q/./send" } else { "p/./send" },
+            if role == "q" {
+                "q/../q/send"
+            } else {
+                "p/../p/send"
+            },
         ] {
             assert!(!s26_successor_fence_matches(
                 &run.join(tail),

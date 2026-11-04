@@ -1173,24 +1173,36 @@ pub fn protect_wallet(
     let now = services
         .trusted_now()
         .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=CLOCK class={error}"))?;
-    mapped(protection::check_enrollment_protection(
-        &endpoint.join("c.sock"),
-        &enrollment,
-        now,
-        required_until,
-        &outgoing_receive,
-        &change,
-    ))
+    mapped(
+        protection::check_enrollment_protection(
+            &endpoint.join("c.sock"),
+            &enrollment,
+            now,
+            required_until,
+            &outgoing_receive,
+            &change,
+        )
+        .inspect_err(|error| {
+            // Closed fieldless verifier enum only; never log challenged evidence,
+            // capability bytes, ciphertexts, owner paths or recovery factors.
+            eprintln!("PNDR_SETUP_PROTECTION_CHECK scope=OUTGOING class={error:?}");
+        }),
+    )
     .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=OUTGOING_PROTECTION class={error}"))?;
-    mapped(protection::check_enrollment_protection_at(
-        &endpoint.join("c.sock"),
-        &receive_enrollment,
-        services.trusted_now()?,
-        required_until,
-        &receive,
-        &change,
-        44,
-    ))
+    mapped(
+        protection::check_enrollment_protection_at(
+            &endpoint.join("c.sock"),
+            &receive_enrollment,
+            services.trusted_now()?,
+            required_until,
+            &receive,
+            &change,
+            44,
+        )
+        .inspect_err(|error| {
+            eprintln!("PNDR_SETUP_PROTECTION_CHECK scope=OWN_RECEIVE class={error:?}");
+        }),
+    )
     .inspect_err(|error| {
         eprintln!("PNDR_SETUP_PROTECT stage=OWN_RECEIVE_PROTECTION class={error}")
     })?;

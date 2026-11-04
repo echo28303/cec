@@ -25,6 +25,11 @@ const NAM_S10_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-03",
 ];
 
+const NAM_S12_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01",
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04",
+];
+
 type Id = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -762,8 +767,13 @@ pub fn verify_local_endpoint_files(
             .iter()
             .any(|run| parent.as_os_str() == std::path::Path::new(run).as_os_str())
     });
+    let nam_s12 = root.parent().is_some_and(|parent| {
+        NAM_S12_ROOTS
+            .iter()
+            .any(|run| parent.as_os_str() == std::path::Path::new(run).as_os_str())
+    });
     need(
-        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10)
+        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12)
             == (expected_capacity == DposI5Local::identity()),
     )?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
@@ -778,7 +788,7 @@ pub fn verify_local_endpoint_files(
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     // These exact names select DATA routing only. The caller still verifies
     // original enrollment, recovery material and both signed configurations.
-    for run in NAM_S10_ROOTS {
+    for run in NAM_S10_ROOTS.into_iter().chain(NAM_S12_ROOTS) {
         for role in ["p", "q", "r"] {
             let root = std::path::Path::new(run).join(role);
             if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
@@ -954,6 +964,65 @@ mod tests {
             assert!(s28_endpoint_root(&parent.join(sibling).join("p/c.sock")).is_err());
         }
     }
+    #[test]
+    fn nam_s12_transport_endpoint_scope_is_exact_original_pair_and_i5_only() {
+        for selected in NAM_S12_ROOTS {
+            let run = std::path::Path::new(selected);
+            for role in ["p", "q", "r"] {
+                let root = run.join(role);
+                let endpoint = root.join("c.sock");
+                assert_eq!(s28_endpoint_root(&endpoint).unwrap(), root);
+                assert!(matches!(
+                    verify_local_endpoint_files(&endpoint, L::identity()),
+                    Err(Error::Context)
+                ));
+            }
+            for tail in [
+                "w/q/c.sock",
+                "recovery/q/c.sock",
+                "restored/bob/c.sock",
+                "p/./c.sock",
+                "q/../p/c.sock",
+                "q/c.sock/extra",
+            ] {
+                assert!(s28_endpoint_root(&run.join(tail)).is_err(), "{tail}");
+            }
+        }
+        let parent = std::path::Path::new(NAM_S12_ROOTS[0]).parent().unwrap();
+        for sibling in [
+            "preflight-01",
+            "preflight-02",
+            "preflight-03",
+            "preflight-05",
+            "run-02",
+        ] {
+            assert!(s28_endpoint_root(&parent.join(sibling).join("p/c.sock")).is_err());
+        }
+    }
+
+    /// Actual original signed bytes only; no socket, database, seed or wallet.
+    #[test]
+    #[ignore = "requires enrolled current S12 original endpoints"]
+    fn nam_s12_existing_original_endpoints_authenticate_actual_signed_files() {
+        let run = std::path::PathBuf::from(
+            std::env::var_os("CEC_NAM_S12_AUTHORITY_ROOT").expect("CURRENT_S12_AUTHORITY_ROOT"),
+        );
+        assert!(
+            NAM_S12_ROOTS
+                .into_iter()
+                .any(|root| run == std::path::Path::new(root))
+        );
+        for role in ["p", "q", "r"] {
+            let endpoint = run.join(role).join("c.sock");
+            let authority = verify_local_endpoint_files(&endpoint, DposI5Local::identity())
+                .expect("ACTUAL_S12_ORIGINAL_ENDPOINT_AUTHORITY");
+            assert!(authority.origin > 0);
+            assert!(authority.max_funded_until > authority.origin);
+            assert!(authority.prepaid.iter().all(|amount| *amount > 0));
+            assert!(verify_local_endpoint_files(&endpoint, L::identity()).is_err());
+        }
+    }
+
     #[test]
     fn p7_endpoint_scope_is_exact_original_p_only() {
         let run = std::path::Path::new(P7_ROOT);

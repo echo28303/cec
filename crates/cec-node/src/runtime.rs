@@ -328,6 +328,9 @@ fn load_admitted_genesis(
                 .get("schema_version")
                 .and_then(|value| value.as_str())
             {
+                Some("cec-nam-s12-local-network-authorization-v1") => {
+                    ApplicationGenesis::load_nam_s12_local
+                }
                 Some("cec-nam-s10-local-network-authorization-v1") => {
                     ApplicationGenesis::load_nam_s10_local
                 }
@@ -403,8 +406,8 @@ fn assemble_application(
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
 ) -> Result<CecApplication> {
-    if genesis.ledger().descriptor().nam_s10_local() {
-        CecApplication::new_nam_s10(
+    if genesis.ledger().descriptor().nam_fee_local() {
+        CecApplication::new_nam_fee_local(
             writer,
             genesis,
             &config.engine_genesis,

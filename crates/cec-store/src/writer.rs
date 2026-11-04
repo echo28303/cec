@@ -1985,7 +1985,7 @@ impl DurableWriter {
     }
     pub fn nam_s10_fee_window(&self) -> Result<u64, StoreError> {
         let g = self.lock()?;
-        if !g.state.ledger.descriptor().nam_s10_local() {
+        if !g.state.ledger.descriptor().nam_fee_local() {
             return Err(StoreError::FastPathDisabled);
         }
         let next = g
@@ -2003,7 +2003,7 @@ impl DurableWriter {
     /// completion and consensus validity never consult this local gate.
     pub fn set_nam_s10_fee_window(&self, height: Option<u64>) -> Result<(), StoreError> {
         let g = self.lock()?;
-        if !g.state.ledger.descriptor().nam_s10_local() {
+        if !g.state.ledger.descriptor().nam_fee_local() {
             return Err(StoreError::FastPathDisabled);
         }
         if height.is_some_and(|h| g.state.ledger.height().checked_add(1) != Some(h)) {
@@ -2015,7 +2015,7 @@ impl DurableWriter {
     }
     /// Closing H cannot erase a concurrently authorized H+1 opportunity.
     pub fn close_nam_s10_fee_window(&self, height: u64) -> Result<(), StoreError> {
-        if !self.lock()?.state.ledger.descriptor().nam_s10_local() {
+        if !self.lock()?.state.ledger.descriptor().nam_fee_local() {
             return Err(StoreError::FastPathDisabled);
         }
         let _ = self.nam_s10_optional_height.compare_exchange(

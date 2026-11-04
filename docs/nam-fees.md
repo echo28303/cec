@@ -1,6 +1,6 @@
 # Shared NAM/DPoS fees
 
-This is the current S10 implementation contract. The shared arithmetic is
+This is the maintained shared fee contract introduced in S10. The shared arithmetic is
 [`cec-nam::fees`](../crates/cec-nam/src/fees.rs), the canonical body/proof mapping is
 [`cec-nam::operation`](../crates/cec-nam/src/operation.rs) and
 [`cec-nam::proof`](../crates/cec-nam/src/proof.rs), and the common evaluator owns
@@ -181,7 +181,7 @@ or oversized addition cannot make target-alone worse; omitted additions earn no
 priority. Consensus validates groups/funds/certificates/capacities, never unseen
 mempool preferences or a proposer's local fee ordering.
 
-The closed S10 development permit additionally bounds optional selection to
+The closed S10 and S12 development permits additionally bound optional selection to
 3,150,000 work/131,072 bytes per opportunity, preserving the full mandatory
 budget. Explicit local availability windows may hold Reserve-only traffic while
 private work completes. They do not alter payment bytes, guards, consensus

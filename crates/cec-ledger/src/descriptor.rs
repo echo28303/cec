@@ -100,7 +100,9 @@ impl NetworkDescriptor {
         let reserve_capture =
             reserve_recovery || v["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let nam_s10 = v["schema_version"] == "cec-network-nam-s10-local-v1";
-        let native_financial = nam_s10
+        let nam_s12 = v["schema_version"] == "cec-network-nam-s12-local-v1";
+        let nam_fee = nam_s10 || nam_s12;
+        let native_financial = nam_fee
             || owner_transfer
             || commission_share
             || reserve_capture
@@ -152,7 +154,7 @@ impl NetworkDescriptor {
                 local_profile: hex_id(&c["local_profile_hex"])?,
             };
             if (native_financial
-                && !nam_s10
+                && !nam_fee
                 && (!genesis.allocations().tokens().is_empty()
                     || genesis
                         .allocations()
@@ -162,7 +164,9 @@ impl NetworkDescriptor {
                 || !genesis.partition().is_dpos()
                 || config.initial_height != 1
                 || config.local_profile
-                    != if nam_s10 {
+                    != if nam_s12 {
+                        cec_core::pndr_s28_capacity::NamS12Local::identity()
+                    } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
                     } else if core_reserve {
                         crate::staking::reserve_core_profile()
@@ -190,7 +194,7 @@ impl NetworkDescriptor {
             {
                 return Err(LedgerError::Descriptor);
             }
-            if nam_s10
+            if nam_fee
                 && cec_nam::supply::atoms(
                     cec_nam::supply::TOTAL_CEC,
                     genesis.registry().native().precision,
@@ -449,6 +453,15 @@ impl NetworkDescriptor {
     pub fn dpos_native_financial(&self) -> bool {
         self.staking.is_some_and(|c| c.native_financial())
     }
+    pub fn nam_s12_local(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
+        })
+    }
+    /// Shared optional fee-group mechanics, independently authorized profiles.
+    pub fn nam_fee_local(&self) -> bool {
+        self.nam_s10_local() || self.nam_s12_local()
+    }
     pub fn nam_s10_local(&self) -> bool {
         self.staking.is_some_and(|c| {
             c.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
@@ -567,7 +580,17 @@ impl NetworkDescriptor {
             }
         }
         if self.dpos_native_financial() {
-            let allowed = if self.nam_s10_local() {
+            let allowed = if self.nam_s12_local() {
+                matches!(
+                    &candidate.body.kind,
+                    cec_nam::operation::Kind::Transfer
+                        | cec_nam::operation::Kind::FeeContribution { .. }
+                        | cec_nam::operation::Kind::Register { .. }
+                        | cec_nam::operation::Kind::Rotate { .. }
+                        | cec_nam::operation::Kind::Mint { .. }
+                        | cec_nam::operation::Kind::Burn { .. }
+                )
+            } else if self.nam_s10_local() {
                 match &candidate.body.kind {
                     cec_nam::operation::Kind::Transfer
                     | cec_nam::operation::Kind::FeeContribution { .. }

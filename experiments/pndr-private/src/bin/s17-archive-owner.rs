@@ -17,6 +17,9 @@ const NAM_S09_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S
 const NAM_S10_PREFLIGHT_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/preflight-03";
 const NAM_S10_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S10/run-01";
+const NAM_S12_PREFLIGHT_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/preflight-04";
+const NAM_S12_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S12/run-01";
 const DPOS_I5_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 const DPOS_P6_ROOT: &str =
@@ -29,13 +32,15 @@ const DPOS_P10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P10/run-04";
 const DPOS_P11_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S05-P11/run-01";
-const ROOTS: [&str; 12] = [
+const ROOTS: [&str; 14] = [
     NAM_S07_ROOT,
     NAM_S08_ROOT,
     NAM_S08_SECOND_ROOT,
     NAM_S09_ROOT,
     NAM_S10_PREFLIGHT_ROOT,
     NAM_S10_ROOT,
+    NAM_S12_PREFLIGHT_ROOT,
+    NAM_S12_ROOT,
     DPOS_I5_ROOT,
     DPOS_P6_ROOT,
     DPOS_P7_ROOT,
@@ -55,6 +60,8 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         NAM_S09_ROOT,
         NAM_S10_PREFLIGHT_ROOT,
         NAM_S10_ROOT,
+        NAM_S12_PREFLIGHT_ROOT,
+        NAM_S12_ROOT,
         DPOS_I5_ROOT,
         DPOS_P6_ROOT,
         DPOS_P7_ROOT,
@@ -279,6 +286,8 @@ fn run(raw: &[u8]) -> Result<u8> {
         need(
             i5 == (original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
+                || original_path.starts_with(NAM_S12_PREFLIGHT_ROOT)
+                || original_path.starts_with(NAM_S12_ROOT)
                 || original_path.starts_with(DPOS_I5_ROOT)
                 || original_path.starts_with(DPOS_P6_ROOT)
                 || original_path.starts_with(DPOS_P7_ROOT)
@@ -531,6 +540,46 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nam_s12_archive_requires_exact_fixture_and_i5_framing() {
+        for retained in ["preflight-01", "preflight-02", "preflight-03"] {
+            let retained = Path::new(NAM_S12_ROOT)
+                .parent()
+                .unwrap()
+                .join(retained)
+                .join("restored/bob/original-inputs/original");
+            assert!(inside(&retained).is_err());
+            assert!(s28_scope(&[&retained]).is_err());
+        }
+        for selected in [NAM_S12_PREFLIGHT_ROOT, NAM_S12_ROOT] {
+            let root = Path::new(selected);
+            let original = root.join("restored/bob/original-inputs/original");
+            let backend = root.join("restored/bob/original-inputs/software-backend");
+            assert!(s28_scope(&[&original, &backend, &root.join("q/enrollment")]).is_ok());
+            let foreign = Path::new(if selected == NAM_S12_ROOT {
+                NAM_S12_PREFLIGHT_ROOT
+            } else {
+                NAM_S12_ROOT
+            })
+            .join("q/enrollment");
+            assert!(s28_scope(&[&original, &foreign]).is_err());
+            let mut request = S28_LOCAL_TAG.to_vec();
+            request.push(2);
+            for path in [&original, &backend] {
+                let bytes = path.as_os_str().as_encoded_bytes();
+                request.extend((bytes.len() as u32).to_be_bytes());
+                request.extend(bytes);
+            }
+            assert!(matches!(run(&request), Err(Error::Context)));
+            for text in [
+                format!("{selected}-extra/q/enrollment"),
+                format!("{selected}/q/../p/enrollment"),
+                format!("{selected}//q/enrollment"),
+            ] {
+                assert!(inside(Path::new(&text)).is_err());
+            }
+        }
+    }
     #[test]
     fn nam_s10_archive_scope_binds_exact_fixture_and_current_capacity() {
         for root in [NAM_S10_PREFLIGHT_ROOT, NAM_S10_ROOT] {

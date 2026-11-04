@@ -240,6 +240,7 @@ class P11Plumbing(unittest.TestCase):
             self.assertFalse(lab.matches_guarded_engine_provenance(selected,dpos_p11=True,dpos_p10=True))
         hashes = {name:hashlib.sha256(name.encode()).hexdigest() for name in lab.PROFILE_FILES}
         identity = dict(schema='cec-lab-profile-identity-v1',profile_name=lab.ACTIVE_PROFILE_NAME,nam_s10_local_profile_hex='aa'*32,
+                        nam_s12_local_profile_hex='bb'*32,nam_s12_service_capacity_hex='cc'*32,
                         profile_id_hex='11'*32,artifact_sha256=hashes,driver_sha256=lab.digest(Path(lab.__file__)),
                         **{f'dpos_{name}_local_profile_hex':f'{i:02x}'*32 for i,name in enumerate(
                             ('i5','p3','p5','p6','p7','p9','p10','p11'),2)})

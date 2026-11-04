@@ -24,7 +24,7 @@ from already-created ordinary owner wallets. The `wallets` list contains names o
 `["alice", "bob", "carol"]`. Fixed-fee and allocation-request fields from
 predecessor plans refuse instead of being ignored.
 
-The selected synthetic fixture has authenticated precision zero and the complete
+The default local NAM fixture has authenticated precision zero and the complete
 S05 allocations: native1000 to Alice, native100 and the remainder of the exact
 200-trillion native genesis to the reserve owner; token A700 to Alice and A300
 plus A400 to reserve (lifetime cap2000, issued1400); token B900 each to Alice and
@@ -32,6 +32,18 @@ reserve (issuer-managed, issued1800). Bob and Carol have zero genesis token/CEC.
 No runtime issuance or burn funds the journey. Token IDs are the full `[1;32]`
 and `[2;32]` synthetic IDs, not display names. The plan does not select a
 fixed fee; the ordinary confirmed command separately authorizes its offered fee.
+
+The explicitly selected `nam_s12` fixture uses the existing fixed-four reward
+and fee consumer with its distinct local profile and `nam_s12_binding`. Its
+complete twelve-allocation manifest gives Alice CEC1000/A700/B900 and Carol
+CEC100, gives Bob no liquid notes, and preserves the authenticated native liquid,
+locked and pool partitions and A700/B900 token reserves. Its exact primary and
+component roots are `.local/CEC-NAM/S12/{run-01,preflight-04}`. The binding also
+fixes the healthy original pair, seven service workers, owner namespaces and
+`restored/bob`; the original kit independently pins the history route. I5
+service capacity grants neither S28 replacement nor DPoS claim authority.
+`scripts/nam-payments.py prepare/preflight` now creates only these S12 fixtures;
+earlier private runs and their failed outcomes are retained without conversion.
 
 The finite consensus limits must select current NAM candidate bytes (67000),
 at least131072 frame bytes, and fit the common receipt/checkpoint/native limits.

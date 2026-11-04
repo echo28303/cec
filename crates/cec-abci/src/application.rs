@@ -244,13 +244,13 @@ impl CecApplication {
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
     }
-    pub fn new_nam_s10(
+    pub fn new_nam_fee_local(
         writer: Arc<DurableWriter>,
         genesis: Arc<ApplicationGenesis>,
         engine_genesis: &Path,
         engine_rpc: &str,
     ) -> Result<Self, cec_store::StoreError> {
-        if !genesis.ledger().descriptor().nam_s10_local() {
+        if !genesis.ledger().descriptor().nam_fee_local() {
             return Err(cec_store::StoreError::Configuration);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
@@ -384,7 +384,8 @@ impl CecApplication {
         if let Some(staking) = genesis.ledger().staking() {
             // Each supported local profile retains its own authorization.
             let profile = staking.config().local_profile;
-            if (profile != cec_core::pndr_s28_capacity::NamS10Local::identity()
+            if (profile != cec_core::pndr_s28_capacity::NamS12Local::identity()
+                && profile != cec_core::pndr_s28_capacity::NamS10Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP3Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP5Local::identity()
@@ -594,7 +595,7 @@ impl Application for CecApplication {
                 .then(a.0.cmp(&b.0))
                 .then(a.1.cmp(b.1))
         });
-        let selection_observed = if snapshot.descriptor().nam_s10_local() {
+        let selection_observed = if snapshot.descriptor().nam_fee_local() {
             Some(candidates.iter().map(|c|serde_json::json!({
             "target":hex::encode(c.0),"members":c.2.payments().iter().map(|p|hex::encode(p.tx_id())).collect::<Vec<_>>(),
             "mandatory":c.2.mandatory(),"fee":c.6.to_string(),"work":c.5.to_string(),"usage":c.4.terms()
@@ -616,7 +617,7 @@ impl Application for CecApplication {
         ));
         let mut total_fee = 0u128;
         let mut optional_usage = cec_nam::fees::ResourceUsage::default();
-        let optional_open = !snapshot.descriptor().nam_s10_local()
+        let optional_open = !snapshot.descriptor().nam_fee_local()
             || require(self.writer.nam_s10_fee_window()) == request.height as u64;
         for (id, entry, checked, index, usage, _, fee) in candidates {
             if !checked.mandatory() && !optional_open {
@@ -892,7 +893,7 @@ impl Application for CecApplication {
         ) = Some((
             record.height,
             record.input_hash,
-            snapshot.descriptor().nam_s10_local()
+            snapshot.descriptor().nam_fee_local()
                 && request.txs.iter().any(|tx| {
                     let mut r = match cec_core::wire::Reader::new(tx, tx.len()) {
                         Ok(r) => r,

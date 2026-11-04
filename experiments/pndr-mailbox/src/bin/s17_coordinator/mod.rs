@@ -2512,11 +2512,15 @@ impl Driver {
         let timed = self.replacement.is_none()
             && l::current_local_root(&self.sender.work).is_some_and(|root| s30::is_root(&root));
         let started = Instant::now();
-        let bare_i5_discovery = op == 32
+        let read_only_pending_discovery = op == 32
             && body.is_empty()
             && self.startup_pending.as_ref().is_some_and(|pending| {
                 pending.is_i5_bare_history(&self.sender.work, self.sender.pair.capacity)
                     || pending.is_i5_unsealed_history(&self.sender.work, self.sender.pair.capacity)
+                    || pending.is_s12_fenced_pre_statement_history(
+                        &self.sender.work,
+                        self.sender.pair.capacity,
+                    )
             });
         let result = if capacity_diagnostic {
             preflight::at(preflight::Stage::RoutedCapacity, || {
@@ -2535,7 +2539,7 @@ impl Driver {
         // no object/receipt/publication obligation for this hook to retain.
         // Unknown operations retain by default.
         let retention = if result.is_ok()
-            && !bare_i5_discovery
+            && !read_only_pending_discovery
             && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37 | 45 | 46)
         {
             s30::retain_live_associations(self)
@@ -2587,6 +2591,15 @@ impl Driver {
         if let Some(pending) = self.startup_pending.as_ref() {
             match op {
                 1 | 2 => (), // Only authenticated observation/current reads.
+                32 if pending.permits_s12_pending_discovery(
+                    op,
+                    body,
+                    &self.sender.work,
+                    self.sender.pair.capacity,
+                ) =>
+                {
+                    return s19::discover_s12_pending_current(self);
+                }
                 32 if body.is_empty()
                     && pending
                         .is_i5_unsealed_history(&self.sender.work, self.sender.pair.capacity) =>
@@ -2852,6 +2865,9 @@ fn run() -> Result<()> {
     let raw = l::read(Path::new(&args[1]), 8192)?;
     if raw.starts_with(b"PNDRS30PLAN\x01") {
         return s30::run(&raw);
+    }
+    if raw.starts_with(b"PNDRS17D\x01") {
+        return delivery::retrieve_current_original(&raw);
     }
     Err(Error::Denied)
 }

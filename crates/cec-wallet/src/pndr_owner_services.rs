@@ -1858,11 +1858,12 @@ impl PndrOwnerServices {
         let value: serde_json::Value =
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Network)?;
         let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
+        let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
         let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-        let recovery = p10 || p11;
+        let recovery = p10 || p11 || s12;
         if !s10
             && !p7
             && !p9
@@ -1882,7 +1883,9 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if s10 {
+        let binding = if s12 {
+            cec_core::pndr_nam_s12_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if s10 {
             cec_core::pndr_nam_s10_binding::verify(&permit.manifest()["pndr_binding"])
         } else if p11 {
             cec_core::pndr_p11_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1902,7 +1905,12 @@ impl PndrOwnerServices {
             .and_then(|o| o.endpoint_root.parent())
             .and_then(Path::to_str)
             .ok_or(WalletError::Network)?;
-        let run_root = if s10 {
+        let run_root = if s12 {
+            if !cec_core::pndr_nam_s12_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if s10 {
             if !cec_core::pndr_nam_s10_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
@@ -1924,11 +1932,7 @@ impl PndrOwnerServices {
             .find(|owner| owner.endpoint_root == self.config.endpoint_root)
             .ok_or(WalletError::Network)?;
         if recovery && self.config.current_local_plan.is_none() {
-            let layout = if p11 {
-                p11_same_pair_restore_layout
-            } else {
-                p10_same_pair_restore_layout
-            };
+            let layout = recovery_same_pair_restore_layout;
             let restored = layout(
                 &self.config.original,
                 &self.config.endpoint_root,
@@ -1984,7 +1988,7 @@ impl PndrOwnerServices {
             // is reopened, and this service selection grants no financial proof.
             return self.current_local_capacity();
         }
-        if p9 || recovery {
+        if p9 || p10 || p11 {
             let receive = read(&selected.owner_root.join("receive-key.cipher"), 65536)?;
             let route = <Id>::from(Sha256::digest(receive.as_slice()));
             if !original_operator_self_route(
@@ -2530,7 +2534,9 @@ impl PndrOwnerServices {
             && self.config.replacement_bootstrap.is_none()
         {
             let descriptor = self.genesis.ledger().descriptor();
-            let recovery = descriptor.dpos_reserve_recovery() || descriptor.dpos_share_recovery();
+            let recovery = descriptor.dpos_reserve_recovery()
+                || descriptor.dpos_share_recovery()
+                || descriptor.nam_s12_local();
             if !recovery {
                 self.check_dpos_i5_profile()?;
             }
@@ -4667,35 +4673,79 @@ impl PndrOwnerServices {
         height: u64,
         deadline: Instant,
     ) -> Result<()> {
+        self.advance_history_input(wallet, view, height, deadline, true)
+    }
+
+    /// Restore has already fetched its original-source snapshot into the bound
+    /// cache while the incomplete guard remains required. Skip that duplicate
+    /// fetch only; the same native replay, publication and reconciliation below
+    /// must authenticate every cached byte before changing the selected state.
+    pub(crate) fn advance_downloaded_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        height: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.advance_history_input(wallet, view, height, deadline, false)
+    }
+
+    fn advance_history_input(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        height: u64,
+        deadline: Instant,
+        fetch_original: bool,
+    ) -> Result<()> {
         if height < view.height() {
             return Err(WalletError::History);
         }
         self.config.history_helper.open()?;
         if height > view.height() {
-            if let Some(source) = self.nam_restored_source()? {
-                // Restore retained only its then-current public corpus. The
-                // ordinary restored owner obtains later DATA from that same
-                // original-kit source before the unchanged native verifier
-                // can replay it. Neither source tip nor download is authority.
-                let config = nam_original_history_config(
-                    &source,
-                    &self.original()?,
-                    &self.config.history_blocks,
-                )?;
-                let observed = crate::runtime_history::download_p10_snapshot(
-                    &config,
-                    view.height(),
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    deadline,
-                )
-                .map_err(|failure| {
-                    eprintln!(
-                        "PNDR_OWNER_HISTORY stage=ORIGINAL_NAM_SUFFIX class={:?}",
-                        failure.error
+            if fetch_original {
+                if let Some(source) = self.nam_restored_source()? {
+                    // Restore retained only its then-current public corpus. The
+                    // ordinary restored owner obtains later DATA from that same
+                    // original-kit source before the unchanged native verifier
+                    // can replay it. Neither source tip nor download is authority.
+                    let config = nam_original_history_config(
+                        &source,
+                        &self.original()?,
+                        &self.config.history_blocks,
+                    )?;
+                    let observed = crate::runtime_history::download_p10_snapshot(
+                        &config,
+                        view.height(),
+                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        deadline,
+                    )
+                    .map_err(|failure| {
+                        eprintln!(
+                            "PNDR_OWNER_HISTORY stage=ORIGINAL_NAM_SUFFIX class={:?}",
+                            failure.error
+                        );
+                        WalletError::History
+                    })?;
+                    nam_history_tip_covers(observed, height)?;
+                }
+                if self.genesis.ledger().descriptor().nam_s12_local() {
+                    let restored = recovery_same_pair_restore_layout(
+                        &self.config.original,
+                        &self.config.endpoint_root,
+                        &self.config.writer_context,
+                        &self.config.owner_root,
                     );
-                    WalletError::History
-                })?;
-                nam_history_tip_covers(observed, height)?;
+                    if let Some(restored) = restored {
+                        let observed =
+                            crate::pndr_owner_restore::recovery_refresh_restored_history(
+                                &restored,
+                                view.height(),
+                                deadline,
+                            )?;
+                        nam_history_tip_covers(observed, height)?;
+                    }
+                }
             }
             while view.height() < height {
                 let from = view.height();
@@ -5833,6 +5883,24 @@ pub(crate) fn recovery_same_pair_restore_layout(
 ) -> Option<PathBuf> {
     p10_same_pair_restore_layout(original, endpoint, writer, owner_root)
         .or_else(|| p11_same_pair_restore_layout(original, endpoint, writer, owner_root))
+        .or_else(|| {
+            selected_recovery_layout(
+                crate::pndr_owner_restore::RecoveryProfile::NamS12,
+                original,
+                endpoint,
+                writer,
+                owner_root,
+            )
+        })
+        .or_else(|| {
+            selected_recovery_layout(
+                crate::pndr_owner_restore::RecoveryProfile::NamS12Preflight,
+                original,
+                endpoint,
+                writer,
+                owner_root,
+            )
+        })
 }
 fn selected_recovery_layout(
     profile: crate::pndr_owner_restore::RecoveryProfile,
@@ -5843,7 +5911,11 @@ fn selected_recovery_layout(
 ) -> Option<PathBuf> {
     let restored = profile.restored_root();
     (original.as_os_str() == restored.join("original-inputs/original").as_os_str()
-        && endpoint.as_os_str() == profile.run_root().join("p").as_os_str()
+        && endpoint.as_os_str()
+            == profile
+                .run_root()
+                .join(profile.coordinator_role())
+                .as_os_str()
         && writer.as_os_str() == restored.join("writer-context").as_os_str()
         && (owner_root.as_os_str() == restored.as_os_str()
             || owner_root.as_os_str() == restored.join("owner").as_os_str()))

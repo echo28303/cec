@@ -63,7 +63,8 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
     }
     pub fn native_financial(self) -> bool {
-        self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
+        self.local_profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposP5Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposP6Local::identity()
             || self.native_commission_shares()

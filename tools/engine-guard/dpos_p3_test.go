@@ -307,9 +307,9 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 	options, request := genesisPopFixture(t)
 	request.Schema = "cec-dpos-s05-" + slice + "-genesis-pop-v1"
 	request.Registration.Metadata = "CEC DPoS S05 " + strings.ToUpper(slice) + " isolated development"
-	if slice == "s10" {
-		request.Schema = "cec-nam-s10-genesis-pop-v1"
-		request.Registration.Metadata = "CEC NAM S10 isolated development"
+	if slice == "s10" || slice == "s12" {
+		request.Schema = "cec-nam-" + slice + "-genesis-pop-v1"
+		request.Registration.Metadata = "CEC NAM " + strings.ToUpper(slice) + " isolated development"
 	}
 	request.Registration.InitialCommission = 333333
 	request.Registration.Commission = 333333
@@ -333,8 +333,8 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 	config := strings.Repeat("02", 32)
 	descriptor := map[string]interface{}{"schema_version": "cec-network-dpos-s05-" + slice + "-local-v1", "genesis_artifact": strings.Repeat("03", 32), "profile_id": strings.Repeat("04", 32), "consensus_limits": map[string]interface{}{}, "resource_policy": map[string]interface{}{}, "roster": roster,
 		"staking": map[string]interface{}{"initial_height": 1, "protocol_minimum": 1000000, "trust_seconds": 300, "evidence_seconds": 360, "unbonding_seconds": 420, "local_profile_hex": profile}}
-	if slice == "s10" {
-		descriptor["schema_version"] = "cec-network-nam-s10-local-v1"
+	if slice == "s10" || slice == "s12" {
+		descriptor["schema_version"] = "cec-network-nam-" + slice + "-local-v1"
 	}
 	genesis := types.GenesisDoc{ChainID: "cec0-" + config[:40], InitialHeight: 1, Validators: validators}
 	setApp := func() {
@@ -349,7 +349,7 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		t.Fatal("complete P7 context refused", err)
 	}
 	request.Schema = "cec-dpos-s05-p7-genesis-pop-v1"
-	if slice == "p9" || slice == "p10" || slice == "p11" || slice == "s10" {
+	if slice == "p9" || slice == "p10" || slice == "p11" || slice == "s10" || slice == "s12" {
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 			t.Fatal("P7 possession opened later profile")
 		}
@@ -358,6 +358,12 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		request.Schema = "cec-dpos-s05-p10-genesis-pop-v1"
 		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
 			t.Fatal("P10 possession opened P11")
+		}
+	}
+	if slice == "s12" {
+		request.Schema = "cec-nam-s10-genesis-pop-v1"
+		if _, err = dposP3SyncKeys(&genesis, bound, id, &request, &result); err == nil {
+			t.Fatal("S10 possession opened S12")
 		}
 	}
 	request.Schema = "cec-dpos-s05-p5-genesis-pop-v1"
@@ -369,8 +375,8 @@ func testDposLaterFrozenDescriptor(t *testing.T, slice, profile string) {
 		t.Fatal("P3 possession cannot open P7")
 	}
 	request.Schema = "cec-dpos-s05-" + slice + "-genesis-pop-v1"
-	if slice == "s10" {
-		request.Schema = "cec-nam-s10-genesis-pop-v1"
+	if slice == "s10" || slice == "s12" {
+		request.Schema = "cec-nam-" + slice + "-genesis-pop-v1"
 	}
 	descriptor["staking"].(map[string]interface{})["local_profile_hex"] = dposP3Profile
 	setApp()
@@ -414,4 +420,8 @@ func TestDposP11FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing
 
 func TestNamS10FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
 	testDposLaterFrozenDescriptor(t, "s10", namS10Profile)
+}
+
+func TestNamS12FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
+	testDposLaterFrozenDescriptor(t, "s12", namS12Profile)
 }

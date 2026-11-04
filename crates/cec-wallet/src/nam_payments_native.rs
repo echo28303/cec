@@ -177,6 +177,8 @@ fn selected_root() -> Check<PathBuf> {
             RECOVERY_ROOT,
             FEE_ROOT,
             FEE_PREFLIGHT_ROOT,
+            cec_core::pndr_nam_s12_binding::RUN_ROOT,
+            cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
         ]
         .into_iter()
         .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
@@ -475,6 +477,9 @@ pub(super) struct Run {
     engine: PathBuf,
 }
 impl Run {
+    pub(super) fn s12_journey(&self) -> bool {
+        cec_core::pndr_nam_s12_binding::is_fixture_root(&self.root)
+    }
     fn supply_journey(&self) -> bool {
         supply_root(&self.root) || self.recovery_journey()
     }
@@ -516,7 +521,9 @@ impl Run {
             "CURRENT_PROFILE",
         )?;
         let engine = native.join("engine-genesis.json");
-        let load = if cec_core::pndr_nam_s10_binding::is_fixture_root(&root) {
+        let load = if cec_core::pndr_nam_s12_binding::is_fixture_root(&root) {
+            ApplicationGenesis::load_nam_s12_local
+        } else if cec_core::pndr_nam_s10_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_nam_s10_local
         } else {
             ApplicationGenesis::load_nam_local
@@ -768,7 +775,7 @@ impl Run {
             } else {
                 self.recovery_history_source_path(n)?
             };
-            if self.fee_journey() {
+            if self.fee_journey() && !self.s12_journey() {
                 let trust = self.genesis.initialization_trust();
                 save(
                     &history_trust,
@@ -2090,13 +2097,22 @@ impl Run {
             owner.view.height() == target,
             "CURRENT_AUTHENTICATED_HEIGHT",
         )?;
-        let completed_import_revisits = if label == "final-1" {
+        // S12's three unspent incoming O notes belong to Alice. Bob has spent
+        // his original receipts; his live O changes are sender-completion rows.
+        let revisit_label = if self.s12_journey() {
+            "final-0"
+        } else {
+            "final-1"
+        };
+        let completed_import_revisits = if label == revisit_label {
             let count = ck(
                 owner.wallet.store.pndr_test_revisit_completed_imports(),
                 "COMPLETED_IMPORT_REVISITS_UNCHANGED",
             )?;
             need(count >= 2, "MULTIPLE_ACTUAL_COMPLETED_IMPORT_REVISITS")?;
-            Some(count)
+            // The helper's retained PASS trace records its actual S12 count.
+            // Preserve the already-collected S12 snapshot bytes on continuation.
+            (!self.s12_journey()).then_some(count)
         } else {
             None
         };
@@ -2122,7 +2138,26 @@ impl Run {
             "unchanged_from_authenticated_genesis":&registry==self.genesis.ledger().registry(),"native":{"precision":native.precision,
             "genesis_issued":native.genesis_issued.to_string(),"future_issued":native.future_issued.to_string(),
             "burned":native.burned.to_string(),"eligible_rewards":native.eligible_rewards.to_string()},"tokens":tokens});
-        let genesis_preservation = if label == "final-0"
+        let genesis_preservation = if self.s12_journey() && label == "final-0" {
+            let original = self.genesis.ledger().descriptor().nam_genesis();
+            let original_commitment_count = original.commitments().len();
+            need(
+                original_commitment_count > 0,
+                "S12_AUTHENTICATED_GENESIS_COMMITMENTS_REQUIRED",
+            )?;
+            for (position, commitment) in original.commitments().iter().enumerate() {
+                need(
+                    ck(
+                        owner.view.commitment(position as u64),
+                        "S12_GENESIS_COMMITMENT",
+                    )? == commitment.bytes(),
+                    "S12_ORIGINAL_GENESIS_COMMITMENT_UNCHANGED",
+                )?;
+            }
+            Some(
+                json!({"original_commitments_unchanged":original_commitment_count,"scope":"exact original authenticated commitment prefix"}),
+            )
+        } else if label == "final-0"
             || self.recovery_journey()
                 && label.starts_with("recovery-alice-")
                 && self.root.join("recovery-operation-o.json").exists()
@@ -2230,12 +2265,19 @@ impl Run {
             };
             need(
                 amount(token)? == if n == 0 { 700 } else { 0 }
-                    && amount(&"00".repeat(32))? == if n == 0 { 1000 } else { 0 }
+                    && amount(&"00".repeat(32))?
+                        == if n == 0 {
+                            1000
+                        } else if self.s12_journey() && n == 2 {
+                            100
+                        } else {
+                            0
+                        }
                     && amount(&"02".repeat(32))? == if n == 0 { 900 } else { 0 }
                     && row["fee_holding"] == "0",
                 "EXACT_AUTHENTICATED_INITIAL_FUNDING",
             )?;
-            if n > 0 {
+            if n > 0 && !(self.s12_journey() && n == 2) {
                 need(
                     row["notes"]
                         .as_array()
@@ -3025,6 +3067,9 @@ impl Run {
         )
     }
     fn supply_provision(&self) -> Check {
+        if self.s12_journey() {
+            return self.s12_provision();
+        }
         need(
             self.supply_journey() || self.fee_journey(),
             "SUPPLY_FIXTURE_REQUIRED",
@@ -4791,6 +4836,24 @@ fn native_ready_fd_cloexec(fd: i32) -> Check {
     )
 }
 
+fn native_ready_bwrap_root(root: &Path) -> bool {
+    root == Path::new(RECOVERY_ROOT) || cec_core::pndr_nam_s12_binding::is_fixture_root(root)
+}
+
+fn native_ready_maximum_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
+    let extended = root.is_some_and(|root| {
+        let root = Path::new(root);
+        root == Path::new(FRESH_SUPPLY_ROOT)
+            || native_ready_bwrap_root(root)
+            || cec_core::pndr_nam_s10_binding::is_fixture_root(root)
+    });
+    if extended {
+        7_200_000_000_000
+    } else {
+        1_800_000_000_000
+    }
+}
+
 // Bubblewrap retains one monitor between the socketpair creator and this owner.
 // The authenticated controller attests its actual Popen PID on the same channel;
 // kernel parent/UID metadata must independently match that single S09 hop.
@@ -4818,8 +4881,8 @@ fn native_ready_owned_supervisor(
     }
     if declared != Some(peer_pid)
         || peer_uid != unsafe { libc::geteuid() }
-        || std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
-            != Some(std::ffi::OsStr::new(RECOVERY_ROOT))
+        || !std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
+            .is_some_and(|root| native_ready_bwrap_root(Path::new(&root)))
         || launcher.as_deref() != Some(std::ffi::OsStr::new("bwrap"))
         || parent <= 1
     {
@@ -4916,17 +4979,8 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         "NATIVE_READY_MONOTONIC_PARENT",
     )?;
     let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
-    let maximum_parent_ns = if std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
-        == Some(std::ffi::OsStr::new(FRESH_SUPPLY_ROOT))
-        || std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref()
-            == Some(std::ffi::OsStr::new(RECOVERY_ROOT))
-        || std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
-            .is_some_and(|root| cec_core::pndr_nam_s10_binding::is_fixture_root(Path::new(&root)))
-    {
-        7_200_000_000_000
-    } else {
-        1_800_000_000_000
-    };
+    let maximum_parent_ns =
+        native_ready_maximum_parent_ns(std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref());
     let remaining = end
         .checked_sub(now)
         .filter(|left| *left > 0 && *left <= maximum_parent_ns)
@@ -5061,7 +5115,9 @@ fn supply_fixture_preflight(root: &Path) -> Check<Value> {
 // Existing retained random setup master, distinct authority domains and key types.
 // Only public keys leave this trusted adapter; the owner runtime never sees seeds.
 fn supply_authority_seed(root: &Path, role: &str) -> Check<zeroize::Zeroizing<Id>> {
-    if cec_core::pndr_nam_s10_binding::is_fixture_root(&root) {
+    if cec_core::pndr_nam_s10_binding::is_fixture_root(&root)
+        || cec_core::pndr_nam_s12_binding::is_fixture_root(&root)
+    {
         return fees::authority_seed(root, role);
     }
     need(
@@ -5079,7 +5135,9 @@ fn supply_authority_seed(root: &Path, role: &str) -> Check<zeroize::Zeroizing<Id
 
 fn identities() -> Check {
     let root = selected_root()?;
-    if cec_core::pndr_nam_s10_binding::is_fixture_root(&root) {
+    if cec_core::pndr_nam_s10_binding::is_fixture_root(&root)
+        || cec_core::pndr_nam_s12_binding::is_fixture_root(&root)
+    {
         return fees::identities(&root);
     }
     if root == Path::new(RECOVERY_ROOT) {
@@ -5146,12 +5204,50 @@ fn identities() -> Check {
 }
 
 #[test]
+fn native_ready_root_scope_and_prospective_parent() {
+    for root in [
+        RECOVERY_ROOT,
+        cec_core::pndr_nam_s12_binding::RUN_ROOT,
+        cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
+    ] {
+        assert!(native_ready_bwrap_root(Path::new(root)));
+        assert_eq!(
+            native_ready_maximum_parent_ns(Some(std::ffi::OsStr::new(root))),
+            7_200_000_000_000
+        );
+        let foreign = format!("{root}/other");
+        assert!(!native_ready_bwrap_root(Path::new(&foreign)));
+        assert_eq!(
+            native_ready_maximum_parent_ns(Some(std::ffi::OsStr::new(&foreign))),
+            1_800_000_000_000
+        );
+    }
+    for root in [FRESH_SUPPLY_ROOT, FEE_ROOT, FEE_PREFLIGHT_ROOT] {
+        assert!(!native_ready_bwrap_root(Path::new(root)));
+        assert_eq!(
+            native_ready_maximum_parent_ns(Some(std::ffi::OsStr::new(root))),
+            7_200_000_000_000
+        );
+    }
+    assert_eq!(native_ready_maximum_parent_ns(None), 1_800_000_000_000);
+    assert!(!native_ready_bwrap_root(Path::new(ROOT)));
+}
+
+#[test]
 #[ignore = "parent-owned inherited socketpair component; no wallet or native state"]
 fn inherited_native_ready_socket_component() {
-    let (_, ready) = native_ready_handoff()
+    let expected = std::env::var("CEC_NAM_NATIVE_READY_EXPECT").expect("expected component result");
+    let channel = native_ready_handoff();
+    if let Some(class) = expected.strip_prefix("refused:") {
+        match channel {
+            Err(actual) => assert_eq!(actual, class, "exact scheduling refusal"),
+            Ok(_) => panic!("scheduling channel must refuse"),
+        }
+        return;
+    }
+    let (_, ready) = channel
         .expect("valid inherited scheduling channel")
         .expect("parent scheduling channel required");
-    let expected = std::env::var("CEC_NAM_NATIVE_READY_EXPECT").expect("expected component result");
     let succeeds = match expected.as_str() {
         "go" => true,
         "error" => false,

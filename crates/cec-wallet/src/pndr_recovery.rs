@@ -2688,11 +2688,73 @@ pub(crate) fn diagnose_existing_joint_archive(
     drop(recovered);
     Ok(())
 }
-/// Pre-enrollment execution of the selected frozen archive validator. The
-/// caller supplies a fresh zero-owned-inventory source initialized by the normal
-/// NAM factory from genuine signed history, never a recovery donor wallet.
+/// Nonempty current-format archive boundary before primary enrollment. Full
+/// native replay uses only this archive's protected exact public source closure;
+/// the imported copy never gains a writer or supplies another owner's funds.
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
-pub(crate) fn frozen_nam_archive_preflight(
+pub(crate) fn frozen_nonempty_nam_archive_preflight(
+    source: &mut WalletStore,
+    verifier: &Path,
+    root: &Path,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    native_helper: &Path,
+    engine_genesis: &Path,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> Result<serde_json::Value> {
+    if source.nam_notes(None, 1)?.is_empty() {
+        return Err(WalletError::Note);
+    }
+    let before = selected_financial_data(source)?;
+    let mut result =
+        frozen_nam_archive_preflight_inner(source, verifier, root, cancel.clone(), deadline)?;
+    let original = joint_enrollment(source)?;
+    let descriptor = crate::secret_store::read_private(&root.join("descriptor"), 32768)?;
+    let mut guarded = import_joint(
+        &original,
+        &descriptor,
+        &root.join("archive"),
+        &root.join("guarded"),
+        None,
+    )?;
+    if selected_financial_data(&mut guarded.store)? != before
+        || !matches!(
+            guarded.store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        )
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut verified = guarded.verify_history(
+        genesis,
+        &root.join("public"),
+        native_helper,
+        engine_genesis,
+        &root.join("no-external-history"),
+        cancel,
+        deadline,
+    )?;
+    let height = verified.height();
+    let imported = verified.guarded_data()?;
+    if selected_financial_data(imported)? != before
+        || !matches!(
+            imported.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        )
+        || selected_financial_data(source)? != before
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    result["scope"] = "frozen-nonempty-native-archive-pre-enrollment".into();
+    result["exact_all_private_rows"] = true.into();
+    result["exact_archive_public_source_replay"] = true.into();
+    result["guarded_writer_refused"] = true.into();
+    result["height"] = height.into();
+    Ok(result)
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+fn frozen_nam_archive_preflight_inner(
     source: &mut WalletStore,
     verifier: &Path,
     root: &Path,
@@ -2791,13 +2853,11 @@ pub(crate) fn frozen_nam_archive_preflight(
         input.set_position(end);
         Ok(())
     }
-    if !source.nam_notes(None, 1)?.is_empty() || source.metadata()?.operation_count != 0 {
-        return Err(WalletError::RecoveryGuarded);
-    }
     let before = selected_financial_data(source)?;
     let original = joint_enrollment(source)?;
     let archive_path = root.join("archive");
     let descriptor = export_joint(source, &original, &archive_path)?.encode()?;
+    write(&root.join("descriptor"), &descriptor)?;
     let archive = Zeroizing::new(crate::secret_store::read_private(
         &archive_path,
         crate::pndr_archive_verifier::ARCHIVE_CAP as usize,
@@ -4518,6 +4578,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_nam_binding::RUN_ROOT,
         cec_core::pndr_nam_s10_binding::RUN_ROOT,
         cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT,
+        cec_core::pndr_nam_s12_binding::RUN_ROOT,
+        cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
@@ -4546,6 +4608,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
             || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
             || cec_core::pndr_nam_s10_binding::is_fixture_root(&run)
+            || cec_core::pndr_nam_s12_binding::is_fixture_root(&run)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -4737,11 +4800,13 @@ mod archive_reader_codec_tests {
     use super::*;
     #[cfg(feature = "pndr-send-candidate")]
     #[test]
-    fn nam_s10_archive_scope_selects_only_current_roots_and_dpos_capacity() {
+    fn current_nam_archive_scope_selects_only_bound_roots_and_i5_capacity() {
         use cec_core::pndr_publication::Capacity;
         for selected in [
             cec_core::pndr_nam_s10_binding::RUN_ROOT,
             cec_core::pndr_nam_s10_binding::PREFLIGHT_ROOT,
+            cec_core::pndr_nam_s12_binding::RUN_ROOT,
+            cec_core::pndr_nam_s12_binding::PREFLIGHT_ROOT,
         ] {
             let root = Path::new(selected);
             for child in ["p/c.sock", "q/c.sock", "r/c.sock", "w/p/original"] {

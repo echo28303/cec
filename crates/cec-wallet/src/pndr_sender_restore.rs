@@ -309,6 +309,8 @@ impl PinnedArchiveWorker {
         let recovery = [
             cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_p11_binding::RESTORED_OWNER_ROOT,
+            cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT,
+            cec_core::pndr_nam_s12_binding::PREFLIGHT_RESTORED_OWNER_ROOT,
         ]
         .into_iter()
         .map(Path::new)
@@ -323,6 +325,10 @@ impl PinnedArchiveWorker {
                     }
                     crate::pndr_owner_restore::RecoveryProfile::ShareP11 => {
                         crate::pndr_owner_restore::p11_imported_guarded_resume(recovery)?
+                    }
+                    crate::pndr_owner_restore::RecoveryProfile::NamS12
+                    | crate::pndr_owner_restore::RecoveryProfile::NamS12Preflight => {
+                        crate::pndr_owner_restore::recovery_imported_guarded_resume(recovery)?
                     }
                 }
             {

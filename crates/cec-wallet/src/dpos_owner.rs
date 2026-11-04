@@ -250,6 +250,7 @@ fn check_admitted_history(
                 | "cec-network-dpos-s05-p10-local-v1"
                 | "cec-network-dpos-s05-p11-local-v1"
                 | "cec-network-nam-s10-local-v1"
+                | "cec-network-nam-s12-local-v1"
         )
     ) || !admitted.dpos_enabled()
         || !admitted.network_admission_allowed()

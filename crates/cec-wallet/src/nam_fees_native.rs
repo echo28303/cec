@@ -2,14 +2,16 @@
 //! authority remains in the existing wallet, financial writer and evaluator.
 use super::*;
 
+fn fixture_root(root: &Path) -> bool {
+    cec_core::pndr_nam_s10_binding::is_fixture_root(root)
+        || cec_core::pndr_nam_s12_binding::is_fixture_root(root)
+}
+
 pub(super) fn identities(root: &Path) -> Check {
-    need(
-        cec_core::pndr_nam_s10_binding::is_fixture_root(root),
-        "FEE_FRESH_ROOT",
-    )?;
+    need(fixture_root(root), "FEE_FRESH_ROOT")?;
     save(
         &root.join("identity-input.json"),
-        &json!({"schema":"cec-nam-s10-identity-v1","root":root}),
+        &json!({"schema":if cec_core::pndr_nam_s12_binding::is_fixture_root(root) { "cec-nam-s12-identity-v1" } else { "cec-nam-s10-identity-v1" },"root":root}),
     )?;
     let result = ck(
         crate::dpos_genesis::run(
@@ -38,21 +40,29 @@ pub(super) fn identities(root: &Path) -> Check {
     save(&root.join("supply-authorities.json"), &authorities)?;
     save(
         &root.join("limits.json"),
-        &json!({"max_native_height":cec_core::pndr_s28_capacity::NamS10Local::MAX_NATIVE_HEIGHT,
+        &json!({"max_native_height":if cec_core::pndr_nam_s12_binding::is_fixture_root(root) { cec_core::pndr_s28_capacity::NamS12Local::MAX_NATIVE_HEIGHT } else { cec_core::pndr_s28_capacity::NamS10Local::MAX_NATIVE_HEIGHT },
         "funded_seconds":cec_core::pndr_publication::S28Local::FUNDED_SECONDS}),
     )
 }
 
 pub(super) fn authority_seed(root: &Path, purpose: &str) -> Check<zeroize::Zeroizing<Id>> {
+    if cec_core::pndr_nam_s12_binding::is_fixture_root(root) && purpose == "issuer_k0" {
+        return authority_seed(root, "admission");
+    }
     need(
-        cec_core::pndr_nam_s10_binding::is_fixture_root(root)
-            && ["admission", "issuer_k0", "issuer_k1"].contains(&purpose),
+        fixture_root(root) && ["admission", "issuer_k0", "issuer_k1"].contains(&purpose),
         "FEE_AUTHORITY_PURPOSE",
     )?;
     let master = zeroize::Zeroizing::new(read(&root.join("w/p/setup-secrets"), 224)?);
     need(master.len() == 224, "FEE_AUTHORITY_MASTER")?;
     let mut hash = Sha256::new();
-    hash.update(if purpose == "admission" {
+    hash.update(if cec_core::pndr_nam_s12_binding::is_fixture_root(root) {
+        if purpose == "admission" {
+            b"CEC-NAM-S12-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else {
+            b"CEC-NAM-S12-SUPPLY-AUTHORITY-v1\0".as_slice()
+        }
+    } else if purpose == "admission" {
         b"CEC-NAM-S10-FRESH-GENESIS-KEY-v1\0".as_slice()
     } else {
         b"CEC-NAM-S10-SUPPLY-AUTHORITY-v1\0".as_slice()
@@ -116,7 +126,7 @@ fn checked_target_record(stage: &str, evidence: &Value, snapshots: &[Value]) -> 
 }
 
 fn target_record(root: &Path, stage: &str) -> Check<(Vec<u8>, Vec<u8>)> {
-    need(cec_core::pndr_nam_s10_binding::is_fixture_root(root), "FEE_EXACT_TARGET_ROOT")?;
+    need(fixture_root(root), "FEE_EXACT_TARGET_ROOT")?;
     need(matches!(stage, "t" | "u"), "FEE_TARGET_STAGE")?;
     let evidence: Value = ck(serde_json::from_slice(&read(
         &root.join(format!("fee-{stage}-reserved.json")), 262144,
@@ -137,12 +147,30 @@ fn target_record(root: &Path, stage: &str) -> Check<(Vec<u8>, Vec<u8>)> {
 
 impl Run {
     pub(super) fn fee_journey(&self) -> bool {
-        cec_core::pndr_nam_s10_binding::is_fixture_root(&self.root)
+        fixture_root(&self.root)
     }
     pub(super) fn fee_phase(&self, phase: &str, target: u64) -> Check {
         need(self.fee_journey(), "FEE_EXACT_JOURNEY")?;
+        if self.s12_journey() {
+            for prefix in [
+                "fee-submit-",
+                "fee-continue-",
+                "fee-capture-",
+                "fee-query-",
+                "fee-archive-pending-",
+                "fee-archive-terminal-",
+            ] {
+                if let Some(stage) = phase.strip_prefix(prefix) {
+                    need(
+                        matches!(stage, "i" | "t" | "c" | "o"),
+                        "S12_EXACT_FOUR_OPERATIONS",
+                    )?;
+                }
+            }
+        }
         match phase {
             "fee-capacity" => self.fee_capacity(),
+            "fee-accounting" if self.s12_journey() => self.s12_accounting(target),
             "fee-create" => self.create(),
             "fee-protect" => self.protect(),
             "fee-contacts" => self.contacts(),
@@ -193,7 +221,7 @@ impl Run {
     fn fee_sender(stage: &str) -> Check<usize> {
         match stage {
             "t" | "g" | "i" => Ok(0),
-            "u" => Ok(1),
+            "u" | "o" => Ok(1),
             "c" | "l" | "r" => Ok(2),
             _ => Err("FEE_STAGE".into()),
         }
@@ -206,6 +234,21 @@ impl Run {
         };
         let native = hex::encode(cec_nam::note::NATIVE);
         match stage {
+            "t" if self.s12_journey() => {
+                let r = self.card(1, false)?.0;
+                Ok(vec![
+                    leg(r.clone(), native, 100),
+                    leg(r, "01".repeat(32), 200),
+                ])
+            }
+            "o" if self.s12_journey() => {
+                let r = self.card(0, false)?.0;
+                Ok(vec![
+                    leg(r.clone(), native, 40),
+                    leg(r.clone(), "01".repeat(32), 60),
+                    leg(r, "02".repeat(32), 30),
+                ])
+            }
             "t" => {
                 let r = self.card(1, false)?.0;
                 Ok(vec![
@@ -256,7 +299,7 @@ impl Run {
         command: String,
         funding: Option<&Vec<String>>,
     ) -> Check<Command> {
-        if matches!(stage, "t" | "u" | "r") {
+        if matches!(stage, "t" | "u" | "r" | "o") {
             let fee = match stage {
                 "t" => 1,
                 "u" => 2,
@@ -289,7 +332,10 @@ impl Run {
             let request = Command::Quote {
                 legs: self.fee_legs(stage)?,
                 fee,
-                memo: format!("S10 manually approved {stage}"),
+                memo: format!(
+                    "{} manually approved {stage}",
+                    if self.s12_journey() { "S12" } else { "S10" }
+                ),
                 request_id: None,
             };
             let end = phase_deadline()?;
@@ -311,7 +357,7 @@ impl Run {
                 quote.fee == fee && quote.payments() == self.fee_legs(stage)?,
                 "FEE_EXACT_OFFER",
             )?;
-            return Ok(if stage == "r" {
+            return Ok(if matches!(stage, "r" | "o") {
                 Command::Confirm {
                     command_id: command,
                     quote,
@@ -361,10 +407,10 @@ impl Run {
                 fee: 1,
             },
             "i" => api::SupplyRequest::Mint {
-                asset_hex: "03".repeat(32),
+                asset_hex: if self.s12_journey() { "02" } else { "03" }.repeat(32),
                 legs: vec![api::PaymentLeg {
                     root_hex: self.card(1, false)?.0,
-                    asset_hex: "03".repeat(32),
+                    asset_hex: if self.s12_journey() { "02" } else { "03" }.repeat(32),
                     amount: 80,
                 }],
                 fee: 2,
@@ -403,7 +449,9 @@ impl Run {
             .map(|o| cec_nam::operation::Candidate::decode(&o.bytes))
             .transpose()
             .map_err(|_| "FEE_CANDIDATE")?;
-        if matches!(stage, "g" | "i" | "r") && candidate.is_some() {
+        if (matches!(stage, "g" | "i" | "r") || (self.s12_journey() && matches!(stage, "t" | "o")))
+            && candidate.is_some()
+        {
             let approved: Value = ck(
                 serde_json::from_slice(&read(
                     &self.root.join(format!("fee-{stage}-preproof-funding.json")),
@@ -520,7 +568,16 @@ impl Run {
         ))?;
         // Own funding selection happens while the actor writer is not open.
         let funding = if !continuation && matches!(stage, "c" | "l") {
-            Some(self.fee_funding(if stage == "c" { 40 } else { 30 }, target)?)
+            Some(self.fee_funding(
+                if self.s12_journey() {
+                    100
+                } else if stage == "c" {
+                    40
+                } else {
+                    30
+                },
+                target,
+            )?)
         } else {
             None
         };
@@ -752,6 +809,9 @@ mod tests {
 
 impl Run {
     fn fee_preproof_funding(&self, stage: &str, target: u64) -> Check {
+        if self.s12_journey() {
+            return self.s12_preproof_funding(stage, target);
+        }
         if !matches!(stage, "g" | "i" | "r") {
             return Ok(());
         }
@@ -863,13 +923,26 @@ impl Run {
 }
 
 impl Run {
+    pub(super) fn fee_capacity_record(&self) -> Check<Value> {
+        if !self.root.join("fee-private-capacity.json").exists() {
+            self.fee_capacity()?;
+        }
+        ck(
+            serde_json::from_slice(&read(&self.root.join("fee-private-capacity.json"), 262144)?),
+            "FEE_CAPACITY_RECORD",
+        )
+    }
     fn fee_capacity(&self) -> Check {
         use cec_core::pndr_publication::S28Local as L;
         let mut owners = Vec::new();
         for (owner, commands) in if self.root == Path::new(FEE_PREFLIGHT_ROOT) {
             [("alice", 1u64), ("bob", 0), ("carol", 1)]
         } else {
-            [("alice", 3u64), ("bob", 1), ("carol", 3)]
+            if self.s12_journey() {
+                [("alice", 2u64), ("bob", 1), ("carol", 1)]
+            } else {
+                [("alice", 3u64), ("bob", 1), ("carol", 3)]
+            }
         } {
             let generations = 96 + commands * L::MAX_SEND_GENERATIONS;
             let publications = 64
@@ -915,8 +988,371 @@ impl Run {
             "current_full_authority_certificate_bytes":certificate,"private_capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
             "raw_archive_bytes":L::RAW_ARCHIVE_BYTES,"sealed_archive_bytes":L::SEALED_ARCHIVE_BYTES,"archive_chunk_bytes":L::ARCHIVE_CHUNK_BYTES,
             "ciphertext_generation_capacity":L::MAX_PRIVATE_GENERATIONS,"publication_capacity":L::MAX_PUBLICATIONS,
-            "native_height_capacity":cec_core::pndr_s28_capacity::NamS10Local::MAX_NATIVE_HEIGHT,"funded_seconds":L::FUNDED_SECONDS,
+            "native_height_capacity":if self.s12_journey() { cec_core::pndr_s28_capacity::NamS12Local::MAX_NATIVE_HEIGHT } else { cec_core::pndr_s28_capacity::NamS10Local::MAX_NATIVE_HEIGHT },"funded_seconds":L::FUNDED_SECONDS,
+            "monetary_operations":if self.s12_journey() {4} else {6},"real_outputs":if self.s12_journey() {13} else {14},"consumed_inputs":if self.s12_journey() {7} else {8},"approved_total_fee":if self.s12_journey() {12} else {15},
+            "native_capacity_id_hex":hex::encode(if self.s12_journey() { cec_core::pndr_s28_capacity::NamS12Local::identity() } else { cec_core::pndr_s28_capacity::NamS10Local::identity() }),
             "per_command_reserves":"existing complete send/archive/publication reservation, including eventual completion; no grant is widened"}),
+        )
+    }
+}
+
+impl Run {
+    /// Read the real ordinary selector before approving an S12 operation. No
+    /// reservation, proof, signature or candidate is created by this observation.
+    fn s12_preproof_funding(&self, stage: &str, target: u64) -> Check {
+        need(
+            self.root.join("recovery-kit-check.json").is_file(),
+            "S12_KIT_BEFORE_FINANCIAL_APPROVAL",
+        )?;
+        if stage == "c" {
+            return Ok(()); // The ordinary contribution approval selects C's exact own100.
+        }
+        need(matches!(stage, "i" | "t" | "o"), "S12_FUNDING_STAGE")?;
+        let sender = Self::fee_sender(stage)?;
+        let mut owner = self.published(sender, &self.config(sender, target, true)?)?;
+        let owners: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("owners.json"), 65536)?),
+            "S12_PUBLIC_OWNERS",
+        )?;
+        let receiver = ck(
+            cec_nam::note::FieldBytes::new(hash(
+                owners[if stage == "o" { "alice" } else { "bob" }]
+                    .as_str()
+                    .ok_or("S12_PUBLIC_OWNER")?,
+            )?),
+            "S12_PUBLIC_OWNER",
+        )?;
+        let leg = |asset, amount| crate::NamPaymentLeg {
+            asset,
+            receiver,
+            amount,
+        };
+        let (fee, legs, expected_amounts, expected_changes) = match stage {
+            "i" => (
+                2,
+                vec![],
+                vec![(cec_nam::note::NATIVE, 1000)],
+                vec![(cec_nam::note::NATIVE, 998)],
+            ),
+            "t" => (
+                1,
+                vec![leg(cec_nam::note::NATIVE, 100), leg([1; 32], 200)],
+                vec![(cec_nam::note::NATIVE, 998), ([1; 32], 700)],
+                vec![(cec_nam::note::NATIVE, 897), ([1; 32], 500)],
+            ),
+            "o" => (
+                0,
+                vec![
+                    leg(cec_nam::note::NATIVE, 40),
+                    leg([1; 32], 60),
+                    leg([2; 32], 30),
+                ],
+                vec![(cec_nam::note::NATIVE, 100), ([1; 32], 200), ([2; 32], 80)],
+                vec![(cec_nam::note::NATIVE, 60), ([1; 32], 140), ([2; 32], 50)],
+            ),
+            _ => return Err("S12_FUNDING_STAGE".into()),
+        };
+        let request = crate::NamPaymentRequest {
+            network: owner.view.context().network,
+            legs,
+            fee,
+        };
+        let (selection, _, changes) = ck(
+            owner
+                .wallet
+                .pndr_select_nam_debit(&mut owner.view, [0x71; 32], &request, None),
+            "S12_MAINTAINED_SELECTOR",
+        )?;
+        let mut actual = Vec::new();
+        let notes = ck(
+            owner.wallet.store.nam_notes(None, 128),
+            "S12_SELECTION_NOTES",
+        )?;
+        for nf in &selection.inputs {
+            let note = notes
+                .iter()
+                .find(|n| n.nullifier == *nf)
+                .ok_or("S12_SELECTED_NOTE")?;
+            let opening = ck(note.opening(), "S12_SELECTED_OPENING")?;
+            need(
+                ck(owner.view.spend(nf), "S12_SELECTED_SPEND")?.is_none()
+                    && ck(owner.wallet.store.lock_data(nf), "S12_SELECTED_LOCK")?.is_none(),
+                "S12_SELECTION_ELIGIBLE",
+            )?;
+            if stage == "t" && opening.asset == cec_nam::note::NATIVE {
+                let minted = self.fee_original_snapshot("i", "terminal")?;
+                need(
+                    hex::encode(note.origin) == minted["observation"]["transaction"],
+                    "S12_T_USES_ACTUAL_I_CHANGE",
+                )?;
+            }
+            if stage == "o" {
+                let incoming = self.fee_original_snapshot(
+                    if opening.asset == [2; 32] { "i" } else { "t" },
+                    "terminal",
+                )?;
+                need(
+                    hex::encode(note.origin) == incoming["observation"]["transaction"],
+                    "S12_O_USES_ACTUAL_RECOVERED_RECEIPTS",
+                )?;
+            }
+            actual.push((opening.asset, opening.amount));
+        }
+        actual.sort();
+        let mut expected = expected_amounts;
+        expected.sort();
+        let mut actual_changes = changes;
+        actual_changes.sort();
+        let mut wanted_changes = expected_changes;
+        wanted_changes.sort();
+        need(
+            actual == expected && actual_changes == wanted_changes,
+            "S12_EXACT_INPUTS_AND_CHANGE",
+        )?;
+        save(
+            &self.root.join(format!("fee-{stage}-preproof-funding.json")),
+            &json!({"selected_nullifiers":selection.inputs.iter().map(hex::encode).collect::<Vec<_>>(),"selected_amounts":actual.iter().map(|(a,n)|json!({"asset":hex::encode(a),"amount":n.to_string()})).collect::<Vec<_>>(),"changes":actual_changes.iter().map(|(a,n)|json!({"asset":hex::encode(a),"amount":n.to_string()})).collect::<Vec<_>>(),"fee":fee,"scope":"actual ordinary selector before approval; no reservation or proof dispatch"}),
+        )
+    }
+
+    fn fee_original_snapshot(&self, stage: &str, suffix: &str) -> Check<Value> {
+        ck(
+            serde_json::from_slice(&read(
+                &self
+                    .root
+                    .join(format!("fee-{stage}-{suffix}-snapshot.json")),
+                1048576,
+            )?),
+            "S12_FINANCIAL_SNAPSHOT",
+        )
+    }
+
+    fn s12_accounting(&self, target: u64) -> Check {
+        let mut snapshots = Vec::new();
+        for n in 0..3 {
+            self.snapshot(n, target, &format!("final-{n}"))?;
+            snapshots.push(ck(
+                serde_json::from_slice::<Value>(&read(
+                    &self.root.join(format!("final-{n}-snapshot.json")),
+                    1048576,
+                )?),
+                "S12_FINAL_OWNER",
+            )?);
+        }
+        for row in &snapshots {
+            for key in [
+                "height",
+                "state_hash",
+                "tree_root",
+                "tree_size",
+                "payment_count",
+                "fee_holding",
+                "supplies",
+            ] {
+                need(
+                    row[key] == snapshots[0][key],
+                    "S12_COMMON_AUTHENTICATED_CUT",
+                )?;
+            }
+        }
+        for (row, amounts) in snapshots
+            .iter()
+            .zip([[937u64, 560, 930], [60, 140, 50], [91, 0, 0]])
+        {
+            for (asset, amount) in [
+                (cec_nam::note::NATIVE, amounts[0]),
+                ([1; 32], amounts[1]),
+                ([2; 32], amounts[2]),
+            ] {
+                let actual = row["balances"][hex::encode(asset)].as_str().unwrap_or("0");
+                need(actual == amount.to_string(), "S12_EXACT_FINAL_BALANCES")?;
+            }
+            need(
+                row["notes"]
+                    .as_array()
+                    .ok_or("S12_NOTES")?
+                    .iter()
+                    .all(|note| note["locked"] == false),
+                "S12_FINAL_NO_STALE_LOCK",
+            )?;
+        }
+        need(
+            snapshots[0]["fee_holding"] == "0",
+            "S12_FEES_CONSUMED_BY_EXISTING_POOLS",
+        )?;
+        let initial: Value = ck(
+            serde_json::from_slice(&read(&self.root.join("initial-0-snapshot.json"), 1048576)?),
+            "S12_INITIAL_OWNER",
+        )?;
+        need(
+            snapshots[0]["tree_size"].as_u64()
+                == initial["tree_size"]
+                    .as_u64()
+                    .and_then(|n| n.checked_add(13))
+                && snapshots[0]["payment_count"].as_u64()
+                    == initial["payment_count"]
+                        .as_u64()
+                        .and_then(|n| n.checked_add(4)),
+            "S12_FOUR_OPERATIONS_THIRTEEN_APPENDS",
+        )?;
+        let mut associations = Vec::new();
+        let mut inputs = std::collections::BTreeSet::new();
+        let mut transactions = std::collections::BTreeSet::new();
+        let mut fee_total = 0u64;
+        for (stage, expected_fee, outputs, spends) in [
+            ("i", 2, 2, 1),
+            ("t", 1, 4, 2),
+            ("c", 9, 1, 1),
+            ("o", 0, 6, 3),
+        ] {
+            let retained = self.fee_original_snapshot(stage, "terminal")?;
+            let transaction = retained["observation"]["transaction"]
+                .as_str()
+                .ok_or("S12_TX")?;
+            need(
+                transactions.insert(transaction.to_owned()),
+                "S12_DISTINCT_FOUR_CANDIDATES",
+            )?;
+            let raw = ck(
+                cec_api::decode(
+                    retained["candidate_b64"].as_str().ok_or("S12_CANDIDATE")?,
+                    cec_nam::operation::MAX_CANDIDATE,
+                ),
+                "S12_CANDIDATE",
+            )?;
+            let candidate = ck(cec_nam::operation::Candidate::decode(&raw), "S12_CANDIDATE")?;
+            need(
+                ck(candidate.identity(), "S12_CANDIDATE_ID")? == hash(transaction)?
+                    && candidate.body.fee == expected_fee
+                    && candidate.body.nullifiers.len() == spends
+                    && !candidate.proof.is_empty(),
+                "S12_REAL_CANDIDATE_COUNTS",
+            )?;
+            fee_total += candidate.body.fee;
+            for nf in &candidate.body.nullifiers {
+                need(inputs.insert(nf.bytes()), "S12_DISTINCT_SPENDS")?;
+                let matching = snapshots
+                    .iter()
+                    .flat_map(|row| row["notes"].as_array().into_iter().flatten())
+                    .filter(|note| note["nullifier"] == hex::encode(nf.bytes()))
+                    .collect::<Vec<_>>();
+                need(
+                    matching.len() == 1
+                        && matching[0]["spent"] == true
+                        && matching[0]["locked"] == false,
+                    "S12_ACTUAL_CONSUMED_INPUT",
+                )?;
+            }
+            let output_rows = retained["outputs"].as_array().ok_or("S12_OUTPUTS")?;
+            need(output_rows.len() == outputs, "S12_REAL_OUTPUT_COUNT")?;
+            for output in output_rows {
+                let mut matching = Vec::new();
+                for (owner, row) in ["alice", "bob", "carol"].into_iter().zip(&snapshots) {
+                    for note in row["notes"].as_array().ok_or("S12_OWNER_NOTES")? {
+                        if note["origin"] == transaction && note["index"] == output["index"] {
+                            matching.push((owner, note));
+                        }
+                    }
+                }
+                need(matching.len() == 1, "S12_OUTPUT_EXACTLY_ONE_OWNER")?;
+                let (owner, note) = matching[0];
+                for key in ["commitment", "asset", "amount"] {
+                    need(note[key] == output[key], "S12_AUTHENTICATED_OUTPUT_BINDING")?;
+                }
+                need(
+                    note["spent"] == true || note["eligible"] == true,
+                    "S12_FINAL_OUTPUT_SPENDABLE_OR_SPENT",
+                )?;
+                associations.push(json!({"stage":stage,"transaction":transaction,"index":output["index"],"owner":owner,"position":note["position"],"asset":note["asset"],"amount":note["amount"],"spent":note["spent"],"eligible":note["eligible"]}));
+            }
+        }
+        need(
+            fee_total == 12 && inputs.len() == 7 && associations.len() == 13,
+            "S12_EXACT_FINANCIAL_TOTALS",
+        )?;
+        let tokens = snapshots[0]["supplies"]["tokens"]
+            .as_array()
+            .ok_or("S12_FINAL_REGISTRY")?;
+        let before = initial["supplies"]["tokens"]
+            .as_array()
+            .ok_or("S12_INITIAL_REGISTRY")?;
+        for asset in ["01".repeat(32), "02".repeat(32)] {
+            let old = before
+                .iter()
+                .find(|row| row["asset"] == asset)
+                .ok_or("S12_INITIAL_TOKEN")?;
+            let now = tokens
+                .iter()
+                .find(|row| row["asset"] == asset)
+                .ok_or("S12_FINAL_TOKEN")?;
+            if asset == "01".repeat(32) {
+                need(now == old, "S12_A_REGISTRY_UNCHANGED")?;
+            } else {
+                for key in [
+                    "asset",
+                    "precision",
+                    "issuer",
+                    "policy",
+                    "lifetime_cap",
+                    "burned",
+                ] {
+                    need(old[key] == now[key], "S12_B_AUTHORITY_UNCHANGED")?;
+                }
+                for (key, delta) in [
+                    ("lifetime_issued", 80u128),
+                    ("outstanding", 80),
+                    ("authority_nonce", 1),
+                ] {
+                    let amount = |row: &Value| -> Check<u128> {
+                        row[key]
+                            .as_str()
+                            .ok_or("S12_REGISTRY_DECIMAL")?
+                            .parse()
+                            .map_err(|_| "S12_REGISTRY_DECIMAL".into())
+                    };
+                    need(
+                        amount(now)?
+                            == amount(old)?
+                                .checked_add(delta)
+                                .ok_or("S12_REGISTRY_OVERFLOW")?,
+                        "S12_B_EXACT_MINT_COUNTERS",
+                    )?;
+                }
+            }
+        }
+        save(
+            &self.root.join("fee-accounting.json"),
+            &json!({"status":"PASS","scope":"S12 current native four monetary operations and original-kit same-pair recovery","height":target,"state_hash":snapshots[0]["state_hash"],"tree_root":snapshots[0]["tree_root"],"tree_size":snapshots[0]["tree_size"],"monetary_operations":4,"real_outputs":13,"consumed_inputs":7,"fees":12,"fee_holding":snapshots[0]["fee_holding"],"balances":{"alice":snapshots[0]["balances"],"bob":snapshots[1]["balances"],"carol":snapshots[2]["balances"]},"supplies":snapshots[0]["supplies"],"output_associations":associations,"activation":false}),
+        )
+    }
+}
+
+impl Run {
+    pub(super) fn s12_provision(&self) -> Check {
+        need(self.s12_journey(), "S12_ISSUER_SCOPE")?;
+        let mut owner = self.published(0, &self.config(0, 1, false)?)?;
+        let seed = authority_seed(&self.root, "issuer_k0")?;
+        let expected = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        let registry = ck(owner.view.nam_registry(), "S12_CURRENT_B_ISSUER")?;
+        need(
+            registry
+                .tokens()
+                .get(&[2; 32])
+                .is_some_and(|token| token.issuer == expected),
+            "S12_PRESELECTED_B_ISSUER",
+        )?;
+        let public = ck(
+            owner
+                .wallet
+                .provision_nam_authority(crate::NamAuthorityPurpose::Issuer, *seed),
+            "S12_PROVISION_B_ISSUER",
+        )?;
+        need(public == expected, "S12_ISSUER_EXACT")?;
+        save(
+            &self.root.join("supply-provisioned.json"),
+            &json!({"status":"PASS","owner":"p","issuer":hex::encode(public),"asset":"02".repeat(32),"encrypted_private_authorities":1,"ordinary_holder_authorities":0}),
         )
     }
 }
